@@ -1,8 +1,8 @@
 # petard
 
-**Agent-native IDE — live operations board (L0).**
+**Agent-native IDE — live operations board (L0/L1).**
 
-An AI agent controls live process(es) inside a Docker sandbox via MCP. Humans watch an airport-style **operations board** while tools run: each strip shows the op id, tool, route summary, live duration, pressed/released, and status.
+An AI agent controls live process(es) inside a Docker sandbox via MCP. Humans watch an airport-style **operations board** while tools run: each strip shows the op id, tool, target pid, route summary, live duration, pressed/released, stop_reason, and links into `project` / IR artifacts.
 
 Product name: **petard**. Private repo: `guzino/petard`.
 
@@ -34,7 +34,13 @@ The board lights up from any MCP client that calls petard tools — including a 
 
 1. Keep `docker compose up --build` running.
 2. Open **http://127.0.0.1:7410/** in a browser.
-3. Point Cursor at the petard MCP TCP endpoint with a small stdio bridge, or use the example loop:
+3. Point Cursor MCP at petard via the **stdio bridge** (not `agent_loop.py` — that is a scripted demo client):
+
+```bash
+python examples/mcp_stdio_bridge.py --host 127.0.0.1 --port 7400
+```
+
+Optional scripted demo (fills the board without Cursor):
 
 ```bash
 python examples/agent_loop.py
@@ -42,22 +48,26 @@ python examples/agent_loop.py
 
 ### Cursor MCP config sketch
 
-Cursor expects stdio MCP servers. Bridge TCP `:7400` with a tiny local wrapper (example):
+Cursor expects stdio MCP servers. Use `mcp_stdio_bridge.py` to speak Content-Length framing on stdio and NDJSON on TCP `:7400`:
 
 ```json
 {
   "mcpServers": {
     "petard": {
       "command": "python",
-      "args": ["C:/Users/Public/repos/petard/examples/agent_loop.py", "--host", "127.0.0.1", "--port", "7400"]
+      "args": [
+        "C:/Users/Public/repos/petard/examples/mcp_stdio_bridge.py",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "7400"
+      ]
     }
   }
 }
 ```
 
-Prefer a dedicated stdio bridge when available; the important part is that Cursor tool calls hit the same control process the board is subscribed to. Each `tools/call` emits `op_started` / `op_ended` over the board WebSocket (`/ws`).
-
-While the agent launches, sets breakpoints, continues, or evaluates, strips appear at the top of the board with live duration clocks and pressed/released chips.
+Each Cursor `tools/call` hits the same control process the board watches. Strips show pid / stop_reason; BP and continue feed the press timeline; `project` adds links to `/review/dashboard.html` on the board host (`:7410`).
 
 ---
 

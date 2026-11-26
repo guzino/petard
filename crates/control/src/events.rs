@@ -32,6 +32,8 @@ pub struct OpEnded {
     pub press: Option<&'static str>,
     pub stop_reason: Option<Value>,
     pub error: Option<String>,
+    pub target_pid: Option<i32>,
+    pub links: Vec<Value>,
     pub t1_unix_ms: u64,
 }
 
@@ -124,9 +126,75 @@ impl EventBus {
             "press": ended.press,
             "stop_reason": ended.stop_reason,
             "error": ended.error,
+            "target_pid": ended.target_pid,
+            "links": ended.links,
             "t1_unix_ms": ended.t1_unix_ms,
         });
         self.push_and_broadcast(v);
+        if let Some(press) = ended.press {
+            if matches!(
+                ended.tool.as_str(),
+                "set_breakpoint"
+                    | "remove_breakpoint"
+                    | "continue"
+                    | "stop"
+                    | "step"
+                    | "step_over"
+            ) {
+                self.push_and_broadcast(json!({
+                    "type": "press_timeline",
+                    "op_id": ended.op_id,
+                    "tool": ended.tool,
+                    "press": press,
+                    "target_pid": ended.target_pid,
+                    "stop_reason": ended.stop_reason,
+                    "t_unix_ms": ended.t1_unix_ms,
+                }));
+            }
+        }
+    }
+
+    /// Artifact links for project / IR tools.
+    pub fn links_for_tool(tool: &str, value: &Value) -> Vec<Value> {
+        match tool {
+            "project" => {
+                let mut links = vec![json!({
+                    "label": "dashboard",
+                    "href": "/review/dashboard.html",
+                })];
+                if value.get("files").and_then(|f| f.as_array()).is_some() {
+                    links.push(json!({
+                        "label": "ir.json",
+                        "href": "/review/ir.json",
+                    }));
+                }
+                links
+            }
+            "snapshot_ir" | "snapshot_ir_delta" => vec![json!({
+                "label": "ir snapshot",
+                "href": "/review/ir.json",
+            })],
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn status_from_result(tool: &str, value: &Value) -> String {
+        if let Some(kind) = value
+            .get("stop_reason")
+            .and_then(|s| s.get("kind"))
+            .and_then(|k| k.as_str())
+        {
+            return match kind {
+                "breakpoint" => "stopped".into(),
+                "exited" => "exited".into(),
+                "signaled" | "signal" => "signaled".into(),
+                other => other.into(),
+            };
+        }
+        if matches!(tool, "launch" | "attach") {
+            return "stopped".into();
+        }
+        "done".into()
     }
 
     fn push_and_broadcast(&self, v: Value) {

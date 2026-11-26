@@ -1,34 +1,36 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! L0 live agent surface: HTTP static board + WebSocket event feed.
+//! Live agent surface: HTTP static board + review artifacts + WebSocket feed.
 
 use crate::events::EventBus;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::accept_async;
+use tokio_tungstenite::tungstenite::Message;
 
 const BOARD_HTML: &str = include_str!("../static/board.html");
 
-pub async fn serve_surface(bind: &str, bus: Arc<EventBus>) -> Result<()> {
+pub async fn serve_surface(bind: &str, bus: Arc<EventBus>, review: PathBuf) -> Result<()> {
     let listener = TcpListener::bind(bind).await.context("bind surface HTTP")?;
     tracing::info!(%bind, "petard live surface listening (HTTP + WS)");
     loop {
         let (stream, peer) = listener.accept().await?;
         let bus = Arc::clone(&bus);
+        let review = review.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(stream, bus).await {
+            if let Err(e) = handle_conn(stream, bus, review).await {
                 tracing::debug!(%peer, "surface client ended: {e:#}");
             }
         });
     }
 }
 
-async fn handle_conn(mut stream: TcpStream, bus: Arc<EventBus>) -> Result<()> {
+async fn handle_conn(mut stream: TcpStream, bus: Arc<EventBus>, review: PathBuf) -> Result<()> {
     let mut buf = vec![0u8; 4096];
     let n = stream.read(&mut buf).await?;
     if n == 0 {
@@ -37,41 +39,127 @@ async fn handle_conn(mut stream: TcpStream, bus: Arc<EventBus>) -> Result<()> {
     let req = String::from_utf8_lossy(&buf[..n]);
     let first = req.lines().next().unwrap_or("");
     let path = first.split_whitespace().nth(1).unwrap_or("/");
+    let path = path.split('?').next().unwrap_or(path);
 
     if is_websocket_upgrade(&req) && (path == "/ws" || path.starts_with("/ws?")) {
-        // Re-feed the buffered request into tungstenite via a peekable approach:
-        // We already consumed bytes; rebuild by writing a custom accept.
         return accept_ws_with_preface(stream, &buf[..n], bus).await;
     }
 
-    match path {
-        "/" | "/board" | "/board.html" | "/index.html" => {
-            write_http(
-                &mut stream,
-                200,
-                "text/html; charset=utf-8",
-                BOARD_HTML.as_bytes(),
-            )
-            .await?;
+    if path == "/" || path == "/board" || path == "/board.html" || path == "/index.html" {
+        write_http(
+            &mut stream,
+            200,
+            "text/html; charset=utf-8",
+            BOARD_HTML.as_bytes(),
+        )
+        .await?;
+        return Ok(());
+    }
+    if path == "/health" {
+        write_http(&mut stream, 200, "application/json", b"{\"ok\":true}").await?;
+        return Ok(());
+    }
+    if path == "/events/recent" {
+        let body = bus.recent_snapshot().to_string();
+        write_http(
+            &mut stream,
+            200,
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await?;
+        return Ok(());
+    }
+    if let Some(rel) = path.strip_prefix("/review/") {
+        return serve_review_file(&mut stream, &review, rel).await;
+    }
+    write_http(&mut stream, 404, "text/plain; charset=utf-8", b"not found").await?;
+    Ok(())
+}
+
+async fn serve_review_file(stream: &mut TcpStream, review: &Path, rel: &str) -> Result<()> {
+    let rel = percent_decode(rel);
+    let joined = match safe_join(review, &rel) {
+        Some(p) => p,
+        None => {
+            write_http(stream, 404, "text/plain; charset=utf-8", b"not found").await?;
+            return Ok(());
         }
-        "/health" => {
-            write_http(&mut stream, 200, "application/json", b"{\"ok\":true}").await?;
+    };
+    match std::fs::read(&joined) {
+        Ok(bytes) => {
+            let ct = content_type(&joined);
+            write_http(stream, 200, ct, &bytes).await?;
         }
-        "/events/recent" => {
-            let body = bus.recent_snapshot().to_string();
-            write_http(
-                &mut stream,
-                200,
-                "application/json; charset=utf-8",
-                body.as_bytes(),
-            )
-            .await?;
-        }
-        _ => {
-            write_http(&mut stream, 404, "text/plain; charset=utf-8", b"not found").await?;
+        Err(_) => {
+            write_http(stream, 404, "text/plain; charset=utf-8", b"not found").await?;
         }
     }
     Ok(())
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(a), Some(b)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
+                out.push((a << 4) | b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn from_hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || rel.contains('\0') {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for c in Path::new(rel).components() {
+        match c {
+            Component::Normal(p) => clean.push(p),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let rooted = root.join(&clean);
+    if !rooted.starts_with(root) {
+        return None;
+    }
+    Some(rooted)
+}
+
+fn content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "patch" | "diff" | "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
 }
 
 fn is_websocket_upgrade(req: &str) -> bool {

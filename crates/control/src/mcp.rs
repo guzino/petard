@@ -652,14 +652,18 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
         match &result {
             Ok(value) => {
                 let stop_reason = value.get("stop_reason").cloned();
+                let links = crate::events::EventBus::links_for_tool(&name, value);
+                let status = crate::events::EventBus::status_from_result(&name, value);
                 app.events.emit_ended(OpEnded {
                     op_id,
                     tool: name.clone(),
-                    status: "done".into(),
+                    status,
                     duration_ms,
                     press: press_on_end(&name, true),
                     stop_reason,
                     error: None,
+                    target_pid: app.session.active_pid(),
+                    links,
                     t1_unix_ms: t1,
                 });
                 if matches!(
@@ -678,6 +682,8 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                     press: press_on_end(&name, false),
                     stop_reason: None,
                     error: Some(format!("{err:#}")),
+                    target_pid: app.session.active_pid(),
+                    links: Vec::new(),
                     t1_unix_ms: t1,
                 });
             }
