@@ -46,7 +46,9 @@ Harness: `examples/advantage_suite/` in petard (scores arms; runs E1–E8).
 - E5/E7: `live_then_promote` (`write_memory` before first edit **or** wm later followed by promote)
 - E8: attach-like tools > 0
 
-Arm B remains file+terminal baseline (no debugger/`project` required); may record print-hunt / rebuild / restart costs.
+Arm B (P0): fair Cursor/file LLM agent on the same fixtures and model class when possible (`agent_kind` + `model` required). Scripted SE oracles are not valid for wall claims. No debugger/`project` required on B.
+
+Wall work (P1): after live proof, host hot-path chains `write_memory` → promote → `project`; skip redundant inspect when context is fresh; prefer multi-tool turns. Keep `e6_plus_met` gates.
 
 ---
 
@@ -60,9 +62,10 @@ Arm B remains file+terminal baseline (no debugger/`project` required); may recor
 | 2026-11-26 ~23:05 | L1b: nudge when `run_binary` fails after promote; playbook says remove temp traps | **E5 PASS** advantage; **E1/E2 PASS** advantage |
 | 2026-11-26 ~22:50 | E6/E7/E8 fixtures + harness `time_to_golden` / `advantage_ratio` / `e6_plus_met` | E6/E8 met; E7 promote-first |
 | 2026-11-26 ~23:10 | L1c live-proof-before-promote (playbook + mid-turn + MCP) | **E7 PASS** strict wm-before; **e6_plus_met** |
+| 2026-11-26 ~23:20 | P0 fair file-agent Arm B; P1 hot-path + skip-inspect + multi-tool | `fair_arm_b_met`; wall claim gated |
 
 ---
 
 ## Success
 
-Thesis met on E1 and E5; E6+ met on heisenbug, hot-patch, multi-attach — fewer interventions than print/rebuild/restart arms **and** reviewable `project`, with debugger engaged — even if wall clock stays slower than SE file arm.
+Thesis met on E1 and E5; E6+ met on heisenbug, hot-patch, multi-attach — fewer interventions than fair file Arm B **and** reviewable `project`, with debugger engaged. Wall claim only when Arm B is a real file agent (`fair_arm_b_met`) and `time_to_golden` A < B.

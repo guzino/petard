@@ -278,6 +278,7 @@ def main() -> int:
     t1 = time.perf_counter()
     collect_new_tools(seen_ops, tools)
     counts = count_ops(tools)
+    st_after = req("GET", "/api/host/status")
     evidence["wall_seconds"] = round(t1 - t0, 2)
     evidence["time_to_golden"] = time_to_golden
     evidence["tools_all"] = tools
@@ -293,6 +294,17 @@ def main() -> int:
     evidence["debugger_tools_used"] = sorted({t for t in tools if t in DBG})
     evidence["debugger_use_count"] = counts["debugger"]
     evidence["workspace_write_count"] = sum(1 for t in tools if t == "workspace_write")
+    evidence["model_turns"] = st_after.get("last_model_rounds")
+    evidence["tool_loop_iterations"] = st_after.get("last_tool_loop_iterations")
+    evidence["hot_path_nudges"] = st_after.get("hot_path_nudges")
+    evidence["skipped_redundant_inspects"] = st_after.get(
+        "skipped_redundant_inspects"
+    )
+    evidence["provider"] = st_after.get("provider") or evidence["host_status_before"].get(
+        "provider"
+    )
+    evidence["model"] = st_after.get("model") or evidence["host_status_before"].get("model")
+    evidence["agent_kind"] = "petard_host"
     evidence["golden_passes"] = green
     evidence["passed_golden"] = green >= 2
     evidence["passed_e7"] = (

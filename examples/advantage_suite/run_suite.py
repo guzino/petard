@@ -2,7 +2,10 @@
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
 """
-Run advantage experiments E1–E8 and score advantage vs SE file arm.
+Run advantage experiments E1–E8 and score advantage vs fair file Arm B.
+
+Arm B for E6–E8 is a real Cursor/file LLM agent (same model env as host), not a
+scripted SE oracle. Score exposes fair_arm_b_met + wall_claim_ok on ratios.
 
 Usage:
   python examples/advantage_suite/run_suite.py              # all

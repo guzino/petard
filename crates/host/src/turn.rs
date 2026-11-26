@@ -98,8 +98,22 @@ async fn mcp_handshake(control: &str, cancel: &AtomicBool) -> Result<(McpClient,
     Ok((client, tools))
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct TurnStats {
+    pub ops: u64,
+    pub model_rounds: u32,
+    pub tool_loop_iterations: u32,
+    pub skipped_redundant_inspects: u32,
+    pub hot_path_nudges: u32,
+}
+
 pub async fn run_stub_turn(control: String, cancel: Arc<AtomicBool>, state: Arc<Mutex<HostState>>) {
-    let result = stub_turn_inner(&control, &cancel, &state).await;
+    let result = stub_turn_inner(&control, &cancel, &state)
+        .await
+        .map(|ops| TurnStats {
+            ops,
+            ..TurnStats::default()
+        });
     finish_turn(&state, &cancel, result, "stub").await;
 }
 
@@ -169,13 +183,20 @@ pub async fn run_model_turn(
     finish_turn(&state, &cancel, result, "model").await;
 }
 
+#[derive(Debug, Default)]
+struct InspectFreshness {
+    live: bool,
+    last_launch_binary: Option<String>,
+    inspect_done: bool,
+}
+
 async fn model_turn_inner(
     control: &str,
     cancel: &AtomicBool,
     state: &Arc<Mutex<HostState>>,
     cfg: &ModelConfig,
     user_text: &str,
-) -> Result<u64> {
+) -> Result<TurnStats> {
     {
         let mut st = state.lock().await;
         st.status = HostStatus::Starting;
@@ -250,18 +271,21 @@ async fn model_turn_inner(
     }
     messages.push(ChatMsg::user(user_text.to_string()));
 
-    let mut ops = 0u64;
+    let mut stats = TurnStats::default();
     let mut final_text = String::new();
     let mut turn_tools: Vec<String> = Vec::new();
     let mut close_loop_nudges: u32 = 0;
     let mut saw_workspace_write = false;
     let mut run_binary_ok_after_write: Option<bool> = None;
+    let mut inspect = InspectFreshness::default();
+    let mut hot_path_fired = false;
 
     // Helper: record host-local verify signal after each tool result.
     let note_tool_result = |name: &str,
                             result: &Value,
                             saw_ww: &mut bool,
-                            rb_ok: &mut Option<bool>| {
+                            rb_ok: &mut Option<bool>,
+                            inspect: &mut InspectFreshness| {
         if name == "workspace_write" {
             *saw_ww = true;
             // New promote invalidates prior verify.
@@ -269,6 +293,32 @@ async fn model_turn_inner(
         } else if name == "run_binary" && *saw_ww {
             let ok = result.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
             *rb_ok = Some(ok);
+            if !ok {
+                inspect.inspect_done = false;
+            }
+        } else if name == "launch" || name == "attach" {
+            let ok = result.get("error").is_none()
+                && result.get("skipped").and_then(|x| x.as_bool()) != Some(true);
+            if ok {
+                inspect.live = true;
+                inspect.inspect_done = false;
+                if name == "launch" {
+                    // binary remembered by caller
+                }
+            }
+        } else if matches!(name, "get_regs" | "maps" | "read_memory" | "runtime_info") {
+            if result.get("skipped").and_then(|x| x.as_bool()) != Some(true) {
+                inspect.inspect_done = true;
+            }
+        } else if matches!(
+            name,
+            "write_memory" | "continue" | "step" | "step_over" | "set_regs" | "reset" | "detach"
+        ) {
+            if name == "reset" || name == "detach" {
+                inspect.live = false;
+                inspect.last_launch_binary = None;
+            }
+            inspect.inspect_done = false;
         }
     };
 
@@ -280,10 +330,12 @@ async fn model_turn_inner(
             return Err(anyhow!("cancelled"));
         }
         // After the normal budget, only continue if we still have nudge budget used.
-        if round >= cfg.max_rounds && close_loop_nudges == 0 {
+        if round >= cfg.max_rounds && close_loop_nudges == 0 && stats.hot_path_nudges == 0 {
             break;
         }
         tracing::info!(round, "model chat completions");
+        stats.model_rounds = stats.model_rounds.saturating_add(1);
+        stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
         let outcome = provider::chat_completions(cfg, &messages, &openai_tools).await?;
         let tool_calls = provider::extract_tool_calls(&outcome.message);
 
@@ -293,6 +345,20 @@ async fn model_turn_inner(
                 .content
                 .clone()
                 .unwrap_or_else(|| "(no assistant text)".into());
+            // Prefer hot-path chain after live proof before generic close-loop.
+            if !hot_path_fired {
+                if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
+                    tracing::info!("host hot-path nudge (idle)");
+                    hot_path_fired = true;
+                    stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
+                    close_loop_nudges = close_loop_nudges.saturating_add(1);
+                    messages.push(ChatMsg::assistant_text(final_text.clone()));
+                    messages.push(ChatMsg::user(nudge.to_string()));
+                    final_text.clear();
+                    round += 1;
+                    continue;
+                }
+            }
             if close_loop_nudges < 2 {
                 if let Some(nudge) =
                     provider::close_loop_gap(&turn_tools, run_binary_ok_after_write)
@@ -312,70 +378,70 @@ async fn model_turn_inner(
         // Keep the assistant tool_calls message in the transcript.
         messages.push(outcome.message);
 
+        if tool_calls.len() > 1
+            && tool_calls
+                .iter()
+                .all(|(_, name, _)| provider::is_parallel_safe_tool(name))
+        {
+            tracing::info!(
+                n = tool_calls.len(),
+                "multi-tool read-only batch (same model turn)"
+            );
+        }
+
         for (call_id, name, args) in tool_calls {
             if cancel.load(Ordering::SeqCst) {
                 return Err(anyhow!("cancelled"));
             }
-            tracing::info!(tool = %name, "model tool call");
+            // Remember launch binary before execute consumes args.
+            if name == "launch" {
+                if let Some(bin) = args.get("binary").and_then(|v| v.as_str()) {
+                    inspect.last_launch_binary = Some(bin.to_string());
+                }
+            }
+            let (call_id, name, result, board_ok, board_err, args_summary, skipped) =
+                execute_one_tool(
+                    control,
+                    state,
+                    cancel,
+                    Some(&mut client),
+                    call_id,
+                    name,
+                    args,
+                    &inspect,
+                )
+                .await?;
+            if skipped {
+                stats.skipped_redundant_inspects =
+                    stats.skipped_redundant_inspects.saturating_add(1);
+            }
+            tracing::info!(tool = %name, skipped, "model tool call");
             turn_tools.push(name.clone());
-            let t0 = std::time::Instant::now();
-            let (result, board_ok, board_err, args_summary) =
-                if provider::is_host_local_tool(&name) {
-                    let summary = host_local_args_summary(&name, &args);
-                    match run_host_local_tool(state, &name, &args).await {
-                        Ok(v) => {
-                            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
-                            (v, ok, None, summary)
-                        }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            (
-                                json!({ "ok": false, "error": msg.clone() }),
-                                false,
-                                Some(msg),
-                                summary,
-                            )
-                        }
-                    }
-                } else {
-                    let summary = args
-                        .as_object()
-                        .map(|o| {
-                            o.keys()
-                                .take(4)
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        })
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "-".into());
-                    match client.tool(&name, args).await {
-                        Ok(v) => (v, true, None, summary),
-                        Err(e) => {
-                            let msg = e.to_string();
-                            (json!({ "error": msg.clone() }), false, Some(msg), summary)
-                        }
-                    }
-                };
             note_tool_result(
                 &name,
                 &result,
                 &mut saw_workspace_write,
                 &mut run_binary_ok_after_write,
+                &mut inspect,
             );
-            let duration_ms = t0.elapsed().as_millis() as u64;
             if provider::is_host_local_tool(&name) {
-                emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), duration_ms)
-                    .await;
+                emit_host_op(
+                    &name,
+                    &args_summary,
+                    board_ok,
+                    board_err.as_deref(),
+                    0,
+                )
+                .await;
             }
-            ops += 1;
+            stats.ops = stats.ops.saturating_add(1);
             {
                 let mut st = state.lock().await;
                 st.ops_started = st.ops_started.saturating_add(1);
             }
             let content = provider::truncate_tool_content(&result, 8_000);
             let id = if call_id.is_empty() {
-                format!("call_{ops}")
+                format!("call_{}", stats.ops)
             } else {
                 call_id
             };
@@ -400,18 +466,40 @@ async fn model_turn_inner(
             }
         }
 
+        // Mid-turn hot-path: live proof done — chain promote+project without idle stop.
+        if !hot_path_fired {
+            if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
+                tracing::info!("host mid-turn hot-path nudge");
+                hot_path_fired = true;
+                stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
+                close_loop_nudges = close_loop_nudges.saturating_add(1);
+                messages.push(ChatMsg::user(nudge.to_string()));
+            }
+        }
+
         round += 1;
-        if outcome.finish_reason == "stop" && ops > 0 {
+        if outcome.finish_reason == "stop" && stats.ops > 0 {
             // Some providers finish with stop after tools; ask once more without forcing tools.
             continue;
         }
     }
 
-    // If the model burned the budget on tools only, still try close-loop nudges.
+    // If the model burned the budget on tools only, still try close-loop / hot-path nudges.
     while final_text.is_empty() && close_loop_nudges < 2 && !cancel.load(Ordering::SeqCst) {
-        let Some(nudge) = provider::close_loop_gap(&turn_tools, run_binary_ok_after_write) else {
+        let nudge = if !hot_path_fired {
+            provider::hot_path_after_live_proof(&turn_tools).or_else(|| {
+                provider::close_loop_gap(&turn_tools, run_binary_ok_after_write)
+            })
+        } else {
+            provider::close_loop_gap(&turn_tools, run_binary_ok_after_write)
+        };
+        let Some(nudge) = nudge else {
             break;
         };
+        if nudge.contains("Host hot-path") {
+            hot_path_fired = true;
+            stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
+        }
         tracing::info!(nudge = close_loop_nudges + 1, "host close-loop nudge after tool budget");
         close_loop_nudges += 1;
         messages.push(ChatMsg::user(nudge.to_string()));
@@ -420,6 +508,8 @@ async fn model_turn_inner(
                 break;
             }
             tracing::info!(extra, "model chat completions (close-loop)");
+            stats.model_rounds = stats.model_rounds.saturating_add(1);
+            stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
             let outcome = provider::chat_completions(cfg, &messages, &openai_tools).await?;
             let tool_calls = provider::extract_tool_calls(&outcome.message);
             if tool_calls.is_empty() {
@@ -427,7 +517,7 @@ async fn model_turn_inner(
                     .message
                     .content
                     .clone()
-                    .unwrap_or_else(|| format!("Completed {ops} tool call(s)."));
+                    .unwrap_or_else(|| format!("Completed {} tool call(s).", stats.ops));
                 // Re-check gap for a second nudge on next while iteration.
                 if close_loop_nudges < 2
                     && provider::close_loop_gap(&turn_tools, run_binary_ok_after_write).is_some()
@@ -439,71 +529,53 @@ async fn model_turn_inner(
             }
             messages.push(outcome.message);
             for (call_id, name, args) in tool_calls {
+                if name == "launch" {
+                    if let Some(bin) = args.get("binary").and_then(|v| v.as_str()) {
+                        inspect.last_launch_binary = Some(bin.to_string());
+                    }
+                }
+                let (call_id, name, result, board_ok, board_err, args_summary, skipped) =
+                    execute_one_tool(
+                        control,
+                        state,
+                        cancel,
+                        Some(&mut client),
+                        call_id,
+                        name,
+                        args,
+                        &inspect,
+                    )
+                    .await?;
+                if skipped {
+                    stats.skipped_redundant_inspects =
+                        stats.skipped_redundant_inspects.saturating_add(1);
+                }
                 turn_tools.push(name.clone());
-                let t0 = std::time::Instant::now();
-                let (result, board_ok, board_err, args_summary) =
-                    if provider::is_host_local_tool(&name) {
-                        let summary = host_local_args_summary(&name, &args);
-                        match run_host_local_tool(state, &name, &args).await {
-                            Ok(v) => {
-                                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
-                                (v, ok, None, summary)
-                            }
-                            Err(e) => {
-                                let msg = e.to_string();
-                                (
-                                    json!({ "ok": false, "error": msg.clone() }),
-                                    false,
-                                    Some(msg),
-                                    summary,
-                                )
-                            }
-                        }
-                    } else {
-                        let summary = args
-                            .as_object()
-                            .map(|o| {
-                                o.keys()
-                                    .take(4)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                                    .join(",")
-                            })
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "-".into());
-                        match client.tool(&name, args).await {
-                            Ok(v) => (v, true, None, summary),
-                            Err(e) => {
-                                let msg = e.to_string();
-                                (json!({ "error": msg.clone() }), false, Some(msg), summary)
-                            }
-                        }
-                    };
                 note_tool_result(
                     &name,
                     &result,
                     &mut saw_workspace_write,
                     &mut run_binary_ok_after_write,
+                    &mut inspect,
                 );
-                let duration_ms = t0.elapsed().as_millis() as u64;
                 if provider::is_host_local_tool(&name) {
                     emit_host_op(
                         &name,
                         &args_summary,
                         board_ok,
                         board_err.as_deref(),
-                        duration_ms,
+                        0,
                     )
                     .await;
                 }
-                ops += 1;
+                stats.ops = stats.ops.saturating_add(1);
                 {
                     let mut st = state.lock().await;
                     st.ops_started = st.ops_started.saturating_add(1);
                 }
                 let content = provider::truncate_tool_content(&result, 8_000);
                 let id = if call_id.is_empty() {
-                    format!("call_{ops}")
+                    format!("call_{}", stats.ops)
                 } else {
                     call_id
                 };
@@ -520,21 +592,24 @@ async fn model_turn_inner(
                 final_text = o
                     .message
                     .content
-                    .unwrap_or_else(|| format!("Completed {ops} tool call(s)."));
+                    .unwrap_or_else(|| format!("Completed {} tool call(s).", stats.ops));
             } else {
-                final_text = format!("Completed {ops} tool call(s).");
+                final_text = format!("Completed {} tool call(s).", stats.ops);
             }
         } else {
             return Err(anyhow!("cancelled"));
         }
     }
-    if close_loop_nudges > 0 {
+    if close_loop_nudges > 0 || stats.hot_path_nudges > 0 {
         tracing::info!(
             tools = turn_tools.len(),
             nudges = close_loop_nudges,
+            hot_path = stats.hot_path_nudges,
+            skipped_inspect = stats.skipped_redundant_inspects,
+            model_rounds = stats.model_rounds,
             gap_cleared =
                 provider::close_loop_gap(&turn_tools, run_binary_ok_after_write).is_none(),
-            "close-loop nudge finished"
+            "close-loop / hot-path finished"
         );
     }
 
@@ -560,7 +635,115 @@ async fn model_turn_inner(
         }
     }
 
-    Ok(ops)
+    Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_one_tool(
+    control: &str,
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    client: Option<&mut McpClient>,
+    call_id: String,
+    name: String,
+    args: Value,
+    inspect: &InspectFreshness,
+) -> Result<(String, String, Value, bool, Option<String>, String, bool)> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(anyhow!("cancelled"));
+    }
+
+    // Skip redundant launch/inspect when live context is already fresh.
+    if provider::is_inspect_tool(&name) && inspect.live && inspect.inspect_done {
+        let skip = match name.as_str() {
+            "launch" => {
+                let bin = args.get("binary").and_then(|v| v.as_str());
+                matches!(
+                    (&inspect.last_launch_binary, bin),
+                    (Some(prev), Some(b)) if prev == b
+                ) || (inspect.last_launch_binary.is_some() && bin.is_none())
+            }
+            "attach" => true,
+            "get_regs" | "maps" | "read_memory" | "runtime_info" => true,
+            _ => false,
+        };
+        if skip {
+            let summary = args
+                .as_object()
+                .map(|o| {
+                    o.keys()
+                        .take(4)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".into());
+            let result = json!({
+                "ok": true,
+                "skipped": true,
+                "reason": "inspect context fresh; reuse prior payload unless golden fails",
+                "tool": name,
+            });
+            return Ok((call_id, name, result, true, None, summary, true));
+        }
+    }
+
+    let t0 = std::time::Instant::now();
+    let (result, board_ok, board_err, args_summary) = if provider::is_host_local_tool(&name) {
+        let summary = host_local_args_summary(&name, &args);
+        match run_host_local_tool(state, &name, &args).await {
+            Ok(v) => {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+                (v, ok, None, summary)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                (
+                    json!({ "ok": false, "error": msg.clone() }),
+                    false,
+                    Some(msg),
+                    summary,
+                )
+            }
+        }
+    } else {
+        let summary = args
+            .as_object()
+            .map(|o| {
+                o.keys()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".into());
+        let call_result = if let Some(c) = client {
+            c.tool(&name, args).await
+        } else {
+            let (mut c, _) = mcp_handshake(control, cancel).await?;
+            c.tool(&name, args).await
+        };
+        match call_result {
+            Ok(v) => (v, true, None, summary),
+            Err(e) => {
+                let msg = e.to_string();
+                (json!({ "error": msg.clone() }), false, Some(msg), summary)
+            }
+        }
+    };
+    let _duration_ms = t0.elapsed().as_millis() as u64;
+    let _ = _duration_ms;
+    Ok((
+        call_id,
+        name,
+        result,
+        board_ok,
+        board_err,
+        args_summary,
+        false,
+    ))
 }
 
 fn host_local_args_summary(name: &str, args: &Value) -> String {
@@ -714,13 +897,17 @@ async fn post_json_loopback(url: &str, body: &Value) -> Result<()> {
 async fn finish_turn(
     state: &Arc<Mutex<HostState>>,
     cancel: &AtomicBool,
-    result: Result<u64>,
+    result: Result<TurnStats>,
     kind: &str,
 ) {
     let mut st = state.lock().await;
     match result {
-        Ok(ops) => {
+        Ok(stats) => {
             st.turns_completed = st.turns_completed.saturating_add(1);
+            st.last_model_rounds = stats.model_rounds;
+            st.last_tool_loop_iterations = stats.tool_loop_iterations;
+            st.skipped_redundant_inspects = stats.skipped_redundant_inspects;
+            st.hot_path_nudges = stats.hot_path_nudges;
             st.status = HostStatus::Idle;
             st.last_error = None;
             if kind == "stub" {
@@ -730,12 +917,20 @@ async fn finish_turn(
                             || last.text.starts_with("Running model"))
                     {
                         last.text = format!(
-                            "Stub turn complete ({ops} tool calls: reset/launch/get_regs/project/reset)."
+                            "Stub turn complete ({} tool calls: reset/launch/get_regs/project/reset).",
+                            stats.ops
                         );
                     }
                 }
             }
-            tracing::info!(ops, kind, "turn complete");
+            tracing::info!(
+                ops = stats.ops,
+                model_rounds = stats.model_rounds,
+                hot_path = stats.hot_path_nudges,
+                skipped_inspect = stats.skipped_redundant_inspects,
+                kind,
+                "turn complete"
+            );
         }
         Err(e) => {
             if cancel.load(Ordering::SeqCst) {
