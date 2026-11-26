@@ -12,7 +12,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: petard-control:phase3
+    image: petard-control:phase4
     container_name: petard-control
     ports:
       - "7400:7400"

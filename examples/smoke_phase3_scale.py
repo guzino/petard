@@ -96,7 +96,7 @@ def main() -> int:
         assert threads["pid"] == pid1
         assert len(threads["threads"]) >= 1
         ir = c.tool("snapshot_ir")
-        assert ir.get("phase") == 3, ir.get("phase")
+        assert ir.get("phase") >= 3, ir.get("phase")
         assert ir.get("sandbox_backend"), ir
         assert any(k.startswith("thread:") for k in ir["nodes"]), ir["nodes"].keys()
 

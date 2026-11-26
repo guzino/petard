@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Phase 3 structured IR: semantic graph, incremental deltas, evidence.
+//! Phase 4 structured IR: semantic graph, deltas, evidence, runtime hints.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -157,7 +157,7 @@ impl IrGraph {
     pub fn new() -> Self {
         Self {
             version: 0,
-            phase: 3,
+            phase: 4,
             updated_at_unix_ms: now_ms(),
             active_process_id: None,
             sandbox_backend: "docker".into(),
@@ -420,26 +420,30 @@ impl IrGraph {
 
     pub fn sync_breakpoints(
         &mut self,
-        bps: impl Iterator<Item = (u64, u64, bool, u64)>,
+        bps: impl Iterator<Item = (u64, u64, bool, u64, String, Option<u8>)>,
         process_id: Option<&str>,
     ) {
         // Incremental: drop only stale breakpoint nodes, upsert current set.
         let mut keep = BTreeMap::<String, ()>::new();
         let entries: Vec<_> = bps.collect();
-        for (id, addr, enabled, hit_count) in &entries {
+        for (id, addr, enabled, hit_count, kind, hw_slot) in &entries {
             let key = format!("0x{addr:x}");
             let node_id = Self::stable_id(NodeKind::Breakpoint, &key);
             keep.insert(node_id.clone(), ());
             let mut props = BTreeMap::new();
-            props.insert("runtime_id".into(), json!(id));
-            props.insert("addr".into(), json!(addr));
+            props.insert("runtime_id".into(), json!(*id));
+            props.insert("addr".into(), json!(*addr));
             props.insert("addr_hex".into(), json!(format!("0x{addr:x}")));
-            props.insert("enabled".into(), json!(enabled));
-            props.insert("hit_count".into(), json!(hit_count));
+            props.insert("enabled".into(), json!(*enabled));
+            props.insert("hit_count".into(), json!(*hit_count));
+            props.insert("kind".into(), json!(kind));
+            if let Some(slot) = hw_slot {
+                props.insert("hw_slot".into(), json!(*slot));
+            }
             self.upsert_node_silent(
                 NodeKind::Breakpoint,
                 &key,
-                format!("bp@0x{addr:x}"),
+                format!("bp@{kind}@0x{addr:x}"),
                 props,
                 Provenance::agent("set_breakpoint"),
             );
@@ -597,6 +601,51 @@ impl IrGraph {
         }
         self.touch();
         self.record_change(IrChangeOp::Meta, "sync_threads", Some("thread"));
+    }
+
+    pub fn note_runtime_hints(
+        &mut self,
+        process_id: &str,
+        hints: &[String],
+        jit_region_count: usize,
+    ) {
+        if let Some(node) = self.nodes.get_mut(process_id) {
+            node.props.insert("runtime_hints".into(), json!(hints));
+            node.props
+                .insert("jit_like_regions".into(), json!(jit_region_count));
+            node.provenance.touch();
+        }
+        self.touch();
+        self.record_change(IrChangeOp::Meta, "runtime_hints", Some("process"));
+    }
+
+    /// Tag executable anon maps as JIT-like MemoryRegion nodes (props.jit_like=true).
+    pub fn tag_jit_regions(&mut self, process_id: &str, regions: &[(u64, u64, &str, &str)]) {
+        for (start, end, perms, path) in regions {
+            let key = format!("jit:0x{start:x}-0x{end:x}");
+            let mut props = BTreeMap::new();
+            props.insert("start".into(), json!(start));
+            props.insert("end".into(), json!(end));
+            props.insert("perms".into(), json!(perms));
+            props.insert("path".into(), json!(path));
+            props.insert("jit_like".into(), json!(true));
+            let node_id = self.upsert_node_silent(
+                NodeKind::MemoryRegion,
+                &key,
+                format!("jit@0x{start:x}"),
+                props,
+                Provenance::system("runtime_info"),
+            );
+            self.upsert_edge_silent(
+                EdgeKind::Contains,
+                process_id,
+                &node_id,
+                BTreeMap::new(),
+                Provenance::system("runtime_info"),
+            );
+        }
+        self.touch();
+        self.record_change(IrChangeOp::Meta, "tag_jit_regions", Some("memory_region"));
     }
 
     pub fn record_test(

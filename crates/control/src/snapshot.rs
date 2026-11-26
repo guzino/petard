@@ -169,7 +169,7 @@ impl SnapshotStore {
                 node.provenance.touch();
             }
         }
-        ir.phase = 3;
+        ir.phase = 4;
         ir.touch();
 
         let mut props = BTreeMap::new();
