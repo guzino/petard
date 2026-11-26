@@ -1,7 +1,7 @@
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
 #
-# One-command Phase 0 sandbox:
+# One-command Phase 2 sandbox:
 #   docker compose up --build
 #
 # MCP TCP: localhost:7400 (newline-delimited JSON-RPC / MCP tools)
@@ -11,7 +11,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: petard-control:phase0
+    image: petard-control:phase2
     container_name: petard-control
     ports:
       - "7400:7400"

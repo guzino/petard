@@ -73,7 +73,7 @@ def main() -> int:
         c.tool("read_memory", {"addr": rip, "len": 8})
 
         snap = c.tool("snapshot_ir")
-        assert snap.get("phase") == 1, snap
+        assert snap.get("phase") >= 1, snap
         assert snap.get("active_process_id") == f"process:{pid1}", snap.get("active_process_id")
         nodes = snap.get("nodes") or {}
         edges = snap.get("edges") or {}

@@ -337,6 +337,11 @@ impl DebugSession {
         serde_json::to_value(&self.ir).unwrap_or_else(|_| serde_json::json!({}))
     }
 
+    /// True when a live debuggee pid is held (may still be gone; prefer detach/reset).
+    pub fn has_live_target(&self) -> bool {
+        self.pid.is_some()
+    }
+
     fn ensure_slot_for_new_target(&mut self) -> Result<()> {
         if let Some(pid) = self.pid {
             if process_alive(pid) {

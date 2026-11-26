@@ -1,4 +1,4 @@
-# MCP tool schemas (Phase 0)
+# MCP tool schemas (Phase 2)
 
 Authoritative runtime schemas come from `tools/list` on the control process. This page mirrors them for humans.
 
@@ -22,7 +22,7 @@ Returns `{ "pid": number, "maps": [MapEntry] }`.
 
 Empty arguments. `continue` / `step` / `step_over` return `{ "stop_reason": { ... } }`.
 
-After a soft-BP hit, `continue` single-steps past the restored instruction before re-planting `int3`.
+After a soft-BP hit, `continue` single-steps past the restored instruction before re-planting `int3` (write as hex `0xCC` in prose, never the raw byte).
 
 ## detach / reset
 
@@ -46,9 +46,9 @@ Returns `{ "addr", "len", "data_hex" }`.
 
 ## get_regs / set_regs
 
-`get_regs` → `{ "regs": { "rip": ..., "rsp": ..., ... } }`
+`get_regs` -> `{ "regs": { "rip": ..., "rsp": ..., ... } }`
 
-`set_regs` → `{ "regs": { "rip": 123 } }` (partial update allowed)
+`set_regs` -> `{ "regs": { "rip": 123 } }` (partial update allowed)
 
 ## set_breakpoint / remove_breakpoint
 
@@ -64,6 +64,36 @@ Returns `{ "addr", "len", "data_hex" }`.
 
 Empty arguments.
 
-`snapshot_ir` returns the Phase 1 graph: `nodes` / `edges` keyed by stable IDs (`breakpoint:0x...`, `process:{pid}`, ...), each with provenance.
+`snapshot_ir` returns the Phase 2 graph: `nodes` / `edges` keyed by stable IDs, each with provenance. `phase` is `2`.
 
-`project` writes `review/ir.json`, `DIFF.patch` (IR unified diff), `PROVENANCE.md`, and a secondary workspace snapshot.
+`project` writes `review/dashboard.html` (diffs + evidence), `ir.json`, `DIFF.patch`, `EVIDENCE.md`, `PROVENANCE.md`, and a workspace snapshot.
+
+## apply_constraint
+
+Human feedback into the IR.
+
+```json
+{
+  "key": "no-x-writes",
+  "kind": "contract",
+  "text": "do not write_memory into executable pages",
+  "target": "process:123",
+  "expression": "forbid write_memory where region.perms contains x"
+}
+```
+
+- `kind`: `contract` (hard rule) or `intent` (guidance). Default `contract`.
+- Creates `contract:{key}` or `intent:{key}` with author `human`.
+- Adds a `constrained_by` edge from `target` (or active process) to the constraint node.
+
+## snapshot_sandbox / list_snapshots / restore_snapshot
+
+```json
+{ "id": "before-patch", "note": "optional note" }
+```
+
+`snapshot_sandbox` writes `review/snapshots/{id}/meta.json`, `ir.json`, and a `workspace/` copy. It also inserts a `Snapshot` evidence node. It does **not** capture a live ptrace memory image.
+
+`list_snapshots` returns saved metas.
+
+`restore_snapshot` replaces the in-memory IR from a snapshot. Requires no live target (`detach` / `reset` first). Restored Process nodes are marked non-live; call `launch` / `attach` for a new debuggee.

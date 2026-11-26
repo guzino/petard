@@ -1,10 +1,14 @@
 # petard
 
-**Agent-native IDE — Phase 1 structured IR.**
+**Agent-native IDE — Phase 2 human review surface.**
 
-An AI agent gets primary control of a live process (launch, ptrace stop/step, memory, registers, breakpoints) inside a Docker sandbox. The control process keeps a typed semantic graph (stable IDs + provenance). Humans review cleaner IR diffs in `review/`.
+An AI agent gets primary control of a live process (launch, ptrace stop/step, memory, registers, breakpoints) inside a Docker sandbox. The control process keeps a typed semantic graph (stable IDs + provenance). Humans review diffs and evidence in `review/dashboard.html`, feed constraints back via `apply_constraint`, and capture sandbox IR+workspace snapshots.
 
-Phase 1 populates **runtime** nodes (Process, Module, Breakpoint, MemoryRegion, Patch/AddressRange) plus edges. Structural code nodes (Function, Type, Variable, BasicBlock) are declared for the schema but not ingested yet (ELF/DWARF follow-up).
+Phase 2 adds:
+
+- Review dashboard (IR diff | evidence side-by-side)
+- `apply_constraint` into Contract / IntentNote nodes
+- Sandbox snapshots under `review/snapshots/` (IR restore; no live ptrace revive)
 
 Product name: **petard**. Private repo: `guzino/petard`.
 
@@ -24,7 +28,13 @@ Leave that running, then in another shell:
 python examples/agent_loop.py
 ```
 
-Open `review/STATUS.md` for the human projection.
+Open `review/dashboard.html` for the human projection (or `review/STATUS.md`).
+
+Phase 2 smoke:
+
+```bash
+python examples/smoke_phase2_human.py
+```
 
 ---
 
@@ -48,7 +58,7 @@ After `initialize` + `tools/list`:
 ```
 
 ```json
-{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_regs","arguments":{}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"apply_constraint","arguments":{"key":"no-x-writes","kind":"contract","text":"do not write_memory into executable pages"}}}
 ```
 
 ```json
@@ -61,8 +71,6 @@ Handy one-liner with the example client:
 python examples/agent_loop.py --host 127.0.0.1 --port 7400
 ```
 
-Cursor / Claude Desktop can wrap the same TCP endpoint with a small stdio bridge later; Phase 0 ships the TCP server + Python loop.
-
 ---
 
 ## Tool surface
@@ -71,16 +79,18 @@ Cursor / Claude Desktop can wrap the same TCP endpoint with a small stdio bridge
 |------|---------|
 | `launch` | fork+ptrace+exec a binary |
 | `attach` | ptrace attach to a pid |
-| `stop` / `continue` / `step` / `step_over` | execution control (`step_over` is naive single-step in Phase 0; `continue` steps past soft-BP hits before re-arm) |
+| `stop` / `continue` / `step` / `step_over` | execution control (`continue` steps past soft-BP hits before re-arm) |
 | `detach` / `reset` | clear session (detach or SIGKILL) so `launch` works again |
 | `read_memory` / `write_memory` | memory via `process_vm_*` / ptrace |
-| `get_regs` / `set_regs` | x86_64 GPRs (Phase 0 is **x86_64-only**) |
-| `set_breakpoint` / `remove_breakpoint` | software `int3` breakpoints (x86_64) |
+| `get_regs` / `set_regs` | x86_64 GPRs (x86_64-only) |
+| `set_breakpoint` / `remove_breakpoint` | software `int3` breakpoints (x86_64; write `0xCC` in prose) |
 | `maps` | `/proc/pid/maps` |
-| `snapshot_ir` | Phase 1 semantic graph JSON (stable node/edge IDs) |
-| `project` | canonical `ir.json` + IR-focused `DIFF.patch` + provenance into `review/` |
+| `snapshot_ir` | semantic graph JSON (stable node/edge IDs) |
+| `project` | `dashboard.html` + IR diff + evidence into `review/` |
+| `apply_constraint` | human Contract/Intent into IR |
+| `snapshot_sandbox` / `list_snapshots` / `restore_snapshot` | IR+workspace snapshots (no live process restore) |
 
-Schemas are also returned by MCP `tools/list`.
+Schemas are also returned by MCP `tools/list`. See [docs/tools.md](docs/tools.md).
 
 ---
 
@@ -88,12 +98,12 @@ Schemas are also returned by MCP `tools/list`.
 
 ```text
 petard/
-  crates/control/     Rust control process (ptrace + MCP)
+  crates/control/     Rust control process (ptrace + MCP + IR + snapshots)
   targets/hello/      hello-world C target
-  examples/           tiny agent loop
+  examples/           agent loop + smoke scripts
   seccomp/ptrace.json seccomp profile allowing ptrace
   workspace/          mounted at /workspace
-  review/             human projection output
+  review/             human projection + dashboard + snapshots
   docker-compose.yml
   Dockerfile
 ```
@@ -102,15 +112,15 @@ petard/
 
 ## Windows notes (Docker Desktop on MAS-1)
 
-Phase 0 is **Linux-in-container** and **x86_64-only** (regs + `int3` soft-BPs). The control process uses `ptrace` and `/proc`; it does not run natively on Windows.
+Phase 2 is still **Linux-in-container** and **x86_64-only**. The control process uses `ptrace` and `/proc`; it does not run natively on Windows.
 
 MCP listens on `0.0.0.0:7400` inside the sandbox and is **unauthenticated** — any local client that can reach the published port gets full process control inside the container.
 
 | Works on Windows host | Needs Linux container (Docker Desktop) |
 |-----------------------|----------------------------------------|
 | `docker compose up --build` | Actual ptrace / `/proc` debugging |
-| Edit repo, open `review/` | User namespaces (limited/absent on Docker Desktop) |
-| `python examples/agent_loop.py` against published `7400` | Full seccomp + userns hardening as on Linux Engine |
+| Edit repo, open `review/dashboard.html` | User namespaces (limited/absent on Docker Desktop) |
+| `python examples/*.py` against published `7400` | Full seccomp + userns hardening as on Linux Engine |
 
 **Docker Desktop specifics**
 
@@ -120,14 +130,14 @@ MCP listens on `0.0.0.0:7400` inside the sandbox and is **unauthenticated** — 
 - If the custom seccomp profile fails to load on Desktop, temporarily set `security_opt: ["seccomp=unconfined"]` for local bring-up, then restore `seccomp/ptrace.json`.
 - `SYS_PTRACE` is added explicitly; without it, attach/launch under Yama-like restrictions can fail.
 
-**Native Windows build of `petard-control` is out of scope for Phase 0.** Build and run inside the image.
+**Native Windows build of `petard-control` is out of scope.** Build and run inside the image.
 
 ---
 
 ## Success check
 
 1. `docker compose up --build` stays healthy and logs `petard MCP listening`.
-2. `python examples/agent_loop.py` launches hello, reads regs/memory, writes `review/`.
+2. `python examples/smoke_phase2_human.py` applies a constraint, snapshots, restores IR, writes `review/dashboard.html`.
 3. Host remains outside the ptrace boundary; only the published MCP port and bind mounts cross it.
 
 ---

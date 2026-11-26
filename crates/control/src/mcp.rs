@@ -5,7 +5,8 @@
 
 use crate::debug::DebugSession;
 use crate::project::Projector;
-use anyhow::{Context, Result};
+use crate::snapshot::SnapshotStore;
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -21,12 +22,14 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct AppState {
     pub session: DebugSession,
     pub projector: Projector,
+    pub snapshots: SnapshotStore,
 }
 
 impl AppState {
     pub fn new(workspace: PathBuf, review: PathBuf) -> Self {
         Self {
             session: DebugSession::new(),
+            snapshots: SnapshotStore::new(review.clone(), workspace.clone()),
             projector: Projector::new(workspace, review),
         }
     }
@@ -153,13 +156,55 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "snapshot_ir",
-            "description": "Return the current naive IR graph JSON.",
+            "description": "Return the current IR graph JSON.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "project",
-            "description": "Naive projection: dump IR + workspace snapshot into review/.",
+            "description": "Project IR + diffs + evidence into review/, including dashboard.html.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "apply_constraint",
+            "description": "Apply a human constraint into the IR as a Contract or IntentNote with a ConstrainedBy edge.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "Stable constraint key (becomes node id suffix)" },
+                    "kind": { "type": "string", "enum": ["contract", "intent"], "default": "contract" },
+                    "text": { "type": "string", "description": "Human-readable constraint text" },
+                    "target": { "type": "string", "description": "Optional node id to constrain; defaults to active process" },
+                    "expression": { "type": "string", "description": "Optional machine-oriented expression" }
+                },
+                "required": ["key", "text"]
+            }
+        },
+        {
+            "name": "snapshot_sandbox",
+            "description": "Save IR + workspace under review/snapshots/{id}. Does not capture a live ptrace image.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Optional snapshot id (ascii, -/_)" },
+                    "note": { "type": "string", "default": "" }
+                }
+            }
+        },
+        {
+            "name": "list_snapshots",
+            "description": "List sandbox snapshots under review/snapshots/.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "restore_snapshot",
+            "description": "Restore IR from a sandbox snapshot. Requires no live target. Does not reattach a process.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" }
+                },
+                "required": ["id"]
+            }
         }
     ])
 }
@@ -374,6 +419,55 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
             }
             "snapshot_ir" => Ok(app.session.snapshot_ir()),
             "project" => app.projector.project(&app.session.ir),
+            "apply_constraint" => {
+                let key = args
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("key required"))?;
+                let text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("text required"))?;
+                let kind = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("contract");
+                let target = args.get("target").and_then(|v| v.as_str());
+                let expression = args.get("expression").and_then(|v| v.as_str());
+                let (node_id, edge_id) = app
+                    .session
+                    .ir
+                    .apply_constraint(key, kind, text, target, expression)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                Ok(json!({
+                    "ok": true,
+                    "node_id": node_id,
+                    "edge_id": edge_id,
+                    "ir_version": app.session.ir.version,
+                }))
+            }
+            "snapshot_sandbox" => {
+                let id = args.get("id").and_then(|v| v.as_str());
+                let note = args.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                let AppState {
+                    session, snapshots, ..
+                } = &mut *app;
+                snapshots.create(&mut session.ir, id, note)
+            }
+            "list_snapshots" => app.snapshots.list(),
+            "restore_snapshot" => {
+                if app.session.has_live_target() {
+                    bail!("live target attached; call detach or reset before restore_snapshot");
+                }
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("id required"))?;
+                let AppState {
+                    session, snapshots, ..
+                } = &mut *app;
+                snapshots.restore(&mut session.ir, id)
+            }
             other => Err(anyhow::anyhow!("unknown tool: {other}")),
         }
     })

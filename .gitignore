@@ -41,6 +41,9 @@ review/PROVENANCE.md
 review/DIFF.patch
 review/DIFF.ir.patch
 review/DIFF.workspace.patch
+review/EVIDENCE.md
+review/dashboard.html
+review/snapshots/
 
 # Secrets / env
 .env

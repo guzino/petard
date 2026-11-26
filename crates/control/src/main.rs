@@ -1,12 +1,13 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! petard control process — Phase 1 MCP + ptrace + structured IR.
+//! petard control process — Phase 2 MCP + ptrace + IR + human review surface.
 
 mod debug;
 mod ir;
 mod mcp;
 mod project;
+mod snapshot;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
@@ -22,7 +23,7 @@ enum Transport {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "petard-control", about = "petard Phase 1 control process (MCP + ptrace + IR)")]
+#[command(name = "petard-control", about = "petard Phase 2 control process (MCP + ptrace + IR + review)")]
 struct Cli {
     /// MCP transport
     #[arg(long, value_enum, default_value_t = Transport::Tcp)]
