@@ -28,6 +28,7 @@ pub enum NodeKind {
     Trace,
     Snapshot,
     Contract,
+    #[serde(rename = "intent")]
     IntentNote,
 }
 
@@ -78,6 +79,17 @@ impl Provenance {
         }
     }
 
+    pub fn human(source: &str) -> Self {
+        let now = now_ms();
+        Self {
+            author: "human".into(),
+            tool: "petard-control".into(),
+            source: source.into(),
+            created_at_unix_ms: now,
+            updated_at_unix_ms: now,
+        }
+    }
+
     pub fn touch(&mut self) {
         self.updated_at_unix_ms = now_ms();
     }
@@ -118,7 +130,7 @@ impl IrGraph {
     pub fn new() -> Self {
         Self {
             version: 0,
-            phase: 1,
+            phase: 2,
             updated_at_unix_ms: now_ms(),
             active_process_id: None,
             nodes: BTreeMap::new(),
@@ -421,6 +433,103 @@ impl IrGraph {
     /// Live Process only. Historical Process nodes are never returned here.
     pub fn process_node_id(&self) -> Option<NodeId> {
         self.active_process_id.clone()
+    }
+
+    /// Human constraint into the graph: Contract or IntentNote + ConstrainedBy.
+    ///
+    /// `kind` is `contract` (hard rule) or `intent` (guidance). Optional `target`
+    /// is a node id to constrain; defaults to active process when live.
+    pub fn apply_constraint(
+        &mut self,
+        key: &str,
+        kind: &str,
+        text: &str,
+        target: Option<&str>,
+        expression: Option<&str>,
+    ) -> Result<(NodeId, Option<String>), String> {
+        let key = key.trim();
+        let text = text.trim();
+        if key.is_empty() {
+            return Err("constraint key required".into());
+        }
+        if text.is_empty() {
+            return Err("constraint text required".into());
+        }
+        let node_kind = match kind {
+            "contract" => NodeKind::Contract,
+            "intent" => NodeKind::IntentNote,
+            other => {
+                return Err(format!(
+                    "kind must be contract or intent, got {other}"
+                ))
+            }
+        };
+        let target_id = match target {
+            Some(t) if !t.is_empty() => {
+                if !self.nodes.contains_key(t) {
+                    return Err(format!("target node not found: {t}"));
+                }
+                Some(t.to_string())
+            }
+            _ => self.active_process_id.clone(),
+        };
+
+        let mut props = BTreeMap::new();
+        props.insert("text".into(), json!(text));
+        props.insert("kind".into(), json!(kind));
+        if let Some(expr) = expression.map(str::trim).filter(|s| !s.is_empty()) {
+            props.insert("expression".into(), json!(expr));
+        }
+        if let Some(ref t) = target_id {
+            props.insert("target".into(), json!(t));
+        }
+
+        let node_id = self.upsert_node(
+            node_kind,
+            key,
+            format!("{kind}:{key}"),
+            props,
+            Provenance::human("apply_constraint"),
+        );
+
+        let edge_id = if let Some(ref t) = target_id {
+            Some(self.upsert_edge(
+                EdgeKind::ConstrainedBy,
+                t,
+                &node_id,
+                BTreeMap::new(),
+                Provenance::human("apply_constraint"),
+            ))
+        } else {
+            None
+        };
+        Ok((node_id, edge_id))
+    }
+
+    pub fn constraint_nodes(&self) -> Vec<&Node> {
+        self.nodes
+            .values()
+            .filter(|n| matches!(n.kind, NodeKind::Contract | NodeKind::IntentNote))
+            .collect()
+    }
+
+    pub fn evidence_nodes(&self) -> Vec<&Node> {
+        self.nodes
+            .values()
+            .filter(|n| {
+                matches!(
+                    n.kind,
+                    NodeKind::Test
+                        | NodeKind::Trace
+                        | NodeKind::Snapshot
+                        | NodeKind::Contract
+                        | NodeKind::IntentNote
+                        | NodeKind::Patch
+                        | NodeKind::AddressRange
+                        | NodeKind::Breakpoint
+                )
+            })
+            .collect()
     }
 
     pub fn counts_by_kind(&self) -> BTreeMap<String, usize> {

@@ -1,6 +1,6 @@
 # Contributing
 
-Product: **petard** (agent-native IDE). Phase 0 is the sandbox + control process + MCP loop.
+Product: **petard** (agent-native IDE). Current phase: human review surface (dashboard, constraints, snapshots).
 
 ## Before you open a PR
 
@@ -11,7 +11,8 @@ Product: **petard** (agent-native IDE). Phase 0 is the sandbox + control process
 ```text
 docker compose up --build
 python examples/smoke_review_fixes.py
-python examples/agent_loop.py
+python examples/smoke_phase1_ir.py
+python examples/smoke_phase2_human.py
 ```
 
 ## Commit and PR text
