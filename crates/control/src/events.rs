@@ -1,0 +1,208 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Live agent surface event bus (op lifecycle for the operations board).
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
+
+const RECENT_CAP: usize = 64;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpStarted {
+    pub op_id: String,
+    pub tool: String,
+    pub args_summary: String,
+    pub target_pid: Option<i32>,
+    pub press: Option<&'static str>,
+    pub t0_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpEnded {
+    pub op_id: String,
+    pub tool: String,
+    pub status: String,
+    pub duration_ms: u64,
+    pub press: Option<&'static str>,
+    pub stop_reason: Option<Value>,
+    pub error: Option<String>,
+    pub t1_unix_ms: u64,
+}
+
+#[derive(Clone)]
+pub struct EventBus {
+    tx: broadcast::Sender<String>,
+    recent: ArcRecent,
+    next_id: std::sync::Arc<AtomicU64>,
+}
+
+type ArcRecent = std::sync::Arc<Mutex<VecDeque<Value>>>;
+
+impl EventBus {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(256);
+        Self {
+            tx,
+            recent: std::sync::Arc::new(Mutex::new(VecDeque::new())),
+            next_id: std::sync::Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+        self.tx.subscribe()
+    }
+
+    pub fn next_op_id(&self) -> String {
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!("op-{n:04}")
+    }
+
+    pub fn recent_snapshot(&self) -> Value {
+        let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        json!({
+            "type": "snapshot",
+            "events": recent.iter().cloned().collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn emit_started(&self, started: OpStarted) {
+        let v = json!({
+            "type": "op_started",
+            "op_id": started.op_id,
+            "tool": started.tool,
+            "args_summary": started.args_summary,
+            "target_pid": started.target_pid,
+            "press": started.press,
+            "t0_unix_ms": started.t0_unix_ms,
+        });
+        self.push_and_broadcast(v);
+    }
+
+    pub fn emit_ended(&self, ended: OpEnded) {
+        let v = json!({
+            "type": "op_ended",
+            "op_id": ended.op_id,
+            "tool": ended.tool,
+            "status": ended.status,
+            "duration_ms": ended.duration_ms,
+            "press": ended.press,
+            "stop_reason": ended.stop_reason,
+            "error": ended.error,
+            "t1_unix_ms": ended.t1_unix_ms,
+        });
+        self.push_and_broadcast(v);
+    }
+
+    fn push_and_broadcast(&self, v: Value) {
+        if let Ok(mut recent) = self.recent.lock() {
+            recent.push_back(v.clone());
+            while recent.len() > RECENT_CAP {
+                recent.pop_front();
+            }
+        }
+        let line = v.to_string();
+        let _ = self.tx.send(line);
+    }
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Pressed / released language for the operations board.
+pub fn press_on_start(tool: &str) -> Option<&'static str> {
+    match tool {
+        "set_breakpoint" | "stop" | "attach" | "launch" | "write_memory" | "step"
+        | "step_over" => Some("pressed"),
+        "remove_breakpoint" | "continue" | "detach" | "reset" => Some("released"),
+        _ => None,
+    }
+}
+
+pub fn press_on_end(tool: &str, ok: bool) -> Option<&'static str> {
+    if !ok {
+        return None;
+    }
+    match tool {
+        "write_memory" | "step" | "step_over" | "evaluate" | "continue" => Some("released"),
+        "set_breakpoint" | "stop" | "attach" | "launch" => Some("pressed"),
+        "remove_breakpoint" | "detach" | "reset" => Some("released"),
+        _ => None,
+    }
+}
+
+pub fn summarize_args(tool: &str, args: &Value) -> String {
+    let obj = args.as_object();
+    match tool {
+        "launch" => format!(
+            "binary={}",
+            args.get("binary").and_then(|v| v.as_str()).unwrap_or("?")
+        ),
+        "attach" | "select_target" => format!(
+            "pid={}",
+            args.get("pid").and_then(|v| v.as_i64()).unwrap_or(-1)
+        ),
+        "set_breakpoint" => format!(
+            "addr=0x{:x} kind={}",
+            args.get("addr").and_then(|v| v.as_u64()).unwrap_or(0),
+            args.get("kind").and_then(|v| v.as_str()).unwrap_or("software")
+        ),
+        "remove_breakpoint" => format!(
+            "id={}",
+            args.get("id").and_then(|v| v.as_u64()).unwrap_or(0)
+        ),
+        "read_memory" | "write_memory" => format!(
+            "addr=0x{:x}",
+            args.get("addr").and_then(|v| v.as_u64()).unwrap_or(0)
+        ),
+        "evaluate" => truncate(
+            args.get("expr").and_then(|v| v.as_str()).unwrap_or(""),
+            48,
+        ),
+        "apply_constraint" | "record_test" | "record_trace" => truncate(
+            args.get("key")
+                .or_else(|| args.get("text"))
+                .or_else(|| args.get("summary"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            48,
+        ),
+        _ => {
+            if let Some(o) = obj {
+                if o.is_empty() {
+                    "-".into()
+                } else {
+                    truncate(&format!("{o:?}"), 64)
+                }
+            } else {
+                "-".into()
+            }
+        }
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let s = s.replace(['\n', '\r', '\t'], " ");
+    if s.chars().count() <= max {
+        s
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
+}

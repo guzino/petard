@@ -1,14 +1,16 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! petard control process — Phase 4 MCP + ptrace + IR + language/runtime depth.
+//! petard control process — MCP + ptrace + IR + live agent surface.
 
 mod debug;
 mod eval;
+mod events;
 mod ir;
 mod mcp;
 mod project;
 mod snapshot;
+mod surface;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
@@ -41,7 +43,10 @@ impl SandboxBackend {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "petard-control", about = "petard Phase 4 control process (MCP + ptrace + IR + runtime)")]
+#[command(
+    name = "petard-control",
+    about = "petard control process (MCP + ptrace + IR + live surface)"
+)]
 struct Cli {
     /// MCP transport
     #[arg(long, value_enum, default_value_t = Transport::Tcp)]
@@ -50,6 +55,10 @@ struct Cli {
     /// TCP bind address (when --transport tcp)
     #[arg(long, default_value = "0.0.0.0:7400")]
     bind: String,
+
+    /// Live operations board HTTP + WebSocket bind
+    #[arg(long, default_value = "0.0.0.0:7410")]
+    surface_bind: String,
 
     /// Workspace directory mounted for agent/target files
     #[arg(long, default_value = "/workspace")]
@@ -85,13 +94,23 @@ async fn main() -> Result<()> {
 
     let mut app = AppState::new(cli.workspace.clone(), cli.review.clone());
     app.session.ir.set_sandbox_backend(&backend);
+    let bus = Arc::new(app.events.clone());
     let state = Arc::new(Mutex::new(app));
     tracing::info!(
         workspace = %cli.workspace.display(),
         review = %cli.review.display(),
         sandbox_backend = %backend,
+        surface = %cli.surface_bind,
         "petard-control starting"
     );
+
+    let surface_bind = cli.surface_bind.clone();
+    let surface_bus = Arc::clone(&bus);
+    tokio::spawn(async move {
+        if let Err(e) = surface::serve_surface(&surface_bind, surface_bus).await {
+            tracing::error!("surface server stopped: {e:#}");
+        }
+    });
 
     match cli.transport {
         Transport::Tcp => serve_tcp(&cli.bind, state).await?,
