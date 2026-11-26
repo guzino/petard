@@ -1,0 +1,49 @@
+# Copyright 2026 Guzino (https://github.com/guzino)
+# SPDX-License-Identifier: Apache-2.0
+#
+# One-command Phase 0 sandbox:
+#   docker compose up --build
+#
+# MCP TCP: localhost:7400 (newline-delimited JSON-RPC / MCP tools)
+
+services:
+  control:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: petard-control:phase0
+    container_name: petard-control
+    ports:
+      - "7400:7400"
+    volumes:
+      - ./workspace:/workspace
+      - ./review:/review
+      - ./targets/hello/hello.c:/workspace/hello.c:ro
+    environment:
+      RUST_LOG: petard_control=info
+    # Isolation defaults for Phase 0. ptrace requires SYS_PTRACE.
+    cap_drop:
+      - ALL
+    cap_add:
+      - SYS_PTRACE
+      - SETUID
+      - SETGID
+      - KILL
+    security_opt:
+      - seccomp=./seccomp/ptrace.json
+      - no-new-privileges:true
+    # Isolated compose network. Host still reaches MCP via published 7400.
+    # Outbound internet is not required for Phase 0; tighten further later.
+    networks:
+      - petard_net
+    # read_only rootfs with tmpfs for /tmp
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    # User namespaces: Docker Engine on Linux can enable userns-remap.
+    # Docker Desktop on Windows/macOS does not offer full userns; see README.
+    restart: unless-stopped
+
+networks:
+  petard_net:
+    driver: bridge

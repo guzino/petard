@@ -1,0 +1,12 @@
+.git
+target
+review/*
+!review/README.md
+!review/.gitkeep
+workspace/*
+!workspace/.gitkeep
+**/*.md
+!README.md
+examples
+.venv
+__pycache__
