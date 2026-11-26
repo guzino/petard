@@ -225,16 +225,19 @@ def _pair_advantage_ratio(out: dict[str, Any]) -> None:
         if wb is None:
             wb = b.get("wall_seconds")
         invasive = bool(a.get("write_memory")) or exp in INVASIVE_RATIO_EXPS
+        # P4 wall claim always pairs E6-E8 (and invasive E5/E7) when both arms have times.
+        wall_pair = invasive or exp in ("E6", "E7", "E8")
         fair_b = bool(b.get("fair_arm_b")) and bool(b.get("agent_kind")) and bool(
             b.get("model")
         )
         if (
             a.get("petard")
-            and invasive
+            and wall_pair
             and isinstance(wa, (int, float))
             and isinstance(wb, (int, float))
             and wa > 0
         ):
+            a_faster = float(wa) < float(wb)
             ratios[exp] = {
                 "advantage_ratio": round(float(wb) / float(wa), 3),
                 "arm_a_seconds": wa,
@@ -243,13 +246,19 @@ def _pair_advantage_ratio(out: dict[str, Any]) -> None:
                 "fair_arm_b": fair_b,
                 "arm_b_agent_kind": b.get("agent_kind"),
                 "arm_b_model": b.get("model"),
-                "wall_claim_ok": fair_b,
+                "a_faster_than_b": a_faster,
+                "wall_claim_ok": bool(fair_b and a_faster),
                 "note": (
                     "B/A time_to_golden (or wall); >1 means A faster; "
-                    "wall_claim_ok only when Arm B is fair file agent"
+                    "wall_claim_ok when fair Arm B and A time_to_golden < B"
                 ),
             }
     out["advantage_ratios"] = ratios
+    # P4 aggregate: E6-E8 all present ratios must have wall_claim_ok.
+    wall_exps = [ratios[e] for e in ("E6", "E7", "E8") if e in ratios]
+    out["wall_claim_ok"] = bool(wall_exps) and all(
+        bool(r.get("wall_claim_ok")) for r in wall_exps
+    )
 
 
 def _fair_arm_b_gate(out: dict[str, Any]) -> None:

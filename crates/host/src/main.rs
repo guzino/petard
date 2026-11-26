@@ -128,6 +128,8 @@ struct HostState {
     /// Last successful exec_build args (for host-local rebuild).
     last_build_args: Option<Value>,
     last_run_binary_path: Option<String>,
+    /// Last run_binary args (path + argv) so host-local verify matches seed/golden.
+    last_run_binary_args: Option<Value>,
     cancel: Arc<AtomicBool>,
     turn: Option<JoinHandle<()>>,
 }
@@ -163,6 +165,7 @@ impl HostState {
             debugger: DebuggerBrief::default(),
             last_build_args: None,
             last_run_binary_path: None,
+            last_run_binary_args: None,
             cancel: Arc::new(AtomicBool::new(false)),
             turn: None,
         }
@@ -900,6 +903,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                                 {
                                     st.last_run_binary_path = Some(path.to_string());
                                 }
+                                st.last_run_binary_args = Some(body_json.clone());
                                 st.push_board_op("run_binary", ok, 0);
                             }
                             (200, v)

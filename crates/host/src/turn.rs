@@ -306,6 +306,44 @@ async fn model_turn_inner(
                 .ok()
                 .and_then(|v| v.get("content")?.as_str().map(str::to_string))
         });
+        // Prefer first TU from last successful build; else common entry files.
+        let primary_rel: Option<String> = st
+            .last_build_args
+            .as_ref()
+            .and_then(|a| {
+                a.get("sources")
+                    .and_then(|s| s.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        a.get("source")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+            })
+            .or_else(|| {
+                for cand in [
+                    "kernel.c",
+                    "heisen.c",
+                    "sticky8.c",
+                    "bugsum.c",
+                    "main.c",
+                ] {
+                    if let Some(r) = root.as_ref() {
+                        if workspace_fs::read_file(r, cand).is_ok() {
+                            return Some(cand.to_string());
+                        }
+                    }
+                }
+                None
+            });
+        let primary_source_excerpt = primary_rel.as_ref().and_then(|rel| {
+            let r = root.as_ref()?;
+            workspace_fs::read_file(r, rel)
+                .ok()
+                .and_then(|v| v.get("content")?.as_str().map(str::to_string))
+        });
         let pack_input = provider::ContextPackInput {
             project_id: id,
             project_name: name.clone(),
@@ -313,6 +351,8 @@ async fn model_turn_inner(
             workspace_path: path.clone(),
             tree,
             task_excerpt,
+            primary_source_path: primary_rel,
+            primary_source_excerpt,
             debugger: provider::DebuggerBrief {
                 attached: st.debugger.attached,
                 pid: st.debugger.pid,
@@ -384,6 +424,10 @@ async fn model_turn_inner(
         let st = state.lock().await;
         st.last_run_binary_path.clone()
     };
+    let mut last_run_binary_args: Option<Value> = {
+        let st = state.lock().await;
+        st.last_run_binary_args.clone()
+    };
     let mut speculative: Option<SpeculativeRebuild> = None;
 
     // Helper: record host-local verify signal after each tool result.
@@ -449,13 +493,64 @@ async fn model_turn_inner(
 
     // Main rounds + optional host close-the-loop nudges with a few extra rounds.
     let mut round: u32 = 0;
+    let mut rounds_since_wm: u32 = 0;
+    let mut saw_write_memory = false;
+    let mut loop_closed = false;
     let max_total = cfg.max_rounds.saturating_add(8);
     while round < max_total {
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("cancelled"));
         }
+        if loop_closed
+            || provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write)
+        {
+            loop_closed = true;
+            if final_text.is_empty() {
+                final_text = "Host closed the fix loop (promote verified + project).".into();
+            }
+            break;
+        }
         // After the normal budget, only continue if we still have nudge budget used.
         if round >= cfg.max_rounds && close_loop_nudges == 0 && stats.hot_path_nudges == 0 {
+            break;
+        }
+        // P4: after live proof, cap further LLM rounds; host-local closes when promote landed.
+        if saw_write_memory && rounds_since_wm >= provider::POST_PROOF_MODEL_ROUND_CAP {
+            if let Some(action) = provider::host_local_mechanical_action(
+                &turn_tools,
+                run_binary_ok_after_write,
+                last_build_args.is_some(),
+                last_run_binary_path.is_some(),
+            ) {
+                let n = run_host_local_mechanical(
+                    control,
+                    state,
+                    cancel,
+                    Some(&mut client),
+                    &action,
+                    &mut turn_tools,
+                    &mut saw_workspace_write,
+                    &mut run_binary_ok_after_write,
+                    &mut last_build_args,
+                    &mut last_run_binary_path,
+                    &mut messages,
+                    &mut stats,
+                    &mut speculative,
+                    false,
+                )
+                .await?;
+                tracing::info!(ops = n, ?action, "host-local after post-proof round cap");
+            }
+            if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+                loop_closed = true;
+                final_text = "Host closed the fix loop after post-proof round cap.".into();
+                break;
+            }
+            // Leave main LLM loop; post-budget may still hot-path nudge for promote.
+            tracing::info!(
+                rounds_since_wm,
+                "post-proof model round cap; leaving main loop"
+            );
             break;
         }
         let use_fast = provider::mechanical_phase(&turn_tools) && cfg.uses_distinct_fast_model();
@@ -474,8 +569,12 @@ async fn model_turn_inner(
         if use_fast {
             stats.fast_model_rounds = stats.fast_model_rounds.saturating_add(1);
         }
+        if saw_write_memory {
+            rounds_since_wm = rounds_since_wm.saturating_add(1);
+        }
         stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
-        let outcome = provider::chat_completions(&active_cfg, &messages, &openai_tools).await?;
+        let outcome =
+            provider::chat_completions(&active_cfg, &messages, &openai_tools).await?;
         let tool_calls = provider::extract_tool_calls(&outcome.message);
 
         if tool_calls.is_empty() {
@@ -484,6 +583,40 @@ async fn model_turn_inner(
                 .content
                 .clone()
                 .unwrap_or_else(|| "(no assistant text)".into());
+            // Prefer host-local close before spending another idle LLM nudge round.
+            if let Some(action) = provider::host_local_mechanical_action(
+                &turn_tools,
+                run_binary_ok_after_write,
+                last_build_args.is_some(),
+                last_run_binary_path.is_some(),
+            ) {
+                let n = run_host_local_mechanical(
+                    control,
+                    state,
+                    cancel,
+                    Some(&mut client),
+                    &action,
+                    &mut turn_tools,
+                    &mut saw_workspace_write,
+                    &mut run_binary_ok_after_write,
+                    &mut last_build_args,
+                    &mut last_run_binary_path,
+                    &mut messages,
+                    &mut stats,
+                    &mut speculative,
+                    false,
+                )
+                .await?;
+                if n > 0 {
+                    tracing::info!(ops = n, ?action, "host-local on idle");
+                }
+                if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+                    loop_closed = true;
+                    final_text =
+                        "Host closed the fix loop (rebuild/golden/project).".into();
+                    break;
+                }
+            }
             // Prefer hot-path chain after live proof before generic close-loop.
             if !hot_path_fired {
                 if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
@@ -557,6 +690,13 @@ async fn model_turn_inner(
             }
             tracing::info!(tool = %name, skipped, "model tool call");
             turn_tools.push(name.clone());
+            if name == "write_memory" && !saw_write_memory {
+                saw_write_memory = true;
+                rounds_since_wm = 0;
+            }
+            if name == "run_binary" {
+                last_run_binary_args = Some(args_for_note.clone());
+            }
             note_tool_result(
                 &name,
                 &args_for_note,
@@ -612,6 +752,9 @@ async fn model_turn_inner(
                 if let Some(ref p) = last_run_binary_path {
                     st.last_run_binary_path = Some(p.clone());
                 }
+                if let Some(ref a) = last_run_binary_args {
+                    st.last_run_binary_args = Some(a.clone());
+                }
                 if name == "exec_build" {
                     st.last_build_ms = stats.last_build_ms;
                     st.last_build_cache = stats.last_build_cache.clone();
@@ -637,7 +780,7 @@ async fn model_turn_inner(
             messages.push(ChatMsg::tool_result(id, content));
         }
 
-        // P2 host-local: after live proof + promote, rebuild/golden/project without LLM.
+        // P2/P4 host-local: after live proof + promote, rebuild/golden/project without LLM.
         if let Some(action) = provider::host_local_mechanical_action(
             &turn_tools,
             run_binary_ok_after_write,
@@ -658,11 +801,24 @@ async fn model_turn_inner(
                 &mut messages,
                 &mut stats,
                 &mut speculative,
+                false,
             )
             .await?;
             if n > 0 {
                 tracing::info!(ops = n, ?action, "host-local mechanical policy");
             }
+            if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+                loop_closed = true;
+                final_text = "Host closed the fix loop (rebuild/golden/project).".into();
+                break;
+            }
+        }
+
+        // Model already closed the loop (promote + golden + project) — stop LLM rounds.
+        if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+            loop_closed = true;
+            final_text = "Fix loop already closed; skipping further model rounds.".into();
+            break;
         }
 
         // Mid-turn: launched and promoted with no live memory proof yet.
@@ -677,14 +833,13 @@ async fn model_turn_inner(
                     "Host check: you promoted after launch/attach without write_memory. \
                      If this is a wrong live value or trap, call write_memory NOW to prove \
                      golden under the debugger before further workspace_write. Then promote \
-                     source to match, verify run_binary, project."
+                     source to match; host will verify and project."
                         .to_string(),
                 ));
             }
         }
 
-        // Mid-turn hot-path: live proof done — chain promote+project without idle stop.
-        // Prefer host-local when possible; otherwise nudge (fast model on next round).
+        // Mid-turn hot-path: live proof done — ask for promote only; host closes the rest.
         if !hot_path_fired {
             if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
                 tracing::info!("host mid-turn hot-path nudge");
@@ -709,31 +864,45 @@ async fn model_turn_inner(
     }
 
     // After tool budget: try host-local mechanical once more, then close-loop / hot-path nudges.
-    if let Some(action) = provider::host_local_mechanical_action(
-        &turn_tools,
-        run_binary_ok_after_write,
-        last_build_args.is_some(),
-        last_run_binary_path.is_some(),
-    ) {
-        let _ = run_host_local_mechanical(
-            control,
-            state,
-            cancel,
-            Some(&mut client),
-            &action,
-            &mut turn_tools,
-            &mut saw_workspace_write,
-            &mut run_binary_ok_after_write,
-            &mut last_build_args,
-            &mut last_run_binary_path,
-            &mut messages,
-            &mut stats,
-            &mut speculative,
-        )
-        .await?;
+    if !loop_closed {
+        if let Some(action) = provider::host_local_mechanical_action(
+            &turn_tools,
+            run_binary_ok_after_write,
+            last_build_args.is_some(),
+            last_run_binary_path.is_some(),
+        ) {
+            let _ = run_host_local_mechanical(
+                control,
+                state,
+                cancel,
+                Some(&mut client),
+                &action,
+                &mut turn_tools,
+                &mut saw_workspace_write,
+                &mut run_binary_ok_after_write,
+                &mut last_build_args,
+                &mut last_run_binary_path,
+                &mut messages,
+                &mut stats,
+                &mut speculative,
+                false,
+            )
+            .await?;
+            if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+                loop_closed = true;
+                if final_text.is_empty() {
+                    final_text =
+                        "Host closed the fix loop (rebuild/golden/project).".into();
+                }
+            }
+        }
     }
 
-    while final_text.is_empty() && close_loop_nudges < 2 && !cancel.load(Ordering::SeqCst) {
+    while !loop_closed
+        && final_text.is_empty()
+        && close_loop_nudges < 2
+        && !cancel.load(Ordering::SeqCst)
+    {
         let nudge = if !hot_path_fired {
             provider::hot_path_after_live_proof(&turn_tools).or_else(|| {
                 provider::close_loop_gap(&turn_tools, run_binary_ok_after_write)
@@ -870,8 +1039,15 @@ async fn model_turn_inner(
                     &mut messages,
                     &mut stats,
                     &mut speculative,
+                    false,
                 )
                 .await?;
+                if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+                    loop_closed = true;
+                    final_text =
+                        "Host closed the fix loop (rebuild/golden/project).".into();
+                    break;
+                }
             }
         }
     }
@@ -881,9 +1057,12 @@ async fn model_turn_inner(
         prev.handle.abort();
     }
 
+    // P4: skip summary LLM round when the host already closed the fix loop.
     if final_text.is_empty() {
-        // Cap reached with only tool rounds — one last completion without tools for a summary.
-        if !cancel.load(Ordering::SeqCst) {
+        if loop_closed {
+            final_text = "Host closed the fix loop (rebuild/golden/project).".into();
+        } else if !cancel.load(Ordering::SeqCst) {
+            // Cap reached with only tool rounds — one last completion without tools.
             let summary_cfg = if provider::mechanical_phase(&turn_tools)
                 && cfg.uses_distinct_fast_model()
             {
@@ -1182,6 +1361,9 @@ async fn host_local_exec_one(
         if let Some(ref p) = *last_bin {
             st.last_run_binary_path = Some(p.clone());
         }
+        if name == "run_binary" {
+            st.last_run_binary_args = Some(args.clone());
+        }
     }
     stats.ops = stats.ops.saturating_add(1);
     stats.host_local_mechanical_ops = stats.host_local_mechanical_ops.saturating_add(1);
@@ -1192,6 +1374,14 @@ async fn host_local_exec_one(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn verify_run_args(state: &Arc<Mutex<HostState>>, last_bin: &Option<String>) -> Value {
+    let st = state.lock().await;
+    if let Some(args) = st.last_run_binary_args.clone() {
+        return args;
+    }
+    json!({ "path": last_bin.clone().unwrap_or_else(|| "a.out".into()) })
+}
+
 async fn run_host_local_mechanical(
     control: &str,
     state: &Arc<Mutex<HostState>>,
@@ -1206,6 +1396,7 @@ async fn run_host_local_mechanical(
     messages: &mut Vec<ChatMsg>,
     stats: &mut TurnStats,
     speculative: &mut Option<SpeculativeRebuild>,
+    inject_user_note: bool,
 ) -> Result<u32> {
     let mut did = 0u32;
 
@@ -1230,25 +1421,24 @@ async fn run_host_local_mechanical(
                                 .await;
                                 used_speculative = true;
                                 did += 1;
-                                if ok {
-                                    if let Some(path) = last_bin.clone() {
-                                        let _ = host_local_exec_one(
-                                            control,
-                                            state,
-                                            cancel,
-                                            client.as_deref_mut(),
-                                            "run_binary",
-                                            json!({ "path": path }),
-                                            turn_tools,
-                                            saw_ww,
-                                            rb_ok,
-                                            last_build,
-                                            last_bin,
-                                            stats,
-                                        )
-                                        .await?;
-                                        did += 1;
-                                    }
+                                if ok && last_bin.is_some() {
+                                    let run_args = verify_run_args(state, last_bin).await;
+                                    let _ = host_local_exec_one(
+                                        control,
+                                        state,
+                                        cancel,
+                                        client.as_deref_mut(),
+                                        "run_binary",
+                                        run_args,
+                                        turn_tools,
+                                        saw_ww,
+                                        rb_ok,
+                                        last_build,
+                                        last_bin,
+                                        stats,
+                                    )
+                                    .await?;
+                                    did += 1;
                                 }
                             }
                             Ok(Err(e)) => {
@@ -1279,25 +1469,24 @@ async fn run_host_local_mechanical(
                     )
                     .await?;
                     did += 1;
-                    if ok {
-                        if let Some(path) = last_bin.clone() {
-                            let _ = host_local_exec_one(
-                                control,
-                                state,
-                                cancel,
-                                client.as_deref_mut(),
-                                "run_binary",
-                                json!({ "path": path }),
-                                turn_tools,
-                                saw_ww,
-                                rb_ok,
-                                last_build,
-                                last_bin,
-                                stats,
-                            )
-                            .await?;
-                            did += 1;
-                        }
+                    if ok && last_bin.is_some() {
+                        let run_args = verify_run_args(state, last_bin).await;
+                        let _ = host_local_exec_one(
+                            control,
+                            state,
+                            cancel,
+                            client.as_deref_mut(),
+                            "run_binary",
+                            run_args,
+                            turn_tools,
+                            saw_ww,
+                            rb_ok,
+                            last_build,
+                            last_bin,
+                            stats,
+                        )
+                        .await?;
+                        did += 1;
                     }
                 }
             }
@@ -1324,14 +1513,15 @@ async fn run_host_local_mechanical(
             if let Some(prev) = speculative.take() {
                 prev.handle.abort();
             }
-            if let Some(path) = last_bin.clone() {
+            if last_bin.is_some() {
+                let run_args = verify_run_args(state, last_bin).await;
                 let _ = host_local_exec_one(
                     control,
                     state,
                     cancel,
                     client.as_deref_mut(),
                     "run_binary",
-                    json!({ "path": path }),
+                    run_args,
                     turn_tools,
                     saw_ww,
                     rb_ok,
@@ -1383,7 +1573,9 @@ async fn run_host_local_mechanical(
             did += 1;
         }
     }
-    if did > 0 {
+    // P4: when the caller will break the model loop, skip the note that invites
+    // another LLM round for a "short final reply".
+    if did > 0 && inject_user_note {
         messages.push(ChatMsg::user(format!(
             "Host-local policy ran {did} mechanical step(s) (rebuild/golden/project) without an LLM round. \
              Do not repeat them unless golden failed. Prefer a short final reply."
