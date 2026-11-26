@@ -1,8 +1,10 @@
 # petard
 
-**Agent-native IDE — Phase 0 foundation.**
+**Agent-native IDE — Phase 1 structured IR.**
 
-An AI agent gets primary control of a live process (launch, ptrace stop/step, memory, registers, breakpoints) inside a Docker sandbox. Humans stay accountable through a naive projection into `review/`.
+An AI agent gets primary control of a live process (launch, ptrace stop/step, memory, registers, breakpoints) inside a Docker sandbox. The control process keeps a typed semantic graph (stable IDs + provenance). Humans review cleaner IR diffs in `review/`.
+
+Phase 1 populates **runtime** nodes (Process, Module, Breakpoint, MemoryRegion, Patch/AddressRange) plus edges. Structural code nodes (Function, Type, Variable, BasicBlock) are declared for the schema but not ingested yet (ELF/DWARF follow-up).
 
 Product name: **petard**. Private repo: `guzino/petard`.
 
@@ -75,8 +77,8 @@ Cursor / Claude Desktop can wrap the same TCP endpoint with a small stdio bridge
 | `get_regs` / `set_regs` | x86_64 GPRs (Phase 0 is **x86_64-only**) |
 | `set_breakpoint` / `remove_breakpoint` | software `int3` breakpoints (x86_64) |
 | `maps` | `/proc/pid/maps` |
-| `snapshot_ir` | naive in-memory IR JSON |
-| `project` | dump IR + workspace snapshot into `review/` |
+| `snapshot_ir` | Phase 1 semantic graph JSON (stable node/edge IDs) |
+| `project` | canonical `ir.json` + IR-focused `DIFF.patch` + provenance into `review/` |
 
 Schemas are also returned by MCP `tools/list`.
 

@@ -62,4 +62,8 @@ Returns `{ "addr", "len", "data_hex" }`.
 
 ## maps / snapshot_ir / project
 
-Empty arguments. `project` writes `review/` on the mounted volume.
+Empty arguments.
+
+`snapshot_ir` returns the Phase 1 graph: `nodes` / `edges` keyed by stable IDs (`breakpoint:0x...`, `process:{pid}`, ...), each with provenance.
+
+`project` writes `review/ir.json`, `DIFF.patch` (IR unified diff), `PROVENANCE.md`, and a secondary workspace snapshot.

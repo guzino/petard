@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Naive projection: dump IR + workspace snapshot into review/.
+//! Phase 1 projection: stable IR JSON + IR-focused diffs for human review.
 
 use crate::ir::IrGraph;
 use anyhow::{Context, Result};
@@ -26,10 +26,28 @@ impl Projector {
     pub fn project(&self, ir: &IrGraph) -> Result<serde_json::Value> {
         fs::create_dir_all(&self.review).context("create review dir")?;
 
+        let ir_json = ir.canonical_json().context("serialize IR")?;
         let ir_path = self.review.join("ir.json");
-        fs::write(&ir_path, serde_json::to_string_pretty(ir)?)
-            .context("write ir.json")?;
+        let prev_ir_path = self.review.join("ir.prev.json");
 
+        // IR-only diff first (stable key order -> small, readable patches).
+        let ir_diff = if prev_ir_path.exists() {
+            let prev = fs::read_to_string(&prev_ir_path).unwrap_or_default();
+            unified_text_diff("ir.prev.json", &prev, "ir.json", &ir_json)
+        } else {
+            "# first IR projection; no previous ir.json\n".to_string()
+        };
+        fs::write(self.review.join("DIFF.ir.patch"), &ir_diff)?;
+
+        fs::write(&ir_path, &ir_json).context("write ir.json")?;
+
+        // Rotate previous IR after successful write.
+        fs::write(&prev_ir_path, &ir_json).ok();
+
+        write_status(ir, &self.review)?;
+        write_provenance(ir, &self.review)?;
+
+        // Workspace snapshot remains available but is secondary to IR diffs.
         let snapshot_dir = self.review.join("workspace_snapshot");
         if snapshot_dir.exists() {
             fs::remove_dir_all(&snapshot_dir).ok();
@@ -37,57 +55,156 @@ impl Projector {
         fs::create_dir_all(&snapshot_dir)?;
         copy_dir_filtered(&self.workspace, &snapshot_dir)?;
 
-        let status_md = self.review.join("STATUS.md");
-        let process_line = match &ir.process {
-            Some(p) => format!(
-                "- process: pid={} binary=`{}` state={}",
-                p.pid, p.binary, p.state
-            ),
-            None => "- process: (none)".to_string(),
-        };
-        let body = format!(
-            "# petard projection\n\n\
-             Naive Phase 0 dump for human review.\n\n\
-             - IR version: {}\n\
-             - updated_at_unix_ms: {}\n\
-             {}\n\
-             - breakpoints: {}\n\
-             - memory_notes: {}\n\n\
-             Files:\n\
-             - `ir.json` — control-process IR snapshot\n\
-             - `workspace_snapshot/` — copy of `/workspace`\n\
-             - `DIFF.patch` — unified diff vs previous snapshot when available\n",
-            ir.version,
-            ir.updated_at_unix_ms,
-            process_line,
-            ir.breakpoints.len(),
-            ir.memory_notes.len()
-        );
-        fs::write(&status_md, body)?;
-
-        let diff_path = self.review.join("DIFF.patch");
         let prev = self.review.join("workspace_snapshot.prev");
-        let diff_text = if prev.exists() {
+        let ws_diff = if prev.exists() {
             run_diff(&prev, &snapshot_dir).unwrap_or_else(|e| format!("# diff failed: {e}\n"))
         } else {
-            "# first projection; no previous snapshot\n".to_string()
+            "# first workspace snapshot; no previous copy\n".to_string()
         };
-        fs::write(&diff_path, &diff_text)?;
+        fs::write(self.review.join("DIFF.workspace.patch"), &ws_diff)?;
+        // Keep DIFF.patch as the IR-focused default for humans/tools.
+        fs::write(self.review.join("DIFF.patch"), &ir_diff)?;
 
-        // Rotate snapshot for next diff.
         if prev.exists() {
             fs::remove_dir_all(&prev).ok();
         }
-        // Keep current as .prev by copying (snapshot_dir stays for humans).
         copy_dir_filtered(&snapshot_dir, &prev)?;
 
         Ok(json!({
             "review_dir": self.review.display().to_string(),
-            "files": ["STATUS.md", "ir.json", "DIFF.patch", "workspace_snapshot/"],
+            "files": [
+                "STATUS.md",
+                "PROVENANCE.md",
+                "ir.json",
+                "DIFF.patch",
+                "DIFF.ir.patch",
+                "DIFF.workspace.patch",
+                "workspace_snapshot/"
+            ],
             "ir_version": ir.version,
-            "diff_bytes": diff_text.len(),
+            "ir_nodes": ir.nodes.len(),
+            "ir_edges": ir.edges.len(),
+            "diff_bytes": ir_diff.len(),
+            "workspace_diff_bytes": ws_diff.len(),
         }))
     }
+}
+
+fn write_status(ir: &IrGraph, review: &Path) -> Result<()> {
+    let counts = ir.counts_by_kind();
+    let mut count_lines = String::new();
+    for (kind, n) in &counts {
+        count_lines.push_str(&format!("- {kind}: {n}\n"));
+    }
+    if count_lines.is_empty() {
+        count_lines.push_str("- (empty graph)\n");
+    }
+    let process = ir
+        .nodes
+        .values()
+        .find(|n| matches!(n.kind, crate::ir::NodeKind::Process))
+        .map(|n| {
+            format!(
+                "- process: `{}` label={} state={}",
+                n.id,
+                n.label,
+                n.props
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+            )
+        })
+        .unwrap_or_else(|| "- process: (none)".into());
+
+    let body = format!(
+        "# petard projection (Phase 1)\n\n\
+         Structured IR graph for human review. Prefer `DIFF.patch` (IR) over workspace file noise.\n\n\
+         - IR version: {}\n\
+         - phase: {}\n\
+         - updated_at_unix_ms: {}\n\
+         - active_process_id: {}\n\
+         - nodes: {}\n\
+         - edges: {}\n\
+         {}\n\n\
+         Runtime graph + Module in Phase 1; Function/Type/Variable/BasicBlock ingestion is deferred.\n\
+         MemoryRegion nodes in IR are capped (see process props ir_map_limit); full maps stay on the maps tool.\n\n\
+         ## Nodes by kind\n\n\
+         {}\n\
+         ## Files\n\n\
+         - `ir.json` - canonical semantic graph (stable IDs, sorted keys)\n\
+         - `DIFF.patch` / `DIFF.ir.patch` - unified diff of IR vs previous projection\n\
+         - `DIFF.workspace.patch` - workspace file diff (secondary)\n\
+         - `PROVENANCE.md` - authorship summary\n\
+         - `workspace_snapshot/` - copy of `/workspace`\n",
+        ir.version,
+        ir.phase,
+        ir.updated_at_unix_ms,
+        ir.active_process_id.as_deref().unwrap_or("(none)"),
+        ir.nodes.len(),
+        ir.edges.len(),
+        process,
+        count_lines,
+    );
+    fs::write(review.join("STATUS.md"), body)?;
+    Ok(())
+}
+
+fn write_provenance(ir: &IrGraph, review: &Path) -> Result<()> {
+    let mut by_author: BTreeMapCount = BTreeMapCount::default();
+    for n in ir.nodes.values() {
+        by_author.bump(&n.provenance.author);
+    }
+    for e in ir.edges.values() {
+        by_author.bump(&e.provenance.author);
+    }
+    let mut lines = String::from("# provenance\n\nGraph-level and per-node authorship for Phase 1 review.\n\n");
+    lines.push_str(&format!(
+        "- graph.author: {}\n- graph.tool: {}\n- graph.source: {}\n\n## Counts by author\n\n",
+        ir.graph_provenance.author, ir.graph_provenance.tool, ir.graph_provenance.source
+    ));
+    for (author, n) in by_author.0 {
+        lines.push_str(&format!("- {author}: {n}\n"));
+    }
+    lines.push_str("\n## Node provenance (id -> author/source)\n\n");
+    for n in ir.nodes.values() {
+        lines.push_str(&format!(
+            "- `{}` — author={} source={}\n",
+            n.id, n.provenance.author, n.provenance.source
+        ));
+    }
+    fs::write(review.join("PROVENANCE.md"), lines)?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct BTreeMapCount(std::collections::BTreeMap<String, usize>);
+
+impl BTreeMapCount {
+    fn bump(&mut self, key: &str) {
+        *self.0.entry(key.to_string()).or_insert(0) += 1;
+    }
+}
+
+fn unified_text_diff(old_name: &str, old: &str, new_name: &str, new: &str) -> String {
+    if old == new {
+        return "# no IR differences\n".into();
+    }
+    // Prefer system diff on temp files for a real unified patch.
+    let tmp = std::env::temp_dir().join(format!("petard-ir-diff-{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let a = tmp.join(old_name);
+    let b = tmp.join(new_name);
+    let _ = fs::write(&a, old);
+    let _ = fs::write(&b, new);
+    let out = run_diff(&a, &b).unwrap_or_else(|_| {
+        format!(
+            "--- {old_name}\n+++ {new_name}\n@@\n# fallback: texts differ ({} vs {} bytes)\n",
+            old.len(),
+            new.len()
+        )
+    });
+    let _ = fs::remove_dir_all(&tmp);
+    out
 }
 
 fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
@@ -99,8 +216,10 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str == ".git" || name_str == "target" || name_str.starts_with('.') && name_str != ".gitkeep" {
-            // Keep .gitkeep; skip heavy/hidden noise except placeholders.
+        if name_str == ".git"
+            || name_str == "target"
+            || (name_str.starts_with('.') && name_str != ".gitkeep")
+        {
             if name_str != ".gitkeep" {
                 continue;
             }
@@ -122,7 +241,6 @@ fn run_diff(a: &Path, b: &Path) -> Result<String> {
         .args(["-ruN", &a.display().to_string(), &b.display().to_string()])
         .output()
         .context("spawn diff")?;
-    // diff returns 1 when files differ; that is success for us.
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     if text.is_empty() && !out.status.success() && out.status.code() != Some(1) {
         text = String::from_utf8_lossy(&out.stderr).into_owned();

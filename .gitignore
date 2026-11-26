@@ -35,8 +35,12 @@ review/*
 review/workspace_snapshot/
 review/workspace_snapshot.prev/
 review/ir.json
+review/ir.prev.json
 review/STATUS.md
+review/PROVENANCE.md
 review/DIFF.patch
+review/DIFF.ir.patch
+review/DIFF.workspace.patch
 
 # Secrets / env
 .env

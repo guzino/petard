@@ -3,7 +3,7 @@
 
 //! Linux ptrace + /proc session for the target process.
 
-use crate::ir::{BreakpointNode, IrGraph, MemoryNote, ProcessNode};
+use crate::ir::IrGraph;
 use anyhow::{anyhow, bail, Context, Result};
 use nix::errno::Errno;
 use nix::sys::ptrace;
@@ -116,8 +116,9 @@ impl DebugSession {
         self.args = args.to_vec();
         self.breakpoints.clear();
         self.pending_rearm = None;
-        self.sync_ir_process("stopped");
+        let process_id = self.sync_ir_process("stopped");
         let maps = self.maps().map_err(|e| self.escalate_gone(e))?;
+        self.sync_ir_maps(&maps, &process_id);
         Ok(serde_json::json!({
             "pid": child.as_raw(),
             "maps": maps,
@@ -146,6 +147,11 @@ impl DebugSession {
         self.breakpoints.clear();
         self.pending_rearm = None;
         self.sync_ir_process("stopped");
+        if let Ok(maps) = self.maps() {
+            if let Some(process_id) = self.ir.process_node_id() {
+                self.sync_ir_maps(&maps, &process_id);
+            }
+        }
         Ok(serde_json::json!({ "ok": true, "pid": pid }))
     }
 
@@ -203,7 +209,7 @@ impl DebugSession {
     }
 
     pub fn cont(&mut self) -> Result<serde_json::Value> {
-        let pid = self.require_live_pid()?;
+        self.require_live_pid()?;
         // Classic soft-BP: step off the restored site before re-planting int3.
         self.step_past_pending_rearm()?;
         let pid = self.require_live_pid()?;
@@ -249,12 +255,9 @@ impl DebugSession {
         }
         let mut buf = vec![0u8; len];
         read_proc_mem(pid, addr, &mut buf).map_err(|e| self.escalate_gone(e))?;
-        self.ir.memory_notes.push(MemoryNote {
-            addr,
-            len,
-            note: "read_memory".into(),
-        });
-        self.ir.touch();
+        let process_id = self.ir.process_node_id();
+        self.ir
+            .record_memory_op(addr, len, "read_memory", process_id.as_deref());
         Ok(serde_json::json!({
             "addr": addr,
             "len": len,
@@ -269,12 +272,9 @@ impl DebugSession {
             bail!("data length must be 1..=1048576");
         }
         write_proc_mem(pid, addr, &data).map_err(|e| self.escalate_gone(e))?;
-        self.ir.memory_notes.push(MemoryNote {
-            addr,
-            len: data.len(),
-            note: "write_memory".into(),
-        });
-        self.ir.touch();
+        let process_id = self.ir.process_node_id();
+        self.ir
+            .record_memory_op(addr, data.len(), "write_memory", process_id.as_deref());
         Ok(serde_json::json!({ "ok": true, "addr": addr, "len": data.len() }))
     }
 
@@ -376,14 +376,16 @@ impl DebugSession {
 
     fn clear_session(&mut self, state: &str) {
         if let Some(pid) = self.pid {
-            self.ir.process = Some(ProcessNode {
-                pid: pid.as_raw(),
-                binary: self.binary.clone().unwrap_or_default(),
-                args: self.args.clone(),
-                state: state.to_string(),
-            });
-            self.ir.touch();
+            self.ir.set_process(
+                pid.as_raw(),
+                &self.binary.clone().unwrap_or_default(),
+                &self.args,
+                state,
+                "session_clear",
+            );
         }
+        // Retire session-scoped runtime attachments; keep historical Process/Module.
+        self.ir.clear_session_runtime();
         self.pid = None;
         self.breakpoints.clear();
         self.pending_rearm = None;
@@ -398,18 +400,20 @@ impl DebugSession {
             WaitStatus::Signaled(_, _, _) => "signaled",
             _ => "gone",
         };
-        self.ir.process = Some(ProcessNode {
-            pid: pid.as_raw(),
-            binary: self.binary.clone().unwrap_or_default(),
-            args: self.args.clone(),
-            state: state.to_string(),
-        });
+        let process_id = self.ir.set_process(
+            pid.as_raw(),
+            &self.binary.clone().unwrap_or_default(),
+            &self.args,
+            state,
+            "process_gone",
+        );
         if let WaitStatus::Exited(_, code) = status {
-            self.ir
-                .provenance
-                .insert("last_exit_code".into(), code.to_string());
+            if let Some(node) = self.ir.nodes.get_mut(&process_id) {
+                node.props
+                    .insert("exit_code".into(), serde_json::json!(code));
+            }
         }
-        self.ir.touch();
+        self.ir.clear_session_runtime();
         self.pid = None;
         self.breakpoints.clear();
         self.pending_rearm = None;
@@ -418,30 +422,48 @@ impl DebugSession {
         self.args.clear();
     }
 
-    fn sync_ir_process(&mut self, state: &str) {
-        if let Some(pid) = self.pid {
-            self.ir.process = Some(ProcessNode {
-                pid: pid.as_raw(),
-                binary: self.binary.clone().unwrap_or_default(),
-                args: self.args.clone(),
-                state: state.to_string(),
-            });
-            self.ir.touch();
-        }
+    fn sync_ir_process(&mut self, state: &str) -> String {
+        let pid = match self.pid {
+            Some(p) => p,
+            None => return String::new(),
+        };
+        self.ir.set_process(
+            pid.as_raw(),
+            &self.binary.clone().unwrap_or_default(),
+            &self.args,
+            state,
+            "sync_process",
+        )
     }
 
     fn sync_ir_breakpoints(&mut self) {
-        self.ir.breakpoints = self
+        let process_id = self.ir.process_node_id();
+        let bps: Vec<_> = self
             .breakpoints
             .values()
-            .map(|b| BreakpointNode {
-                id: b.id,
-                addr: b.addr,
-                enabled: b.enabled,
-                hit_count: b.hit_count,
-            })
+            .map(|b| (b.id, b.addr, b.enabled, b.hit_count))
             .collect();
-        self.ir.touch();
+        self.ir
+            .sync_breakpoints(bps.into_iter(), process_id.as_deref());
+    }
+
+    fn sync_ir_maps(&mut self, maps: &[MapEntry], process_id: &str) {
+        // Phase 1: keep at most 64 MemoryRegion nodes in the IR (full maps via maps tool).
+        const IR_MAP_LIMIT: usize = 64;
+        let slice: Vec<_> = maps
+            .iter()
+            .take(IR_MAP_LIMIT)
+            .map(|m| (m.start, m.end, m.perms.as_str(), m.path.as_str()))
+            .collect();
+        self.ir.sync_memory_maps(&slice, process_id);
+        if let Some(node) = self.ir.nodes.get_mut(process_id) {
+            node.props
+                .insert("ir_map_regions".into(), serde_json::json!(slice.len()));
+            node.props
+                .insert("ir_map_limit".into(), serde_json::json!(IR_MAP_LIMIT));
+            node.props
+                .insert("maps_total".into(), serde_json::json!(maps.len()));
+        }
     }
 
     fn restore_all_originals(&self, pid: Pid) {
