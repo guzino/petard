@@ -152,26 +152,17 @@ impl EventBus {
             "t1_unix_ms": ended.t1_unix_ms,
         });
         self.push_and_broadcast(v);
+        // Any tool that sets a press chip also gets a timeline tick (launch/reset/attach/…).
         if let Some(press) = ended.press {
-            if matches!(
-                ended.tool.as_str(),
-                "set_breakpoint"
-                    | "remove_breakpoint"
-                    | "continue"
-                    | "stop"
-                    | "step"
-                    | "step_over"
-            ) {
-                self.push_and_broadcast(json!({
-                    "type": "press_timeline",
-                    "op_id": ended.op_id,
-                    "tool": ended.tool,
-                    "press": press,
-                    "target_pid": ended.target_pid,
-                    "stop_reason": ended.stop_reason,
-                    "t_unix_ms": ended.t1_unix_ms,
-                }));
-            }
+            self.push_and_broadcast(json!({
+                "type": "press_timeline",
+                "op_id": ended.op_id,
+                "tool": ended.tool,
+                "press": press,
+                "target_pid": ended.target_pid,
+                "stop_reason": ended.stop_reason,
+                "t_unix_ms": ended.t1_unix_ms,
+            }));
         }
     }
 
@@ -323,5 +314,77 @@ fn truncate(s: &str, max: usize) -> String {
         let mut out: String = s.chars().take(max.saturating_sub(3)).collect();
         out.push_str("...");
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn press_timeline_emitted_for_launch_and_reset() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+
+        bus.emit_ended(OpEnded {
+            op_id: "op-0001".into(),
+            tool: "launch".into(),
+            status: "stopped".into(),
+            duration_ms: 12,
+            press: press_on_end("launch", true),
+            stop_reason: None,
+            error: None,
+            target_pid: Some(42),
+            links: vec![],
+            t1_unix_ms: 1000,
+        });
+        bus.emit_ended(OpEnded {
+            op_id: "op-0002".into(),
+            tool: "reset".into(),
+            status: "done".into(),
+            duration_ms: 3,
+            press: press_on_end("reset", true),
+            stop_reason: None,
+            error: None,
+            target_pid: None,
+            links: vec![],
+            t1_unix_ms: 1003,
+        });
+
+        let mut timeline_tools = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("type").and_then(|t| t.as_str()) == Some("press_timeline") {
+                timeline_tools.push(v.get("tool").and_then(|t| t.as_str()).unwrap_or("").to_string());
+            }
+        }
+        assert_eq!(timeline_tools, vec!["launch".to_string(), "reset".to_string()]);
+
+        let snap = bus.recent_snapshot();
+        let events = snap.get("events").and_then(|e| e.as_array()).unwrap();
+        let ticks: Vec<_> = events
+            .iter()
+            .filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("press_timeline"))
+            .collect();
+        assert_eq!(ticks.len(), 2);
+        assert_eq!(ticks[0].get("press").and_then(|p| p.as_str()), Some("pressed"));
+        assert_eq!(ticks[1].get("press").and_then(|p| p.as_str()), Some("released"));
+    }
+
+    #[test]
+    fn board_html_route_track_uses_minmax_zero() {
+        let html = include_str!("../static/board.html");
+        assert!(
+            html.contains("minmax(0, 1fr)"),
+            "route column must use minmax(0, 1fr) so long routes ellipsize"
+        );
+        assert!(
+            html.contains(".row .route-cell") && html.contains("min-width: 0"),
+            "route-cell needs min-width: 0"
+        );
+        assert!(
+            html.contains("function clearBoardSession"),
+            "snapshot reconnect must clear board session"
+        );
     }
 }

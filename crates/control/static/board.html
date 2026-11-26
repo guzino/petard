@@ -372,7 +372,7 @@ html, body {
 .board-head {
   flex: none;
   display: grid;
-  grid-template-columns: 7rem 8rem 1fr 6.5rem 7rem 6rem;
+  grid-template-columns: 7rem 8rem minmax(0, 1fr) 6.5rem 7rem 6rem;
   gap: 0.75rem;
   padding: 0.85rem 1.25rem;
   font-family: "Fragment Mono", monospace;
@@ -395,7 +395,7 @@ html, body {
 }
 .row {
   display: grid;
-  grid-template-columns: 7rem 8rem 1fr 6.5rem 7rem 6rem;
+  grid-template-columns: 7rem 8rem minmax(0, 1fr) 6.5rem 7rem 6rem;
   gap: 0.75rem;
   align-items: center;
   padding: 0.95rem 1.25rem;
@@ -404,6 +404,10 @@ html, body {
   color: var(--board-ink);
   animation: slideIn 0.35s ease-out both;
   cursor: pointer;
+}
+.row .route-cell {
+  min-width: 0;
+  overflow: hidden;
 }
 .row.active {
   background: linear-gradient(90deg, rgba(240,180,41,0.14), transparent 55%);
@@ -782,7 +786,7 @@ html, body {
 }
 @media (max-width: 820px) {
   .board-head, .row {
-    grid-template-columns: 5.5rem 6.5rem 1fr 5rem;
+    grid-template-columns: 5.5rem 6.5rem minmax(0, 1fr) 5rem;
   }
   .board-head span:nth-child(5),
   .board-head span:nth-child(6),
@@ -1476,17 +1480,45 @@ html, body {
     }
   }
 
+  /** Drop client state so a reconnect/control restart cannot reuse stale op_id rows. */
+  function clearBoardSession() {
+    ops.clear();
+    eventLog.length = 0;
+    selectedId = null;
+    filterPid = "all";
+    scrubbing = false;
+    replaying = false;
+    if (scrubRaf) {
+      cancelAnimationFrame(scrubRaf);
+      scrubRaf = 0;
+    }
+    pendingMark = null;
+    boardShell.classList.remove("replaying", "scrubbing");
+    replayToggle.classList.remove("replay-on", "on");
+    replayToggle.textContent = "Live";
+    if (timelineTrack) timelineTrack.innerHTML = "";
+    rowsEl.innerHTML = '<li class="empty" id="empty">Waiting for agent traffic on MCP :7400...</li>';
+    if (compFlight) compFlight.textContent = "Select a strip";
+    if (compIr) compIr.innerHTML = '<div class="comp-empty">No IR yet</div>';
+    if (compAtc) compAtc.innerHTML = '<div class="comp-empty">None</div>';
+    if (compLinks) compLinks.innerHTML = "";
+    if (compDiff) compDiff.textContent = "No projection yet";
+    setTarget(null, null);
+    setRoster([]);
+  }
+
   function onEvent(ev) {
     if (ev.type === "snapshot") {
+      clearBoardSession();
       if (ev.target) setTarget(ev.target.pid, ev.target.program);
       if (Array.isArray(ev.targets)) setRoster(ev.targets);
       if (Array.isArray(ev.events)) {
         ev.events.forEach(function (e) {
           appendLog(e);
-          if (!replaying) applyEvent(e);
+          applyEvent(e);
         });
       }
-      refreshSliderBounds(!replaying);
+      refreshSliderBounds(true);
       return;
     }
     appendLog(ev);
