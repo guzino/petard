@@ -265,7 +265,7 @@ html, body {
           <li>
             <label>
               <input type="radio" name="kind" value="chat" checked>
-              <span><strong>Agent chat</strong><span>Blank session — host runs stub turns when you message.</span></span>
+              <span><strong>Agent chat</strong><span>Blank session — host runs a turn when you message (stub, or model tool loop when configured).</span></span>
             </label>
           </li>
           <li>
@@ -543,7 +543,7 @@ html, body {
       );
       attachBtn.disabled = false;
       attachBtn.textContent = ready
-        ? "Run another stub turn"
+        ? "Run another host turn"
         : "Set up / Attach AI host agent";
       enableProject(true);
       if (ready && st && st.project) {
@@ -616,7 +616,7 @@ html, body {
     attachBtn.disabled = true;
     attachBtn.textContent = "Attaching…";
     setChip("busy", "host starting");
-    setHint("Starting petard-host stub turn against control MCP…");
+    setHint("Starting petard-host attach turn against control MCP…");
     try {
       const res = await fetch("/api/host/start", { method: "POST", cache: "no-store" });
       const st = await res.json();

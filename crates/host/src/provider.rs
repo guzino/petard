@@ -1,0 +1,328 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pluggable model provider for host chat turns (H2).
+//! Default is stub (offline). `openai` uses OpenAI-compatible chat completions.
+
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::env;
+use std::time::Duration;
+
+const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+const DEFAULT_MODEL: &str = "gpt-4o-mini";
+const DEFAULT_MAX_ROUNDS: u32 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderKind {
+    Stub,
+    OpenaiCompatible,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelConfig {
+    pub kind: ProviderKind,
+    pub api_key: Option<String>,
+    pub base_url: String,
+    pub model: String,
+    pub max_rounds: u32,
+}
+
+impl ModelConfig {
+    pub fn from_env() -> Self {
+        let raw = env::var("PETARD_MODEL_PROVIDER")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let kind = match raw.as_str() {
+            "" | "stub" | "none" | "off" => ProviderKind::Stub,
+            "openai" | "openai_compatible" | "openai-compatible" => ProviderKind::OpenaiCompatible,
+            other => {
+                tracing::warn!(provider = %other, "unknown PETARD_MODEL_PROVIDER; using stub");
+                ProviderKind::Stub
+            }
+        };
+        let api_key = env::var("PETARD_MODEL_API_KEY")
+            .ok()
+            .or_else(|| env::var("OPENAI_API_KEY").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let base_url = env::var("PETARD_MODEL_BASE_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        let model = env::var("PETARD_MODEL_NAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        let max_rounds = env::var("PETARD_MODEL_MAX_ROUNDS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .filter(|n: &u32| *n > 0)
+            .unwrap_or(DEFAULT_MAX_ROUNDS);
+        Self {
+            kind,
+            api_key,
+            base_url,
+            model,
+            max_rounds,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self.kind {
+            ProviderKind::Stub => "stub",
+            ProviderKind::OpenaiCompatible => "openai",
+        }
+    }
+
+    /// Live chat completions path is usable (provider selected + key present).
+    pub fn ready(&self) -> bool {
+        match self.kind {
+            ProviderKind::Stub => false,
+            ProviderKind::OpenaiCompatible => self.api_key.is_some(),
+        }
+    }
+
+    pub fn wants_live(&self) -> bool {
+        self.kind == ProviderKind::OpenaiCompatible
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMsg {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ChatMsg {
+    pub fn system(text: impl Into<String>) -> Self {
+        Self {
+            role: "system".into(),
+            content: Some(text.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn user(text: impl Into<String>) -> Self {
+        Self {
+            role: "user".into(),
+            content: Some(text.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn assistant_text(text: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: Some(text.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".into(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: Some(call_id.into()),
+            name: None,
+        }
+    }
+}
+
+/// Convert MCP `tools/list` entries into OpenAI `tools` array items.
+pub fn mcp_tools_to_openai(tools: &Value) -> Vec<Value> {
+    let arr = tools
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+    arr.into_iter()
+        .filter_map(|t| {
+            let name = t.get("name")?.as_str()?.to_string();
+            let description = t
+                .get("description")
+                .and_then(|d| d.as_str())
+                .unwrap_or("")
+                .to_string();
+            let parameters = t
+                .get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            Some(json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": description,
+                    "parameters": parameters,
+                }
+            }))
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+pub struct CompletionOutcome {
+    pub message: ChatMsg,
+    pub finish_reason: String,
+}
+
+pub async fn chat_completions(
+    cfg: &ModelConfig,
+    messages: &[ChatMsg],
+    tools: &[Value],
+) -> Result<CompletionOutcome> {
+    let key = cfg
+        .api_key
+        .as_deref()
+        .ok_or_else(|| anyhow!("PETARD_MODEL_API_KEY (or OPENAI_API_KEY) is required"))?;
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let body = json!({
+        "model": cfg.model,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": "auto",
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .context("build HTTP client")?;
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(key)
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+
+    let status = resp.status();
+    let text = resp.text().await.context("read completions body")?;
+    if !status.is_success() {
+        let snippet: String = text.chars().take(400).collect();
+        return Err(anyhow!("chat completions HTTP {status}: {snippet}"));
+    }
+    let parsed: Value = serde_json::from_str(&text).context("parse completions JSON")?;
+    let choice = parsed
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .ok_or_else(|| anyhow!("completions response missing choices"))?;
+    let message = choice
+        .get("message")
+        .cloned()
+        .ok_or_else(|| anyhow!("completions choice missing message"))?;
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("stop")
+        .to_string();
+
+    let role = message
+        .get("role")
+        .and_then(|r| r.as_str())
+        .unwrap_or("assistant")
+        .to_string();
+    let content = message
+        .get("content")
+        .and_then(|c| {
+            if c.is_null() {
+                None
+            } else {
+                c.as_str().map(str::to_string)
+            }
+        });
+    let tool_calls = message.get("tool_calls").cloned().filter(|v| !v.is_null());
+
+    Ok(CompletionOutcome {
+        message: ChatMsg {
+            role,
+            content,
+            tool_calls,
+            tool_call_id: None,
+            name: None,
+        },
+        finish_reason,
+    })
+}
+
+pub fn system_prompt(workspace_path: Option<&str>, project_name: Option<&str>) -> String {
+    let mut s = String::from(
+        "You are the petard host agent. You drive a debugger control process via tools \
+         (launch, breakpoints, get_regs, continue, project, …). \
+         Prefer short tool sequences. For a smoke demo, launch `/usr/local/bin/hello`, \
+         then get_regs and project. Always call `reset` first if a previous target may linger. \
+         After useful work, call `project` so the human review/ dashboard updates. \
+         Reply briefly in plain language after tools finish.",
+    );
+    if let Some(name) = project_name {
+        s.push_str(&format!("\nActive project name: {name}."));
+    }
+    if let Some(path) = workspace_path {
+        s.push_str(&format!(
+            "\nProject workspace path (files live here inside the sandbox): {path}."
+        ));
+        s.push_str(
+            "\nWhen reading or referring to project files, use that workspace path as the root.",
+        );
+    }
+    s
+}
+
+pub fn extract_tool_calls(msg: &ChatMsg) -> Vec<(String, String, Value)> {
+    let Some(calls) = msg.tool_calls.as_ref().and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for call in calls {
+        let id = call
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let func = call.get("function").cloned().unwrap_or(Value::Null);
+        let name = func
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let args_raw = func
+            .get("arguments")
+            .and_then(|v| v.as_str())
+            .unwrap_or("{}");
+        let args: Value = serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
+        out.push((id, name, args));
+    }
+    out
+}
+
+pub fn truncate_tool_content(v: &Value, max: usize) -> String {
+    let s = serde_json::to_string(v).unwrap_or_else(|_| "{}".into());
+    if s.len() <= max {
+        s
+    } else {
+        format!("{}…(truncated)", &s[..max])
+    }
+}

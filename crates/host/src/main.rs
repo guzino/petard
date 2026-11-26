@@ -1,18 +1,21 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Petard agent host: session, stub turns, project mounts (I1/I2), chat → MCP tools.
+//! Petard agent host: session, stub/model turns (H2), project mounts, chat → MCP tools.
 
 mod mount;
+mod provider;
+mod turn;
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
+use provider::ModelConfig;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -73,12 +76,13 @@ struct HostState {
     workspace: PathBuf,
     project: Option<Project>,
     chat: Vec<ChatMessage>,
+    model: ModelConfig,
     cancel: Arc<AtomicBool>,
     turn: Option<JoinHandle<()>>,
 }
 
 impl HostState {
-    fn new(control: String, workspace: PathBuf) -> Self {
+    fn new(control: String, workspace: PathBuf, model: ModelConfig) -> Self {
         Self {
             status: HostStatus::Idle,
             session_id: new_session_id(),
@@ -89,6 +93,7 @@ impl HostState {
             workspace,
             project: None,
             chat: Vec::new(),
+            model,
             cancel: Arc::new(AtomicBool::new(false)),
             turn: None,
         }
@@ -105,6 +110,9 @@ impl HostState {
             "ok": self.status != HostStatus::Error,
             "project": self.project,
             "chat": self.chat,
+            "provider": self.model.label(),
+            "provider_ready": self.model.ready(),
+            "model": self.model.model,
         })
     }
 }
@@ -117,69 +125,6 @@ fn new_session_id() -> String {
 fn new_project_id() -> String {
     static N: AtomicU64 = AtomicU64::new(1);
     format!("proj-{}", N.fetch_add(1, Ordering::Relaxed))
-}
-
-struct McpClient {
-    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
-    writer: tokio::net::tcp::OwnedWriteHalf,
-    next_id: u64,
-}
-
-impl McpClient {
-    async fn connect(addr: &str) -> Result<Self> {
-        let stream = TcpStream::connect(addr)
-            .await
-            .with_context(|| format!("connect control MCP at {addr}"))?;
-        let (r, w) = stream.into_split();
-        Ok(Self {
-            reader: BufReader::new(r),
-            writer: w,
-            next_id: 0,
-        })
-    }
-
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.next_id += 1;
-        let id = self.next_id;
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let line = serde_json::to_string(&req)? + "\n";
-        self.writer.write_all(line.as_bytes()).await?;
-        self.writer.flush().await?;
-
-        let mut buf = String::new();
-        loop {
-            buf.clear();
-            let n = self.reader.read_line(&mut buf).await?;
-            if n == 0 {
-                return Err(anyhow!("control closed MCP connection"));
-            }
-            let trimmed = buf.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let resp: Value = serde_json::from_str(trimmed)?;
-            if resp.get("id") != Some(&json!(id)) {
-                continue;
-            }
-            if let Some(err) = resp.get("error") {
-                return Err(anyhow!("MCP error: {err}"));
-            }
-            return Ok(resp.get("result").cloned().unwrap_or(Value::Null));
-        }
-    }
-
-    async fn tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
-        self.call(
-            "tools/call",
-            json!({ "name": name, "arguments": arguments }),
-        )
-        .await
-    }
 }
 
 fn write_project_marker(workspace: &Path, project: &Project) -> Result<()> {
@@ -305,7 +250,6 @@ fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
         mount_note,
     };
     write_project_marker(workspace, &project)?;
-    // Also drop a copy of the marker inside the project dir when it exists.
     if dest.is_dir() {
         let _ = std::fs::write(
             dest.join("PROJECT.md"),
@@ -346,104 +290,7 @@ fn mount_upload(
     ))
 }
 
-async fn run_stub_turn(control: String, cancel: Arc<AtomicBool>, state: Arc<Mutex<HostState>>) {
-    let result = stub_turn_inner(&control, &cancel, &state).await;
-    let mut st = state.lock().await;
-    match result {
-        Ok(ops) => {
-            st.turns_completed = st.turns_completed.saturating_add(1);
-            st.status = HostStatus::Idle;
-            st.last_error = None;
-            tracing::info!(ops, "stub turn complete");
-        }
-        Err(e) => {
-            if cancel.load(Ordering::SeqCst) {
-                st.status = HostStatus::Idle;
-                st.last_error = None;
-                tracing::info!("stub turn cancelled");
-            } else {
-                st.status = HostStatus::Error;
-                st.last_error = Some(e.to_string());
-                tracing::error!("stub turn failed: {e:#}");
-            }
-        }
-    }
-    st.turn = None;
-    st.cancel.store(false, Ordering::SeqCst);
-}
-
-async fn stub_turn_inner(
-    control: &str,
-    cancel: &AtomicBool,
-    state: &Arc<Mutex<HostState>>,
-) -> Result<u64> {
-    {
-        let mut st = state.lock().await;
-        st.status = HostStatus::Starting;
-        st.last_error = None;
-    }
-
-    let mut client = McpClient::connect(control).await?;
-    if cancel.load(Ordering::SeqCst) {
-        return Err(anyhow!("cancelled"));
-    }
-
-    client
-        .call(
-            "initialize",
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "petard-host", "version": "0.1.0" }
-            }),
-        )
-        .await?;
-
-    let tools = client.call("tools/list", json!({})).await?;
-    let names: Vec<String> = tools
-        .get("tools")
-        .and_then(|t| t.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    tracing::info!(?names, "mirrored control tools");
-
-    {
-        let mut st = state.lock().await;
-        st.status = HostStatus::Running;
-    }
-
-    let mut ops = 0u64;
-    let steps: Vec<(&str, Value)> = vec![
-        ("reset", json!({})),
-        (
-            "launch",
-            json!({ "binary": "/usr/local/bin/hello", "args": [], "env": {} }),
-        ),
-        ("get_regs", json!({})),
-        ("project", json!({})),
-        ("reset", json!({})),
-    ];
-
-    for (name, args) in steps {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(anyhow!("cancelled"));
-        }
-        tracing::info!(tool = name, "host tool call");
-        client.tool(name, args).await?;
-        ops += 1;
-        {
-            let mut st = state.lock().await;
-            st.ops_started = st.ops_started.saturating_add(1);
-        }
-    }
-    Ok(ops)
-}
-
-async fn start_turn(state: Arc<Mutex<HostState>>) -> Result<Value> {
+async fn start_stub_turn(state: Arc<Mutex<HostState>>) -> Result<Value> {
     let mut st = state.lock().await;
     match st.status {
         HostStatus::Starting | HostStatus::Running | HostStatus::Stopping => {
@@ -459,8 +306,37 @@ async fn start_turn(state: Arc<Mutex<HostState>>) -> Result<Value> {
     let cancel = Arc::clone(&st.cancel);
     let state_bg = Arc::clone(&state);
     let handle = tokio::spawn(async move {
-        run_stub_turn(control, cancel, state_bg).await;
+        turn::run_stub_turn(control, cancel, state_bg).await;
     });
+    st.turn = Some(handle);
+    Ok(st.snapshot())
+}
+
+async fn start_chat_turn(state: Arc<Mutex<HostState>>, user_text: String) -> Result<Value> {
+    let mut st = state.lock().await;
+    match st.status {
+        HostStatus::Starting | HostStatus::Running | HostStatus::Stopping => {
+            return Ok(st.snapshot());
+        }
+        HostStatus::Idle | HostStatus::Error => {}
+    }
+    st.cancel.store(false, Ordering::SeqCst);
+    st.last_error = None;
+    st.status = HostStatus::Starting;
+    let control = st.control.clone();
+    let cancel = Arc::clone(&st.cancel);
+    let model = st.model.clone();
+    let use_model = model.ready();
+    let state_bg = Arc::clone(&state);
+    let handle = if use_model {
+        tokio::spawn(async move {
+            turn::run_model_turn(control, cancel, state_bg, model, user_text).await;
+        })
+    } else {
+        tokio::spawn(async move {
+            turn::run_stub_turn(control, cancel, state_bg).await;
+        })
+    };
     st.turn = Some(handle);
     Ok(st.snapshot())
 }
@@ -532,7 +408,6 @@ async fn read_http_message(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>
 }
 
 async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Result<()> {
-    // Full headers+body so POST /project is not truncated across TCP reads.
     let raw = read_http_message(stream, 4 * 1024 * 1024).await?;
     if raw.is_empty() {
         return Ok(());
@@ -550,7 +425,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
             let st = state.lock().await;
             (200, st.snapshot())
         }
-        ("POST", "/start") => match start_turn(Arc::clone(&state)).await {
+        ("POST", "/start") => match start_stub_turn(Arc::clone(&state)).await {
             Ok(v) => (200, v),
             Err(e) => {
                 let mut st = state.lock().await;
@@ -580,11 +455,16 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     let mut st = state.lock().await;
                     st.chat.clear();
                     if project.kind == "chat" && project.mount_status == "ready" {
+                        let mode = if st.model.ready() {
+                            "model provider tool loop"
+                        } else {
+                            "stub host turn"
+                        };
                         st.chat.push(ChatMessage {
                             role: "system".into(),
                             text: format!(
-                                "Project {} ({}) ready. Send a message to run a host stub turn.",
-                                project.name, project.id
+                                "Project {} ({}) ready at {}. Send a message to run a {mode}.",
+                                project.name, project.id, project.workspace_path
                             ),
                         });
                     }
@@ -598,6 +478,8 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                             "project": project,
                             "status": st.status,
                             "session_id": st.session_id,
+                            "provider": st.model.label(),
+                            "provider_ready": st.model.ready(),
                         }),
                     )
                 }
@@ -606,7 +488,16 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         }
         ("GET", "/chat") => {
             let st = state.lock().await;
-            (200, json!({ "ok": true, "chat": st.chat, "project": st.project }))
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "chat": st.chat,
+                    "project": st.project,
+                    "provider": st.model.label(),
+                    "provider_ready": st.model.ready(),
+                }),
+            )
         }
         ("POST", "/chat") => {
             let text = body_json
@@ -623,26 +514,45 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 )
                 .await;
             };
-            {
+            let (assistant_placeholder, reject) = {
                 let mut st = state.lock().await;
                 if st.project.as_ref().map(|p| p.kind.as_str()) != Some("chat") {
-                    return write_json(
-                        stream,
-                        400,
-                        &json!({ "ok": false, "error": "active project kind must be chat" }),
+                    (
+                        String::new(),
+                        Some(json!({ "ok": false, "error": "active project kind must be chat" })),
                     )
-                    .await;
+                } else if st.model.wants_live() && !st.model.ready() {
+                    (
+                        String::new(),
+                        Some(json!({
+                            "ok": false,
+                            "error": "PETARD_MODEL_PROVIDER=openai but PETARD_MODEL_API_KEY (or OPENAI_API_KEY) is unset",
+                            "provider": st.model.label(),
+                            "provider_ready": false,
+                        })),
+                    )
+                } else {
+                    let placeholder = if st.model.ready() {
+                        "Running model tool loop against control…".to_string()
+                    } else {
+                        "Running stub host turn (launch / get_regs / project)…".to_string()
+                    };
+                    st.chat.push(ChatMessage {
+                        role: "user".into(),
+                        text: text.clone(),
+                    });
+                    st.chat.push(ChatMessage {
+                        role: "assistant".into(),
+                        text: placeholder.clone(),
+                    });
+                    (placeholder, None)
                 }
-                st.chat.push(ChatMessage {
-                    role: "user".into(),
-                    text: text.clone(),
-                });
-                st.chat.push(ChatMessage {
-                    role: "assistant".into(),
-                    text: "Running stub host turn (launch / get_regs / project)…".into(),
-                });
+            };
+            if let Some(err) = reject {
+                return write_json(stream, 400, &err).await;
             }
-            match start_turn(Arc::clone(&state)).await {
+            let _ = assistant_placeholder;
+            match start_chat_turn(Arc::clone(&state), text.clone()).await {
                 Ok(v) => {
                     let mut out = v;
                     if let Some(obj) = out.as_object_mut() {
@@ -727,8 +637,17 @@ async fn main() -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or(cli.workspace);
+    let model = ModelConfig::from_env();
 
-    tracing::info!(%control, %bind, workspace = %workspace.display(), "petard-host starting");
-    let state = Arc::new(Mutex::new(HostState::new(control, workspace)));
+    tracing::info!(
+        %control,
+        %bind,
+        workspace = %workspace.display(),
+        provider = model.label(),
+        provider_ready = model.ready(),
+        model = %model.model,
+        "petard-host starting"
+    );
+    let state = Arc::new(Mutex::new(HostState::new(control, workspace, model)));
     serve_http(&bind, state).await
 }
