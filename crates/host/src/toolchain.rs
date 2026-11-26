@@ -133,38 +133,69 @@ pub async fn exec_build(
 }
 
 async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
-    let source = args
-        .get("source")
-        .and_then(|v| v.as_str())
-        .unwrap_or("bugsum.c");
     let output = args
         .get("output")
         .and_then(|v| v.as_str())
         .unwrap_or("bugsum");
-    let src = resolve_in_project(project_root, source)?;
-    let out = resolve_in_project(project_root, output)?;
-    if !src.is_file() {
-        bail!("source not found: {source}");
+    let mut sources: Vec<String> = args
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if sources.is_empty() {
+        let source = args
+            .get("source")
+            .and_then(|v| v.as_str())
+            .unwrap_or("bugsum.c");
+        sources.push(source.to_string());
     }
+    if sources.len() > 32 {
+        bail!("too many sources (max 32)");
+    }
+    let mut resolved = Vec::new();
+    for s in &sources {
+        let path = resolve_in_project(project_root, s)?;
+        if !path.is_file() {
+            bail!("source not found: {s}");
+        }
+        resolved.push(path);
+    }
+    let out = resolve_in_project(project_root, output)?;
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).ok();
     }
     let mut cmd = Command::new("gcc");
     cmd.current_dir(project_root)
         .args(["-O0", "-g", "-fno-omit-frame-pointer", "-o"])
-        .arg(&out)
-        .arg(&src);
+        .arg(&out);
+    for path in &resolved {
+        cmd.arg(path);
+    }
     let (code, stdout, stderr) =
         run_cmd(cmd, Duration::from_secs(BUILD_TIMEOUT_SECS)).await?;
+    let mut command_json = vec![
+        "gcc".to_string(),
+        "-O0".to_string(),
+        "-g".to_string(),
+        "-fno-omit-frame-pointer".to_string(),
+        "-o".to_string(),
+        output.to_string(),
+    ];
+    command_json.extend(sources.iter().cloned());
     Ok(json!({
         "ok": code == 0,
         "toolchain": "c-gnu",
-        "command": ["gcc", "-O0", "-g", "-fno-omit-frame-pointer", "-o", output, source],
+        "command": command_json,
         "exit_code": code,
         "stdout": stdout,
         "stderr": stderr,
         "binary": if code == 0 { json!(out.display().to_string()) } else { Value::Null },
         "binary_rel": if code == 0 { json!(output) } else { Value::Null },
+        "sources": sources,
     }))
 }
 

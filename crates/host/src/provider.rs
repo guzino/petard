@@ -346,11 +346,16 @@ pub fn host_local_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "exec_build",
-                "description": "Allowlisted build for the project toolchain (c-gnu: gcc; python3: py_compile; node22: node --check; rust-stable: rustc/cargo). No raw shell.",
+                "description": "Allowlisted build for the project toolchain (c-gnu: gcc single or multi-TU via sources[]; python3: py_compile; node22: node --check; rust-stable: rustc/cargo). No raw shell.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "source": { "type": "string", "description": "Relative source path (default bugsum.c / main.py / main.js / main.rs)" },
+                        "sources": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "c-gnu only: multiple relative .c files to link together (preferred over source when >1 TU)"
+                        },
                         "output": { "type": "string", "description": "Relative output binary name for c-gnu/rustc" }
                     }
                 }
@@ -386,7 +391,7 @@ pub fn system_prompt(
          (workspace_list, workspace_read, workspace_write), and allowlisted build/run tools \
          (exec_build, run_binary). \
          File tool paths are relative to the active project workspace root (not absolute). \
-         Prefer short tool sequences. For C projects: workspace_write source, exec_build, \
+         Prefer short tool sequences. For C projects: workspace_write sources, exec_build with sources[] when multi-file, \
          then launch the built binary path under the project (absolute sandbox path), \
          set_breakpoint/continue/get_regs/read_memory, then project. \
          Always call `reset` first if a previous target may linger. \

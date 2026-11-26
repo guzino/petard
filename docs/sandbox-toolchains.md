@@ -5,7 +5,7 @@
 | Profile id | Tools | `exec_build` | `run_binary` |
 |------------|-------|--------------|--------------|
 | `none` | debugger only | error | project path or `/usr/local/bin/hello` |
-| `c-gnu` | `gcc`, `g++`, `make` | `gcc -O0 -g -o <output> <source>` | ELF under project |
+| `c-gnu` | `gcc`, `g++`, `make` | `gcc -O0 -g -o <output> <source\|sources[]>` | ELF under project |
 | `python3` | `python3` | `python3 -m py_compile` | `.py` via python3 |
 | `node22` | `node`, `npm` | `node --check` | `.js` via node |
 | `rust-stable` | `rustc`, `cargo` | `rustc` or `cargo build` | ELF under project |
