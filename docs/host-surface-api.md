@@ -99,6 +99,8 @@ Response includes `project` with `id`, `workspace_path` (`/workspace/projects/<i
 
 Body: `{ "message": "…" }`. Requires active `kind=chat` project. Starts stub or model tool loop.
 
+Model turns prepend `provider::system_prompt` (identity as agent-native debugger host, mission, capabilities, preferred live-state fix loop ending in `project`). Workspace path / name / toolchain are appended when a project is active.
+
 #### `GET /chat`
 
 Returns `chat` + `project` + provider fields.

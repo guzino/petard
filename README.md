@@ -71,7 +71,7 @@ python examples/smoke_replay_scrub.py
 | GET | `/project` | current project |
 | POST | `/chat` (`/api/chat`) | chat message → stub turn or model tool loop (kind=chat) |
 
-Projects land under **`/workspace/projects/<id>/`** (Docker volume `./workspace`). Markers also update `.petard/project.json` and `PROJECT.md` at the workspace root. Model turns put that workspace path into the system prompt.
+Projects land under **`/workspace/projects/<id>/`** (Docker volume `./workspace`). Markers also update `.petard/project.json` and `PROJECT.md` at the workspace root. Model turns inject a host **system playbook** (`provider::system_prompt`): identity as a live debugger IDE host (not a general chatbot), mission to find/fix via live state + `project` evidence, tool capabilities, and a preferred inspect → live patch → verify → workspace_write → `project` loop.
 
 #### Real model provider (H2 dogfood)
 
