@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pluggable model provider for host chat turns (H2).
-//! Default is stub (offline). `openai` uses OpenAI-compatible chat completions.
+//! Default is stub (offline). `openai` / `xai` use OpenAI-compatible chat completions.
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -10,8 +10,10 @@ use serde_json::{json, Value};
 use std::env;
 use std::time::Duration;
 
-const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
-const DEFAULT_MODEL: &str = "gpt-4o-mini";
+const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
+const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
+const DEFAULT_XAI_MODEL: &str = "grok-4-fast-non-reasoning";
 const DEFAULT_MAX_ROUNDS: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,8 @@ pub enum ProviderKind {
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub kind: ProviderKind,
+    /// Status label: stub | openai | xai
+    pub label: String,
     pub api_key: Option<String>,
     pub base_url: String,
     pub model: String,
@@ -35,29 +39,43 @@ impl ModelConfig {
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        let kind = match raw.as_str() {
-            "" | "stub" | "none" | "off" => ProviderKind::Stub,
-            "openai" | "openai_compatible" | "openai-compatible" => ProviderKind::OpenaiCompatible,
+        let (kind, label) = match raw.as_str() {
+            "" | "stub" | "none" | "off" => (ProviderKind::Stub, "stub".to_string()),
+            "openai" | "openai_compatible" | "openai-compatible" => {
+                (ProviderKind::OpenaiCompatible, "openai".to_string())
+            }
+            "xai" | "grok" => (ProviderKind::OpenaiCompatible, "xai".to_string()),
             other => {
                 tracing::warn!(provider = %other, "unknown PETARD_MODEL_PROVIDER; using stub");
-                ProviderKind::Stub
+                (ProviderKind::Stub, "stub".to_string())
             }
         };
         let api_key = env::var("PETARD_MODEL_API_KEY")
             .ok()
             .or_else(|| env::var("OPENAI_API_KEY").ok())
+            .or_else(|| env::var("XAI_API_KEY").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let default_base = if label == "xai" {
+            DEFAULT_XAI_BASE_URL
+        } else {
+            DEFAULT_OPENAI_BASE_URL
+        };
         let base_url = env::var("PETARD_MODEL_BASE_URL")
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+            .unwrap_or_else(|| default_base.to_string());
+        let default_model = if label == "xai" {
+            DEFAULT_XAI_MODEL
+        } else {
+            DEFAULT_OPENAI_MODEL
+        };
         let model = env::var("PETARD_MODEL_NAME")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .unwrap_or_else(|| default_model.to_string());
         let max_rounds = env::var("PETARD_MODEL_MAX_ROUNDS")
             .ok()
             .and_then(|s| s.trim().parse().ok())
@@ -65,6 +83,7 @@ impl ModelConfig {
             .unwrap_or(DEFAULT_MAX_ROUNDS);
         Self {
             kind,
+            label,
             api_key,
             base_url,
             model,
@@ -72,11 +91,8 @@ impl ModelConfig {
         }
     }
 
-    pub fn label(&self) -> &'static str {
-        match self.kind {
-            ProviderKind::Stub => "stub",
-            ProviderKind::OpenaiCompatible => "openai",
-        }
+    pub fn label(&self) -> &str {
+        &self.label
     }
 
     /// Live chat completions path is usable (provider selected + key present).
