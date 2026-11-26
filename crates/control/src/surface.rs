@@ -4,33 +4,48 @@
 //! Live agent surface: HTTP static board + review artifacts + WebSocket feed.
 
 use crate::events::EventBus;
+use crate::mcp::AppState;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 
 const BOARD_HTML: &str = include_str!("../static/board.html");
+const DIFF_PEEK_LINES: usize = 48;
 
-pub async fn serve_surface(bind: &str, bus: Arc<EventBus>, review: PathBuf) -> Result<()> {
+pub async fn serve_surface(
+    bind: &str,
+    bus: Arc<EventBus>,
+    review: PathBuf,
+    state: Arc<Mutex<AppState>>,
+) -> Result<()> {
     let listener = TcpListener::bind(bind).await.context("bind surface HTTP")?;
     tracing::info!(%bind, "petard live surface listening (HTTP + WS)");
     loop {
         let (stream, peer) = listener.accept().await?;
         let bus = Arc::clone(&bus);
         let review = review.clone();
+        let state = Arc::clone(&state);
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(stream, bus, review).await {
+            if let Err(e) = handle_conn(stream, bus, review, state).await {
                 tracing::debug!(%peer, "surface client ended: {e:#}");
             }
         });
     }
 }
 
-async fn handle_conn(mut stream: TcpStream, bus: Arc<EventBus>, review: PathBuf) -> Result<()> {
+async fn handle_conn(
+    mut stream: TcpStream,
+    bus: Arc<EventBus>,
+    review: PathBuf,
+    state: Arc<Mutex<AppState>>,
+) -> Result<()> {
     let mut buf = vec![0u8; 4096];
     let n = stream.read(&mut buf).await?;
     if n == 0 {
@@ -38,10 +53,13 @@ async fn handle_conn(mut stream: TcpStream, bus: Arc<EventBus>, review: PathBuf)
     }
     let req = String::from_utf8_lossy(&buf[..n]);
     let first = req.lines().next().unwrap_or("");
-    let path = first.split_whitespace().nth(1).unwrap_or("/");
-    let path = path.split('?').next().unwrap_or(path);
+    let raw_path = first.split_whitespace().nth(1).unwrap_or("/");
+    let (path, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (raw_path, ""),
+    };
 
-    if is_websocket_upgrade(&req) && (path == "/ws" || path.starts_with("/ws?")) {
+    if is_websocket_upgrade(&req) && path == "/ws" {
         return accept_ws_with_preface(stream, &buf[..n], bus).await;
     }
 
@@ -70,11 +88,82 @@ async fn handle_conn(mut stream: TcpStream, bus: Arc<EventBus>, review: PathBuf)
         .await?;
         return Ok(());
     }
+    if path == "/companion" {
+        let body = companion_payload(&state, &review, query).await;
+        write_http(
+            &mut stream,
+            200,
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await?;
+        return Ok(());
+    }
     if let Some(rel) = path.strip_prefix("/review/") {
         return serve_review_file(&mut stream, &review, rel).await;
     }
     write_http(&mut stream, 404, "text/plain; charset=utf-8", b"not found").await?;
     Ok(())
+}
+
+async fn companion_payload(state: &Arc<Mutex<AppState>>, review: &Path, query: &str) -> String {
+    let params = parse_query(query);
+    let tool = params.get("tool").map(String::as_str);
+    let pid = params
+        .get("pid")
+        .and_then(|s| s.parse::<i32>().ok());
+    let op_id = params.get("op_id").cloned();
+
+    let app = state.lock().await;
+    let ir = app.session.ir.companion_view(tool, pid);
+    drop(app);
+
+    let diff_peek = read_peek(review, "DIFF.ir.patch")
+        .or_else(|| read_peek(review, "DIFF.patch"))
+        .unwrap_or_default();
+    let status_peek = read_peek(review, "STATUS.md").unwrap_or_default();
+    let has_dashboard = review.join("dashboard.html").is_file();
+    let has_ir_file = review.join("ir.json").is_file();
+
+    json!({
+        "type": "companion",
+        "op_id": op_id,
+        "ir": ir,
+        "projection": {
+            "has_dashboard": has_dashboard,
+            "has_ir_file": has_ir_file,
+            "dashboard_href": if has_dashboard { Some("/review/dashboard.html") } else { None::<&str> },
+            "ir_href": if has_ir_file { Some("/review/ir.json") } else { None::<&str> },
+            "diff_peek": diff_peek,
+            "status_peek": status_peek,
+        }
+    })
+    .to_string()
+}
+
+fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = match part.split_once('=') {
+            Some((a, b)) => (a, b),
+            None => (part, ""),
+        };
+        out.insert(percent_decode(k), percent_decode(v));
+    }
+    out
+}
+
+fn read_peek(review: &Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(review.join(name)).ok()?;
+    let mut lines = text.lines().take(DIFF_PEEK_LINES).collect::<Vec<_>>();
+    let truncated = text.lines().count() > DIFF_PEEK_LINES;
+    if truncated {
+        lines.push("...");
+    }
+    Some(lines.join("\n"))
 }
 
 async fn serve_review_file(stream: &mut TcpStream, review: &Path, rel: &str) -> Result<()> {

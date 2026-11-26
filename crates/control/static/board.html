@@ -46,6 +46,12 @@ html, body {
   overflow: hidden;
   animation: rise 0.55s ease-out both;
 }
+.stage {
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(16rem, 0.85fr);
+  gap: 0.85rem;
+}
 .top {
   flex: none;
   display: flex;
@@ -226,9 +232,14 @@ html, body {
   font-family: "Fragment Mono", monospace;
   color: var(--board-ink);
   animation: slideIn 0.35s ease-out both;
+  cursor: pointer;
 }
 .row.active {
   background: linear-gradient(90deg, rgba(240,180,41,0.14), transparent 55%);
+}
+.row.selected {
+  background: linear-gradient(90deg, rgba(62,207,190,0.14), transparent 60%);
+  box-shadow: inset 3px 0 0 var(--teal);
 }
 .row .op { color: var(--amber); font-weight: 400; }
 .row .tool { font-size: 0.95rem; letter-spacing: 0.02em; }
@@ -363,6 +374,135 @@ html, body {
 @keyframes spin {
   to { transform: rotate(360deg); }
 }
+.companion {
+  min-height: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  border-radius: 4px;
+  overflow: hidden;
+  background:
+    linear-gradient(180deg, rgba(255,255,255,0.03), transparent 28%),
+    var(--panel);
+  border: 1px solid rgba(230, 237, 245, 0.06);
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.45);
+  animation: rise 0.75s ease-out 0.12s both;
+}
+.companion-head {
+  padding: 0.9rem 1.1rem 0.75rem;
+  border-bottom: 1px solid var(--line);
+}
+.companion-kicker {
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.62rem;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.companion-title {
+  margin: 0.25rem 0 0;
+  font-family: "Syne", sans-serif;
+  font-weight: 700;
+  font-size: 1.15rem;
+  letter-spacing: -0.02em;
+}
+.companion-flight {
+  margin-top: 0.35rem;
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.72rem;
+  color: rgba(230, 237, 245, 0.55);
+  letter-spacing: 0.04em;
+}
+.companion-body {
+  min-height: 0;
+  overflow: auto;
+  padding: 0.85rem 1.1rem 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+.comp-section-label {
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.62rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(230, 237, 245, 0.38);
+  margin-bottom: 0.45rem;
+}
+.ir-nodes {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.ir-node {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  gap: 0.5rem;
+  align-items: baseline;
+  padding: 0.4rem 0;
+  border-bottom: 1px solid var(--line);
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.72rem;
+  animation: slideIn 0.3s ease-out both;
+}
+.ir-node .kind {
+  color: var(--teal);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-size: 0.62rem;
+}
+.ir-node .label {
+  color: var(--board-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.diff-peek, .status-peek {
+  margin: 0;
+  padding: 0.7rem 0.8rem;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--line);
+  color: rgba(230, 237, 245, 0.62);
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.68rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 12rem;
+  overflow: auto;
+}
+.atc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.atc-chip {
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.7rem;
+  padding: 0.45rem 0.55rem;
+  border-left: 2px solid var(--amber);
+  background: rgba(240, 180, 41, 0.08);
+  color: rgba(230, 237, 245, 0.78);
+}
+.comp-links a {
+  color: var(--teal);
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.72rem;
+  margin-right: 0.75rem;
+  text-decoration: none;
+}
+.comp-links a:hover { text-decoration: underline; }
+.comp-empty {
+  color: rgba(230, 237, 245, 0.35);
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.75rem;
+  letter-spacing: 0.04em;
+}
+@media (max-width: 980px) {
+  .stage {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1.2fr) minmax(12rem, 0.8fr);
+  }
+}
 @media (max-width: 820px) {
   .board-head, .row {
     grid-template-columns: 5.5rem 6.5rem 1fr 5rem;
@@ -370,7 +510,7 @@ html, body {
   .board-head span:nth-child(5),
   .board-head span:nth-child(6),
   .row .press-cell,
-  .row .status { display: none; }
+  .row .status-cell { display: none; }
 }
 @media (max-width: 520px) {
   .top { flex-direction: column; align-items: stretch; gap: 0.65rem; }
@@ -394,17 +534,41 @@ html, body {
         <div class="conn" id="conn" aria-live="polite"><span class="spin" aria-hidden="true"></span><span class="label-text">connecting</span></div>
       </div>
     </header>
-    <div class="board-shell" aria-label="Live operations board">
-      <div class="board-head" aria-hidden="true">
-        <span>Op</span><span>Tool</span><span>Route</span><span>Duration</span><span>Press</span><span>Status</span>
+    <div class="stage">
+      <div class="board-shell" aria-label="Live operations board">
+        <div class="board-head" aria-hidden="true">
+          <span>Op</span><span>Tool</span><span>Route</span><span>Duration</span><span>Press</span><span>Status</span>
+        </div>
+        <div class="timeline" id="timeline" aria-label="Press release timeline">
+          <span class="timeline-label">Press</span>
+          <div class="timeline-track" id="timeline-track"></div>
+        </div>
+        <ul class="rows" id="rows">
+          <li class="empty" id="empty">Waiting for agent traffic on MCP :7400...</li>
+        </ul>
       </div>
-      <div class="timeline" id="timeline" aria-label="Press release timeline">
-        <span class="timeline-label">Press</span>
-        <div class="timeline-track" id="timeline-track"></div>
-      </div>
-      <ul class="rows" id="rows">
-        <li class="empty" id="empty">Waiting for agent traffic on MCP :7400...</li>
-      </ul>
+      <aside class="companion" id="companion" aria-label="IR and projection companion">
+        <div class="companion-head">
+          <div class="companion-kicker">Companion</div>
+          <h2 class="companion-title">What this flight changed</h2>
+          <div class="companion-flight" id="comp-flight">Select a strip</div>
+        </div>
+        <div class="companion-body">
+          <section>
+            <div class="comp-section-label">IR subgraph</div>
+            <div class="ir-nodes" id="comp-ir"><div class="comp-empty">No IR yet</div></div>
+          </section>
+          <section>
+            <div class="comp-section-label">ATC instructions</div>
+            <div class="atc-list" id="comp-atc"><div class="comp-empty">None</div></div>
+          </section>
+          <section>
+            <div class="comp-section-label">Projection peek</div>
+            <div class="comp-links" id="comp-links"></div>
+            <pre class="diff-peek" id="comp-diff">No projection yet</pre>
+          </section>
+        </div>
+      </aside>
     </div>
   </section>
 <script>
@@ -420,6 +584,13 @@ html, body {
   const ops = new Map();
   const timelineTrack = document.getElementById("timeline-track");
   const TIMELINE_CAP = 24;
+  let selectedId = null;
+  let companionTimer = null;
+  const compFlight = document.getElementById("comp-flight");
+  const compIr = document.getElementById("comp-ir");
+  const compAtc = document.getElementById("comp-atc");
+  const compDiff = document.getElementById("comp-diff");
+  const compLinks = document.getElementById("comp-links");
 
   function setConn(state, text) {
     const working = state === "live" && [...ops.values()].some(function (op) {
@@ -473,9 +644,103 @@ html, body {
         '<span class="clock"></span>' +
         '<span class="press-cell"><span class="press none">-</span></span>' +
         '<span class="status-cell"><span class="status"></span><span class="stop"></span></span>';
+      li.addEventListener("click", function () {
+        selectOp(op.op_id, true);
+      });
       rowsEl.insertBefore(li, rowsEl.firstChild);
     }
     return li;
+  }
+
+  function selectOp(opId, userClick) {
+    selectedId = opId;
+    document.querySelectorAll(".row.selected").forEach(function (el) {
+      el.classList.remove("selected");
+    });
+    const li = document.getElementById("row-" + opId);
+    if (li) li.classList.add("selected");
+    const op = ops.get(opId);
+    if (op) {
+      compFlight.textContent =
+        op.op_id + " · " + op.tool +
+        (op.target_pid != null ? " · pid " + op.target_pid : "") +
+        (op.status ? " · " + op.status : "");
+      scheduleCompanion(op);
+    } else if (userClick) {
+      compFlight.textContent = "Select a strip";
+    }
+  }
+
+  function scheduleCompanion(op) {
+    if (companionTimer) clearTimeout(companionTimer);
+    companionTimer = setTimeout(function () { loadCompanion(op); }, 80);
+  }
+
+  function loadCompanion(op) {
+    const q = new URLSearchParams();
+    if (op.op_id) q.set("op_id", op.op_id);
+    if (op.tool) q.set("tool", op.tool);
+    if (op.target_pid != null) q.set("pid", String(op.target_pid));
+    fetch("/companion?" + q.toString())
+      .then(function (r) { return r.json(); })
+      .then(renderCompanion)
+      .catch(function () {
+        compIr.innerHTML = '<div class="comp-empty">Companion unavailable</div>';
+      });
+  }
+
+  function renderCompanion(data) {
+    const ir = data.ir || {};
+    const nodes = ir.nodes || [];
+    if (!nodes.length) {
+      compIr.innerHTML = '<div class="comp-empty">No matching IR nodes</div>';
+    } else {
+      compIr.innerHTML = "";
+      nodes.forEach(function (n) {
+        const row = document.createElement("div");
+        row.className = "ir-node";
+        row.innerHTML =
+          '<span class="kind"></span><span class="label"></span>';
+        row.querySelector(".kind").textContent = n.kind || "?";
+        row.querySelector(".label").textContent = n.label || n.id || "";
+        compIr.appendChild(row);
+      });
+    }
+
+    const atc = ir.atc || [];
+    if (!atc.length) {
+      compAtc.innerHTML = '<div class="comp-empty">None</div>';
+    } else {
+      compAtc.innerHTML = "";
+      atc.forEach(function (a) {
+        const chip = document.createElement("div");
+        chip.className = "atc-chip";
+        const text = typeof a.text === "string" ? a.text : (a.label || a.id);
+        chip.textContent = text;
+        compAtc.appendChild(chip);
+      });
+    }
+
+    const proj = data.projection || {};
+    compLinks.innerHTML = "";
+    if (proj.dashboard_href) {
+      const a = document.createElement("a");
+      a.href = proj.dashboard_href;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.textContent = "dashboard";
+      compLinks.appendChild(a);
+    }
+    if (proj.ir_href) {
+      const a = document.createElement("a");
+      a.href = proj.ir_href;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.textContent = "ir.json";
+      compLinks.appendChild(a);
+    }
+    const peek = proj.diff_peek || proj.status_peek || "";
+    compDiff.textContent = peek || "No projection yet";
   }
 
   function pushTimeline(ev) {
@@ -494,6 +759,7 @@ html, body {
   function render(op) {
     const li = ensureRow(op);
     li.classList.toggle("active", op.status === "in-flight");
+    li.classList.toggle("selected", op.op_id === selectedId);
     li.querySelector(".op").textContent = op.op_id;
     li.querySelector(".tool").textContent = op.tool;
     const pidEl = li.querySelector(".pid");
@@ -561,6 +827,7 @@ html, body {
       };
       ops.set(ev.op_id, op);
       render(op);
+      if (!selectedId || op.status === "in-flight") selectOp(op.op_id, false);
       refreshWorking();
       return;
     }
@@ -583,6 +850,7 @@ html, body {
       op.links = Array.isArray(ev.links) ? ev.links : [];
       ops.set(ev.op_id, op);
       render(op);
+      if (!selectedId || selectedId === op.op_id) selectOp(op.op_id, false);
       refreshWorking();
     }
   }
