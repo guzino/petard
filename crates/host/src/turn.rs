@@ -8,13 +8,21 @@ use crate::toolchain;
 use crate::workspace_fs;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
 use crate::{ChatMessage, HostState, HostStatus};
+
+/// Background rebuild started after a safe promote (live proof already done).
+struct SpeculativeRebuild {
+    args: Value,
+    handle: JoinHandle<Result<Value>>,
+}
 
 struct McpClient {
     reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
@@ -108,6 +116,56 @@ pub struct TurnStats {
     pub fast_model_rounds: u32,
     pub host_local_mechanical_ops: u32,
     pub context_pack_chars: u32,
+    pub build_cache_hits: u32,
+    pub build_cache_misses: u32,
+    pub last_build_ms: u64,
+    pub last_build_cache: Option<String>,
+    pub speculative_rebuilds: u32,
+    pub speculative_rebuild_joined: u32,
+    pub rebuilds_this_turn: u32,
+}
+
+fn note_build_result(stats: &mut TurnStats, result: &Value) {
+    let cache = result
+        .get("cache")
+        .and_then(|v| v.as_str())
+        .unwrap_or("miss");
+    let ms = result
+        .get("build_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    stats.last_build_ms = ms;
+    stats.last_build_cache = Some(cache.to_string());
+    if cache == "hit" {
+        stats.build_cache_hits = stats.build_cache_hits.saturating_add(1);
+    } else {
+        stats.build_cache_misses = stats.build_cache_misses.saturating_add(1);
+        stats.rebuilds_this_turn = stats.rebuilds_this_turn.saturating_add(1);
+    }
+}
+
+fn build_args_equivalent(a: &Value, b: &Value) -> bool {
+    let out_a = a.get("output").and_then(|v| v.as_str()).unwrap_or("bugsum");
+    let out_b = b.get("output").and_then(|v| v.as_str()).unwrap_or("bugsum");
+    if out_a != out_b {
+        return false;
+    }
+    let srcs_a: Vec<&str> = a
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    let srcs_b: Vec<&str> = b
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    if !srcs_a.is_empty() || !srcs_b.is_empty() {
+        return srcs_a == srcs_b;
+    }
+    let sa = a.get("source").and_then(|v| v.as_str()).unwrap_or("bugsum.c");
+    let sb = b.get("source").and_then(|v| v.as_str()).unwrap_or("bugsum.c");
+    sa == sb
 }
 
 pub async fn run_stub_turn(control: String, cancel: Arc<AtomicBool>, state: Arc<Mutex<HostState>>) {
@@ -318,13 +376,15 @@ async fn model_turn_inner(
     let mut inspect = InspectFreshness::default();
     let mut hot_path_fired = false;
     let mut last_build_args: Option<Value> = {
-        let st = state.lock().await;
+        let mut st = state.lock().await;
+        st.rebuilds_this_turn = 0;
         st.last_build_args.clone()
     };
     let mut last_run_binary_path: Option<String> = {
         let st = state.lock().await;
         st.last_run_binary_path.clone()
     };
+    let mut speculative: Option<SpeculativeRebuild> = None;
 
     // Helper: record host-local verify signal after each tool result.
     let note_tool_result = |name: &str,
@@ -507,24 +567,59 @@ async fn model_turn_inner(
                 &mut last_build_args,
                 &mut last_run_binary_path,
             );
+            if name == "exec_build" {
+                note_build_result(&mut stats, &result);
+            }
+            // P3: after live proof + promote, start background rebuild while other
+            // tools in this batch (and any model think) continue.
+            if name == "workspace_write"
+                && turn_tools.iter().any(|t| t == "write_memory")
+                && last_build_args.is_some()
+            {
+                maybe_spawn_speculative(
+                    state,
+                    &mut speculative,
+                    last_build_args.as_ref(),
+                    &mut stats,
+                )
+                .await;
+            } else if name == "workspace_write" {
+                // New promote without live proof yet: drop stale speculative work.
+                if let Some(prev) = speculative.take() {
+                    prev.handle.abort();
+                }
+            }
             update_debugger_from_tool(state, &name, &args_for_note, &result).await;
+            let duration_ms = result
+                .get("build_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             emit_host_op(
                 &name,
                 &args_summary,
                 board_ok,
                 board_err.as_deref(),
-                0,
+                duration_ms,
             )
             .await;
             {
                 let mut st = state.lock().await;
-                st.push_board_op(&name, board_ok, 0);
+                st.push_board_op(&name, board_ok, duration_ms);
                 st.ops_started = st.ops_started.saturating_add(1);
                 if let Some(ref b) = last_build_args {
                     st.last_build_args = Some(b.clone());
                 }
                 if let Some(ref p) = last_run_binary_path {
                     st.last_run_binary_path = Some(p.clone());
+                }
+                if name == "exec_build" {
+                    st.last_build_ms = stats.last_build_ms;
+                    st.last_build_cache = stats.last_build_cache.clone();
+                    st.build_cache_hits = stats.build_cache_hits;
+                    st.build_cache_misses = stats.build_cache_misses;
+                    st.rebuilds_this_turn = stats.rebuilds_this_turn;
+                    st.speculative_rebuilds = stats.speculative_rebuilds;
+                    st.speculative_rebuild_joined = stats.speculative_rebuild_joined;
                 }
             }
             stats.ops = stats.ops.saturating_add(1);
@@ -562,6 +657,7 @@ async fn model_turn_inner(
                 &mut last_run_binary_path,
                 &mut messages,
                 &mut stats,
+                &mut speculative,
             )
             .await?;
             if n > 0 {
@@ -632,6 +728,7 @@ async fn model_turn_inner(
             &mut last_run_binary_path,
             &mut messages,
             &mut stats,
+            &mut speculative,
         )
         .await?;
     }
@@ -772,10 +869,16 @@ async fn model_turn_inner(
                     &mut last_run_binary_path,
                     &mut messages,
                     &mut stats,
+                    &mut speculative,
                 )
                 .await?;
             }
         }
+    }
+
+    // Drop unused speculative work at end of turn.
+    if let Some(prev) = speculative.take() {
+        prev.handle.abort();
     }
 
     if final_text.is_empty() {
@@ -905,6 +1008,105 @@ async fn update_debugger_from_tool(
     }
 }
 
+async fn maybe_spawn_speculative(
+    state: &Arc<Mutex<HostState>>,
+    speculative: &mut Option<SpeculativeRebuild>,
+    last_build_args: Option<&Value>,
+    stats: &mut TurnStats,
+) {
+    let Some(args) = last_build_args.cloned() else {
+        return;
+    };
+    if let Some(prev) = speculative.take() {
+        prev.handle.abort();
+    }
+    let prepared = {
+        let st = state.lock().await;
+        st.project.as_ref().and_then(|p| {
+            let root = PathBuf::from(&p.workspace_path);
+            let profile = toolchain::ToolchainProfile::parse(&p.toolchain).ok()?;
+            Some((root, profile))
+        })
+    };
+    let Some((root, profile)) = prepared else {
+        return;
+    };
+    let args_for_task = args.clone();
+    let handle = tokio::spawn(async move {
+        toolchain::exec_build(&root, profile, &args_for_task).await
+    });
+    *speculative = Some(SpeculativeRebuild { args, handle });
+    stats.speculative_rebuilds = stats.speculative_rebuilds.saturating_add(1);
+    {
+        let mut st = state.lock().await;
+        st.speculative_rebuilds = stats.speculative_rebuilds;
+    }
+    tracing::info!("speculative rebuild started after promote");
+}
+
+async fn record_completed_build(
+    state: &Arc<Mutex<HostState>>,
+    args: &Value,
+    result: &Value,
+    turn_tools: &mut Vec<String>,
+    last_build: &mut Option<Value>,
+    last_bin: &mut Option<String>,
+    stats: &mut TurnStats,
+    joined_speculative: bool,
+) -> bool {
+    let ok = result.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+    let build_ms = result
+        .get("build_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache = result
+        .get("cache")
+        .and_then(|v| v.as_str())
+        .unwrap_or("miss");
+    note_build_result(stats, result);
+    if joined_speculative {
+        stats.speculative_rebuild_joined =
+            stats.speculative_rebuild_joined.saturating_add(1);
+    }
+    turn_tools.push("exec_build".to_string());
+    if ok {
+        *last_build = Some(args.clone());
+        if let Some(out) = args.get("output").and_then(|v| v.as_str()) {
+            *last_bin = Some(out.to_string());
+        } else if let Some(bin) = result.get("binary").and_then(|v| v.as_str()) {
+            *last_bin = Some(bin.to_string());
+        }
+    }
+    let summary = format!(
+        "source={}, output={}, cache={cache}{}",
+        args.get("source").and_then(|v| v.as_str()).unwrap_or("-"),
+        args.get("output").and_then(|v| v.as_str()).unwrap_or("-"),
+        if joined_speculative { ", speculative" } else { "" }
+    );
+    emit_host_op("exec_build", &summary, ok, None, build_ms).await;
+    {
+        let mut st = state.lock().await;
+        st.push_board_op("exec_build", ok, build_ms);
+        st.ops_started = st.ops_started.saturating_add(1);
+        st.last_build_ms = stats.last_build_ms;
+        st.last_build_cache = stats.last_build_cache.clone();
+        st.build_cache_hits = stats.build_cache_hits;
+        st.build_cache_misses = stats.build_cache_misses;
+        st.rebuilds_this_turn = stats.rebuilds_this_turn;
+        st.speculative_rebuilds = stats.speculative_rebuilds;
+        st.speculative_rebuild_joined = stats.speculative_rebuild_joined;
+        if let Some(ref b) = *last_build {
+            st.last_build_args = Some(b.clone());
+        }
+        if let Some(ref p) = *last_bin {
+            st.last_run_binary_path = Some(p.clone());
+        }
+    }
+    stats.ops = stats.ops.saturating_add(1);
+    stats.host_local_mechanical_ops = stats.host_local_mechanical_ops.saturating_add(1);
+    ok
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn host_local_exec_one(
     control: &str,
@@ -941,6 +1143,7 @@ async fn host_local_exec_one(
         *saw_ww = true;
         *rb_ok = None;
     } else if name == "exec_build" {
+        note_build_result(stats, &result);
         let ok = result.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
         if ok {
             *last_build = Some(args.clone());
@@ -957,11 +1160,22 @@ async fn host_local_exec_one(
         }
     }
     update_debugger_from_tool(state, &name, &args, &result).await;
-    emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), 0).await;
+    let duration_ms = result
+        .get("build_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), duration_ms).await;
     {
         let mut st = state.lock().await;
-        st.push_board_op(&name, board_ok, 0);
+        st.push_board_op(&name, board_ok, duration_ms);
         st.ops_started = st.ops_started.saturating_add(1);
+        if name == "exec_build" {
+            st.last_build_ms = stats.last_build_ms;
+            st.last_build_cache = stats.last_build_cache.clone();
+            st.build_cache_hits = stats.build_cache_hits;
+            st.build_cache_misses = stats.build_cache_misses;
+            st.rebuilds_this_turn = stats.rebuilds_this_turn;
+        }
         if let Some(ref b) = *last_build {
             st.last_build_args = Some(b.clone());
         }
@@ -991,43 +1205,180 @@ async fn run_host_local_mechanical(
     last_bin: &mut Option<String>,
     messages: &mut Vec<ChatMsg>,
     stats: &mut TurnStats,
+    speculative: &mut Option<SpeculativeRebuild>,
 ) -> Result<u32> {
     let mut did = 0u32;
 
     match action {
         provider::HostLocalAction::RebuildVerifyProject => {
             if let Some(build_args) = last_build.clone() {
-                let ok = host_local_exec_one(control, state, cancel, client.as_deref_mut(), "exec_build", build_args, turn_tools, saw_ww, rb_ok, last_build, last_bin, stats)
-                .await?;
-                did += 1;
-                if ok {
-                    if let Some(path) = last_bin.clone() {
-                        let _ = host_local_exec_one(control, state, cancel, client.as_deref_mut(), "run_binary", json!({ "path": path }), turn_tools, saw_ww, rb_ok, last_build, last_bin, stats)
-                        .await?;
-                        did += 1;
+                let mut used_speculative = false;
+                if let Some(spec) = speculative.take() {
+                    if build_args_equivalent(&spec.args, &build_args) {
+                        match spec.handle.await {
+                            Ok(Ok(result)) => {
+                                let ok = record_completed_build(
+                                    state,
+                                    &build_args,
+                                    &result,
+                                    turn_tools,
+                                    last_build,
+                                    last_bin,
+                                    stats,
+                                    true,
+                                )
+                                .await;
+                                used_speculative = true;
+                                did += 1;
+                                if ok {
+                                    if let Some(path) = last_bin.clone() {
+                                        let _ = host_local_exec_one(
+                                            control,
+                                            state,
+                                            cancel,
+                                            client.as_deref_mut(),
+                                            "run_binary",
+                                            json!({ "path": path }),
+                                            turn_tools,
+                                            saw_ww,
+                                            rb_ok,
+                                            last_build,
+                                            last_bin,
+                                            stats,
+                                        )
+                                        .await?;
+                                        did += 1;
+                                    }
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!("speculative rebuild failed: {e:#}");
+                            }
+                            Err(e) => {
+                                tracing::warn!("speculative rebuild join error: {e}");
+                            }
+                        }
+                    } else {
+                        spec.handle.abort();
+                    }
+                }
+                if !used_speculative {
+                    let ok = host_local_exec_one(
+                        control,
+                        state,
+                        cancel,
+                        client.as_deref_mut(),
+                        "exec_build",
+                        build_args,
+                        turn_tools,
+                        saw_ww,
+                        rb_ok,
+                        last_build,
+                        last_bin,
+                        stats,
+                    )
+                    .await?;
+                    did += 1;
+                    if ok {
+                        if let Some(path) = last_bin.clone() {
+                            let _ = host_local_exec_one(
+                                control,
+                                state,
+                                cancel,
+                                client.as_deref_mut(),
+                                "run_binary",
+                                json!({ "path": path }),
+                                turn_tools,
+                                saw_ww,
+                                rb_ok,
+                                last_build,
+                                last_bin,
+                                stats,
+                            )
+                            .await?;
+                            did += 1;
+                        }
                     }
                 }
             }
             if *rb_ok == Some(true) && !turn_tools.iter().any(|t| t == "project") {
-                let _ = host_local_exec_one(control, state, cancel, client.as_deref_mut(), "project", json!({}), turn_tools, saw_ww, rb_ok, last_build, last_bin, stats)
+                let _ = host_local_exec_one(
+                    control,
+                    state,
+                    cancel,
+                    client.as_deref_mut(),
+                    "project",
+                    json!({}),
+                    turn_tools,
+                    saw_ww,
+                    rb_ok,
+                    last_build,
+                    last_bin,
+                    stats,
+                )
                 .await?;
                 did += 1;
             }
         }
         provider::HostLocalAction::VerifyProject => {
+            if let Some(prev) = speculative.take() {
+                prev.handle.abort();
+            }
             if let Some(path) = last_bin.clone() {
-                let _ = host_local_exec_one(control, state, cancel, client.as_deref_mut(), "run_binary", json!({ "path": path }), turn_tools, saw_ww, rb_ok, last_build, last_bin, stats)
+                let _ = host_local_exec_one(
+                    control,
+                    state,
+                    cancel,
+                    client.as_deref_mut(),
+                    "run_binary",
+                    json!({ "path": path }),
+                    turn_tools,
+                    saw_ww,
+                    rb_ok,
+                    last_build,
+                    last_bin,
+                    stats,
+                )
                 .await?;
                 did += 1;
             }
             if *rb_ok == Some(true) && !turn_tools.iter().any(|t| t == "project") {
-                let _ = host_local_exec_one(control, state, cancel, client.as_deref_mut(), "project", json!({}), turn_tools, saw_ww, rb_ok, last_build, last_bin, stats)
+                let _ = host_local_exec_one(
+                    control,
+                    state,
+                    cancel,
+                    client.as_deref_mut(),
+                    "project",
+                    json!({}),
+                    turn_tools,
+                    saw_ww,
+                    rb_ok,
+                    last_build,
+                    last_bin,
+                    stats,
+                )
                 .await?;
                 did += 1;
             }
         }
         provider::HostLocalAction::ProjectOnly => {
-            let _ = host_local_exec_one(control, state, cancel, client.as_deref_mut(), "project", json!({}), turn_tools, saw_ww, rb_ok, last_build, last_bin, stats)
+            if let Some(prev) = speculative.take() {
+                prev.handle.abort();
+            }
+            let _ = host_local_exec_one(
+                control,
+                state,
+                cancel,
+                client.as_deref_mut(),
+                "project",
+                json!({}),
+                turn_tools,
+                saw_ww,
+                rb_ok,
+                last_build,
+                last_bin,
+                stats,
+            )
             .await?;
             did += 1;
         }
@@ -1314,6 +1665,13 @@ async fn finish_turn(
             st.fast_model_rounds = stats.fast_model_rounds;
             st.host_local_mechanical_ops = stats.host_local_mechanical_ops;
             st.last_context_pack_chars = stats.context_pack_chars;
+            st.build_cache_hits = stats.build_cache_hits;
+            st.build_cache_misses = stats.build_cache_misses;
+            st.last_build_ms = stats.last_build_ms;
+            st.last_build_cache = stats.last_build_cache.clone();
+            st.speculative_rebuilds = stats.speculative_rebuilds;
+            st.speculative_rebuild_joined = stats.speculative_rebuild_joined;
+            st.rebuilds_this_turn = stats.rebuilds_this_turn;
             st.status = HostStatus::Idle;
             st.last_error = None;
             if kind == "stub" {
@@ -1337,6 +1695,12 @@ async fn finish_turn(
                 host_local = stats.host_local_mechanical_ops,
                 pack_chars = stats.context_pack_chars,
                 skipped_inspect = stats.skipped_redundant_inspects,
+                cache_hits = stats.build_cache_hits,
+                cache_misses = stats.build_cache_misses,
+                last_build_ms = stats.last_build_ms,
+                speculative = stats.speculative_rebuilds,
+                speculative_joined = stats.speculative_rebuild_joined,
+                rebuilds = stats.rebuilds_this_turn,
                 kind,
                 "turn complete"
             );

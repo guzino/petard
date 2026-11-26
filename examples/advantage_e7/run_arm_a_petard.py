@@ -207,6 +207,9 @@ def main() -> int:
     )
     evidence["seed_build_ok"] = built.get("ok")
     evidence["seed_build_seconds"] = round(time.perf_counter() - t_build0, 2)
+    evidence["seed_build_ms"] = built.get("build_ms")
+    evidence["seed_build_cache"] = built.get("cache")
+    evidence["seed_objects_rebuilt"] = built.get("objects_rebuilt")
     ok0, out0, code0 = run_once()
     evidence["seed_run"] = {"ok": ok0, "stdout": out0, "exit_code": code0}
     evidence["notes"].append(
@@ -303,6 +306,13 @@ def main() -> int:
     evidence["fast_model_rounds"] = st_after.get("fast_model_rounds")
     evidence["host_local_mechanical_ops"] = st_after.get("host_local_mechanical_ops")
     evidence["last_context_pack_chars"] = st_after.get("last_context_pack_chars")
+    evidence["build_cache_hits"] = st_after.get("build_cache_hits")
+    evidence["build_cache_misses"] = st_after.get("build_cache_misses")
+    evidence["last_build_ms"] = st_after.get("last_build_ms")
+    evidence["last_build_cache"] = st_after.get("last_build_cache")
+    evidence["speculative_rebuilds"] = st_after.get("speculative_rebuilds")
+    evidence["speculative_rebuild_joined"] = st_after.get("speculative_rebuild_joined")
+    evidence["rebuilds_this_turn"] = st_after.get("rebuilds_this_turn")
     evidence["fast_model"] = st_after.get("fast_model")
     evidence["provider"] = st_after.get("provider") or evidence["host_status_before"].get(
         "provider"
