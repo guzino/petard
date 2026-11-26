@@ -112,6 +112,9 @@ html, body {
   margin-left: 0.45rem;
 }
 .conn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
   font-family: "Fragment Mono", monospace;
   font-size: 0.7rem;
   letter-spacing: 0.14em;
@@ -121,6 +124,40 @@ html, body {
 }
 .conn.live { color: var(--teal); }
 .conn.dead { color: var(--danger); }
+.conn .spin {
+  width: 0.72rem;
+  height: 0.72rem;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  border-top-color: transparent;
+  opacity: 0.35;
+  flex: none;
+  transition: opacity 0.2s ease;
+}
+.conn.live:not(.working) .spin {
+  opacity: 0.55;
+  border-style: solid;
+  border-top-color: currentColor;
+  box-shadow: 0 0 0 3px rgba(62, 207, 190, 0.12);
+}
+.conn.working .spin {
+  opacity: 1;
+  border-top-color: transparent;
+  animation: spin 0.7s linear infinite;
+  box-shadow: 0 0 10px rgba(62, 207, 190, 0.35);
+}
+.conn.dead .spin {
+  opacity: 0.4;
+  border-color: currentColor;
+  border-top-color: currentColor;
+  animation: none;
+  box-shadow: none;
+}
+.conn.working .label-text::after {
+  content: " · working";
+  letter-spacing: 0.1em;
+  color: var(--amber);
+}
 .board-shell {
   position: relative;
   min-height: 0;
@@ -250,6 +287,9 @@ html, body {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.55; }
 }
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
 @media (max-width: 820px) {
   .board-head, .row {
     grid-template-columns: 5.5rem 6.5rem 1fr 5rem;
@@ -278,7 +318,7 @@ html, body {
           <span class="label">Attached</span>
           <span class="name" id="target-name">no target</span><span class="pid" id="target-pid"></span>
         </div>
-        <div class="conn" id="conn" aria-live="polite">connecting</div>
+        <div class="conn" id="conn" aria-live="polite"><span class="spin" aria-hidden="true"></span><span class="label-text">connecting</span></div>
       </div>
     </header>
     <div class="board-shell" aria-label="Live operations board">
@@ -295,10 +335,26 @@ html, body {
   const rowsEl = document.getElementById("rows");
   const empty = document.getElementById("empty");
   const conn = document.getElementById("conn");
+  const connLabel = conn.querySelector(".label-text");
   const targetEl = document.getElementById("target");
   const targetName = document.getElementById("target-name");
   const targetPid = document.getElementById("target-pid");
   const ops = new Map();
+
+  function setConn(state, text) {
+    const working = state === "live" && [...ops.values()].some(function (op) {
+      return op.status === "in-flight";
+    });
+    conn.className = "conn " + state + (working ? " working" : "");
+    if (connLabel) connLabel.textContent = text;
+  }
+
+  function refreshWorking() {
+    if (!conn.classList.contains("live") && !conn.classList.contains("dead")) return;
+    const state = conn.classList.contains("dead") ? "dead" : "live";
+    const text = state === "dead" ? "reconnecting" : "live";
+    setConn(state, text);
+  }
 
   function setTarget(pid, program) {
     if (pid == null || !program) {
@@ -381,6 +437,7 @@ html, body {
       };
       ops.set(ev.op_id, op);
       render(op);
+      refreshWorking();
       return;
     }
     if (ev.type === "op_ended") {
@@ -398,6 +455,7 @@ html, body {
       op.press = ev.press != null ? ev.press : op.press;
       ops.set(ev.op_id, op);
       render(op);
+      refreshWorking();
     }
   }
 
@@ -405,18 +463,17 @@ html, body {
     ops.forEach(function (op) {
       if (op.status === "in-flight") render(op);
     });
+    refreshWorking();
   }, 50);
 
   function connect() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(proto + "//" + location.host + "/ws");
     ws.onopen = function () {
-      conn.textContent = "live";
-      conn.className = "conn live";
+      setConn("live", "live");
     };
     ws.onclose = function () {
-      conn.textContent = "reconnecting";
-      conn.className = "conn dead";
+      setConn("dead", "reconnecting");
       setTimeout(connect, 1200);
     };
     ws.onerror = function () { ws.close(); };
