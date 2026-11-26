@@ -553,11 +553,23 @@ html, body {
   font-size: 0.68rem;
   color: rgba(230, 237, 245, 0.45);
   letter-spacing: 0.04em;
+  min-width: 9rem;
 }
 .row[hidden] { display: none !important; }
 .board-shell.replaying {
   outline: 1px solid rgba(240, 180, 41, 0.25);
   outline-offset: -1px;
+}
+.board-shell.scrubbing .row,
+.board-shell.scrubbing .tick {
+  animation: none !important;
+}
+.board-shell.scrubbing .rows {
+  contain: layout paint;
+}
+.board-shell.scrubbing #companion,
+.board-shell.replaying.scrubbing ~ .companion {
+  pointer-events: none;
 }
 @media (max-width: 980px) {
   .stage {
@@ -605,9 +617,10 @@ html, body {
           </div>
           <div class="replay-bar" aria-label="Flight replay">
             <span class="replay-label">Replay</span>
-            <button type="button" class="chip" id="replay-toggle">Off</button>
-            <input type="range" class="replay-slider" id="replay-slider" min="0" max="0" value="0" disabled>
-            <span class="replay-meta" id="replay-meta">live</span>
+            <button type="button" class="chip" id="replay-toggle" title="Return to live tail">Live</button>
+            <input type="range" class="replay-slider" id="replay-slider" min="0" max="0" value="0" disabled
+              title="Drag to scrub completed flights. Release to settle the board.">
+            <span class="replay-meta" id="replay-meta">no flights yet</span>
           </div>
         </div>
         <div class="board-head" aria-hidden="true">
@@ -669,7 +682,10 @@ html, body {
   let filterPid = "all";
   let roster = [];
   let replaying = false;
-  let replayIndex = 0;
+  let scrubbing = false;
+  let replayMark = 0;
+  let pendingMark = null;
+  let scrubRaf = 0;
   const compFlight = document.getElementById("comp-flight");
   const compIr = document.getElementById("comp-ir");
   const compAtc = document.getElementById("comp-atc");
@@ -714,8 +730,9 @@ html, body {
     return String(m).padStart(2, "0") + ":" + String(rem).padStart(2, "0") + "." + String(frac).padStart(2, "0");
   }
 
-  function ensureRow(op) {
-    if (empty) empty.remove();
+  function ensureRow(op, appendChrono) {
+    const emptyEl = document.getElementById("empty");
+    if (emptyEl) emptyEl.remove();
     let li = document.getElementById("row-" + op.op_id);
     if (!li) {
       li = document.createElement("li");
@@ -731,7 +748,8 @@ html, body {
       li.addEventListener("click", function () {
         selectOp(op.op_id, true);
       });
-      rowsEl.insertBefore(li, rowsEl.firstChild);
+      if (appendChrono) rowsEl.appendChild(li);
+      else rowsEl.insertBefore(li, rowsEl.firstChild);
     }
     return li;
   }
@@ -749,7 +767,7 @@ html, body {
         op.op_id + " · " + op.tool +
         (op.target_pid != null ? " · pid " + op.target_pid : "") +
         (op.status ? " · " + op.status : "");
-      scheduleCompanion(op);
+      if (!scrubbing) scheduleCompanion(op);
     } else if (userClick) {
       compFlight.textContent = "Select a strip";
     }
@@ -840,8 +858,8 @@ html, body {
     timelineTrack.scrollLeft = timelineTrack.scrollWidth;
   }
 
-  function render(op) {
-    const li = ensureRow(op);
+  function render(op, appendChrono) {
+    const li = ensureRow(op, appendChrono);
     li.dataset.pid = op.target_pid != null ? String(op.target_pid) : "";
     li.classList.toggle("active", op.status === "in-flight" && !replaying);
     li.classList.toggle("selected", op.op_id === selectedId);
@@ -935,61 +953,240 @@ html, body {
     renderFilters();
   }
 
+  /** Flight marks = op_started/op_ended only so each scrub step changes the board. */
+  function flightMarks() {
+    const marks = [];
+    for (let i = 0; i < eventLog.length; i++) {
+      const e = eventLog[i];
+      if (e && (e.type === "op_started" || e.type === "op_ended")) {
+        marks.push({
+          logIndex: i,
+          type: e.type,
+          op_id: e.op_id,
+          tool: e.tool || "?",
+          label: (e.op_id || "?") + " " + (e.tool || "") + (e.type === "op_ended" ? " end" : " start"),
+        });
+      }
+    }
+    return marks;
+  }
+
   function appendLog(ev) {
     if (!ev || !ev.type || ev.type === "snapshot") return;
     eventLog.push(ev);
-    if (!replaying) {
-      replaySlider.max = String(Math.max(0, eventLog.length - 1));
-      replaySlider.value = String(eventLog.length - 1);
-      replayMeta.textContent = eventLog.length + " flights logged";
+    refreshSliderBounds(!replaying);
+  }
+
+  function refreshSliderBounds(snapToEnd) {
+    const marks = flightMarks();
+    const max = Math.max(0, marks.length - 1);
+    replaySlider.disabled = marks.length === 0;
+    replaySlider.min = "0";
+    replaySlider.max = String(max);
+    if (snapToEnd && !replaying) {
+      replaySlider.value = String(max);
+      replayMeta.textContent = marks.length ? marks.length + " flights · live" : "no flights yet";
+    } else if (replaying && !scrubbing) {
+      replayMeta.textContent = "replay " + (replayMark + 1) + "/" + marks.length;
     }
   }
 
-  function rebuildFromLog(upto) {
+  function materialize(uptoLogIndex) {
+    const map = new Map();
+    const ticks = [];
+    let nextRoster = null;
+    let nextTarget = null;
+    for (let i = 0; i <= uptoLogIndex && i < eventLog.length; i++) {
+      const ev = eventLog[i];
+      if (ev.type === "target_changed") {
+        nextTarget = { pid: ev.pid, program: ev.program };
+      } else if (ev.type === "targets_changed") {
+        nextRoster = ev.targets || [];
+        if (ev.active_pid != null) {
+          const hit = nextRoster.find(function (t) { return t.pid === ev.active_pid; });
+          const prog = hit && (hit.binary || "").split(/[\\/]/).pop();
+          nextTarget = { pid: ev.active_pid, program: prog || ("pid:" + ev.active_pid) };
+        }
+      } else if (ev.type === "press_timeline" && ev.press) {
+        ticks.push(ev);
+      } else if (ev.type === "op_started") {
+        map.set(ev.op_id, {
+          op_id: ev.op_id,
+          tool: ev.tool,
+          args_summary: ev.args_summary,
+          press: ev.press,
+          status: "in-flight",
+          t0: ev.t0_unix_ms || 0,
+          duration_ms: null,
+          target_pid: ev.target_pid,
+          links: [],
+          stop_reason: null,
+        });
+      } else if (ev.type === "op_ended") {
+        let op = map.get(ev.op_id);
+        if (!op) {
+          op = {
+            op_id: ev.op_id,
+            tool: ev.tool,
+            args_summary: "-",
+            t0: 0,
+            links: [],
+          };
+        }
+        op.status = ev.status || "done";
+        op.duration_ms = ev.duration_ms;
+        op.press = ev.press != null ? ev.press : op.press;
+        op.target_pid = ev.target_pid != null ? ev.target_pid : op.target_pid;
+        op.stop_reason = ev.stop_reason || null;
+        op.links = Array.isArray(ev.links) ? ev.links : [];
+        map.set(ev.op_id, op);
+      }
+    }
+    return { map: map, ticks: ticks, roster: nextRoster, target: nextTarget };
+  }
+
+  function syncBoardFromState(state) {
+    const keep = new Set(state.map.keys());
+    rowsEl.querySelectorAll(".row").forEach(function (el) {
+      const id = el.id.replace(/^row-/, "");
+      if (!keep.has(id)) el.remove();
+    });
     ops.clear();
-    rowsEl.querySelectorAll(".row").forEach(function (el) { el.remove(); });
-    if (timelineTrack) timelineTrack.innerHTML = "";
-    selectedId = null;
-    for (let i = 0; i <= upto && i < eventLog.length; i++) {
-      applyEvent(eventLog[i], true);
+    const ordered = Array.from(state.map.values());
+    ordered.forEach(function (op) {
+      ops.set(op.op_id, op);
+      render(op, true);
+    });
+    if (!ordered.length) {
+      if (!document.getElementById("empty")) {
+        const li = document.createElement("li");
+        li.className = "empty";
+        li.id = "empty";
+        li.textContent = "Waiting for agent traffic on MCP :7400...";
+        rowsEl.appendChild(li);
+      }
     }
+    if (timelineTrack) {
+      timelineTrack.innerHTML = "";
+      state.ticks.slice(-TIMELINE_CAP).forEach(pushTimeline);
+    }
+    if (state.roster) setRoster(state.roster);
+    if (state.target) setTarget(state.target.pid, state.target.program);
     applyFilter();
-    replayMeta.textContent = "replay " + (upto + 1) + "/" + eventLog.length;
   }
 
-  function setReplay(on) {
-    if (on) {
-      replaying = true;
-      boardShell.classList.add("replaying");
-      replayToggle.textContent = "On";
-      replayToggle.classList.add("replay-on", "on");
-      replaySlider.disabled = eventLog.length === 0;
-      replayIndex = eventLog.length ? eventLog.length - 1 : 0;
-      replaySlider.max = String(Math.max(0, eventLog.length - 1));
-      replaySlider.value = String(replayIndex);
-      rebuildFromLog(replayIndex);
+  function scrubToMark(markIndex, settleCompanion) {
+    const marks = flightMarks();
+    if (!marks.length) {
+      replayMeta.textContent = "no flights yet";
       return;
     }
+    const clamped = Math.max(0, Math.min(markIndex, marks.length - 1));
+    replayMark = clamped;
+    const mark = marks[clamped];
+    boardShell.classList.add("scrubbing");
+    scrubbing = true;
+    const state = materialize(mark.logIndex);
+    syncBoardFromState(state);
+    selectedId = mark.op_id || null;
+    if (selectedId && ops.has(selectedId)) {
+      const op = ops.get(selectedId);
+      document.querySelectorAll(".row.selected").forEach(function (el) {
+        el.classList.remove("selected");
+      });
+      const li = document.getElementById("row-" + selectedId);
+      if (li) li.classList.add("selected");
+      compFlight.textContent =
+        op.op_id + " · " + op.tool +
+        (op.target_pid != null ? " · pid " + op.target_pid : "") +
+        (op.status ? " · " + op.status : "");
+      if (settleCompanion) {
+        scrubbing = false;
+        scheduleCompanion(op);
+      }
+    }
+    replaySlider.value = String(clamped);
+    replayMeta.textContent = "replay " + (clamped + 1) + "/" + marks.length + " · " + mark.label;
+    if (settleCompanion) {
+      scrubbing = false;
+      boardShell.classList.remove("scrubbing");
+    }
+  }
+
+  function enterReplayAt(markIndex) {
+    replaying = true;
+    boardShell.classList.add("replaying");
+    replayToggle.textContent = "Live";
+    replayToggle.classList.add("replay-on", "on");
+    scrubToMark(markIndex, true);
+  }
+
+  function exitReplayToLive() {
+    const marks = flightMarks();
+    scrubbing = false;
+    boardShell.classList.remove("scrubbing");
+    if (marks.length) scrubToMark(marks.length - 1, true);
     replaying = false;
-    boardShell.classList.remove("replaying");
-    replayToggle.textContent = "Off";
+    boardShell.classList.remove("replaying", "scrubbing");
+    replayToggle.textContent = "Live";
     replayToggle.classList.remove("replay-on", "on");
-    replaySlider.disabled = true;
-    if (eventLog.length) rebuildFromLog(eventLog.length - 1);
-    replayMeta.textContent = eventLog.length ? eventLog.length + " flights logged" : "live";
-    applyFilter();
+    replayMeta.textContent = marks.length ? marks.length + " flights · live" : "no flights yet";
+    refreshSliderBounds(true);
+  }
+
+  function scheduleScrub(markIndex) {
+    pendingMark = markIndex;
+    if (!replaying) {
+      replaying = true;
+      boardShell.classList.add("replaying");
+      replayToggle.classList.add("replay-on", "on");
+      replayToggle.textContent = "Live";
+    }
+    if (scrubRaf) return;
+    scrubRaf = requestAnimationFrame(function () {
+      scrubRaf = 0;
+      const m = pendingMark;
+      pendingMark = null;
+      if (m == null) return;
+      scrubToMark(m, false);
+    });
+  }
+
+  function settleScrub() {
+    if (scrubRaf) {
+      cancelAnimationFrame(scrubRaf);
+      scrubRaf = 0;
+    }
+    const marks = flightMarks();
+    const idx = pendingMark != null ? pendingMark : Number(replaySlider.value) || 0;
+    pendingMark = null;
+    if (!marks.length) return;
+    if (!replaying) enterReplayAt(idx);
+    else scrubToMark(idx, true);
   }
 
   replayToggle.addEventListener("click", function () {
-    setReplay(!replaying);
+    if (replaying) exitReplayToLive();
+    else {
+      const marks = flightMarks();
+      if (!marks.length) {
+        replayMeta.textContent = "no flights yet — run tools first";
+        return;
+      }
+      enterReplayAt(marks.length - 1);
+    }
+  });
+  replaySlider.addEventListener("pointerdown", function () {
+    boardShell.classList.add("scrubbing");
+    scrubbing = true;
   });
   replaySlider.addEventListener("input", function () {
-    if (!replaying) return;
-    replayIndex = Number(replaySlider.value) || 0;
-    rebuildFromLog(replayIndex);
+    scheduleScrub(Number(replaySlider.value) || 0);
   });
+  replaySlider.addEventListener("change", settleScrub);
+  replaySlider.addEventListener("pointerup", settleScrub);
 
-  function applyEvent(ev, fromReplay) {
+  function applyEvent(ev) {
     if (ev.type === "target_changed") {
       setTarget(ev.pid, ev.program);
       return;
@@ -1004,7 +1201,7 @@ html, body {
       return;
     }
     if (ev.type === "press_timeline") {
-      if (!fromReplay || replaying) pushTimeline(ev);
+      pushTimeline(ev);
       return;
     }
     if (ev.type === "op_started") {
@@ -1021,7 +1218,7 @@ html, body {
         stop_reason: null,
       };
       ops.set(ev.op_id, op);
-      render(op);
+      render(op, false);
       if (!selectedId || op.status === "in-flight") selectOp(op.op_id, false);
       refreshWorking();
       return;
@@ -1044,7 +1241,7 @@ html, body {
       op.stop_reason = ev.stop_reason || null;
       op.links = Array.isArray(ev.links) ? ev.links : [];
       ops.set(ev.op_id, op);
-      render(op);
+      render(op, false);
       if (!selectedId || selectedId === op.op_id) selectOp(op.op_id, false);
       refreshWorking();
     }
@@ -1057,19 +1254,29 @@ html, body {
       if (Array.isArray(ev.events)) {
         ev.events.forEach(function (e) {
           appendLog(e);
-          if (!replaying) applyEvent(e, false);
+          if (!replaying) applyEvent(e);
         });
       }
+      refreshSliderBounds(!replaying);
       return;
     }
     appendLog(ev);
     if (replaying) {
-      replaySlider.max = String(Math.max(0, eventLog.length - 1));
-      replayMeta.textContent = "replay paused · " + eventLog.length + " logged";
+      refreshSliderBounds(false);
+      replayMeta.textContent = "replay paused · " + flightMarks().length + " flights logged";
       return;
     }
-    applyEvent(ev, false);
+    applyEvent(ev);
+    refreshSliderBounds(true);
   }
+
+  window.__PETARD_BOARD__ = {
+    flightMarks: flightMarks,
+    materialize: materialize,
+    eventLog: eventLog,
+    scrubToMark: scrubToMark,
+    get replaying() { return replaying; },
+  };
 
   setInterval(function () {
     if (replaying) return;
