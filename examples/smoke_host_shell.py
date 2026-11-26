@@ -50,6 +50,8 @@ def main() -> int:
     assert code == 200, code
     st0 = json.loads(status)
     assert "status" in st0, st0
+    assert "provider" in st0, st0
+    assert "provider_ready" in st0, st0
 
     before = json.load(
         urllib.request.urlopen(SURFACE + "/events/recent", timeout=10)

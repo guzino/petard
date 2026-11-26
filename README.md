@@ -1,6 +1,6 @@
 # petard
 
-**Agent-native IDE — session shell + live operations board (L0–L3, I0/H0/I1/I2).**
+**Agent-native IDE — session shell + live operations board (L0–L3, I0/H0/H2, I1/I2).**
 
 An AI agent controls live process(es) inside a Docker sandbox via MCP. Humans start from a **session shell** (attach the petard host agent, create a project), then watch an airport-style **operations board** while tools run: each strip shows the op id, tool, target pid, route summary, live duration, pressed/released, stop_reason, and links into `project` / IR artifacts. Selecting a strip opens the **companion** pane: IR subgraph for that flight, ATC instructions, and a projection/diff peek. L3 adds **target filters** for concurrent debuggees and **replay** over the flight event log. Agent chat is a side pane (not the center).
 
@@ -18,9 +18,9 @@ Open the **session shell**:
 
 **http://127.0.0.1:7410/**
 
-1. Click **Set up / Attach AI host agent** — `petard-host` runs a stub MCP turn against control `:7400`.
+1. Click **Set up / Attach AI host agent** — `petard-host` runs a stub MCP turn against control `:7400` (attach always uses the offline stub).
 2. When the host chip shows ready, click **New project** and choose:
-   - **Agent chat** — board + side chat pane; messages run stub host turns (strips move).
+   - **Agent chat** — board + side chat pane; messages run a host turn (stub by default, or a real model tool loop when H2 env is set).
    - **Repo upload** — choose a zip (small) or place one under `workspace/uploads/` and paste `uploads/your.zip`; extracts into `/workspace/projects/<id>/`.
    - **GitHub link** — paste `https://github.com/org/repo.git`; shallow-clones into `/workspace/projects/<id>/`. Private repos: `https://USER:TOKEN@github.com/guzino/petard.git`.
 3. Board chrome shows host status + project name + mount status (`ready` / `failed`). Session returns to the shell.
@@ -42,6 +42,7 @@ Smoke:
 python examples/smoke_host_shell.py
 python examples/smoke_i1_project.py
 python examples/smoke_i2_mount.py
+python examples/smoke_h2_provider.py
 python examples/smoke_live_surface.py
 python examples/smoke_l1_surface.py
 python examples/smoke_l2_surface.py
@@ -49,20 +50,41 @@ python examples/smoke_l3_surface.py
 python examples/smoke_replay_scrub.py
 ```
 
-### Host process (H0 + I1/I2)
+### Host process (H0/H2 + I1/I2)
 
 `petard-host` mirrors the control tool surface over MCP, owns a session/project, mounts workspaces, and exposes:
 
 | Method | Path | Role |
 |--------|------|------|
-| GET | `/status` (`/api/host/status`) | status, session, project, chat, last_error |
-| POST | `/start` | stub turn (launch / get_regs / project / reset) |
+| GET | `/status` (`/api/host/status`) | status, session, project, chat, provider, last_error |
+| POST | `/start` | stub attach turn (launch / get_regs / project / reset) |
 | POST | `/stop` | cancel in-flight turn |
 | POST | `/project` (`/api/project`) | create + mount `{name, kind, source?, zip_base64?}` → `ready`/`failed` |
 | GET | `/project` | current project |
-| POST | `/chat` (`/api/chat`) | chat message → stub turn (kind=chat) |
+| POST | `/chat` (`/api/chat`) | chat message → stub turn or model tool loop (kind=chat) |
 
-Projects land under **`/workspace/projects/<id>/`** (Docker volume `./workspace`). Markers also update `.petard/project.json` and `PROJECT.md` at the workspace root.
+Projects land under **`/workspace/projects/<id>/`** (Docker volume `./workspace`). Markers also update `.petard/project.json` and `PROJECT.md` at the workspace root. Model turns put that workspace path into the system prompt.
+
+#### Real model provider (H2 dogfood)
+
+Default is **stub** (no network, CI-safe). For a live OpenAI-compatible chat completions loop:
+
+1. Copy `.env.example` → `.env` (gitignored).
+2. Set:
+
+```text
+PETARD_MODEL_PROVIDER=openai
+PETARD_MODEL_API_KEY=sk-...
+# optional: PETARD_MODEL_BASE_URL=https://api.openai.com/v1
+# optional: PETARD_MODEL_NAME=gpt-4o-mini
+```
+
+`OPENAI_API_KEY` is also accepted if `PETARD_MODEL_API_KEY` is empty. Never commit `.env` or paste keys into the repo.
+
+3. `docker compose up --build` (Compose substitutes vars from `.env` into the container).
+4. Attach → New project → Agent chat → send a message. Board strips show real tool ops; `/api/host/status` reports `provider=openai` and `provider_ready=true`.
+
+`python examples/smoke_h2_provider.py` always checks the stub path; the live path runs only when the running host is `provider_ready`.
 
 Compose entrypoint starts control + host together. Manual host:
 

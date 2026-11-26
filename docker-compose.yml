@@ -25,6 +25,13 @@ services:
     environment:
       RUST_LOG: petard_control=info,petard_host=info
       PETARD_SANDBOX: docker
+      # H2 model provider (defaults keep stub/offline). Set in gitignored `.env`.
+      PETARD_MODEL_PROVIDER: ${PETARD_MODEL_PROVIDER:-stub}
+      PETARD_MODEL_API_KEY: ${PETARD_MODEL_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      PETARD_MODEL_BASE_URL: ${PETARD_MODEL_BASE_URL:-}
+      PETARD_MODEL_NAME: ${PETARD_MODEL_NAME:-}
+      PETARD_MODEL_MAX_ROUNDS: ${PETARD_MODEL_MAX_ROUNDS:-}
     # Isolation defaults for Phase 0. ptrace requires SYS_PTRACE.
     # I2 git clone needs outbound HTTPS (default bridge NAT).
     cap_drop:
