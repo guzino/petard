@@ -55,6 +55,12 @@ def main() -> int:
     assert "Repo upload" in shell
     assert "GitHub link" in shell
     assert "chooser" in shell
+    assert "Continue with upload" in shell
+    assert "Link repository" in shell
+    assert "Start chat project" in shell
+    assert "syncChooserKind" in shell
+    assert "nameInput.disabled = true" in shell
+    assert ".field[hidden]" in shell
 
     code, board = get("/board")
     assert code == 200, code

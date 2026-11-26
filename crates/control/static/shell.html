@@ -158,6 +158,12 @@ html, body {
   gap: 0.35rem;
   margin-bottom: 1rem;
 }
+.field[hidden] { display: none !important; }
+.field input:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  color: var(--muted);
+}
 .field label {
   font-family: "Fragment Mono", monospace;
   font-size: 0.62rem;
@@ -280,7 +286,7 @@ html, body {
           <input id="project-source" type="text" maxlength="240" placeholder="" autocomplete="off">
         </div>
         <div class="chooser-actions">
-          <button type="button" class="btn" id="create-btn">Create project</button>
+          <button type="button" class="btn" id="create-btn">Start chat project</button>
           <button type="button" class="btn btn-ghost" id="cancel-chooser">Cancel</button>
         </div>
       </div>
@@ -324,24 +330,54 @@ html, body {
     return el ? el.value : "chat";
   }
 
-  function syncSourceField() {
+  function deriveNameFromSource(kind, source) {
+    const s = (source || "").trim();
+    if (!s) return kind === "github" ? "repo" : "upload";
+    if (kind === "github") {
+      const cleaned = s.replace(/\.git$/i, "").replace(/\/+$/, "");
+      const parts = cleaned.split(/[\\/]/);
+      return (parts[parts.length - 1] || "repo").slice(0, 64) || "repo";
+    }
+    const base = s.split(/[\\/]/).pop() || s;
+    return base.replace(/\.(zip|tar|gz|tgz)$/i, "").slice(0, 64) || "upload";
+  }
+
+  function syncChooserKind() {
     const kind = selectedKind();
     if (kind === "upload") {
       sourceField.hidden = false;
       sourceLabel.textContent = "Zip or folder name";
       sourceInput.placeholder = "my-repo.zip";
+      nameInput.disabled = true;
+      nameInput.title = "Derived from the zip or folder name";
+      nameInput.value = deriveNameFromSource("upload", sourceInput.value);
+      createBtn.textContent = "Continue with upload";
     } else if (kind === "github") {
       sourceField.hidden = false;
       sourceLabel.textContent = "GitHub clone URL";
       sourceInput.placeholder = "https://github.com/org/repo.git";
+      nameInput.disabled = true;
+      nameInput.title = "Derived from the repository URL";
+      nameInput.value = deriveNameFromSource("github", sourceInput.value);
+      createBtn.textContent = "Link repository";
     } else {
       sourceField.hidden = true;
       sourceInput.value = "";
+      nameInput.disabled = false;
+      nameInput.title = "";
+      if (!nameInput.value.trim()) nameInput.value = "sandbox";
+      createBtn.textContent = "Start chat project";
     }
   }
 
   document.querySelectorAll('input[name="kind"]').forEach(function (el) {
-    el.addEventListener("change", syncSourceField);
+    el.addEventListener("change", syncChooserKind);
+  });
+  sourceInput.addEventListener("input", function () {
+    const kind = selectedKind();
+    if (kind === "upload" || kind === "github") {
+      nameInput.value = deriveNameFromSource(kind, sourceInput.value);
+    }
   });
 
   function paintProject(project) {
@@ -450,8 +486,9 @@ html, body {
   function openChooser() {
     chooser.hidden = false;
     ctaRow.style.opacity = "0.55";
-    syncSourceField();
-    nameInput.focus();
+    syncChooserKind();
+    if (nameInput.disabled) sourceInput.focus();
+    else nameInput.focus();
   }
 
   function closeChooser() {
@@ -496,10 +533,15 @@ html, body {
 
   createBtn.addEventListener("click", async function () {
     const kind = selectedKind();
-    const name = (nameInput.value || "sandbox").trim();
     const source = (sourceInput.value || "").trim();
+    const name =
+      kind === "chat"
+        ? (nameInput.value || "sandbox").trim()
+        : deriveNameFromSource(kind, source);
     createBtn.disabled = true;
-    createBtn.textContent = "Creating…";
+    const busyLabel =
+      kind === "upload" ? "Recording upload…" : kind === "github" ? "Linking…" : "Creating…";
+    createBtn.textContent = busyLabel;
     try {
       const payload = { name: name, kind: kind };
       if (kind !== "chat") payload.source = source;
@@ -533,11 +575,11 @@ html, body {
     } catch (e) {
       setHint("Create failed: " + String(e && e.message ? e.message : e).replace(/</g, "&lt;"));
       createBtn.disabled = false;
-      createBtn.textContent = "Create project";
+      syncChooserKind();
       return;
     }
     createBtn.disabled = false;
-    createBtn.textContent = "Create project";
+    syncChooserKind();
   });
 
   refresh();
