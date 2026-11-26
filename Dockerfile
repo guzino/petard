@@ -66,11 +66,11 @@ RUN mkdir -p /workspace /review \
 
 USER petard
 WORKDIR /workspace
-EXPOSE 7400
+EXPOSE 7400 7410
 
 ENV RUST_LOG=petard_control=info
 
 ENV PETARD_SANDBOX=docker
 
 ENTRYPOINT ["/usr/local/bin/petard-control"]
-CMD ["--transport", "tcp", "--bind", "0.0.0.0:7400", "--workspace", "/workspace", "--review", "/review", "--sandbox-backend", "docker"]
+CMD ["--transport", "tcp", "--bind", "0.0.0.0:7400", "--surface-bind", "0.0.0.0:7410", "--workspace", "/workspace", "--review", "/review", "--sandbox-backend", "docker"]

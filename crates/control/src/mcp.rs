@@ -4,6 +4,9 @@
 //! Minimal MCP (JSON-RPC 2.0) server over TCP or stdio.
 
 use crate::debug::DebugSession;
+use crate::events::{
+    now_ms, press_on_end, press_on_start, summarize_args, EventBus, OpEnded, OpStarted,
+};
 use crate::project::Projector;
 use crate::snapshot::SnapshotStore;
 use anyhow::{bail, Context, Result};
@@ -23,6 +26,7 @@ pub struct AppState {
     pub session: DebugSession,
     pub projector: Projector,
     pub snapshots: SnapshotStore,
+    pub events: EventBus,
 }
 
 impl AppState {
@@ -31,6 +35,7 @@ impl AppState {
             session: DebugSession::new(),
             snapshots: SnapshotStore::new(review.clone(), workspace.clone()),
             projector: Projector::new(workspace, review),
+            events: EventBus::new(),
         }
     }
 }
@@ -410,7 +415,19 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
     let name = name.to_string();
     tokio::task::spawn_blocking(move || {
         let mut app = state.blocking_lock();
-        match name.as_str() {
+        let op_id = app.events.next_op_id();
+        let t0 = now_ms();
+        let target_pid = app.session.active_pid();
+        app.events.emit_started(OpStarted {
+            op_id: op_id.clone(),
+            tool: name.clone(),
+            args_summary: summarize_args(&name, &args),
+            target_pid,
+            press: press_on_start(&name),
+            t0_unix_ms: t0,
+        });
+
+        let result = (|| match name.as_str() {
             "launch" => {
                 let binary = args
                     .get("binary")
@@ -628,7 +645,38 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                 }))
             }
             other => Err(anyhow::anyhow!("unknown tool: {other}")),
+        })();
+
+        let t1 = now_ms();
+        let duration_ms = t1.saturating_sub(t0);
+        match &result {
+            Ok(value) => {
+                let stop_reason = value.get("stop_reason").cloned();
+                app.events.emit_ended(OpEnded {
+                    op_id,
+                    tool: name.clone(),
+                    status: "done".into(),
+                    duration_ms,
+                    press: press_on_end(&name, true),
+                    stop_reason,
+                    error: None,
+                    t1_unix_ms: t1,
+                });
+            }
+            Err(err) => {
+                app.events.emit_ended(OpEnded {
+                    op_id,
+                    tool: name.clone(),
+                    status: "failed".into(),
+                    duration_ms,
+                    press: press_on_end(&name, false),
+                    stop_reason: None,
+                    error: Some(format!("{err:#}")),
+                    t1_unix_ms: t1,
+                });
+            }
         }
+        result
     })
     .await?
 }

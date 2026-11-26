@@ -101,6 +101,10 @@ impl DebugSession {
             .ok_or_else(|| anyhow!("active target {pid} missing from session"))
     }
 
+    pub fn active_pid(&self) -> Option<i32> {
+        self.active_pid
+    }
+
     pub fn list_targets(&self) -> serde_json::Value {
         let targets: Vec<_> = self
             .targets

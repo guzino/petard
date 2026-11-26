@@ -15,7 +15,11 @@ python examples/smoke_phase1_ir.py
 python examples/smoke_phase2_human.py
 python examples/smoke_phase3_scale.py
 python examples/smoke_phase4_runtime.py
+python examples/smoke_live_surface.py
 ```
+
+Live board: http://127.0.0.1:7410/ after compose is up.
+
 
 ## Commit and PR text
 
