@@ -1,6 +1,6 @@
 # review/
 
-Human-facing projection output from the `project` MCP tool (Phase 2).
+Human-facing projection output from the `project` MCP tool (Phase 3).
 
 Expect:
 

@@ -42,33 +42,125 @@ struct SoftBreakpoint {
     hit_count: u64,
 }
 
-pub struct DebugSession {
-    pid: Option<Pid>,
+struct TargetSlot {
+    pid: Pid,
     binary: Option<String>,
     args: Vec<String>,
     breakpoints: HashMap<u64, SoftBreakpoint>,
     next_bp_id: u64,
     /// Soft-BP id whose original byte is restored and RIP sits on the site.
-    /// Next continue/step must single-step past before re-planting 0xCC.
     pending_rearm: Option<u64>,
+}
+
+pub struct DebugSession {
+    targets: std::collections::BTreeMap<i32, TargetSlot>,
+    active_pid: Option<i32>,
     pub ir: IrGraph,
 }
 
 impl DebugSession {
     pub fn new() -> Self {
         Self {
-            pid: None,
-            binary: None,
-            args: Vec::new(),
-            breakpoints: HashMap::new(),
-            next_bp_id: 1,
-            pending_rearm: None,
+            targets: std::collections::BTreeMap::new(),
+            active_pid: None,
             ir: IrGraph::new(),
         }
     }
 
+    fn active_slot(&self) -> Result<&TargetSlot> {
+        let pid = self
+            .active_pid
+            .ok_or_else(|| anyhow!("no target process; call launch or attach first"))?;
+        self.targets
+            .get(&pid)
+            .ok_or_else(|| anyhow!("active target {pid} missing from session"))
+    }
+
+    fn active_slot_mut(&mut self) -> Result<&mut TargetSlot> {
+        let pid = self
+            .active_pid
+            .ok_or_else(|| anyhow!("no target process; call launch or attach first"))?;
+        self.targets
+            .get_mut(&pid)
+            .ok_or_else(|| anyhow!("active target {pid} missing from session"))
+    }
+
+    pub fn list_targets(&self) -> serde_json::Value {
+        let targets: Vec<_> = self
+            .targets
+            .values()
+            .map(|t| {
+                serde_json::json!({
+                    "pid": t.pid.as_raw(),
+                    "binary": t.binary,
+                    "args": t.args,
+                    "active": Some(t.pid.as_raw()) == self.active_pid,
+                    "breakpoints": t.breakpoints.len(),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "active_pid": self.active_pid,
+            "count": targets.len(),
+            "targets": targets,
+        })
+    }
+
+    pub fn select_target(&mut self, pid: i32) -> Result<serde_json::Value> {
+        if !self.targets.contains_key(&pid) {
+            bail!("unknown target pid {pid}; call list_targets");
+        }
+        self.active_pid = Some(pid);
+        let process_id = self.sync_ir_process("stopped");
+        self.refresh_threads_ir(&process_id)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "active_pid": pid,
+            "process_id": process_id,
+        }))
+    }
+
+    pub fn list_threads(&mut self) -> Result<serde_json::Value> {
+        let pid = self.require_live_pid()?;
+        let threads = read_task_threads(pid.as_raw())?;
+        let process_id = self.ir.process_node_id().unwrap_or_default();
+        if !process_id.is_empty() {
+            let view: Vec<(i32, &str)> = threads
+                .iter()
+                .map(|t| (t.0, t.1.as_str()))
+                .collect();
+            self.ir.sync_threads(&process_id, &view);
+        }
+        Ok(serde_json::json!({
+            "pid": pid.as_raw(),
+            "threads": threads
+                .iter()
+                .map(|(tid, state)| serde_json::json!({ "tid": tid, "state": state }))
+                .collect::<Vec<_>>(),
+        }))
+    }
+
+    fn refresh_threads_ir(&mut self, process_id: &str) -> Result<()> {
+        if process_id.is_empty() {
+            return Ok(());
+        }
+        let pid = match self.active_pid {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        if let Ok(threads) = read_task_threads(pid) {
+            let view: Vec<(i32, &str)> = threads
+                .iter()
+                .map(|t| (t.0, t.1.as_str()))
+                .collect();
+            self.ir.sync_threads(process_id, &view);
+        }
+        Ok(())
+    }
+
     pub fn launch(&mut self, binary: &str, args: &[String], env: &HashMap<String, String>) -> Result<serde_json::Value> {
-        self.ensure_slot_for_new_target()?;
+        // Phase 3: allow multiple live targets; new launch becomes active.
+        self.sweep_dead_targets();
         let bin_path = Path::new(binary);
         if !bin_path.exists() {
             bail!("binary not found: {binary}");
@@ -91,12 +183,10 @@ impl DebugSession {
         let child_proc = cmd.spawn().context("spawn target under ptrace")?;
         let child = Pid::from_raw(child_proc.id() as i32);
         // Drop Child without waiting; we own the process via ptrace.
-        // Stdio is null so we do not need to drain pipes.
         std::mem::forget(child_proc);
 
-        // First stop is SIGTRAP after traceme / exec.
         let status = wait_for_stop(child).map_err(|e| {
-            self.clear_session("launch_wait_failed");
+            self.forget_pid(child.as_raw(), "launch_wait_failed");
             e
         })?;
         if matches!(status, WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)) {
@@ -107,26 +197,43 @@ impl DebugSession {
             child,
             ptrace::Options::PTRACE_O_TRACEEXEC
                 | ptrace::Options::PTRACE_O_EXITKILL
-                | ptrace::Options::PTRACE_O_TRACESYSGOOD,
+                | ptrace::Options::PTRACE_O_TRACESYSGOOD
+                | ptrace::Options::PTRACE_O_TRACECLONE
+                | ptrace::Options::PTRACE_O_TRACEFORK
+                | ptrace::Options::PTRACE_O_TRACEVFORK,
         )
         .context("setoptions")?;
 
-        self.pid = Some(child);
-        self.binary = Some(binary.to_string());
-        self.args = args.to_vec();
-        self.breakpoints.clear();
-        self.pending_rearm = None;
+        let raw = child.as_raw();
+        self.targets.insert(
+            raw,
+            TargetSlot {
+                pid: child,
+                binary: Some(binary.to_string()),
+                args: args.to_vec(),
+                breakpoints: HashMap::new(),
+                next_bp_id: 1,
+                pending_rearm: None,
+            },
+        );
+        self.active_pid = Some(raw);
         let process_id = self.sync_ir_process("stopped");
         let maps = self.maps().map_err(|e| self.escalate_gone(e))?;
         self.sync_ir_maps(&maps, &process_id);
+        let _ = self.refresh_threads_ir(&process_id);
         Ok(serde_json::json!({
-            "pid": child.as_raw(),
+            "pid": raw,
             "maps": maps,
+            "active_pid": raw,
+            "target_count": self.targets.len(),
         }))
     }
 
     pub fn attach(&mut self, pid: i32) -> Result<serde_json::Value> {
-        self.ensure_slot_for_new_target()?;
+        self.sweep_dead_targets();
+        if self.targets.contains_key(&pid) {
+            bail!("pid {pid} already in session; call select_target");
+        }
         let child = Pid::from_raw(pid);
         ptrace::attach(child).context("ptrace attach")?;
         let status = wait_for_stop(child).map_err(|e| {
@@ -138,43 +245,60 @@ impl DebugSession {
         }
         ptrace::setoptions(
             child,
-            ptrace::Options::PTRACE_O_EXITKILL | ptrace::Options::PTRACE_O_TRACESYSGOOD,
+            ptrace::Options::PTRACE_O_EXITKILL
+                | ptrace::Options::PTRACE_O_TRACESYSGOOD
+                | ptrace::Options::PTRACE_O_TRACECLONE
+                | ptrace::Options::PTRACE_O_TRACEFORK
+                | ptrace::Options::PTRACE_O_TRACEVFORK,
         )
         .ok();
-        self.pid = Some(child);
-        self.binary = Some(format!("/proc/{pid}/exe"));
-        self.args.clear();
-        self.breakpoints.clear();
-        self.pending_rearm = None;
-        self.sync_ir_process("stopped");
+        self.targets.insert(
+            pid,
+            TargetSlot {
+                pid: child,
+                binary: Some(format!("/proc/{pid}/exe")),
+                args: Vec::new(),
+                breakpoints: HashMap::new(),
+                next_bp_id: 1,
+                pending_rearm: None,
+            },
+        );
+        self.active_pid = Some(pid);
+        let process_id = self.sync_ir_process("stopped");
         if let Ok(maps) = self.maps() {
-            if let Some(process_id) = self.ir.process_node_id() {
-                self.sync_ir_maps(&maps, &process_id);
-            }
+            self.sync_ir_maps(&maps, &process_id);
         }
-        Ok(serde_json::json!({ "ok": true, "pid": pid }))
+        let _ = self.refresh_threads_ir(&process_id);
+        Ok(serde_json::json!({ "ok": true, "pid": pid, "active_pid": pid }))
     }
 
-    /// Detach from a live target (restores soft-BP bytes) and clear the session.
+    /// Detach from the active target (restores soft-BP bytes).
     pub fn detach(&mut self) -> Result<serde_json::Value> {
-        if let Some(pid) = self.pid {
-            self.restore_all_originals(pid);
-            let _ = ptrace::detach(pid, None);
+        if let Some(pid) = self.active_pid {
+            if let Some(slot) = self.targets.get(&pid) {
+                restore_slot_originals(slot);
+            }
+            let _ = ptrace::detach(Pid::from_raw(pid), None);
+            self.forget_pid(pid, "detached");
         }
-        self.clear_session("detached");
-        Ok(serde_json::json!({ "ok": true }))
+        Ok(serde_json::json!({ "ok": true, "active_pid": self.active_pid }))
     }
 
-    /// Kill (if alive) and clear session so launch/attach can run again.
+    /// Kill all live targets and clear the session.
     pub fn reset(&mut self) -> Result<serde_json::Value> {
-        if let Some(pid) = self.pid {
-            self.restore_all_originals(pid);
-            let _ = nix::sys::signal::kill(pid, Signal::SIGKILL);
-            // Reap if possible so we do not leave a zombie.
-            let _ = waitpid(pid, Some(WaitPidFlag::WNOHANG));
-            let _ = ptrace::detach(pid, None);
+        let pids: Vec<i32> = self.targets.keys().copied().collect();
+        for pid in pids {
+            if let Some(slot) = self.targets.get(&pid) {
+                restore_slot_originals(slot);
+            }
+            let p = Pid::from_raw(pid);
+            let _ = nix::sys::signal::kill(p, Signal::SIGKILL);
+            let _ = waitpid(p, Some(WaitPidFlag::WNOHANG));
+            let _ = ptrace::detach(p, None);
+            self.forget_pid(pid, "reset");
         }
-        self.clear_session("reset");
+        self.active_pid = None;
+        self.ir.clear_session_runtime();
         Ok(serde_json::json!({ "ok": true }))
     }
 
@@ -183,7 +307,7 @@ impl DebugSession {
         match nix::sys::signal::kill(pid, Signal::SIGSTOP) {
             Ok(()) => {}
             Err(Errno::ESRCH) => {
-                self.clear_session("gone");
+                self.forget_pid(pid.as_raw(), "gone");
                 return Ok(serde_json::json!({ "ok": true, "reset": true, "reason": "ESRCH" }));
             }
             Err(e) => return Err(anyhow!("SIGSTOP: {e}")),
@@ -199,7 +323,7 @@ impl DebugSession {
             }
             Err(e) => {
                 if is_esrch_anyhow(&e) || !process_alive(pid) {
-                    self.clear_session("gone");
+                    self.forget_pid(pid.as_raw(), "gone");
                     Ok(serde_json::json!({ "ok": true, "reset": true, "reason": format!("{e:#}") }))
                 } else {
                     Err(e)
@@ -221,8 +345,8 @@ impl DebugSession {
 
     pub fn step(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
-        if self.pending_rearm.is_some() {
-            // User step while sitting on a hit soft-BP: one instruction, then re-arm.
+        let pending = self.active_slot().map(|s| s.pending_rearm).unwrap_or(None);
+        if pending.is_some() {
             self.step_past_pending_rearm()?;
             let reason = StopReason {
                 kind: "step".into(),
@@ -230,12 +354,11 @@ impl DebugSession {
                 exit_code: None,
                 breakpoint_id: None,
             };
-            if self.pid.is_some() {
+            if self.active_pid.is_some() {
                 self.sync_ir_process("stopped");
             }
             return Ok(serde_json::json!({ "stop_reason": reason }));
         }
-        // Avoid planting int3 under the current RIP for this single step.
         self.apply_breakpoints_except_rip(pid)
             .map_err(|e| self.escalate_gone(e))?;
         ptrace::step(pid, None).map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
@@ -294,12 +417,11 @@ impl DebugSession {
         let pid = self.require_live_pid()?;
         let mut original = [0u8; 1];
         read_proc_mem(pid, addr, &mut original).map_err(|e| self.escalate_gone(e))?;
-        // If planting on current RIP, leave original in place until continue
-        // plants int3 — actually plant now (stopped); continue will hit then step-past.
         write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
-        let id = self.next_bp_id;
-        self.next_bp_id += 1;
-        self.breakpoints.insert(
+        let slot = self.active_slot_mut()?;
+        let id = slot.next_bp_id;
+        slot.next_bp_id += 1;
+        slot.breakpoints.insert(
             id,
             SoftBreakpoint {
                 id,
@@ -315,14 +437,14 @@ impl DebugSession {
 
     pub fn remove_breakpoint(&mut self, id: u64) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
-        let bp = self
+        let slot = self.active_slot_mut()?;
+        let bp = slot
             .breakpoints
             .remove(&id)
             .ok_or_else(|| anyhow!("unknown breakpoint id {id}"))?;
-        if self.pending_rearm == Some(id) {
-            self.pending_rearm = None;
+        if slot.pending_rearm == Some(id) {
+            slot.pending_rearm = None;
         }
-        // Always restore original byte when removing.
         write_proc_mem(pid, bp.addr, &[bp.original]).map_err(|e| self.escalate_gone(e))?;
         self.sync_ir_breakpoints();
         Ok(serde_json::json!({ "ok": true }))
@@ -337,31 +459,35 @@ impl DebugSession {
         serde_json::to_value(&self.ir).unwrap_or_else(|_| serde_json::json!({}))
     }
 
-    /// True when a live debuggee pid is held (may still be gone; prefer detach/reset).
-    pub fn has_live_target(&self) -> bool {
-        self.pid.is_some()
+    pub fn snapshot_ir_delta(&self, since_version: u32) -> serde_json::Value {
+        self.ir.delta_since(since_version)
     }
 
-    fn ensure_slot_for_new_target(&mut self) -> Result<()> {
-        if let Some(pid) = self.pid {
-            if process_alive(pid) {
-                bail!("a target is already attached; call detach or reset first");
-            }
-            // Stale pid (process gone without a wait path clearing it).
-            self.clear_session("dead");
+    /// True when any live debuggee pid is held.
+    pub fn has_live_target(&self) -> bool {
+        !self.targets.is_empty()
+    }
+
+    fn sweep_dead_targets(&mut self) {
+        let dead: Vec<i32> = self
+            .targets
+            .iter()
+            .filter(|(_, t)| !process_alive(t.pid))
+            .map(|(k, _)| *k)
+            .collect();
+        for pid in dead {
+            self.forget_pid(pid, "dead");
         }
-        Ok(())
     }
 
     fn require_pid(&self) -> Result<Pid> {
-        self.pid
-            .ok_or_else(|| anyhow!("no target process; call launch or attach first"))
+        Ok(self.active_slot()?.pid)
     }
 
     fn require_live_pid(&mut self) -> Result<Pid> {
         let pid = self.require_pid()?;
         if !process_alive(pid) {
-            self.clear_session("gone");
+            self.forget_pid(pid.as_raw(), "gone");
             bail!("target process gone (ESRCH); session reset — call launch or attach");
         }
         Ok(pid)
@@ -369,9 +495,9 @@ impl DebugSession {
 
     fn escalate_gone(&mut self, err: anyhow::Error) -> anyhow::Error {
         if is_esrch_anyhow(&err) {
-            if let Some(pid) = self.pid {
-                if !process_alive(pid) {
-                    self.clear_session("gone");
+            if let Some(pid) = self.active_pid {
+                if !process_alive(Pid::from_raw(pid)) {
+                    self.forget_pid(pid, "gone");
                     return anyhow!("target process gone (ESRCH); session reset: {err:#}");
                 }
             }
@@ -379,24 +505,28 @@ impl DebugSession {
         err
     }
 
-    fn clear_session(&mut self, state: &str) {
-        if let Some(pid) = self.pid {
-            self.ir.set_process(
-                pid.as_raw(),
-                &self.binary.clone().unwrap_or_default(),
-                &self.args,
-                state,
-                "session_clear",
-            );
+    fn forget_pid(&mut self, pid: i32, state: &str) {
+        let (binary, args) = self
+            .targets
+            .get(&pid)
+            .map(|t| {
+                (
+                    t.binary.clone().unwrap_or_default(),
+                    t.args.clone(),
+                )
+            })
+            .unwrap_or_default();
+        self.ir
+            .set_process(pid, &binary, &args, state, "session_clear");
+        self.targets.remove(&pid);
+        if self.active_pid == Some(pid) {
+            self.active_pid = self.targets.keys().next().copied();
+            if self.active_pid.is_none() {
+                self.ir.clear_session_runtime();
+            } else {
+                let _ = self.sync_ir_process("stopped");
+            }
         }
-        // Retire session-scoped runtime attachments; keep historical Process/Module.
-        self.ir.clear_session_runtime();
-        self.pid = None;
-        self.breakpoints.clear();
-        self.pending_rearm = None;
-        self.next_bp_id = 1;
-        self.binary = None;
-        self.args.clear();
     }
 
     fn note_process_gone(&mut self, pid: Pid, status: &WaitStatus) {
@@ -405,55 +535,63 @@ impl DebugSession {
             WaitStatus::Signaled(_, _, _) => "signaled",
             _ => "gone",
         };
-        let process_id = self.ir.set_process(
-            pid.as_raw(),
-            &self.binary.clone().unwrap_or_default(),
-            &self.args,
-            state,
-            "process_gone",
-        );
+        let (binary, args) = self
+            .targets
+            .get(&pid.as_raw())
+            .map(|t| {
+                (
+                    t.binary.clone().unwrap_or_default(),
+                    t.args.clone(),
+                )
+            })
+            .unwrap_or_default();
+        let process_id = self
+            .ir
+            .set_process(pid.as_raw(), &binary, &args, state, "process_gone");
         if let WaitStatus::Exited(_, code) = status {
             if let Some(node) = self.ir.nodes.get_mut(&process_id) {
                 node.props
                     .insert("exit_code".into(), serde_json::json!(code));
             }
         }
-        self.ir.clear_session_runtime();
-        self.pid = None;
-        self.breakpoints.clear();
-        self.pending_rearm = None;
-        self.next_bp_id = 1;
-        self.binary = None;
-        self.args.clear();
+        self.targets.remove(&pid.as_raw());
+        if self.active_pid == Some(pid.as_raw()) {
+            self.active_pid = self.targets.keys().next().copied();
+            if self.active_pid.is_none() {
+                self.ir.clear_session_runtime();
+            }
+        }
     }
 
     fn sync_ir_process(&mut self, state: &str) -> String {
-        let pid = match self.pid {
-            Some(p) => p,
-            None => return String::new(),
+        let Some(raw) = self.active_pid else {
+            return String::new();
         };
-        self.ir.set_process(
-            pid.as_raw(),
-            &self.binary.clone().unwrap_or_default(),
-            &self.args,
-            state,
-            "sync_process",
-        )
+        let Some(slot) = self.targets.get(&raw) else {
+            return String::new();
+        };
+        let binary = slot.binary.clone().unwrap_or_default();
+        let args = slot.args.clone();
+        self.ir
+            .set_process(raw, &binary, &args, state, "sync_process")
     }
 
     fn sync_ir_breakpoints(&mut self) {
         let process_id = self.ir.process_node_id();
         let bps: Vec<_> = self
-            .breakpoints
-            .values()
-            .map(|b| (b.id, b.addr, b.enabled, b.hit_count))
-            .collect();
+            .active_slot()
+            .map(|s| {
+                s.breakpoints
+                    .values()
+                    .map(|b| (b.id, b.addr, b.enabled, b.hit_count))
+                    .collect()
+            })
+            .unwrap_or_default();
         self.ir
             .sync_breakpoints(bps.into_iter(), process_id.as_deref());
     }
 
     fn sync_ir_maps(&mut self, maps: &[MapEntry], process_id: &str) {
-        // Phase 1: keep at most 64 MemoryRegion nodes in the IR (full maps via maps tool).
         const IR_MAP_LIMIT: usize = 64;
         let slice: Vec<_> = maps
             .iter()
@@ -471,15 +609,10 @@ impl DebugSession {
         }
     }
 
-    fn restore_all_originals(&self, pid: Pid) {
-        for bp in self.breakpoints.values() {
-            let _ = write_proc_mem(pid, bp.addr, &[bp.original]);
-        }
-    }
-
     fn apply_all_breakpoints(&self) -> Result<()> {
-        let pid = self.require_pid()?;
-        for bp in self.breakpoints.values() {
+        let slot = self.active_slot()?;
+        let pid = slot.pid;
+        for bp in slot.breakpoints.values() {
             if bp.enabled {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
@@ -490,12 +623,12 @@ impl DebugSession {
     fn apply_breakpoints_except_rip(&self, pid: Pid) -> Result<()> {
         let regs = get_user_regs(pid)?;
         let rip = regs.get("rip").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
-        for bp in self.breakpoints.values() {
+        let slot = self.active_slot()?;
+        for bp in slot.breakpoints.values() {
             if !bp.enabled {
                 continue;
             }
             if bp.addr == rip {
-                // Keep original instruction under RIP for this step.
                 write_proc_mem(pid, bp.addr, &[bp.original])?;
             } else {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
@@ -507,18 +640,22 @@ impl DebugSession {
     /// If a soft-BP was just hit (original restored, RIP on site), single-step
     /// one instruction then re-plant 0xCC so a following CONT does not re-trap.
     fn step_past_pending_rearm(&mut self) -> Result<()> {
-        let Some(bp_id) = self.pending_rearm.take() else {
-            return Ok(());
+        let bp_id = {
+            let slot = self.active_slot_mut()?;
+            match slot.pending_rearm.take() {
+                Some(id) => id,
+                None => return Ok(()),
+            }
         };
         let pid = self.require_live_pid()?;
         let (addr, original) = {
-            let bp = self
+            let slot = self.active_slot()?;
+            let bp = slot
                 .breakpoints
                 .get(&bp_id)
                 .ok_or_else(|| anyhow!("pending_rearm id {bp_id} missing"))?;
             (bp.addr, bp.original)
         };
-        // Ensure original byte is in place (RIP is at addr).
         write_proc_mem(pid, addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         ptrace::step(pid, None).map_err(|e| self.escalate_gone(anyhow!("step past BP: {e}")))?;
         let status = wait_for_stop(pid).map_err(|e| self.escalate_gone(e))?;
@@ -529,10 +666,11 @@ impl DebugSession {
             }
             _ => {}
         }
-        // Re-arm the soft breakpoint behind the instruction pointer.
-        if let Some(bp) = self.breakpoints.get_mut(&bp_id) {
-            bp.enabled = true;
-            write_proc_mem(pid, bp.addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+        if let Ok(slot) = self.active_slot_mut() {
+            if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
+                bp.enabled = true;
+                write_proc_mem(pid, bp.addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            }
         }
         self.sync_ir_breakpoints();
         Ok(())
@@ -566,21 +704,23 @@ impl DebugSession {
                     if let Ok(regs) = get_user_regs(pid) {
                         if let Some(rip) = regs.get("rip").and_then(|v| v.as_u64()) {
                             let hit_addr = rip.saturating_sub(1);
-                            if let Some((id, bp)) = self
-                                .breakpoints
-                                .iter_mut()
-                                .find(|(_, b)| b.enabled && b.addr == hit_addr)
-                                .map(|(id, b)| (*id, b))
-                            {
-                                bp.hit_count += 1;
-                                // Restore original byte and rewind RIP onto the site.
-                                write_proc_mem(pid, bp.addr, &[bp.original])?;
+                            let hit = self.active_slot_mut().ok().and_then(|slot| {
+                                slot.breakpoints
+                                    .iter_mut()
+                                    .find(|(_, b)| b.enabled && b.addr == hit_addr)
+                                    .map(|(id, b)| {
+                                        b.hit_count += 1;
+                                        (*id, b.addr, b.original)
+                                    })
+                            });
+                            if let Some((id, addr, original)) = hit {
+                                write_proc_mem(pid, addr, &[original])?;
                                 let mut new_regs = regs.clone();
                                 new_regs["rip"] = serde_json::json!(hit_addr);
                                 set_user_regs(pid, &new_regs)?;
-                                // Do not re-plant yet — mark pending so continue/step
-                                // single-steps past before re-arming.
-                                self.pending_rearm = Some(id);
+                                if let Ok(slot) = self.active_slot_mut() {
+                                    slot.pending_rearm = Some(id);
+                                }
                                 breakpoint_id = Some(id);
                                 self.sync_ir_breakpoints();
                             }
@@ -611,6 +751,36 @@ impl DebugSession {
 
 fn process_alive(pid: Pid) -> bool {
     Path::new(&format!("/proc/{}/stat", pid.as_raw())).exists()
+}
+
+fn restore_slot_originals(slot: &TargetSlot) {
+    for bp in slot.breakpoints.values() {
+        let _ = write_proc_mem(slot.pid, bp.addr, &[bp.original]);
+    }
+}
+
+fn read_task_threads(pid: i32) -> Result<Vec<(i32, String)>> {
+    let task_dir = format!("/proc/{pid}/task");
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&task_dir).with_context(|| format!("read {task_dir}"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let tid: i32 = match name.to_string_lossy().parse() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let state = fs::read_to_string(entry.path().join("stat"))
+            .ok()
+            .and_then(|s| {
+                // /proc/pid/task/tid/stat: ... ) STATE ...
+                let after = s.rsplit(')').next()?.trim_start();
+                after.chars().next().map(|c| c.to_string())
+            })
+            .unwrap_or_else(|| "?".into());
+        out.push((tid, state));
+    }
+    out.sort_by_key(|(tid, _)| *tid);
+    Ok(out)
 }
 
 fn is_esrch_anyhow(err: &anyhow::Error) -> bool {

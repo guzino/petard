@@ -1,0 +1,16 @@
+# Copyright 2026 Guzino (https://github.com/guzino)
+# SPDX-License-Identifier: Apache-2.0
+#
+# Stronger Docker isolation overlay (Firecracker equivalent for Phase 3):
+#   docker compose -f docker-compose.yml -f docker-compose.strong.yml up --build
+#
+# Labels the IR sandbox_backend and shrinks tmpfs. MCP still on published 7400.
+
+services:
+  control:
+    image: petard-control:phase3
+    environment:
+      PETARD_SANDBOX: strong-docker
+      RUST_LOG: petard_control=info
+    tmpfs:
+      - /tmp:size=32m,mode=1777
