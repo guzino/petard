@@ -59,7 +59,7 @@ def main() -> int:
 
     # Offline stub path must stay green without keys.
     if not ready:
-        assert provider in ("stub", "openai"), st
+        assert provider in ("stub", "openai", "xai"), st
         code, started = post_json("/api/host/start", None)
         assert code == 200, started
         wait_idle()
