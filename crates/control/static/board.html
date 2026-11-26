@@ -39,6 +39,16 @@ html, body {
   gap: 1rem;
   animation: rise 0.55s ease-out both;
 }
+.top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem 1.5rem;
+}
+.top-copy {
+  min-width: 0;
+  flex: 1;
+}
 .brand {
   font-family: "Syne", sans-serif;
   font-weight: 800;
@@ -158,18 +168,21 @@ html, body {
 .status.done { color: var(--ok); }
 .status.failed { color: var(--danger); }
 .conn {
-  position: absolute;
-  top: 0.75rem;
-  right: 1rem;
+  flex: none;
+  margin-top: 0.35rem;
   font-family: "Fragment Mono", monospace;
-  font-size: 0.65rem;
-  letter-spacing: 0.12em;
+  font-size: 0.7rem;
+  letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: rgba(242, 232, 201, 0.5);
-  z-index: 2;
+  color: var(--muted);
+  white-space: nowrap;
 }
 .conn.live { color: var(--teal); }
 .conn.dead { color: var(--danger); }
+@media (max-width: 520px) {
+  .top { flex-direction: column; align-items: stretch; gap: 0.65rem; }
+  .conn { margin-top: 0; align-self: flex-start; }
+}
 .empty {
   padding: 3rem 1.25rem;
   color: rgba(242, 232, 201, 0.4);
@@ -202,12 +215,14 @@ html, body {
 </head>
 <body>
   <section class="hero">
-    <header>
-      <h1 class="brand">petard</h1>
-      <p class="lede">Live agent operations — watch every control call as it presses and releases the process.</p>
+    <header class="top">
+      <div class="top-copy">
+        <h1 class="brand">petard</h1>
+        <p class="lede">Live agent operations — watch every control call as it presses and releases the process.</p>
+      </div>
+      <div class="conn" id="conn" aria-live="polite">connecting</div>
     </header>
     <div class="board-shell" aria-label="Live operations board">
-      <div class="conn" id="conn">connecting</div>
       <div class="board-head" aria-hidden="true">
         <span>Op</span><span>Tool</span><span>Route</span><span>Duration</span><span>Press</span><span>Status</span>
       </div>
