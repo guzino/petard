@@ -32,6 +32,7 @@ Agents and browsers should prefer **surface** proxies (`/api/host/*`, `/api/proj
 | GET/POST | `/api/project` | `/project` | Create / get project |
 | GET/POST | `/api/chat` | `/chat` | Chat history / send |
 | GET | `/events/recent` | — | Board event bus snapshot |
+| POST | `/events/host_op` | — | Host-local tool strip (`workspace_*`); `{tool, args_summary, ok, error?, duration_ms?}` |
 | GET | `/companion` | — | Companion IR peek |
 | GET | `/review/*` | — | Projected review files |
 | WS | `/ws` | — | Live board events |

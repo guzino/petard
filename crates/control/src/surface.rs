@@ -7,7 +7,7 @@ use crate::events::EventBus;
 use crate::mcp::AppState;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -156,6 +156,63 @@ async fn handle_conn(
             200,
             "application/json; charset=utf-8",
             body.as_bytes(),
+        )
+        .await?;
+        return Ok(());
+    }
+    // Host-local tools (workspace_*) emit board strips without going through control MCP.
+    if path == "/events/host_op" && method_of(&req) == "POST" {
+        let body_bytes = body_of(&raw);
+        let payload: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+        let tool = payload
+            .get("tool")
+            .and_then(|v| v.as_str())
+            .unwrap_or("host_op")
+            .to_string();
+        let args_summary = payload
+            .get("args_summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("-")
+            .to_string();
+        let ok = payload
+            .get("ok")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let error = payload
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let duration_ms = payload
+            .get("duration_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let op_id = bus.next_op_id();
+        let t0 = crate::events::now_ms();
+        bus.emit_started(crate::events::OpStarted {
+            op_id: op_id.clone(),
+            tool: tool.clone(),
+            args_summary,
+            target_pid: None,
+            press: None,
+            t0_unix_ms: t0,
+        });
+        bus.emit_ended(crate::events::OpEnded {
+            op_id,
+            tool,
+            status: if ok { "done".into() } else { "error".into() },
+            duration_ms,
+            press: None,
+            stop_reason: None,
+            error,
+            target_pid: None,
+            links: Vec::new(),
+            t1_unix_ms: t0.saturating_add(duration_ms),
+        });
+        write_http(
+            &mut stream,
+            200,
+            "application/json; charset=utf-8",
+            br#"{"ok":true}"#,
         )
         .await?;
         return Ok(());

@@ -281,13 +281,70 @@ pub async fn chat_completions(
     })
 }
 
+pub fn workspace_tool_schemas() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "workspace_list",
+                "description": "List files/dirs under the active project workspace. path is relative (use \".\" for root).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "default": "." }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "workspace_read",
+                "description": "Read a UTF-8 file under the active project workspace (relative path).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "workspace_write",
+                "description": "Write a UTF-8 file under the active project workspace (relative path). Creates parent dirs.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        }),
+    ]
+}
+
+pub fn is_workspace_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "workspace_list" | "workspace_read" | "workspace_write"
+    )
+}
+
 pub fn system_prompt(workspace_path: Option<&str>, project_name: Option<&str>) -> String {
     let mut s = String::from(
-        "You are the petard host agent. You drive a debugger control process via tools \
-         (launch, breakpoints, get_regs, continue, project, …). \
+        "You are the petard host agent. You have debugger tools \
+         (launch, breakpoints, get_regs, continue, project, …) and project file tools \
+         (workspace_list, workspace_read, workspace_write). \
+         File tool paths are relative to the active project workspace root (not absolute). \
          Prefer short tool sequences. For a smoke demo, launch `/usr/local/bin/hello`, \
          then get_regs and project. Always call `reset` first if a previous target may linger. \
          After useful work, call `project` so the human review/ dashboard updates. \
+         When asked about project files, use workspace_list/read/write. \
          Reply briefly in plain language after tools finish.",
     );
     if let Some(name) = project_name {
@@ -295,11 +352,9 @@ pub fn system_prompt(workspace_path: Option<&str>, project_name: Option<&str>) -
     }
     if let Some(path) = workspace_path {
         s.push_str(&format!(
-            "\nProject workspace path (files live here inside the sandbox): {path}."
+            "\nProject workspace path (sandbox absolute): {path}. \
+             Still pass relative paths to workspace_* tools (e.g. notes/a.txt or .)."
         ));
-        s.push_str(
-            "\nWhen reading or referring to project files, use that workspace path as the root.",
-        );
     }
     s
 }

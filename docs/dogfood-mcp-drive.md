@@ -25,6 +25,7 @@ Offline CI/script equivalent: `python examples/smoke_petard_mcp_drive.py` (B2) a
 - Board strips move from host tool calls without opening Cursor’s control MCP bridge
 - Chat pane (if open) shows the same turn the agent drove
 - Workspace tools only see `/workspace/projects/<id>/` for the active project
+- Model chat can call `workspace_list` / `workspace_read` / `workspace_write` (host tool list); those ops also appear on the board via `/events/host_op`
 
 ## Out of scope
 
