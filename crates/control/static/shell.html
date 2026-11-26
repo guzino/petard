@@ -345,6 +345,32 @@ html, body {
     return base.replace(/\.(zip|tar|gz|tgz)$/i, "").slice(0, 64) || "upload";
   }
 
+  function hasUploadSource() {
+    return !!(pendingZipBase64 || (sourceInput.value || "").trim());
+  }
+
+  function hasGithubSource() {
+    return !!(sourceInput.value || "").trim();
+  }
+
+  function syncCreateEnabled() {
+    const kind = selectedKind();
+    if (kind === "upload") {
+      createBtn.disabled = !hasUploadSource();
+      createBtn.title = createBtn.disabled
+        ? "Choose a zip or enter a workspace-relative path first"
+        : "";
+    } else if (kind === "github") {
+      createBtn.disabled = !hasGithubSource();
+      createBtn.title = createBtn.disabled
+        ? "Enter a GitHub clone URL first"
+        : "";
+    } else {
+      createBtn.disabled = false;
+      createBtn.title = "";
+    }
+  }
+
   function syncChooserKind() {
     const kind = selectedKind();
     pendingZipBase64 = null;
@@ -354,6 +380,7 @@ html, body {
       sourceLabel.textContent = "Zip file (or workspace-relative path)";
       sourceInput.placeholder = "uploads/demo.zip — or choose a file";
       sourceInput.readOnly = false;
+      sourceInput.value = "";
       if (fileInput) {
         fileInput.hidden = false;
         fileInput.style.display = "block";
@@ -361,20 +388,21 @@ html, body {
       }
       nameInput.disabled = true;
       nameInput.title = "Derived from the zip name";
-      nameInput.value = deriveNameFromSource("upload", sourceInput.value);
+      nameInput.value = "upload";
       createBtn.textContent = "Extract upload";
     } else if (kind === "github") {
       sourceField.hidden = false;
       sourceLabel.textContent = "GitHub clone URL";
       sourceInput.placeholder = "https://github.com/guzino/petard.git";
       sourceInput.readOnly = false;
+      sourceInput.value = "";
       if (fileInput) {
         fileInput.hidden = true;
         fileInput.style.display = "none";
       }
       nameInput.disabled = true;
       nameInput.title = "Derived from the repository URL";
-      nameInput.value = deriveNameFromSource("github", sourceInput.value);
+      nameInput.value = "repo";
       createBtn.textContent = "Clone repository";
     } else {
       sourceField.hidden = true;
@@ -388,6 +416,7 @@ html, body {
       if (!nameInput.value.trim()) nameInput.value = "sandbox";
       createBtn.textContent = "Start chat project";
     }
+    syncCreateEnabled();
   }
 
   if (fileInput) {
@@ -395,25 +424,30 @@ html, body {
       const f = fileInput.files && fileInput.files[0];
       if (!f) {
         pendingZipBase64 = null;
+        syncCreateEnabled();
         return;
       }
       if (f.size > 3.2 * 1024 * 1024) {
         setHint("Zip too large for browser upload (&gt;3MB). Place it under <code>workspace/uploads/</code> and paste the relative path, or use GitHub link.");
         fileInput.value = "";
         pendingZipBase64 = null;
+        syncCreateEnabled();
         return;
       }
       sourceInput.value = f.name;
       nameInput.value = deriveNameFromSource("upload", f.name);
+      syncCreateEnabled();
       const reader = new FileReader();
       reader.onload = function () {
         const s = String(reader.result || "");
         const idx = s.indexOf(",");
         pendingZipBase64 = idx >= 0 ? s.slice(idx + 1) : s;
+        syncCreateEnabled();
       };
       reader.onerror = function () {
         pendingZipBase64 = null;
         setHint("Could not read zip file.");
+        syncCreateEnabled();
       };
       reader.readAsDataURL(f);
     });
@@ -426,7 +460,12 @@ html, body {
     const kind = selectedKind();
     if (kind === "upload" || kind === "github") {
       nameInput.value = deriveNameFromSource(kind, sourceInput.value);
+      // Path typed manually replaces browser zip payload.
+      if (kind === "upload" && fileInput && !fileInput.files.length) {
+        pendingZipBase64 = null;
+      }
     }
+    syncCreateEnabled();
   });
 
   function paintProject(project) {
@@ -447,9 +486,22 @@ html, body {
     } catch (_) {}
   }
 
+  function sessionAttached() {
+    if (attached) return true;
+    try {
+      return sessionStorage.getItem("petard_host_attached") === "1";
+    } catch (_) {
+      return false;
+    }
+  }
+
   function enableProject(ready) {
-    projectBtn.disabled = !ready;
-    projectBtn.title = ready ? "Create a sandbox project" : "Attach the host first";
+    // B2: gate on this browser session's Attach — not leftover host turns_completed.
+    const allow = !!ready && sessionAttached();
+    projectBtn.disabled = !allow;
+    projectBtn.title = allow
+      ? "Create a sandbox project"
+      : "Attach the host first";
   }
 
   async function fetchStatus() {
@@ -483,12 +535,17 @@ html, body {
       attachBtn.textContent = "Retry attach";
       enableProject(false);
     } else {
-      const ready = attached || (st && st.turns_completed > 0);
-      attached = !!ready;
-      setChip(ready ? "live" : "", ready ? "host ready" : "host idle");
+      const hostWarm = !!(st && st.turns_completed > 0);
+      const ready = sessionAttached();
+      setChip(
+        ready || hostWarm ? "live" : "",
+        ready ? "host ready" : hostWarm ? "host idle · attach to continue" : "host idle"
+      );
       attachBtn.disabled = false;
-      attachBtn.textContent = ready ? "Run another stub turn" : "Set up / Attach AI host agent";
-      enableProject(ready);
+      attachBtn.textContent = ready
+        ? "Run another stub turn"
+        : "Set up / Attach AI host agent";
+      enableProject(true);
       if (ready && st && st.project) {
         setHint(
           "Project <code>" +
@@ -504,6 +561,10 @@ html, body {
             (st.session_id || "") +
             "</code>). Click <strong>New project</strong> for Agent chat, upload, or GitHub — or <a href=\"/board?host=1\">open the board</a>."
         );
+      } else if (hostWarm) {
+        setHint(
+          "Host process is up from a prior session. Click <strong>Set up / Attach AI host agent</strong> before New project."
+        );
       }
     }
     return status;
@@ -515,6 +576,7 @@ html, body {
       try {
         if (sessionStorage.getItem("petard_host_attached") === "1") attached = true;
       } catch (_) {}
+      // Fresh tab without session flag must Attach again (B2).
       const status = paintStatus(st);
       if (status === "running" || status === "starting" || status === "stopping") {
         schedulePoll(600);
@@ -586,7 +648,16 @@ html, body {
   document.getElementById("cancel-chooser").addEventListener("click", closeChooser);
 
   createBtn.addEventListener("click", async function () {
+    if (createBtn.disabled) return;
     const kind = selectedKind();
+    if (kind === "upload" && !hasUploadSource()) {
+      syncCreateEnabled();
+      return;
+    }
+    if (kind === "github" && !hasGithubSource()) {
+      syncCreateEnabled();
+      return;
+    }
     const source = (sourceInput.value || "").trim();
     const name =
       kind === "chat"

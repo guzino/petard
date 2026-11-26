@@ -59,6 +59,7 @@ def main() -> int:
     assert "Clone repository" in shell or "Link repository" in shell
     assert "Start chat project" in shell
     assert "syncChooserKind" in shell
+    assert "syncCreateEnabled" in shell
     assert "nameInput.disabled = true" in shell
     assert ".field[hidden]" in shell
 

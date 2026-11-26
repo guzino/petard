@@ -69,6 +69,13 @@ def main() -> int:
     assert code == 200, code
     assert "Extract upload" in shell or "Clone repository" in shell
     assert "zip_base64" in shell or "project-file" in shell
+    # B1 / #21: primary stays disabled until zip/URL present.
+    assert "syncCreateEnabled" in shell
+    assert "hasUploadSource" in shell
+    assert "hasGithubSource" in shell
+    # B2: New project gated on session Attach, not leftover turns_completed.
+    assert "sessionAttached" in shell
+    assert "Attach the host first" in shell
 
     # Ensure host is up (ignore if already warm).
     try:
