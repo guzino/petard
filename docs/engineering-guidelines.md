@@ -11,9 +11,13 @@ Apply to all petard code, commits, PRs, and docs. Open-source quality: clear, bo
 
 ## Commits and PRs
 
-- **Subject:** imperative, <=72 chars, what changed (e.g. `Fix soft-breakpoint continue past int3`).
+- **Agent attribution (required):** Every commit subject and every GitHub PR comment (review, inline, or top-level) starts with the agent role in brackets, then the rest of the text.
+  - Implementer: `[Petard Software Engineer] Fix soft-breakpoint continue past int3`
+  - Reviewer: `[Petard PR reviewer] Request changes: soft-BP continue re-traps`
+  - Other agents: use their Cursor display name the same way, e.g. `[Petard ...] ...`
+- **Subject:** after the prefix, imperative, keep the whole line readable (aim <=72 chars total when possible).
 - **Body:** short why + how verified. No filler, no AI boilerplate ("In this PR we...", "comprehensive", "robust").
-- **PR description:** problem -> change -> test plan. Self-explanatory; link review findings by number if fixing them.
+- **PR description:** problem -> change -> test plan. Self-explanatory; link review findings by number if fixing them. Opening line of description may omit the prefix if the PR author metadata is clear; all *comments* still use the prefix.
 - One logical change per commit when practical; no drive-by renames mixed with behavior fixes.
 
 ## Code style: self-explanatory, minimal comments

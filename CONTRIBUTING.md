@@ -16,6 +16,8 @@ python examples/agent_loop.py
 
 ## Commit and PR text
 
+Project agents prefix every commit subject and PR comment with their role, e.g. `[Petard Software Engineer] ...` (see [docs/engineering-guidelines.md](docs/engineering-guidelines.md)).
+
 Write bodies with a UTF-8 file (`Path.write_text`) and pass `--body-file` to `gh`. Do not embed markdown fences in PowerShell strings (backtick+a becomes BEL and shows as a replacement character on GitHub).
 
 ## Scope
