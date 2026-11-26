@@ -107,8 +107,11 @@ async fn main() -> Result<()> {
     let surface_bind = cli.surface_bind.clone();
     let surface_bus = Arc::clone(&bus);
     let surface_review = cli.review.clone();
+    let surface_state = Arc::clone(&state);
     tokio::spawn(async move {
-        if let Err(e) = surface::serve_surface(&surface_bind, surface_bus, surface_review).await {
+        if let Err(e) =
+            surface::serve_surface(&surface_bind, surface_bus, surface_review, surface_state).await
+        {
             tracing::error!("surface server stopped: {e:#}");
         }
     });

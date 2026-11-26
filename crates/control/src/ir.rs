@@ -854,6 +854,170 @@ impl IrGraph {
     pub fn canonical_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
     }
+
+    /// Compact IR subgraph for the live board companion pane.
+    pub fn companion_view(&self, tool: Option<&str>, pid: Option<i32>) -> Value {
+        let kinds = companion_kinds(tool);
+        let mut node_ids: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|n| kinds.iter().any(|k| n.kind == *k))
+            .filter(|n| match (pid, n.kind) {
+                (Some(p), NodeKind::Process) => n
+                    .props
+                    .get("pid")
+                    .and_then(|v| v.as_i64())
+                    .map(|x| x as i32)
+                    == Some(p),
+                (Some(p), NodeKind::Thread) => n
+                    .props
+                    .get("pid")
+                    .or_else(|| n.props.get("tid"))
+                    .and_then(|v| v.as_i64())
+                    .map(|x| x as i32)
+                    .map(|x| x == p || n.label.contains(&p.to_string()))
+                    .unwrap_or(true),
+                _ => true,
+            })
+            .map(|n| n.id.clone())
+            .collect();
+
+        // Always include active process when present.
+        if let Some(ref pid_node) = self.active_process_id {
+            if !node_ids.contains(pid_node) {
+                node_ids.push(pid_node.clone());
+            }
+        }
+
+        // Cap for UI density.
+        node_ids.sort();
+        node_ids.dedup();
+        if node_ids.len() > 24 {
+            node_ids.truncate(24);
+        }
+        let id_set: std::collections::BTreeSet<_> = node_ids.iter().cloned().collect();
+
+        let nodes: Vec<Value> = node_ids
+            .iter()
+            .filter_map(|id| self.nodes.get(id))
+            .map(|n| {
+                json!({
+                    "id": n.id,
+                    "kind": n.kind,
+                    "label": n.label,
+                    "props": n.props,
+                })
+            })
+            .collect();
+
+        let edges: Vec<Value> = self
+            .edges
+            .values()
+            .filter(|e| id_set.contains(&e.from) && id_set.contains(&e.to))
+            .take(40)
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "kind": e.kind,
+                    "from": e.from,
+                    "to": e.to,
+                })
+            })
+            .collect();
+
+        let recent: Vec<Value> = self
+            .change_log
+            .iter()
+            .rev()
+            .take(12)
+            .map(|c| {
+                json!({
+                    "version": c.version,
+                    "op": c.op,
+                    "id": c.id,
+                    "kind": c.kind,
+                })
+            })
+            .collect();
+
+        let atc: Vec<Value> = self
+            .constraint_nodes()
+            .into_iter()
+            .take(8)
+            .map(|n| {
+                json!({
+                    "id": n.id,
+                    "kind": n.kind,
+                    "label": n.label,
+                    "text": n.props.get("text").cloned().unwrap_or(json!(n.label)),
+                })
+            })
+            .collect();
+
+        json!({
+            "version": self.version,
+            "phase": self.phase,
+            "active_process_id": self.active_process_id,
+            "counts": self.counts_by_kind(),
+            "nodes": nodes,
+            "edges": edges,
+            "recent_changes": recent,
+            "atc": atc,
+            "focus_tool": tool,
+            "focus_pid": pid,
+        })
+    }
+}
+
+fn companion_kinds(tool: Option<&str>) -> Vec<NodeKind> {
+    match tool.unwrap_or("") {
+        "set_breakpoint" | "remove_breakpoint" | "continue" | "stop" | "step" | "step_over" => {
+            vec![
+                NodeKind::Breakpoint,
+                NodeKind::Process,
+                NodeKind::Thread,
+                NodeKind::AddressRange,
+                NodeKind::Module,
+            ]
+        }
+        "launch" | "attach" | "detach" | "reset" | "select_target" => vec![
+            NodeKind::Process,
+            NodeKind::Thread,
+            NodeKind::Module,
+            NodeKind::MemoryRegion,
+        ],
+        "read_memory" | "write_memory" | "get_regs" | "set_regs" | "evaluate" => vec![
+            NodeKind::Process,
+            NodeKind::MemoryRegion,
+            NodeKind::AddressRange,
+            NodeKind::Variable,
+        ],
+        "project" | "snapshot_ir" | "snapshot_ir_delta" | "save_snapshot" | "restore_snapshot" => {
+            vec![
+                NodeKind::Snapshot,
+                NodeKind::Process,
+                NodeKind::Trace,
+                NodeKind::Test,
+                NodeKind::Contract,
+                NodeKind::IntentNote,
+            ]
+        }
+        "apply_constraint" | "record_test" | "record_trace" => vec![
+            NodeKind::Contract,
+            NodeKind::IntentNote,
+            NodeKind::Test,
+            NodeKind::Trace,
+            NodeKind::Process,
+        ],
+        _ => vec![
+            NodeKind::Process,
+            NodeKind::Thread,
+            NodeKind::Breakpoint,
+            NodeKind::Module,
+            NodeKind::Contract,
+            NodeKind::IntentNote,
+        ],
+    }
 }
 
 impl Default for IrGraph {
