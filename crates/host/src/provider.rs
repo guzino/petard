@@ -335,25 +335,74 @@ pub fn is_workspace_tool(name: &str) -> bool {
     )
 }
 
-pub fn system_prompt(workspace_path: Option<&str>, project_name: Option<&str>) -> String {
+pub fn is_host_local_tool(name: &str) -> bool {
+    is_workspace_tool(name) || matches!(name, "exec_build" | "run_binary")
+}
+
+pub fn host_local_tool_schemas() -> Vec<Value> {
+    let mut tools = workspace_tool_schemas();
+    tools.extend(vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "exec_build",
+                "description": "Allowlisted build for the project toolchain (c-gnu: gcc; python3: py_compile; node22: node --check; rust-stable: rustc/cargo). No raw shell.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "source": { "type": "string", "description": "Relative source path (default bugsum.c / main.py / main.js / main.rs)" },
+                        "output": { "type": "string", "description": "Relative output binary name for c-gnu/rustc" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "run_binary",
+                "description": "Run an allowlisted project-relative binary/script, or /usr/local/bin/hello. Captures stdout/stderr.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "args": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+    ]);
+    tools
+}
+
+pub fn system_prompt(
+    workspace_path: Option<&str>,
+    project_name: Option<&str>,
+    toolchain: Option<&str>,
+) -> String {
     let mut s = String::from(
         "You are the petard host agent. You have debugger tools \
-         (launch, breakpoints, get_regs, continue, project, …) and project file tools \
-         (workspace_list, workspace_read, workspace_write). \
+         (launch, breakpoints, get_regs, continue, project, …), project file tools \
+         (workspace_list, workspace_read, workspace_write), and allowlisted build/run tools \
+         (exec_build, run_binary). \
          File tool paths are relative to the active project workspace root (not absolute). \
-         Prefer short tool sequences. For a smoke demo, launch `/usr/local/bin/hello`, \
-         then get_regs and project. Always call `reset` first if a previous target may linger. \
-         After useful work, call `project` so the human review/ dashboard updates. \
-         When asked about project files, use workspace_list/read/write. \
+         Prefer short tool sequences. For C projects: workspace_write source, exec_build, \
+         then launch the built binary path under the project (absolute sandbox path), \
+         set_breakpoint/continue/get_regs/read_memory, then project. \
+         Always call `reset` first if a previous target may linger. \
          Reply briefly in plain language after tools finish.",
     );
     if let Some(name) = project_name {
         s.push_str(&format!("\nActive project name: {name}."));
     }
+    if let Some(tc) = toolchain {
+        s.push_str(&format!("\nProject toolchain profile: {tc}."));
+    }
     if let Some(path) = workspace_path {
         s.push_str(&format!(
             "\nProject workspace path (sandbox absolute): {path}. \
-             Still pass relative paths to workspace_* tools (e.g. notes/a.txt or .)."
+             Still pass relative paths to workspace_* and exec_build (e.g. bugsum.c). \
+             For launch, use the absolute binary path returned by exec_build."
         ));
     }
     s

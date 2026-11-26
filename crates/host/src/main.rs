@@ -5,6 +5,7 @@
 
 mod mount;
 mod provider;
+mod toolchain;
 mod turn;
 mod workspace_fs;
 
@@ -55,6 +56,8 @@ struct Project {
     id: String,
     name: String,
     kind: String,
+    /// Toolchain profile id: none | c-gnu | python3 | node22 | rust-stable
+    toolchain: String,
     source: Option<String>,
     workspace_path: String,
     mount_status: String,
@@ -140,10 +143,11 @@ fn write_project_marker(workspace: &Path, project: &Project) -> Result<()> {
     )
     .with_context(|| format!("write {}", json_path.display()))?;
     let md = format!(
-        "# {}\n\n- id: `{}`\n- kind: `{}`\n- source: `{}`\n- workspace: `{}`\n- mount: `{}`\n- note: {}\n",
+        "# {}\n\n- id: `{}`\n- kind: `{}`\n- toolchain: `{}`\n- source: `{}`\n- workspace: `{}`\n- mount: `{}`\n- note: {}\n",
         project.name,
         project.id,
         project.kind,
+        project.toolchain,
         project.source.as_deref().unwrap_or("-"),
         project.workspace_path,
         project.mount_status,
@@ -193,6 +197,11 @@ fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
     if kind == "github" && source.is_none() {
         return Err(anyhow!("github requires source (https://github.com/... URL)"));
     }
+    let toolchain_raw = body
+        .get("toolchain")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
+    let toolchain = toolchain::ToolchainProfile::parse(toolchain_raw)?.as_str().to_string();
 
     let id = new_project_id();
     let dest = mount::project_dir(workspace, &id);
@@ -245,6 +254,7 @@ fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
         id,
         name,
         kind,
+        toolchain,
         source,
         workspace_path,
         mount_status,
@@ -255,8 +265,13 @@ fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
         let _ = std::fs::write(
             dest.join("PROJECT.md"),
             format!(
-                "# {}\n\n- id: `{}`\n- kind: `{}`\n- mount: `{}`\n- note: {}\n",
-                project.name, project.id, project.kind, project.mount_status, project.mount_note
+                "# {}\n\n- id: `{}`\n- kind: `{}`\n- toolchain: `{}`\n- mount: `{}`\n- note: {}\n",
+                project.name,
+                project.id,
+                project.kind,
+                project.toolchain,
+                project.mount_status,
+                project.mount_note
             ),
         );
     }
@@ -675,6 +690,77 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
             }
         }
+        ("GET", "/toolchains") => (200, json!({ "ok": true, "toolchains": toolchain::profiles_json() })),
+        ("POST", "/exec_build") => {
+            let prepared = {
+                let st = state.lock().await;
+                let project = st.project.clone();
+                project
+                    .ok_or_else(|| anyhow!("no active project"))
+                    .and_then(|p| {
+                        let root = workspace_fs::require_project_root(Some(&p))?;
+                        let profile = toolchain::ToolchainProfile::parse(&p.toolchain)?;
+                        Ok((root, profile))
+                    })
+            };
+            match prepared {
+                Ok((root, profile)) => {
+                    match toolchain::exec_build(&root, profile, &body_json).await {
+                        Ok(v) => {
+                            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let summary = format!(
+                                "source={}, output={}",
+                                body_json
+                                    .get("source")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("-"),
+                                body_json
+                                    .get("output")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("-")
+                            );
+                            turn::emit_host_op_pub("exec_build", &summary, ok, None, 0).await;
+                            (200, v)
+                        }
+                        Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
+                    }
+                }
+                Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
+            }
+        }
+        ("POST", "/run_binary") => {
+            let prepared = {
+                let st = state.lock().await;
+                let project = st.project.clone();
+                project
+                    .ok_or_else(|| anyhow!("no active project"))
+                    .and_then(|p| {
+                        let root = workspace_fs::require_project_root(Some(&p))?;
+                        let profile = toolchain::ToolchainProfile::parse(&p.toolchain)?;
+                        Ok((root, profile))
+                    })
+            };
+            match prepared {
+                Ok((root, profile)) => {
+                    match toolchain::run_binary(&root, profile, &body_json).await {
+                        Ok(v) => {
+                            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let summary = format!(
+                                "path={}",
+                                body_json
+                                    .get("path")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("-")
+                            );
+                            turn::emit_host_op_pub("run_binary", &summary, ok, None, 0).await;
+                            (200, v)
+                        }
+                        Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
+                    }
+                }
+                Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
+            }
+        }
         _ => (
             404,
             json!({
@@ -682,7 +768,8 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 "paths": [
                     "/health", "/status", "/start", "/stop", "/last_error",
                     "/project", "/chat",
-                    "/workspace/list", "/workspace/read", "/workspace/write"
+                    "/workspace/list", "/workspace/read", "/workspace/write",
+                    "/toolchains", "/exec_build", "/run_binary"
                 ]
             }),
         ),

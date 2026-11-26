@@ -46,10 +46,11 @@ services:
     # Outbound internet is not required for Phase 0; tighten further later.
     networks:
       - petard_net
-    # read_only rootfs with tmpfs for /tmp
+    # read_only rootfs (T0): compilers are in the image; builds/caches under /workspace volume.
     read_only: true
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=128m,mode=1777
+      - /home/petard:size=32m,mode=1777
     # User namespaces: Docker Engine on Linux can enable userns-remap.
     # Docker Desktop on Windows/macOS does not offer full userns; see README.
     restart: unless-stopped

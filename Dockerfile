@@ -51,6 +51,8 @@ COPY targets/hello/hello.c .
 RUN gcc -O0 -g -fno-omit-frame-pointer -o hello hello.c
 
 # --- runtime sandbox ---
+# Root stays read-only at compose time; compilers live in the image.
+# Build artifacts + cargo/npm/pip caches go under writable /workspace (T0).
 FROM debian:bookworm-slim
 
 RUN apt-get update \
@@ -58,8 +60,17 @@ RUN apt-get update \
         bash \
         ca-certificates \
         diffutils \
+        g++ \
+        gcc \
         git \
+        libc6-dev \
+        make \
+        nodejs \
+        npm \
         procps \
+        python3 \
+        rustc \
+        cargo \
         unzip \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 --shell /bin/bash petard
@@ -68,6 +79,7 @@ COPY --from=build /usr/local/bin/petard-control /usr/local/bin/petard-control
 COPY --from=build /usr/local/bin/petard-host /usr/local/bin/petard-host
 COPY --from=hello-build /build/hello /usr/local/bin/hello
 COPY targets/hello/hello.c /opt/petard/hello.c
+COPY targets/bugsum/bugsum.c /opt/petard/bugsum.c
 COPY scripts/entrypoint.sh /usr/local/bin/petard-entrypoint.sh
 RUN chmod +x /usr/local/bin/petard-entrypoint.sh \
     && mkdir -p /workspace /review \
@@ -82,5 +94,8 @@ ENV PETARD_SANDBOX=docker
 ENV PETARD_HOST_URL=http://127.0.0.1:7420
 ENV PETARD_HOST_BIND=127.0.0.1:7420
 ENV PETARD_CONTROL=127.0.0.1:7400
+ENV CARGO_HOME=/workspace/.cargo
+ENV NPM_CONFIG_CACHE=/workspace/.npm
+ENV PIP_CACHE_DIR=/workspace/.pip
 
 ENTRYPOINT ["/usr/local/bin/petard-entrypoint.sh"]
