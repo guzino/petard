@@ -27,6 +27,7 @@ python examples/smoke_live_surface.py
 python examples/smoke_l1_surface.py
 python examples/smoke_l2_surface.py
 python examples/smoke_l3_surface.py
+python examples/smoke_replay_scrub.py
 ```
 
 ---
@@ -71,6 +72,15 @@ Cursor expects stdio MCP servers. Use `mcp_stdio_bridge.py` to speak Content-Len
 ```
 
 Each Cursor `tools/call` hits the same control process the board watches. Strips show pid / stop_reason; BP and continue feed the press timeline; `project` adds links to `/review/dashboard.html` on the board host (`:7410`).
+
+### Replay (flight scrubber)
+
+1. Run some tools (or a smoke / `agent_loop`) so the board has strips.
+2. Drag the **Replay** slider — each tick is an `op_started` / `op_ended` flight mark (not every WS noise event). The board rebuilds to that point in history.
+3. Release the pointer to settle the companion pane (companion is deferred while dragging so the UI does not flicker).
+4. Click **Live** to jump back to the live tail and resume following new ops.
+
+While Replay is active, new live events are logged but not applied until you return to Live.
 
 ---
 
