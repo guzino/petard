@@ -70,6 +70,21 @@ struct ChatMessage {
     text: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct BoardOpBrief {
+    pub tool: String,
+    pub ok: bool,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct DebuggerBrief {
+    pub attached: bool,
+    pub pid: Option<u64>,
+    pub stop: Option<String>,
+    pub binary: Option<String>,
+}
+
 struct HostState {
     status: HostStatus,
     session_id: String,
@@ -82,11 +97,23 @@ struct HostState {
     last_tool_loop_iterations: u32,
     skipped_redundant_inspects: u32,
     hot_path_nudges: u32,
+    /// P2: rounds routed to PETARD_MODEL_FAST after live proof.
+    fast_model_rounds: u32,
+    /// P2: host-local promote/golden/board steps executed without an LLM round.
+    host_local_mechanical_ops: u32,
+    /// Approx chars in the last context pack (budget check).
+    last_context_pack_chars: u32,
     control: String,
     workspace: PathBuf,
     project: Option<Project>,
     chat: Vec<ChatMessage>,
     model: ModelConfig,
+    /// Recent host_op / tool strips for context packing.
+    recent_ops: Vec<BoardOpBrief>,
+    debugger: DebuggerBrief,
+    /// Last successful exec_build args (for host-local rebuild).
+    last_build_args: Option<Value>,
+    last_run_binary_path: Option<String>,
     cancel: Arc<AtomicBool>,
     turn: Option<JoinHandle<()>>,
 }
@@ -103,13 +130,33 @@ impl HostState {
             last_tool_loop_iterations: 0,
             skipped_redundant_inspects: 0,
             hot_path_nudges: 0,
+            fast_model_rounds: 0,
+            host_local_mechanical_ops: 0,
+            last_context_pack_chars: 0,
             control,
             workspace,
             project: None,
             chat: Vec::new(),
             model,
+            recent_ops: Vec::new(),
+            debugger: DebuggerBrief::default(),
+            last_build_args: None,
+            last_run_binary_path: None,
             cancel: Arc::new(AtomicBool::new(false)),
             turn: None,
+        }
+    }
+
+    fn push_board_op(&mut self, tool: &str, ok: bool, duration_ms: u64) {
+        self.recent_ops.push(BoardOpBrief {
+            tool: tool.to_string(),
+            ok,
+            duration_ms,
+        });
+        const MAX: usize = 24;
+        if self.recent_ops.len() > MAX {
+            let drop_n = self.recent_ops.len() - MAX;
+            self.recent_ops.drain(0..drop_n);
         }
     }
 
@@ -124,6 +171,10 @@ impl HostState {
             "last_tool_loop_iterations": self.last_tool_loop_iterations,
             "skipped_redundant_inspects": self.skipped_redundant_inspects,
             "hot_path_nudges": self.hot_path_nudges,
+            "fast_model_rounds": self.fast_model_rounds,
+            "host_local_mechanical_ops": self.host_local_mechanical_ops,
+            "last_context_pack_chars": self.last_context_pack_chars,
+            "fast_model": self.model.fast_model,
             "control": self.control,
             "ok": self.status != HostStatus::Error,
             "project": self.project,
@@ -131,6 +182,7 @@ impl HostState {
             "provider": self.model.label(),
             "provider_ready": self.model.ready(),
             "model": self.model.model,
+            "debugger": self.debugger,
         })
     }
 }
@@ -734,6 +786,25 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                                     .unwrap_or("-")
                             );
                             turn::emit_host_op_pub("exec_build", &summary, ok, None, 0).await;
+                            if ok {
+                                let mut st = state.lock().await;
+                                st.last_build_args = Some(body_json.clone());
+                                if let Some(out) = body_json
+                                    .get("output")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    st.last_run_binary_path = Some(out.to_string());
+                                } else if let Some(bin) =
+                                    v.get("binary").and_then(|x| x.as_str())
+                                {
+                                    st.last_run_binary_path = Some(bin.to_string());
+                                }
+                                st.push_board_op("exec_build", true, 0);
+                            } else {
+                                let mut st = state.lock().await;
+                                st.push_board_op("exec_build", false, 0);
+                            }
                             (200, v)
                         }
                         Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
@@ -767,6 +838,17 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                                     .unwrap_or("-")
                             );
                             turn::emit_host_op_pub("run_binary", &summary, ok, None, 0).await;
+                            {
+                                let mut st = state.lock().await;
+                                if let Some(path) = body_json
+                                    .get("path")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    st.last_run_binary_path = Some(path.to_string());
+                                }
+                                st.push_board_op("run_binary", ok, 0);
+                            }
                             (200, v)
                         }
                         Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),

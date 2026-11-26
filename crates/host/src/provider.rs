@@ -14,9 +14,16 @@ const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
 const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
-const DEFAULT_XAI_MODEL: &str = "grok-4-fast-non-reasoning";
+/// Strong default for xAI diagnose + first live proof (P2).
+const DEFAULT_XAI_MODEL: &str = "grok-4";
+const DEFAULT_XAI_FAST_MODEL: &str = "grok-4-fast-non-reasoning";
 const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-opus-4.5";
 const DEFAULT_MAX_ROUNDS: u32 = 8;
+/// ~3k tokens at ~4 chars/token; hard ceiling stays inside the 2–4k pack budget.
+pub const CONTEXT_PACK_MAX_CHARS: usize = 12_000;
+pub const CONTEXT_PACK_RECENT_OPS: usize = 8;
+pub const TOOL_RESULT_MAX_CHARS_DIAGNOSE: usize = 4_000;
+pub const TOOL_RESULT_MAX_CHARS_MECHANICAL: usize = 1_500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -31,7 +38,10 @@ pub struct ModelConfig {
     pub label: String,
     pub api_key: Option<String>,
     pub base_url: String,
+    /// Strong model: diagnose + first live proof.
     pub model: String,
+    /// Cheaper/faster model for promote / golden / board tool-loop after live proof.
+    pub fast_model: String,
     pub max_rounds: u32,
 }
 
@@ -75,6 +85,11 @@ impl ModelConfig {
             "openrouter" => DEFAULT_OPENROUTER_MODEL,
             _ => DEFAULT_OPENAI_MODEL,
         };
+        let default_fast = match label.as_str() {
+            "xai" => DEFAULT_XAI_FAST_MODEL,
+            "openrouter" => DEFAULT_OPENROUTER_MODEL,
+            _ => DEFAULT_OPENAI_MODEL,
+        };
         // PETARD_MODEL preferred; PETARD_MODEL_NAME kept as alias.
         let model = env::var("PETARD_MODEL")
             .ok()
@@ -82,6 +97,18 @@ impl ModelConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_model.to_string());
+        let fast_model = env::var("PETARD_MODEL_FAST")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if model == default_model {
+                    default_fast.to_string()
+                } else {
+                    // Explicit strong model: still prefer a distinct fast default when available.
+                    default_fast.to_string()
+                }
+            });
         let max_rounds = env::var("PETARD_MODEL_MAX_ROUNDS")
             .ok()
             .and_then(|s| s.trim().parse().ok())
@@ -93,6 +120,7 @@ impl ModelConfig {
             api_key,
             base_url,
             model,
+            fast_model,
             max_rounds,
         }
     }
@@ -111,6 +139,19 @@ impl ModelConfig {
 
     pub fn wants_live(&self) -> bool {
         self.kind == ProviderKind::OpenaiCompatible
+    }
+
+    /// Clone config with the fast model selected (mechanical promote/golden/board).
+    pub fn with_mechanical_model(&self) -> Self {
+        let mut c = self.clone();
+        if !self.fast_model.is_empty() {
+            c.model = self.fast_model.clone();
+        }
+        c
+    }
+
+    pub fn uses_distinct_fast_model(&self) -> bool {
+        !self.fast_model.is_empty() && self.fast_model != self.model
     }
 }
 
@@ -607,27 +648,192 @@ pub fn close_loop_gap(
     None
 }
 
-/// Shallow workspace outline for the system preamble (context-pack MVP).
+/// One recent board/host_op strip for the context pack.
+#[derive(Debug, Clone)]
+pub struct BoardOpBrief {
+    pub tool: String,
+    pub ok: bool,
+    pub duration_ms: u64,
+}
+
+/// Debugger attach snapshot packed into the turn preamble.
+#[derive(Debug, Clone, Default)]
+pub struct DebuggerBrief {
+    pub attached: bool,
+    pub pid: Option<u64>,
+    pub stop: Option<String>,
+    pub binary: Option<String>,
+}
+
+/// Inputs for the deterministic host context pack (P2 MVP).
+#[derive(Debug, Clone, Default)]
+pub struct ContextPackInput {
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub toolchain: Option<String>,
+    pub workspace_path: Option<String>,
+    pub tree: Vec<(String, bool)>,
+    pub task_excerpt: Option<String>,
+    pub debugger: DebuggerBrief,
+    pub recent_ops: Vec<BoardOpBrief>,
+}
+
+fn approx_tokens(chars: usize) -> usize {
+    chars.saturating_add(3) / 4
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(12)).collect();
+    out.push_str("…truncated");
+    out
+}
+
+/// Shallow workspace outline line (kept for tests / callers).
 pub fn pack_workspace_outline(entries: &[(String, bool)]) -> String {
     if entries.is_empty() {
-        return String::from(
-            "\nWorkspace outline: (empty or unavailable). Use workspace_list.",
-        );
+        return String::from("Workspace outline: (empty or unavailable).");
     }
     let mut parts: Vec<String> = Vec::new();
-    for (name, is_dir) in entries.iter().take(40) {
+    for (name, is_dir) in entries.iter().take(24) {
         if *is_dir {
             parts.push(format!("{name}/"));
         } else {
             parts.push(name.clone());
         }
     }
-    let mut s = format!("\nWorkspace outline: {}.", parts.join(", "));
-    if entries.len() > 40 {
+    let mut s = format!("Workspace outline: {}.", parts.join(", "));
+    if entries.len() > 24 {
         s.push_str(" …truncated");
     }
-    s.push_str(" Prefer TASK.md / tests/ when present. Close the loop with project.");
     s
+}
+
+/// Budgeted context pack (~2–4k tokens): project, debugger, shallow tree, TASK, recent ops.
+/// Never drops project id/toolchain/debugger attach; drops TASK body then deep tree first.
+pub fn build_context_pack(input: &ContextPackInput) -> String {
+    let mut must = String::from("\n--- Context pack (host) ---\n");
+    must.push_str(&format!(
+        "Project: id={} name={} toolchain={}.\n",
+        input.project_id.as_deref().unwrap_or("-"),
+        input.project_name.as_deref().unwrap_or("-"),
+        input.toolchain.as_deref().unwrap_or("none"),
+    ));
+    if let Some(path) = input.workspace_path.as_deref() {
+        must.push_str(&format!("Workspace: {path}.\n"));
+    }
+    if input.debugger.attached {
+        must.push_str(&format!(
+            "Debugger: attached pid={} stop={} binary={}.\n",
+            input
+                .debugger
+                .pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".into()),
+            input.debugger.stop.as_deref().unwrap_or("-"),
+            input.debugger.binary.as_deref().unwrap_or("-"),
+        ));
+    } else {
+        must.push_str("Debugger: none (detached).\n");
+    }
+
+    let outline = pack_workspace_outline(&input.tree);
+    let mut ops_line = String::from("Recent board ops:");
+    if input.recent_ops.is_empty() {
+        ops_line.push_str(" (none).");
+    } else {
+        for op in input.recent_ops.iter().rev().take(CONTEXT_PACK_RECENT_OPS).rev() {
+            ops_line.push_str(&format!(
+                " {}{}{}ms;",
+                op.tool,
+                if op.ok { "+" } else { "-" },
+                op.duration_ms
+            ));
+        }
+    }
+
+    let task_full = input
+        .task_excerpt
+        .as_ref()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("TASK.md:\n{}", truncate_chars(t, 2_400)));
+
+    // Assemble with budget: must → outline → ops → TASK (truncate/drop TASK first).
+    let mut pack = must.clone();
+    let push_if_fits = |pack: &mut String, chunk: &str| -> bool {
+        if pack.len() + chunk.len() + 1 > CONTEXT_PACK_MAX_CHARS {
+            return false;
+        }
+        pack.push_str(chunk);
+        if !chunk.ends_with('\n') {
+            pack.push('\n');
+        }
+        true
+    };
+    push_if_fits(&mut pack, &outline);
+    push_if_fits(&mut pack, &ops_line);
+    if let Some(task) = task_full {
+        if !push_if_fits(&mut pack, &task) {
+            // Shrink TASK to remaining budget; never drop must/outline/ops.
+            let room = CONTEXT_PACK_MAX_CHARS.saturating_sub(pack.len() + 16);
+            if room > 64 {
+                let shrunk = truncate_chars(
+                    task.trim_start_matches("TASK.md:\n"),
+                    room.saturating_sub(10),
+                );
+                pack.push_str("TASK.md:\n");
+                pack.push_str(&shrunk);
+                pack.push('\n');
+            }
+        }
+    }
+    pack.push_str("Prefer TASK.md / sources over rediscovery. Close the loop with project.\n");
+    // Final hard trim if somehow over (should be rare).
+    if pack.len() > CONTEXT_PACK_MAX_CHARS {
+        pack = truncate_chars(&pack, CONTEXT_PACK_MAX_CHARS);
+        pack.push('\n');
+    }
+    let _ = approx_tokens(pack.len());
+    pack
+}
+
+/// True when the turn should route remaining LLM rounds to the fast mechanical model.
+pub fn mechanical_phase(tools: &[String]) -> bool {
+    tools.iter().any(|t| t == "write_memory")
+}
+
+/// Host-local policy: after live proof + promote, auto rebuild/golden and/or project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostLocalAction {
+    /// Re-run last exec_build then run_binary, then project if golden ok.
+    RebuildVerifyProject,
+    /// run_binary only (binary already rebuilt), then project if ok.
+    VerifyProject,
+    /// Board-only project after golden already passed.
+    ProjectOnly,
+}
+
+pub fn host_local_mechanical_action(
+    tools: &[String],
+    run_binary_ok_after_write: Option<bool>,
+    has_last_build: bool,
+    has_last_binary: bool,
+) -> Option<HostLocalAction> {
+    let has_wm = tools.iter().any(|t| t == "write_memory");
+    let has_ww = tools.iter().any(|t| t == "workspace_write");
+    let has_project = tools.iter().any(|t| t == "project");
+    if !has_wm || !has_ww || has_project {
+        return None;
+    }
+    match run_binary_ok_after_write {
+        Some(true) => Some(HostLocalAction::ProjectOnly),
+        Some(false) | None if has_last_build => Some(HostLocalAction::RebuildVerifyProject),
+        Some(false) | None if has_last_binary => Some(HostLocalAction::VerifyProject),
+        _ => None,
+    }
 }
 
 pub fn extract_tool_calls(msg: &ChatMsg) -> Vec<(String, String, Value)> {
@@ -672,8 +878,9 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        close_loop_gap, hot_path_after_live_proof, is_parallel_safe_tool,
-        pack_workspace_outline, system_prompt,
+        build_context_pack, close_loop_gap, host_local_mechanical_action, hot_path_after_live_proof,
+        is_parallel_safe_tool, mechanical_phase, pack_workspace_outline, system_prompt,
+        BoardOpBrief, CONTEXT_PACK_MAX_CHARS, ContextPackInput, DebuggerBrief, HostLocalAction,
     };
 
     #[test]
@@ -800,6 +1007,74 @@ mod tests {
         ]);
         assert!(s.contains("TASK.md"));
         assert!(s.contains("tests/"));
-        assert!(s.contains("project"));
+        assert!(s.contains("main.c"));
+    }
+
+    #[test]
+    fn context_pack_keeps_must_slices_under_budget() {
+        let mut tree = Vec::new();
+        for i in 0..80 {
+            tree.push((format!("file{i}.c"), false));
+        }
+        let long_task = "x".repeat(8_000);
+        let pack = build_context_pack(&ContextPackInput {
+            project_id: Some("proj-1".into()),
+            project_name: Some("demo".into()),
+            toolchain: Some("c-gnu".into()),
+            workspace_path: Some("/workspace/projects/demo".into()),
+            tree,
+            task_excerpt: Some(long_task),
+            debugger: DebuggerBrief {
+                attached: true,
+                pid: Some(42),
+                stop: Some("breakpoint".into()),
+                binary: Some("/workspace/projects/demo/heisen".into()),
+            },
+            recent_ops: vec![
+                BoardOpBrief {
+                    tool: "exec_build".into(),
+                    ok: true,
+                    duration_ms: 120,
+                },
+                BoardOpBrief {
+                    tool: "run_binary".into(),
+                    ok: false,
+                    duration_ms: 5,
+                },
+            ],
+        });
+        assert!(pack.contains("proj-1"));
+        assert!(pack.contains("c-gnu"));
+        assert!(pack.contains("pid=42"));
+        assert!(pack.contains("Recent board ops:"));
+        assert!(pack.len() <= CONTEXT_PACK_MAX_CHARS + 32);
+        assert!(mechanical_phase(&["launch".into(), "write_memory".into()]));
+        assert!(!mechanical_phase(&["launch".into(), "get_regs".into()]));
+    }
+
+    #[test]
+    fn host_local_actions_after_promote() {
+        let tools = vec![
+            "write_memory".into(),
+            "workspace_write".into(),
+        ];
+        assert_eq!(
+            host_local_mechanical_action(&tools, Some(true), true, true),
+            Some(HostLocalAction::ProjectOnly)
+        );
+        assert_eq!(
+            host_local_mechanical_action(&tools, None, true, true),
+            Some(HostLocalAction::RebuildVerifyProject)
+        );
+        assert_eq!(
+            host_local_mechanical_action(&tools, Some(false), false, true),
+            Some(HostLocalAction::VerifyProject)
+        );
+        let done = vec![
+            "write_memory".into(),
+            "workspace_write".into(),
+            "project".into(),
+        ];
+        assert!(host_local_mechanical_action(&done, Some(true), true, true).is_none());
     }
 }

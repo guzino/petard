@@ -63,6 +63,7 @@ Wall work (P1): after live proof, host hot-path chains `write_memory` → promot
 | 2026-11-26 ~22:50 | E6/E7/E8 fixtures + harness `time_to_golden` / `advantage_ratio` / `e6_plus_met` | E6/E8 met; E7 promote-first |
 | 2026-11-26 ~23:10 | L1c live-proof-before-promote (playbook + mid-turn + MCP) | **E7 PASS** strict wm-before; **e6_plus_met** |
 | 2026-11-26 ~23:20 | P0 fair file-agent Arm B; P1 hot-path + skip-inspect + multi-tool | `fair_arm_b_met`; wall claim gated |
+| 2026-11-26 ~23:40 | P2 context pack budget + fast-model / host-local mechanical routing | Remeasure E6–E8; tokens/turn + tool-loop wall |
 
 ---
 
