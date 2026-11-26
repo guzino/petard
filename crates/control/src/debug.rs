@@ -105,6 +105,22 @@ impl DebugSession {
         self.active_pid
     }
 
+    /// Display name for the active target (basename of binary / resolved exe).
+    pub fn active_program(&self) -> Option<String> {
+        let slot = self.active_slot().ok()?;
+        let raw = slot.binary.as_deref().unwrap_or("");
+        if raw.is_empty() {
+            return Some(format!("pid:{}", slot.pid.as_raw()));
+        }
+        let path = Path::new(raw);
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(raw)
+            .to_string();
+        Some(name)
+    }
+
     pub fn list_targets(&self) -> serde_json::Value {
         let targets: Vec<_> = self
             .targets
@@ -273,11 +289,15 @@ impl DebugSession {
                 | ptrace::Options::PTRACE_O_TRACEVFORK,
         )
         .ok();
+        let exe = fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("pid:{pid}"));
         self.targets.insert(
             pid,
             TargetSlot {
                 pid: child,
-                binary: Some(format!("/proc/{pid}/exe")),
+                binary: Some(exe),
                 args: Vec::new(),
                 breakpoints: HashMap::new(),
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],

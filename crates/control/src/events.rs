@@ -35,10 +35,17 @@ pub struct OpEnded {
     pub t1_unix_ms: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+struct TargetState {
+    pid: Option<i32>,
+    program: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<String>,
     recent: ArcRecent,
+    target: std::sync::Arc<Mutex<TargetState>>,
     next_id: std::sync::Arc<AtomicU64>,
 }
 
@@ -50,6 +57,7 @@ impl EventBus {
         Self {
             tx,
             recent: std::sync::Arc::new(Mutex::new(VecDeque::new())),
+            target: std::sync::Arc::new(Mutex::new(TargetState::default())),
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
         }
     }
@@ -63,11 +71,33 @@ impl EventBus {
         format!("op-{n:04}")
     }
 
+    pub fn set_target(&self, pid: Option<i32>, program: Option<String>) {
+        if let Ok(mut t) = self.target.lock() {
+            t.pid = pid;
+            t.program = program.clone();
+        }
+        let v = json!({
+            "type": "target_changed",
+            "pid": pid,
+            "program": program,
+        });
+        self.push_and_broadcast(v);
+    }
+
     pub fn recent_snapshot(&self) -> Value {
         let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let target = self
+            .target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         json!({
             "type": "snapshot",
             "events": recent.iter().cloned().collect::<Vec<_>>(),
+            "target": {
+                "pid": target.pid,
+                "program": target.program,
+            },
         })
     }
 
