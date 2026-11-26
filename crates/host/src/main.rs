@@ -6,6 +6,7 @@
 mod mount;
 mod provider;
 mod turn;
+mod workspace_fs;
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
@@ -359,7 +360,7 @@ async fn stop_turn(state: Arc<Mutex<HostState>>) -> Value {
     st.snapshot()
 }
 
-fn parse_http_request(raw: &[u8]) -> Result<(String, String, Vec<u8>)> {
+fn parse_http_request(raw: &[u8]) -> Result<(String, String, String, Vec<u8>)> {
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -368,13 +369,69 @@ fn parse_http_request(raw: &[u8]) -> Result<(String, String, Vec<u8>)> {
     let first = head.lines().next().unwrap_or("");
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
-    let path = parts.next().unwrap_or("/").to_string();
+    let target = parts.next().unwrap_or("/");
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.to_string(), String::new()),
+    };
     let body = if sep + 4 <= raw.len() {
         raw[sep + 4..].to_vec()
     } else {
         Vec::new()
     };
-    Ok((method, path, body))
+    Ok((method, path, query, body))
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some(kv) => kv,
+            None => (pair, ""),
+        };
+        if k == key {
+            return Some(urlencoding_decode(v));
+        }
+    }
+    None
+}
+
+fn urlencoding_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let h = |c: u8| -> Option<u8> {
+                    match c {
+                        b'0'..=b'9' => Some(c - b'0'),
+                        b'a'..=b'f' => Some(c - b'a' + 10),
+                        b'A'..=b'F' => Some(c - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(a), Some(b)) = (h(bytes[i + 1]), h(bytes[i + 2])) {
+                    out.push((a << 4) | b);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 async fn read_http_message(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>> {
@@ -412,7 +469,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
     if raw.is_empty() {
         return Ok(());
     }
-    let (method, path, body_bytes) = parse_http_request(&raw)?;
+    let (method, path, query, body_bytes) = parse_http_request(&raw)?;
     let body_json: Value = if body_bytes.is_empty() {
         Value::Null
     } else {
@@ -564,13 +621,68 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 Err(e) => (500, json!({ "ok": false, "error": e.to_string() })),
             }
         }
+        ("GET", "/workspace/list") => {
+            let rel = query_param(&query, "path").unwrap_or_else(|| ".".into());
+            let st = state.lock().await;
+            match workspace_fs::require_project_root(st.project.as_ref())
+                .and_then(|root| workspace_fs::list_dir(&root, &rel))
+            {
+                Ok(v) => (200, v),
+                Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
+            }
+        }
+        ("GET", "/workspace/read") => {
+            let Some(rel) = query_param(&query, "path").filter(|s| !s.is_empty()) else {
+                return write_json(
+                    stream,
+                    400,
+                    &json!({ "ok": false, "error": "path query required" }),
+                )
+                .await;
+            };
+            let st = state.lock().await;
+            match workspace_fs::require_project_root(st.project.as_ref())
+                .and_then(|root| workspace_fs::read_file(&root, &rel))
+            {
+                Ok(v) => (200, v),
+                Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
+            }
+        }
+        ("POST", "/workspace/write") => {
+            let rel = body_json
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let content = body_json
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let (Some(rel), Some(content)) = (rel, content) else {
+                return write_json(
+                    stream,
+                    400,
+                    &json!({ "ok": false, "error": "path and content required" }),
+                )
+                .await;
+            };
+            let st = state.lock().await;
+            match workspace_fs::require_project_root(st.project.as_ref())
+                .and_then(|root| workspace_fs::write_file(&root, &rel, &content))
+            {
+                Ok(v) => (200, v),
+                Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
+            }
+        }
         _ => (
             404,
             json!({
                 "error": "not found",
                 "paths": [
                     "/health", "/status", "/start", "/stop", "/last_error",
-                    "/project", "/chat"
+                    "/project", "/chat",
+                    "/workspace/list", "/workspace/read", "/workspace/write"
                 ]
             }),
         ),

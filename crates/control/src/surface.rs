@@ -128,7 +128,8 @@ async fn handle_conn(
     }
     if let Some(rest) = path.strip_prefix("/api/host") {
         let sub = if rest.is_empty() { "/status" } else { rest };
-        return proxy_host(&mut stream, method_of(&req), sub, body_of(&raw)).await;
+        let sub = with_query(sub, query);
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
     }
     if path == "/api/project" || path.starts_with("/api/project/") {
         let sub = if path == "/api/project" {
@@ -136,7 +137,8 @@ async fn handle_conn(
         } else {
             path.trim_start_matches("/api")
         };
-        return proxy_host(&mut stream, method_of(&req), sub, body_of(&raw)).await;
+        let sub = with_query(sub, query);
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
     }
     if path == "/api/chat" || path.starts_with("/api/chat/") {
         let sub = if path == "/api/chat" {
@@ -144,7 +146,8 @@ async fn handle_conn(
         } else {
             path.trim_start_matches("/api")
         };
-        return proxy_host(&mut stream, method_of(&req), sub, body_of(&raw)).await;
+        let sub = with_query(sub, query);
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
     }
     if path == "/events/recent" {
         let body = bus.recent_snapshot().to_string();
@@ -340,6 +343,14 @@ fn body_of(raw: &[u8]) -> Vec<u8> {
 }
 
 /// Proxy shell attach/project/chat calls to petard-host (same-origin for the browser).
+fn with_query(path: &str, query: &str) -> String {
+    if query.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{query}")
+    }
+}
+
 async fn proxy_host(
     stream: &mut TcpStream,
     method: &str,
