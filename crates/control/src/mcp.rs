@@ -108,7 +108,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "write_memory",
-            "description": "Write target memory from hex-encoded bytes.",
+            "description": "Write target memory from hex-encoded bytes. Live patch proves a fix only for this process; you must still promote with workspace_write and call project before ending the turn.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -188,7 +188,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "project",
-            "description": "Project IR + diffs + evidence into review/, including dashboard.html.",
+            "description": "Project IR + diffs + evidence into review/, including dashboard.html. Required before ending a fix turn so the human can review the projected change.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {

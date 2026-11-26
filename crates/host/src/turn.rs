@@ -186,7 +186,7 @@ async fn model_turn_inner(
     let mut openai_tools = provider::mcp_tools_to_openai(&tools_raw);
     openai_tools.extend(provider::host_local_tool_schemas());
 
-    let (workspace_path, project_name, toolchain, history) = {
+    let (workspace_path, project_name, toolchain, history, outline) = {
         let st = state.lock().await;
         let path = st
             .project
@@ -200,7 +200,25 @@ async fn model_turn_inner(
             .filter(|m| m.role == "user" || m.role == "assistant")
             .map(|m| (m.role.clone(), m.text.clone()))
             .collect();
-        (path, name, tc, hist)
+        let outline = st
+            .project
+            .as_ref()
+            .and_then(|p| {
+                let root = std::path::Path::new(&p.workspace_path);
+                workspace_fs::list_dir(root, ".").ok()
+            })
+            .and_then(|v| {
+                let entries = v.get("entries")?.as_array()?;
+                let mut pairs: Vec<(String, bool)> = Vec::new();
+                for e in entries {
+                    let name = e.get("name")?.as_str()?.to_string();
+                    let is_dir = e.get("is_dir").and_then(|x| x.as_bool()).unwrap_or(false);
+                    pairs.push((name, is_dir));
+                }
+                Some(provider::pack_workspace_outline(&pairs))
+            })
+            .unwrap_or_default();
+        (path, name, tc, hist, outline)
     };
 
     {
@@ -209,11 +227,15 @@ async fn model_turn_inner(
     }
 
     let mut messages: Vec<ChatMsg> = Vec::new();
-    messages.push(ChatMsg::system(provider::system_prompt(
+    let mut sys = provider::system_prompt(
         workspace_path.as_deref(),
         project_name.as_deref(),
         toolchain.as_deref(),
-    )));
+    );
+    if !outline.is_empty() {
+        sys.push_str(&outline);
+    }
+    messages.push(ChatMsg::system(sys));
     // Prior turns except the just-appended user message (already in history last).
     for (role, text) in history.iter().take(history.len().saturating_sub(1)) {
         if role == "user" {
@@ -230,10 +252,36 @@ async fn model_turn_inner(
 
     let mut ops = 0u64;
     let mut final_text = String::new();
+    let mut turn_tools: Vec<String> = Vec::new();
+    let mut close_loop_nudges: u32 = 0;
+    let mut saw_workspace_write = false;
+    let mut run_binary_ok_after_write: Option<bool> = None;
 
-    for round in 0..cfg.max_rounds {
+    // Helper: record host-local verify signal after each tool result.
+    let note_tool_result = |name: &str,
+                            result: &Value,
+                            saw_ww: &mut bool,
+                            rb_ok: &mut Option<bool>| {
+        if name == "workspace_write" {
+            *saw_ww = true;
+            // New promote invalidates prior verify.
+            *rb_ok = None;
+        } else if name == "run_binary" && *saw_ww {
+            let ok = result.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+            *rb_ok = Some(ok);
+        }
+    };
+
+    // Main rounds + optional host close-the-loop nudges with a few extra rounds.
+    let mut round: u32 = 0;
+    let max_total = cfg.max_rounds.saturating_add(8);
+    while round < max_total {
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("cancelled"));
+        }
+        // After the normal budget, only continue if we still have nudge budget used.
+        if round >= cfg.max_rounds && close_loop_nudges == 0 {
+            break;
         }
         tracing::info!(round, "model chat completions");
         let outcome = provider::chat_completions(cfg, &messages, &openai_tools).await?;
@@ -245,6 +293,19 @@ async fn model_turn_inner(
                 .content
                 .clone()
                 .unwrap_or_else(|| "(no assistant text)".into());
+            if close_loop_nudges < 2 {
+                if let Some(nudge) =
+                    provider::close_loop_gap(&turn_tools, run_binary_ok_after_write)
+                {
+                    tracing::info!(nudge = close_loop_nudges + 1, "host close-loop nudge");
+                    close_loop_nudges += 1;
+                    messages.push(ChatMsg::assistant_text(final_text.clone()));
+                    messages.push(ChatMsg::user(nudge.to_string()));
+                    final_text.clear();
+                    round += 1;
+                    continue;
+                }
+            }
             break;
         }
 
@@ -256,6 +317,7 @@ async fn model_turn_inner(
                 return Err(anyhow!("cancelled"));
             }
             tracing::info!(tool = %name, "model tool call");
+            turn_tools.push(name.clone());
             let t0 = std::time::Instant::now();
             let (result, board_ok, board_err, args_summary) =
                 if provider::is_host_local_tool(&name) {
@@ -295,6 +357,12 @@ async fn model_turn_inner(
                         }
                     }
                 };
+            note_tool_result(
+                &name,
+                &result,
+                &mut saw_workspace_write,
+                &mut run_binary_ok_after_write,
+            );
             let duration_ms = t0.elapsed().as_millis() as u64;
             if provider::is_host_local_tool(&name) {
                 emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), duration_ms)
@@ -314,9 +382,115 @@ async fn model_turn_inner(
             messages.push(ChatMsg::tool_result(id, content));
         }
 
+        round += 1;
         if outcome.finish_reason == "stop" && ops > 0 {
             // Some providers finish with stop after tools; ask once more without forcing tools.
             continue;
+        }
+    }
+
+    // If the model burned the budget on tools only, still try close-loop nudges.
+    while final_text.is_empty() && close_loop_nudges < 2 && !cancel.load(Ordering::SeqCst) {
+        let Some(nudge) = provider::close_loop_gap(&turn_tools, run_binary_ok_after_write) else {
+            break;
+        };
+        tracing::info!(nudge = close_loop_nudges + 1, "host close-loop nudge after tool budget");
+        close_loop_nudges += 1;
+        messages.push(ChatMsg::user(nudge.to_string()));
+        for extra in 0..4u32 {
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            tracing::info!(extra, "model chat completions (close-loop)");
+            let outcome = provider::chat_completions(cfg, &messages, &openai_tools).await?;
+            let tool_calls = provider::extract_tool_calls(&outcome.message);
+            if tool_calls.is_empty() {
+                final_text = outcome
+                    .message
+                    .content
+                    .clone()
+                    .unwrap_or_else(|| format!("Completed {ops} tool call(s)."));
+                // Re-check gap for a second nudge on next while iteration.
+                if close_loop_nudges < 2
+                    && provider::close_loop_gap(&turn_tools, run_binary_ok_after_write).is_some()
+                {
+                    messages.push(ChatMsg::assistant_text(final_text.clone()));
+                    final_text.clear();
+                }
+                break;
+            }
+            messages.push(outcome.message);
+            for (call_id, name, args) in tool_calls {
+                turn_tools.push(name.clone());
+                let t0 = std::time::Instant::now();
+                let (result, board_ok, board_err, args_summary) =
+                    if provider::is_host_local_tool(&name) {
+                        let summary = host_local_args_summary(&name, &args);
+                        match run_host_local_tool(state, &name, &args).await {
+                            Ok(v) => {
+                                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+                                (v, ok, None, summary)
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                (
+                                    json!({ "ok": false, "error": msg.clone() }),
+                                    false,
+                                    Some(msg),
+                                    summary,
+                                )
+                            }
+                        }
+                    } else {
+                        let summary = args
+                            .as_object()
+                            .map(|o| {
+                                o.keys()
+                                    .take(4)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "-".into());
+                        match client.tool(&name, args).await {
+                            Ok(v) => (v, true, None, summary),
+                            Err(e) => {
+                                let msg = e.to_string();
+                                (json!({ "error": msg.clone() }), false, Some(msg), summary)
+                            }
+                        }
+                    };
+                note_tool_result(
+                    &name,
+                    &result,
+                    &mut saw_workspace_write,
+                    &mut run_binary_ok_after_write,
+                );
+                let duration_ms = t0.elapsed().as_millis() as u64;
+                if provider::is_host_local_tool(&name) {
+                    emit_host_op(
+                        &name,
+                        &args_summary,
+                        board_ok,
+                        board_err.as_deref(),
+                        duration_ms,
+                    )
+                    .await;
+                }
+                ops += 1;
+                {
+                    let mut st = state.lock().await;
+                    st.ops_started = st.ops_started.saturating_add(1);
+                }
+                let content = provider::truncate_tool_content(&result, 8_000);
+                let id = if call_id.is_empty() {
+                    format!("call_{ops}")
+                } else {
+                    call_id
+                };
+                messages.push(ChatMsg::tool_result(id, content));
+            }
         }
     }
 
@@ -335,6 +509,15 @@ async fn model_turn_inner(
         } else {
             return Err(anyhow!("cancelled"));
         }
+    }
+    if close_loop_nudges > 0 {
+        tracing::info!(
+            tools = turn_tools.len(),
+            nudges = close_loop_nudges,
+            gap_cleared =
+                provider::close_loop_gap(&turn_tools, run_binary_ok_after_write).is_none(),
+            "close-loop nudge finished"
+        );
     }
 
     {

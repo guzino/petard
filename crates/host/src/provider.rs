@@ -324,7 +324,7 @@ pub fn workspace_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "workspace_write",
-                "description": "Write a UTF-8 file under the active project workspace (relative path). Creates parent dirs.",
+                "description": "Write a UTF-8 file under the active project workspace (relative path). Creates parent dirs. Use this to promote a proven live fix into durable source before rebuild/verify and before ending.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -415,16 +415,24 @@ pub fn system_prompt(
          - Workspace: workspace_list/read/write (paths relative to project root)\n\
          - Evidence: snapshot_ir / project\n\
          \n\
-         Preferred loop for state bugs:\n\
-         1) Inspect (regs/memory/maps) until the fault is concrete.\n\
+         Required loop (do not skip steps):\n\
+         1) Prefer live inspect (launch/attach, regs/memory/maps) before file-only edits \
+         when acceptance depends on runtime state.\n\
          2) When useful, prove a fix live (write_memory or instruction patch).\n\
          3) Verify (continue/relaunch; golden stdout/exit when available).\n\
-         4) Promote with workspace_write (and exec_build/relaunch if needed).\n\
-         5) Call project so the board has reviewable evidence.\n\
-         File edit alone is the fallback after (or instead of) live proof when the \
-         invasive path does not apply.\n\
+         4) Promote with workspace_write (and exec_build/relaunch if needed). \
+         A live patch alone is not a finished fix.\n\
+         5) Call project before your final reply so the board has reviewable evidence.\n\
          \n\
-         Do not stop after diagnosing. Land the fix and project it.\n\
+         Hard rules:\n\
+         - After write_memory, you MUST still workspace_write the durable source fix \
+         and call project before ending the turn.\n\
+         - When promoting, remove temporary debug traps (for example intentional int3) \
+         so run_binary / golden acceptance succeeds without the debugger.\n\
+         - After a promote, verify with run_binary (or equivalent) until it passes, \
+         then call project.\n\
+         - After debugger use on a fix task, call project before ending.\n\
+         - Do not stop after diagnosing or after a live-only patch.\n\
          Always reset first if a previous target may linger. Prefer short tool \
          sequences. Reply briefly in plain language after tools finish.",
     );
@@ -441,6 +449,100 @@ pub fn system_prompt(
              For launch, use the absolute binary path returned by exec_build."
         ));
     }
+    s
+}
+
+/// Debugger / control tools that count as live process ownership.
+pub fn is_debugger_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "launch"
+            | "attach"
+            | "detach"
+            | "reset"
+            | "stop"
+            | "continue"
+            | "step"
+            | "step_over"
+            | "get_regs"
+            | "set_regs"
+            | "read_memory"
+            | "write_memory"
+            | "set_breakpoint"
+            | "remove_breakpoint"
+            | "breakpoint_limits"
+            | "maps"
+            | "evaluate"
+            | "runtime_info"
+    )
+}
+
+/// If the turn used live tools without closing the human-review loop, return a
+/// host nudge. Prefer product pressure over eval coaching.
+///
+/// `run_binary_ok_after_write`: when Some(false), a run_binary after workspace_write
+/// still failed — promote is incomplete for acceptance.
+pub fn close_loop_gap(
+    tools: &[String],
+    run_binary_ok_after_write: Option<bool>,
+) -> Option<&'static str> {
+    let has_wm = tools.iter().any(|t| t == "write_memory");
+    let has_ww = tools.iter().any(|t| t == "workspace_write");
+    let has_project = tools.iter().any(|t| t == "project");
+    let has_dbg = tools.iter().any(|t| is_debugger_tool(t));
+
+    if has_ww && run_binary_ok_after_write == Some(false) {
+        return Some(
+            "Host check: run_binary still fails after workspace_write. Fix the promoted \
+             source (remove temporary debug traps like int3 if they block non-debugger \
+             runs), exec_build, confirm run_binary passes, then call project. Do not stop.",
+        );
+    }
+    if has_wm && (!has_ww || !has_project) {
+        return Some(
+            "Host check: write_memory was used this turn without a durable promote. \
+             Call workspace_write with the source fix (including removing temporary \
+             debug traps), verify with run_binary until it passes, then call project. \
+             Do not stop.",
+        );
+    }
+    if has_dbg && !has_project {
+        return Some(
+            "Host check: debugger tools were used without project. Promote source if \
+             needed, verify run_binary when acceptance requires it, then call project \
+             so the board has reviewable evidence. Do not stop.",
+        );
+    }
+    if has_ww && !has_project {
+        return Some(
+            "Host check: workspace_write landed without project. Call project before \
+             ending so the human can review the projected diff. If the bug is \
+             state-dependent, prefer a short live inspect too.",
+        );
+    }
+    None
+}
+
+/// Shallow workspace outline for the system preamble (context-pack MVP).
+pub fn pack_workspace_outline(entries: &[(String, bool)]) -> String {
+    if entries.is_empty() {
+        return String::from(
+            "\nWorkspace outline: (empty or unavailable). Use workspace_list.",
+        );
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for (name, is_dir) in entries.iter().take(40) {
+        if *is_dir {
+            parts.push(format!("{name}/"));
+        } else {
+            parts.push(name.clone());
+        }
+    }
+    let mut s = format!("\nWorkspace outline: {}.", parts.join(", "));
+    if entries.len() > 40 {
+        s.push_str(" …truncated");
+    }
+    s.push_str(" Prefer TASK.md / tests/ when present. Close the loop with project.");
     s
 }
 
@@ -485,7 +587,7 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::system_prompt;
+    use super::{close_loop_gap, pack_workspace_outline, system_prompt};
 
     #[test]
     fn system_prompt_playbook_covers_identity_and_loop() {
@@ -497,10 +599,60 @@ mod tests {
         assert!(p.contains("agent-native debugger IDE host"));
         assert!(p.contains("not a general coding chatbot"));
         assert!(p.contains("write_memory"));
-        assert!(p.contains("Preferred loop for state bugs"));
+        assert!(p.contains("Required loop"));
+        assert!(p.contains("MUST still workspace_write"));
         assert!(p.contains("Do not stop after diagnosing"));
         assert!(p.contains("Active project name: demo."));
         assert!(p.contains("Project toolchain profile: c-gnu."));
         assert!(p.contains("/workspace/projects/demo"));
+    }
+
+    #[test]
+    fn close_loop_gap_requires_promote_after_write_memory() {
+        let tools = vec![
+            "launch".into(),
+            "write_memory".into(),
+            "continue".into(),
+        ];
+        let gap = close_loop_gap(&tools, None).expect("gap");
+        assert!(gap.contains("write_memory"));
+        assert!(gap.contains("workspace_write"));
+        assert!(gap.contains("project"));
+    }
+
+    #[test]
+    fn close_loop_gap_clear_when_promoted_and_projected() {
+        let tools = vec![
+            "write_memory".into(),
+            "workspace_write".into(),
+            "project".into(),
+        ];
+        assert!(close_loop_gap(&tools, Some(true)).is_none());
+    }
+
+    #[test]
+    fn close_loop_gap_when_run_binary_fails_after_promote() {
+        let tools = vec![
+            "write_memory".into(),
+            "workspace_write".into(),
+            "exec_build".into(),
+            "run_binary".into(),
+            "project".into(),
+        ];
+        let gap = close_loop_gap(&tools, Some(false)).expect("gap");
+        assert!(gap.contains("run_binary still fails"));
+        assert!(gap.contains("int3"));
+    }
+
+    #[test]
+    fn pack_workspace_outline_lists_entries() {
+        let s = pack_workspace_outline(&[
+            ("TASK.md".into(), false),
+            ("tests".into(), true),
+            ("main.c".into(), false),
+        ]);
+        assert!(s.contains("TASK.md"));
+        assert!(s.contains("tests/"));
+        assert!(s.contains("project"));
     }
 }
