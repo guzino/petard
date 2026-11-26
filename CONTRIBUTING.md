@@ -4,7 +4,7 @@ Product: **petard** (agent-native IDE). Phase 0 is the sandbox + control process
 
 ## Before you open a PR
 
-1. Read [docs/engineering-guidelines.md](docs/engineering-guidelines.md) (UTF-8, commit/PR shape, naming).
+1. Read [docs/engineering-guidelines.md](docs/engineering-guidelines.md) (UTF-8, no control bytes in comments, commit/PR shape, naming).
 2. Prefer one concern per PR.
 3. Verify with Docker on Linux (or Docker Desktop):
 
@@ -18,7 +18,9 @@ python examples/agent_loop.py
 
 Project agents prefix every commit subject and PR comment with their role, e.g. `[Petard Software Engineer] ...` (see [docs/engineering-guidelines.md](docs/engineering-guidelines.md)).
 
-Write bodies with a UTF-8 file (`Path.write_text`) and pass `--body-file` to `gh`. Do not embed markdown fences in PowerShell strings (backtick+a becomes BEL and shows as a replacement character on GitHub).
+Implementer and reviewer talk on the **GitHub PR thread**, not only in Project chat.
+
+Write bodies with a UTF-8 file (`Path.write_text`) and pass `--body-file` / `-F body=@file` to `gh`. Do not embed markdown fences or byte literals in PowerShell strings: backtick+a becomes BEL (`0x07`) and shows as `^G` or broken `@` mentions. Write int3 as `0xCC` / `int3`, never a raw byte. Scan comment bodies for U+0000-U+001F (except tab/newline) before posting.
 
 ## Scope
 

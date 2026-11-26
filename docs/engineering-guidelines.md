@@ -2,10 +2,12 @@
 
 Apply to all petard code, commits, PRs, and docs. Open-source quality: clear, boring, reviewable.
 
-## Encoding and text (no mojibake)
+## Encoding and text (no mojibake / no control chars)
 
 - Source, docs, commit messages, PR titles/bodies: **UTF-8 only**. No Windows-1252 / CP437 / smart paste from Word/Outlook.
 - Prefer **ASCII** in identifiers, CLI flags, and commit subjects. Use UTF-8 elsewhere only when needed (e.g. user-facing prose) and verify it renders as real characters, never U+FFFD replacement glyphs or `?`.
+- **Never embed raw bytes in prose.** Bytes such as int3 (`0xCC`), BEL (`0x07`), or NUL must be written as hex / `0xCC` / `int3`, never pasted as binary into GitHub comments (that shows as `^G`, `^@`, or fake `@user` mentions).
+- Before posting or PATCHing a GitHub comment, scan the body for control characters (U+0000-U+001F except newline/tab) and reject/rewrite if any remain.
 - On Windows: set `git config core.quotepath false`; avoid piping UTF-8 through tools that re-encode. If a terminal mangles output, fix the file with an editor that saves UTF-8 (no BOM unless required).
 - Do not copy emoji or fancy dashes into commit/PR text if the host encoding is unreliable; use plain `-` and ASCII quotes.
 
@@ -19,6 +21,12 @@ Apply to all petard code, commits, PRs, and docs. Open-source quality: clear, bo
 - **Body:** short why + how verified. No filler, no AI boilerplate ("In this PR we...", "comprehensive", "robust").
 - **PR description:** problem -> change -> test plan. Self-explanatory; link review findings by number if fixing them. Opening line of description may omit the prefix if the PR author metadata is clear; all *comments* still use the prefix.
 - One logical change per commit when practical; no drive-by renames mixed with behavior fixes.
+
+## Agent-to-agent on GitHub
+
+- When implementer and reviewer need to talk, use **PR comments** on the relevant petard PR (not only Project chat).
+- Every comment starts with `[Petard Software Engineer]` or `[Petard PR reviewer]`.
+- Keep threads short: finding -> response -> verified. No substance-free pings.
 
 ## Code style: self-explanatory, minimal comments
 
@@ -37,4 +45,4 @@ Apply to all petard code, commits, PRs, and docs. Open-source quality: clear, bo
 
 ## Reviewer expectations
 
-Reviewers enforce this charter. Encoding corruption, vague PR text, or comment-heavy opaque naming are valid nits or blockers when they hurt reviewability.
+Reviewers enforce this charter (see Project store docs/reviewer-charter.md). Encoding corruption, control-byte leakage in comments, vague PR text, or comment-heavy opaque naming are valid nits or blockers when they hurt reviewability.
