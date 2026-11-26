@@ -91,6 +91,11 @@ def main() -> int:
     assert "scheduleScrub" in html
     assert "settleScrub" in html
     assert "__PETARD_BOARD__" in html
+    # Layout stability for scrub (UI tester layout-jump ~55px).
+    assert "min-height: 6.75rem" in html
+    assert "min-height: 3.15rem" in html
+    assert "max-height: 11rem" in html
+    assert "updateChrome" in html
     readme = open("README.md", encoding="utf-8").read()
     assert "Replay (flight scrubber)" in readme
     assert "Release the pointer" in readme

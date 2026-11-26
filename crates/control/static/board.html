@@ -58,6 +58,8 @@ html, body {
   align-items: flex-start;
   justify-content: space-between;
   gap: 1rem 1.5rem;
+  /* Reserve hero chrome so scrub target attach/detach cannot shift .stage (~55px jump). */
+  min-height: 6.75rem;
 }
 .top-copy {
   min-width: 0;
@@ -78,15 +80,22 @@ html, body {
   font-size: clamp(0.9rem, 1.4vw, 1.05rem);
   color: var(--muted);
   font-weight: 400;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 .meta {
   flex: none;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
+  justify-content: flex-start;
   gap: 0.45rem;
   margin-top: 0.35rem;
   text-align: right;
+  min-width: 9.5rem;
+  min-height: 3.4rem;
 }
 .target {
   font-family: "Fragment Mono", monospace;
@@ -95,6 +104,7 @@ html, body {
   color: var(--ink);
   max-width: min(28rem, 52vw);
   line-height: 1.25;
+  min-height: 2.55rem;
 }
 .target .label {
   display: block;
@@ -432,6 +442,11 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
+  max-height: 11rem;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: rgba(230, 237, 245, 0.2) transparent;
 }
 .ir-node {
   display: grid;
@@ -500,19 +515,31 @@ html, body {
 .board-controls {
   flex: none;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 0.65rem 1rem;
   padding: 0.65rem 1.25rem;
   border-bottom: 1px solid var(--line);
   background: rgba(0, 0, 0, 0.16);
+  /* One chip row; horizontal scroll instead of wrap so #rows y stays fixed. */
+  min-height: 3.15rem;
+  overflow: hidden;
 }
 .filters, .replay-bar {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 0.4rem;
   min-width: 0;
+}
+.filters {
+  flex: 1 1 auto;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+.replay-bar {
+  flex: none;
 }
 .filter-label, .replay-label {
   font-family: "Fragment Mono", monospace;
@@ -995,7 +1022,7 @@ html, body {
     const map = new Map();
     const ticks = [];
     let nextRoster = null;
-    let nextTarget = null;
+    let nextTarget = undefined;
     for (let i = 0; i <= uptoLogIndex && i < eventLog.length; i++) {
       const ev = eventLog[i];
       if (ev.type === "target_changed") {
@@ -1006,6 +1033,8 @@ html, body {
           const hit = nextRoster.find(function (t) { return t.pid === ev.active_pid; });
           const prog = hit && (hit.binary || "").split(/[\\/]/).pop();
           nextTarget = { pid: ev.active_pid, program: prog || ("pid:" + ev.active_pid) };
+        } else {
+          nextTarget = { pid: null, program: null };
         }
       } else if (ev.type === "press_timeline" && ev.press) {
         ticks.push(ev);
@@ -1045,7 +1074,7 @@ html, body {
     return { map: map, ticks: ticks, roster: nextRoster, target: nextTarget };
   }
 
-  function syncBoardFromState(state) {
+  function syncBoardFromState(state, updateChrome) {
     const keep = new Set(state.map.keys());
     rowsEl.querySelectorAll(".row").forEach(function (el) {
       const id = el.id.replace(/^row-/, "");
@@ -1070,8 +1099,13 @@ html, body {
       timelineTrack.innerHTML = "";
       state.ticks.slice(-TIMELINE_CAP).forEach(pushTimeline);
     }
-    if (state.roster) setRoster(state.roster);
-    if (state.target) setTarget(state.target.pid, state.target.program);
+    // Hero target + filter chips change height; only update on settle / live.
+    if (updateChrome) {
+      if (state.roster) setRoster(state.roster);
+      if (state.target !== undefined) {
+        setTarget(state.target && state.target.pid, state.target && state.target.program);
+      }
+    }
     applyFilter();
   }
 
@@ -1087,7 +1121,8 @@ html, body {
     boardShell.classList.add("scrubbing");
     scrubbing = true;
     const state = materialize(mark.logIndex);
-    syncBoardFromState(state);
+    // Freeze hero/filters while dragging so stage Y stays put.
+    syncBoardFromState(state, !!settleCompanion);
     selectedId = mark.op_id || null;
     if (selectedId && ops.has(selectedId)) {
       const op = ops.get(selectedId);
