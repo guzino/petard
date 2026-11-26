@@ -108,7 +108,7 @@ def smoke_bridge() -> None:
 
 
 def main() -> int:
-    html = urllib.request.urlopen("http://127.0.0.1:7410/", timeout=10).read().decode()
+    html = urllib.request.urlopen("http://127.0.0.1:7410/board", timeout=10).read().decode()
     assert "timeline" in html
     assert "press_timeline" in html or "timeline-track" in html
 

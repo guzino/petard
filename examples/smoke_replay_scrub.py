@@ -85,7 +85,7 @@ def materialize(events: list[dict[str, Any]], upto: int) -> dict[str, dict[str, 
 
 
 def main() -> int:
-    html = urllib.request.urlopen("http://127.0.0.1:7410/", timeout=10).read().decode()
+    html = urllib.request.urlopen("http://127.0.0.1:7410/board", timeout=10).read().decode()
     assert "flightMarks" in html
     assert "scrubbing" in html
     assert "scheduleScrub" in html

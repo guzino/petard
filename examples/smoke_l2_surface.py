@@ -61,7 +61,7 @@ def get_json(url: str) -> Any:
 
 
 def main() -> int:
-    html = urllib.request.urlopen("http://127.0.0.1:7410/", timeout=10).read().decode()
+    html = urllib.request.urlopen("http://127.0.0.1:7410/board", timeout=10).read().decode()
     assert 'id="companion"' in html
     assert "What this flight changed" in html
 

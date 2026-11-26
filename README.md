@@ -1,28 +1,35 @@
 # petard
 
-**Agent-native IDE — live operations board (L0–L3).**
+**Agent-native IDE — session shell + live operations board (L0–L3, I0/H0).**
 
-An AI agent controls live process(es) inside a Docker sandbox via MCP. Humans watch an airport-style **operations board** while tools run: each strip shows the op id, tool, target pid, route summary, live duration, pressed/released, stop_reason, and links into `project` / IR artifacts. Selecting a strip opens the **companion** pane: IR subgraph for that flight, ATC instructions, and a projection/diff peek. L3 adds **target filters** for concurrent debuggees and **replay** over the flight event log.
+An AI agent controls live process(es) inside a Docker sandbox via MCP. Humans start from a **session shell** (attach the petard host agent), then watch an airport-style **operations board** while tools run: each strip shows the op id, tool, target pid, route summary, live duration, pressed/released, stop_reason, and links into `project` / IR artifacts. Selecting a strip opens the **companion** pane: IR subgraph for that flight, ATC instructions, and a projection/diff peek. L3 adds **target filters** for concurrent debuggees and **replay** over the flight event log.
 
 Product name: **petard**. Private repo: `guzino/petard`.
 
 ---
 
-## One command
+## One command (dogfood)
 
 ```bash
 docker compose up --build
 ```
 
-Then open the live board:
+Open the **session shell** (I0):
 
 **http://127.0.0.1:7410/**
 
-MCP remains on **localhost:7400**. Projection still lands in `review/` (including `dashboard.html` after `project`).
+1. Click **Set up / Attach AI host agent** — starts `petard-host` (H0) which calls control MCP on `:7400` with a stub turn.
+2. You land on the **live board** (`/board?host=1`) with host chrome; strips move as the host runs tools.
+3. **New project** is stubbed (coming in I1).
 
-Smoke the surface:
+Direct board URL (no shell): **http://127.0.0.1:7410/board**
+
+MCP remains on **localhost:7400**. Host attach API is internal on `:7420` and proxied at `/api/host/*` on the surface. Projection still lands in `review/`.
+
+Smoke the surface + host:
 
 ```bash
+python examples/smoke_host_shell.py
 python examples/smoke_live_surface.py
 python examples/smoke_l1_surface.py
 python examples/smoke_l2_surface.py
@@ -30,14 +37,30 @@ python examples/smoke_l3_surface.py
 python examples/smoke_replay_scrub.py
 ```
 
+### Host process (H0)
+
+`petard-host` mirrors the control tool surface over MCP, owns a session, and exposes:
+
+| Method | Path | Role |
+|--------|------|------|
+| GET | `/status` (also `/api/host/status` via surface) | status, session_id, last_error, turns |
+| POST | `/start` | run a stub turn (launch / get_regs / project / reset) |
+| POST | `/stop` | cancel the in-flight turn |
+
+Compose entrypoint starts control + host together. For a manual host against an already-running control:
+
+```bash
+petard-host --control 127.0.0.1:7400 --bind 127.0.0.1:7420
+```
+
 ---
 
-## Attach a Cursor agent (demo path)
+## Attach a Cursor agent (optional MCP path)
 
-The board lights up from any MCP client that calls petard tools — including a Cursor agent.
+The board still lights up from any MCP client — including a Cursor agent — if you prefer that over petard-host.
 
 1. Keep `docker compose up --build` running.
-2. Open **http://127.0.0.1:7410/** in a browser.
+2. Open **http://127.0.0.1:7410/board** (or Attach from the shell).
 3. Point Cursor MCP at petard via the **stdio bridge** (not `agent_loop.py` — that is a scripted demo client):
 
 ```bash
@@ -89,7 +112,8 @@ While Replay is active, new live events are logged but not applied until you ret
 | Port | Role |
 |------|------|
 | `7400` | MCP JSON-RPC (newline-delimited) |
-| `7410` | Live board HTTP + WebSocket |
+| `7410` | Session shell + board HTTP + WebSocket (`/`, `/board`, `/api/host/*`) |
+| `7420` | petard-host attach API (loopback inside the container; use surface proxy) |
 
 ---
 

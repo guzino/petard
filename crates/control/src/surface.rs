@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Live agent surface: HTTP static board + review artifacts + WebSocket feed.
+//! Live agent surface: IDE shell + board + review artifacts + WebSocket feed.
 
 use crate::events::EventBus;
 use crate::mcp::AppState;
@@ -16,8 +16,16 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 
+const SHELL_HTML: &str = include_str!("../static/shell.html");
 const BOARD_HTML: &str = include_str!("../static/board.html");
 const DIFF_PEEK_LINES: usize = 48;
+
+fn host_base() -> String {
+    std::env::var("PETARD_HOST_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:7420".to_string())
+}
 
 pub async fn serve_surface(
     bind: &str,
@@ -63,7 +71,17 @@ async fn handle_conn(
         return accept_ws_with_preface(stream, &buf[..n], bus).await;
     }
 
-    if path == "/" || path == "/board" || path == "/board.html" || path == "/index.html" {
+    if path == "/" || path == "/shell" || path == "/shell.html" || path == "/index.html" {
+        write_http(
+            &mut stream,
+            200,
+            "text/html; charset=utf-8",
+            SHELL_HTML.as_bytes(),
+        )
+        .await?;
+        return Ok(());
+    }
+    if path == "/board" || path == "/board.html" {
         write_http(
             &mut stream,
             200,
@@ -76,6 +94,10 @@ async fn handle_conn(
     if path == "/health" {
         write_http(&mut stream, 200, "application/json", b"{\"ok\":true}").await?;
         return Ok(());
+    }
+    if let Some(rest) = path.strip_prefix("/api/host") {
+        let sub = if rest.is_empty() { "/status" } else { rest };
+        return proxy_host(&mut stream, method_of(&req), sub).await;
     }
     if path == "/events/recent" {
         let body = bus.recent_snapshot().to_string();
@@ -251,9 +273,98 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
+fn method_of(req: &str) -> &str {
+    req.lines()
+        .next()
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or("GET")
+}
+
 fn is_websocket_upgrade(req: &str) -> bool {
     let lower = req.to_ascii_lowercase();
     lower.contains("upgrade: websocket") && lower.contains("sec-websocket-key:")
+}
+
+/// Proxy shell attach calls to petard-host (same-origin for the browser).
+async fn proxy_host(stream: &mut TcpStream, method: &str, subpath: &str) -> Result<()> {
+    let base = host_base();
+    let url_path = match subpath {
+        "/" | "" => "/status",
+        p if p.starts_with('/') => p,
+        p => return write_http(stream, 404, "text/plain; charset=utf-8", b"not found").await,
+    };
+    // Tiny HTTP client (no reqwest dep): speak to host over TCP.
+    let host_url = base.trim_end_matches('/');
+    let (host_addr, host_path_prefix) = match host_url.strip_prefix("http://") {
+        Some(rest) => {
+            let (addr, _) = rest.split_once('/').unwrap_or((rest, ""));
+            (addr.to_string(), "")
+        }
+        None => {
+            let body = json!({
+                "status": "error",
+                "last_error": format!("invalid PETARD_HOST_URL: {base}"),
+                "ok": false
+            })
+            .to_string();
+            return write_http(
+                stream,
+                502,
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+            .await;
+        }
+    };
+    let _ = host_path_prefix;
+    let target = format!("{url_path}");
+    match forward_http(&host_addr, method, &target).await {
+        Ok((code, body)) => {
+            write_http(stream, code, "application/json; charset=utf-8", &body).await
+        }
+        Err(e) => {
+            let body = json!({
+                "status": "error",
+                "last_error": format!("petard-host unreachable at {base}: {e}"),
+                "ok": false,
+                "hint": "Start host with the compose entrypoint (petard-host on :7420) or set PETARD_HOST_URL."
+            })
+            .to_string();
+            write_http(
+                stream,
+                502,
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+            .await
+        }
+    }
+}
+
+async fn forward_http(addr: &str, method: &str, path: &str) -> Result<(u16, Vec<u8>)> {
+    let mut up = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("connect petard-host at {addr}"))?;
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    up.write_all(req.as_bytes()).await?;
+    up.flush().await?;
+    let mut raw = Vec::new();
+    up.read_to_end(&mut raw).await?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("host response missing header terminator"))?;
+    let header = std::str::from_utf8(&raw[..sep]).unwrap_or("");
+    let status = header
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(502);
+    let body = raw[sep + 4..].to_vec();
+    Ok((status, body))
 }
 
 async fn write_http(
@@ -265,6 +376,7 @@ async fn write_http(
     let reason = match status {
         200 => "OK",
         404 => "Not Found",
+        502 => "Bad Gateway",
         _ => "Error",
     };
     let header = format!(
