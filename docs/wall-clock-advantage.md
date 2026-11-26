@@ -1,4 +1,4 @@
-# Wall-clock advantage (P0–P3)
+# Wall-clock advantage (P0–P4)
 
 **Date:** 2026-11-26 (Europe/Bucharest)  
 **Host model:** xAI grok-4 (strong) + grok-4-fast-non-reasoning (mechanical)
@@ -43,14 +43,26 @@ Host (`turn.rs` / `provider.rs`):
   `rebuilds_this_turn`.
 - Smoke: `examples/smoke_toolchain_cache.py` (miss → hit → partial).
 
-## Latest suite (`advantage-suite-wall-p3`)
+## P4 — Beat fair Arm B wall (E6–E8)
 
-| Exp | A time_to_golden | B (fair) | advantage_ratio B/A | P3 signals (A) | wall_claim_ok |
+Profile after P3: Arm A wall is mostly **model turns** (E6/E7/E8 ≈ 11–16 rounds),
+not rebuild (E7 promote rebuild ~70 ms cache hit). P4 host cuts:
+
+- **Early stop** when promote + golden + `project` are done (no extra LLM / summary round)
+- **Host-local after promote** without inviting another model reply; hot-path asks for
+  `workspace_write` only — host rebuilds, verifies, projects
+- **Post-proof round cap** (`POST_PROOF_MODEL_ROUND_CAP=2`) then host-local / post-budget
+- **E6-style host-local:** debugger + promote already golden → `project` without requiring
+  `write_memory`
+- Score: `wall_claim_ok` requires fair Arm B **and** Arm A `time_to_golden` < B
+
+## Latest suite (`advantage-suite-wall-p4f`)
+
+| Exp | A time_to_golden | B (fair) | advantage_ratio B/A | P4 signals (A) | wall_claim_ok |
 |-----|------------------|----------|---------------------|----------------|---------------|
-| E6 | 46.6 s | 10.9 s | (see suite JSON) | cache hits=2 misses=2; rebuilds_this_turn=2 | fair B |
-| E7 | 37.9 s | 9.3 s | 0.25 | seed 772 ms / 10 objs; last_build hit 73 ms; speculative=1; rebuilds_this_turn=1 | yes (B fair; A not faster yet) |
-| E8 | 112.5 s | 19.2 s | 0.17 | variance + 1 intervention; rebuilds_this_turn=2 | yes (B fair; A not faster yet) |
+| E6 | 53.9 s | 14.8 s | ~0.27 | primary source in pack; early-stop + host-local | false (A slower) |
+| E7 | 30.7 s | 11.1 s | ~0.36 | host_local after promote; post-proof cap | false (A slower) |
+| E8 | 49.6 s | 11.6 s | ~0.23 | vs P3 ~112 s; project held | false (A slower) |
 
-`e6_plus_met` = true; `fair_arm_b_met` = true. E7 wall improved vs P2 (~52 s → ~38 s)
-with promote rebuild on the happy path as a fingerprint hit after speculative warm.
-E6/E8 remain model-loop dominated. Wall claim A < B remains P4.
+`e6_plus_met` = true; `fair_arm_b_met` = true; aggregate `wall_claim_ok` = false.
+Remaining gap is diagnose LLM rounds under grok-4 (fair B finishes in ~4–6 turns).

@@ -470,15 +470,19 @@ pub fn system_prompt(
          trap (for example int3 with a bad constant), call write_memory and verify under \
          the debugger BEFORE any workspace_write of the durable fix. Do not promote-first.\n\
          - Hot path after live proof: once write_memory proves golden under the debugger, \
-         in ONE assistant turn call workspace_write (promote), exec_build/run_binary verify \
-         if needed, and project together (multiple tool calls). Do not spend extra diagnose turns.\n\
+         in ONE assistant turn call workspace_write (promote) — host will rebuild, verify, \
+         and project without further diagnose turns. Prefer that single promote over \
+         chaining exec_build/run_binary/project yourself.\n\
          - Skip redundant inspect: if attach/pid/stop state and the last inspect payload \
          are already fresh in this turn's context, do not re-launch or re-inspect unless \
          golden fails or you mutated live state.\n\
          - Prefer multiple independent tool calls in one turn when safe \
-         (for example workspace_read of TASK.md and sources together; get_regs with maps).\n\
+         (for example workspace_read of TASK.md and sources together; get_regs with maps; \
+         launch with an initial inspect).\n\
+         - Keep diagnose short: first turns should batch reads + launch; avoid re-reading \
+         the same files; stop once promote lands — host closes rebuild/golden/project.\n\
          - After write_memory, you MUST still workspace_write the durable source fix \
-         and call project before ending the turn.\n\
+         before ending; host closes verify/project when safe.\n\
          - When promoting, remove temporary debug traps (for example intentional int3) \
          so run_binary / golden acceptance succeeds without the debugger.\n\
          - After a promote, verify with run_binary (or equivalent) until it passes, \
@@ -555,7 +559,7 @@ pub fn is_inspect_tool(name: &str) -> bool {
     )
 }
 
-/// After live write_memory, push promote+project in one multi-tool continue.
+/// After live write_memory, push promote in one continue; host closes verify/project.
 pub fn hot_path_after_live_proof(tools: &[String]) -> Option<&'static str> {
     let has_wm = tools.iter().any(|t| t == "write_memory");
     let has_ww = tools.iter().any(|t| t == "workspace_write");
@@ -563,9 +567,8 @@ pub fn hot_path_after_live_proof(tools: &[String]) -> Option<&'static str> {
     if has_wm && (!has_ww || !has_project) {
         Some(
             "Host hot-path: live write_memory proof landed. In THIS response call \
-             workspace_write (promote; drop temporary traps like int3), exec_build and \
-             run_binary verify if needed, and project — as multiple tool calls in one turn. \
-             Do not diagnose further. Do not stop.",
+             workspace_write only (promote; drop temporary traps like int3). Host will \
+             rebuild, verify golden, and project. Do not diagnose further. Do not stop.",
         )
     } else {
         None
@@ -674,6 +677,9 @@ pub struct ContextPackInput {
     pub workspace_path: Option<String>,
     pub tree: Vec<(String, bool)>,
     pub task_excerpt: Option<String>,
+    /// Primary source text (e.g. first build TU) so the model skips rediscovery reads.
+    pub primary_source_path: Option<String>,
+    pub primary_source_excerpt: Option<String>,
     pub debugger: DebuggerBrief,
     pub recent_ops: Vec<BoardOpBrief>,
 }
@@ -759,9 +765,20 @@ pub fn build_context_pack(input: &ContextPackInput) -> String {
         .as_ref()
         .map(|t| t.trim())
         .filter(|t| !t.is_empty())
-        .map(|t| format!("TASK.md:\n{}", truncate_chars(t, 2_400)));
+        .map(|t| format!("TASK.md:\n{}", truncate_chars(t, 1_600)));
 
-    // Assemble with budget: must → outline → ops → TASK (truncate/drop TASK first).
+    let source_full = match (
+        input.primary_source_path.as_deref(),
+        input.primary_source_excerpt.as_ref(),
+    ) {
+        (Some(path), Some(body)) if !body.trim().is_empty() => Some(format!(
+            "Primary source {path}:\n{}",
+            truncate_chars(body.trim(), 2_800)
+        )),
+        _ => None,
+    };
+
+    // Assemble with budget: must → outline → ops → TASK → primary source.
     let mut pack = must.clone();
     let push_if_fits = |pack: &mut String, chunk: &str| -> bool {
         if pack.len() + chunk.len() + 1 > CONTEXT_PACK_MAX_CHARS {
@@ -777,7 +794,6 @@ pub fn build_context_pack(input: &ContextPackInput) -> String {
     push_if_fits(&mut pack, &ops_line);
     if let Some(task) = task_full {
         if !push_if_fits(&mut pack, &task) {
-            // Shrink TASK to remaining budget; never drop must/outline/ops.
             let room = CONTEXT_PACK_MAX_CHARS.saturating_sub(pack.len() + 16);
             if room > 64 {
                 let shrunk = truncate_chars(
@@ -790,7 +806,20 @@ pub fn build_context_pack(input: &ContextPackInput) -> String {
             }
         }
     }
-    pack.push_str("Prefer TASK.md / sources over rediscovery. Close the loop with project.\n");
+    if let Some(src) = source_full {
+        if !push_if_fits(&mut pack, &src) {
+            let room = CONTEXT_PACK_MAX_CHARS.saturating_sub(pack.len() + 16);
+            if room > 64 {
+                pack.push_str(&truncate_chars(&src, room));
+                pack.push('\n');
+            }
+        }
+    }
+    pack.push_str(
+        "Prefer TASK.md / primary source in this pack over rediscovery reads. \
+         Batch launch+inspect when not already live. After write_memory, promote \
+         with workspace_write; host closes rebuild/golden/project.\n",
+    );
     // Final hard trim if somehow over (should be rare).
     if pack.len() > CONTEXT_PACK_MAX_CHARS {
         pack = truncate_chars(&pack, CONTEXT_PACK_MAX_CHARS);
@@ -803,6 +832,18 @@ pub fn build_context_pack(input: &ContextPackInput) -> String {
 /// True when the turn should route remaining LLM rounds to the fast mechanical model.
 pub fn mechanical_phase(tools: &[String]) -> bool {
     tools.iter().any(|t| t == "write_memory")
+}
+
+/// Max LLM rounds allowed after the first live write_memory (promote only).
+pub const POST_PROOF_MODEL_ROUND_CAP: u32 = 2;
+
+/// Fix loop is closed when promote verified and board evidence exists.
+pub fn fix_loop_closed(tools: &[String], run_binary_ok_after_write: Option<bool>) -> bool {
+    let has_ww = tools.iter().any(|t| t == "workspace_write");
+    let has_project = tools.iter().any(|t| t == "project");
+    let live = tools.iter().any(|t| t == "write_memory")
+        || tools.iter().any(|t| is_debugger_tool(t));
+    has_ww && has_project && live && run_binary_ok_after_write == Some(true)
 }
 
 /// Host-local policy: after live proof + promote, auto rebuild/golden and/or project.
@@ -825,15 +866,25 @@ pub fn host_local_mechanical_action(
     let has_wm = tools.iter().any(|t| t == "write_memory");
     let has_ww = tools.iter().any(|t| t == "workspace_write");
     let has_project = tools.iter().any(|t| t == "project");
-    if !has_wm || !has_ww || has_project {
+    let has_dbg = tools.iter().any(|t| is_debugger_tool(t));
+    if !has_ww || has_project {
         return None;
     }
-    match run_binary_ok_after_write {
-        Some(true) => Some(HostLocalAction::ProjectOnly),
-        Some(false) | None if has_last_build => Some(HostLocalAction::RebuildVerifyProject),
-        Some(false) | None if has_last_binary => Some(HostLocalAction::VerifyProject),
-        _ => None,
+    // Primary path: live proof then promote.
+    if has_wm {
+        return match run_binary_ok_after_write {
+            Some(true) => Some(HostLocalAction::ProjectOnly),
+            Some(false) | None if has_last_build => Some(HostLocalAction::RebuildVerifyProject),
+            Some(false) | None if has_last_binary => Some(HostLocalAction::VerifyProject),
+            _ => None,
+        };
     }
+    // Secondary (E6/E8-style): debugger engaged + promote already golden — board only.
+    // Avoid host rebuild without write_memory (run args / live-proof order).
+    if has_dbg && run_binary_ok_after_write == Some(true) {
+        return Some(HostLocalAction::ProjectOnly);
+    }
+    None
 }
 
 pub fn extract_tool_calls(msg: &ChatMsg) -> Vec<(String, String, Value)> {
@@ -878,9 +929,10 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_context_pack, close_loop_gap, host_local_mechanical_action, hot_path_after_live_proof,
-        is_parallel_safe_tool, mechanical_phase, pack_workspace_outline, system_prompt,
-        BoardOpBrief, CONTEXT_PACK_MAX_CHARS, ContextPackInput, DebuggerBrief, HostLocalAction,
+        build_context_pack, close_loop_gap, fix_loop_closed, host_local_mechanical_action,
+        hot_path_after_live_proof, is_parallel_safe_tool, mechanical_phase, pack_workspace_outline,
+        system_prompt, BoardOpBrief, CONTEXT_PACK_MAX_CHARS, ContextPackInput, DebuggerBrief,
+        HostLocalAction,
     };
 
     #[test]
@@ -961,8 +1013,8 @@ mod tests {
         let tools = vec!["launch".into(), "write_memory".into(), "continue".into()];
         let n = hot_path_after_live_proof(&tools).expect("hot path");
         assert!(n.contains("workspace_write"));
-        assert!(n.contains("project"));
-        assert!(n.contains("multiple tool calls"));
+        assert!(n.contains("promote") || n.contains("project"));
+        assert!(n.contains("Host will"));
     }
 
     #[test]
@@ -1024,6 +1076,8 @@ mod tests {
             workspace_path: Some("/workspace/projects/demo".into()),
             tree,
             task_excerpt: Some(long_task),
+            primary_source_path: Some("heisen.c".into()),
+            primary_source_excerpt: Some("int main(void) { return 0; }".into()),
             debugger: DebuggerBrief {
                 attached: true,
                 pid: Some(42),
@@ -1047,6 +1101,7 @@ mod tests {
         assert!(pack.contains("c-gnu"));
         assert!(pack.contains("pid=42"));
         assert!(pack.contains("Recent board ops:"));
+        assert!(pack.contains("Primary source"));
         assert!(pack.len() <= CONTEXT_PACK_MAX_CHARS + 32);
         assert!(mechanical_phase(&["launch".into(), "write_memory".into()]));
         assert!(!mechanical_phase(&["launch".into(), "get_regs".into()]));
@@ -1076,5 +1131,22 @@ mod tests {
             "project".into(),
         ];
         assert!(host_local_mechanical_action(&done, Some(true), true, true).is_none());
+        // E6-style: debugger + promote golden → project only (no write_memory).
+        let e6 = vec!["launch".into(), "workspace_write".into(), "run_binary".into()];
+        assert_eq!(
+            host_local_mechanical_action(&e6, Some(true), true, true),
+            Some(HostLocalAction::ProjectOnly)
+        );
+        // Without golden yet, do not host-rebuild without write_memory.
+        assert!(host_local_mechanical_action(&e6, None, true, true).is_none());
+        assert!(fix_loop_closed(
+            &["write_memory".into(), "workspace_write".into(), "project".into()],
+            Some(true)
+        ));
+        assert!(!fix_loop_closed(
+            &["write_memory".into(), "workspace_write".into()],
+            Some(true)
+        ));
     }
+
 }
