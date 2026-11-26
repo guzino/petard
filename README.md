@@ -1,8 +1,8 @@
 # petard
 
-**Agent-native IDE — session shell + live operations board (L0–L3, I0/H0).**
+**Agent-native IDE — session shell + live operations board (L0–L3, I0/H0/I1).**
 
-An AI agent controls live process(es) inside a Docker sandbox via MCP. Humans start from a **session shell** (attach the petard host agent), then watch an airport-style **operations board** while tools run: each strip shows the op id, tool, target pid, route summary, live duration, pressed/released, stop_reason, and links into `project` / IR artifacts. Selecting a strip opens the **companion** pane: IR subgraph for that flight, ATC instructions, and a projection/diff peek. L3 adds **target filters** for concurrent debuggees and **replay** over the flight event log.
+An AI agent controls live process(es) inside a Docker sandbox via MCP. Humans start from a **session shell** (attach the petard host agent, create a project), then watch an airport-style **operations board** while tools run: each strip shows the op id, tool, target pid, route summary, live duration, pressed/released, stop_reason, and links into `project` / IR artifacts. Selecting a strip opens the **companion** pane: IR subgraph for that flight, ATC instructions, and a projection/diff peek. L3 adds **target filters** for concurrent debuggees and **replay** over the flight event log. Agent chat is a side pane (not the center).
 
 Product name: **petard**. Private repo: `guzino/petard`.
 
@@ -14,22 +14,25 @@ Product name: **petard**. Private repo: `guzino/petard`.
 docker compose up --build
 ```
 
-Open the **session shell** (I0):
+Open the **session shell**:
 
 **http://127.0.0.1:7410/**
 
-1. Click **Set up / Attach AI host agent** — starts `petard-host` (H0) which calls control MCP on `:7400` with a stub turn.
-2. You land on the **live board** (`/board?host=1`) with host chrome; strips move as the host runs tools.
-3. **New project** is stubbed (coming in I1).
+1. Click **Set up / Attach AI host agent** — `petard-host` runs a stub MCP turn against control `:7400`.
+2. When the host chip shows ready, click **New project** and choose:
+   - **Agent chat** — opens the board with a side chat pane; messages run stub host turns (strips move).
+   - **Repo upload** / **GitHub link** — records zip name or clone URL into `/workspace` markers (`PROJECT.md`, `.petard/project.json`); full extract/clone is **I2** (UI shows mounting next).
+3. Board chrome shows host status + project name. Session link returns to the shell.
 
-Direct board URL (no shell): **http://127.0.0.1:7410/board**
+Direct board URL: **http://127.0.0.1:7410/board**
 
-MCP remains on **localhost:7400**. Host attach API is internal on `:7420` and proxied at `/api/host/*` on the surface. Projection still lands in `review/`.
+MCP remains on **localhost:7400**. Host APIs are on loopback `:7420` and proxied as `/api/host/*`, `/api/project`, `/api/chat`. Projection still lands in `review/`.
 
-Smoke the surface + host:
+Smoke:
 
 ```bash
 python examples/smoke_host_shell.py
+python examples/smoke_i1_project.py
 python examples/smoke_live_surface.py
 python examples/smoke_l1_surface.py
 python examples/smoke_l2_surface.py
@@ -37,20 +40,23 @@ python examples/smoke_l3_surface.py
 python examples/smoke_replay_scrub.py
 ```
 
-### Host process (H0)
+### Host process (H0 + I1)
 
-`petard-host` mirrors the control tool surface over MCP, owns a session, and exposes:
+`petard-host` mirrors the control tool surface over MCP, owns a session/project, and exposes:
 
 | Method | Path | Role |
 |--------|------|------|
-| GET | `/status` (also `/api/host/status` via surface) | status, session_id, last_error, turns |
-| POST | `/start` | run a stub turn (launch / get_regs / project / reset) |
-| POST | `/stop` | cancel the in-flight turn |
+| GET | `/status` (`/api/host/status`) | status, session, project, chat, last_error |
+| POST | `/start` | stub turn (launch / get_regs / project / reset) |
+| POST | `/stop` | cancel in-flight turn |
+| POST | `/project` (`/api/project`) | create project `{name, kind, source?}` |
+| GET | `/project` | current project |
+| POST | `/chat` (`/api/chat`) | chat message → stub turn (kind=chat) |
 
-Compose entrypoint starts control + host together. For a manual host against an already-running control:
+Compose entrypoint starts control + host together. Manual host:
 
 ```bash
-petard-host --control 127.0.0.1:7400 --bind 127.0.0.1:7420
+petard-host --control 127.0.0.1:7400 --bind 127.0.0.1:7420 --workspace /workspace
 ```
 
 ---

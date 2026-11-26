@@ -54,7 +54,7 @@ async fn handle_conn(
     review: PathBuf,
     state: Arc<Mutex<AppState>>,
 ) -> Result<()> {
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; 65536];
     let n = stream.read(&mut buf).await?;
     if n == 0 {
         return Ok(());
@@ -97,7 +97,23 @@ async fn handle_conn(
     }
     if let Some(rest) = path.strip_prefix("/api/host") {
         let sub = if rest.is_empty() { "/status" } else { rest };
-        return proxy_host(&mut stream, method_of(&req), sub).await;
+        return proxy_host(&mut stream, method_of(&req), sub, body_of(&buf[..n])).await;
+    }
+    if path == "/api/project" || path.starts_with("/api/project/") {
+        let sub = if path == "/api/project" {
+            "/project"
+        } else {
+            path.trim_start_matches("/api")
+        };
+        return proxy_host(&mut stream, method_of(&req), sub, body_of(&buf[..n])).await;
+    }
+    if path == "/api/chat" || path.starts_with("/api/chat/") {
+        let sub = if path == "/api/chat" {
+            "/chat"
+        } else {
+            path.trim_start_matches("/api")
+        };
+        return proxy_host(&mut stream, method_of(&req), sub, body_of(&buf[..n])).await;
     }
     if path == "/events/recent" {
         let body = bus.recent_snapshot().to_string();
@@ -285,21 +301,32 @@ fn is_websocket_upgrade(req: &str) -> bool {
     lower.contains("upgrade: websocket") && lower.contains("sec-websocket-key:")
 }
 
-/// Proxy shell attach calls to petard-host (same-origin for the browser).
-async fn proxy_host(stream: &mut TcpStream, method: &str, subpath: &str) -> Result<()> {
+fn body_of(raw: &[u8]) -> Vec<u8> {
+    match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(sep) if sep + 4 <= raw.len() => raw[sep + 4..].to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// Proxy shell attach/project/chat calls to petard-host (same-origin for the browser).
+async fn proxy_host(
+    stream: &mut TcpStream,
+    method: &str,
+    subpath: &str,
+    body: Vec<u8>,
+) -> Result<()> {
     let base = host_base();
     let url_path = match subpath {
         "/" | "" => "/status",
         p if p.starts_with('/') => p,
-        p => return write_http(stream, 404, "text/plain; charset=utf-8", b"not found").await,
+        _ => return write_http(stream, 404, "text/plain; charset=utf-8", b"not found").await,
     };
-    // Tiny HTTP client (no reqwest dep): speak to host over TCP.
     let host_url = base.trim_end_matches('/');
-    let (host_addr, host_path_prefix) = match host_url.strip_prefix("http://") {
-        Some(rest) => {
-            let (addr, _) = rest.split_once('/').unwrap_or((rest, ""));
-            (addr.to_string(), "")
-        }
+    let host_addr = match host_url.strip_prefix("http://") {
+        Some(rest) => rest
+            .split_once('/')
+            .map(|(addr, _)| addr.to_string())
+            .unwrap_or_else(|| rest.to_string()),
         None => {
             let body = json!({
                 "status": "error",
@@ -316,9 +343,7 @@ async fn proxy_host(stream: &mut TcpStream, method: &str, subpath: &str) -> Resu
             .await;
         }
     };
-    let _ = host_path_prefix;
-    let target = format!("{url_path}");
-    match forward_http(&host_addr, method, &target).await {
+    match forward_http(&host_addr, method, url_path, &body).await {
         Ok((code, body)) => {
             write_http(stream, code, "application/json; charset=utf-8", &body).await
         }
@@ -341,14 +366,23 @@ async fn proxy_host(stream: &mut TcpStream, method: &str, subpath: &str) -> Resu
     }
 }
 
-async fn forward_http(addr: &str, method: &str, path: &str) -> Result<(u16, Vec<u8>)> {
+async fn forward_http(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>)> {
     let mut up = TcpStream::connect(addr)
         .await
         .with_context(|| format!("connect petard-host at {addr}"))?;
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
     );
     up.write_all(req.as_bytes()).await?;
+    if !body.is_empty() {
+        up.write_all(body).await?;
+    }
     up.flush().await?;
     let mut raw = Vec::new();
     up.read_to_end(&mut raw).await?;
@@ -375,6 +409,7 @@ async fn write_http(
 ) -> Result<()> {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
         404 => "Not Found",
         502 => "Bad Gateway",
         _ => "Error",
