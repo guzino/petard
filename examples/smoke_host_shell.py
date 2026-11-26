@@ -41,6 +41,10 @@ def main() -> int:
     assert "flightMarks" in board
     assert "host-chrome" in board
     assert "__PETARD_BOARD__" in board
+    # B1: host chrome lives outside clipped .top (fixed strip, fully visible).
+    assert 'id="host-chrome"' in board
+    assert board.index("</header>") < board.index('id="host-chrome"')
+    assert "height: 1.85rem" in board
 
     code, status = get("/api/host/status")
     assert code == 200, code
