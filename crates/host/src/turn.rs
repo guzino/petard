@@ -4,6 +4,7 @@
 //! Host turn runners: offline stub sequence and live model tool loop (H2).
 
 use crate::provider::{self, ChatMsg, ModelConfig};
+use crate::toolchain;
 use crate::workspace_fs;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -183,22 +184,23 @@ async fn model_turn_inner(
 
     let (mut client, tools_raw) = mcp_handshake(control, cancel).await?;
     let mut openai_tools = provider::mcp_tools_to_openai(&tools_raw);
-    openai_tools.extend(provider::workspace_tool_schemas());
+    openai_tools.extend(provider::host_local_tool_schemas());
 
-    let (workspace_path, project_name, history) = {
+    let (workspace_path, project_name, toolchain, history) = {
         let st = state.lock().await;
         let path = st
             .project
             .as_ref()
             .map(|p| p.workspace_path.clone());
         let name = st.project.as_ref().map(|p| p.name.clone());
+        let tc = st.project.as_ref().map(|p| p.toolchain.clone());
         let hist: Vec<(String, String)> = st
             .chat
             .iter()
             .filter(|m| m.role == "user" || m.role == "assistant")
             .map(|m| (m.role.clone(), m.text.clone()))
             .collect();
-        (path, name, hist)
+        (path, name, tc, hist)
     };
 
     {
@@ -210,6 +212,7 @@ async fn model_turn_inner(
     messages.push(ChatMsg::system(provider::system_prompt(
         workspace_path.as_deref(),
         project_name.as_deref(),
+        toolchain.as_deref(),
     )));
     // Prior turns except the just-appended user message (already in history last).
     for (role, text) in history.iter().take(history.len().saturating_sub(1)) {
@@ -255,9 +258,9 @@ async fn model_turn_inner(
             tracing::info!(tool = %name, "model tool call");
             let t0 = std::time::Instant::now();
             let (result, board_ok, board_err, args_summary) =
-                if provider::is_workspace_tool(&name) {
-                    let summary = workspace_args_summary(&name, &args);
-                    match run_workspace_tool(state, &name, &args).await {
+                if provider::is_host_local_tool(&name) {
+                    let summary = host_local_args_summary(&name, &args);
+                    match run_host_local_tool(state, &name, &args).await {
                         Ok(v) => {
                             let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
                             (v, ok, None, summary)
@@ -293,7 +296,7 @@ async fn model_turn_inner(
                     }
                 };
             let duration_ms = t0.elapsed().as_millis() as u64;
-            if provider::is_workspace_tool(&name) {
+            if provider::is_host_local_tool(&name) {
                 emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), duration_ms)
                     .await;
             }
@@ -359,13 +362,10 @@ async fn model_turn_inner(
     Ok(ops)
 }
 
-fn workspace_args_summary(name: &str, args: &Value) -> String {
-    let path = args
-        .get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or(".");
+fn host_local_args_summary(name: &str, args: &Value) -> String {
     match name {
         "workspace_write" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             let n = args
                 .get("content")
                 .and_then(|v| v.as_str())
@@ -373,11 +373,23 @@ fn workspace_args_summary(name: &str, args: &Value) -> String {
                 .unwrap_or(0);
             format!("path={path}, bytes={n}")
         }
-        _ => format!("path={path}"),
+        "exec_build" => {
+            let src = args.get("source").and_then(|v| v.as_str()).unwrap_or("-");
+            let out = args.get("output").and_then(|v| v.as_str()).unwrap_or("-");
+            format!("source={src}, output={out}")
+        }
+        "run_binary" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("-");
+            format!("path={path}")
+        }
+        _ => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            format!("path={path}")
+        }
     }
 }
 
-async fn run_workspace_tool(
+async fn run_host_local_tool(
     state: &Arc<Mutex<HostState>>,
     name: &str,
     args: &Value,
@@ -410,8 +422,31 @@ async fn run_workspace_tool(
                 .ok_or_else(|| anyhow!("content required"))?;
             workspace_fs::write_file(&root, path, content)
         }
-        other => Err(anyhow!("not a workspace tool: {other}")),
+        "exec_build" | "run_binary" => {
+            let profile = toolchain::ToolchainProfile::parse(
+                st.project
+                    .as_ref()
+                    .map(|p| p.toolchain.as_str())
+                    .unwrap_or("none"),
+            )?;
+            drop(st);
+            match name {
+                "exec_build" => toolchain::exec_build(&root, profile, args).await,
+                _ => toolchain::run_binary(&root, profile, args).await,
+            }
+        }
+        other => Err(anyhow!("not a host-local tool: {other}")),
     }
+}
+
+pub async fn emit_host_op_pub(
+    tool: &str,
+    args_summary: &str,
+    ok: bool,
+    error: Option<&str>,
+    duration_ms: u64,
+) {
+    emit_host_op(tool, args_summary, ok, error, duration_ms).await;
 }
 
 async fn emit_host_op(

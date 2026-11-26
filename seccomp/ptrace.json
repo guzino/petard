@@ -147,8 +147,10 @@
         "utime",
         "utimensat",
         "utimes",
+        "vfork",
         "wait4",
         "waitid",
+        "waitpid",
         "write",
         "writev"
       ],

@@ -38,6 +38,8 @@ MCP remains on **localhost:7400**. Host APIs are on loopback `:7420` and proxied
 
 **Cursor → petard-host bridge (B0–B4):** stdio MCP `examples/petard_mcp.py` drives attach / project / chat / workspace FS through `:7410`. Docs: [docs/host-surface-api.md](docs/host-surface-api.md), [docs/cursor-mcp-petard-host.md](docs/cursor-mcp-petard-host.md), [docs/dogfood-mcp-drive.md](docs/dogfood-mcp-drive.md).
 
+**Sandbox toolchains (T0–T5):** read-only root, builds under `/workspace`; profiles `c-gnu` / `python3` / `node22` / `rust-stable`; host tools `exec_build` / `run_binary`. Docs: [docs/sandbox-toolchains.md](docs/sandbox-toolchains.md).
+
 Smoke:
 
 ```bash
@@ -48,6 +50,7 @@ python examples/smoke_h2_provider.py
 python examples/smoke_petard_mcp_drive.py
 python examples/smoke_workspace_fs.py
 python examples/smoke_model_workspace_tools.py
+python examples/smoke_toolchain_c.py
 python examples/smoke_live_surface.py
 python examples/smoke_l1_surface.py
 python examples/smoke_l2_surface.py

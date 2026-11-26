@@ -286,6 +286,16 @@ html, body {
           <input id="project-source" type="text" maxlength="240" placeholder="" autocomplete="off">
           <input id="project-file" type="file" accept=".zip,application/zip" hidden>
         </div>
+        <div class="field" id="toolchain-field">
+          <label for="project-toolchain">Toolchain</label>
+          <select id="project-toolchain">
+            <option value="none">None (debugger only)</option>
+            <option value="c-gnu" selected>C (gcc)</option>
+            <option value="python3">Python 3</option>
+            <option value="node22">Node.js</option>
+            <option value="rust-stable">Rust</option>
+          </select>
+        </div>
         <div class="chooser-actions">
           <button type="button" class="btn" id="create-btn">Start chat project</button>
           <button type="button" class="btn btn-ghost" id="cancel-chooser">Cancel</button>
@@ -480,6 +490,7 @@ html, body {
       project.name +
       " · " +
       project.kind +
+      (project.toolchain ? " · " + project.toolchain : "") +
       (project.mount_status ? " · " + project.mount_status : "");
     try {
       sessionStorage.setItem("petard_project", JSON.stringify(project));
@@ -668,7 +679,9 @@ html, body {
       kind === "upload" ? "Extracting…" : kind === "github" ? "Cloning…" : "Creating…";
     createBtn.textContent = busyLabel;
     try {
-      const payload = { name: name, kind: kind };
+      const toolchainEl = document.getElementById("project-toolchain");
+      const toolchain = toolchainEl ? toolchainEl.value : "none";
+      const payload = { name: name, kind: kind, toolchain: toolchain };
       if (kind === "github") payload.source = source;
       if (kind === "upload") {
         if (pendingZipBase64) payload.zip_base64 = pendingZipBase64;

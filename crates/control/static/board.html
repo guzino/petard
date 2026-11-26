@@ -1562,6 +1562,7 @@ html, body {
         projectNameEl.textContent =
           project.name +
           (project.kind ? " · " + project.kind : "") +
+          (project.toolchain ? " · " + project.toolchain : "") +
           (project.mount_status ? " · " + project.mount_status : "");
       }
       if ((wantChat || project.kind === "chat") && chatPane && stage) {
