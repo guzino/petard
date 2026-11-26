@@ -58,12 +58,22 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "stop",
-            "description": "Stop the target (SIGSTOP).",
+            "description": "Stop the target (SIGSTOP). Clears the session if the target is already gone.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "detach",
+            "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "reset",
+            "description": "SIGKILL the target if alive and clear the session. Use after a wedged/dead target.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "continue",
-            "description": "Continue execution until next stop. Returns stop_reason.",
+            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -309,6 +319,8 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                 app.session.attach(pid)
             }
             "stop" => app.session.stop(),
+            "detach" => app.session.detach(),
+            "reset" => app.session.reset(),
             "continue" => app.session.cont(),
             "step" => app.session.step(),
             "step_over" => app.session.step_over(),

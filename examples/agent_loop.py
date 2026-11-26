@@ -103,6 +103,46 @@ def main() -> int:
         mem = client.tool("read_memory", {"addr": rip, "len": 16})
         print("read_memory:", mem)
 
+        # Touch write_memory (product success path): rewrite the byte after int3.
+        orig = mem["data_hex"][2:4]
+        written = client.tool("write_memory", {"addr": rip + 1, "data": orig})
+        print("write_memory:", written)
+
+        # Hit soft-BP, then continue past it (step-over-trap + re-arm; must not
+        # infinite re-trap at the same RIP). hello then runs to exit (~5s).
+        hit = client.tool("continue")
+        print("continue (hit):", json.dumps(hit))
+        rip_hit = int(client.tool("get_regs")["regs"]["rip"])
+        print(f"rip after hit=0x{rip_hit:x}")
+        if rip_hit != rip:
+            raise SystemExit(f"expected rewind to 0x{rip:x}, got 0x{rip_hit:x}")
+
+        past = client.tool("continue")
+        print("continue (past):", json.dumps(past))
+        kind = (past.get("stop_reason") or {}).get("kind")
+        if kind == "breakpoint" and (past.get("stop_reason") or {}).get(
+            "breakpoint_id"
+        ) == bp.get("id"):
+            # Same BP immediately again == re-trap bug.
+            raise SystemExit("soft-BP continue re-trapped at same breakpoint")
+        if kind not in ("exited", "signaled", "signal", "step"):
+            print(f"note: stop_reason.kind={kind!r} (expected exited for hello)")
+
+        # Relaunch without container restart (session cleared on exit).
+        relaunched = client.tool(
+            "launch",
+            {"binary": "/usr/local/bin/hello", "args": [], "env": {}},
+        )
+        print("relaunch after exit: pid=", relaunched.get("pid"))
+
+        # Explicit reset path: kill + clear, then launch again.
+        client.tool("reset")
+        relaunched2 = client.tool(
+            "launch",
+            {"binary": "/usr/local/bin/hello", "args": [], "env": {}},
+        )
+        print("relaunch after reset: pid=", relaunched2.get("pid"))
+
         # Example 3: project for human review
         projected = client.tool("project")
         print("project:", json.dumps(projected, indent=2))

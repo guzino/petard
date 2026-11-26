@@ -26,8 +26,6 @@ services:
       - ALL
     cap_add:
       - SYS_PTRACE
-      - SETUID
-      - SETGID
       - KILL
     security_opt:
       - seccomp=./seccomp/ptrace.json

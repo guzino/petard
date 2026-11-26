@@ -69,10 +69,11 @@ Cursor / Claude Desktop can wrap the same TCP endpoint with a small stdio bridge
 |------|---------|
 | `launch` | fork+ptrace+exec a binary |
 | `attach` | ptrace attach to a pid |
-| `stop` / `continue` / `step` / `step_over` | execution control (`step_over` is naive single-step in Phase 0) |
+| `stop` / `continue` / `step` / `step_over` | execution control (`step_over` is naive single-step in Phase 0; `continue` steps past soft-BP hits before re-arm) |
+| `detach` / `reset` | clear session (detach or SIGKILL) so `launch` works again |
 | `read_memory` / `write_memory` | memory via `process_vm_*` / ptrace |
-| `get_regs` / `set_regs` | x86_64 GPRs |
-| `set_breakpoint` / `remove_breakpoint` | software `int3` breakpoints |
+| `get_regs` / `set_regs` | x86_64 GPRs (Phase 0 is **x86_64-only**) |
+| `set_breakpoint` / `remove_breakpoint` | software `int3` breakpoints (x86_64) |
 | `maps` | `/proc/pid/maps` |
 | `snapshot_ir` | naive in-memory IR JSON |
 | `project` | dump IR + workspace snapshot into `review/` |
@@ -99,7 +100,9 @@ petard/
 
 ## Windows notes (Docker Desktop on MAS-1)
 
-Phase 0 is **Linux-in-container**. The control process uses `ptrace` and `/proc`; it does not run natively on Windows.
+Phase 0 is **Linux-in-container** and **x86_64-only** (regs + `int3` soft-BPs). The control process uses `ptrace` and `/proc`; it does not run natively on Windows.
+
+MCP listens on `0.0.0.0:7400` inside the sandbox and is **unauthenticated** — any local client that can reach the published port gets full process control inside the container.
 
 | Works on Windows host | Needs Linux container (Docker Desktop) |
 |-----------------------|----------------------------------------|

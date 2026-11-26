@@ -22,6 +22,12 @@ Returns `{ "pid": number, "maps": [MapEntry] }`.
 
 Empty arguments. `continue` / `step` / `step_over` return `{ "stop_reason": { ... } }`.
 
+After a soft-BP hit, `continue` single-steps past the restored instruction before re-planting `int3`.
+
+## detach / reset
+
+Empty arguments. `detach` restores soft-BP bytes and detaches. `reset` SIGKILLs if needed and clears the session so `launch` can run again without restarting the container.
+
 ## read_memory
 
 ```json
