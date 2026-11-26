@@ -88,9 +88,7 @@ html, body {
   letter-spacing: 0.04em;
   color: var(--ink);
   max-width: min(28rem, 52vw);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.25;
 }
 .target .label {
   display: block;
@@ -98,14 +96,19 @@ html, body {
   letter-spacing: 0.16em;
   text-transform: uppercase;
   color: var(--muted);
-  margin-bottom: 0.15rem;
+  margin-bottom: 0.2rem;
+}
+.target .line {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .target .name {
   color: var(--amber);
 }
 .target.empty .name {
   color: var(--muted);
-  font-style: normal;
 }
 .target .pid {
   color: var(--muted);
@@ -315,8 +318,8 @@ html, body {
       </div>
       <div class="meta">
         <div class="target empty" id="target" aria-live="polite">
-          <span class="label">Attached</span>
-          <span class="name" id="target-name">no target</span><span class="pid" id="target-pid"></span>
+          <span class="label" id="target-label">Target</span>
+          <span class="line"><span class="name" id="target-name">none</span><span class="pid" id="target-pid"></span></span>
         </div>
         <div class="conn" id="conn" aria-live="polite"><span class="spin" aria-hidden="true"></span><span class="label-text">connecting</span></div>
       </div>
@@ -337,6 +340,7 @@ html, body {
   const conn = document.getElementById("conn");
   const connLabel = conn.querySelector(".label-text");
   const targetEl = document.getElementById("target");
+  const targetLabel = document.getElementById("target-label");
   const targetName = document.getElementById("target-name");
   const targetPid = document.getElementById("target-pid");
   const ops = new Map();
@@ -359,11 +363,13 @@ html, body {
   function setTarget(pid, program) {
     if (pid == null || !program) {
       targetEl.classList.add("empty");
-      targetName.textContent = "no target";
+      targetLabel.textContent = "Target";
+      targetName.textContent = "none";
       targetPid.textContent = "";
       return;
     }
     targetEl.classList.remove("empty");
+    targetLabel.textContent = "Attached";
     targetName.textContent = program;
     targetPid.textContent = "pid " + pid;
   }
