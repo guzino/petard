@@ -121,7 +121,7 @@ fn write_status(ir: &IrGraph, review: &Path) -> Result<()> {
         .unwrap_or_else(|| "- active process: (none)".into());
 
     let body = format!(
-        "# petard projection (Phase 3)\n\n\
+        "# petard projection (Phase 4)\n\n\
          Review surface: open `dashboard.html` for diffs + evidence side-by-side.\n\n\
          - IR version: {}\n\
          - phase: {}\n\

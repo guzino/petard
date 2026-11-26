@@ -1,6 +1,6 @@
 # Contributing
 
-Product: **petard** (agent-native IDE). Current phase: isolation and scale (multi-target, IR deltas, evidence, sandbox backends).
+Product: **petard** (agent-native IDE). Current phase: language and runtime depth (HW BP limits, JIT hints, evaluate).
 
 ## Before you open a PR
 
@@ -14,6 +14,7 @@ python examples/smoke_review_fixes.py
 python examples/smoke_phase1_ir.py
 python examples/smoke_phase2_human.py
 python examples/smoke_phase3_scale.py
+python examples/smoke_phase4_runtime.py
 ```
 
 ## Commit and PR text

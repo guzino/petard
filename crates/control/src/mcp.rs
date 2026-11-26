@@ -131,22 +131,44 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "set_breakpoint",
-            "description": "Plant a software breakpoint (int3) at addr.",
+            "description": "Plant a breakpoint at addr. kind=software (int3, default) or hardware (DR0..DR3, max 4 on x86_64).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "addr": { "type": "integer" }
+                    "addr": { "type": "integer" },
+                    "kind": { "type": "string", "enum": ["software", "hardware"], "default": "software" }
                 },
                 "required": ["addr"]
             }
         },
         {
             "name": "remove_breakpoint",
-            "description": "Remove a software breakpoint by id.",
+            "description": "Remove a software or hardware breakpoint by id.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "id": { "type": "integer" } },
                 "required": ["id"]
+            }
+        },
+        {
+            "name": "breakpoint_limits",
+            "description": "Report software vs hardware breakpoint capacity and current usage for the active target.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "runtime_info",
+            "description": "JIT/dynamic-language hints from maps (executable anon regions) and binary path.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "evaluate",
+            "description": "Higher-level expression eval: $rip / regs, literals, *(u8|u16|u32|u64)ADDR.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "expr": { "type": "string" }
+                },
+                "required": ["expr"]
             }
         },
         {
@@ -462,7 +484,11 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                     .get("addr")
                     .and_then(|v| v.as_u64())
                     .ok_or_else(|| anyhow::anyhow!("addr required"))?;
-                app.session.set_breakpoint(addr)
+                let kind = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("software");
+                app.session.set_breakpoint_kind(addr, kind)
             }
             "remove_breakpoint" => {
                 let id = args
@@ -470,6 +496,15 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                     .and_then(|v| v.as_u64())
                     .ok_or_else(|| anyhow::anyhow!("id required"))?;
                 app.session.remove_breakpoint(id)
+            }
+            "breakpoint_limits" => app.session.breakpoint_limits(),
+            "runtime_info" => app.session.runtime_info(),
+            "evaluate" => {
+                let expr = args
+                    .get("expr")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("expr required"))?;
+                app.session.evaluate(expr)
             }
             "maps" => {
                 let maps = app.session.maps()?;

@@ -1,9 +1,10 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! petard control process — Phase 3 MCP + ptrace + IR + isolation scale.
+//! petard control process — Phase 4 MCP + ptrace + IR + language/runtime depth.
 
 mod debug;
+mod eval;
 mod ir;
 mod mcp;
 mod project;
@@ -40,7 +41,7 @@ impl SandboxBackend {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "petard-control", about = "petard Phase 3 control process (MCP + ptrace + IR + scale)")]
+#[command(name = "petard-control", about = "petard Phase 4 control process (MCP + ptrace + IR + runtime)")]
 struct Cli {
     /// MCP transport
     #[arg(long, value_enum, default_value_t = Transport::Tcp)]

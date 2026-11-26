@@ -11,6 +11,7 @@ use nix::sys::signal::Signal;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{IoSlice, IoSliceMut};
@@ -34,10 +35,23 @@ pub struct StopReason {
     pub breakpoint_id: Option<u64>,
 }
 
-struct SoftBreakpoint {
+/// x86_64 debug-register hardware breakpoint capacity (DR0..DR3).
+pub const HW_BREAKPOINT_SLOTS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BreakpointKind {
+    Software,
+    Hardware,
+}
+
+struct Breakpoint {
     id: u64,
     addr: u64,
-    original: u8,
+    /// Original byte for software (int3) breakpoints.
+    original: Option<u8>,
+    /// DR0..DR3 slot for hardware breakpoints.
+    hw_slot: Option<u8>,
+    kind: BreakpointKind,
     enabled: bool,
     hit_count: u64,
 }
@@ -46,7 +60,9 @@ struct TargetSlot {
     pid: Pid,
     binary: Option<String>,
     args: Vec<String>,
-    breakpoints: HashMap<u64, SoftBreakpoint>,
+    breakpoints: HashMap<u64, Breakpoint>,
+    /// Which breakpoint id owns each DR slot.
+    hw_slots: [Option<u64>; HW_BREAKPOINT_SLOTS],
     next_bp_id: u64,
     /// Soft-BP id whose original byte is restored and RIP sits on the site.
     pending_rearm: Option<u64>,
@@ -212,6 +228,7 @@ impl DebugSession {
                 binary: Some(binary.to_string()),
                 args: args.to_vec(),
                 breakpoints: HashMap::new(),
+                hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
             },
@@ -259,6 +276,7 @@ impl DebugSession {
                 binary: Some(format!("/proc/{pid}/exe")),
                 args: Vec::new(),
                 breakpoints: HashMap::new(),
+                hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
             },
@@ -413,26 +431,126 @@ impl DebugSession {
         Ok(serde_json::json!({ "ok": true }))
     }
 
-    pub fn set_breakpoint(&mut self, addr: u64) -> Result<serde_json::Value> {
+    /// `kind` is `software` (int3) or `hardware` (DR0..DR3, max 4).
+    pub fn set_breakpoint_kind(&mut self, addr: u64, kind: &str) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
-        let mut original = [0u8; 1];
-        read_proc_mem(pid, addr, &mut original).map_err(|e| self.escalate_gone(e))?;
-        write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
-        let slot = self.active_slot_mut()?;
-        let id = slot.next_bp_id;
-        slot.next_bp_id += 1;
-        slot.breakpoints.insert(
-            id,
-            SoftBreakpoint {
-                id,
-                addr,
-                original: original[0],
-                enabled: true,
-                hit_count: 0,
+        let kind = kind.trim().to_ascii_lowercase();
+        match kind.as_str() {
+            "software" | "soft" | "" => {
+                let mut original = [0u8; 1];
+                read_proc_mem(pid, addr, &mut original).map_err(|e| self.escalate_gone(e))?;
+                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                let slot = self.active_slot_mut()?;
+                let id = slot.next_bp_id;
+                slot.next_bp_id += 1;
+                slot.breakpoints.insert(
+                    id,
+                    Breakpoint {
+                        id,
+                        addr,
+                        original: Some(original[0]),
+                        hw_slot: None,
+                        kind: BreakpointKind::Software,
+                        enabled: true,
+                        hit_count: 0,
+                    },
+                );
+                self.sync_ir_breakpoints();
+                Ok(serde_json::json!({
+                    "id": id,
+                    "addr": addr,
+                    "kind": "software",
+                    "hw_slot": Value::Null,
+                }))
+            }
+            "hardware" | "hw" => {
+                let slot_idx = {
+                    let slot = self.active_slot()?;
+                    slot.hw_slots
+                        .iter()
+                        .position(|s| s.is_none())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "hardware breakpoint limit reached ({HW_BREAKPOINT_SLOTS} DR slots on x86_64); remove a hardware breakpoint or use kind=software"
+                            )
+                        })?
+                };
+                install_hw_breakpoint(pid, slot_idx as u8, addr)
+                    .map_err(|e| self.escalate_gone(e))?;
+                let slot = self.active_slot_mut()?;
+                let id = slot.next_bp_id;
+                slot.next_bp_id += 1;
+                slot.hw_slots[slot_idx] = Some(id);
+                slot.breakpoints.insert(
+                    id,
+                    Breakpoint {
+                        id,
+                        addr,
+                        original: None,
+                        hw_slot: Some(slot_idx as u8),
+                        kind: BreakpointKind::Hardware,
+                        enabled: true,
+                        hit_count: 0,
+                    },
+                );
+                self.sync_ir_breakpoints();
+                Ok(serde_json::json!({
+                    "id": id,
+                    "addr": addr,
+                    "kind": "hardware",
+                    "hw_slot": slot_idx,
+                    "hw_slots_remaining": HW_BREAKPOINT_SLOTS
+                        - self
+                            .active_slot()
+                            .map(|s| s.hw_slots.iter().filter(|x| x.is_some()).count())
+                            .unwrap_or(0),
+                }))
+            }
+            other => bail!("breakpoint kind must be software or hardware, got {other}"),
+        }
+    }
+
+    pub fn breakpoint_limits(&self) -> Result<serde_json::Value> {
+        let slot = self.active_slot().ok();
+        let hw_used = slot
+            .map(|s| s.hw_slots.iter().filter(|x| x.is_some()).count())
+            .unwrap_or(0);
+        let soft = slot
+            .map(|s| {
+                s.breakpoints
+                    .values()
+                    .filter(|b| matches!(b.kind, BreakpointKind::Software))
+                    .count()
+            })
+            .unwrap_or(0);
+        Ok(serde_json::json!({
+            "arch": "x86_64",
+            "software": {
+                "limit": null,
+                "used": soft,
+                "note": "int3 soft breakpoints; unlimited aside from process memory"
             },
-        );
-        self.sync_ir_breakpoints();
-        Ok(serde_json::json!({ "id": id, "addr": addr }))
+            "hardware": {
+                "limit": HW_BREAKPOINT_SLOTS,
+                "used": hw_used,
+                "remaining": HW_BREAKPOINT_SLOTS.saturating_sub(hw_used),
+                "slots": slot
+                    .map(|s| {
+                        s.hw_slots
+                            .iter()
+                            .enumerate()
+                            .map(|(i, id)| {
+                                serde_json::json!({
+                                    "slot": i,
+                                    "breakpoint_id": id,
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+                "note": "DR0..DR3; execute breakpoints only in Phase 4"
+            }
+        }))
     }
 
     pub fn remove_breakpoint(&mut self, id: u64) -> Result<serde_json::Value> {
@@ -445,9 +563,19 @@ impl DebugSession {
         if slot.pending_rearm == Some(id) {
             slot.pending_rearm = None;
         }
-        write_proc_mem(pid, bp.addr, &[bp.original]).map_err(|e| self.escalate_gone(e))?;
+        if let Some(hw) = bp.hw_slot {
+            if (hw as usize) < HW_BREAKPOINT_SLOTS {
+                slot.hw_slots[hw as usize] = None;
+            }
+            clear_hw_breakpoint(pid, hw).map_err(|e| self.escalate_gone(e))?;
+        } else if let Some(original) = bp.original {
+            write_proc_mem(pid, bp.addr, &[original]).map_err(|e| self.escalate_gone(e))?;
+        }
         self.sync_ir_breakpoints();
-        Ok(serde_json::json!({ "ok": true }))
+        Ok(serde_json::json!({ "ok": true, "kind": match bp.kind {
+            BreakpointKind::Software => "software",
+            BreakpointKind::Hardware => "hardware",
+        }}))
     }
 
     pub fn maps(&mut self) -> Result<Vec<MapEntry>> {
@@ -461,6 +589,68 @@ impl DebugSession {
 
     pub fn snapshot_ir_delta(&self, since_version: u32) -> serde_json::Value {
         self.ir.delta_since(since_version)
+    }
+
+    /// JIT / dynamic-language hints from maps + binary path.
+    pub fn runtime_info(&mut self) -> Result<serde_json::Value> {
+        let pid = self.require_live_pid()?;
+        let maps = parse_maps(pid.as_raw()).map_err(|e| self.escalate_gone(e))?;
+        let jit_regions: Vec<_> = maps
+            .iter()
+            .filter(|m| m.perms.contains('x') && (m.path.is_empty() || m.path == "[anon]"))
+            .map(|m| {
+                serde_json::json!({
+                    "start": m.start,
+                    "end": m.end,
+                    "start_hex": format!("0x{:x}", m.start),
+                    "end_hex": format!("0x{:x}", m.end),
+                    "perms": m.perms,
+                    "path": m.path,
+                })
+            })
+            .collect();
+        let binary = self
+            .active_slot()
+            .ok()
+            .and_then(|s| s.binary.clone())
+            .unwrap_or_default();
+        let hints = runtime_language_hints(&binary, &maps);
+        let process_id = self.ir.process_node_id();
+        if let Some(ref pid_node) = process_id {
+            self.ir.note_runtime_hints(
+                pid_node,
+                &hints,
+                jit_regions.len(),
+            );
+            let view: Vec<(u64, u64, &str, &str)> = maps
+                .iter()
+                .filter(|m| m.perms.contains('x') && (m.path.is_empty() || m.path.starts_with('[')))
+                .take(32)
+                .map(|m| (m.start, m.end, m.perms.as_str(), m.path.as_str()))
+                .collect();
+            self.ir.tag_jit_regions(pid_node, &view);
+        }
+        Ok(serde_json::json!({
+            "pid": pid.as_raw(),
+            "binary": binary,
+            "hints": hints,
+            "jit_like_executable_anon": jit_regions.len(),
+            "jit_regions": jit_regions,
+            "notes": [
+                "Executable anonymous maps often hold JIT/dynamic code",
+                "Software breakpoints in JIT regions can be invalidated on recompile; prefer hardware breakpoints or re-plant after codegen",
+            ],
+        }))
+    }
+
+    pub fn evaluate(&mut self, expr: &str) -> Result<serde_json::Value> {
+        let pid = self.require_live_pid()?;
+        let regs = get_user_regs(pid).map_err(|e| self.escalate_gone(e))?;
+        crate::eval::evaluate_expr(expr, &regs, |addr, len| {
+            let mut buf = vec![0u8; len];
+            read_proc_mem(pid, addr, &mut buf)?;
+            Ok(buf)
+        })
     }
 
     /// True when any live debuggee pid is held.
@@ -583,7 +773,13 @@ impl DebugSession {
             .map(|s| {
                 s.breakpoints
                     .values()
-                    .map(|b| (b.id, b.addr, b.enabled, b.hit_count))
+                    .map(|b| {
+                        let kind = match b.kind {
+                            BreakpointKind::Software => "software".to_string(),
+                            BreakpointKind::Hardware => "hardware".to_string(),
+                        };
+                        (b.id, b.addr, b.enabled, b.hit_count, kind, b.hw_slot)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -613,8 +809,18 @@ impl DebugSession {
         let slot = self.active_slot()?;
         let pid = slot.pid;
         for bp in slot.breakpoints.values() {
-            if bp.enabled {
-                write_proc_mem(pid, bp.addr, &[0xCCu8])?;
+            if !bp.enabled {
+                continue;
+            }
+            match bp.kind {
+                BreakpointKind::Software => {
+                    write_proc_mem(pid, bp.addr, &[0xCCu8])?;
+                }
+                BreakpointKind::Hardware => {
+                    if let Some(hw) = bp.hw_slot {
+                        install_hw_breakpoint(pid, hw, bp.addr)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -625,11 +831,12 @@ impl DebugSession {
         let rip = regs.get("rip").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
         let slot = self.active_slot()?;
         for bp in slot.breakpoints.values() {
-            if !bp.enabled {
+            if !bp.enabled || !matches!(bp.kind, BreakpointKind::Software) {
                 continue;
             }
+            let original = bp.original.unwrap_or(0x90);
             if bp.addr == rip {
-                write_proc_mem(pid, bp.addr, &[bp.original])?;
+                write_proc_mem(pid, bp.addr, &[original])?;
             } else {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
@@ -654,7 +861,10 @@ impl DebugSession {
                 .breakpoints
                 .get(&bp_id)
                 .ok_or_else(|| anyhow!("pending_rearm id {bp_id} missing"))?;
-            (bp.addr, bp.original)
+            let original = bp
+                .original
+                .ok_or_else(|| anyhow!("pending_rearm id {bp_id} is not a software breakpoint"))?;
+            (bp.addr, original)
         };
         write_proc_mem(pid, addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         ptrace::step(pid, None).map_err(|e| self.escalate_gone(anyhow!("step past BP: {e}")))?;
@@ -700,40 +910,68 @@ impl DebugSession {
             }
             WaitStatus::Stopped(_, sig) => {
                 let mut breakpoint_id = None;
+                let mut kind = "signal".to_string();
                 if sig == Signal::SIGTRAP {
-                    if let Ok(regs) = get_user_regs(pid) {
-                        if let Some(rip) = regs.get("rip").and_then(|v| v.as_u64()) {
-                            let hit_addr = rip.saturating_sub(1);
-                            let hit = self.active_slot_mut().ok().and_then(|slot| {
-                                slot.breakpoints
-                                    .iter_mut()
-                                    .find(|(_, b)| b.enabled && b.addr == hit_addr)
-                                    .map(|(id, b)| {
-                                        b.hit_count += 1;
-                                        (*id, b.addr, b.original)
-                                    })
-                            });
-                            if let Some((id, addr, original)) = hit {
-                                write_proc_mem(pid, addr, &[original])?;
-                                let mut new_regs = regs.clone();
-                                new_regs["rip"] = serde_json::json!(hit_addr);
-                                set_user_regs(pid, &new_regs)?;
-                                if let Ok(slot) = self.active_slot_mut() {
-                                    slot.pending_rearm = Some(id);
+                    // Hardware DR hit (RIP already on instruction; no rearm).
+                    if let Ok(dr6) = peek_debug_reg(pid, 6) {
+                        for slot_i in 0..HW_BREAKPOINT_SLOTS {
+                            if dr6 & (1u64 << slot_i) != 0 {
+                                let hit_id = self.active_slot_mut().ok().and_then(|slot| {
+                                    let id = slot.hw_slots[slot_i]?;
+                                    let bp = slot.breakpoints.get_mut(&id)?;
+                                    if bp.enabled {
+                                        bp.hit_count += 1;
+                                        Some(id)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if let Some(id) = hit_id {
+                                    breakpoint_id = Some(id);
+                                    kind = "hardware_breakpoint".into();
+                                    let _ = poke_debug_reg(pid, 6, 0);
+                                    self.sync_ir_breakpoints();
+                                    break;
                                 }
-                                breakpoint_id = Some(id);
-                                self.sync_ir_breakpoints();
+                            }
+                        }
+                    }
+                    if breakpoint_id.is_none() {
+                        if let Ok(regs) = get_user_regs(pid) {
+                            if let Some(rip) = regs.get("rip").and_then(|v| v.as_u64()) {
+                                let hit_addr = rip.saturating_sub(1);
+                                let hit = self.active_slot_mut().ok().and_then(|slot| {
+                                    slot.breakpoints
+                                        .iter_mut()
+                                        .find(|(_, b)| {
+                                            b.enabled
+                                                && matches!(b.kind, BreakpointKind::Software)
+                                                && b.addr == hit_addr
+                                        })
+                                        .map(|(id, b)| {
+                                            b.hit_count += 1;
+                                            (*id, b.addr, b.original.unwrap_or(0x90))
+                                        })
+                                });
+                                if let Some((id, addr, original)) = hit {
+                                    write_proc_mem(pid, addr, &[original])?;
+                                    let mut new_regs = regs.clone();
+                                    new_regs["rip"] = serde_json::json!(hit_addr);
+                                    set_user_regs(pid, &new_regs)?;
+                                    if let Ok(slot) = self.active_slot_mut() {
+                                        slot.pending_rearm = Some(id);
+                                    }
+                                    breakpoint_id = Some(id);
+                                    kind = "breakpoint".into();
+                                    self.sync_ir_breakpoints();
+                                }
                             }
                         }
                     }
                 }
                 self.sync_ir_process("stopped");
                 Ok(StopReason {
-                    kind: if breakpoint_id.is_some() {
-                        "breakpoint".into()
-                    } else {
-                        "signal".into()
-                    },
+                    kind,
                     signal: Some(format!("{sig:?}")),
                     exit_code: None,
                     breakpoint_id,
@@ -755,8 +993,107 @@ fn process_alive(pid: Pid) -> bool {
 
 fn restore_slot_originals(slot: &TargetSlot) {
     for bp in slot.breakpoints.values() {
-        let _ = write_proc_mem(slot.pid, bp.addr, &[bp.original]);
+        if let Some(original) = bp.original {
+            let _ = write_proc_mem(slot.pid, bp.addr, &[original]);
+        }
+        if let Some(hw) = bp.hw_slot {
+            let _ = clear_hw_breakpoint(slot.pid, hw);
+        }
     }
+}
+
+fn runtime_language_hints(binary: &str, maps: &[MapEntry]) -> Vec<String> {
+    let mut hints = Vec::new();
+    let lower = binary.to_ascii_lowercase();
+    if lower.contains("python") || maps.iter().any(|m| m.path.contains("libpython")) {
+        hints.push("python".into());
+    }
+    if lower.contains("node") || maps.iter().any(|m| m.path.contains("libnode") || m.path.contains("v8")) {
+        hints.push("javascript/node".into());
+    }
+    if maps.iter().any(|m| m.path.contains("liblua")) {
+        hints.push("lua".into());
+    }
+    if maps.iter().any(|m| {
+        m.perms.contains('x') && (m.path.is_empty() || m.path.starts_with("[anon"))
+    }) {
+        hints.push("jit_or_anon_executable".into());
+    }
+    if hints.is_empty() {
+        hints.push("native_or_unknown".into());
+    }
+    hints
+}
+
+fn debugreg_user_offset(index: usize) -> Result<usize> {
+    // glibc x86_64 struct user ends with u_debugreg[8].
+    let base = std::mem::offset_of!(libc::user, u_debugreg);
+    Ok(base + index * std::mem::size_of::<libc::c_ulong>())
+}
+
+fn peek_debug_reg(pid: Pid, index: usize) -> Result<u64> {
+    let off = debugreg_user_offset(index)?;
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    let word = unsafe {
+        libc::ptrace(
+            libc::PTRACE_PEEKUSER,
+            pid.as_raw(),
+            off as *const libc::c_void,
+            std::ptr::null_mut::<libc::c_void>(),
+        )
+    };
+    let err = unsafe { *libc::__errno_location() };
+    if word == -1 && err != 0 {
+        return Err(anyhow!("PEEKUSER DR{index}: {}", Errno::from_raw(err)));
+    }
+    Ok(word as u64)
+}
+
+fn poke_debug_reg(pid: Pid, index: usize, value: u64) -> Result<()> {
+    let off = debugreg_user_offset(index)?;
+    let ret = unsafe {
+        libc::ptrace(
+            libc::PTRACE_POKEUSER,
+            pid.as_raw(),
+            off as *const libc::c_void,
+            value as *const libc::c_void,
+        )
+    };
+    if ret == -1 {
+        return Err(anyhow!("POKEUSER DR{index}: {}", Errno::last()));
+    }
+    Ok(())
+}
+
+fn install_hw_breakpoint(pid: Pid, slot: u8, addr: u64) -> Result<()> {
+    if slot as usize >= HW_BREAKPOINT_SLOTS {
+        bail!("invalid hardware slot {slot}");
+    }
+    poke_debug_reg(pid, slot as usize, addr)?;
+    let mut dr7 = peek_debug_reg(pid, 7).unwrap_or(0);
+    // Local enable bit for DRn is 2*n; condition=00 (exec), len=00 (1 byte).
+    let enable = 1u64 << (2 * slot);
+    let cond_shift = 16 + 4 * slot as u64;
+    dr7 |= enable;
+    dr7 &= !(0b1111u64 << cond_shift); // exec + len 1
+    poke_debug_reg(pid, 7, dr7)?;
+    Ok(())
+}
+
+fn clear_hw_breakpoint(pid: Pid, slot: u8) -> Result<()> {
+    if slot as usize >= HW_BREAKPOINT_SLOTS {
+        return Ok(());
+    }
+    let mut dr7 = peek_debug_reg(pid, 7).unwrap_or(0);
+    let enable = 1u64 << (2 * slot);
+    dr7 &= !enable;
+    let cond_shift = 16 + 4 * slot as u64;
+    dr7 &= !(0b1111u64 << cond_shift);
+    poke_debug_reg(pid, 7, dr7)?;
+    poke_debug_reg(pid, slot as usize, 0)?;
+    Ok(())
 }
 
 fn read_task_threads(pid: i32) -> Result<Vec<(i32, String)>> {
