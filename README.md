@@ -34,7 +34,9 @@ Dogfood this repo into the sandbox (private — needs a PAT with `contents:read`
 
 Direct board URL: **http://127.0.0.1:7410/board**
 
-MCP remains on **localhost:7400**. Host APIs are on loopback `:7420` and proxied as `/api/host/*`, `/api/project`, `/api/chat`. Projection still lands in `review/`.
+MCP remains on **localhost:7400**. Host APIs are on loopback `:7420` and proxied as `/api/host/*`, `/api/project`, `/api/chat`, `/api/host/workspace/*`. Projection still lands in `review/`.
+
+**Cursor → petard-host bridge (B0–B4):** stdio MCP `examples/petard_mcp.py` drives attach / project / chat / workspace FS through `:7410`. Docs: [docs/host-surface-api.md](docs/host-surface-api.md), [docs/cursor-mcp-petard-host.md](docs/cursor-mcp-petard-host.md), [docs/dogfood-mcp-drive.md](docs/dogfood-mcp-drive.md).
 
 Smoke:
 
@@ -43,6 +45,8 @@ python examples/smoke_host_shell.py
 python examples/smoke_i1_project.py
 python examples/smoke_i2_mount.py
 python examples/smoke_h2_provider.py
+python examples/smoke_petard_mcp_drive.py
+python examples/smoke_workspace_fs.py
 python examples/smoke_live_surface.py
 python examples/smoke_l1_surface.py
 python examples/smoke_l2_surface.py
