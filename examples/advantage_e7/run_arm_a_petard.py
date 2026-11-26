@@ -300,6 +300,10 @@ def main() -> int:
     evidence["skipped_redundant_inspects"] = st_after.get(
         "skipped_redundant_inspects"
     )
+    evidence["fast_model_rounds"] = st_after.get("fast_model_rounds")
+    evidence["host_local_mechanical_ops"] = st_after.get("host_local_mechanical_ops")
+    evidence["last_context_pack_chars"] = st_after.get("last_context_pack_chars")
+    evidence["fast_model"] = st_after.get("fast_model")
     evidence["provider"] = st_after.get("provider") or evidence["host_status_before"].get(
         "provider"
     )

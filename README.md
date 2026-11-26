@@ -89,7 +89,8 @@ PETARD_MODEL_API_KEY=sk-...
 # xAI (Grok) — same OpenAI-compatible HTTP path; default base https://api.x.ai/v1
 # PETARD_MODEL_PROVIDER=xai
 # PETARD_MODEL_API_KEY=...
-# PETARD_MODEL=grok-4-fast-non-reasoning
+# PETARD_MODEL=grok-4
+# PETARD_MODEL_FAST=grok-4-fast-non-reasoning
 
 # OpenRouter — same path; default base https://openrouter.ai/api/v1
 # PETARD_MODEL_PROVIDER=openrouter

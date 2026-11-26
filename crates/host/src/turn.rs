@@ -105,6 +105,9 @@ pub struct TurnStats {
     pub tool_loop_iterations: u32,
     pub skipped_redundant_inspects: u32,
     pub hot_path_nudges: u32,
+    pub fast_model_rounds: u32,
+    pub host_local_mechanical_ops: u32,
+    pub context_pack_chars: u32,
 }
 
 pub async fn run_stub_turn(control: String, cancel: Arc<AtomicBool>, state: Arc<Mutex<HostState>>) {
@@ -207,13 +210,14 @@ async fn model_turn_inner(
     let mut openai_tools = provider::mcp_tools_to_openai(&tools_raw);
     openai_tools.extend(provider::host_local_tool_schemas());
 
-    let (workspace_path, project_name, toolchain, history, outline) = {
+    let (workspace_path, project_name, toolchain, history, pack, pack_chars) = {
         let st = state.lock().await;
         let path = st
             .project
             .as_ref()
             .map(|p| p.workspace_path.clone());
         let name = st.project.as_ref().map(|p| p.name.clone());
+        let id = st.project.as_ref().map(|p| p.id.clone());
         let tc = st.project.as_ref().map(|p| p.toolchain.clone());
         let hist: Vec<(String, String)> = st
             .chat
@@ -221,13 +225,13 @@ async fn model_turn_inner(
             .filter(|m| m.role == "user" || m.role == "assistant")
             .map(|m| (m.role.clone(), m.text.clone()))
             .collect();
-        let outline = st
+        let root = st
             .project
             .as_ref()
-            .and_then(|p| {
-                let root = std::path::Path::new(&p.workspace_path);
-                workspace_fs::list_dir(root, ".").ok()
-            })
+            .map(|p| std::path::PathBuf::from(&p.workspace_path));
+        let tree = root
+            .as_ref()
+            .and_then(|r| workspace_fs::list_dir(r, ".").ok())
             .and_then(|v| {
                 let entries = v.get("entries")?.as_array()?;
                 let mut pairs: Vec<(String, bool)> = Vec::new();
@@ -236,15 +240,46 @@ async fn model_turn_inner(
                     let is_dir = e.get("is_dir").and_then(|x| x.as_bool()).unwrap_or(false);
                     pairs.push((name, is_dir));
                 }
-                Some(provider::pack_workspace_outline(&pairs))
+                Some(pairs)
             })
             .unwrap_or_default();
-        (path, name, tc, hist, outline)
+        let task_excerpt = root.as_ref().and_then(|r| {
+            workspace_fs::read_file(r, "TASK.md")
+                .ok()
+                .and_then(|v| v.get("content")?.as_str().map(str::to_string))
+        });
+        let pack_input = provider::ContextPackInput {
+            project_id: id,
+            project_name: name.clone(),
+            toolchain: tc.clone(),
+            workspace_path: path.clone(),
+            tree,
+            task_excerpt,
+            debugger: provider::DebuggerBrief {
+                attached: st.debugger.attached,
+                pid: st.debugger.pid,
+                stop: st.debugger.stop.clone(),
+                binary: st.debugger.binary.clone(),
+            },
+            recent_ops: st
+                .recent_ops
+                .iter()
+                .map(|o| provider::BoardOpBrief {
+                    tool: o.tool.clone(),
+                    ok: o.ok,
+                    duration_ms: o.duration_ms,
+                })
+                .collect(),
+        };
+        let pack = provider::build_context_pack(&pack_input);
+        let chars = pack.len() as u32;
+        (path, name, tc, hist, pack, chars)
     };
 
     {
         let mut st = state.lock().await;
         st.status = HostStatus::Running;
+        st.last_context_pack_chars = pack_chars;
     }
 
     let mut messages: Vec<ChatMsg> = Vec::new();
@@ -253,8 +288,8 @@ async fn model_turn_inner(
         project_name.as_deref(),
         toolchain.as_deref(),
     );
-    if !outline.is_empty() {
-        sys.push_str(&outline);
+    if !pack.is_empty() {
+        sys.push_str(&pack);
     }
     messages.push(ChatMsg::system(sys));
     // Prior turns except the just-appended user message (already in history last).
@@ -271,7 +306,10 @@ async fn model_turn_inner(
     }
     messages.push(ChatMsg::user(user_text.to_string()));
 
-    let mut stats = TurnStats::default();
+    let mut stats = TurnStats {
+        context_pack_chars: pack_chars,
+        ..TurnStats::default()
+    };
     let mut final_text = String::new();
     let mut turn_tools: Vec<String> = Vec::new();
     let mut close_loop_nudges: u32 = 0;
@@ -279,22 +317,52 @@ async fn model_turn_inner(
     let mut run_binary_ok_after_write: Option<bool> = None;
     let mut inspect = InspectFreshness::default();
     let mut hot_path_fired = false;
+    let mut last_build_args: Option<Value> = {
+        let st = state.lock().await;
+        st.last_build_args.clone()
+    };
+    let mut last_run_binary_path: Option<String> = {
+        let st = state.lock().await;
+        st.last_run_binary_path.clone()
+    };
 
     // Helper: record host-local verify signal after each tool result.
     let note_tool_result = |name: &str,
+                            args: &Value,
                             result: &Value,
                             saw_ww: &mut bool,
                             rb_ok: &mut Option<bool>,
-                            inspect: &mut InspectFreshness| {
+                            inspect: &mut InspectFreshness,
+                            last_build: &mut Option<Value>,
+                            last_bin: &mut Option<String>| {
         if name == "workspace_write" {
             *saw_ww = true;
             // New promote invalidates prior verify.
             *rb_ok = None;
-        } else if name == "run_binary" && *saw_ww {
+        } else if name == "exec_build" {
             let ok = result.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-            *rb_ok = Some(ok);
-            if !ok {
-                inspect.inspect_done = false;
+            if ok {
+                *last_build = Some(args.clone());
+                if let Some(out) = args
+                    .get("output")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    *last_bin = Some(out.to_string());
+                } else if let Some(bin) = result.get("binary").and_then(|v| v.as_str()) {
+                    *last_bin = Some(bin.to_string());
+                }
+            }
+        } else if name == "run_binary" {
+            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                *last_bin = Some(path.to_string());
+            }
+            if *saw_ww {
+                let ok = result.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                *rb_ok = Some(ok);
+                if !ok {
+                    inspect.inspect_done = false;
+                }
             }
         } else if name == "launch" || name == "attach" {
             let ok = result.get("error").is_none()
@@ -302,9 +370,6 @@ async fn model_turn_inner(
             if ok {
                 inspect.live = true;
                 inspect.inspect_done = false;
-                if name == "launch" {
-                    // binary remembered by caller
-                }
             }
         } else if matches!(name, "get_regs" | "maps" | "read_memory" | "runtime_info") {
             if result.get("skipped").and_then(|x| x.as_bool()) != Some(true) {
@@ -333,10 +398,24 @@ async fn model_turn_inner(
         if round >= cfg.max_rounds && close_loop_nudges == 0 && stats.hot_path_nudges == 0 {
             break;
         }
-        tracing::info!(round, "model chat completions");
+        let use_fast = provider::mechanical_phase(&turn_tools) && cfg.uses_distinct_fast_model();
+        let active_cfg = if use_fast {
+            cfg.with_mechanical_model()
+        } else {
+            cfg.clone()
+        };
+        tracing::info!(
+            round,
+            model = %active_cfg.model,
+            fast = use_fast,
+            "model chat completions"
+        );
         stats.model_rounds = stats.model_rounds.saturating_add(1);
+        if use_fast {
+            stats.fast_model_rounds = stats.fast_model_rounds.saturating_add(1);
+        }
         stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
-        let outcome = provider::chat_completions(cfg, &messages, &openai_tools).await?;
+        let outcome = provider::chat_completions(&active_cfg, &messages, &openai_tools).await?;
         let tool_calls = provider::extract_tool_calls(&outcome.message);
 
         if tool_calls.is_empty() {
@@ -399,6 +478,7 @@ async fn model_turn_inner(
                     inspect.last_launch_binary = Some(bin.to_string());
                 }
             }
+            let args_for_note = args.clone();
             let (call_id, name, result, board_ok, board_err, args_summary, skipped) =
                 execute_one_tool(
                     control,
@@ -419,33 +499,74 @@ async fn model_turn_inner(
             turn_tools.push(name.clone());
             note_tool_result(
                 &name,
+                &args_for_note,
                 &result,
                 &mut saw_workspace_write,
                 &mut run_binary_ok_after_write,
                 &mut inspect,
+                &mut last_build_args,
+                &mut last_run_binary_path,
             );
-            if provider::is_host_local_tool(&name) {
-                emit_host_op(
-                    &name,
-                    &args_summary,
-                    board_ok,
-                    board_err.as_deref(),
-                    0,
-                )
-                .await;
-            }
-            stats.ops = stats.ops.saturating_add(1);
+            update_debugger_from_tool(state, &name, &args_for_note, &result).await;
+            emit_host_op(
+                &name,
+                &args_summary,
+                board_ok,
+                board_err.as_deref(),
+                0,
+            )
+            .await;
             {
                 let mut st = state.lock().await;
+                st.push_board_op(&name, board_ok, 0);
                 st.ops_started = st.ops_started.saturating_add(1);
+                if let Some(ref b) = last_build_args {
+                    st.last_build_args = Some(b.clone());
+                }
+                if let Some(ref p) = last_run_binary_path {
+                    st.last_run_binary_path = Some(p.clone());
+                }
             }
-            let content = provider::truncate_tool_content(&result, 8_000);
+            stats.ops = stats.ops.saturating_add(1);
+            let trunc = if provider::mechanical_phase(&turn_tools) {
+                provider::TOOL_RESULT_MAX_CHARS_MECHANICAL
+            } else {
+                provider::TOOL_RESULT_MAX_CHARS_DIAGNOSE
+            };
+            let content = provider::truncate_tool_content(&result, trunc);
             let id = if call_id.is_empty() {
                 format!("call_{}", stats.ops)
             } else {
                 call_id
             };
             messages.push(ChatMsg::tool_result(id, content));
+        }
+
+        // P2 host-local: after live proof + promote, rebuild/golden/project without LLM.
+        if let Some(action) = provider::host_local_mechanical_action(
+            &turn_tools,
+            run_binary_ok_after_write,
+            last_build_args.is_some(),
+            last_run_binary_path.is_some(),
+        ) {
+            let n = run_host_local_mechanical(
+                control,
+                state,
+                cancel,
+                Some(&mut client),
+                &action,
+                &mut turn_tools,
+                &mut saw_workspace_write,
+                &mut run_binary_ok_after_write,
+                &mut last_build_args,
+                &mut last_run_binary_path,
+                &mut messages,
+                &mut stats,
+            )
+            .await?;
+            if n > 0 {
+                tracing::info!(ops = n, ?action, "host-local mechanical policy");
+            }
         }
 
         // Mid-turn: launched and promoted with no live memory proof yet.
@@ -467,13 +588,20 @@ async fn model_turn_inner(
         }
 
         // Mid-turn hot-path: live proof done — chain promote+project without idle stop.
+        // Prefer host-local when possible; otherwise nudge (fast model on next round).
         if !hot_path_fired {
             if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
                 tracing::info!("host mid-turn hot-path nudge");
                 hot_path_fired = true;
                 stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
                 close_loop_nudges = close_loop_nudges.saturating_add(1);
-                messages.push(ChatMsg::user(nudge.to_string()));
+                let mut text = nudge.to_string();
+                if cfg.uses_distinct_fast_model() {
+                    text.push_str(
+                        " Host will route this mechanical continue to the fast model.",
+                    );
+                }
+                messages.push(ChatMsg::user(text));
             }
         }
 
@@ -484,7 +612,30 @@ async fn model_turn_inner(
         }
     }
 
-    // If the model burned the budget on tools only, still try close-loop / hot-path nudges.
+    // After tool budget: try host-local mechanical once more, then close-loop / hot-path nudges.
+    if let Some(action) = provider::host_local_mechanical_action(
+        &turn_tools,
+        run_binary_ok_after_write,
+        last_build_args.is_some(),
+        last_run_binary_path.is_some(),
+    ) {
+        let _ = run_host_local_mechanical(
+            control,
+            state,
+            cancel,
+            Some(&mut client),
+            &action,
+            &mut turn_tools,
+            &mut saw_workspace_write,
+            &mut run_binary_ok_after_write,
+            &mut last_build_args,
+            &mut last_run_binary_path,
+            &mut messages,
+            &mut stats,
+        )
+        .await?;
+    }
+
     while final_text.is_empty() && close_loop_nudges < 2 && !cancel.load(Ordering::SeqCst) {
         let nudge = if !hot_path_fired {
             provider::hot_path_after_live_proof(&turn_tools).or_else(|| {
@@ -507,10 +658,26 @@ async fn model_turn_inner(
             if cancel.load(Ordering::SeqCst) {
                 break;
             }
-            tracing::info!(extra, "model chat completions (close-loop)");
+            let use_fast =
+                provider::mechanical_phase(&turn_tools) && cfg.uses_distinct_fast_model();
+            let active_cfg = if use_fast {
+                cfg.with_mechanical_model()
+            } else {
+                cfg.clone()
+            };
+            tracing::info!(
+                extra,
+                model = %active_cfg.model,
+                fast = use_fast,
+                "model chat completions (close-loop)"
+            );
             stats.model_rounds = stats.model_rounds.saturating_add(1);
+            if use_fast {
+                stats.fast_model_rounds = stats.fast_model_rounds.saturating_add(1);
+            }
             stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
-            let outcome = provider::chat_completions(cfg, &messages, &openai_tools).await?;
+            let outcome =
+                provider::chat_completions(&active_cfg, &messages, &openai_tools).await?;
             let tool_calls = provider::extract_tool_calls(&outcome.message);
             if tool_calls.is_empty() {
                 final_text = outcome
@@ -534,6 +701,7 @@ async fn model_turn_inner(
                         inspect.last_launch_binary = Some(bin.to_string());
                     }
                 }
+                let args_for_note = args.clone();
                 let (call_id, name, result, board_ok, board_err, args_summary, skipped) =
                     execute_one_tool(
                         control,
@@ -553,27 +721,31 @@ async fn model_turn_inner(
                 turn_tools.push(name.clone());
                 note_tool_result(
                     &name,
+                    &args_for_note,
                     &result,
                     &mut saw_workspace_write,
                     &mut run_binary_ok_after_write,
                     &mut inspect,
+                    &mut last_build_args,
+                    &mut last_run_binary_path,
                 );
-                if provider::is_host_local_tool(&name) {
-                    emit_host_op(
-                        &name,
-                        &args_summary,
-                        board_ok,
-                        board_err.as_deref(),
-                        0,
-                    )
-                    .await;
-                }
-                stats.ops = stats.ops.saturating_add(1);
+                update_debugger_from_tool(state, &name, &args_for_note, &result).await;
+                emit_host_op(
+                    &name,
+                    &args_summary,
+                    board_ok,
+                    board_err.as_deref(),
+                    0,
+                )
+                .await;
                 {
                     let mut st = state.lock().await;
+                    st.push_board_op(&name, board_ok, 0);
                     st.ops_started = st.ops_started.saturating_add(1);
                 }
-                let content = provider::truncate_tool_content(&result, 8_000);
+                stats.ops = stats.ops.saturating_add(1);
+                let trunc = provider::TOOL_RESULT_MAX_CHARS_MECHANICAL;
+                let content = provider::truncate_tool_content(&result, trunc);
                 let id = if call_id.is_empty() {
                     format!("call_{}", stats.ops)
                 } else {
@@ -581,13 +753,42 @@ async fn model_turn_inner(
                 };
                 messages.push(ChatMsg::tool_result(id, content));
             }
+            if let Some(action) = provider::host_local_mechanical_action(
+                &turn_tools,
+                run_binary_ok_after_write,
+                last_build_args.is_some(),
+                last_run_binary_path.is_some(),
+            ) {
+                let _ = run_host_local_mechanical(
+                    control,
+                    state,
+                    cancel,
+                    Some(&mut client),
+                    &action,
+                    &mut turn_tools,
+                    &mut saw_workspace_write,
+                    &mut run_binary_ok_after_write,
+                    &mut last_build_args,
+                    &mut last_run_binary_path,
+                    &mut messages,
+                    &mut stats,
+                )
+                .await?;
+            }
         }
     }
 
     if final_text.is_empty() {
         // Cap reached with only tool rounds — one last completion without tools for a summary.
         if !cancel.load(Ordering::SeqCst) {
-            let outcome = provider::chat_completions(cfg, &messages, &[]).await;
+            let summary_cfg = if provider::mechanical_phase(&turn_tools)
+                && cfg.uses_distinct_fast_model()
+            {
+                cfg.with_mechanical_model()
+            } else {
+                cfg.clone()
+            };
+            let outcome = provider::chat_completions(&summary_cfg, &messages, &[]).await;
             if let Ok(o) = outcome {
                 final_text = o
                     .message
@@ -600,16 +801,23 @@ async fn model_turn_inner(
             return Err(anyhow!("cancelled"));
         }
     }
-    if close_loop_nudges > 0 || stats.hot_path_nudges > 0 {
+    if close_loop_nudges > 0
+        || stats.hot_path_nudges > 0
+        || stats.host_local_mechanical_ops > 0
+        || stats.fast_model_rounds > 0
+    {
         tracing::info!(
             tools = turn_tools.len(),
             nudges = close_loop_nudges,
             hot_path = stats.hot_path_nudges,
+            host_local = stats.host_local_mechanical_ops,
+            fast_rounds = stats.fast_model_rounds,
+            pack_chars = stats.context_pack_chars,
             skipped_inspect = stats.skipped_redundant_inspects,
             model_rounds = stats.model_rounds,
             gap_cleared =
                 provider::close_loop_gap(&turn_tools, run_binary_ok_after_write).is_none(),
-            "close-loop / hot-path finished"
+            "close-loop / hot-path / P2 routing finished"
         );
     }
 
@@ -636,6 +844,201 @@ async fn model_turn_inner(
     }
 
     Ok(stats)
+}
+
+async fn update_debugger_from_tool(
+    state: &Arc<Mutex<HostState>>,
+    name: &str,
+    args: &Value,
+    result: &Value,
+) {
+    let skipped = result.get("skipped").and_then(|x| x.as_bool()) == Some(true);
+    if skipped {
+        return;
+    }
+    let mut st = state.lock().await;
+    match name {
+        "launch" | "attach" => {
+            let err = result.get("error").is_some();
+            if !err {
+                st.debugger.attached = true;
+                if let Some(pid) = result
+                    .get("pid")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| result.get("pid").and_then(|v| v.as_i64()).map(|i| i as u64))
+                {
+                    st.debugger.pid = Some(pid);
+                }
+                if let Some(bin) = args
+                    .get("binary")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| result.get("binary").and_then(|v| v.as_str()))
+                {
+                    st.debugger.binary = Some(bin.to_string());
+                }
+                st.debugger.stop = result
+                    .get("stop_reason")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| result.get("status").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .or_else(|| Some("attached".into()));
+            }
+        }
+        "stop" | "continue" | "step" | "step_over" | "get_regs" => {
+            if st.debugger.attached {
+                if let Some(pid) = result.get("pid").and_then(|v| v.as_u64()) {
+                    st.debugger.pid = Some(pid);
+                }
+                if let Some(stop) = result
+                    .get("stop_reason")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| result.get("status").and_then(|v| v.as_str()))
+                {
+                    st.debugger.stop = Some(stop.to_string());
+                }
+            }
+        }
+        "reset" | "detach" => {
+            st.debugger = crate::DebuggerBrief::default();
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn host_local_exec_one(
+    control: &str,
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    client: Option<&mut McpClient>,
+    name: &str,
+    args: Value,
+    turn_tools: &mut Vec<String>,
+    saw_ww: &mut bool,
+    rb_ok: &mut Option<bool>,
+    last_build: &mut Option<Value>,
+    last_bin: &mut Option<String>,
+    stats: &mut TurnStats,
+) -> Result<bool> {
+    let inspect = InspectFreshness {
+        live: true,
+        last_launch_binary: None,
+        inspect_done: true,
+    };
+    let (call_id, name, result, board_ok, board_err, args_summary, _skipped) = execute_one_tool(
+        control,
+        state,
+        cancel,
+        client,
+        format!("host_local_{}", stats.ops + 1),
+        name.to_string(),
+        args.clone(),
+        &inspect,
+    )
+    .await?;
+    turn_tools.push(name.clone());
+    if name == "workspace_write" {
+        *saw_ww = true;
+        *rb_ok = None;
+    } else if name == "exec_build" {
+        let ok = result.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+        if ok {
+            *last_build = Some(args.clone());
+            if let Some(out) = args.get("output").and_then(|v| v.as_str()) {
+                *last_bin = Some(out.to_string());
+            }
+        }
+    } else if name == "run_binary" {
+        if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+            *last_bin = Some(path.to_string());
+        }
+        if *saw_ww {
+            *rb_ok = Some(result.get("ok").and_then(|x| x.as_bool()).unwrap_or(false));
+        }
+    }
+    update_debugger_from_tool(state, &name, &args, &result).await;
+    emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), 0).await;
+    {
+        let mut st = state.lock().await;
+        st.push_board_op(&name, board_ok, 0);
+        st.ops_started = st.ops_started.saturating_add(1);
+        if let Some(ref b) = *last_build {
+            st.last_build_args = Some(b.clone());
+        }
+        if let Some(ref p) = *last_bin {
+            st.last_run_binary_path = Some(p.clone());
+        }
+    }
+    stats.ops = stats.ops.saturating_add(1);
+    stats.host_local_mechanical_ops = stats.host_local_mechanical_ops.saturating_add(1);
+    // Do not inject tool_result into the LLM transcript (no matching assistant
+    // tool_calls). Board + turn_tools already record the mechanical step.
+    let _ = (call_id, result);
+    Ok(board_ok)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_host_local_mechanical(
+    control: &str,
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    mut client: Option<&mut McpClient>,
+    action: &provider::HostLocalAction,
+    turn_tools: &mut Vec<String>,
+    saw_ww: &mut bool,
+    rb_ok: &mut Option<bool>,
+    last_build: &mut Option<Value>,
+    last_bin: &mut Option<String>,
+    messages: &mut Vec<ChatMsg>,
+    stats: &mut TurnStats,
+) -> Result<u32> {
+    let mut did = 0u32;
+
+    match action {
+        provider::HostLocalAction::RebuildVerifyProject => {
+            if let Some(build_args) = last_build.clone() {
+                let ok = host_local_exec_one(control, state, cancel, client.as_deref_mut(), "exec_build", build_args, turn_tools, saw_ww, rb_ok, last_build, last_bin, stats)
+                .await?;
+                did += 1;
+                if ok {
+                    if let Some(path) = last_bin.clone() {
+                        let _ = host_local_exec_one(control, state, cancel, client.as_deref_mut(), "run_binary", json!({ "path": path }), turn_tools, saw_ww, rb_ok, last_build, last_bin, stats)
+                        .await?;
+                        did += 1;
+                    }
+                }
+            }
+            if *rb_ok == Some(true) && !turn_tools.iter().any(|t| t == "project") {
+                let _ = host_local_exec_one(control, state, cancel, client.as_deref_mut(), "project", json!({}), turn_tools, saw_ww, rb_ok, last_build, last_bin, stats)
+                .await?;
+                did += 1;
+            }
+        }
+        provider::HostLocalAction::VerifyProject => {
+            if let Some(path) = last_bin.clone() {
+                let _ = host_local_exec_one(control, state, cancel, client.as_deref_mut(), "run_binary", json!({ "path": path }), turn_tools, saw_ww, rb_ok, last_build, last_bin, stats)
+                .await?;
+                did += 1;
+            }
+            if *rb_ok == Some(true) && !turn_tools.iter().any(|t| t == "project") {
+                let _ = host_local_exec_one(control, state, cancel, client.as_deref_mut(), "project", json!({}), turn_tools, saw_ww, rb_ok, last_build, last_bin, stats)
+                .await?;
+                did += 1;
+            }
+        }
+        provider::HostLocalAction::ProjectOnly => {
+            let _ = host_local_exec_one(control, state, cancel, client.as_deref_mut(), "project", json!({}), turn_tools, saw_ww, rb_ok, last_build, last_bin, stats)
+            .await?;
+            did += 1;
+        }
+    }
+    if did > 0 {
+        messages.push(ChatMsg::user(format!(
+            "Host-local policy ran {did} mechanical step(s) (rebuild/golden/project) without an LLM round. \
+             Do not repeat them unless golden failed. Prefer a short final reply."
+        )));
+    }
+    Ok(did)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -908,6 +1311,9 @@ async fn finish_turn(
             st.last_tool_loop_iterations = stats.tool_loop_iterations;
             st.skipped_redundant_inspects = stats.skipped_redundant_inspects;
             st.hot_path_nudges = stats.hot_path_nudges;
+            st.fast_model_rounds = stats.fast_model_rounds;
+            st.host_local_mechanical_ops = stats.host_local_mechanical_ops;
+            st.last_context_pack_chars = stats.context_pack_chars;
             st.status = HostStatus::Idle;
             st.last_error = None;
             if kind == "stub" {
@@ -927,6 +1333,9 @@ async fn finish_turn(
                 ops = stats.ops,
                 model_rounds = stats.model_rounds,
                 hot_path = stats.hot_path_nudges,
+                fast_rounds = stats.fast_model_rounds,
+                host_local = stats.host_local_mechanical_ops,
+                pack_chars = stats.context_pack_chars,
                 skipped_inspect = stats.skipped_redundant_inspects,
                 kind,
                 "turn complete"

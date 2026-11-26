@@ -1,7 +1,7 @@
-# Wall-clock advantage (P0 + P1)
+# Wall-clock advantage (P0–P2)
 
 **Date:** 2026-11-26 (Europe/Bucharest)  
-**Host model:** xAI grok-4
+**Host model:** xAI grok-4 (strong) + grok-4-fast-non-reasoning (mechanical)
 
 ## P0 — Fair Arm B
 
@@ -24,12 +24,27 @@ Host (`turn.rs` / `provider.rs`):
 
 `e6_plus_met` remains required (debugger / live path / `project` / golden ×2).
 
-## Latest suite (`advantage-suite-wall-p0-p1`)
+## P2 — Smaller context, faster routing
 
-| Exp | A time_to_golden | B (fair) | advantage_ratio B/A | wall_claim_ok |
-|-----|------------------|----------|---------------------|---------------|
-| E6 | 42.4 s | 15.8 s | 0.37 | yes (B fair; A not faster yet) |
-| E7 | 90.3 s | 10.4 s | 0.12 | yes (B fair; A not faster yet) |
-| E8 | 47.8 s | 14.5 s | 0.30 | yes (B fair; A not faster yet) |
+- **Context pack MVP** (~2–4k tokens / `CONTEXT_PACK_MAX_CHARS=12000`): shallow
+  tree, TASK.md excerpt, debugger attach/pid/stop, recent board ops. Never drops
+  project id, toolchain, or debugger. Status: `last_context_pack_chars`.
+- **Fast model routing:** after first `write_memory` (live proof), remaining LLM
+  rounds use `PETARD_MODEL_FAST` (default `grok-4-fast-non-reasoning` on xAI).
+  Strong `PETARD_MODEL` (default `grok-4`) stays on diagnose + first live proof.
+  Status: `fast_model_rounds`, `fast_model`.
+- **Host-local mechanical policy:** after live proof + `workspace_write`, host may
+  re-run last `exec_build` / `run_binary` and/or call `project` without an LLM
+  round. Status: `host_local_mechanical_ops`.
+- Tighter tool-result truncation in the mechanical phase.
 
-`e6_plus_met` = true. Next: P2 context pack / fast tool-loop routing to invert ratios.
+## Latest suite (`advantage-suite-wall-p2`)
+
+| Exp | A time_to_golden | B (fair) | advantage_ratio B/A | P2 signals (A) | wall_claim_ok |
+|-----|------------------|----------|---------------------|----------------|---------------|
+| E6 | 30.7 s | 12.7 s | 0.42 | pack=949 chars; no wm (fast/host-local idle) | yes (B fair; A not faster yet) |
+| E7 | 52.4 s | 10.1 s | 0.19 | pack=1133; fast_rounds=3; host_local=1 | yes (B fair; A not faster yet) |
+| E8 | 76.8 s | 13.5 s | 0.18 | pack=1140 chars; no wm | yes (B fair; A not faster yet) |
+
+`e6_plus_met` = true; `fair_arm_b_met` = true. E6/E7 wall improved vs P0/P1 suite;
+E8 variance still high. Next: P3 rebuild cache / speculative golden overlap.
