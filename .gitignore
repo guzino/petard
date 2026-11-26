@@ -1,0 +1,44 @@
+# Build
+/target/
+**/target/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.pdb
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local build noise
+build.log
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Workspace / review runtime output (keep placeholders)
+workspace/*
+!workspace/.gitkeep
+review/*
+!review/.gitkeep
+!review/README.md
+# Ignore projected snapshots if someone force-adds review/
+review/workspace_snapshot/
+review/workspace_snapshot.prev/
+review/ir.json
+review/STATUS.md
+review/DIFF.patch
+
+# Secrets / env
+.env
+.env.*
+!.env.example

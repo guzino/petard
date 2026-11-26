@@ -1,0 +1,381 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Minimal MCP (JSON-RPC 2.0) server over TCP or stdio.
+
+use crate::debug::DebugSession;
+use crate::project::Projector;
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+const SERVER_NAME: &str = "petard-control";
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub struct AppState {
+    pub session: DebugSession,
+    pub projector: Projector,
+}
+
+impl AppState {
+    pub fn new(workspace: PathBuf, review: PathBuf) -> Self {
+        Self {
+            session: DebugSession::new(),
+            projector: Projector::new(workspace, review),
+        }
+    }
+}
+
+pub fn tool_schemas() -> Value {
+    json!([
+        {
+            "name": "launch",
+            "description": "Launch a binary under ptrace. Returns pid and initial memory maps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "binary": { "type": "string", "description": "Path to executable inside the sandbox" },
+                    "args": { "type": "array", "items": { "type": "string" }, "default": [] },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} }
+                },
+                "required": ["binary"]
+            }
+        },
+        {
+            "name": "attach",
+            "description": "Attach to an existing pid with ptrace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "pid": { "type": "integer" } },
+                "required": ["pid"]
+            }
+        },
+        {
+            "name": "stop",
+            "description": "Stop the target (SIGSTOP). Clears the session if the target is already gone.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "detach",
+            "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "reset",
+            "description": "SIGKILL the target if alive and clear the session. Use after a wedged/dead target.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "continue",
+            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "step",
+            "description": "Single-step one instruction.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "step_over",
+            "description": "Phase 0 naive step-over (currently single-step).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "read_memory",
+            "description": "Read target memory. Returns data_hex.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": "integer", "description": "Start address (integer)" },
+                    "len": { "type": "integer", "description": "Byte length" }
+                },
+                "required": ["addr", "len"]
+            }
+        },
+        {
+            "name": "write_memory",
+            "description": "Write target memory from hex-encoded bytes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": "integer" },
+                    "data": { "type": "string", "description": "Hex-encoded bytes" }
+                },
+                "required": ["addr", "data"]
+            }
+        },
+        {
+            "name": "get_regs",
+            "description": "Get general-purpose registers (x86_64).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "set_regs",
+            "description": "Set registers from a partial or full regs object.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "regs": { "type": "object" }
+                },
+                "required": ["regs"]
+            }
+        },
+        {
+            "name": "set_breakpoint",
+            "description": "Plant a software breakpoint (int3) at addr.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": "integer" }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
+            "name": "remove_breakpoint",
+            "description": "Remove a software breakpoint by id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "integer" } },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "maps",
+            "description": "Return /proc/pid/maps entries.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "snapshot_ir",
+            "description": "Return the current naive IR graph JSON.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "project",
+            "description": "Naive projection: dump IR + workspace snapshot into review/.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }
+    ])
+}
+
+pub async fn serve_tcp(bind: &str, state: Arc<Mutex<AppState>>) -> Result<()> {
+    let listener = TcpListener::bind(bind).await.context("bind MCP TCP")?;
+    tracing::info!(%bind, "petard MCP listening (newline-delimited JSON-RPC)");
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        tracing::info!(%peer, "MCP client connected");
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Err(e) = handle_stream(stream, state).await {
+                tracing::warn!("client session ended: {e:#}");
+            }
+        });
+    }
+}
+
+pub async fn serve_stdio(state: Arc<Mutex<AppState>>) -> Result<()> {
+    use tokio::io::stdin;
+    let stdin = BufReader::new(stdin());
+    let stdout = tokio::io::stdout();
+    handle_rw(stdin, stdout, state).await
+}
+
+async fn handle_stream(stream: TcpStream, state: Arc<Mutex<AppState>>) -> Result<()> {
+    let (reader, writer) = stream.into_split();
+    handle_rw(BufReader::new(reader), writer, state).await
+}
+
+async fn handle_rw<R, W>(mut reader: BufReader<R>, mut writer: W, state: Arc<Mutex<AppState>>) -> Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                });
+                write_msg(&mut writer, &err).await?;
+                continue;
+            }
+        };
+        // Notifications have no id response required for some methods; still reply for simplicity when id present.
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or(json!({}));
+
+        if method == "notifications/initialized" || method == "initialized" {
+            continue;
+        }
+
+        let result = dispatch(method, params, &state).await;
+        if id.is_none() {
+            continue;
+        }
+        let resp = match result {
+            Ok(value) => json!({ "jsonrpc": "2.0", "id": id, "result": value }),
+            Err(err) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": format!("{err:#}") }
+            }),
+        };
+        write_msg(&mut writer, &resp).await?;
+    }
+    Ok(())
+}
+
+async fn write_msg<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, msg: &Value) -> Result<()> {
+    let mut s = serde_json::to_string(msg)?;
+    s.push('\n');
+    writer.write_all(s.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn dispatch(method: &str, params: Value, state: &Arc<Mutex<AppState>>) -> Result<Value> {
+    match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION }
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_schemas() })),
+        "tools/call" => {
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("tools/call missing name"))?;
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let value = call_tool(name, args, state).await?;
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value)? }],
+                "structuredContent": value,
+                "isError": false
+            }))
+        }
+        other => Err(anyhow::anyhow!("method not found: {other}")),
+    }
+}
+
+async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Result<Value> {
+    // ptrace is sync and must not hold tokio runtime across long waits without spawn_blocking.
+    let state = Arc::clone(state);
+    let name = name.to_string();
+    tokio::task::spawn_blocking(move || {
+        let mut app = state.blocking_lock();
+        match name.as_str() {
+            "launch" => {
+                let binary = args
+                    .get("binary")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("binary required"))?;
+                let arg_list: Vec<String> = args
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let env_map: HashMap<String, String> = args
+                    .get("env")
+                    .and_then(|v| v.as_object())
+                    .map(|o| {
+                        o.iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                app.session.launch(binary, &arg_list, &env_map)
+            }
+            "attach" => {
+                let pid = args
+                    .get("pid")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| anyhow::anyhow!("pid required"))? as i32;
+                app.session.attach(pid)
+            }
+            "stop" => app.session.stop(),
+            "detach" => app.session.detach(),
+            "reset" => app.session.reset(),
+            "continue" => app.session.cont(),
+            "step" => app.session.step(),
+            "step_over" => app.session.step_over(),
+            "read_memory" => {
+                let addr = args
+                    .get("addr")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| anyhow::anyhow!("addr required"))?;
+                let len = args
+                    .get("len")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| anyhow::anyhow!("len required"))? as usize;
+                app.session.read_memory(addr, len)
+            }
+            "write_memory" => {
+                let addr = args
+                    .get("addr")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| anyhow::anyhow!("addr required"))?;
+                let data = args
+                    .get("data")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("data required"))?;
+                app.session.write_memory(addr, data)
+            }
+            "get_regs" => app.session.get_regs(),
+            "set_regs" => {
+                let regs = args
+                    .get("regs")
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("regs required"))?;
+                app.session.set_regs(&regs)
+            }
+            "set_breakpoint" => {
+                let addr = args
+                    .get("addr")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| anyhow::anyhow!("addr required"))?;
+                app.session.set_breakpoint(addr)
+            }
+            "remove_breakpoint" => {
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| anyhow::anyhow!("id required"))?;
+                app.session.remove_breakpoint(id)
+            }
+            "maps" => {
+                let maps = app.session.maps()?;
+                Ok(json!({ "maps": maps }))
+            }
+            "snapshot_ir" => Ok(app.session.snapshot_ir()),
+            "project" => app.projector.project(&app.session.ir),
+            other => Err(anyhow::anyhow!("unknown tool: {other}")),
+        }
+    })
+    .await?
+}
