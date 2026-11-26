@@ -4,11 +4,12 @@
 //! Host turn runners: offline stub sequence and live model tool loop (H2).
 
 use crate::provider::{self, ChatMsg, ModelConfig};
+use crate::workspace_fs;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
@@ -181,7 +182,8 @@ async fn model_turn_inner(
     }
 
     let (mut client, tools_raw) = mcp_handshake(control, cancel).await?;
-    let openai_tools = provider::mcp_tools_to_openai(&tools_raw);
+    let mut openai_tools = provider::mcp_tools_to_openai(&tools_raw);
+    openai_tools.extend(provider::workspace_tool_schemas());
 
     let (workspace_path, project_name, history) = {
         let st = state.lock().await;
@@ -251,10 +253,50 @@ async fn model_turn_inner(
                 return Err(anyhow!("cancelled"));
             }
             tracing::info!(tool = %name, "model tool call");
-            let result = match client.tool(&name, args).await {
-                Ok(v) => v,
-                Err(e) => json!({ "error": e.to_string() }),
-            };
+            let t0 = std::time::Instant::now();
+            let (result, board_ok, board_err, args_summary) =
+                if provider::is_workspace_tool(&name) {
+                    let summary = workspace_args_summary(&name, &args);
+                    match run_workspace_tool(state, &name, &args).await {
+                        Ok(v) => {
+                            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+                            (v, ok, None, summary)
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            (
+                                json!({ "ok": false, "error": msg.clone() }),
+                                false,
+                                Some(msg),
+                                summary,
+                            )
+                        }
+                    }
+                } else {
+                    let summary = args
+                        .as_object()
+                        .map(|o| {
+                            o.keys()
+                                .take(4)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "-".into());
+                    match client.tool(&name, args).await {
+                        Ok(v) => (v, true, None, summary),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            (json!({ "error": msg.clone() }), false, Some(msg), summary)
+                        }
+                    }
+                };
+            let duration_ms = t0.elapsed().as_millis() as u64;
+            if provider::is_workspace_tool(&name) {
+                emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), duration_ms)
+                    .await;
+            }
             ops += 1;
             {
                 let mut st = state.lock().await;
@@ -315,6 +357,122 @@ async fn model_turn_inner(
     }
 
     Ok(ops)
+}
+
+fn workspace_args_summary(name: &str, args: &Value) -> String {
+    let path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or(".");
+    match name {
+        "workspace_write" => {
+            let n = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(|s| s.len())
+                .unwrap_or(0);
+            format!("path={path}, bytes={n}")
+        }
+        _ => format!("path={path}"),
+    }
+}
+
+async fn run_workspace_tool(
+    state: &Arc<Mutex<HostState>>,
+    name: &str,
+    args: &Value,
+) -> Result<Value> {
+    let st = state.lock().await;
+    let root = workspace_fs::require_project_root(st.project.as_ref())?;
+    match name {
+        "workspace_list" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or(".");
+            workspace_fs::list_dir(&root, path)
+        }
+        "workspace_read" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("path required"))?;
+            workspace_fs::read_file(&root, path)
+        }
+        "workspace_write" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("path required"))?;
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("content required"))?;
+            workspace_fs::write_file(&root, path, content)
+        }
+        other => Err(anyhow!("not a workspace tool: {other}")),
+    }
+}
+
+async fn emit_host_op(
+    tool: &str,
+    args_summary: &str,
+    ok: bool,
+    error: Option<&str>,
+    duration_ms: u64,
+) {
+    let surface = std::env::var("PETARD_SURFACE_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:7410".to_string());
+    let url = format!(
+        "{}/events/host_op",
+        surface.trim_end_matches('/')
+    );
+    let body = json!({
+        "tool": tool,
+        "args_summary": args_summary,
+        "ok": ok,
+        "error": error,
+        "duration_ms": duration_ms,
+    });
+    if let Err(e) = post_json_loopback(&url, &body).await {
+        tracing::warn!(%tool, "failed to emit host_op to board: {e:#}");
+    }
+}
+
+async fn post_json_loopback(url: &str, body: &Value) -> Result<()> {
+    let payload = serde_json::to_vec(body)?;
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("PETARD_SURFACE_URL must be http://…"))?;
+    let (addr, path) = match rest.split_once('/') {
+        Some((a, p)) => (a.to_string(), format!("/{p}")),
+        None => (rest.to_string(), "/".into()),
+    };
+    let mut stream = TcpStream::connect(&addr)
+        .await
+        .map_err(|e| anyhow!("connect {addr}: {e}"))?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).await?;
+    stream.write_all(&payload).await?;
+    stream.flush().await?;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > 8192 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 async fn finish_turn(

@@ -47,6 +47,7 @@ python examples/smoke_i2_mount.py
 python examples/smoke_h2_provider.py
 python examples/smoke_petard_mcp_drive.py
 python examples/smoke_workspace_fs.py
+python examples/smoke_model_workspace_tools.py
 python examples/smoke_live_surface.py
 python examples/smoke_l1_surface.py
 python examples/smoke_l2_surface.py
