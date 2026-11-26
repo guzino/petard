@@ -141,6 +141,14 @@ def score_arm(exp: str, evidence: dict[str, Any], *, petard: bool) -> dict[str, 
     ) > 0
     # Live proof then durable promote: strict first-index order, or wm later followed by ww.
     live_then_promote = bool(wm_before) or bool(wm_then)
+    agent_kind = evidence.get("agent_kind")
+    model = evidence.get("model")
+    provider = evidence.get("provider")
+    fair_arm_b = bool(evidence.get("fair_arm_b"))
+    if not petard and agent_kind in ("cursor_file", "file_agent", "cursor"):
+        fair_arm_b = True
+    model_turns = evidence.get("model_turns")
+    tool_loop_iterations = evidence.get("tool_loop_iterations")
 
     advantage = False
     if petard:
@@ -182,6 +190,12 @@ def score_arm(exp: str, evidence: dict[str, Any], *, petard: bool) -> dict[str, 
         "project_called": project_called,
         "rebuilds": rebuilds,
         "tool_counts": counts,
+        "agent_kind": agent_kind,
+        "model": model,
+        "provider": provider,
+        "fair_arm_b": fair_arm_b if not petard else False,
+        "model_turns": model_turns,
+        "tool_loop_iterations": tool_loop_iterations,
         "advantage_met": advantage,
         "passed_runner": bool(
             evidence.get("passed")
@@ -211,6 +225,9 @@ def _pair_advantage_ratio(out: dict[str, Any]) -> None:
         if wb is None:
             wb = b.get("wall_seconds")
         invasive = bool(a.get("write_memory")) or exp in INVASIVE_RATIO_EXPS
+        fair_b = bool(b.get("fair_arm_b")) and bool(b.get("agent_kind")) and bool(
+            b.get("model")
+        )
         if (
             a.get("petard")
             and invasive
@@ -223,9 +240,41 @@ def _pair_advantage_ratio(out: dict[str, Any]) -> None:
                 "arm_a_seconds": wa,
                 "arm_b_seconds": wb,
                 "invasive_a": bool(a.get("write_memory")),
-                "note": "B/A time_to_golden (or wall); >1 means A faster",
+                "fair_arm_b": fair_b,
+                "arm_b_agent_kind": b.get("agent_kind"),
+                "arm_b_model": b.get("model"),
+                "wall_claim_ok": fair_b,
+                "note": (
+                    "B/A time_to_golden (or wall); >1 means A faster; "
+                    "wall_claim_ok only when Arm B is fair file agent"
+                ),
             }
     out["advantage_ratios"] = ratios
+
+
+def _fair_arm_b_gate(out: dict[str, Any]) -> None:
+    """P0: E6–E8 Arm B must document agent_kind + model (real file agent)."""
+    flags: dict[str, Any] = {}
+    ok_all = True
+    any_b = False
+    for exp in ("E6", "E7", "E8"):
+        key = f"{exp}_B"
+        b = out["arms"].get(key)
+        if not b or b.get("error"):
+            continue
+        any_b = True
+        fair = bool(b.get("fair_arm_b")) and bool(b.get("agent_kind")) and bool(
+            b.get("model")
+        )
+        flags[exp] = {
+            "fair_arm_b": fair,
+            "agent_kind": b.get("agent_kind"),
+            "model": b.get("model"),
+            "provider": b.get("provider"),
+        }
+        ok_all = ok_all and fair
+    out["fair_arm_b"] = flags
+    out["fair_arm_b_met"] = bool(any_b) and ok_all
 
 
 def score_paths(mapping: dict[str, Path]) -> dict[str, Any]:
@@ -250,6 +299,7 @@ def score_paths(mapping: dict[str, Path]) -> dict[str, Any]:
         out["arms"][key] = scored
 
     _pair_advantage_ratio(out)
+    _fair_arm_b_gate(out)
 
     # Thesis (legacy): E1 Arm A advantage, and E5 when present.
     e1 = out["arms"].get("E1_A") or {}
@@ -261,6 +311,7 @@ def score_paths(mapping: dict[str, Path]) -> dict[str, Any]:
         )
 
     # E6+ expansion: all present E6/E7/E8 Arm A advantage_met.
+    # Quality gates stay independent of fair Arm B wall claims (P0 is separate).
     e6p = []
     for exp in ("E6", "E7", "E8"):
         key = f"{exp}_A"

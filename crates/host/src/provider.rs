@@ -428,6 +428,14 @@ pub fn system_prompt(
          - Live proof before promote: when the bug is a wrong live value or intentional \
          trap (for example int3 with a bad constant), call write_memory and verify under \
          the debugger BEFORE any workspace_write of the durable fix. Do not promote-first.\n\
+         - Hot path after live proof: once write_memory proves golden under the debugger, \
+         in ONE assistant turn call workspace_write (promote), exec_build/run_binary verify \
+         if needed, and project together (multiple tool calls). Do not spend extra diagnose turns.\n\
+         - Skip redundant inspect: if attach/pid/stop state and the last inspect payload \
+         are already fresh in this turn's context, do not re-launch or re-inspect unless \
+         golden fails or you mutated live state.\n\
+         - Prefer multiple independent tool calls in one turn when safe \
+         (for example workspace_read of TASK.md and sources together; get_regs with maps).\n\
          - After write_memory, you MUST still workspace_write the durable source fix \
          and call project before ending the turn.\n\
          - When promoting, remove temporary debug traps (for example intentional int3) \
@@ -478,6 +486,49 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "evaluate"
             | "runtime_info"
     )
+}
+
+/// Read-only tools safe to run concurrently in one model turn.
+pub fn is_parallel_safe_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "workspace_list"
+            | "workspace_read"
+            | "get_regs"
+            | "maps"
+            | "read_memory"
+            | "breakpoint_limits"
+            | "runtime_info"
+            | "snapshot_ir"
+            | "list_processes"
+            | "list_threads"
+            | "list_snapshots"
+    )
+}
+
+/// Inspect tools whose payload can be treated as fresh after one successful call.
+pub fn is_inspect_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "launch" | "attach" | "get_regs" | "maps" | "read_memory" | "runtime_info"
+    )
+}
+
+/// After live write_memory, push promote+project in one multi-tool continue.
+pub fn hot_path_after_live_proof(tools: &[String]) -> Option<&'static str> {
+    let has_wm = tools.iter().any(|t| t == "write_memory");
+    let has_ww = tools.iter().any(|t| t == "workspace_write");
+    let has_project = tools.iter().any(|t| t == "project");
+    if has_wm && (!has_ww || !has_project) {
+        Some(
+            "Host hot-path: live write_memory proof landed. In THIS response call \
+             workspace_write (promote; drop temporary traps like int3), exec_build and \
+             run_binary verify if needed, and project — as multiple tool calls in one turn. \
+             Do not diagnose further. Do not stop.",
+        )
+    } else {
+        None
+    }
 }
 
 /// If the turn used live tools without closing the human-review loop, return a
@@ -620,7 +671,10 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{close_loop_gap, pack_workspace_outline, system_prompt};
+    use super::{
+        close_loop_gap, hot_path_after_live_proof, is_parallel_safe_tool,
+        pack_workspace_outline, system_prompt,
+    };
 
     #[test]
     fn system_prompt_playbook_covers_identity_and_loop() {
@@ -690,6 +744,37 @@ mod tests {
     fn system_prompt_requires_live_proof_before_promote() {
         let p = system_prompt(None, None, None);
         assert!(p.contains("Live proof before promote"));
+        assert!(p.contains("Hot path after live proof"));
+        assert!(p.contains("Skip redundant inspect"));
+        assert!(p.contains("multiple independent tool calls"));
+    }
+
+    #[test]
+    fn hot_path_after_write_memory_before_promote() {
+        let tools = vec!["launch".into(), "write_memory".into(), "continue".into()];
+        let n = hot_path_after_live_proof(&tools).expect("hot path");
+        assert!(n.contains("workspace_write"));
+        assert!(n.contains("project"));
+        assert!(n.contains("multiple tool calls"));
+    }
+
+    #[test]
+    fn hot_path_clear_when_promoted_and_projected() {
+        let tools = vec![
+            "write_memory".into(),
+            "workspace_write".into(),
+            "project".into(),
+        ];
+        assert!(hot_path_after_live_proof(&tools).is_none());
+    }
+
+    #[test]
+    fn parallel_safe_reads_only() {
+        assert!(is_parallel_safe_tool("workspace_read"));
+        assert!(is_parallel_safe_tool("get_regs"));
+        assert!(!is_parallel_safe_tool("write_memory"));
+        assert!(!is_parallel_safe_tool("workspace_write"));
+        assert!(!is_parallel_safe_tool("launch"));
     }
 
     #[test]
