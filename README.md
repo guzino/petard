@@ -84,15 +84,20 @@ Default is **stub** (no network, CI-safe). For a live OpenAI-compatible chat com
 PETARD_MODEL_PROVIDER=openai
 PETARD_MODEL_API_KEY=sk-...
 # optional: PETARD_MODEL_BASE_URL=https://api.openai.com/v1
-# optional: PETARD_MODEL_NAME=gpt-4o-mini
+# optional: PETARD_MODEL=gpt-4o-mini
 
 # xAI (Grok) — same OpenAI-compatible HTTP path; default base https://api.x.ai/v1
 # PETARD_MODEL_PROVIDER=xai
 # PETARD_MODEL_API_KEY=...
-# PETARD_MODEL_NAME=grok-4-fast-non-reasoning
+# PETARD_MODEL=grok-4-fast-non-reasoning
+
+# OpenRouter — same path; default base https://openrouter.ai/api/v1
+# PETARD_MODEL_PROVIDER=openrouter
+# PETARD_MODEL_API_KEY=...   # or OPENROUTER_API_KEY
+# PETARD_MODEL=anthropic/claude-opus-4.5
 ```
 
-`OPENAI_API_KEY` / `XAI_API_KEY` are also accepted if `PETARD_MODEL_API_KEY` is empty. Never commit `.env` or paste keys into the repo.
+`OPENAI_API_KEY` / `XAI_API_KEY` / `OPENROUTER_API_KEY` are also accepted if `PETARD_MODEL_API_KEY` is empty. `PETARD_MODEL_NAME` is an alias for `PETARD_MODEL`. Never commit `.env` or paste keys into the repo.
 
 3. `docker compose up --build` (Compose substitutes vars from `.env` into the container).
 4. Attach → New project → Agent chat → send a message. Board strips show real tool ops; `/api/host/status` reports `provider=openai` and `provider_ready=true`.
