@@ -39,14 +39,15 @@ html, body {
 .hero {
   height: 100dvh;
   height: 100vh;
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   padding: clamp(1rem, 2.5vw, 1.75rem);
   gap: 0.85rem;
   overflow: hidden;
   animation: rise 0.55s ease-out both;
 }
 .stage {
+  flex: 1 1 auto;
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1.55fr) minmax(16rem, 0.85fr);
@@ -89,6 +90,61 @@ html, body {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+/* Outside fixed .top so Session + host chip are never overflow-clipped (PR #16 B1).
+   Fixed height when visible — does not change during scrub (chrome frozen in replay). */
+.host-chrome {
+  flex: none;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.75rem 1rem;
+  height: 1.85rem;
+  min-height: 1.85rem;
+  max-height: 1.85rem;
+  overflow: hidden;
+  margin: 0;
+  padding: 0 0.1rem;
+}
+.host-chrome[hidden] { display: none !important; }
+.host-back {
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.68rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--teal);
+  text-decoration: none;
+  white-space: nowrap;
+  line-height: 1.85rem;
+}
+.host-back:hover { text-decoration: underline; }
+.host-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: min(28rem, 70vw);
+  line-height: 1.85rem;
+}
+.host-chip .dot {
+  width: 0.48rem;
+  height: 0.48rem;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.host-chip.live { color: var(--teal); }
+.host-chip.live .dot { background: var(--teal); }
+.host-chip.busy { color: var(--amber); }
+.host-chip.busy .dot { background: var(--amber); }
+.host-chip.err { color: var(--danger); }
+.host-chip.err .dot { background: var(--danger); }
 .meta {
   flex: none;
   display: flex;
@@ -650,6 +706,10 @@ html, body {
         <div class="conn" id="conn" aria-live="polite"><span class="spin" aria-hidden="true"></span><span class="label-text">connecting</span></div>
       </div>
     </header>
+    <div class="host-chrome" id="host-chrome" hidden>
+      <a class="host-back" href="/">Session</a>
+      <span class="host-chip" id="board-host-chip"><span class="dot" aria-hidden="true"></span><span class="label">host —</span></span>
+    </div>
     <div class="stage">
       <div class="board-shell" id="board-shell" aria-label="Live operations board">
         <div class="board-controls">
@@ -1337,6 +1397,46 @@ html, body {
     });
     refreshWorking();
   }, 50);
+
+  (function initHostChrome() {
+    const params = new URLSearchParams(location.search);
+    let attached = params.get("host") === "1";
+    try {
+      if (sessionStorage.getItem("petard_host_attached") === "1") attached = true;
+    } catch (_) {}
+    const chrome = document.getElementById("host-chrome");
+    const chip = document.getElementById("board-host-chip");
+    if (!chrome || !chip) return;
+    if (!attached) return;
+    chrome.hidden = false;
+    const label = chip.querySelector(".label");
+    async function paint() {
+      try {
+        const res = await fetch("/api/host/status", { cache: "no-store" });
+        const st = await res.json();
+        const status = (st && st.status) || "error";
+        chip.className = "host-chip";
+        if (status === "running" || status === "starting" || status === "stopping") {
+          chip.classList.add("busy");
+        } else if (status === "error") {
+          chip.classList.add("err");
+        } else if (st && st.turns_completed > 0) {
+          chip.classList.add("live");
+        }
+        if (label) {
+          label.textContent =
+            "host " +
+            status +
+            (st && st.session_id ? " · " + st.session_id : "");
+        }
+      } catch (_) {
+        chip.className = "host-chip err";
+        if (label) label.textContent = "host down";
+      }
+    }
+    paint();
+    setInterval(paint, 1500);
+  })();
 
   function connect() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";

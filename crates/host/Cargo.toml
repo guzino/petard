@@ -1,0 +1,24 @@
+# Copyright 2026 Guzino (https://github.com/guzino)
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "petard-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Petard agent host skeleton: MCP client to control + attach HTTP API"
+
+[[bin]]
+name = "petard-host"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "=4.5.37", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "=1.44.2", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

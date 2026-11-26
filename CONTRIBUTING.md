@@ -18,7 +18,7 @@ python examples/smoke_phase4_runtime.py
 python examples/smoke_live_surface.py
 ```
 
-Live board: http://127.0.0.1:7410/ after compose is up.
+Session shell: http://127.0.0.1:7410/ — board at `/board`. Also run `python examples/smoke_host_shell.py` for I0/H0.
 
 
 ## Commit and PR text

@@ -26,16 +26,20 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 WORKDIR /src
 COPY Cargo.toml ./
 COPY crates/control/Cargo.toml crates/control/Cargo.toml
-# Cache deps with a stub main before copying sources.
-RUN mkdir -p crates/control/src \
+COPY crates/host/Cargo.toml crates/host/Cargo.toml
+# Cache deps with stub mains before copying sources.
+RUN mkdir -p crates/control/src crates/host/src \
     && printf 'fn main() {}\n' > crates/control/src/main.rs \
-    && cargo build --release -p petard-control \
-    && rm -rf crates/control/src
+    && printf 'fn main() {}\n' > crates/host/src/main.rs \
+    && cargo build --release -p petard-control -p petard-host \
+    && rm -rf crates/control/src crates/host/src
 
 COPY crates/control crates/control
-RUN touch crates/control/src/main.rs \
-    && cargo build --release -p petard-control \
-    && cp target/release/petard-control /usr/local/bin/petard-control
+COPY crates/host crates/host
+RUN touch crates/control/src/main.rs crates/host/src/main.rs \
+    && cargo build --release -p petard-control -p petard-host \
+    && cp target/release/petard-control /usr/local/bin/petard-control \
+    && cp target/release/petard-host /usr/local/bin/petard-host
 
 # --- hello target ---
 FROM debian:bookworm-slim AS hello-build
@@ -51,6 +55,7 @@ FROM debian:bookworm-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
+        bash \
         ca-certificates \
         diffutils \
         procps \
@@ -58,19 +63,22 @@ RUN apt-get update \
     && useradd --create-home --uid 1000 --shell /bin/bash petard
 
 COPY --from=build /usr/local/bin/petard-control /usr/local/bin/petard-control
+COPY --from=build /usr/local/bin/petard-host /usr/local/bin/petard-host
 COPY --from=hello-build /build/hello /usr/local/bin/hello
 COPY targets/hello/hello.c /opt/petard/hello.c
-
-RUN mkdir -p /workspace /review \
+COPY scripts/entrypoint.sh /usr/local/bin/petard-entrypoint.sh
+RUN chmod +x /usr/local/bin/petard-entrypoint.sh \
+    && mkdir -p /workspace /review \
     && chown -R petard:petard /workspace /review
 
 USER petard
 WORKDIR /workspace
 EXPOSE 7400 7410
 
-ENV RUST_LOG=petard_control=info
-
+ENV RUST_LOG=petard_control=info,petard_host=info
 ENV PETARD_SANDBOX=docker
+ENV PETARD_HOST_URL=http://127.0.0.1:7420
+ENV PETARD_HOST_BIND=127.0.0.1:7420
+ENV PETARD_CONTROL=127.0.0.1:7400
 
-ENTRYPOINT ["/usr/local/bin/petard-control"]
-CMD ["--transport", "tcp", "--bind", "0.0.0.0:7400", "--surface-bind", "0.0.0.0:7410", "--workspace", "/workspace", "--review", "/review", "--sandbox-backend", "docker"]
+ENTRYPOINT ["/usr/local/bin/petard-entrypoint.sh"]

@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>petard — attach host</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=Sora:wght@400;500;600&family=Fragment+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+:root {
+  --ink: #e8eef4;
+  --muted: #8b9aab;
+  --void: #070b10;
+  --amber: #f0b429;
+  --teal: #3ecfbe;
+  --danger: #ff6b5a;
+  --ok: #8fd460;
+  --line: rgba(230, 237, 245, 0.1);
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  min-height: 100%;
+  color: var(--ink);
+  font-family: "Sora", sans-serif;
+  background:
+    radial-gradient(1100px 700px at 18% -10%, rgba(46, 90, 120, 0.4) 0%, transparent 55%),
+    radial-gradient(900px 560px at 100% 8%, rgba(42, 110, 90, 0.2) 0%, transparent 50%),
+    linear-gradient(168deg, #0a1016 0%, var(--void) 52%, #05080c 100%);
+}
+.shell {
+  min-height: 100dvh;
+  min-height: 100vh;
+  display: grid;
+  grid-template-rows: 1fr auto;
+  padding: clamp(1.25rem, 4vw, 2.75rem);
+  gap: 2rem;
+}
+.hero {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  max-width: 42rem;
+  animation: rise 0.6s ease-out both;
+}
+.brand {
+  font-family: "Syne", sans-serif;
+  font-weight: 800;
+  font-size: clamp(3.2rem, 12vw, 6.5rem);
+  letter-spacing: -0.05em;
+  line-height: 0.9;
+  margin: 0;
+  color: #f4f7fb;
+}
+.lede {
+  margin: 1.1rem 0 0;
+  max-width: 28rem;
+  font-size: clamp(1rem, 2.2vw, 1.2rem);
+  color: var(--muted);
+  font-weight: 400;
+  line-height: 1.45;
+}
+.cta-row {
+  margin-top: 2rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.85rem 1.1rem;
+}
+.btn {
+  font-family: "Sora", sans-serif;
+  font-weight: 600;
+  font-size: 0.95rem;
+  letter-spacing: 0.01em;
+  padding: 0.85rem 1.35rem;
+  border: none;
+  cursor: pointer;
+  background: var(--teal);
+  color: #041512;
+  transition: transform 0.18s ease, filter 0.18s ease, opacity 0.18s ease;
+}
+.btn:hover { filter: brightness(1.06); transform: translateY(-1px); }
+.btn:active { transform: translateY(0); }
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+  filter: none;
+}
+.btn-ghost {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid var(--line);
+}
+.btn-ghost:hover { color: var(--ink); border-color: rgba(230, 237, 245, 0.28); }
+.btn-ghost:disabled:hover { color: var(--muted); border-color: var(--line); }
+.host-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.72rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: 0.45rem 0.7rem;
+  border: 1px solid var(--line);
+}
+.host-chip .dot {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+.host-chip.live .dot { background: var(--teal); box-shadow: 0 0 0 3px rgba(62, 207, 190, 0.18); }
+.host-chip.busy .dot { background: var(--amber); animation: pulse 0.9s ease-in-out infinite; }
+.host-chip.err .dot { background: var(--danger); }
+.host-chip.live { color: var(--teal); }
+.host-chip.busy { color: var(--amber); }
+.host-chip.err { color: var(--danger); }
+.hint {
+  margin-top: 1.25rem;
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.72rem;
+  letter-spacing: 0.03em;
+  color: rgba(230, 237, 245, 0.42);
+  line-height: 1.55;
+  max-width: 32rem;
+  min-height: 2.6rem;
+}
+.hint a { color: var(--teal); text-decoration: none; }
+.hint a:hover { text-decoration: underline; }
+.foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.5rem;
+  align-items: center;
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.65rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: rgba(230, 237, 245, 0.32);
+}
+.foot a { color: inherit; text-decoration: none; }
+.foot a:hover { color: var(--ink); }
+@keyframes rise {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+@media (max-width: 640px) {
+  .cta-row { flex-direction: column; align-items: stretch; }
+  .btn, .host-chip { justify-content: center; text-align: center; }
+}
+</style>
+</head>
+<body>
+  <main class="shell">
+    <section class="hero" aria-label="Petard session">
+      <h1 class="brand">petard</h1>
+      <p class="lede">Attach the AI host agent, then watch every control press on the live operations board.</p>
+      <div class="cta-row">
+        <button type="button" class="btn" id="attach-btn">Set up / Attach AI host agent</button>
+        <button type="button" class="btn btn-ghost" id="project-btn" disabled title="Coming next (I1)">New project</button>
+        <span class="host-chip" id="host-chip" aria-live="polite"><span class="dot" aria-hidden="true"></span><span class="label">host idle</span></span>
+      </div>
+      <p class="hint" id="hint">Host talks to control on :7400 and lights strips on the board. If attach fails, keep <code>docker compose up</code> running, then retry.</p>
+    </section>
+    <footer class="foot">
+      <span>session shell · I0</span>
+      <a href="/board">Open board directly</a>
+      <a href="/api/host/status">Host status API</a>
+    </footer>
+  </main>
+<script>
+(function () {
+  const attachBtn = document.getElementById("attach-btn");
+  const chip = document.getElementById("host-chip");
+  const chipLabel = chip.querySelector(".label");
+  const hint = document.getElementById("hint");
+  let pollTimer = null;
+
+  function setChip(kind, text) {
+    chip.className = "host-chip" + (kind ? " " + kind : "");
+    chipLabel.textContent = text;
+  }
+
+  function setHint(html) {
+    hint.innerHTML = html;
+  }
+
+  async function fetchStatus() {
+    const res = await fetch("/api/host/status", { cache: "no-store" });
+    if (!res.ok) throw new Error("host status HTTP " + res.status);
+    return res.json();
+  }
+
+  function paintStatus(st) {
+    const status = (st && st.status) || "error";
+    const err = st && st.last_error;
+    if (status === "running" || status === "starting") {
+      setChip("busy", "host " + status);
+      setHint("Stub turn in progress — strips should appear on the <a href=\"/board?host=1\">live board</a>.");
+      attachBtn.disabled = true;
+      attachBtn.textContent = "Host running…";
+    } else if (status === "stopping") {
+      setChip("busy", "host stopping");
+      attachBtn.disabled = true;
+    } else if (status === "error") {
+      setChip("err", "host error");
+      setHint(
+        "Host error: " +
+          (err ? String(err).replace(/</g, "&lt;") : "unknown") +
+          ". Confirm control is up (<code>docker compose up --build</code>), then Attach again."
+      );
+      attachBtn.disabled = false;
+      attachBtn.textContent = "Retry attach";
+    } else {
+      setChip(st && st.turns_completed > 0 ? "live" : "", st && st.turns_completed > 0 ? "host ready" : "host idle");
+      attachBtn.disabled = false;
+      attachBtn.textContent = st && st.turns_completed > 0 ? "Run another stub turn" : "Set up / Attach AI host agent";
+      if (st && st.turns_completed > 0) {
+        setHint(
+          "Host session <code>" +
+            (st.session_id || "") +
+            "</code> completed " +
+            st.turns_completed +
+            " turn(s), " +
+            (st.ops_started || 0) +
+            " tool ops. <a href=\"/board?host=1\">Enter live board</a>."
+        );
+      }
+    }
+    return status;
+  }
+
+  async function refresh() {
+    try {
+      const st = await fetchStatus();
+      const status = paintStatus(st);
+      if (status === "running" || status === "starting" || status === "stopping") {
+        schedulePoll(600);
+      }
+      return st;
+    } catch (e) {
+      setChip("err", "host down");
+      setHint(
+        "Cannot reach petard-host. Start the stack with <code>docker compose up --build</code> " +
+          "(control :7400/:7410 + host :7420). Then retry Attach."
+      );
+      attachBtn.disabled = false;
+      attachBtn.textContent = "Retry attach";
+      return null;
+    }
+  }
+
+  function schedulePoll(ms) {
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(function () { refresh(); }, ms);
+  }
+
+  attachBtn.addEventListener("click", async function () {
+    attachBtn.disabled = true;
+    attachBtn.textContent = "Attaching…";
+    setChip("busy", "host starting");
+    setHint("Starting petard-host stub turn against control MCP…");
+    try {
+      const res = await fetch("/api/host/start", { method: "POST", cache: "no-store" });
+      const st = await res.json();
+      if (!res.ok && st && st.last_error) throw new Error(st.last_error);
+      try {
+        sessionStorage.setItem("petard_host_attached", "1");
+        if (st.session_id) sessionStorage.setItem("petard_host_session", st.session_id);
+      } catch (_) {}
+      paintStatus(st);
+      schedulePoll(500);
+      // After a short beat, open the board so the human sees strips move.
+      setTimeout(function () {
+        window.location.href = "/board?host=1";
+      }, 900);
+    } catch (e) {
+      setChip("err", "host error");
+      setHint(
+        "Attach failed: " +
+          String(e && e.message ? e.message : e).replace(/</g, "&lt;") +
+          ". Keep compose up, then retry."
+      );
+      attachBtn.disabled = false;
+      attachBtn.textContent = "Retry attach";
+    }
+  });
+
+  refresh();
+})();
+</script>
+</body>
+</html>
