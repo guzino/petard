@@ -58,8 +58,12 @@ html, body {
   align-items: flex-start;
   justify-content: space-between;
   gap: 1rem 1.5rem;
-  /* Reserve hero chrome so scrub target attach/detach cannot shift .stage (~55px jump). */
-  min-height: 6.75rem;
+  /* Fixed slot (not min-height): tall attach chrome was ~155px; min-height alone still
+     shrank on settle (~47px stage jump). Clip overflow so label swaps cannot reflow. */
+  height: 9.75rem;
+  min-height: 9.75rem;
+  max-height: 9.75rem;
+  overflow: hidden;
 }
 .top-copy {
   min-width: 0;
@@ -521,8 +525,10 @@ html, body {
   padding: 0.65rem 1.25rem;
   border-bottom: 1px solid var(--line);
   background: rgba(0, 0, 0, 0.16);
-  /* One chip row; horizontal scroll instead of wrap so #rows y stays fixed. */
+  /* Fixed one-row chrome; chips scroll horizontally — settle must not grow/shrink this. */
+  height: 3.15rem;
   min-height: 3.15rem;
+  max-height: 3.15rem;
   overflow: hidden;
 }
 .filters, .replay-bar {
@@ -1099,7 +1105,7 @@ html, body {
       timelineTrack.innerHTML = "";
       state.ticks.slice(-TIMELINE_CAP).forEach(pushTimeline);
     }
-    // Hero target + filter chips change height; only update on settle / live.
+    // Hero/filter chrome: only when caller asks (live or exit-to-live). Never mid-replay.
     if (updateChrome) {
       if (state.roster) setRoster(state.roster);
       if (state.target !== undefined) {
@@ -1121,8 +1127,8 @@ html, body {
     boardShell.classList.add("scrubbing");
     scrubbing = true;
     const state = materialize(mark.logIndex);
-    // Freeze hero/filters while dragging so stage Y stays put.
-    syncBoardFromState(state, !!settleCompanion);
+    // Keep hero/filters frozen for the whole replay (drag + settle) so stage Y stays put.
+    syncBoardFromState(state, !!settleCompanion && !replaying);
     selectedId = mark.op_id || null;
     if (selectedId && ops.has(selectedId)) {
       const op = ops.get(selectedId);
@@ -1159,10 +1165,12 @@ html, body {
   function exitReplayToLive() {
     const marks = flightMarks();
     scrubbing = false;
-    boardShell.classList.remove("scrubbing");
-    if (marks.length) scrubToMark(marks.length - 1, true);
+    // Clear replay before settle so scrubToMark refreshes hero/filter chrome once.
     replaying = false;
     boardShell.classList.remove("replaying", "scrubbing");
+    if (marks.length) scrubToMark(marks.length - 1, true);
+    scrubbing = false;
+    boardShell.classList.remove("scrubbing");
     replayToggle.textContent = "Live";
     replayToggle.classList.remove("replay-on", "on");
     replayMeta.textContent = marks.length ? marks.length + " flights · live" : "no flights yet";
