@@ -209,7 +209,7 @@ impl DebugSession {
     }
 
     pub fn cont(&mut self) -> Result<serde_json::Value> {
-        let pid = self.require_live_pid()?;
+        self.require_live_pid()?;
         // Classic soft-BP: step off the restored site before re-planting int3.
         self.step_past_pending_rearm()?;
         let pid = self.require_live_pid()?;
@@ -384,6 +384,8 @@ impl DebugSession {
                 "session_clear",
             );
         }
+        // Retire session-scoped runtime attachments; keep historical Process/Module.
+        self.ir.clear_session_runtime();
         self.pid = None;
         self.breakpoints.clear();
         self.pending_rearm = None;
@@ -411,6 +413,7 @@ impl DebugSession {
                     .insert("exit_code".into(), serde_json::json!(code));
             }
         }
+        self.ir.clear_session_runtime();
         self.pid = None;
         self.breakpoints.clear();
         self.pending_rearm = None;
@@ -445,13 +448,22 @@ impl DebugSession {
     }
 
     fn sync_ir_maps(&mut self, maps: &[MapEntry], process_id: &str) {
-        // Cap map nodes so huge processes stay reviewable in Phase 1.
+        // Phase 1: keep at most 64 MemoryRegion nodes in the IR (full maps via maps tool).
+        const IR_MAP_LIMIT: usize = 64;
         let slice: Vec<_> = maps
             .iter()
-            .take(64)
+            .take(IR_MAP_LIMIT)
             .map(|m| (m.start, m.end, m.perms.as_str(), m.path.as_str()))
             .collect();
         self.ir.sync_memory_maps(&slice, process_id);
+        if let Some(node) = self.ir.nodes.get_mut(process_id) {
+            node.props
+                .insert("ir_map_regions".into(), serde_json::json!(slice.len()));
+            node.props
+                .insert("ir_map_limit".into(), serde_json::json!(IR_MAP_LIMIT));
+            node.props
+                .insert("maps_total".into(), serde_json::json!(maps.len()));
+        }
     }
 
     fn restore_all_originals(&self, pid: Pid) {

@@ -107,6 +107,8 @@ pub struct IrGraph {
     pub version: u32,
     pub phase: u32,
     pub updated_at_unix_ms: u64,
+    /// Live debuggee Process node id. Never inferred by BTreeMap scan.
+    pub active_process_id: Option<NodeId>,
     pub nodes: BTreeMap<NodeId, Node>,
     pub edges: BTreeMap<String, Edge>,
     pub graph_provenance: Provenance,
@@ -118,6 +120,7 @@ impl IrGraph {
             version: 0,
             phase: 1,
             updated_at_unix_ms: now_ms(),
+            active_process_id: None,
             nodes: BTreeMap::new(),
             edges: BTreeMap::new(),
             graph_provenance: Provenance::system("ir_graph"),
@@ -155,6 +158,19 @@ impl IrGraph {
         props: BTreeMap<String, Value>,
         provenance: Provenance,
     ) -> NodeId {
+        let id = self.upsert_node_silent(kind, key, label, props, provenance);
+        self.touch();
+        id
+    }
+
+    fn upsert_node_silent(
+        &mut self,
+        kind: NodeKind,
+        key: &str,
+        label: impl Into<String>,
+        props: BTreeMap<String, Value>,
+        provenance: Provenance,
+    ) -> NodeId {
         let id = Self::stable_id(kind, key);
         if let Some(existing) = self.nodes.get_mut(&id) {
             existing.label = label.into();
@@ -175,11 +191,23 @@ impl IrGraph {
                 },
             );
         }
-        self.touch();
         id
     }
 
     pub fn upsert_edge(
+        &mut self,
+        kind: EdgeKind,
+        from: &str,
+        to: &str,
+        props: BTreeMap<String, Value>,
+        provenance: Provenance,
+    ) -> String {
+        let id = self.upsert_edge_silent(kind, from, to, props, provenance);
+        self.touch();
+        id
+    }
+
+    fn upsert_edge_silent(
         &mut self,
         kind: EdgeKind,
         from: &str,
@@ -207,11 +235,10 @@ impl IrGraph {
                 },
             );
         }
-        self.touch();
         id
     }
 
-    pub fn remove_nodes_with_prefix(&mut self, prefix: &str) {
+    fn remove_nodes_with_prefix_silent(&mut self, prefix: &str) {
         let ids: Vec<_> = self
             .nodes
             .keys()
@@ -221,6 +248,19 @@ impl IrGraph {
         for id in ids {
             self.nodes.remove(&id);
             self.edges.retain(|_, e| e.from != id && e.to != id);
+        }
+    }
+
+    /// Drop session-scoped runtime nodes (keep historical Process/Module).
+    pub fn clear_session_runtime(&mut self) {
+        self.active_process_id = None;
+        for prefix in [
+            "breakpoint:",
+            "memory_region:",
+            "address_range:",
+            "patch:",
+        ] {
+            self.remove_nodes_with_prefix_silent(prefix);
         }
         self.touch();
     }
@@ -238,6 +278,8 @@ impl IrGraph {
         props.insert("binary".into(), json!(binary));
         props.insert("args".into(), json!(args));
         props.insert("state".into(), json!(state));
+        let live = matches!(state, "stopped" | "running");
+        props.insert("live".into(), json!(live));
         let process_id = self.upsert_node(
             NodeKind::Process,
             &pid.to_string(),
@@ -264,6 +306,11 @@ impl IrGraph {
                 Provenance::system(source),
             );
         }
+        if live {
+            self.active_process_id = Some(process_id.clone());
+        } else if self.active_process_id.as_deref() == Some(process_id.as_str()) {
+            self.active_process_id = None;
+        }
         process_id
     }
 
@@ -272,7 +319,7 @@ impl IrGraph {
         bps: impl Iterator<Item = (u64, u64, bool, u64)>,
         process_id: Option<&str>,
     ) {
-        self.remove_nodes_with_prefix("breakpoint:");
+        self.remove_nodes_with_prefix_silent("breakpoint:");
         for (id, addr, enabled, hit_count) in bps {
             let key = format!("0x{addr:x}");
             let mut props = BTreeMap::new();
@@ -281,7 +328,7 @@ impl IrGraph {
             props.insert("addr_hex".into(), json!(format!("0x{addr:x}")));
             props.insert("enabled".into(), json!(enabled));
             props.insert("hit_count".into(), json!(hit_count));
-            let node_id = self.upsert_node(
+            let node_id = self.upsert_node_silent(
                 NodeKind::Breakpoint,
                 &key,
                 format!("bp@0x{addr:x}"),
@@ -289,7 +336,7 @@ impl IrGraph {
                 Provenance::agent("set_breakpoint"),
             );
             if let Some(pid) = process_id {
-                self.upsert_edge(
+                self.upsert_edge_silent(
                     EdgeKind::MapsTo,
                     &node_id,
                     pid,
@@ -298,6 +345,7 @@ impl IrGraph {
                 );
             }
         }
+        self.touch();
     }
 
     pub fn record_memory_op(&mut self, addr: u64, len: usize, op: &str, process_id: Option<&str>) {
@@ -340,7 +388,7 @@ impl IrGraph {
         maps: &[(u64, u64, &str, &str)],
         process_id: &str,
     ) {
-        self.remove_nodes_with_prefix("memory_region:");
+        self.remove_nodes_with_prefix_silent("memory_region:");
         for (start, end, perms, path) in maps {
             let key = format!("0x{start:x}-0x{end:x}");
             let mut props = BTreeMap::new();
@@ -348,7 +396,7 @@ impl IrGraph {
             props.insert("end".into(), json!(end));
             props.insert("perms".into(), json!(perms));
             props.insert("path".into(), json!(path));
-            let node_id = self.upsert_node(
+            let node_id = self.upsert_node_silent(
                 NodeKind::MemoryRegion,
                 &key,
                 if path.is_empty() {
@@ -359,7 +407,7 @@ impl IrGraph {
                 props,
                 Provenance::system("maps"),
             );
-            self.upsert_edge(
+            self.upsert_edge_silent(
                 EdgeKind::Contains,
                 process_id,
                 &node_id,
@@ -367,13 +415,12 @@ impl IrGraph {
                 Provenance::system("maps"),
             );
         }
+        self.touch();
     }
 
+    /// Live Process only. Historical Process nodes are never returned here.
     pub fn process_node_id(&self) -> Option<NodeId> {
-        self.nodes
-            .values()
-            .find(|n| n.kind == NodeKind::Process)
-            .map(|n| n.id.clone())
+        self.active_process_id.clone()
     }
 
     pub fn counts_by_kind(&self) -> BTreeMap<String, usize> {

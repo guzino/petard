@@ -4,6 +4,8 @@
 
 An AI agent gets primary control of a live process (launch, ptrace stop/step, memory, registers, breakpoints) inside a Docker sandbox. The control process keeps a typed semantic graph (stable IDs + provenance). Humans review cleaner IR diffs in `review/`.
 
+Phase 1 populates **runtime** nodes (Process, Module, Breakpoint, MemoryRegion, Patch/AddressRange) plus edges. Structural code nodes (Function, Type, Variable, BasicBlock) are declared for the schema but not ingested yet (ELF/DWARF follow-up).
+
 Product name: **petard**. Private repo: `guzino/petard`.
 
 ---

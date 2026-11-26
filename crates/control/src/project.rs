@@ -122,20 +122,24 @@ fn write_status(ir: &IrGraph, review: &Path) -> Result<()> {
          - IR version: {}\n\
          - phase: {}\n\
          - updated_at_unix_ms: {}\n\
+         - active_process_id: {}\n\
          - nodes: {}\n\
          - edges: {}\n\
          {}\n\n\
+         Runtime graph + Module in Phase 1; Function/Type/Variable/BasicBlock ingestion is deferred.\n\
+         MemoryRegion nodes in IR are capped (see process props ir_map_limit); full maps stay on the maps tool.\n\n\
          ## Nodes by kind\n\n\
          {}\n\
          ## Files\n\n\
-         - `ir.json` — canonical semantic graph (stable IDs, sorted keys)\n\
-         - `DIFF.patch` / `DIFF.ir.patch` — unified diff of IR vs previous projection\n\
-         - `DIFF.workspace.patch` — workspace file diff (secondary)\n\
-         - `PROVENANCE.md` — authorship summary\n\
-         - `workspace_snapshot/` — copy of `/workspace`\n",
+         - `ir.json` - canonical semantic graph (stable IDs, sorted keys)\n\
+         - `DIFF.patch` / `DIFF.ir.patch` - unified diff of IR vs previous projection\n\
+         - `DIFF.workspace.patch` - workspace file diff (secondary)\n\
+         - `PROVENANCE.md` - authorship summary\n\
+         - `workspace_snapshot/` - copy of `/workspace`\n",
         ir.version,
         ir.phase,
         ir.updated_at_unix_ms,
+        ir.active_process_id.as_deref().unwrap_or("(none)"),
         ir.nodes.len(),
         ir.edges.len(),
         process,
