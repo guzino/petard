@@ -28,6 +28,11 @@ venv/
 # Workspace / review runtime output (keep placeholders)
 workspace/*
 !workspace/.gitkeep
+!workspace/uploads/
+!workspace/uploads/.gitkeep
+workspace/projects/
+workspace/uploads/*
+!workspace/uploads/.gitkeep
 review/*
 !review/.gitkeep
 !review/README.md

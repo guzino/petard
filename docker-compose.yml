@@ -23,9 +23,10 @@ services:
       - ./review:/review
       - ./targets/hello/hello.c:/workspace/hello.c:ro
     environment:
-      RUST_LOG: petard_control=info
+      RUST_LOG: petard_control=info,petard_host=info
       PETARD_SANDBOX: docker
     # Isolation defaults for Phase 0. ptrace requires SYS_PTRACE.
+    # I2 git clone needs outbound HTTPS (default bridge NAT).
     cap_drop:
       - ALL
     cap_add:

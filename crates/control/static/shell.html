@@ -271,19 +271,20 @@ html, body {
           <li>
             <label>
               <input type="radio" name="kind" value="upload">
-              <span><strong>Repo upload</strong><span>Record a zip/folder name for /workspace (full extract in I2).</span></span>
+              <span><strong>Repo upload</strong><span>Zip extracts into /workspace/projects/&lt;id&gt;.</span></span>
             </label>
           </li>
           <li>
             <label>
               <input type="radio" name="kind" value="github">
-              <span><strong>GitHub link</strong><span>Record a clone URL for /workspace (clone in I2).</span></span>
+              <span><strong>GitHub link</strong><span>Shallow-clone into /workspace/projects/&lt;id&gt;.</span></span>
             </label>
           </li>
         </ul>
         <div class="field" id="source-field" hidden>
           <label for="project-source" id="source-label">Source</label>
           <input id="project-source" type="text" maxlength="240" placeholder="" autocomplete="off">
+          <input id="project-file" type="file" accept=".zip,application/zip" hidden>
         </div>
         <div class="chooser-actions">
           <button type="button" class="btn" id="create-btn">Start chat project</button>
@@ -292,7 +293,7 @@ html, body {
       </div>
     </section>
     <footer class="foot">
-      <span>session shell · I1</span>
+      <span>session shell · I2</span>
       <a href="/board?host=1">Open board</a>
       <a href="/api/host/status">Host API</a>
       <a href="/api/project">Project API</a>
@@ -311,10 +312,12 @@ html, body {
   const sourceField = document.getElementById("source-field");
   const sourceInput = document.getElementById("project-source");
   const sourceLabel = document.getElementById("source-label");
+  const fileInput = document.getElementById("project-file");
   const nameInput = document.getElementById("project-name");
   const createBtn = document.getElementById("create-btn");
   let pollTimer = null;
   let attached = false;
+  let pendingZipBase64 = null;
 
   function setChip(kind, text) {
     chip.className = "host-chip" + (kind ? " " + kind : "");
@@ -344,30 +347,76 @@ html, body {
 
   function syncChooserKind() {
     const kind = selectedKind();
+    pendingZipBase64 = null;
+    if (fileInput) fileInput.value = "";
     if (kind === "upload") {
       sourceField.hidden = false;
-      sourceLabel.textContent = "Zip or folder name";
-      sourceInput.placeholder = "my-repo.zip";
+      sourceLabel.textContent = "Zip file (or workspace-relative path)";
+      sourceInput.placeholder = "uploads/demo.zip — or choose a file";
+      sourceInput.readOnly = false;
+      if (fileInput) {
+        fileInput.hidden = false;
+        fileInput.style.display = "block";
+        fileInput.style.marginTop = "0.45rem";
+      }
       nameInput.disabled = true;
-      nameInput.title = "Derived from the zip or folder name";
+      nameInput.title = "Derived from the zip name";
       nameInput.value = deriveNameFromSource("upload", sourceInput.value);
-      createBtn.textContent = "Continue with upload";
+      createBtn.textContent = "Extract upload";
     } else if (kind === "github") {
       sourceField.hidden = false;
       sourceLabel.textContent = "GitHub clone URL";
-      sourceInput.placeholder = "https://github.com/org/repo.git";
+      sourceInput.placeholder = "https://github.com/guzino/petard.git";
+      sourceInput.readOnly = false;
+      if (fileInput) {
+        fileInput.hidden = true;
+        fileInput.style.display = "none";
+      }
       nameInput.disabled = true;
       nameInput.title = "Derived from the repository URL";
       nameInput.value = deriveNameFromSource("github", sourceInput.value);
-      createBtn.textContent = "Link repository";
+      createBtn.textContent = "Clone repository";
     } else {
       sourceField.hidden = true;
       sourceInput.value = "";
+      if (fileInput) {
+        fileInput.hidden = true;
+        fileInput.style.display = "none";
+      }
       nameInput.disabled = false;
       nameInput.title = "";
       if (!nameInput.value.trim()) nameInput.value = "sandbox";
       createBtn.textContent = "Start chat project";
     }
+  }
+
+  if (fileInput) {
+    fileInput.addEventListener("change", function () {
+      const f = fileInput.files && fileInput.files[0];
+      if (!f) {
+        pendingZipBase64 = null;
+        return;
+      }
+      if (f.size > 3.2 * 1024 * 1024) {
+        setHint("Zip too large for browser upload (&gt;3MB). Place it under <code>workspace/uploads/</code> and paste the relative path, or use GitHub link.");
+        fileInput.value = "";
+        pendingZipBase64 = null;
+        return;
+      }
+      sourceInput.value = f.name;
+      nameInput.value = deriveNameFromSource("upload", f.name);
+      const reader = new FileReader();
+      reader.onload = function () {
+        const s = String(reader.result || "");
+        const idx = s.indexOf(",");
+        pendingZipBase64 = idx >= 0 ? s.slice(idx + 1) : s;
+      };
+      reader.onerror = function () {
+        pendingZipBase64 = null;
+        setHint("Could not read zip file.");
+      };
+      reader.readAsDataURL(f);
+    });
   }
 
   document.querySelectorAll('input[name="kind"]').forEach(function (el) {
@@ -387,7 +436,12 @@ html, body {
       return;
     }
     projectChip.hidden = false;
-    projectChip.textContent = "project " + project.name + " · " + project.kind;
+    projectChip.textContent =
+      "project " +
+      project.name +
+      " · " +
+      project.kind +
+      (project.mount_status ? " · " + project.mount_status : "");
     try {
       sessionStorage.setItem("petard_project", JSON.stringify(project));
     } catch (_) {}
@@ -540,11 +594,15 @@ html, body {
         : deriveNameFromSource(kind, source);
     createBtn.disabled = true;
     const busyLabel =
-      kind === "upload" ? "Recording upload…" : kind === "github" ? "Linking…" : "Creating…";
+      kind === "upload" ? "Extracting…" : kind === "github" ? "Cloning…" : "Creating…";
     createBtn.textContent = busyLabel;
     try {
       const payload = { name: name, kind: kind };
-      if (kind !== "chat") payload.source = source;
+      if (kind === "github") payload.source = source;
+      if (kind === "upload") {
+        if (pendingZipBase64) payload.zip_base64 = pendingZipBase64;
+        else payload.source = source;
+      }
       const res = await fetch("/api/project", {
         method: "POST",
         cache: "no-store",
@@ -552,24 +610,37 @@ html, body {
         body: JSON.stringify(payload),
       });
       const body = await res.json();
-      if (!res.ok || body.ok === false) {
+      const project = body.project;
+      if (!res.ok) {
         throw new Error((body && (body.error || body.last_error)) || ("HTTP " + res.status));
       }
-      paintProject(body.project);
+      if (!project) throw new Error("no project in response");
+      paintProject(project);
       closeChooser();
-      const q = body.project && body.project.kind === "chat"
+      if (project.mount_status === "failed") {
+        setHint(
+          "Mount <strong>failed</strong> for <code>" +
+            project.name +
+            "</code>: " +
+            String(project.mount_note || "").replace(/</g, "&lt;")
+        );
+        createBtn.disabled = false;
+        syncChooserKind();
+        return;
+      }
+      const q = project.kind === "chat"
         ? "/board?host=1&project=1&chat=1"
         : "/board?host=1&project=1";
       setHint(
-        "Created <code>" +
-          body.project.name +
+        "Mounted <code>" +
+          project.name +
           "</code> (" +
-          body.project.kind +
-          "). " +
-          (body.project.mount_status === "pending_i2"
-            ? "Mounting next (I2). "
-            : "") +
-          "<a href=\"" + q + "\">Open board</a>…"
+          project.kind +
+          ", " +
+          project.mount_status +
+          ") at <code>" +
+          (project.workspace_path || "") +
+          "</code>. <a href=\"" + q + "\">Open board</a>…"
       );
       setTimeout(function () { window.location.href = q; }, 700);
     } catch (e) {

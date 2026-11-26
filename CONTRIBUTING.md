@@ -18,7 +18,7 @@ python examples/smoke_phase4_runtime.py
 python examples/smoke_live_surface.py
 ```
 
-Session shell: http://127.0.0.1:7410/ — board at `/board`. Run `python examples/smoke_host_shell.py` and `python examples/smoke_i1_project.py` for I0/H0/I1.
+Session shell: http://127.0.0.1:7410/ — board at `/board`. Run `python examples/smoke_host_shell.py`, `smoke_i1_project.py`, and `smoke_i2_mount.py` for I0–I2.
 
 
 ## Commit and PR text

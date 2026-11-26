@@ -55,8 +55,8 @@ def main() -> int:
     assert "Repo upload" in shell
     assert "GitHub link" in shell
     assert "chooser" in shell
-    assert "Continue with upload" in shell
-    assert "Link repository" in shell
+    assert "Extract upload" in shell or "Continue with upload" in shell
+    assert "Clone repository" in shell or "Link repository" in shell
     assert "Start chat project" in shell
     assert "syncChooserKind" in shell
     assert "nameInput.disabled = true" in shell
@@ -90,7 +90,7 @@ def main() -> int:
     assert project.get("id"), project
     assert project.get("name") == "dogfood-chat"
     assert project.get("kind") == "chat"
-    assert project.get("mount_status") == "sandbox_ready"
+    assert project.get("mount_status") in ("ready", "sandbox_ready"), project
 
     _, proj_get = get("/api/project")
     got = json.loads(proj_get)
@@ -108,40 +108,13 @@ def main() -> int:
     )
     assert after_ops > before_ops, {"before": before_ops, "after": after_ops}
 
-    # Upload stub records source + pending_i2.
-    code, up = post_json(
-        "/api/project",
-        {"name": "upload-demo", "kind": "upload", "source": "demo.zip"},
-    )
-    assert code == 200, up
-    up_proj = up.get("project") or {}
-    assert up_proj.get("kind") == "upload"
-    assert up_proj.get("source") == "demo.zip"
-    assert up_proj.get("mount_status") == "pending_i2"
-    assert "I2" in (up_proj.get("mount_note") or "") or "mounting" in (
-        up_proj.get("mount_note") or ""
-    ).lower()
-
-    # GitHub stub.
-    code, gh = post_json(
-        "/api/project",
-        {
-            "name": "gh-demo",
-            "kind": "github",
-            "source": "https://github.com/guzino/petard.git",
-        },
-    )
-    assert code == 200, gh
-    assert (gh.get("project") or {}).get("mount_status") == "pending_i2"
-
+    # Upload/GitHub mount paths are covered by smoke_i2_mount.py.
     print(
         "I1 PROJECT SMOKE OK",
         {
             "chat_project": project.get("id"),
             "ops_before": before_ops,
             "ops_after_chat": after_ops,
-            "upload": up_proj.get("id"),
-            "github": (gh.get("project") or {}).get("id"),
         },
     )
     return 0
