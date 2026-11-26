@@ -165,7 +165,7 @@ html, body {
   position: relative;
   min-height: 0;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
   border-radius: 4px;
   overflow: hidden;
   background:
@@ -271,6 +271,76 @@ html, body {
 .status.in-flight { color: var(--amber); }
 .status.done { color: var(--ok); }
 .status.failed { color: var(--danger); }
+.status.stopped, .status.signaled { color: var(--amber); }
+.status.exited { color: var(--muted); }
+.row .pid {
+  display: block;
+  font-size: 0.62rem;
+  letter-spacing: 0.08em;
+  color: rgba(230, 237, 245, 0.4);
+  margin-top: 0.15rem;
+}
+.row .links a {
+  color: var(--teal);
+  text-decoration: none;
+  margin-right: 0.55rem;
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+}
+.row .links a:hover { text-decoration: underline; }
+.row .stop {
+  display: block;
+  font-size: 0.62rem;
+  letter-spacing: 0.06em;
+  color: rgba(230, 237, 245, 0.45);
+  margin-top: 0.12rem;
+}
+.timeline {
+  flex: none;
+  display: flex;
+  gap: 0.45rem;
+  align-items: center;
+  padding: 0.55rem 1.25rem;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  background: rgba(0, 0, 0, 0.18);
+  min-height: 2.4rem;
+}
+.timeline-label {
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.62rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(230, 237, 245, 0.35);
+  flex: none;
+}
+.timeline-track {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  min-width: 0;
+}
+.tick {
+  flex: none;
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.62rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 0.2rem 0.4rem;
+  border: 1px solid var(--line);
+  color: rgba(230, 237, 245, 0.55);
+  animation: slideIn 0.3s ease-out both;
+}
+.tick.pressed {
+  color: #0a1017;
+  background: var(--amber);
+  border-color: transparent;
+}
+.tick.released {
+  color: #041512;
+  background: var(--teal);
+  border-color: transparent;
+}
 .empty {
   padding: 3rem 1.25rem;
   color: rgba(230, 237, 245, 0.32);
@@ -328,6 +398,10 @@ html, body {
       <div class="board-head" aria-hidden="true">
         <span>Op</span><span>Tool</span><span>Route</span><span>Duration</span><span>Press</span><span>Status</span>
       </div>
+      <div class="timeline" id="timeline" aria-label="Press release timeline">
+        <span class="timeline-label">Press</span>
+        <div class="timeline-track" id="timeline-track"></div>
+      </div>
       <ul class="rows" id="rows">
         <li class="empty" id="empty">Waiting for agent traffic on MCP :7400...</li>
       </ul>
@@ -344,6 +418,8 @@ html, body {
   const targetName = document.getElementById("target-name");
   const targetPid = document.getElementById("target-pid");
   const ops = new Map();
+  const timelineTrack = document.getElementById("timeline-track");
+  const TIMELINE_CAP = 24;
 
   function setConn(state, text) {
     const working = state === "live" && [...ops.values()].some(function (op) {
@@ -392,14 +468,27 @@ html, body {
       li.id = "row-" + op.op_id;
       li.innerHTML =
         '<span class="op"></span>' +
-        '<span class="tool"></span>' +
-        '<span class="summary"></span>' +
+        '<span class="tool-cell"><span class="tool"></span><span class="pid"></span></span>' +
+        '<span class="route-cell"><span class="summary"></span><span class="links"></span></span>' +
         '<span class="clock"></span>' +
         '<span class="press-cell"><span class="press none">-</span></span>' +
-        '<span class="status"></span>';
+        '<span class="status-cell"><span class="status"></span><span class="stop"></span></span>';
       rowsEl.insertBefore(li, rowsEl.firstChild);
     }
     return li;
+  }
+
+  function pushTimeline(ev) {
+    if (!timelineTrack || !ev.press) return;
+    const tick = document.createElement("span");
+    tick.className = "tick " + ev.press;
+    const stop = ev.stop_reason && ev.stop_reason.kind ? " · " + ev.stop_reason.kind : "";
+    tick.textContent = (ev.tool || "?") + " " + ev.press + stop;
+    timelineTrack.appendChild(tick);
+    while (timelineTrack.children.length > TIMELINE_CAP) {
+      timelineTrack.removeChild(timelineTrack.firstChild);
+    }
+    timelineTrack.scrollLeft = timelineTrack.scrollWidth;
   }
 
   function render(op) {
@@ -407,7 +496,20 @@ html, body {
     li.classList.toggle("active", op.status === "in-flight");
     li.querySelector(".op").textContent = op.op_id;
     li.querySelector(".tool").textContent = op.tool;
+    const pidEl = li.querySelector(".pid");
+    pidEl.textContent = op.target_pid != null ? "pid " + op.target_pid : "";
     li.querySelector(".summary").textContent = op.args_summary || "-";
+    const linksEl = li.querySelector(".links");
+    linksEl.innerHTML = "";
+    (op.links || []).forEach(function (link) {
+      if (!link || !link.href) return;
+      const a = document.createElement("a");
+      a.href = link.href;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.textContent = link.label || link.href;
+      linksEl.appendChild(a);
+    });
     const elapsed = op.status === "in-flight"
       ? (Date.now() - op.t0)
       : (op.duration_ms != null ? op.duration_ms : 0);
@@ -419,6 +521,15 @@ html, body {
     const st = li.querySelector(".status");
     st.className = "status " + (op.status || "");
     st.textContent = op.status || "";
+    const stopEl = li.querySelector(".stop");
+    if (op.stop_reason && op.stop_reason.kind) {
+      let detail = op.stop_reason.kind;
+      if (op.stop_reason.breakpoint_id != null) detail += " #" + op.stop_reason.breakpoint_id;
+      if (op.stop_reason.signal) detail += " " + op.stop_reason.signal;
+      stopEl.textContent = detail;
+    } else {
+      stopEl.textContent = "";
+    }
   }
 
   function onEvent(ev) {
@@ -431,6 +542,10 @@ html, body {
       setTarget(ev.pid, ev.program);
       return;
     }
+    if (ev.type === "press_timeline") {
+      pushTimeline(ev);
+      return;
+    }
     if (ev.type === "op_started") {
       const op = {
         op_id: ev.op_id,
@@ -440,6 +555,9 @@ html, body {
         status: "in-flight",
         t0: ev.t0_unix_ms || Date.now(),
         duration_ms: null,
+        target_pid: ev.target_pid,
+        links: [],
+        stop_reason: null,
       };
       ops.set(ev.op_id, op);
       render(op);
@@ -454,11 +572,15 @@ html, body {
           tool: ev.tool,
           args_summary: "-",
           t0: Date.now() - (ev.duration_ms || 0),
+          links: [],
         };
       }
       op.status = ev.status || "done";
       op.duration_ms = ev.duration_ms;
       op.press = ev.press != null ? ev.press : op.press;
+      op.target_pid = ev.target_pid != null ? ev.target_pid : op.target_pid;
+      op.stop_reason = ev.stop_reason || null;
+      op.links = Array.isArray(ev.links) ? ev.links : [];
       ops.set(ev.op_id, op);
       render(op);
       refreshWorking();
