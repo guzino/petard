@@ -1,7 +1,9 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Petard agent host: session, stub turns, project (I1), chat → MCP tools.
+//! Petard agent host: session, stub turns, project mounts (I1/I2), chat → MCP tools.
+
+mod mount;
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
@@ -231,37 +233,117 @@ fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    if matches!(kind.as_str(), "upload" | "github") && source.is_none() {
-        return Err(anyhow!("{kind} requires source (zip name or GitHub URL)"));
+    let zip_b64 = body
+        .get("zip_base64")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if kind == "upload" && source.is_none() && zip_b64.is_none() {
+        return Err(anyhow!(
+            "upload requires source (workspace-relative zip path) or zip_base64"
+        ));
     }
-    let (mount_status, mount_note) = match kind.as_str() {
-        "chat" => (
-            "sandbox_ready".to_string(),
-            "Agent chat session; sandbox workspace is the shared /workspace.".to_string(),
-        ),
-        "upload" => (
-            "pending_i2".to_string(),
-            "Zip/folder path recorded. Full extract into /workspace ships in I2 (mounting next)."
-                .to_string(),
-        ),
-        "github" => (
-            "pending_i2".to_string(),
-            "Clone URL recorded. git clone into /workspace ships in I2 (mounting next)."
-                .to_string(),
-        ),
+    if kind == "github" && source.is_none() {
+        return Err(anyhow!("github requires source (https://github.com/... URL)"));
+    }
+
+    let id = new_project_id();
+    let dest = mount::project_dir(workspace, &id);
+
+    let (mount_status, mount_note, workspace_path) = match kind.as_str() {
+        "chat" => {
+            mount::prepare_project_dir(&dest)?;
+            (
+                "ready".to_string(),
+                "Agent chat session; empty project dir under /workspace/projects.".to_string(),
+                dest.display().to_string(),
+            )
+        }
+        "upload" => match mount_upload(workspace, &dest, source.as_deref(), zip_b64) {
+            Ok(note) => ("ready".to_string(), note, dest.display().to_string()),
+            Err(e) => {
+                let _ = std::fs::create_dir_all(&dest);
+                (
+                    "failed".to_string(),
+                    format!("Upload mount failed: {e:#}"),
+                    dest.display().to_string(),
+                )
+            }
+        },
+        "github" => {
+            let url = mount::validate_github_url(source.as_deref().unwrap_or(""))?;
+            match mount::shallow_clone(&url, &dest) {
+                Ok(()) => {
+                    let n = mount::count_entries(&dest);
+                    (
+                        "ready".to_string(),
+                        format!("Shallow-cloned {url} ({n} files)."),
+                        dest.display().to_string(),
+                    )
+                }
+                Err(e) => {
+                    let _ = std::fs::create_dir_all(&dest);
+                    (
+                        "failed".to_string(),
+                        format!("GitHub clone failed: {e:#}"),
+                        dest.display().to_string(),
+                    )
+                }
+            }
+        }
         _ => unreachable!(),
     };
+
     let project = Project {
-        id: new_project_id(),
+        id,
         name,
         kind,
         source,
-        workspace_path: workspace.display().to_string(),
+        workspace_path,
         mount_status,
         mount_note,
     };
     write_project_marker(workspace, &project)?;
+    // Also drop a copy of the marker inside the project dir when it exists.
+    if dest.is_dir() {
+        let _ = std::fs::write(
+            dest.join("PROJECT.md"),
+            format!(
+                "# {}\n\n- id: `{}`\n- kind: `{}`\n- mount: `{}`\n- note: {}\n",
+                project.name, project.id, project.kind, project.mount_status, project.mount_note
+            ),
+        );
+    }
     Ok(project)
+}
+
+fn mount_upload(
+    workspace: &Path,
+    dest: &Path,
+    source: Option<&str>,
+    zip_b64: Option<&str>,
+) -> Result<String> {
+    if let Some(b64) = zip_b64 {
+        let bytes = mount::decode_base64(b64)?;
+        if bytes.len() < 4 || &bytes[..2] != b"PK" {
+            return Err(anyhow!("zip_base64 is not a zip file"));
+        }
+        mount::extract_zip_bytes(&bytes, dest, workspace)?;
+        let n = mount::count_entries(dest);
+        return Ok(format!("Extracted uploaded zip ({n} files) into project dir."));
+    }
+    let src = source.ok_or_else(|| anyhow!("missing zip source"))?;
+    let zip_path = mount::resolve_zip_path(workspace, src)?;
+    mount::extract_zip_file(&zip_path, dest)?;
+    let n = mount::count_entries(dest);
+    Ok(format!(
+        "Extracted {} ({n} files) into project dir.",
+        zip_path
+            .strip_prefix(workspace)
+            .unwrap_or(&zip_path)
+            .display()
+    ))
 }
 
 async fn run_stub_turn(control: String, cancel: Arc<AtomicBool>, state: Arc<Mutex<HostState>>) {
@@ -419,13 +501,43 @@ fn parse_http_request(raw: &[u8]) -> Result<(String, String, Vec<u8>)> {
     Ok((method, path, body))
 }
 
+async fn read_http_message(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > max {
+            anyhow::bail!("HTTP request too large");
+        }
+        if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let header = std::str::from_utf8(&buf[..sep]).unwrap_or("");
+            let mut content_len = 0usize;
+            for line in header.lines().skip(1) {
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if buf.len() >= sep + 4 + content_len {
+                buf.truncate(sep + 4 + content_len);
+                return Ok(buf);
+            }
+        }
+    }
+    Ok(buf)
+}
+
 async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Result<()> {
-    let mut buf = vec![0u8; 65536];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
+    // Full headers+body so POST /project is not truncated across TCP reads.
+    let raw = read_http_message(stream, 4 * 1024 * 1024).await?;
+    if raw.is_empty() {
         return Ok(());
     }
-    let (method, path, body_bytes) = parse_http_request(&buf[..n])?;
+    let (method, path, body_bytes) = parse_http_request(&raw)?;
     let body_json: Value = if body_bytes.is_empty() {
         Value::Null
     } else {
@@ -459,11 +571,15 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
             )
         }
         ("POST", "/project") => {
-            let mut st = state.lock().await;
-            match create_project(&st.workspace, &body_json) {
+            let workspace = {
+                let st = state.lock().await;
+                st.workspace.clone()
+            };
+            match create_project(&workspace, &body_json) {
                 Ok(project) => {
+                    let mut st = state.lock().await;
                     st.chat.clear();
-                    if project.kind == "chat" {
+                    if project.kind == "chat" && project.mount_status == "ready" {
                         st.chat.push(ChatMessage {
                             role: "system".into(),
                             text: format!(
@@ -472,11 +588,13 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                             ),
                         });
                     }
+                    let ok = project.mount_status == "ready"
+                        || project.mount_status == "sandbox_ready";
                     st.project = Some(project.clone());
                     (
                         200,
                         json!({
-                            "ok": true,
+                            "ok": ok,
                             "project": project,
                             "status": st.status,
                             "session_id": st.session_id,

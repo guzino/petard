@@ -58,7 +58,9 @@ RUN apt-get update \
         bash \
         ca-certificates \
         diffutils \
+        git \
         procps \
+        unzip \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 --shell /bin/bash petard
 

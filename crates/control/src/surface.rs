@@ -48,18 +48,49 @@ pub async fn serve_surface(
     }
 }
 
+async fn read_http_message(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > max {
+            anyhow::bail!("HTTP request too large");
+        }
+        if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let header = std::str::from_utf8(&buf[..sep]).unwrap_or("");
+            let mut content_len = 0usize;
+            for line in header.lines().skip(1) {
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if buf.len() >= sep + 4 + content_len {
+                buf.truncate(sep + 4 + content_len);
+                return Ok(buf);
+            }
+        }
+    }
+    Ok(buf)
+}
+
 async fn handle_conn(
     mut stream: TcpStream,
     bus: Arc<EventBus>,
     review: PathBuf,
     state: Arc<Mutex<AppState>>,
 ) -> Result<()> {
-    let mut buf = vec![0u8; 65536];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
+    // Full request (headers + body) so POST /api/project is not truncated mid-body.
+    let raw = read_http_message(&mut stream, 4 * 1024 * 1024).await?;
+    if raw.is_empty() {
         return Ok(());
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let n = raw.len();
+    let req = String::from_utf8_lossy(&raw);
     let first = req.lines().next().unwrap_or("");
     let raw_path = first.split_whitespace().nth(1).unwrap_or("/");
     let (path, query) = match raw_path.split_once('?') {
@@ -68,7 +99,7 @@ async fn handle_conn(
     };
 
     if is_websocket_upgrade(&req) && path == "/ws" {
-        return accept_ws_with_preface(stream, &buf[..n], bus).await;
+        return accept_ws_with_preface(stream, &raw[..n], bus).await;
     }
 
     if path == "/" || path == "/shell" || path == "/shell.html" || path == "/index.html" {
@@ -97,7 +128,7 @@ async fn handle_conn(
     }
     if let Some(rest) = path.strip_prefix("/api/host") {
         let sub = if rest.is_empty() { "/status" } else { rest };
-        return proxy_host(&mut stream, method_of(&req), sub, body_of(&buf[..n])).await;
+        return proxy_host(&mut stream, method_of(&req), sub, body_of(&raw)).await;
     }
     if path == "/api/project" || path.starts_with("/api/project/") {
         let sub = if path == "/api/project" {
@@ -105,7 +136,7 @@ async fn handle_conn(
         } else {
             path.trim_start_matches("/api")
         };
-        return proxy_host(&mut stream, method_of(&req), sub, body_of(&buf[..n])).await;
+        return proxy_host(&mut stream, method_of(&req), sub, body_of(&raw)).await;
     }
     if path == "/api/chat" || path.starts_with("/api/chat/") {
         let sub = if path == "/api/chat" {
@@ -113,7 +144,7 @@ async fn handle_conn(
         } else {
             path.trim_start_matches("/api")
         };
-        return proxy_host(&mut stream, method_of(&req), sub, body_of(&buf[..n])).await;
+        return proxy_host(&mut stream, method_of(&req), sub, body_of(&raw)).await;
     }
     if path == "/events/recent" {
         let body = bus.recent_snapshot().to_string();
