@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
-const RECENT_CAP: usize = 64;
+const RECENT_CAP: usize = 256;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OpStarted {
@@ -41,6 +41,7 @@ pub struct OpEnded {
 struct TargetState {
     pid: Option<i32>,
     program: Option<String>,
+    roster: Value,
 }
 
 #[derive(Clone)]
@@ -55,11 +56,14 @@ type ArcRecent = std::sync::Arc<Mutex<VecDeque<Value>>>;
 
 impl EventBus {
     pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(256);
+        let (tx, _) = broadcast::channel(512);
         Self {
             tx,
             recent: std::sync::Arc::new(Mutex::new(VecDeque::new())),
-            target: std::sync::Arc::new(Mutex::new(TargetState::default())),
+            target: std::sync::Arc::new(Mutex::new(TargetState {
+                roster: json!({ "targets": [], "active_pid": null }),
+                ..TargetState::default()
+            })),
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
         }
     }
@@ -86,6 +90,20 @@ impl EventBus {
         self.push_and_broadcast(v);
     }
 
+    /// Full multi-target roster for board filters (from `list_targets`).
+    pub fn set_targets(&self, roster: Value) {
+        if let Ok(mut t) = self.target.lock() {
+            t.roster = roster.clone();
+        }
+        let mut v = roster;
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("type".into(), json!("targets_changed"));
+        } else {
+            v = json!({ "type": "targets_changed", "targets": [], "active_pid": null });
+        }
+        self.push_and_broadcast(v);
+    }
+
     pub fn recent_snapshot(&self) -> Value {
         let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         let target = self
@@ -100,6 +118,9 @@ impl EventBus {
                 "pid": target.pid,
                 "program": target.program,
             },
+            "targets": target.roster.get("targets").cloned().unwrap_or_else(|| json!([])),
+            "active_pid": target.roster.get("active_pid").cloned().unwrap_or(Value::Null),
+            "event_count": recent.len(),
         })
     }
 

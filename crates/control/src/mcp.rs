@@ -668,7 +668,7 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                 });
                 if matches!(
                     name.as_str(),
-                    "launch" | "attach" | "detach" | "reset" | "select_target"
+                    "launch" | "attach" | "detach" | "reset" | "select_target" | "list_targets"
                 ) {
                     sync_board_target(&app);
                 }
@@ -704,4 +704,5 @@ fn sync_board_target(app: &AppState) {
         }
         None => app.events.set_target(None, None),
     }
+    app.events.set_targets(app.session.list_targets());
 }

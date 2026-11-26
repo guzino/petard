@@ -1,8 +1,8 @@
 # petard
 
-**Agent-native IDE — live operations board (L0–L2).**
+**Agent-native IDE — live operations board (L0–L3).**
 
-An AI agent controls live process(es) inside a Docker sandbox via MCP. Humans watch an airport-style **operations board** while tools run: each strip shows the op id, tool, target pid, route summary, live duration, pressed/released, stop_reason, and links into `project` / IR artifacts. Selecting a strip opens the **companion** pane: IR subgraph for that flight, ATC instructions, and a projection/diff peek.
+An AI agent controls live process(es) inside a Docker sandbox via MCP. Humans watch an airport-style **operations board** while tools run: each strip shows the op id, tool, target pid, route summary, live duration, pressed/released, stop_reason, and links into `project` / IR artifacts. Selecting a strip opens the **companion** pane: IR subgraph for that flight, ATC instructions, and a projection/diff peek. L3 adds **target filters** for concurrent debuggees and **replay** over the flight event log.
 
 Product name: **petard**. Private repo: `guzino/petard`.
 
@@ -26,6 +26,7 @@ Smoke the surface:
 python examples/smoke_live_surface.py
 python examples/smoke_l1_surface.py
 python examples/smoke_l2_surface.py
+python examples/smoke_l3_surface.py
 ```
 
 ---

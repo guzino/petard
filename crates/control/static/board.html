@@ -171,7 +171,7 @@ html, body {
   position: relative;
   min-height: 0;
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto auto minmax(0, 1fr);
   border-radius: 4px;
   overflow: hidden;
   background:
@@ -497,6 +497,68 @@ html, body {
   font-size: 0.75rem;
   letter-spacing: 0.04em;
 }
+.board-controls {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem 1rem;
+  padding: 0.65rem 1.25rem;
+  border-bottom: 1px solid var(--line);
+  background: rgba(0, 0, 0, 0.16);
+}
+.filters, .replay-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+.filter-label, .replay-label {
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.62rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(230, 237, 245, 0.38);
+  margin-right: 0.15rem;
+}
+.chip {
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.68rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 0.28rem 0.5rem;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: rgba(230, 237, 245, 0.55);
+  cursor: pointer;
+}
+.chip:hover { color: var(--ink); border-color: rgba(230, 237, 245, 0.22); }
+.chip.on {
+  color: #041512;
+  background: var(--teal);
+  border-color: transparent;
+}
+.chip.replay-on {
+  color: #0a1017;
+  background: var(--amber);
+  border-color: transparent;
+}
+.replay-slider {
+  width: min(14rem, 42vw);
+  accent-color: var(--amber);
+}
+.replay-meta {
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.68rem;
+  color: rgba(230, 237, 245, 0.45);
+  letter-spacing: 0.04em;
+}
+.row[hidden] { display: none !important; }
+.board-shell.replaying {
+  outline: 1px solid rgba(240, 180, 41, 0.25);
+  outline-offset: -1px;
+}
 @media (max-width: 980px) {
   .stage {
     grid-template-columns: 1fr;
@@ -535,7 +597,19 @@ html, body {
       </div>
     </header>
     <div class="stage">
-      <div class="board-shell" aria-label="Live operations board">
+      <div class="board-shell" id="board-shell" aria-label="Live operations board">
+        <div class="board-controls">
+          <div class="filters" id="filters" aria-label="Target filters">
+            <span class="filter-label">Target</span>
+            <button type="button" class="chip on" data-pid="all" id="filter-all">All</button>
+          </div>
+          <div class="replay-bar" aria-label="Flight replay">
+            <span class="replay-label">Replay</span>
+            <button type="button" class="chip" id="replay-toggle">Off</button>
+            <input type="range" class="replay-slider" id="replay-slider" min="0" max="0" value="0" disabled>
+            <span class="replay-meta" id="replay-meta">live</span>
+          </div>
+        </div>
         <div class="board-head" aria-hidden="true">
           <span>Op</span><span>Tool</span><span>Route</span><span>Duration</span><span>Press</span><span>Status</span>
         </div>
@@ -582,10 +656,20 @@ html, body {
   const targetName = document.getElementById("target-name");
   const targetPid = document.getElementById("target-pid");
   const ops = new Map();
+  const eventLog = [];
   const timelineTrack = document.getElementById("timeline-track");
+  const boardShell = document.getElementById("board-shell");
+  const filtersEl = document.getElementById("filters");
+  const replayToggle = document.getElementById("replay-toggle");
+  const replaySlider = document.getElementById("replay-slider");
+  const replayMeta = document.getElementById("replay-meta");
   const TIMELINE_CAP = 24;
   let selectedId = null;
   let companionTimer = null;
+  let filterPid = "all";
+  let roster = [];
+  let replaying = false;
+  let replayIndex = 0;
   const compFlight = document.getElementById("comp-flight");
   const compIr = document.getElementById("comp-ir");
   const compAtc = document.getElementById("comp-atc");
@@ -758,8 +842,10 @@ html, body {
 
   function render(op) {
     const li = ensureRow(op);
-    li.classList.toggle("active", op.status === "in-flight");
+    li.dataset.pid = op.target_pid != null ? String(op.target_pid) : "";
+    li.classList.toggle("active", op.status === "in-flight" && !replaying);
     li.classList.toggle("selected", op.op_id === selectedId);
+    li.hidden = !passesFilter(op);
     li.querySelector(".op").textContent = op.op_id;
     li.querySelector(".tool").textContent = op.tool;
     const pidEl = li.querySelector(".pid");
@@ -776,7 +862,7 @@ html, body {
       a.textContent = link.label || link.href;
       linksEl.appendChild(a);
     });
-    const elapsed = op.status === "in-flight"
+    const elapsed = (!replaying && op.status === "in-flight")
       ? (Date.now() - op.t0)
       : (op.duration_ms != null ? op.duration_ms : 0);
     li.querySelector(".clock").textContent = fmtMs(elapsed);
@@ -798,18 +884,127 @@ html, body {
     }
   }
 
-  function onEvent(ev) {
-    if (ev.type === "snapshot") {
-      if (ev.target) setTarget(ev.target.pid, ev.target.program);
-      if (Array.isArray(ev.events)) ev.events.forEach(onEvent);
+  function passesFilter(op) {
+    if (filterPid === "all") return true;
+    if (op.target_pid == null) return filterPid === "none";
+    return String(op.target_pid) === String(filterPid);
+  }
+
+  function applyFilter() {
+    ops.forEach(render);
+  }
+
+  function renderFilters() {
+    const keep = filtersEl.querySelector("#filter-all");
+    filtersEl.innerHTML = "";
+    filtersEl.appendChild(document.createElement("span")).className = "filter-label";
+    filtersEl.querySelector(".filter-label").textContent = "Target";
+    const all = document.createElement("button");
+    all.type = "button";
+    all.className = "chip" + (filterPid === "all" ? " on" : "");
+    all.dataset.pid = "all";
+    all.id = "filter-all";
+    all.textContent = "All";
+    all.addEventListener("click", function () { setFilter("all"); });
+    filtersEl.appendChild(all);
+    roster.forEach(function (t) {
+      if (t.pid == null) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chip" + (String(filterPid) === String(t.pid) ? " on" : "");
+      btn.dataset.pid = String(t.pid);
+      const name = (t.binary || "target").split(/[\\/]/).pop();
+      btn.textContent = name + " " + t.pid + (t.active ? " *" : "");
+      btn.title = (t.binary || "") + " pid " + t.pid;
+      btn.addEventListener("click", function () { setFilter(String(t.pid)); });
+      filtersEl.appendChild(btn);
+    });
+    if (keep && !roster.length) {
+      /* all chip already added */
+    }
+  }
+
+  function setFilter(pid) {
+    filterPid = pid;
+    renderFilters();
+    applyFilter();
+  }
+
+  function setRoster(list) {
+    roster = Array.isArray(list) ? list : [];
+    renderFilters();
+  }
+
+  function appendLog(ev) {
+    if (!ev || !ev.type || ev.type === "snapshot") return;
+    eventLog.push(ev);
+    if (!replaying) {
+      replaySlider.max = String(Math.max(0, eventLog.length - 1));
+      replaySlider.value = String(eventLog.length - 1);
+      replayMeta.textContent = eventLog.length + " flights logged";
+    }
+  }
+
+  function rebuildFromLog(upto) {
+    ops.clear();
+    rowsEl.querySelectorAll(".row").forEach(function (el) { el.remove(); });
+    if (timelineTrack) timelineTrack.innerHTML = "";
+    selectedId = null;
+    for (let i = 0; i <= upto && i < eventLog.length; i++) {
+      applyEvent(eventLog[i], true);
+    }
+    applyFilter();
+    replayMeta.textContent = "replay " + (upto + 1) + "/" + eventLog.length;
+  }
+
+  function setReplay(on) {
+    if (on) {
+      replaying = true;
+      boardShell.classList.add("replaying");
+      replayToggle.textContent = "On";
+      replayToggle.classList.add("replay-on", "on");
+      replaySlider.disabled = eventLog.length === 0;
+      replayIndex = eventLog.length ? eventLog.length - 1 : 0;
+      replaySlider.max = String(Math.max(0, eventLog.length - 1));
+      replaySlider.value = String(replayIndex);
+      rebuildFromLog(replayIndex);
       return;
     }
+    replaying = false;
+    boardShell.classList.remove("replaying");
+    replayToggle.textContent = "Off";
+    replayToggle.classList.remove("replay-on", "on");
+    replaySlider.disabled = true;
+    if (eventLog.length) rebuildFromLog(eventLog.length - 1);
+    replayMeta.textContent = eventLog.length ? eventLog.length + " flights logged" : "live";
+    applyFilter();
+  }
+
+  replayToggle.addEventListener("click", function () {
+    setReplay(!replaying);
+  });
+  replaySlider.addEventListener("input", function () {
+    if (!replaying) return;
+    replayIndex = Number(replaySlider.value) || 0;
+    rebuildFromLog(replayIndex);
+  });
+
+  function applyEvent(ev, fromReplay) {
     if (ev.type === "target_changed") {
       setTarget(ev.pid, ev.program);
       return;
     }
+    if (ev.type === "targets_changed") {
+      setRoster(ev.targets || []);
+      if (ev.active_pid != null) {
+        const hit = (ev.targets || []).find(function (t) { return t.pid === ev.active_pid; });
+        const prog = hit && (hit.binary || "").split(/[\\/]/).pop();
+        setTarget(ev.active_pid, prog || ("pid:" + ev.active_pid));
+      }
+      return;
+    }
     if (ev.type === "press_timeline") {
-      pushTimeline(ev);
+      if (!fromReplay || replaying) pushTimeline(ev);
       return;
     }
     if (ev.type === "op_started") {
@@ -855,7 +1050,29 @@ html, body {
     }
   }
 
+  function onEvent(ev) {
+    if (ev.type === "snapshot") {
+      if (ev.target) setTarget(ev.target.pid, ev.target.program);
+      if (Array.isArray(ev.targets)) setRoster(ev.targets);
+      if (Array.isArray(ev.events)) {
+        ev.events.forEach(function (e) {
+          appendLog(e);
+          if (!replaying) applyEvent(e, false);
+        });
+      }
+      return;
+    }
+    appendLog(ev);
+    if (replaying) {
+      replaySlider.max = String(Math.max(0, eventLog.length - 1));
+      replayMeta.textContent = "replay paused · " + eventLog.length + " logged";
+      return;
+    }
+    applyEvent(ev, false);
+  }
+
   setInterval(function () {
+    if (replaying) return;
     ops.forEach(function (op) {
       if (op.status === "in-flight") render(op);
     });
