@@ -662,6 +662,12 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                     error: None,
                     t1_unix_ms: t1,
                 });
+                if matches!(
+                    name.as_str(),
+                    "launch" | "attach" | "detach" | "reset" | "select_target"
+                ) {
+                    sync_board_target(&app);
+                }
             }
             Err(err) => {
                 app.events.emit_ended(OpEnded {
@@ -679,4 +685,17 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
         result
     })
     .await?
+}
+
+fn sync_board_target(app: &AppState) {
+    match app.session.active_pid() {
+        Some(pid) => {
+            let program = app
+                .session
+                .active_program()
+                .unwrap_or_else(|| format!("pid:{pid}"));
+            app.events.set_target(Some(pid), Some(program));
+        }
+        None => app.events.set_target(None, None),
+    }
 }

@@ -63,8 +63,10 @@ def main() -> int:
     assert "petard" in html.lower()
     assert "Live agent operations" in html or "live agent operations" in html.lower()
     assert "board-shell" in html
+    assert 'id="target"' in html
 
     c = McpClient()
+    mid_target = None
     try:
         c.call(
             "initialize",
@@ -76,6 +78,12 @@ def main() -> int:
         )
         c.tool("reset")
         c.tool("launch", {"binary": "/usr/local/bin/hello", "args": []})
+        mid = json.load(
+            urllib.request.urlopen("http://127.0.0.1:7410/events/recent", timeout=10)
+        )
+        mid_target = mid.get("target") or {}
+        assert mid_target.get("program") == "hello", mid_target
+        assert mid_target.get("pid") is not None, mid_target
         c.tool("get_regs")
         c.tool("project")
     finally:
@@ -93,12 +101,20 @@ def main() -> int:
     types = {e.get("type") for e in events}
     assert "op_started" in types, events
     assert "op_ended" in types, events
+    assert "target_changed" in types, events
     tools = {e.get("tool") for e in events if e.get("type") == "op_started"}
     assert "launch" in tools, tools
     assert any(e.get("op_id", "").startswith("op-") for e in events), events
     assert any(e.get("duration_ms") is not None for e in events if e.get("type") == "op_ended")
+    assert any(
+        e.get("type") == "target_changed" and e.get("program") == "hello"
+        for e in events
+    ), events
 
-    print("LIVE SURFACE SMOKE OK", {"events": len(events), "tools": sorted(tools)})
+    print(
+        "LIVE SURFACE SMOKE OK",
+        {"events": len(events), "tools": sorted(tools), "mid_target": mid_target},
+    )
     return 0
 
 
