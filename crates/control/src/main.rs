@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! petard control process — Phase 2 MCP + ptrace + IR + human review surface.
+//! petard control process — Phase 3 MCP + ptrace + IR + isolation scale.
 
 mod debug;
 mod ir;
@@ -22,8 +22,25 @@ enum Transport {
     Stdio,
 }
 
+#[derive(Debug, Clone, ValueEnum)]
+enum SandboxBackend {
+    Docker,
+    StrongDocker,
+    Firecracker,
+}
+
+impl SandboxBackend {
+    fn as_str(&self) -> &'static str {
+        match self {
+            SandboxBackend::Docker => "docker",
+            SandboxBackend::StrongDocker => "strong-docker",
+            SandboxBackend::Firecracker => "firecracker",
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
-#[command(name = "petard-control", about = "petard Phase 2 control process (MCP + ptrace + IR + review)")]
+#[command(name = "petard-control", about = "petard Phase 3 control process (MCP + ptrace + IR + scale)")]
 struct Cli {
     /// MCP transport
     #[arg(long, value_enum, default_value_t = Transport::Tcp)]
@@ -40,6 +57,10 @@ struct Cli {
     /// Human review / projection output directory
     #[arg(long, default_value = "/review")]
     review: PathBuf,
+
+    /// Isolation backend label recorded in IR (docker | strong-docker | firecracker)
+    #[arg(long, value_enum, default_value_t = SandboxBackend::Docker)]
+    sandbox_backend: SandboxBackend,
 }
 
 #[tokio::main]
@@ -56,10 +77,18 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&cli.workspace).ok();
     std::fs::create_dir_all(&cli.review).ok();
 
-    let state = Arc::new(Mutex::new(AppState::new(cli.workspace.clone(), cli.review.clone())));
+    let backend = std::env::var("PETARD_SANDBOX")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cli.sandbox_backend.as_str().to_string());
+
+    let mut app = AppState::new(cli.workspace.clone(), cli.review.clone());
+    app.session.ir.set_sandbox_backend(&backend);
+    let state = Arc::new(Mutex::new(app));
     tracing::info!(
         workspace = %cli.workspace.display(),
         review = %cli.review.display(),
+        sandbox_backend = %backend,
         "petard-control starting"
     );
 

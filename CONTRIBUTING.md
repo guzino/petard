@@ -1,6 +1,6 @@
 # Contributing
 
-Product: **petard** (agent-native IDE). Current phase: human review surface (dashboard, constraints, snapshots).
+Product: **petard** (agent-native IDE). Current phase: isolation and scale (multi-target, IR deltas, evidence, sandbox backends).
 
 ## Before you open a PR
 
@@ -13,6 +13,7 @@ docker compose up --build
 python examples/smoke_review_fixes.py
 python examples/smoke_phase1_ir.py
 python examples/smoke_phase2_human.py
+python examples/smoke_phase3_scale.py
 ```
 
 ## Commit and PR text

@@ -1,12 +1,14 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Phase 1 structured IR: typed semantic graph with stable IDs and provenance.
+//! Phase 3 structured IR: semantic graph, incremental deltas, evidence.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const CHANGE_LOG_CAP: usize = 512;
 
 pub type NodeId = String;
 
@@ -115,34 +117,110 @@ pub struct Edge {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IrChangeOp {
+    UpsertNode,
+    RemoveNode,
+    UpsertEdge,
+    RemoveEdge,
+    Meta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IrChange {
+    pub version: u32,
+    pub op: IrChangeOp,
+    pub id: String,
+    pub kind: Option<String>,
+    pub at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IrGraph {
     pub version: u32,
     pub phase: u32,
     pub updated_at_unix_ms: u64,
     /// Live debuggee Process node id. Never inferred by BTreeMap scan.
     pub active_process_id: Option<NodeId>,
+    /// Isolation backend label (docker, firecracker, strong-docker, ...).
+    #[serde(default)]
+    pub sandbox_backend: String,
     pub nodes: BTreeMap<NodeId, Node>,
     pub edges: BTreeMap<String, Edge>,
     pub graph_provenance: Provenance,
+    /// Ring buffer of recent graph mutations for incremental clients.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub change_log: VecDeque<IrChange>,
 }
 
 impl IrGraph {
     pub fn new() -> Self {
         Self {
             version: 0,
-            phase: 2,
+            phase: 3,
             updated_at_unix_ms: now_ms(),
             active_process_id: None,
+            sandbox_backend: "docker".into(),
             nodes: BTreeMap::new(),
             edges: BTreeMap::new(),
             graph_provenance: Provenance::system("ir_graph"),
+            change_log: VecDeque::new(),
         }
+    }
+
+    pub fn set_sandbox_backend(&mut self, backend: &str) {
+        self.sandbox_backend = backend.to_string();
+        self.touch();
+        self.record_change(IrChangeOp::Meta, "sandbox_backend", Some("meta"));
     }
 
     pub fn touch(&mut self) {
         self.version += 1;
         self.updated_at_unix_ms = now_ms();
         self.graph_provenance.touch();
+    }
+
+    /// Append a change stamped with the current `version` (call after `touch`).
+    fn record_change(&mut self, op: IrChangeOp, id: impl Into<String>, kind: Option<&str>) {
+        self.change_log.push_back(IrChange {
+            version: self.version,
+            op,
+            id: id.into(),
+            kind: kind.map(str::to_string),
+            at_unix_ms: now_ms(),
+        });
+        while self.change_log.len() > CHANGE_LOG_CAP {
+            self.change_log.pop_front();
+        }
+    }
+
+    /// Incremental view: changes with version > since_version.
+    /// `needs_full` is true when the ring buffer no longer covers since_version+1.
+    pub fn delta_since(&self, since_version: u32) -> Value {
+        let changes: Vec<_> = self
+            .change_log
+            .iter()
+            .filter(|c| c.version > since_version)
+            .cloned()
+            .collect();
+        let needs_full = if since_version >= self.version {
+            false
+        } else if self.change_log.is_empty() {
+            since_version < self.version
+        } else {
+            self.change_log
+                .front()
+                .map(|c| c.version > since_version + 1)
+                .unwrap_or(true)
+        };
+        json!({
+            "since_version": since_version,
+            "current_version": self.version,
+            "phase": self.phase,
+            "needs_full": needs_full,
+            "change_count": changes.len(),
+            "changes": changes,
+        })
     }
 
     /// Stable ID independent of insertion order: `{kind}:{key}`.
@@ -170,8 +248,12 @@ impl IrGraph {
         props: BTreeMap<String, Value>,
         provenance: Provenance,
     ) -> NodeId {
+        let kind_s = serde_json::to_value(kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string));
         let id = self.upsert_node_silent(kind, key, label, props, provenance);
         self.touch();
+        self.record_change(IrChangeOp::UpsertNode, &id, kind_s.as_deref());
         id
     }
 
@@ -214,8 +296,12 @@ impl IrGraph {
         props: BTreeMap<String, Value>,
         provenance: Provenance,
     ) -> String {
+        let kind_s = serde_json::to_value(kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string));
         let id = self.upsert_edge_silent(kind, from, to, props, provenance);
         self.touch();
+        self.record_change(IrChangeOp::UpsertEdge, &id, kind_s.as_deref());
         id
     }
 
@@ -250,6 +336,12 @@ impl IrGraph {
         id
     }
 
+    fn remove_node_silent(&mut self, id: &str) {
+        if self.nodes.remove(id).is_some() {
+            self.edges.retain(|_, e| e.from != id && e.to != id);
+        }
+    }
+
     fn remove_nodes_with_prefix_silent(&mut self, prefix: &str) {
         let ids: Vec<_> = self
             .nodes
@@ -258,8 +350,7 @@ impl IrGraph {
             .cloned()
             .collect();
         for id in ids {
-            self.nodes.remove(&id);
-            self.edges.retain(|_, e| e.from != id && e.to != id);
+            self.remove_node_silent(&id);
         }
     }
 
@@ -271,6 +362,7 @@ impl IrGraph {
             "memory_region:",
             "address_range:",
             "patch:",
+            "thread:",
         ] {
             self.remove_nodes_with_prefix_silent(prefix);
         }
@@ -331,16 +423,20 @@ impl IrGraph {
         bps: impl Iterator<Item = (u64, u64, bool, u64)>,
         process_id: Option<&str>,
     ) {
-        self.remove_nodes_with_prefix_silent("breakpoint:");
-        for (id, addr, enabled, hit_count) in bps {
+        // Incremental: drop only stale breakpoint nodes, upsert current set.
+        let mut keep = BTreeMap::<String, ()>::new();
+        let entries: Vec<_> = bps.collect();
+        for (id, addr, enabled, hit_count) in &entries {
             let key = format!("0x{addr:x}");
+            let node_id = Self::stable_id(NodeKind::Breakpoint, &key);
+            keep.insert(node_id.clone(), ());
             let mut props = BTreeMap::new();
             props.insert("runtime_id".into(), json!(id));
             props.insert("addr".into(), json!(addr));
             props.insert("addr_hex".into(), json!(format!("0x{addr:x}")));
             props.insert("enabled".into(), json!(enabled));
             props.insert("hit_count".into(), json!(hit_count));
-            let node_id = self.upsert_node_silent(
+            self.upsert_node_silent(
                 NodeKind::Breakpoint,
                 &key,
                 format!("bp@0x{addr:x}"),
@@ -357,7 +453,17 @@ impl IrGraph {
                 );
             }
         }
+        let stale: Vec<_> = self
+            .nodes
+            .keys()
+            .filter(|k| k.starts_with("breakpoint:") && !keep.contains_key(k.as_str()))
+            .cloned()
+            .collect();
+        for id in stale {
+            self.remove_node_silent(&id);
+        }
         self.touch();
+        self.record_change(IrChangeOp::Meta, "sync_breakpoints", Some("breakpoint"));
     }
 
     pub fn record_memory_op(&mut self, addr: u64, len: usize, op: &str, process_id: Option<&str>) {
@@ -400,15 +506,17 @@ impl IrGraph {
         maps: &[(u64, u64, &str, &str)],
         process_id: &str,
     ) {
-        self.remove_nodes_with_prefix_silent("memory_region:");
+        let mut keep = BTreeMap::<String, ()>::new();
         for (start, end, perms, path) in maps {
             let key = format!("0x{start:x}-0x{end:x}");
+            let node_id = Self::stable_id(NodeKind::MemoryRegion, &key);
+            keep.insert(node_id.clone(), ());
             let mut props = BTreeMap::new();
             props.insert("start".into(), json!(start));
             props.insert("end".into(), json!(end));
             props.insert("perms".into(), json!(perms));
             props.insert("path".into(), json!(path));
-            let node_id = self.upsert_node_silent(
+            self.upsert_node_silent(
                 NodeKind::MemoryRegion,
                 &key,
                 if path.is_empty() {
@@ -427,7 +535,156 @@ impl IrGraph {
                 Provenance::system("maps"),
             );
         }
+        let stale: Vec<_> = self
+            .nodes
+            .keys()
+            .filter(|k| k.starts_with("memory_region:") && !keep.contains_key(k.as_str()))
+            .cloned()
+            .collect();
+        for id in stale {
+            self.remove_node_silent(&id);
+        }
         self.touch();
+        self.record_change(IrChangeOp::Meta, "sync_memory_maps", Some("memory_region"));
+    }
+
+    /// Sync Thread nodes from `/proc` task list (tid, state).
+    pub fn sync_threads(&mut self, process_id: &str, threads: &[(i32, &str)]) {
+        let mut keep = BTreeMap::<String, ()>::new();
+        for (tid, state) in threads {
+            let key = tid.to_string();
+            let node_id = Self::stable_id(NodeKind::Thread, &key);
+            keep.insert(node_id.clone(), ());
+            let mut props = BTreeMap::new();
+            props.insert("tid".into(), json!(tid));
+            props.insert("state".into(), json!(state));
+            props.insert("process_id".into(), json!(process_id));
+            self.upsert_node_silent(
+                NodeKind::Thread,
+                &key,
+                format!("thread:{tid}"),
+                props,
+                Provenance::system("list_threads"),
+            );
+            self.upsert_edge_silent(
+                EdgeKind::Contains,
+                process_id,
+                &node_id,
+                BTreeMap::new(),
+                Provenance::system("list_threads"),
+            );
+        }
+        let stale: Vec<_> = self
+            .nodes
+            .keys()
+            .filter(|k| {
+                if !k.starts_with("thread:") {
+                    return false;
+                }
+                if keep.contains_key(k.as_str()) {
+                    return false;
+                }
+                self.nodes
+                    .get(k.as_str())
+                    .and_then(|n| n.props.get("process_id"))
+                    .and_then(|v| v.as_str())
+                    == Some(process_id)
+            })
+            .cloned()
+            .collect();
+        for id in stale {
+            self.remove_node_silent(&id);
+        }
+        self.touch();
+        self.record_change(IrChangeOp::Meta, "sync_threads", Some("thread"));
+    }
+
+    pub fn record_test(
+        &mut self,
+        key: &str,
+        name: &str,
+        result: &str,
+        covers: Option<&str>,
+        detail: Option<&str>,
+    ) -> Result<(NodeId, Option<String>), String> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("test key required".into());
+        }
+        let mut props = BTreeMap::new();
+        props.insert("name".into(), json!(name));
+        props.insert("result".into(), json!(result));
+        if let Some(d) = detail.map(str::trim).filter(|s| !s.is_empty()) {
+            props.insert("detail".into(), json!(d));
+        }
+        let node_id = self.upsert_node(
+            NodeKind::Test,
+            key,
+            format!("test:{key}"),
+            props,
+            Provenance::agent("record_test"),
+        );
+        let edge_id = if let Some(target) = covers {
+            if !self.nodes.contains_key(target) {
+                return Err(format!("covers target not found: {target}"));
+            }
+            Some(self.upsert_edge(
+                EdgeKind::Covers,
+                &node_id,
+                target,
+                BTreeMap::new(),
+                Provenance::agent("record_test"),
+            ))
+        } else {
+            None
+        };
+        Ok((node_id, edge_id))
+    }
+
+    pub fn record_trace(
+        &mut self,
+        key: &str,
+        summary: &str,
+        events: Option<Value>,
+        target: Option<&str>,
+    ) -> Result<(NodeId, Option<String>), String> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("trace key required".into());
+        }
+        let mut props = BTreeMap::new();
+        props.insert("summary".into(), json!(summary));
+        if let Some(ev) = events {
+            props.insert("events".into(), ev);
+        }
+        let node_id = self.upsert_node(
+            NodeKind::Trace,
+            key,
+            format!("trace:{key}"),
+            props,
+            Provenance::agent("record_trace"),
+        );
+        let target_id = match target {
+            Some(t) if !t.is_empty() => {
+                if !self.nodes.contains_key(t) {
+                    return Err(format!("trace target not found: {t}"));
+                }
+                Some(t.to_string())
+            }
+            _ => self.active_process_id.clone(),
+        };
+        let edge_id = if let Some(t) = target_id {
+            Some(self.upsert_edge(
+                EdgeKind::EvidencedBy,
+                &t,
+                &node_id,
+                BTreeMap::new(),
+                Provenance::agent("record_trace"),
+            ))
+        } else {
+            None
+        };
+        Ok((node_id, edge_id))
     }
 
     /// Live Process only. Historical Process nodes are never returned here.

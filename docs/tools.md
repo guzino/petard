@@ -1,4 +1,4 @@
-# MCP tool schemas (Phase 2)
+# MCP tool schemas (Phase 3)
 
 Authoritative runtime schemas come from `tools/list` on the control process. This page mirrors them for humans.
 
@@ -10,7 +10,7 @@ Framing: newline-delimited JSON-RPC 2.0 over TCP `7400` (or `--transport stdio`)
 { "binary": "/usr/local/bin/hello", "args": [], "env": {} }
 ```
 
-Returns `{ "pid": number, "maps": [MapEntry] }`.
+Returns `{ "pid": number, "maps": [MapEntry], "active_pid", "target_count" }`. Phase 3 allows multiple live targets; the newest launch becomes active.
 
 ## attach
 
@@ -26,7 +26,15 @@ After a soft-BP hit, `continue` single-steps past the restored instruction befor
 
 ## detach / reset
 
-Empty arguments. `detach` restores soft-BP bytes and detaches. `reset` SIGKILLs if needed and clears the session so `launch` can run again without restarting the container.
+Empty arguments. `detach` restores soft-BP bytes and detaches the **active** target. `reset` SIGKILLs **all** targets and clears the session.
+
+## list_targets / select_target / list_threads
+
+```json
+{ "pid": 42 }
+```
+
+`list_targets` lists live debuggees. `select_target` switches the active pid. `list_threads` reads `/proc/pid/task` and syncs `thread:{tid}` IR nodes.
 
 ## read_memory
 
@@ -60,17 +68,19 @@ Returns `{ "addr", "len", "data_hex" }`.
 { "id": 1 }
 ```
 
-## maps / snapshot_ir / project
+## maps / snapshot_ir / project / snapshot_ir_delta
 
-Empty arguments.
+`snapshot_ir` returns the Phase 3 graph (`phase` is `3`) including `sandbox_backend` and optional `change_log`.
 
-`snapshot_ir` returns the Phase 2 graph: `nodes` / `edges` keyed by stable IDs, each with provenance. `phase` is `2`.
+```json
+{ "since_version": 12 }
+```
+
+`snapshot_ir_delta` returns `{ since_version, current_version, needs_full, changes[] }`. If the ring buffer no longer covers `since_version+1`, `needs_full` is true.
 
 `project` writes `review/dashboard.html` (diffs + evidence), `ir.json`, `DIFF.patch`, `EVIDENCE.md`, `PROVENANCE.md`, and a workspace snapshot.
 
 ## apply_constraint
-
-Human feedback into the IR.
 
 ```json
 {
@@ -82,9 +92,17 @@ Human feedback into the IR.
 }
 ```
 
-- `kind`: `contract` (hard rule) or `intent` (guidance). Default `contract`.
-- Creates `contract:{key}` or `intent:{key}` with author `human`.
-- Adds a `constrained_by` edge from `target` (or active process) to the constraint node.
+## record_test / record_trace
+
+```json
+{ "key": "hello-smoke", "name": "hello launches", "result": "pass", "covers": "process:20" }
+```
+
+```json
+{ "key": "launch-path", "summary": "two hellos", "events": [], "target": "process:20" }
+```
+
+Creates `test:` / `trace:` nodes with `covers` / `evidenced_by` edges.
 
 ## snapshot_sandbox / list_snapshots / restore_snapshot
 
@@ -92,8 +110,4 @@ Human feedback into the IR.
 { "id": "before-patch", "note": "optional note" }
 ```
 
-`snapshot_sandbox` writes `review/snapshots/{id}/meta.json`, `ir.json`, and a `workspace/` copy. It also inserts a `Snapshot` evidence node. It does **not** capture a live ptrace memory image.
-
-`list_snapshots` returns saved metas.
-
-`restore_snapshot` replaces the in-memory IR from a snapshot. Requires no live target (`detach` / `reset` first). Restored Process nodes are marked non-live; call `launch` / `attach` for a new debuggee.
+IR+workspace under `review/snapshots/`. Restore requires no live target and does not revive ptrace.

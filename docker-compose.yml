@@ -1,8 +1,9 @@
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
 #
-# One-command Phase 2 sandbox:
+# One-command Phase 3 sandbox:
 #   docker compose up --build
+# Stronger overlay: docker compose -f docker-compose.yml -f docker-compose.strong.yml up --build
 #
 # MCP TCP: localhost:7400 (newline-delimited JSON-RPC / MCP tools)
 
@@ -11,7 +12,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: petard-control:phase2
+    image: petard-control:phase3
     container_name: petard-control
     ports:
       - "7400:7400"
@@ -21,6 +22,7 @@ services:
       - ./targets/hello/hello.c:/workspace/hello.c:ro
     environment:
       RUST_LOG: petard_control=info
+      PETARD_SANDBOX: docker
     # Isolation defaults for Phase 0. ptrace requires SYS_PTRACE.
     cap_drop:
       - ALL

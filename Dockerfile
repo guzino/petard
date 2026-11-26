@@ -70,5 +70,7 @@ EXPOSE 7400
 
 ENV RUST_LOG=petard_control=info
 
+ENV PETARD_SANDBOX=docker
+
 ENTRYPOINT ["/usr/local/bin/petard-control"]
-CMD ["--transport", "tcp", "--bind", "0.0.0.0:7400", "--workspace", "/workspace", "--review", "/review"]
+CMD ["--transport", "tcp", "--bind", "0.0.0.0:7400", "--workspace", "/workspace", "--review", "/review", "--sandbox-backend", "docker"]

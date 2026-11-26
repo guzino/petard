@@ -121,10 +121,11 @@ fn write_status(ir: &IrGraph, review: &Path) -> Result<()> {
         .unwrap_or_else(|| "- active process: (none)".into());
 
     let body = format!(
-        "# petard projection (Phase 2)\n\n\
+        "# petard projection (Phase 3)\n\n\
          Review surface: open `dashboard.html` for diffs + evidence side-by-side.\n\n\
          - IR version: {}\n\
          - phase: {}\n\
+         - sandbox_backend: {}\n\
          - updated_at_unix_ms: {}\n\
          - active_process_id: {}\n\
          - nodes: {}\n\
@@ -144,6 +145,11 @@ fn write_status(ir: &IrGraph, review: &Path) -> Result<()> {
          - `workspace_snapshot/` - copy of `/workspace`\n",
         ir.version,
         ir.phase,
+        if ir.sandbox_backend.is_empty() {
+            "(unset)"
+        } else {
+            ir.sandbox_backend.as_str()
+        },
         ir.updated_at_unix_ms,
         ir.active_process_id.as_deref().unwrap_or("(none)"),
         ir.nodes.len(),

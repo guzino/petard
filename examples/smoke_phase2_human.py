@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import socket
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -108,29 +109,30 @@ def main() -> int:
         )
         assert intent["node_id"] == "intent:prefer-small-diffs"
 
+        snap_id = f"phase2-smoke-{int(time.time())}"
         snap = c.tool(
             "snapshot_sandbox",
-            {"id": "phase2-smoke", "note": "after constraints"},
+            {"id": snap_id, "note": "after constraints"},
         )
-        assert snap["id"] == "phase2-smoke"
+        assert snap["id"] == snap_id
         assert snap["meta"]["restores_live_process"] is False
         listed = c.tool("list_snapshots")
-        assert any(s.get("id") == "phase2-smoke" for s in listed["snapshots"])
+        assert any(s.get("id") == snap_id for s in listed["snapshots"])
 
         # restore must refuse while live
         try:
-            c.tool("restore_snapshot", {"id": "phase2-smoke"})
+            c.tool("restore_snapshot", {"id": snap_id})
             raise AssertionError("restore should fail with live target")
         except RuntimeError as e:
             assert "live target" in str(e).lower() or "detach" in str(e).lower(), e
 
         c.tool("reset")
-        restored = c.tool("restore_snapshot", {"id": "phase2-smoke"})
+        restored = c.tool("restore_snapshot", {"id": snap_id})
         assert restored["restores_live_process"] is False
         assert restored["active_process_id"] is None
 
         ir = c.tool("snapshot_ir")
-        assert ir.get("phase") == 2, ir.get("phase")
+        assert ir.get("phase") >= 2, ir.get("phase")
         assert ir.get("active_process_id") is None
         assert "contract:no-x-writes" in ir["nodes"]
         assert "intent:prefer-small-diffs" in ir["nodes"]
@@ -152,7 +154,7 @@ def main() -> int:
         assert "Evidence" in html
         ev = evidence.read_text(encoding="utf-8")
         assert "no-x-writes" in ev
-        assert "phase2-smoke" in ev or "snapshot" in ev.lower()
+        assert snap_id in ev or "snapshot" in ev.lower()
 
         print(
             "PHASE2 HUMAN SMOKE OK",

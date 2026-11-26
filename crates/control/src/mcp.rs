@@ -205,6 +205,64 @@ pub fn tool_schemas() -> Value {
                 },
                 "required": ["id"]
             }
+        },
+        {
+            "name": "list_targets",
+            "description": "List live debuggee processes in the multi-target session.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "select_target",
+            "description": "Select which live pid is active for subsequent control tools.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "pid": { "type": "integer" } },
+                "required": ["pid"]
+            }
+        },
+        {
+            "name": "list_threads",
+            "description": "List threads for the active process (/proc/pid/task) and sync Thread IR nodes.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "snapshot_ir_delta",
+            "description": "Incremental IR change log since a prior version (needs_full if ring buffer missed).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_version": { "type": "integer", "default": 0 }
+                }
+            }
+        },
+        {
+            "name": "record_test",
+            "description": "Record a Test evidence node (optional covers edge to a target node).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "name": { "type": "string" },
+                    "result": { "type": "string", "description": "pass|fail|skip|error|..." },
+                    "covers": { "type": "string", "description": "Optional node id covered by this test" },
+                    "detail": { "type": "string" }
+                },
+                "required": ["key", "name", "result"]
+            }
+        },
+        {
+            "name": "record_trace",
+            "description": "Record a Trace evidence node linked to a target (default: active process).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "events": {},
+                    "target": { "type": "string" }
+                },
+                "required": ["key", "summary"]
+            }
         }
     ])
 }
@@ -467,6 +525,72 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                     session, snapshots, ..
                 } = &mut *app;
                 snapshots.restore(&mut session.ir, id)
+            }
+            "list_targets" => Ok(app.session.list_targets()),
+            "select_target" => {
+                let pid = args
+                    .get("pid")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| anyhow::anyhow!("pid required"))? as i32;
+                app.session.select_target(pid)
+            }
+            "list_threads" => app.session.list_threads(),
+            "snapshot_ir_delta" => {
+                let since = args
+                    .get("since_version")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                Ok(app.session.snapshot_ir_delta(since))
+            }
+            "record_test" => {
+                let key = args
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("key required"))?;
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("name required"))?;
+                let result = args
+                    .get("result")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("result required"))?;
+                let covers = args.get("covers").and_then(|v| v.as_str());
+                let detail = args.get("detail").and_then(|v| v.as_str());
+                let (node_id, edge_id) = app
+                    .session
+                    .ir
+                    .record_test(key, name, result, covers, detail)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                Ok(json!({
+                    "ok": true,
+                    "node_id": node_id,
+                    "edge_id": edge_id,
+                    "ir_version": app.session.ir.version,
+                }))
+            }
+            "record_trace" => {
+                let key = args
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("key required"))?;
+                let summary = args
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("summary required"))?;
+                let events = args.get("events").cloned();
+                let target = args.get("target").and_then(|v| v.as_str());
+                let (node_id, edge_id) = app
+                    .session
+                    .ir
+                    .record_trace(key, summary, events, target)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                Ok(json!({
+                    "ok": true,
+                    "node_id": node_id,
+                    "edge_id": edge_id,
+                    "ir_version": app.session.ir.version,
+                }))
             }
             other => Err(anyhow::anyhow!("unknown tool: {other}")),
         }
