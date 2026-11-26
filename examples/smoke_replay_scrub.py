@@ -91,6 +91,12 @@ def main() -> int:
     assert "scheduleScrub" in html
     assert "settleScrub" in html
     assert "__PETARD_BOARD__" in html
+    # Layout stability for scrub (UI tester: fixed hero/filter slots, settle dy ~0).
+    assert "height: 9.75rem" in html
+    assert "height: 3.15rem" in html
+    assert "max-height: 11rem" in html
+    assert "updateChrome" in html
+    assert "settleCompanion && !replaying" in html
     readme = open("README.md", encoding="utf-8").read()
     assert "Replay (flight scrubber)" in readme
     assert "Release the pointer" in readme

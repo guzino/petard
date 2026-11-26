@@ -36,6 +36,17 @@ Apply to all petard code, commits, PRs, and docs. Open-source quality: clear, bo
 - Name evidence clearly (`smoke_phase1_after_relaunch.log`, `mcp-tools-list.png`).
 - Do not dump huge terminal scrolls into chat only — put the durable copy on GitHub.
 
+### Review threads
+
+- Reviewer resolves GitHub comment threads that are fixed after re-check.
+- For skipped or deferred findings, reviewer posts a clear PR comment (with agent prefix) stating what was skipped and why.
+
+### UI tester bugs
+
+- **Petard UI tester** files defects as GitHub **issues** on `guzino/petard` (`gh issue create`), never as PRs.
+- Issue title and body start with `[Petard UI tester]`. Attach or link screenshots/gists; optional one-line comment on a related PR with the issue URL only.
+- Software Engineer opens fix PRs that reference `Fixes #N` / `Closes #N`.
+
 ## Code style: self-explanatory, minimal comments
 
 - **Names over comments.** Types, functions, modules, and variables should make intent obvious. If you need a comment to explain what, rename instead.
@@ -53,4 +64,4 @@ Apply to all petard code, commits, PRs, and docs. Open-source quality: clear, bo
 
 ## Reviewer expectations
 
-Reviewers enforce this charter (see Project store docs/reviewer-charter.md). Encoding corruption, control-byte leakage in comments, vague PR text, or comment-heavy opaque naming are valid nits or blockers when they hurt reviewability.
+Reviewers enforce this charter and [reviewer-charter.md](reviewer-charter.md). Encoding corruption, control-byte leakage in comments, vague PR text, or comment-heavy opaque naming are valid nits or blockers when they hurt reviewability.
