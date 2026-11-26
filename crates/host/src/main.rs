@@ -103,6 +103,20 @@ struct HostState {
     host_local_mechanical_ops: u32,
     /// Approx chars in the last context pack (budget check).
     last_context_pack_chars: u32,
+    /// P3: fingerprint / object-cache hits on exec_build.
+    build_cache_hits: u32,
+    /// P3: real compiles (cache miss / partial / link).
+    build_cache_misses: u32,
+    /// P3: wall ms of last exec_build.
+    last_build_ms: u64,
+    /// P3: hit | partial | link | miss from last exec_build.
+    last_build_cache: Option<String>,
+    /// P3: background rebuilds started after promote.
+    speculative_rebuilds: u32,
+    /// P3: speculative rebuilds joined instead of cold wait.
+    speculative_rebuild_joined: u32,
+    /// P3: real compiles this turn (non-hit).
+    rebuilds_this_turn: u32,
     control: String,
     workspace: PathBuf,
     project: Option<Project>,
@@ -133,6 +147,13 @@ impl HostState {
             fast_model_rounds: 0,
             host_local_mechanical_ops: 0,
             last_context_pack_chars: 0,
+            build_cache_hits: 0,
+            build_cache_misses: 0,
+            last_build_ms: 0,
+            last_build_cache: None,
+            speculative_rebuilds: 0,
+            speculative_rebuild_joined: 0,
+            rebuilds_this_turn: 0,
             control,
             workspace,
             project: None,
@@ -174,6 +195,13 @@ impl HostState {
             "fast_model_rounds": self.fast_model_rounds,
             "host_local_mechanical_ops": self.host_local_mechanical_ops,
             "last_context_pack_chars": self.last_context_pack_chars,
+            "build_cache_hits": self.build_cache_hits,
+            "build_cache_misses": self.build_cache_misses,
+            "last_build_ms": self.last_build_ms,
+            "last_build_cache": self.last_build_cache,
+            "speculative_rebuilds": self.speculative_rebuilds,
+            "speculative_rebuild_joined": self.speculative_rebuild_joined,
+            "rebuilds_this_turn": self.rebuilds_this_turn,
             "fast_model": self.model.fast_model,
             "control": self.control,
             "ok": self.status != HostStatus::Error,
@@ -774,8 +802,16 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     match toolchain::exec_build(&root, profile, &body_json).await {
                         Ok(v) => {
                             let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let build_ms = v
+                                .get("build_ms")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0);
+                            let cache = v
+                                .get("cache")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("miss");
                             let summary = format!(
-                                "source={}, output={}",
+                                "source={}, output={}, cache={cache}",
                                 body_json
                                     .get("source")
                                     .and_then(|x| x.as_str())
@@ -785,25 +821,42 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                                     .and_then(|x| x.as_str())
                                     .unwrap_or("-")
                             );
-                            turn::emit_host_op_pub("exec_build", &summary, ok, None, 0).await;
-                            if ok {
+                            turn::emit_host_op_pub(
+                                "exec_build",
+                                &summary,
+                                ok,
+                                None,
+                                build_ms,
+                            )
+                            .await;
+                            {
                                 let mut st = state.lock().await;
-                                st.last_build_args = Some(body_json.clone());
-                                if let Some(out) = body_json
-                                    .get("output")
-                                    .and_then(|x| x.as_str())
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    st.last_run_binary_path = Some(out.to_string());
-                                } else if let Some(bin) =
-                                    v.get("binary").and_then(|x| x.as_str())
-                                {
-                                    st.last_run_binary_path = Some(bin.to_string());
+                                st.last_build_ms = build_ms;
+                                st.last_build_cache = Some(cache.to_string());
+                                if cache == "hit" {
+                                    st.build_cache_hits =
+                                        st.build_cache_hits.saturating_add(1);
+                                } else {
+                                    st.build_cache_misses =
+                                        st.build_cache_misses.saturating_add(1);
+                                    st.rebuilds_this_turn =
+                                        st.rebuilds_this_turn.saturating_add(1);
                                 }
-                                st.push_board_op("exec_build", true, 0);
-                            } else {
-                                let mut st = state.lock().await;
-                                st.push_board_op("exec_build", false, 0);
+                                if ok {
+                                    st.last_build_args = Some(body_json.clone());
+                                    if let Some(out) = body_json
+                                        .get("output")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        st.last_run_binary_path = Some(out.to_string());
+                                    } else if let Some(bin) =
+                                        v.get("binary").and_then(|x| x.as_str())
+                                    {
+                                        st.last_run_binary_path = Some(bin.to_string());
+                                    }
+                                }
+                                st.push_board_op("exec_build", ok, build_ms);
                             }
                             (200, v)
                         }
