@@ -3,22 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>petard — live operations</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=Sora:wght@400;500;600&family=Fragment+Mono:wght@400&display=swap" rel="stylesheet">
 <style>
 :root {
-  --ink: #15202b;
-  --muted: #5c6b7a;
-  --paper: #e8eef2;
-  --board: #101820;
-  --board-ink: #f2e8c9;
-  --amber: #e8b84a;
-  --teal: #2a9d8f;
-  --danger: #e76f51;
-  --ok: #7cb342;
-  --line: rgba(242, 232, 201, 0.12);
+  --ink: #e8eef4;
+  --muted: #8b9aab;
+  --void: #070b10;
+  --panel: #0c1219;
+  --board: #0a1017;
+  --board-ink: #e6edf5;
+  --amber: #f0b429;
+  --teal: #3ecfbe;
+  --danger: #ff6b5a;
+  --ok: #8fd460;
+  --line: rgba(230, 237, 245, 0.08);
+  --glow: rgba(62, 207, 190, 0.08);
 }
 * { box-sizing: border-box; }
 html, body {
@@ -28,9 +31,10 @@ html, body {
   color: var(--ink);
   font-family: "Sora", sans-serif;
   background:
-    radial-gradient(1200px 700px at 8% -5%, #c5d8e6 0%, transparent 55%),
-    radial-gradient(900px 600px at 100% 10%, #d9e4c9 0%, transparent 50%),
-    linear-gradient(165deg, #dfe8ee 0%, var(--paper) 45%, #d4dde5 100%);
+    radial-gradient(1000px 620px at 12% -8%, rgba(46, 90, 120, 0.35) 0%, transparent 55%),
+    radial-gradient(800px 520px at 100% 0%, rgba(42, 110, 90, 0.18) 0%, transparent 48%),
+    radial-gradient(700px 480px at 50% 110%, rgba(20, 40, 70, 0.45) 0%, transparent 50%),
+    linear-gradient(168deg, #0a1016 0%, var(--void) 48%, #05080c 100%);
 }
 .hero {
   height: 100dvh;
@@ -60,6 +64,7 @@ html, body {
   letter-spacing: -0.04em;
   line-height: 0.92;
   margin: 0;
+  color: #f4f7fb;
 }
 .lede {
   margin: 0.3rem 0 0;
@@ -68,19 +73,69 @@ html, body {
   color: var(--muted);
   font-weight: 400;
 }
+.meta {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.45rem;
+  margin-top: 0.35rem;
+  text-align: right;
+}
+.target {
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  color: var(--ink);
+  max-width: min(28rem, 52vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.target .label {
+  display: block;
+  font-size: 0.62rem;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 0.15rem;
+}
+.target .name {
+  color: var(--amber);
+}
+.target.empty .name {
+  color: var(--muted);
+  font-style: normal;
+}
+.target .pid {
+  color: var(--muted);
+  margin-left: 0.45rem;
+}
+.conn {
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.7rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.conn.live { color: var(--teal); }
+.conn.dead { color: var(--danger); }
 .board-shell {
   position: relative;
   min-height: 0;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
-  border-radius: 2px;
+  border-radius: 4px;
   overflow: hidden;
   background:
-    linear-gradient(180deg, rgba(255,255,255,0.04), transparent 30%),
+    linear-gradient(180deg, rgba(255,255,255,0.03), transparent 28%),
+    radial-gradient(900px 280px at 0% 0%, var(--glow), transparent 60%),
     var(--board);
+  border: 1px solid rgba(230, 237, 245, 0.06);
   box-shadow:
-    0 30px 80px rgba(21, 32, 43, 0.28),
-    inset 0 1px 0 rgba(255,255,255,0.06);
+    0 28px 70px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255,255,255,0.04);
   animation: rise 0.7s ease-out 0.08s both;
 }
 .board-shell::before {
@@ -91,12 +146,11 @@ html, body {
     0deg,
     transparent,
     transparent 2px,
-    rgba(0,0,0,0.08) 2px,
-    rgba(0,0,0,0.08) 3px
+    rgba(0,0,0,0.14) 2px,
+    rgba(0,0,0,0.14) 3px
   );
   pointer-events: none;
-  opacity: 0.35;
-  mix-blend-mode: multiply;
+  opacity: 0.28;
 }
 .board-head {
   flex: none;
@@ -108,8 +162,9 @@ html, body {
   font-size: 0.68rem;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: rgba(242, 232, 201, 0.45);
+  color: rgba(230, 237, 245, 0.38);
   border-bottom: 1px solid var(--line);
+  background: rgba(0, 0, 0, 0.22);
 }
 .rows {
   list-style: none;
@@ -119,6 +174,7 @@ html, body {
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-color: rgba(230, 237, 245, 0.2) transparent;
 }
 .row {
   display: grid;
@@ -132,12 +188,12 @@ html, body {
   animation: slideIn 0.35s ease-out both;
 }
 .row.active {
-  background: linear-gradient(90deg, rgba(232,184,74,0.12), transparent 55%);
+  background: linear-gradient(90deg, rgba(240,180,41,0.14), transparent 55%);
 }
 .row .op { color: var(--amber); font-weight: 400; }
 .row .tool { font-size: 0.95rem; letter-spacing: 0.02em; }
 .row .summary {
-  color: rgba(242, 232, 201, 0.72);
+  color: rgba(230, 237, 245, 0.62);
   font-size: 0.82rem;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -152,19 +208,19 @@ html, body {
   font-size: 0.68rem;
   letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: var(--board);
+  color: #0a1017;
   background: var(--amber);
   padding: 0.2rem 0.45rem;
   animation: pulse 1.6s ease-in-out infinite;
 }
 .press.released {
   background: var(--teal);
-  color: #06201c;
+  color: #041512;
   animation: none;
 }
 .press.none {
   background: transparent;
-  color: rgba(242, 232, 201, 0.35);
+  color: rgba(230, 237, 245, 0.28);
   animation: none;
 }
 .status {
@@ -175,25 +231,9 @@ html, body {
 .status.in-flight { color: var(--amber); }
 .status.done { color: var(--ok); }
 .status.failed { color: var(--danger); }
-.conn {
-  flex: none;
-  margin-top: 0.35rem;
-  font-family: "Fragment Mono", monospace;
-  font-size: 0.7rem;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--muted);
-  white-space: nowrap;
-}
-.conn.live { color: var(--teal); }
-.conn.dead { color: var(--danger); }
-@media (max-width: 520px) {
-  .top { flex-direction: column; align-items: stretch; gap: 0.65rem; }
-  .conn { margin-top: 0; align-self: flex-start; }
-}
 .empty {
   padding: 3rem 1.25rem;
-  color: rgba(242, 232, 201, 0.4);
+  color: rgba(230, 237, 245, 0.32);
   font-family: "Fragment Mono", monospace;
   font-size: 0.85rem;
   letter-spacing: 0.06em;
@@ -219,6 +259,11 @@ html, body {
   .row .press-cell,
   .row .status { display: none; }
 }
+@media (max-width: 520px) {
+  .top { flex-direction: column; align-items: stretch; gap: 0.65rem; }
+  .meta { align-items: flex-start; text-align: left; margin-top: 0; }
+  .target { max-width: 100%; }
+}
 </style>
 </head>
 <body>
@@ -228,7 +273,13 @@ html, body {
         <h1 class="brand">petard</h1>
         <p class="lede">Live agent operations — watch every control call as it presses and releases the process.</p>
       </div>
-      <div class="conn" id="conn" aria-live="polite">connecting</div>
+      <div class="meta">
+        <div class="target empty" id="target" aria-live="polite">
+          <span class="label">Attached</span>
+          <span class="name" id="target-name">no target</span><span class="pid" id="target-pid"></span>
+        </div>
+        <div class="conn" id="conn" aria-live="polite">connecting</div>
+      </div>
     </header>
     <div class="board-shell" aria-label="Live operations board">
       <div class="board-head" aria-hidden="true">
@@ -244,7 +295,22 @@ html, body {
   const rowsEl = document.getElementById("rows");
   const empty = document.getElementById("empty");
   const conn = document.getElementById("conn");
+  const targetEl = document.getElementById("target");
+  const targetName = document.getElementById("target-name");
+  const targetPid = document.getElementById("target-pid");
   const ops = new Map();
+
+  function setTarget(pid, program) {
+    if (pid == null || !program) {
+      targetEl.classList.add("empty");
+      targetName.textContent = "no target";
+      targetPid.textContent = "";
+      return;
+    }
+    targetEl.classList.remove("empty");
+    targetName.textContent = program;
+    targetPid.textContent = "pid " + pid;
+  }
 
   function fmtMs(ms) {
     if (ms == null) return "--:--.--";
@@ -294,8 +360,13 @@ html, body {
   }
 
   function onEvent(ev) {
-    if (ev.type === "snapshot" && Array.isArray(ev.events)) {
-      ev.events.forEach(onEvent);
+    if (ev.type === "snapshot") {
+      if (ev.target) setTarget(ev.target.pid, ev.target.program);
+      if (Array.isArray(ev.events)) ev.events.forEach(onEvent);
+      return;
+    }
+    if (ev.type === "target_changed") {
+      setTarget(ev.pid, ev.program);
       return;
     }
     if (ev.type === "op_started") {
