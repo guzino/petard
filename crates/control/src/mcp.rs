@@ -108,7 +108,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "write_memory",
-            "description": "Write target memory from hex-encoded bytes. Live patch proves a fix only for this process; you must still promote with workspace_write and call project before ending the turn.",
+            "description": "Write target memory from hex-encoded bytes. For wrong live values / traps: call this to prove golden under the debugger BEFORE workspace_write. Live patch proves a fix only for this process; you must still promote with workspace_write and call project before ending the turn.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

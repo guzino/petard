@@ -382,6 +382,24 @@ async fn model_turn_inner(
             messages.push(ChatMsg::tool_result(id, content));
         }
 
+        // Mid-turn: launched and promoted with no live memory proof yet.
+        if close_loop_nudges < 2 {
+            let has_launch = turn_tools.iter().any(|t| t == "launch" || t == "attach");
+            let has_ww = turn_tools.iter().any(|t| t == "workspace_write");
+            let has_wm = turn_tools.iter().any(|t| t == "write_memory");
+            if has_launch && has_ww && !has_wm {
+                tracing::info!("host mid-turn live-proof-before-promote nudge");
+                close_loop_nudges += 1;
+                messages.push(ChatMsg::user(
+                    "Host check: you promoted after launch/attach without write_memory. \
+                     If this is a wrong live value or trap, call write_memory NOW to prove \
+                     golden under the debugger before further workspace_write. Then promote \
+                     source to match, verify run_binary, project."
+                        .to_string(),
+                ));
+            }
+        }
+
         round += 1;
         if outcome.finish_reason == "stop" && ops > 0 {
             // Some providers finish with stop after tools; ask once more without forcing tools.
