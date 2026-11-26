@@ -578,15 +578,24 @@ html, body {
   border-color: transparent;
 }
 .replay-slider {
+  flex: none;
   width: min(14rem, 42vw);
   accent-color: var(--amber);
 }
 .replay-meta {
+  flex: none;
+  box-sizing: border-box;
+  /* Reserve longest scrub labels (e.g. list_targets / select_target); ellipsis the rest. */
+  width: 18rem;
+  min-width: 18rem;
+  max-width: 18rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: "Fragment Mono", monospace;
   font-size: 0.68rem;
   color: rgba(230, 237, 245, 0.45);
   letter-spacing: 0.04em;
-  min-width: 9rem;
 }
 .row[hidden] { display: none !important; }
 .board-shell.replaying {
