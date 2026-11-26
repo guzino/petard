@@ -5,7 +5,7 @@ How the Software Engineer (or any Cursor agent on MAS-1) validates in-IDE develo
 ## Prerequisites
 
 1. `docker compose up --build` in `C:\Users\Public\repos\petard`
-2. Optional live model: gitignored `.env` with `PETARD_MODEL_PROVIDER=xai|openai` + key (see `.env.example`)
+2. Optional live model: gitignored `.env` with `PETARD_MODEL_PROVIDER=xai|openai|openrouter` + key (see `.env.example`)
 3. Cursor MCP config includes **petard-host** ([cursor-mcp-petard-host.md](cursor-mcp-petard-host.md))
 4. Open **http://127.0.0.1:7410/board** only if a human wants to watch strips (not required for the drive path)
 

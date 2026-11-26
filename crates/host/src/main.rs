@@ -598,7 +598,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                         String::new(),
                         Some(json!({
                             "ok": false,
-                            "error": "PETARD_MODEL_PROVIDER=openai but PETARD_MODEL_API_KEY (or OPENAI_API_KEY) is unset",
+                            "error": "live model provider selected but PETARD_MODEL_API_KEY (or OPENAI_API_KEY / XAI_API_KEY / OPENROUTER_API_KEY) is unset",
                             "provider": st.model.label(),
                             "provider_ready": false,
                         })),

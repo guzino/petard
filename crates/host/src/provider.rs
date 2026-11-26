@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pluggable model provider for host chat turns (H2).
-//! Default is stub (offline). `openai` / `xai` use OpenAI-compatible chat completions.
+//! Default is stub (offline). `openai` / `xai` / `openrouter` use OpenAI-compatible chat completions.
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -12,8 +12,10 @@ use std::time::Duration;
 
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
+const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 const DEFAULT_XAI_MODEL: &str = "grok-4-fast-non-reasoning";
+const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-opus-4.5";
 const DEFAULT_MAX_ROUNDS: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +27,7 @@ pub enum ProviderKind {
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub kind: ProviderKind,
-    /// Status label: stub | openai | xai
+    /// Status label: stub | openai | xai | openrouter
     pub label: String,
     pub api_key: Option<String>,
     pub base_url: String,
@@ -45,6 +47,7 @@ impl ModelConfig {
                 (ProviderKind::OpenaiCompatible, "openai".to_string())
             }
             "xai" | "grok" => (ProviderKind::OpenaiCompatible, "xai".to_string()),
+            "openrouter" | "or" => (ProviderKind::OpenaiCompatible, "openrouter".to_string()),
             other => {
                 tracing::warn!(provider = %other, "unknown PETARD_MODEL_PROVIDER; using stub");
                 (ProviderKind::Stub, "stub".to_string())
@@ -54,25 +57,28 @@ impl ModelConfig {
             .ok()
             .or_else(|| env::var("OPENAI_API_KEY").ok())
             .or_else(|| env::var("XAI_API_KEY").ok())
+            .or_else(|| env::var("OPENROUTER_API_KEY").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let default_base = if label == "xai" {
-            DEFAULT_XAI_BASE_URL
-        } else {
-            DEFAULT_OPENAI_BASE_URL
+        let default_base = match label.as_str() {
+            "xai" => DEFAULT_XAI_BASE_URL,
+            "openrouter" => DEFAULT_OPENROUTER_BASE_URL,
+            _ => DEFAULT_OPENAI_BASE_URL,
         };
         let base_url = env::var("PETARD_MODEL_BASE_URL")
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_base.to_string());
-        let default_model = if label == "xai" {
-            DEFAULT_XAI_MODEL
-        } else {
-            DEFAULT_OPENAI_MODEL
+        let default_model = match label.as_str() {
+            "xai" => DEFAULT_XAI_MODEL,
+            "openrouter" => DEFAULT_OPENROUTER_MODEL,
+            _ => DEFAULT_OPENAI_MODEL,
         };
-        let model = env::var("PETARD_MODEL_NAME")
+        // PETARD_MODEL preferred; PETARD_MODEL_NAME kept as alias.
+        let model = env::var("PETARD_MODEL")
             .ok()
+            .or_else(|| env::var("PETARD_MODEL_NAME").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_model.to_string());
@@ -208,7 +214,11 @@ pub async fn chat_completions(
     let key = cfg
         .api_key
         .as_deref()
-        .ok_or_else(|| anyhow!("PETARD_MODEL_API_KEY (or OPENAI_API_KEY) is required"))?;
+        .ok_or_else(|| {
+            anyhow!(
+                "PETARD_MODEL_API_KEY (or OPENAI_API_KEY / XAI_API_KEY / OPENROUTER_API_KEY) is required"
+            )
+        })?;
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     let body = json!({
         "model": cfg.model,

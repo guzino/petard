@@ -18,7 +18,7 @@ python examples/smoke_phase4_runtime.py
 python examples/smoke_live_surface.py
 ```
 
-Session shell: http://127.0.0.1:7410/ — board at `/board`. Run `python examples/smoke_host_shell.py`, `smoke_i1_project.py`, `smoke_i2_mount.py`, `smoke_h2_provider.py`, `smoke_petard_mcp_drive.py`, and `smoke_workspace_fs.py` for I0–I2 / H2 / B0–B4. For live model dogfood, copy `.env.example` to `.env` with `PETARD_MODEL_PROVIDER=openai` or `xai` and a key — never commit secrets. Cursor MCP: [docs/cursor-mcp-petard-host.md](docs/cursor-mcp-petard-host.md).
+Session shell: http://127.0.0.1:7410/ — board at `/board`. Run `python examples/smoke_host_shell.py`, `smoke_i1_project.py`, `smoke_i2_mount.py`, `smoke_h2_provider.py`, `smoke_petard_mcp_drive.py`, and `smoke_workspace_fs.py` for I0–I2 / H2 / B0–B4. For live model dogfood, copy `.env.example` to `.env` with `PETARD_MODEL_PROVIDER=openai`, `xai`, or `openrouter` and a key — never commit secrets. Cursor MCP: [docs/cursor-mcp-petard-host.md](docs/cursor-mcp-petard-host.md).
 
 
 ## Commit and PR text
