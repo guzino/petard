@@ -2,11 +2,11 @@
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
 """
-Run advantage experiments E1/E2/E3/E5 and score advantage vs SE file arm.
+Run advantage experiments E1–E8 and score advantage vs SE file arm.
 
 Usage:
   python examples/advantage_suite/run_suite.py              # all
-  python examples/advantage_suite/run_suite.py --only E5    # one exp (both arms when present)
+  python examples/advantage_suite/run_suite.py --only E6 E7 E8
   python examples/advantage_suite/run_suite.py --score-only # rescore existing JSON
 """
 
@@ -40,6 +40,18 @@ RUNNERS: dict[str, list[tuple[str, Path]]] = {
     "E5": [
         ("A", EXAMPLES / "advantage_e5" / "run_arm_a_petard.py"),
         ("B", EXAMPLES / "advantage_e5" / "run_arm_b_se.py"),
+    ],
+    "E6": [
+        ("A", EXAMPLES / "advantage_e6" / "run_arm_a_petard.py"),
+        ("B", EXAMPLES / "advantage_e6" / "run_arm_b_se.py"),
+    ],
+    "E7": [
+        ("A", EXAMPLES / "advantage_e7" / "run_arm_a_petard.py"),
+        ("B", EXAMPLES / "advantage_e7" / "run_arm_b_se.py"),
+    ],
+    "E8": [
+        ("A", EXAMPLES / "advantage_e8" / "run_arm_a_petard.py"),
+        ("B", EXAMPLES / "advantage_e8" / "run_arm_b_se.py"),
     ],
 }
 
@@ -119,6 +131,9 @@ def main() -> int:
     print(json.dumps(scored, indent=2))
     print("wrote", out)
     print("wrote", score_path)
+    # Prefer E6+ when those arms were the focus; else legacy thesis.
+    if args.only and set(args.only) <= {"E6", "E7", "E8"}:
+        return 0 if scored.get("e6_plus_met") else 2
     return 0 if scored.get("thesis_met") else 2
 
 

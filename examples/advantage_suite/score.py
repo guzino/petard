@@ -31,6 +31,11 @@ DBG = {
     "stop",
 }
 
+ATTACH_LIKE = {"attach", "launch", "reset", "continue", "detach"}
+
+# Experiments where Arm A invasive path (write_memory / live) should beat Arm B wall.
+INVASIVE_RATIO_EXPS = {"E5", "E7"}
+
 
 def count_ops(tools: list[str]) -> dict[str, int]:
     cats = {
@@ -40,6 +45,7 @@ def count_ops(tools: list[str]) -> dict[str, int]:
         "debugger": 0,
         "project": 0,
         "write_memory": 0,
+        "attach_like": 0,
         "other": 0,
     }
     for t in tools:
@@ -54,6 +60,8 @@ def count_ops(tools: list[str]) -> dict[str, int]:
             cats["debugger"] += 1
         elif t in DBG:
             cats["debugger"] += 1
+            if t in ATTACH_LIKE:
+                cats["attach_like"] += 1
         elif t == "project":
             cats["project"] += 1
         else:
@@ -71,16 +79,30 @@ def wm_before_source_edit(tools: list[str]) -> bool | None:
     return wm_i < wr_i
 
 
+def wm_then_promote(tools: list[str]) -> bool:
+    """True if some write_memory is later followed by workspace_write (live then promote)."""
+    for i, t in enumerate(tools):
+        if t != "write_memory":
+            continue
+        if any(u == "workspace_write" for u in tools[i + 1 :]):
+            return True
+    return False
+
+
 def score_arm(exp: str, evidence: dict[str, Any], *, petard: bool) -> dict[str, Any]:
     tools = list(evidence.get("tools_all") or evidence.get("tools") or [])
     counts = evidence.get("tool_counts") or count_ops(tools)
+    if isinstance(counts, dict) and "debugger" not in counts and tools:
+        counts = {**count_ops(tools), **counts}
+
     golden = bool(
         evidence.get("passed_golden")
         if "passed_golden" in evidence
         else evidence.get("passed")
     )
-    if exp == "E5" and "passed_golden" in evidence:
+    if exp in ("E5", "E7") and "passed_golden" in evidence:
         golden = bool(evidence["passed_golden"])
+
     project_called = bool(
         evidence.get("project_called")
         if "project_called" in evidence
@@ -100,25 +122,43 @@ def score_arm(exp: str, evidence: dict[str, Any], *, petard: bool) -> dict[str, 
     wm_before = evidence.get("write_memory_before_source_edit")
     if wm_before is None and tools:
         wm_before = wm_before_source_edit(tools)
+    wm_then = evidence.get("write_memory_then_promote")
+    if wm_then is None and tools:
+        wm_then = wm_then_promote(tools)
     interventions = int(evidence.get("interventions") or 0)
     wall = evidence.get("wall_seconds")
+    time_to_golden = evidence.get("time_to_golden")
+    if time_to_golden is None and golden and wall is not None:
+        time_to_golden = wall
+    attach_like = int(
+        evidence.get("attach_like_count")
+        if "attach_like_count" in evidence
+        else counts.get("attach_like", 0)
+    )
+    rebuilds = evidence.get("rebuilds")
+    promote = any(t == "workspace_write" for t in tools) or int(
+        evidence.get("workspace_write_count") or 0
+    ) > 0
+    # Live proof then durable promote: strict first-index order, or wm later followed by ww.
+    live_then_promote = bool(wm_before) or bool(wm_then)
 
     advantage = False
     if petard:
-        if exp in ("E1", "E2"):
+        if exp in ("E1", "E2", "E6"):
             advantage = golden and project_called and dbg > 0
         elif exp == "E3":
             advantage = project_called and dbg > 0 and wm
-        elif exp == "E5":
-            promote = any(t == "workspace_write" for t in tools) or int(
-                evidence.get("workspace_write_count") or 0
-            ) > 0
+        elif exp in ("E5", "E7"):
             advantage = (
                 golden
                 and project_called
                 and wm
-                and bool(wm_before)
+                and live_then_promote
                 and promote
+            )
+        elif exp == "E8":
+            advantage = (
+                golden and project_called and dbg > 0 and attach_like > 0
             )
     else:
         # File arm: golden only; debugger/project not expected.
@@ -128,16 +168,27 @@ def score_arm(exp: str, evidence: dict[str, Any], *, petard: bool) -> dict[str, 
         "exp": exp,
         "petard": petard,
         "wall_seconds": wall,
+        "time_to_golden": time_to_golden,
         "interventions": interventions,
         "golden": golden,
         "debugger_use_count": dbg,
+        "attach_like_count": attach_like,
         "workspace_count": counts.get("workspace", 0),
         "write_memory": wm,
         "write_memory_before_source_edit": wm_before,
+        "write_memory_then_promote": wm_then,
+        "live_then_promote": live_then_promote if petard else False,
+        "promote": promote if petard else False,
         "project_called": project_called,
+        "rebuilds": rebuilds,
         "tool_counts": counts,
         "advantage_met": advantage,
-        "passed_runner": bool(evidence.get("passed") or evidence.get("passed_e5")),
+        "passed_runner": bool(
+            evidence.get("passed")
+            or evidence.get("passed_e5")
+            or evidence.get("passed_e7")
+            or evidence.get("passed_e8")
+        ),
     }
 
 
@@ -145,9 +196,46 @@ def load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _pair_advantage_ratio(out: dict[str, Any]) -> None:
+    """wall_B / wall_A when Arm A used invasive path and both have walls."""
+    ratios: dict[str, Any] = {}
+    for exp in sorted({k.split("_", 1)[0] for k in out["arms"]}):
+        a = out["arms"].get(f"{exp}_A") or {}
+        b = out["arms"].get(f"{exp}_B") or {}
+        if a.get("error") or b.get("error"):
+            continue
+        wa = a.get("time_to_golden")
+        if wa is None:
+            wa = a.get("wall_seconds")
+        wb = b.get("time_to_golden")
+        if wb is None:
+            wb = b.get("wall_seconds")
+        invasive = bool(a.get("write_memory")) or exp in INVASIVE_RATIO_EXPS
+        if (
+            a.get("petard")
+            and invasive
+            and isinstance(wa, (int, float))
+            and isinstance(wb, (int, float))
+            and wa > 0
+        ):
+            ratios[exp] = {
+                "advantage_ratio": round(float(wb) / float(wa), 3),
+                "arm_a_seconds": wa,
+                "arm_b_seconds": wb,
+                "invasive_a": bool(a.get("write_memory")),
+                "note": "B/A time_to_golden (or wall); >1 means A faster",
+            }
+    out["advantage_ratios"] = ratios
+
+
 def score_paths(mapping: dict[str, Path]) -> dict[str, Any]:
     """mapping keys like E1_A, E1_B, E5_A, ..."""
-    out: dict[str, Any] = {"arms": {}, "thesis_met": False}
+    out: dict[str, Any] = {
+        "arms": {},
+        "thesis_met": False,
+        "e6_plus_met": False,
+        "advantage_ratios": {},
+    }
     for key, path in mapping.items():
         if not path.exists():
             out["arms"][key] = {"error": f"missing {path}"}
@@ -161,14 +249,24 @@ def score_paths(mapping: dict[str, Path]) -> dict[str, Any]:
         scored["path"] = str(path)
         out["arms"][key] = scored
 
-    # Thesis: E1 Arm A advantage, ideally E5 too.
+    _pair_advantage_ratio(out)
+
+    # Thesis (legacy): E1 Arm A advantage, and E5 when present.
     e1 = out["arms"].get("E1_A") or {}
     e5 = out["arms"].get("E5_A") or {}
-    out["thesis_met"] = bool(e1.get("advantage_met")) and (
-        not e5 or bool(e5.get("advantage_met")) or "E5_A" not in out["arms"]
-    )
+    out["thesis_met"] = bool(e1.get("advantage_met"))
     if "E5_A" in out["arms"]:
-        out["thesis_met"] = bool(e1.get("advantage_met")) and bool(e5.get("advantage_met"))
+        out["thesis_met"] = bool(e1.get("advantage_met")) and bool(
+            e5.get("advantage_met")
+        )
+
+    # E6+ expansion: all present E6/E7/E8 Arm A advantage_met.
+    e6p = []
+    for exp in ("E6", "E7", "E8"):
+        key = f"{exp}_A"
+        if key in out["arms"] and "error" not in (out["arms"][key] or {}):
+            e6p.append(bool(out["arms"][key].get("advantage_met")))
+    out["e6_plus_met"] = bool(e6p) and all(e6p)
     return out
 
 
@@ -181,6 +279,12 @@ def default_playbook_paths(workspace: Path) -> dict[str, Path]:
         "E3_A": workspace / "advantage-e3-playbook.json",
         "E5_A": workspace / "advantage-e5-arm-a-playbook.json",
         "E5_B": workspace / "advantage-e5-arm-b-playbook.json",
+        "E6_A": workspace / "advantage-e6-arm-a-playbook.json",
+        "E6_B": workspace / "advantage-e6-arm-b-playbook.json",
+        "E7_A": workspace / "advantage-e7-arm-a-playbook.json",
+        "E7_B": workspace / "advantage-e7-arm-b-playbook.json",
+        "E8_A": workspace / "advantage-e8-arm-a-playbook.json",
+        "E8_B": workspace / "advantage-e8-arm-b-playbook.json",
     }
 
 

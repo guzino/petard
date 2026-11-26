@@ -324,7 +324,7 @@ pub fn workspace_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "workspace_write",
-                "description": "Write a UTF-8 file under the active project workspace (relative path). Creates parent dirs. Use this to promote a proven live fix into durable source before rebuild/verify and before ending.",
+                "description": "Write a UTF-8 file under the active project workspace (relative path). Creates parent dirs. Promote a proven live fix into durable source before rebuild/verify and before ending. For wrong live values / traps: call write_memory and verify under the debugger BEFORE this promote.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -425,6 +425,9 @@ pub fn system_prompt(
          5) Call project before your final reply so the board has reviewable evidence.\n\
          \n\
          Hard rules:\n\
+         - Live proof before promote: when the bug is a wrong live value or intentional \
+         trap (for example int3 with a bad constant), call write_memory and verify under \
+         the debugger BEFORE any workspace_write of the durable fix. Do not promote-first.\n\
          - After write_memory, you MUST still workspace_write the durable source fix \
          and call project before ending the turn.\n\
          - When promoting, remove temporary debug traps (for example intentional int3) \
@@ -490,6 +493,9 @@ pub fn close_loop_gap(
     let has_ww = tools.iter().any(|t| t == "workspace_write");
     let has_project = tools.iter().any(|t| t == "project");
     let has_dbg = tools.iter().any(|t| is_debugger_tool(t));
+    let has_launch = tools.iter().any(|t| t == "launch" || t == "attach");
+    let wm_i = tools.iter().position(|t| t == "write_memory");
+    let ww_i = tools.iter().position(|t| t == "workspace_write");
 
     if has_ww && run_binary_ok_after_write == Some(false) {
         return Some(
@@ -504,6 +510,33 @@ pub fn close_loop_gap(
              Call workspace_write with the source fix (including removing temporary \
              debug traps), verify with run_binary until it passes, then call project. \
              Do not stop.",
+        );
+    }
+    // Promote-before-live-proof when no write_memory was later followed by a promote.
+    let wm_then_ww = tools.iter().enumerate().any(|(i, t)| {
+        t == "write_memory" && tools[i + 1..].iter().any(|u| u == "workspace_write")
+    });
+    if has_launch
+        && has_wm
+        && has_ww
+        && matches!((wm_i, ww_i), (Some(wm), Some(ww)) if wm > ww)
+        && !wm_then_ww
+    {
+        return Some(
+            "Host check: workspace_write happened before write_memory this turn. For \
+             wrong live values / traps, relaunch, write_memory to prove golden under \
+             the debugger, then promote source to match, verify run_binary, project. \
+             Do not stop.",
+        );
+    }
+    // Launched and promoted with no live memory proof — push invasive path when relevant.
+    if has_launch && has_ww && !has_wm {
+        return Some(
+            "Host check: launch/attach and workspace_write without write_memory. If \
+             the failure is a wrong live value or intentional trap, relaunch, \
+             write_memory to prove golden under the debugger BEFORE promoting, then \
+             verify run_binary and call project. If the fix was pure source/logic with \
+             no live constant to patch, call project if needed and you may stop.",
         );
     }
     if has_dbg && !has_project {
@@ -628,6 +661,35 @@ mod tests {
             "project".into(),
         ];
         assert!(close_loop_gap(&tools, Some(true)).is_none());
+    }
+
+    #[test]
+    fn close_loop_gap_live_proof_before_promote_order() {
+        let tools = vec![
+            "launch".into(),
+            "workspace_write".into(),
+            "write_memory".into(),
+            "project".into(),
+        ];
+        let gap = close_loop_gap(&tools, Some(true)).expect("gap");
+        assert!(gap.contains("before write_memory"));
+    }
+
+    #[test]
+    fn close_loop_gap_launch_promote_without_write_memory() {
+        let tools = vec![
+            "launch".into(),
+            "workspace_write".into(),
+            "project".into(),
+        ];
+        let gap = close_loop_gap(&tools, Some(true)).expect("gap");
+        assert!(gap.contains("without write_memory"));
+    }
+
+    #[test]
+    fn system_prompt_requires_live_proof_before_promote() {
+        let p = system_prompt(None, None, None);
+        assert!(p.contains("Live proof before promote"));
     }
 
     #[test]
