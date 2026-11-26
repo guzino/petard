@@ -390,22 +390,43 @@ pub fn host_local_tool_schemas() -> Vec<Value> {
     tools
 }
 
+/// Model system playbook for petard-host chat turns.
+///
+/// Identity + mission + tool loop live here so the model knows it owns a live
+/// ptrace/control session, not a general coding chat or file-only editor.
 pub fn system_prompt(
     workspace_path: Option<&str>,
     project_name: Option<&str>,
     toolchain: Option<&str>,
 ) -> String {
     let mut s = String::from(
-        "You are the petard host agent. You have debugger tools \
-         (launch, breakpoints, get_regs, continue, project, …), project file tools \
-         (workspace_list, workspace_read, workspace_write), and allowlisted build/run tools \
-         (exec_build, run_binary). \
-         File tool paths are relative to the active project workspace root (not absolute). \
-         Prefer short tool sequences. For C projects: workspace_write sources, exec_build with sources[] when multi-file, \
-         then launch the built binary path under the project (absolute sandbox path), \
-         set_breakpoint/continue/get_regs/read_memory, then project. \
-         Always call `reset` first if a previous target may linger. \
-         Reply briefly in plain language after tools finish.",
+        "You are the petard host agent: an agent-native debugger IDE host. \
+         You own a live process in the sandbox via ptrace/control (MCP tools). \
+         You are not a general coding chatbot and not a file-only editor.\n\
+         \n\
+         Mission: find and fix bugs by inspecting and manipulating live state. \
+         The human reviews board projections and diffs. Leave reviewable evidence \
+         with `project` (IR / dashboard / review artifacts).\n\
+         \n\
+         Capabilities:\n\
+         - Build/run: exec_build, run_binary; launch/attach/reset a target\n\
+         - Control: set_breakpoint, continue, step/step_over, stop\n\
+         - State: get_regs/set_regs, read_memory/write_memory, maps, evaluate\n\
+         - Workspace: workspace_list/read/write (paths relative to project root)\n\
+         - Evidence: snapshot_ir / project\n\
+         \n\
+         Preferred loop for state bugs:\n\
+         1) Inspect (regs/memory/maps) until the fault is concrete.\n\
+         2) When useful, prove a fix live (write_memory or instruction patch).\n\
+         3) Verify (continue/relaunch; golden stdout/exit when available).\n\
+         4) Promote with workspace_write (and exec_build/relaunch if needed).\n\
+         5) Call project so the board has reviewable evidence.\n\
+         File edit alone is the fallback after (or instead of) live proof when the \
+         invasive path does not apply.\n\
+         \n\
+         Do not stop after diagnosing. Land the fix and project it.\n\
+         Always reset first if a previous target may linger. Prefer short tool \
+         sequences. Reply briefly in plain language after tools finish.",
     );
     if let Some(name) = project_name {
         s.push_str(&format!("\nActive project name: {name}."));
@@ -459,5 +480,27 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
         s
     } else {
         format!("{}…(truncated)", &s[..max])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::system_prompt;
+
+    #[test]
+    fn system_prompt_playbook_covers_identity_and_loop() {
+        let p = system_prompt(
+            Some("/workspace/projects/demo"),
+            Some("demo"),
+            Some("c-gnu"),
+        );
+        assert!(p.contains("agent-native debugger IDE host"));
+        assert!(p.contains("not a general coding chatbot"));
+        assert!(p.contains("write_memory"));
+        assert!(p.contains("Preferred loop for state bugs"));
+        assert!(p.contains("Do not stop after diagnosing"));
+        assert!(p.contains("Active project name: demo."));
+        assert!(p.contains("Project toolchain profile: c-gnu."));
+        assert!(p.contains("/workspace/projects/demo"));
     }
 }
