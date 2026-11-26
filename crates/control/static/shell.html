@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>petard — attach host</title>
+<title>petard — session</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=Sora:wght@400;500;600&family=Fragment+Mono:wght@400&display=swap" rel="stylesheet">
@@ -16,7 +16,6 @@
   --amber: #f0b429;
   --teal: #3ecfbe;
   --danger: #ff6b5a;
-  --ok: #8fd460;
   --line: rgba(230, 237, 245, 0.1);
 }
 * { box-sizing: border-box; }
@@ -42,7 +41,7 @@ html, body {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  max-width: 42rem;
+  max-width: 40rem;
   animation: rise 0.6s ease-out both;
 }
 .brand {
@@ -96,7 +95,7 @@ html, body {
 }
 .btn-ghost:hover { color: var(--ink); border-color: rgba(230, 237, 245, 0.28); }
 .btn-ghost:disabled:hover { color: var(--muted); border-color: var(--line); }
-.host-chip {
+.host-chip, .project-chip {
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
@@ -121,6 +120,8 @@ html, body {
 .host-chip.live { color: var(--teal); }
 .host-chip.busy { color: var(--amber); }
 .host-chip.err { color: var(--danger); }
+.project-chip { color: var(--amber); }
+.project-chip[hidden] { display: none !important; }
 .hint {
   margin-top: 1.25rem;
   font-family: "Fragment Mono", monospace;
@@ -128,11 +129,86 @@ html, body {
   letter-spacing: 0.03em;
   color: rgba(230, 237, 245, 0.42);
   line-height: 1.55;
-  max-width: 32rem;
+  max-width: 34rem;
   min-height: 2.6rem;
 }
 .hint a { color: var(--teal); text-decoration: none; }
 .hint a:hover { text-decoration: underline; }
+.chooser {
+  margin-top: 1.75rem;
+  max-width: 34rem;
+  animation: rise 0.35s ease-out both;
+}
+.chooser[hidden] { display: none !important; }
+.chooser-title {
+  font-family: "Syne", sans-serif;
+  font-weight: 700;
+  font-size: 1.35rem;
+  letter-spacing: -0.02em;
+  margin: 0 0 0.35rem;
+}
+.chooser-lede {
+  margin: 0 0 1.1rem;
+  color: var(--muted);
+  font-size: 0.95rem;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-bottom: 1rem;
+}
+.field label {
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.62rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(230, 237, 245, 0.4);
+}
+.field input {
+  font-family: "Sora", sans-serif;
+  font-size: 0.95rem;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--line);
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--ink);
+  outline: none;
+}
+.field input:focus { border-color: rgba(62, 207, 190, 0.45); }
+.kind-list {
+  list-style: none;
+  margin: 0 0 1.1rem;
+  padding: 0;
+  border-top: 1px solid var(--line);
+}
+.kind-list li { border-bottom: 1px solid var(--line); }
+.kind-list label {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.75rem 1rem;
+  padding: 0.85rem 0.15rem;
+  cursor: pointer;
+  align-items: start;
+}
+.kind-list input { margin-top: 0.3rem; accent-color: var(--teal); }
+.kind-list strong {
+  display: block;
+  font-weight: 600;
+  font-size: 0.98rem;
+}
+.kind-list span {
+  display: block;
+  margin-top: 0.2rem;
+  color: var(--muted);
+  font-size: 0.88rem;
+  line-height: 1.4;
+}
+.chooser-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: center;
+}
 .foot {
   display: flex;
   flex-wrap: wrap;
@@ -155,8 +231,8 @@ html, body {
   50% { opacity: 0.35; }
 }
 @media (max-width: 640px) {
-  .cta-row { flex-direction: column; align-items: stretch; }
-  .btn, .host-chip { justify-content: center; text-align: center; }
+  .cta-row, .chooser-actions { flex-direction: column; align-items: stretch; }
+  .btn, .host-chip, .project-chip { justify-content: center; text-align: center; }
 }
 </style>
 </head>
@@ -164,27 +240,75 @@ html, body {
   <main class="shell">
     <section class="hero" aria-label="Petard session">
       <h1 class="brand">petard</h1>
-      <p class="lede">Attach the AI host agent, then watch every control press on the live operations board.</p>
-      <div class="cta-row">
+      <p class="lede" id="lede">Attach the AI host agent, then open a project into the sandbox.</p>
+      <div class="cta-row" id="cta-row">
         <button type="button" class="btn" id="attach-btn">Set up / Attach AI host agent</button>
-        <button type="button" class="btn btn-ghost" id="project-btn" disabled title="Coming next (I1)">New project</button>
+        <button type="button" class="btn btn-ghost" id="project-btn" disabled title="Attach the host first">New project</button>
         <span class="host-chip" id="host-chip" aria-live="polite"><span class="dot" aria-hidden="true"></span><span class="label">host idle</span></span>
+        <span class="project-chip" id="project-chip" hidden></span>
       </div>
-      <p class="hint" id="hint">Host talks to control on :7400 and lights strips on the board. If attach fails, keep <code>docker compose up</code> running, then retry.</p>
+      <p class="hint" id="hint">Host talks to control on :7400 and lights strips on the board. Attach first, then New project.</p>
+      <div class="chooser" id="chooser" hidden>
+        <h2 class="chooser-title">New project</h2>
+        <p class="chooser-lede">Pick how the sandbox starts. Board stays the center; chat is a side pane.</p>
+        <div class="field">
+          <label for="project-name">Project name</label>
+          <input id="project-name" type="text" maxlength="64" value="sandbox" autocomplete="off">
+        </div>
+        <ul class="kind-list" role="radiogroup" aria-label="Project kind">
+          <li>
+            <label>
+              <input type="radio" name="kind" value="chat" checked>
+              <span><strong>Agent chat</strong><span>Blank session — host runs stub turns when you message.</span></span>
+            </label>
+          </li>
+          <li>
+            <label>
+              <input type="radio" name="kind" value="upload">
+              <span><strong>Repo upload</strong><span>Record a zip/folder name for /workspace (full extract in I2).</span></span>
+            </label>
+          </li>
+          <li>
+            <label>
+              <input type="radio" name="kind" value="github">
+              <span><strong>GitHub link</strong><span>Record a clone URL for /workspace (clone in I2).</span></span>
+            </label>
+          </li>
+        </ul>
+        <div class="field" id="source-field" hidden>
+          <label for="project-source" id="source-label">Source</label>
+          <input id="project-source" type="text" maxlength="240" placeholder="" autocomplete="off">
+        </div>
+        <div class="chooser-actions">
+          <button type="button" class="btn" id="create-btn">Create project</button>
+          <button type="button" class="btn btn-ghost" id="cancel-chooser">Cancel</button>
+        </div>
+      </div>
     </section>
     <footer class="foot">
-      <span>session shell · I0</span>
-      <a href="/board">Open board directly</a>
-      <a href="/api/host/status">Host status API</a>
+      <span>session shell · I1</span>
+      <a href="/board?host=1">Open board</a>
+      <a href="/api/host/status">Host API</a>
+      <a href="/api/project">Project API</a>
     </footer>
   </main>
 <script>
 (function () {
   const attachBtn = document.getElementById("attach-btn");
+  const projectBtn = document.getElementById("project-btn");
   const chip = document.getElementById("host-chip");
   const chipLabel = chip.querySelector(".label");
+  const projectChip = document.getElementById("project-chip");
   const hint = document.getElementById("hint");
+  const chooser = document.getElementById("chooser");
+  const ctaRow = document.getElementById("cta-row");
+  const sourceField = document.getElementById("source-field");
+  const sourceInput = document.getElementById("project-source");
+  const sourceLabel = document.getElementById("source-label");
+  const nameInput = document.getElementById("project-name");
+  const createBtn = document.getElementById("create-btn");
   let pollTimer = null;
+  let attached = false;
 
   function setChip(kind, text) {
     chip.className = "host-chip" + (kind ? " " + kind : "");
@@ -193,6 +317,49 @@ html, body {
 
   function setHint(html) {
     hint.innerHTML = html;
+  }
+
+  function selectedKind() {
+    const el = document.querySelector('input[name="kind"]:checked');
+    return el ? el.value : "chat";
+  }
+
+  function syncSourceField() {
+    const kind = selectedKind();
+    if (kind === "upload") {
+      sourceField.hidden = false;
+      sourceLabel.textContent = "Zip or folder name";
+      sourceInput.placeholder = "my-repo.zip";
+    } else if (kind === "github") {
+      sourceField.hidden = false;
+      sourceLabel.textContent = "GitHub clone URL";
+      sourceInput.placeholder = "https://github.com/org/repo.git";
+    } else {
+      sourceField.hidden = true;
+      sourceInput.value = "";
+    }
+  }
+
+  document.querySelectorAll('input[name="kind"]').forEach(function (el) {
+    el.addEventListener("change", syncSourceField);
+  });
+
+  function paintProject(project) {
+    if (!project) {
+      projectChip.hidden = true;
+      projectChip.textContent = "";
+      return;
+    }
+    projectChip.hidden = false;
+    projectChip.textContent = "project " + project.name + " · " + project.kind;
+    try {
+      sessionStorage.setItem("petard_project", JSON.stringify(project));
+    } catch (_) {}
+  }
+
+  function enableProject(ready) {
+    projectBtn.disabled = !ready;
+    projectBtn.title = ready ? "Create a sandbox project" : "Attach the host first";
   }
 
   async function fetchStatus() {
@@ -204,36 +371,48 @@ html, body {
   function paintStatus(st) {
     const status = (st && st.status) || "error";
     const err = st && st.last_error;
+    paintProject(st && st.project);
     if (status === "running" || status === "starting") {
       setChip("busy", "host " + status);
-      setHint("Stub turn in progress — strips should appear on the <a href=\"/board?host=1\">live board</a>.");
+      setHint("Host turn in progress — strips appear on the <a href=\"/board?host=1\">live board</a>.");
       attachBtn.disabled = true;
       attachBtn.textContent = "Host running…";
+      enableProject(false);
     } else if (status === "stopping") {
       setChip("busy", "host stopping");
       attachBtn.disabled = true;
+      enableProject(false);
     } else if (status === "error") {
       setChip("err", "host error");
       setHint(
         "Host error: " +
           (err ? String(err).replace(/</g, "&lt;") : "unknown") +
-          ". Confirm control is up (<code>docker compose up --build</code>), then Attach again."
+          ". Confirm control is up, then Attach again."
       );
       attachBtn.disabled = false;
       attachBtn.textContent = "Retry attach";
+      enableProject(false);
     } else {
-      setChip(st && st.turns_completed > 0 ? "live" : "", st && st.turns_completed > 0 ? "host ready" : "host idle");
+      const ready = attached || (st && st.turns_completed > 0);
+      attached = !!ready;
+      setChip(ready ? "live" : "", ready ? "host ready" : "host idle");
       attachBtn.disabled = false;
-      attachBtn.textContent = st && st.turns_completed > 0 ? "Run another stub turn" : "Set up / Attach AI host agent";
-      if (st && st.turns_completed > 0) {
+      attachBtn.textContent = ready ? "Run another stub turn" : "Set up / Attach AI host agent";
+      enableProject(ready);
+      if (ready && st && st.project) {
         setHint(
-          "Host session <code>" +
+          "Project <code>" +
+            st.project.name +
+            "</code> (" +
+            st.project.kind +
+            "). <a href=\"/board?host=1&project=1\">Open board</a>" +
+            (st.project.kind === "chat" ? " with chat." : ".")
+        );
+      } else if (ready) {
+        setHint(
+          "Host ready (<code>" +
             (st.session_id || "") +
-            "</code> completed " +
-            st.turns_completed +
-            " turn(s), " +
-            (st.ops_started || 0) +
-            " tool ops. <a href=\"/board?host=1\">Enter live board</a>."
+            "</code>). Click <strong>New project</strong> for Agent chat, upload, or GitHub — or <a href=\"/board?host=1\">open the board</a>."
         );
       }
     }
@@ -243,6 +422,9 @@ html, body {
   async function refresh() {
     try {
       const st = await fetchStatus();
+      try {
+        if (sessionStorage.getItem("petard_host_attached") === "1") attached = true;
+      } catch (_) {}
       const status = paintStatus(st);
       if (status === "running" || status === "starting" || status === "stopping") {
         schedulePoll(600);
@@ -251,11 +433,11 @@ html, body {
     } catch (e) {
       setChip("err", "host down");
       setHint(
-        "Cannot reach petard-host. Start the stack with <code>docker compose up --build</code> " +
-          "(control :7400/:7410 + host :7420). Then retry Attach."
+        "Cannot reach petard-host. Start with <code>docker compose up --build</code>, then retry Attach."
       );
       attachBtn.disabled = false;
       attachBtn.textContent = "Retry attach";
+      enableProject(false);
       return null;
     }
   }
@@ -263,6 +445,18 @@ html, body {
   function schedulePoll(ms) {
     if (pollTimer) clearTimeout(pollTimer);
     pollTimer = setTimeout(function () { refresh(); }, ms);
+  }
+
+  function openChooser() {
+    chooser.hidden = false;
+    ctaRow.style.opacity = "0.55";
+    syncSourceField();
+    nameInput.focus();
+  }
+
+  function closeChooser() {
+    chooser.hidden = true;
+    ctaRow.style.opacity = "1";
   }
 
   attachBtn.addEventListener("click", async function () {
@@ -274,16 +468,13 @@ html, body {
       const res = await fetch("/api/host/start", { method: "POST", cache: "no-store" });
       const st = await res.json();
       if (!res.ok && st && st.last_error) throw new Error(st.last_error);
+      attached = true;
       try {
         sessionStorage.setItem("petard_host_attached", "1");
         if (st.session_id) sessionStorage.setItem("petard_host_session", st.session_id);
       } catch (_) {}
       paintStatus(st);
       schedulePoll(500);
-      // After a short beat, open the board so the human sees strips move.
-      setTimeout(function () {
-        window.location.href = "/board?host=1";
-      }, 900);
     } catch (e) {
       setChip("err", "host error");
       setHint(
@@ -293,7 +484,60 @@ html, body {
       );
       attachBtn.disabled = false;
       attachBtn.textContent = "Retry attach";
+      enableProject(false);
     }
+  });
+
+  projectBtn.addEventListener("click", function () {
+    if (projectBtn.disabled) return;
+    openChooser();
+  });
+  document.getElementById("cancel-chooser").addEventListener("click", closeChooser);
+
+  createBtn.addEventListener("click", async function () {
+    const kind = selectedKind();
+    const name = (nameInput.value || "sandbox").trim();
+    const source = (sourceInput.value || "").trim();
+    createBtn.disabled = true;
+    createBtn.textContent = "Creating…";
+    try {
+      const payload = { name: name, kind: kind };
+      if (kind !== "chat") payload.source = source;
+      const res = await fetch("/api/project", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json();
+      if (!res.ok || body.ok === false) {
+        throw new Error((body && (body.error || body.last_error)) || ("HTTP " + res.status));
+      }
+      paintProject(body.project);
+      closeChooser();
+      const q = body.project && body.project.kind === "chat"
+        ? "/board?host=1&project=1&chat=1"
+        : "/board?host=1&project=1";
+      setHint(
+        "Created <code>" +
+          body.project.name +
+          "</code> (" +
+          body.project.kind +
+          "). " +
+          (body.project.mount_status === "pending_i2"
+            ? "Mounting next (I2). "
+            : "") +
+          "<a href=\"" + q + "\">Open board</a>…"
+      );
+      setTimeout(function () { window.location.href = q; }, 700);
+    } catch (e) {
+      setHint("Create failed: " + String(e && e.message ? e.message : e).replace(/</g, "&lt;"));
+      createBtn.disabled = false;
+      createBtn.textContent = "Create project";
+      return;
+    }
+    createBtn.disabled = false;
+    createBtn.textContent = "Create project";
   });
 
   refresh();

@@ -53,6 +53,9 @@ html, body {
   grid-template-columns: minmax(0, 1.55fr) minmax(16rem, 0.85fr);
   gap: 0.85rem;
 }
+.stage.with-chat {
+  grid-template-columns: minmax(0, 1.25fr) minmax(14rem, 0.7fr) minmax(13rem, 0.55fr);
+}
 .top {
   flex: none;
   display: flex;
@@ -145,6 +148,104 @@ html, body {
 .host-chip.busy .dot { background: var(--amber); }
 .host-chip.err { color: var(--danger); }
 .host-chip.err .dot { background: var(--danger); }
+.project-name {
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--amber);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: min(16rem, 40vw);
+  line-height: 1.85rem;
+}
+.project-name[hidden] { display: none !important; }
+.chat-pane {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: rgba(8, 12, 18, 0.92);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.chat-pane[hidden] { display: none !important; }
+.chat-head {
+  flex: none;
+  padding: 0.75rem 0.9rem 0.55rem;
+  border-bottom: 1px solid var(--line);
+}
+.chat-kicker {
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.62rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(230, 237, 245, 0.38);
+}
+.chat-title {
+  margin: 0.2rem 0 0;
+  font-family: "Syne", sans-serif;
+  font-weight: 700;
+  font-size: 1.05rem;
+  letter-spacing: -0.02em;
+}
+.chat-log {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 0.75rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.chat-bubble {
+  font-size: 0.82rem;
+  line-height: 1.4;
+  color: var(--ink);
+  max-width: 100%;
+}
+.chat-bubble .who {
+  display: block;
+  font-family: "Fragment Mono", monospace;
+  font-size: 0.58rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: rgba(230, 237, 245, 0.38);
+  margin-bottom: 0.2rem;
+}
+.chat-bubble.user .who { color: var(--teal); }
+.chat-bubble.assistant .who { color: var(--amber); }
+.chat-form {
+  flex: none;
+  display: flex;
+  gap: 0.4rem;
+  padding: 0.65rem 0.75rem;
+  border-top: 1px solid var(--line);
+}
+.chat-form input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: "Sora", sans-serif;
+  font-size: 0.82rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--line);
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--ink);
+  outline: none;
+}
+.chat-form input:focus { border-color: rgba(62, 207, 190, 0.4); }
+.chat-form button {
+  flex: none;
+  font-family: "Sora", sans-serif;
+  font-weight: 600;
+  font-size: 0.78rem;
+  padding: 0.55rem 0.75rem;
+  border: none;
+  background: var(--teal);
+  color: #041512;
+  cursor: pointer;
+}
+.chat-form button:disabled { opacity: 0.45; cursor: not-allowed; }
 .meta {
   flex: none;
   display: flex;
@@ -672,7 +773,11 @@ html, body {
 @media (max-width: 980px) {
   .stage {
     grid-template-columns: 1fr;
-    grid-template-rows: minmax(0, 1.2fr) minmax(12rem, 0.8fr);
+    grid-template-rows: minmax(0, 1.1fr) minmax(11rem, 0.7fr);
+  }
+  .stage.with-chat {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) minmax(10rem, 0.55fr) minmax(10rem, 0.55fr);
   }
 }
 @media (max-width: 820px) {
@@ -709,8 +814,9 @@ html, body {
     <div class="host-chrome" id="host-chrome" hidden>
       <a class="host-back" href="/">Session</a>
       <span class="host-chip" id="board-host-chip"><span class="dot" aria-hidden="true"></span><span class="label">host —</span></span>
+      <span class="project-name" id="board-project-name" hidden></span>
     </div>
-    <div class="stage">
+    <div class="stage" id="stage">
       <div class="board-shell" id="board-shell" aria-label="Live operations board">
         <div class="board-controls">
           <div class="filters" id="filters" aria-label="Target filters">
@@ -757,6 +863,17 @@ html, body {
             <pre class="diff-peek" id="comp-diff">No projection yet</pre>
           </section>
         </div>
+      </aside>
+      <aside class="chat-pane" id="chat-pane" hidden aria-label="Agent chat">
+        <div class="chat-head">
+          <div class="chat-kicker">Session</div>
+          <h2 class="chat-title">Agent chat</h2>
+        </div>
+        <div class="chat-log" id="chat-log"></div>
+        <form class="chat-form" id="chat-form">
+          <input id="chat-input" type="text" maxlength="500" placeholder="Ask the host to run a turn…" autocomplete="off">
+          <button type="submit" id="chat-send">Send</button>
+        </form>
       </aside>
     </div>
   </section>
@@ -1401,15 +1518,58 @@ html, body {
   (function initHostChrome() {
     const params = new URLSearchParams(location.search);
     let attached = params.get("host") === "1";
+    let wantProject = params.get("project") === "1";
+    let wantChat = params.get("chat") === "1";
     try {
       if (sessionStorage.getItem("petard_host_attached") === "1") attached = true;
     } catch (_) {}
     const chrome = document.getElementById("host-chrome");
     const chip = document.getElementById("board-host-chip");
+    const projectNameEl = document.getElementById("board-project-name");
+    const stage = document.getElementById("stage");
+    const chatPane = document.getElementById("chat-pane");
+    const chatLog = document.getElementById("chat-log");
+    const chatForm = document.getElementById("chat-form");
+    const chatInput = document.getElementById("chat-input");
+    const chatSend = document.getElementById("chat-send");
     if (!chrome || !chip) return;
-    if (!attached) return;
+    if (!attached && !wantProject) return;
     chrome.hidden = false;
     const label = chip.querySelector(".label");
+
+    function renderChat(messages) {
+      if (!chatLog) return;
+      chatLog.innerHTML = "";
+      (messages || []).forEach(function (m) {
+        const div = document.createElement("div");
+        div.className = "chat-bubble " + (m.role || "assistant");
+        const who = document.createElement("span");
+        who.className = "who";
+        who.textContent = m.role || "assistant";
+        const body = document.createElement("div");
+        body.textContent = m.text || "";
+        div.appendChild(who);
+        div.appendChild(body);
+        chatLog.appendChild(div);
+      });
+      chatLog.scrollTop = chatLog.scrollHeight;
+    }
+
+    function applyProject(project) {
+      if (!project) return;
+      if (projectNameEl) {
+        projectNameEl.hidden = false;
+        projectNameEl.textContent =
+          project.name +
+          (project.kind ? " · " + project.kind : "") +
+          (project.mount_status === "pending_i2" ? " · mounting next" : "");
+      }
+      if ((wantChat || project.kind === "chat") && chatPane && stage) {
+        chatPane.hidden = false;
+        stage.classList.add("with-chat");
+      }
+    }
+
     async function paint() {
       try {
         const res = await fetch("/api/host/status", { cache: "no-store" });
@@ -1429,11 +1589,49 @@ html, body {
             status +
             (st && st.session_id ? " · " + st.session_id : "");
         }
+        if (st && st.project) applyProject(st.project);
+        if (st && st.chat) renderChat(st.chat);
+        if (chatSend) {
+          chatSend.disabled = status === "running" || status === "starting";
+        }
       } catch (_) {
         chip.className = "host-chip err";
         if (label) label.textContent = "host down";
       }
     }
+
+    if (chatForm) {
+      chatForm.addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        const message = (chatInput && chatInput.value || "").trim();
+        if (!message) return;
+        chatSend.disabled = true;
+        try {
+          const res = await fetch("/api/chat", {
+            method: "POST",
+            cache: "no-store",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message: message }),
+          });
+          const body = await res.json();
+          if (!res.ok || body.ok === false) {
+            throw new Error(body.error || body.last_error || ("HTTP " + res.status));
+          }
+          if (chatInput) chatInput.value = "";
+          await paint();
+        } catch (e) {
+          if (chatLog) {
+            const div = document.createElement("div");
+            div.className = "chat-bubble assistant";
+            div.textContent = "Chat error: " + (e && e.message ? e.message : e);
+            chatLog.appendChild(div);
+          }
+        } finally {
+          chatSend.disabled = false;
+        }
+      });
+    }
+
     paint();
     setInterval(paint, 1500);
   })();

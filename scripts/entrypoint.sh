@@ -22,7 +22,8 @@ CONTROL_PID=$!
 # Host connects to MCP on /start; no startup sleep (seccomp may deny sleep).
 /usr/local/bin/petard-host \
   --control "${CONTROL_ADDR}" \
-  --bind "${HOST_BIND}" &
+  --bind "${HOST_BIND}" \
+  --workspace "${PETARD_WORKSPACE:-/workspace}" &
 HOST_PID=$!
 
 term() {
