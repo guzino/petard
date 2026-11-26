@@ -28,6 +28,14 @@ Apply to all petard code, commits, PRs, and docs. Open-source quality: clear, bo
 - Every comment starts with `[Petard Software Engineer]` or `[Petard PR reviewer]`.
 - Keep threads short: finding -> response -> verified. No substance-free pings.
 
+### Screenshots and logs (standard as the project grows)
+
+- Prefer **evidence on the PR**: attach screenshots and paste or attach logs when a finding or fix needs proof (smoke failure, UI, Docker, MCP).
+- Screenshots: PNG/JPEG via GitHub comment drag-drop or `gh` upload; short caption with agent prefix; redact secrets.
+- Logs: fenced code blocks for short snippets (<=~80 lines); longer logs as a gist or committed under `review/` / `docs/evidence/` with a PR link. Strip BEL/NUL and other control bytes; use hex for binary.
+- Name evidence clearly (`smoke_phase1_after_relaunch.log`, `mcp-tools-list.png`).
+- Do not dump huge terminal scrolls into chat only — put the durable copy on GitHub.
+
 ## Code style: self-explanatory, minimal comments
 
 - **Names over comments.** Types, functions, modules, and variables should make intent obvious. If you need a comment to explain what, rename instead.
