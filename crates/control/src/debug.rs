@@ -201,6 +201,17 @@ impl DebugSession {
         if !bin_path.exists() {
             bail!("binary not found: {binary}");
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(bin_path) {
+                let mut perms = meta.permissions();
+                if perms.mode() & 0o111 == 0 {
+                    perms.set_mode(perms.mode() | 0o755);
+                    let _ = std::fs::set_permissions(bin_path, perms);
+                }
+            }
+        }
 
         // Use Command::pre_exec (runs in the child after fork) so we never
         // call fork() directly from the multithreaded tokio runtime.

@@ -177,6 +177,18 @@ async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
     }
     let (code, stdout, stderr) =
         run_cmd(cmd, Duration::from_secs(BUILD_TIMEOUT_SECS)).await?;
+    if code == 0 {
+        // Windows bind mounts often yield non-executable gcc outputs; launch/ptrace needs +x.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&out) {
+                let mut perms = meta.permissions();
+                perms.set_mode(perms.mode() | 0o755);
+                let _ = std::fs::set_permissions(&out, perms);
+            }
+        }
+    }
     let mut command_json = vec![
         "gcc".to_string(),
         "-O0".to_string(),
