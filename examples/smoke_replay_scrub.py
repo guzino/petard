@@ -97,6 +97,9 @@ def main() -> int:
     assert "max-height: 11rem" in html
     assert "updateChrome" in html
     assert "settleCompanion && !replaying" in html
+    # Horizontal scrubber stability (#14): fixed meta slot so slider X cannot reflow.
+    assert "width: 18rem" in html
+    assert "replay-meta" in html
     readme = open("README.md", encoding="utf-8").read()
     assert "Replay (flight scrubber)" in readme
     assert "Release the pointer" in readme
