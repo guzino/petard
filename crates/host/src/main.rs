@@ -1432,17 +1432,36 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 if st.project.as_ref().map(|p| p.kind.as_str()) != Some("chat") {
                     (
                         String::new(),
-                        Some(json!({ "ok": false, "error": "active project kind must be chat" })),
+                        Some((
+                            400u16,
+                            json!({ "ok": false, "error": "active project kind must be chat" }),
+                        )),
                     )
                 } else if st.model.wants_live() && !st.model.ready() {
                     (
                         String::new(),
-                        Some(json!({
-                            "ok": false,
-                            "error": "live model provider selected but PETARD_MODEL_API_KEY (or OPENAI_API_KEY / XAI_API_KEY / OPENROUTER_API_KEY) is unset",
-                            "provider": st.model.label(),
-                            "provider_ready": false,
-                        })),
+                        Some((
+                            400u16,
+                            json!({
+                                "ok": false,
+                                "error": "live model provider selected but PETARD_MODEL_API_KEY (or OPENAI_API_KEY / XAI_API_KEY / OPENROUTER_API_KEY) is unset",
+                                "provider": st.model.label(),
+                                "provider_ready": false,
+                            }),
+                        )),
+                    )
+                } else if st.turn.is_some() || st.run.active() {
+                    (
+                        String::new(),
+                        Some((
+                            409u16,
+                            json!({
+                                "ok": false,
+                                "error": "turn_busy",
+                                "status": st.status,
+                                "run": st.run_json(),
+                            }),
+                        )),
                     )
                 } else {
                     let placeholder = turn_placeholder(st.model.ready());
@@ -1455,8 +1474,8 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     (placeholder_text, None)
                 }
             };
-            if let Some(err) = reject {
-                return write_json(stream, 400, &err).await;
+            if let Some((code, err)) = reject {
+                return write_json(stream, code, &err).await;
             }
             let _ = assistant_placeholder;
             match start_chat_turn(Arc::clone(&state), text.clone()).await {

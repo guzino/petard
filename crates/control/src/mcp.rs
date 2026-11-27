@@ -855,10 +855,16 @@ pub(crate) async fn call_tool_with_meta(
                     links,
                     t1_unix_ms: t1,
                 });
+                let exited = value
+                    .get("stop_reason")
+                    .and_then(|s| s.get("kind"))
+                    .and_then(|k| k.as_str())
+                    .is_some_and(|k| matches!(k, "exited" | "signaled"));
                 if matches!(
                     name.as_str(),
                     "launch" | "attach" | "detach" | "reset" | "select_target" | "list_targets"
-                ) {
+                ) || exited
+                {
                     sync_board_target(&app);
                 }
             }

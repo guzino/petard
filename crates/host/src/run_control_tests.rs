@@ -1683,4 +1683,236 @@ async fn m1_4_scripted_turn_reject_at_mutation_gate_never_executes_write_memory(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(mcp_calls.lock().unwrap().is_empty());
+    // D-M16: stopped turn replaces the placeholder instead of leaving "Running model...".
+    let st = state.lock().await;
+    assert_eq!(st.chat.last().unwrap().text, "Turn stopped.");
+}
+
+#[tokio::test]
+async fn d_m6_mcp_tools_never_emit_duplicate_host_op_and_multi_read_runs_all_reads() {
+    let (control, mcp_calls) = recording_mcp().await;
+    let host_ops: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let host_ops_srv = Arc::clone(&host_ops);
+    let surface_url = mock_memory_surface(move |method, path| {
+        if method == "POST" && path == "/events/host_op" {
+            host_ops_srv.lock().unwrap().push(path.to_string());
+        }
+        (200, json!({ "ok": true }))
+    })
+    .await;
+
+    let steps = vec![
+        provider::ScriptStep {
+            text: None,
+            tool_calls: vec![
+                provider::ScriptToolCall {
+                    id: Some("c1".into()),
+                    name: "read_memory".into(),
+                    arguments: json!({ "addr": "0x4040c0", "len": 8 }),
+                },
+                provider::ScriptToolCall {
+                    id: Some("c2".into()),
+                    name: "read_memory".into(),
+                    arguments: json!({ "addr": "0x404158", "len": 8 }),
+                },
+            ],
+        },
+        provider::ScriptStep {
+            text: Some("two reads completed".into()),
+            tool_calls: vec![],
+        },
+    ];
+    let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(steps));
+    st.surface_url = surface_url;
+    st.debugger.attached = true;
+    st.debugger.pid = Some(7070);
+    st.run.default_mode = Mode::SemanticStep;
+    let state = Arc::new(Mutex::new(st));
+    {
+        let mut st = state.lock().await;
+        st.chat.push(ChatMessage {
+            role: "user".into(),
+            text: "read two globals".into(),
+        });
+        st.chat.push(turn_placeholder(true));
+        assert!(spawn_chat_turn_locked(
+            &mut st,
+            &state,
+            "read two globals".into()
+        ));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = {
+            let st = state.lock().await;
+            st.turn.is_none() && !st.run.active()
+        };
+        if done {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "multi-read scripted turn did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Both read_memory calls must reach MCP (neither skipped as redundant inspect).
+    let calls = mcp_calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "expected both reads to hit MCP: {calls:?}");
+    assert_eq!(calls[0]["name"], "read_memory");
+    assert_eq!(calls[0]["arguments"]["addr"], "0x4040c0");
+    assert_eq!(calls[1]["name"], "read_memory");
+    assert_eq!(calls[1]["arguments"]["addr"], "0x404158");
+
+    // MCP tools must NOT emit duplicate /events/host_op placeholders.
+    assert!(
+        host_ops.lock().unwrap().is_empty(),
+        "MCP tools must not post /events/host_op"
+    );
+
+    // Final assistant text replaces the placeholder.
+    let st = state.lock().await;
+    assert_eq!(st.chat.last().unwrap().text, "two reads completed");
+}
+
+#[test]
+fn d_m9_pause_summary_and_gate_event_do_not_repeat_tool_name() {
+    use crate::run_control::{Boundary, PauseReason};
+    let mut rc = RunControl::default();
+    rc.begin_turn(8, "test");
+    let pid_pre = rc.enter_pause(
+        PauseReason::MutationGate,
+        Boundary::Pre,
+        Some("write_memory"),
+        Some(&json!({ "addr": "0x4040c0", "data": "2a" })),
+    );
+    let p_pre = rc.pause_json();
+    assert_eq!(p_pre["tool"], "write_memory");
+    assert!(
+        !p_pre["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("write_memory"),
+        "pre summary must not repeat tool name: {p_pre}"
+    );
+    let ev_pre = rc.release_for_test(Action::Resume, pid_pre);
+    assert_eq!(ev_pre["boundary"], "pre");
+
+    let pid_post = rc.enter_pause(PauseReason::Step, Boundary::Post, Some("continue"), None);
+    let p_post = rc.pause_json();
+    assert_eq!(p_post["tool"], "continue");
+    assert_eq!(p_post["summary"], "completed");
+    let ev_post = rc.release_for_test(Action::Resume, pid_post);
+    assert_eq!(ev_post["boundary"], "post");
+    assert_eq!(ev_post["summary"], "completed");
+}
+
+#[tokio::test]
+async fn d_m16_chat_mid_turn_returns_409_busy_without_dropping_or_orphaning_placeholder() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let steps = vec![
+        provider::ScriptStep {
+            text: None,
+            tool_calls: vec![provider::ScriptToolCall {
+                id: Some("c-busy".into()),
+                name: "write_memory".into(),
+                arguments: json!({ "addr": "0x401000", "data": "90" }),
+            }],
+        },
+        provider::ScriptStep {
+            text: Some("done".into()),
+            tool_calls: vec![],
+        },
+    ];
+    let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(steps));
+    st.surface_url = surface_url;
+    st.debugger.attached = true;
+    st.debugger.pid = Some(8080);
+    st.run.default_mode = Mode::MutationGate;
+    st.project = Some(Project {
+        id: "proj-busy".into(),
+        name: "busy".into(),
+        kind: "chat".into(),
+        toolchain: "none".into(),
+        source: None,
+        workspace_path: std::env::temp_dir().display().to_string(),
+        mount_status: "ready".into(),
+        mount_note: String::new(),
+    });
+    let state = Arc::new(Mutex::new(st));
+    let turn_id = {
+        let mut st = state.lock().await;
+        st.chat.push(ChatMessage {
+            role: "user".into(),
+            text: "first".into(),
+        });
+        st.chat.push(turn_placeholder(true));
+        assert!(spawn_chat_turn_locked(&mut st, &state, "first".into()));
+        st.run.turn_id.clone().unwrap()
+    };
+
+    // Wait until paused at Mutation Gate.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if state.lock().await.run_json()["state"] == "paused" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never paused");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Send POST /chat mid-turn -> must get 409 turn_busy and NOT mutate st.chat.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st_http = Arc::clone(&state);
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        handle_http(&mut sock, st_http).await.unwrap();
+    });
+    let body = json!({ "message": "second while paused" }).to_string();
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST /chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    sock.read_to_string(&mut resp).await.unwrap();
+    assert!(
+        resp.starts_with("HTTP/1.1 409"),
+        "expected 409 busy: {resp}"
+    );
+    assert!(resp.contains("turn_busy"), "{resp}");
+    assert_eq!(
+        state.lock().await.chat.len(),
+        2,
+        "chat must not gain an orphan placeholder"
+    );
+
+    // Cleanly stop the paused turn.
+    let _ = handle_run_control(
+        &state,
+        &json!({ "action": "stop", "request_id": rid(), "turn_id": turn_id }),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = {
+            let st = state.lock().await;
+            if st.turn.is_none() && !st.run.active() {
+                assert_eq!(st.chat.last().unwrap().text, "Turn stopped.");
+                true
+            } else {
+                false
+            }
+        };
+        if done {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

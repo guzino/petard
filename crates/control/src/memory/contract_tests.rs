@@ -143,7 +143,7 @@ fn memory_routes_and_events_match_shared_fixtures() {
         parse_maps_text(MAPS),
         Some((40, regs())),
     );
-    v.set_breakpoints(40, [(0x401196u64, 0x55u8)].into_iter().collect());
+    v.seed_breakpoints(40, [(0x401196u64, 0x55u8)].into_iter().collect());
     v.launched(57, "hello", "attach", parse_maps_text(MAPS), None);
     v.gone(57, "exited", Some(0));
 

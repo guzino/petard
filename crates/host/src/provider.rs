@@ -844,10 +844,11 @@ pub fn is_parallel_safe_tool(name: &str) -> bool {
 }
 
 /// Inspect tools whose payload can be treated as fresh after one successful call.
+/// `read_memory` is excluded because different `(addr, len)` reads are distinct.
 pub fn is_inspect_tool(name: &str) -> bool {
     matches!(
         name,
-        "launch" | "attach" | "get_regs" | "maps" | "read_memory" | "runtime_info"
+        "launch" | "attach" | "get_regs" | "maps" | "runtime_info"
     )
 }
 
