@@ -1,0 +1,23 @@
+# Native Rust UI migration (R0+)
+
+Petard is moving the human surface from the HTML board/shell toward a **native egui desktop app** (`crates/ui`, binary `petard-ui`) that matches the Petard IDE mockup (dark + purple/cyan).
+
+**Daemons stay:** surface `:7410`, host `:7420`, MCP/control `:7400`. The UI is an HTTP/WS client only.
+
+| Release | Ships |
+|---------|--------|
+| **R0** (this work) | Window chrome: brand, sidebar, IR/console/review stubs, footer; status ping to `/api/host/status` |
+| R1 | WS event bus + ops/timeline + stop/step wiring |
+| R2 | Human review drawer with project diff; Approve/Reject (needs API) |
+| R3 | Semantic IR graph from `/review/ir.json` |
+| R4 | Memory / facts panes |
+
+HTML `/board` remains until parity (dual-run).
+
+**Windows toolchain:** rustup from `static.rust-lang.org` + VS 2022 Build Tools (Microsoft) only. No unsigned MinGW. If Smart App Control blocks `build_script_build.exe` (os error 4551), set SAC to Off/Evaluation or verify with `scripts/docker-build-ui.sh` (official `rust` image).
+
+Full plan (Project store): `docs/rust-ui-migration-plan.md` in the Agent-Native IDE project context. Target mockup: `docs/petard-ide-target.jpg` / `media/design/petard-ide-target.jpg` there.
+
+```bash
+cargo run -p petard-ui
+```
