@@ -78,6 +78,20 @@ impl LiveFrame<'_> {
         }
     }
 
+    /// Exited or detached target and `addr` was never cached (nor kept by the ledger): it
+    /// can no longer be read, so the UI says "Not captured before exit" instead of loading.
+    pub fn uncaptured(&self, model: &MemoryModel, addr: u64) -> bool {
+        self.mode == FetchMode::Gone
+            && matches!(
+                self.cells(addr, 1).first().map(|c| c.kind),
+                Some(cache::CellKind::Missing)
+            )
+            && model
+                .live
+                .as_ref()
+                .is_none_or(|l| ledger::historical_byte(&l.ops, addr).is_none())
+    }
+
     pub fn loaded(&self, pages: &[u64]) -> bool {
         match (self.feed, self.version.as_ref()) {
             (Some(f), Some(v)) => f.all_loaded(v, pages, self.torn()),
@@ -113,6 +127,8 @@ pub(super) fn live_frame<'a>(
         regs: live.and_then(|l| l.regs.as_ref()),
     }
 }
+
+pub(super) const UNCAPTURED_MSG: &str = "Not captured before exit";
 
 /// Fixed-width chip widths so anchor rows never wrap (E2).
 const ANCHOR_CHIP_W: f32 = 46.0;
@@ -160,8 +176,14 @@ pub(super) fn draw_goto_bar(
                 state.history_forward();
             }
 
+            let goto_id = Id::new(GOTO_INPUT_ID);
+            if std::mem::take(&mut state.goto_sync) && !ui.memory(|m| m.has_focus(goto_id)) {
+                if let Some(c) = state.hex.cursor {
+                    state.goto_input = format_addr_compact(c);
+                }
+            }
             let edit = egui::TextEdit::singleline(&mut state.goto_input)
-                .id(Id::new(GOTO_INPUT_ID))
+                .id(goto_id)
                 .desired_width(input_w)
                 .font(egui::TextStyle::Monospace)
                 .hint_text("Go to (Ctrl+G): 0x... / $rsp / [heap]");
@@ -451,7 +473,17 @@ pub(super) fn draw_hex_canvas(
     report: &mut MemoryLayoutReport,
 ) {
     ensure_cursor(model, state, lf);
-    let window = hex_window(model, state.hex.cursor);
+    let mut window = hex_window(model, state.hex.cursor);
+    // Maps drop out while the target runs or refetches; keep the last region window so the
+    // viewport and scroll do not move until the user does.
+    if model.regions.is_empty() {
+        if let (Some(c), Some(last)) = (state.hex.cursor, state.last_window.as_ref()) {
+            if last.0 <= c && c < last.1 {
+                window = Some(last.clone());
+            }
+        }
+    }
+    state.last_window = window.clone();
 
     // Sub-header: context, density (W), source badge.
     let mut ltr = Vec::new();
@@ -561,6 +593,7 @@ pub(super) fn draw_hex_canvas(
             overlays: Some(&prov.overlays),
             provenance: Some(&mut tip_fn),
             input_blocked: state.guard.open,
+            uncaptured: lf.mode == FetchMode::Gone,
         },
         &mut state.hex,
     );
@@ -712,7 +745,9 @@ impl Provenance {
 /// Ghost bytes of a paused `write_memory` on the shown target.
 pub(super) fn gate_ghost(model: &MemoryModel, target_id: Option<&str>) -> Option<GhostWrite> {
     let MemoryLifecycle::GatePending {
-        preview: Some(p), ..
+        preview: Some(p),
+        post: false,
+        ..
     } = model.lifecycle()
     else {
         return None;
@@ -896,7 +931,11 @@ pub(super) fn draw_value_section(
         inspector::kv_line(
             ui,
             "",
-            "Bytes at the cursor are not loaded or not readable.",
+            if lf.uncaptured(model, cursor) {
+                UNCAPTURED_MSG
+            } else {
+                "Bytes at the cursor are not loaded or not readable."
+            },
             t.muted,
             "drawer",
             col_rect,

@@ -8,7 +8,7 @@
 use super::feed::{
     format_addr_compact, format_bytes, MemoryModel, MemoryOpItem, MemoryOpKind, MemoryRegionItem,
 };
-use super::layout::{log_scaled_strip_bars, MemoryLayoutReport};
+use super::layout::{log_scaled_strip_bars, MemoryLayoutReport, RailText};
 use super::ledger::OpFilter;
 use super::{MemoryAction, MemorySelection, MemoryViewState, RegionFilter};
 use crate::theme::Tokens;
@@ -181,12 +181,15 @@ fn draw_regions_section(
         }
     });
 
-    if model.maps_total > model.ir_regions_count {
+    let live_maps = model.live.as_ref().is_some_and(|l| l.maps_loaded);
+    if !model.regions.is_empty() && model.maps_total > model.regions.len() {
+        let cap = if live_maps { "" } else { " (IR cap)" };
         let cap_resp = ui.add(
             egui::Label::new(
                 RichText::new(format!(
-                    "Showing {} of {} regions (IR cap)",
-                    model.ir_regions_count, model.maps_total
+                    "Showing {} of {} regions{cap}",
+                    model.regions.len(),
+                    model.maps_total
                 ))
                 .size(10.0)
                 .color(t.muted),
@@ -311,23 +314,18 @@ fn draw_regions_section(
                                 right_x = paint_mini_tag(ui, row_rect.center().y, right_x, "bp", t.purple);
                             }
 
-                            let text_max_w = (right_x - (row_rect.left() + 4.0)).max(24.0);
-                            let label_txt = format!("{arrow} {}", group.key);
-                            let galley = ui.painter().layout(
-                                label_txt,
+                            let band = Rect::from_min_max(
+                                Pos2::new(row_rect.left() + 4.0, row_rect.top()),
+                                Pos2::new(right_x.max(row_rect.left() + 28.0), row_rect.bottom()),
+                            );
+                            paint_single_line(
+                                ui,
+                                report,
+                                "group",
+                                band,
+                                &format!("{arrow} {}", group.key),
                                 egui::FontId::proportional(11.5),
                                 if group.rwx { t.danger } else { t.ink },
-                                text_max_w,
-                            );
-                            // Paint clipped to single-line band so label never overflows column.
-                            let clip = Rect::from_min_max(
-                                Pos2::new(row_rect.left() + 2.0, row_rect.top()),
-                                Pos2::new(right_x, row_rect.bottom()),
-                            );
-                            ui.painter().with_clip_rect(clip).galley(
-                                Pos2::new(row_rect.left() + 4.0, row_rect.center().y - 7.0),
-                                galley,
-                                t.ink,
                             );
                         }
                         let row_resp = row_resp
@@ -409,15 +407,16 @@ fn draw_region_segment_row(
         );
 
         let perms_color = if seg.rwx { t.danger } else { t.cyan };
-        let clip = Rect::from_min_max(
-            Pos2::new(rect.left() + 10.0, rect.top()),
-            Pos2::new((right_x - 4.0).max(rect.left() + 12.0), rect.bottom()),
+        let band = Rect::from_min_max(
+            Pos2::new(rect.left() + 12.0, rect.top()),
+            Pos2::new((right_x - 4.0).max(rect.left() + 14.0), rect.bottom()),
         );
-        let addr_short = format_addr_compact(seg.start);
-        ui.painter().with_clip_rect(clip).text(
-            Pos2::new(rect.left() + 12.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            format!("{} {}", seg.perms, addr_short),
+        paint_single_line(
+            ui,
+            report,
+            "segment",
+            band,
+            &format!("{} {}", seg.perms, format_addr_compact(seg.start)),
             egui::FontId::monospace(10.0),
             perms_color,
         );
@@ -632,13 +631,15 @@ fn draw_op_row(
         let text_right = rev_rect
             .as_ref()
             .map_or(rect.right() - 4.0, |(_, _, r)| r.left() - 3.0);
-        let clip = Rect::from_min_max(
+        let band = Rect::from_min_max(
             Pos2::new(text_left, rect.top()),
             Pos2::new(text_right.max(text_left + 12.0), rect.bottom()),
         );
-        ui.painter().with_clip_rect(clip).text(
-            Pos2::new(text_left, rect.center().y),
-            egui::Align2::LEFT_CENTER,
+        paint_single_line(
+            ui,
+            report,
+            "op",
+            band,
             &op.summary,
             egui::FontId::monospace(10.5),
             t.ink,
@@ -791,7 +792,15 @@ fn draw_guards_section(
         return;
     }
 
+    let current = model.live.as_ref().and_then(|l| l.target_id());
     for g in model.guards.iter().take(16) {
+        let past = guard_is_past_target(g, current);
+        let ink = if past { t.muted } else { t.ink };
+        let accent = if past {
+            t.purple.gamma_multiply(0.45)
+        } else {
+            t.purple
+        };
         let selected = matches!(&state.selection, MemorySelection::Guard(id) if id == &g.id);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
         let x_rect = g.memory.as_ref().map(|_| {
@@ -821,8 +830,8 @@ fn draw_guards_section(
             ui.painter().rect(
                 badge_rect,
                 CornerRadius::same(3),
-                t.purple.gamma_multiply(0.20),
-                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.6)),
+                accent.gamma_multiply(0.20),
+                Stroke::new(1.0_f32, accent.gamma_multiply(0.6)),
                 StrokeKind::Inside,
             );
             ui.painter().text(
@@ -830,11 +839,15 @@ fn draw_guards_section(
                 egui::Align2::CENTER_CENTER,
                 "G",
                 egui::FontId::monospace(9.5),
-                t.purple,
+                accent,
             );
             let text_left = badge_rect.right() + 5.0;
-            let text_right = x_rect.map_or(rect.right() - 4.0, |r| r.left() - 3.0);
-            let clip = Rect::from_min_max(
+            let mut text_right = x_rect.map_or(rect.right() - 4.0, |r| r.left() - 3.0);
+            if past {
+                text_right =
+                    paint_mini_tag(ui, rect.center().y, text_right, "past target", t.muted);
+            }
+            let band = Rect::from_min_max(
                 Pos2::new(text_left, rect.top()),
                 Pos2::new(text_right.max(text_left + 12.0), rect.bottom()),
             );
@@ -842,12 +855,14 @@ fn draw_guards_section(
                 Some(m) => format!("{} +{} {}", format_addr_compact(m.addr), m.len, g.text),
                 None => g.text.clone(),
             };
-            ui.painter().with_clip_rect(clip).text(
-                Pos2::new(text_left, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                label,
+            paint_single_line(
+                ui,
+                report,
+                if past { "guard_past" } else { "guard" },
+                band,
+                &label,
                 egui::FontId::proportional(11.0),
-                t.ink,
+                ink,
             );
             if let Some(r) = x_rect {
                 ui.painter().text(
@@ -872,11 +887,16 @@ fn draw_guards_section(
         let mut tip = format!("{} ({}, {})\n{}", g.key, g.kind, g.author, g.text);
         if let Some(m) = g.memory.as_ref() {
             tip.push_str(&format!(
-                "\n{} +{} B on {} ({})\nClick to jump",
+                "\n{} +{} B on {} ({})\n{}",
                 format_addr_compact(m.addr),
                 m.len,
                 m.target_id,
-                m.rule
+                m.rule,
+                if past {
+                    "Past target: not shown on this target's bytes"
+                } else {
+                    "Click to jump"
+                }
             ));
         }
         if resp
@@ -885,11 +905,47 @@ fn draw_guards_section(
             .clicked()
         {
             state.selection = MemorySelection::Guard(g.id.clone());
-            if let Some(m) = g.memory.as_ref() {
+            if let Some(m) = g.memory.as_ref().filter(|_| !past) {
                 state.select_span(m.addr, m.len.min(1 << 20));
             }
         }
     }
+}
+
+/// A memory guard bound to a target other than the one on screen (an earlier run's pid).
+pub fn guard_is_past_target(g: &super::feed::MemoryGuardItem, current: Option<&str>) -> bool {
+    g.memory
+        .as_ref()
+        .is_some_and(|m| current != Some(m.target_id.as_str()))
+}
+
+/// Paints `text` on one line, left-aligned and vertically centred in `band`, ending in an
+/// ellipsis when it does not fit. The row's hover tooltip carries the full text.
+fn paint_single_line(
+    ui: &Ui,
+    report: &mut MemoryLayoutReport,
+    kind: &'static str,
+    band: Rect,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+) {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat::simple(font, color),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(band.width().max(1.0));
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let pos = Pos2::new(band.left(), band.center().y - galley.size().y * 0.5);
+    report.rail_texts.push(RailText {
+        kind,
+        text: text.to_string(),
+        band,
+        painted: Rect::from_min_size(pos, galley.size()),
+        rows: galley.rows.len(),
+        elided: galley.elided,
+    });
+    ui.painter().with_clip_rect(band).galley(pos, galley, color);
 }
 
 fn paint_mini_tag(ui: &Ui, cy: f32, right_x: f32, text: &str, color: Color32) -> f32 {

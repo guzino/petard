@@ -40,12 +40,32 @@ pub enum MemoryLifecycle {
         /// Structured `pause.memory_preview` (M1.4); `None` on older hosts.
         preview: Option<Box<MemoryPreview>>,
         pause_id: Option<u64>,
+        /// Post-call step pause: the write already ran, nothing is gated any more.
+        post: bool,
     },
     Exited {
         pid: String,
         program: String,
         op_count: usize,
     },
+}
+
+/// `summary` without a leading `tool` name, so callers never print it twice.
+pub fn strip_tool<'a>(tool: &str, summary: &'a str) -> &'a str {
+    let s = summary.trim();
+    match s.strip_prefix(tool) {
+        Some(rest) if !tool.is_empty() && (rest.is_empty() || rest.starts_with(' ')) => {
+            rest.trim_start()
+        }
+        _ => s,
+    }
+}
+
+/// `"{tool} {summary}"` with the tool named once.
+pub fn tool_summary(tool: &str, summary: &str) -> String {
+    format!("{tool} {}", strip_tool(tool, summary))
+        .trim()
+        .to_string()
 }
 
 impl MemoryLifecycle {
@@ -55,6 +75,9 @@ impl MemoryLifecycle {
             Self::NoTarget => "No target".into(),
             Self::Running { pid, program } => format!("Running - pid {pid} - {program}"),
             Self::Stopped { pid, program, .. } => format!("Stopped - pid {pid} - {program}"),
+            Self::GatePending {
+                tool, post: true, ..
+            } => format!("Paused - {tool}"),
             Self::GatePending { tool, .. } => format!("Gate - {tool}"),
             Self::Exited { pid, .. } => {
                 if pid.is_empty() {
@@ -129,6 +152,8 @@ pub struct MemoryOpItem {
     pub cited_in_rev: Option<u32>,
     /// Ledger record (turn, call, bytes) when `/api/memory/ops` served this op.
     pub prov: Option<Arc<LedgerOp>>,
+    /// Pid of the IR process node this op belongs to, when the IR says so.
+    pub target_pid: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,6 +403,17 @@ impl MemoryModel {
                 model.maps_total = regions.len();
             }
 
+            // Memory ops point at their process node (`maps_to` / `patches` edges).
+            let op_pid = |id: &str| -> Option<String> {
+                graph.edges.iter().filter(|e| e.from == id).find_map(|e| {
+                    graph
+                        .nodes
+                        .iter()
+                        .find(|p| p.id == e.to && p.kind == "process")
+                        .and_then(|p| prop_display(p, "pid"))
+                })
+            };
+
             // Cross-reference IR reads, writes, and breakpoints onto containing regions.
             let mut ir_ops: Vec<MemoryOpItem> = Vec::new();
             for n in &graph.nodes {
@@ -422,6 +458,7 @@ impl MemoryModel {
                             ir_node_id: Some(n.id.clone()),
                             cited_in_rev: None,
                             prov: None,
+                            target_pid: op_pid(&n.id),
                         });
                     }
                     "breakpoint" => {
@@ -450,6 +487,7 @@ impl MemoryModel {
                             ir_node_id: Some(n.id.clone()),
                             cited_in_rev: None,
                             prov: None,
+                            target_pid: op_pid(&n.id),
                         });
                     }
                     _ => {}
@@ -536,6 +574,7 @@ impl MemoryModel {
                 ir_node_id: None,
                 cited_in_rev: None,
                 prov: None,
+                target_pid: None,
             });
         }
 
@@ -547,7 +586,9 @@ impl MemoryModel {
                 .filter(|p| p.tool.as_deref() == Some("write_memory")),
             _ => None,
         };
-        if let Some(p) = pending_write_pause {
+        if let Some(p) =
+            pending_write_pause.filter(|p| p.boundary == crate::transport::PauseBoundary::Pre)
+        {
             let addr = pause_write_addr(p);
             let region_label = addr
                 .and_then(|a| find_containing_region(&model.regions, a))
@@ -567,6 +608,7 @@ impl MemoryModel {
                     ir_node_id: None,
                     cited_in_rev: None,
                     prov: None,
+                    target_pid: None,
                 },
             );
         }
@@ -595,6 +637,7 @@ impl MemoryModel {
                     HostRunView::Live(r) => r.pause_id,
                     _ => None,
                 },
+                post: p.boundary != crate::transport::PauseBoundary::Pre,
             }
         } else if has_live_target {
             let is_running = matches!(
@@ -656,31 +699,42 @@ impl MemoryModel {
                 }
             }
             Some(t) => {
-                if live.maps_loaded {
-                    let mut regions: Vec<MemoryRegionItem> =
+                let pid = t.pid.to_string();
+                self.ops.retain(|o| match o.prov.as_deref() {
+                    _ if o.kind == MemoryOpKind::Gate => true,
+                    Some(l) => l.dto.target_id.is_empty() || l.dto.target_id == t.target_id,
+                    None => o.target_pid.as_ref().is_none_or(|p| *p == pid),
+                });
+                let mut regions = if live.maps_loaded {
+                    let mut r: Vec<MemoryRegionItem> =
                         live.regions.iter().map(region_from_dto).collect();
-                    regions.sort_by_key(|r| (r.start, r.end));
-                    for op in &self.ops {
-                        let Some(r) = op
-                            .addr
-                            .and_then(|a| find_containing_region_mut(&mut regions, a))
-                        else {
-                            continue;
-                        };
-                        match op.kind {
-                            MemoryOpKind::Read => r.read_count += 1,
-                            MemoryOpKind::Write | MemoryOpKind::Gate => r.write_count += 1,
-                            MemoryOpKind::Breakpoint => r.bp_count += 1,
-                        }
-                    }
-                    self.groups = build_groups(&regions);
-                    self.regions = regions;
+                    r.sort_by_key(|r| (r.start, r.end));
                     self.maps_total = live.maps_total as usize;
+                    r
+                } else {
+                    std::mem::take(&mut self.regions)
+                };
+                for r in &mut regions {
+                    (r.read_count, r.write_count, r.bp_count) = (0, 0, 0);
                 }
+                for op in &self.ops {
+                    let Some(r) = op
+                        .addr
+                        .and_then(|a| find_containing_region_mut(&mut regions, a))
+                    else {
+                        continue;
+                    };
+                    match op.kind {
+                        MemoryOpKind::Read => r.read_count += 1,
+                        MemoryOpKind::Write | MemoryOpKind::Gate => r.write_count += 1,
+                        MemoryOpKind::Breakpoint => r.bp_count += 1,
+                    }
+                }
+                self.groups = build_groups(&regions);
+                self.regions = regions;
                 if let Some(regs) = live.regs.as_ref() {
                     self.active_tid = Some(regs.tid.to_string());
                 }
-                let pid = t.pid.to_string();
                 let program = if t.program.is_empty() {
                     "target".to_string()
                 } else {
@@ -747,6 +801,7 @@ impl MemoryModel {
                     ir_node_id: None,
                     cited_in_rev: None,
                     prov: None,
+                    target_pid: None,
                 },
             };
             item.kind = kind;
@@ -869,6 +924,7 @@ fn op_from_review_evidence(
         ir_node_id: None,
         cited_in_rev: Some(rev),
         prov: None,
+        target_pid: None,
     }
 }
 

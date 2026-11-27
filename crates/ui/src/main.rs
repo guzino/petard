@@ -907,7 +907,7 @@ fn handle_sidebar_shortcut(
     collapsed: bool,
     nav_collapsed: &mut Option<bool>,
 ) -> bool {
-    if ctx.wants_keyboard_input() {
+    if shortcuts::text_input_focused(ctx) {
         return false;
     }
     let toggled = ctx.input_mut(|i| {
@@ -923,7 +923,7 @@ fn handle_sidebar_shortcut(
 }
 
 fn handle_review_toggle_shortcut(ctx: &egui::Context) -> bool {
-    if ctx.wants_keyboard_input() || shortcuts::is_modal_open(ctx) {
+    if shortcuts::text_input_focused(ctx) || shortcuts::is_modal_open(ctx) {
         return false;
     }
     ctx.input_mut(|i| {
@@ -1361,6 +1361,16 @@ fn apply_ask_agent(draft: &mut String, text: &str) {
     }
 }
 
+/// Puts the caret after the last character of `text` in the `TextEdit` `id`, so a prefilled
+/// draft (Ask Agent) is typed into at its end.
+fn caret_to_end(ctx: &egui::Context, id: egui::Id, text: &str) {
+    let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    let end = egui::text::CCursor::new(text.chars().count());
+    st.cursor
+        .set_char_range(Some(egui::text_selection::CCursorRange::one(end)));
+    st.store(ctx, id);
+}
+
 fn draw_agents_composer(
     ui: &mut Ui,
     t: &Tokens,
@@ -1373,6 +1383,7 @@ fn draw_agents_composer(
     let draft_id = ui.make_persistent_id(chat::COMPOSER_DRAFT_ID);
     if request_focus {
         ui.memory_mut(|m| m.request_focus(draft_id));
+        caret_to_end(ui.ctx(), draft_id, draft);
     }
     let draft_focused = ui.memory(|m| m.has_focus(draft_id));
     let mut send_on_enter = false;
@@ -2133,6 +2144,18 @@ mod tests {
         });
         assert!(!fired_while_typing);
         assert_eq!(pref, Some(true));
+    }
+
+    #[test]
+    fn caret_to_end_places_the_composer_caret_after_the_prefilled_draft() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("composer_caret_test");
+        let draft = "Explain 0x404000.\nQuestion: ";
+        caret_to_end(&ctx, id, draft);
+        let st = egui::text_edit::TextEditState::load(&ctx, id).expect("state stored");
+        let range = st.cursor.char_range().expect("caret set");
+        assert_eq!(range.primary.index, draft.chars().count());
+        assert_eq!(range.secondary.index, draft.chars().count());
     }
 
     #[test]

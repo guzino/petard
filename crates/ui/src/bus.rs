@@ -420,7 +420,12 @@ fn emit_event_line(v: &Value, slot: &Arc<Mutex<BusState>>, seen: &mut HashSet<St
         }
         let tool = v.get("tool").and_then(|x| x.as_str()).unwrap_or("");
         let summary = v.get("summary").and_then(|x| x.as_str()).unwrap_or("");
-        let msg = format!("Gate {decision} {tool} {summary}").trim().to_string();
+        let msg = format!(
+            "Gate {decision} {}",
+            crate::memory::feed::tool_summary(tool, summary)
+        )
+        .trim()
+        .to_string();
         let tone = match decision {
             "approved" | "stepped" | "resumed" | "fast_forwarded" => LogTone::Ok,
             "stopped" | "discarded" => LogTone::Danger,
@@ -692,6 +697,39 @@ fn unix_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::transport::{HostRunView, RunState};
+
+    #[test]
+    fn run_gate_console_line_names_the_tool_once() {
+        let slot = Arc::new(Mutex::new(BusState::default()));
+        let mut seen = HashSet::new();
+        for (pause, decision, tool, summary) in [
+            (1, "stepped", "write_memory", "write_memory"),
+            (2, "resumed", "continue", "continue"),
+            (3, "approved", "write_memory", "0x401000 <- 2a"),
+        ] {
+            let v = serde_json::json!({
+                "type": "run_gate", "turn_id": "t1", "pause_id": pause,
+                "decision": decision, "tool": tool, "summary": summary,
+            });
+            emit_event_line(&v, &slot, &mut seen);
+        }
+        let logs: Vec<String> = slot
+            .lock()
+            .unwrap()
+            .logs
+            .iter()
+            .filter(|l| l.tag == "[Gate]")
+            .map(|l| l.message.clone())
+            .collect();
+        assert_eq!(
+            logs,
+            vec![
+                "Gate stepped write_memory",
+                "Gate resumed continue",
+                "Gate approved write_memory 0x401000 <- 2a",
+            ]
+        );
+    }
 
     #[test]
     fn review_ws_events_set_review_dirty_flag() {

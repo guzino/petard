@@ -308,6 +308,21 @@ pub struct MemoryLayoutReport {
     pub settled: bool,
     /// Painted Guard popover rect while it is open (E10).
     pub guard_popover_rect: Option<Rect>,
+    /// Single-line rail labels: band, painted galley, and whether it was elided (D-M1..3).
+    pub rail_texts: Vec<RailText>,
+    /// Drawer tab strip (Value | Stack | Regs | Info), pinned outside the drawer scroll.
+    pub drawer_tabs_rect: Option<Rect>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub struct RailText {
+    pub kind: &'static str,
+    pub text: String,
+    pub band: Rect,
+    pub painted: Rect,
+    pub rows: usize,
+    pub elided: bool,
 }
 
 impl MemoryLayoutReport {
