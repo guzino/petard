@@ -1,26 +1,25 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Glyphs that render with egui's default fonts + material-icons fallback.
-//! Avoid emoji / geometric Unicode that becomes tofu without a color font.
+//! Crisp geometric vector icons (egui Painter) for sidebar navigation and titlebar chrome,
+//! plus Material Symbols helpers used in Review and Console headers.
 
-use eframe::egui::{self, Color32, Pos2, RichText, Sense, Ui, Vec2};
+use eframe::egui::{Color32, CornerRadius, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
 use egui_material_icons::icons::{
-    ICON_CHECK, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_DATABASE, ICON_HUB,
-    ICON_OPEN_IN_FULL, ICON_SETTINGS, ICON_SMART_TOY, ICON_TERMINAL, ICON_VIEW_IN_AR,
+    ICON_CHECK, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_OPEN_IN_FULL,
 };
+use std::f32::consts::{PI, TAU};
 
 use crate::NavId;
 
-pub const NAV: &[(NavId, &str, &str)] = &[
-    (NavId::IrGraph, ICON_HUB, "IR Graph"),
-    (NavId::Memory, ICON_VIEW_IN_AR, "Memory"),
-    (NavId::Facts, ICON_DATABASE, "Facts"),
-    (NavId::Agents, ICON_SMART_TOY, "Agents"),
-    (NavId::Console, ICON_TERMINAL, "Console"),
+pub const NAV: &[(NavId, &str)] = &[
+    (NavId::IrGraph, "IR Graph"),
+    (NavId::Memory, "Memory"),
+    (NavId::Facts, "Facts"),
+    (NavId::Agents, "Agents"),
+    (NavId::Console, "Console"),
 ];
 
-pub const SETTINGS: &str = ICON_SETTINGS;
 pub const CHEVRON_LEFT: &str = ICON_CHEVRON_LEFT;
 pub const CHEVRON_RIGHT: &str = ICON_CHEVRON_RIGHT;
 pub const APPROVE: &str = ICON_CHECK;
@@ -39,12 +38,134 @@ pub fn status_dot(ui: &mut Ui, color: Color32) {
     }
 }
 
-pub fn paint_nav_glyph(ui: &mut Ui, center: Pos2, icon: &str, color: Color32) {
-    ui.painter().text(
-        center,
-        egui::Align2::CENTER_CENTER,
-        icon,
-        egui::FontId::proportional(20.0),
-        color,
-    );
+/// Paints cohesive ~21-22 px hollow geometric stroke icons matching `menu-design.png`.
+pub fn paint_nav_icon(p: &Painter, c: Pos2, id: NavId, color: Color32) {
+    let stroke = Stroke::new(1.65_f32, color);
+    match id {
+        NavId::IrGraph => {
+            // 4-node network: hollow center node + 4 diagonal spokes to 4 hollow outer nodes.
+            let r_center = 3.2_f32;
+            let r_outer = 2.45_f32;
+            p.circle_stroke(c, r_center, stroke);
+            for (dx, dy) in [(-7.2_f32, -6.8_f32), (7.2, -6.8), (-7.2, 6.8), (7.2, 6.8)] {
+                let outer = c + Vec2::new(dx, dy);
+                let dir = Vec2::new(dx, dy).normalized();
+                p.line_segment([c + dir * r_center, outer - dir * r_outer], stroke);
+                p.circle_stroke(outer, r_outer, stroke);
+            }
+        }
+        NavId::Memory => {
+            // Isometric wireframe 3D cube: outer hexagon + 3 inner Y-spokes.
+            let top = c + Vec2::new(0.0, -9.8);
+            let tr = c + Vec2::new(8.6, -4.9);
+            let br = c + Vec2::new(8.6, 4.9);
+            let bot = c + Vec2::new(0.0, 9.8);
+            let bl = c + Vec2::new(-8.6, 4.9);
+            let tl = c + Vec2::new(-8.6, -4.9);
+            p.add(Shape::closed_line(vec![top, tr, br, bot, bl, tl], stroke));
+            p.line_segment([c, tl], stroke);
+            p.line_segment([c, tr], stroke);
+            p.line_segment([c, bot], stroke);
+        }
+        NavId::Facts => {
+            // 3-tier hollow database cylinder: top ellipse, vertical side walls, 2 lower arcs.
+            let rx = 8.4_f32;
+            let ry = 3.0_f32;
+            let top_y = c.y - 6.4;
+            let mid_y = c.y;
+            let bot_y = c.y + 6.4;
+
+            let top_pts: Vec<Pos2> = (0..28)
+                .map(|i| {
+                    let a = TAU * (i as f32 / 28.0);
+                    Pos2::new(c.x + rx * a.cos(), top_y + ry * a.sin())
+                })
+                .collect();
+            p.add(Shape::closed_line(top_pts, stroke));
+
+            p.line_segment(
+                [Pos2::new(c.x - rx, top_y), Pos2::new(c.x - rx, bot_y)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x + rx, top_y), Pos2::new(c.x + rx, bot_y)],
+                stroke,
+            );
+
+            for y in [mid_y, bot_y] {
+                let arc: Vec<Pos2> = (0..=16)
+                    .map(|i| {
+                        let a = PI * (i as f32 / 16.0);
+                        Pos2::new(c.x + rx * a.cos(), y + ry * a.sin())
+                    })
+                    .collect();
+                p.add(Shape::line(arc, stroke));
+            }
+        }
+        NavId::Agents => {
+            // Friendly hollow robot head: antenna + rounded head + ear nubs + eyes + mouth.
+            let head = Rect::from_center_size(c + Vec2::new(0.0, 2.2), Vec2::new(16.4, 12.6));
+            p.rect_stroke(head, CornerRadius::same(4), stroke, StrokeKind::Middle);
+
+            // Top antenna stem and tip dot.
+            let ant_base = Pos2::new(c.x, head.top());
+            let ant_top = Pos2::new(c.x, head.top() - 3.6);
+            p.line_segment([ant_base, ant_top], stroke);
+            p.circle_filled(ant_top - Vec2::new(0.0, 1.3), 1.65, color);
+
+            // Side ear nubs.
+            let ear_y = head.center().y;
+            p.line_segment(
+                [
+                    Pos2::new(head.left() - 2.0, ear_y - 2.3),
+                    Pos2::new(head.left() - 2.0, ear_y + 2.3),
+                ],
+                stroke,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(head.right() + 2.0, ear_y - 2.3),
+                    Pos2::new(head.right() + 2.0, ear_y + 2.3),
+                ],
+                stroke,
+            );
+
+            // Eyes and mouth.
+            p.circle_filled(c + Vec2::new(-3.4, 1.2), 1.45, color);
+            p.circle_filled(c + Vec2::new(3.4, 1.2), 1.45, color);
+            p.line_segment(
+                [c + Vec2::new(-2.6, 5.1), c + Vec2::new(2.6, 5.1)],
+                Stroke::new(1.55_f32, color),
+            );
+        }
+        NavId::Console => {
+            // Cohesive hollow terminal frame + `>` prompt chevron + `_` cursor line.
+            let frame = Rect::from_center_size(c, Vec2::new(19.0, 15.0));
+            p.rect_stroke(frame, CornerRadius::same(3), stroke, StrokeKind::Middle);
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-5.2, -2.8),
+                    c + Vec2::new(-2.0, 0.0),
+                    c + Vec2::new(-5.2, 2.8),
+                ],
+                stroke,
+            ));
+            p.line_segment(
+                [c + Vec2::new(0.6, 2.8), c + Vec2::new(5.4, 2.8)],
+                stroke,
+            );
+        }
+    }
+}
+
+/// Paints a minimal crisp Settings gear icon for the titlebar right-side controls.
+pub fn paint_settings_gear(p: &Painter, c: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5_f32, color);
+    p.circle_stroke(c, 2.6, stroke);
+    p.circle_stroke(c, 5.4, stroke);
+    for i in 0..8 {
+        let a = TAU * (i as f32 / 8.0);
+        let dir = Vec2::new(a.cos(), a.sin());
+        p.line_segment([c + dir * 5.4, c + dir * 7.6], Stroke::new(1.9_f32, color));
+    }
 }
