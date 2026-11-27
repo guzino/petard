@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Petard IDE native shell: mockup chrome + host status + WS console + Agents chat + IR graph.
+//! Petard IDE native shell: mockup chrome + host status + Console nav (WS logs) + Agents chat + IR graph.
 
 mod brand;
 mod bus;
@@ -56,6 +56,7 @@ pub(crate) enum NavId {
     Memory,
     Facts,
     Agents,
+    Console,
 }
 
 struct PetardApp {
@@ -88,7 +89,7 @@ impl PetardApp {
         Self {
             tokens,
             logo,
-            nav: NavId::IrGraph,
+            nav: start_nav_from_env(),
             status,
             bus,
             chat,
@@ -172,19 +173,28 @@ impl eframe::App for PetardApp {
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(t.bg_deep).inner_margin(egui::Margin::same(10)))
             .show(ctx, |ui| {
-                let avail = ui.available_size();
-                let gap = 10.0;
-                let graph_h = ((avail.y - gap) * 0.62).max(160.0);
-                let console_h = (avail.y - gap - graph_h).max(120.0);
-
+                let pane_h = ui.available_height().max(160.0);
+                // Console is a nav page (not a permanent bottom strip). WS bus
+                // keeps buffering in the background while other pages are shown.
+                let (stroke, inner) = if self.nav == NavId::Console {
+                    (
+                        Stroke::new(1.0_f32, t.border),
+                        egui::Margin::ZERO,
+                    )
+                } else {
+                    (
+                        Stroke::new(1.0_f32, t.purple.gamma_multiply(0.45)),
+                        egui::Margin::same(12),
+                    )
+                };
                 Frame::NONE
                     .fill(t.bg_panel)
-                    .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.45)))
+                    .stroke(stroke)
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(12))
+                    .inner_margin(inner)
                     .show(ui, |ui| {
-                        ui.set_min_height(graph_h);
-                        ui.set_max_height(graph_h);
+                        ui.set_min_height(pane_h);
+                        ui.set_max_height(pane_h);
                         match self.nav {
                             NavId::Agents => draw_agents_chat(
                                 ui,
@@ -200,25 +210,25 @@ impl eframe::App for PetardApp {
                                 &ir_feed,
                                 &mut self.ir_view,
                             ),
+                            NavId::Console => draw_console(ui, t, &bus),
                             other => draw_nav_stub(ui, t, other),
                         }
                     });
-
-                ui.add_space(gap);
-
-                // Console card: zero inner margin so the log pane can sit flush
-                // on left/right/bottom (mockup). Header keeps its own inset.
-                Frame::NONE
-                    .fill(t.bg_panel)
-                    .stroke(Stroke::new(1.0_f32, t.border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::ZERO)
-                    .show(ui, |ui| {
-                        ui.set_min_height(console_h);
-                        ui.set_max_height(console_h);
-                        draw_console(ui, t, &bus);
-                    });
             });
+    }
+}
+
+fn start_nav_from_env() -> NavId {
+    match std::env::var("PETARD_UI_NAV")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "console" => NavId::Console,
+        "agents" => NavId::Agents,
+        "memory" => NavId::Memory,
+        "facts" => NavId::Facts,
+        _ => NavId::IrGraph,
     }
 }
 
@@ -471,6 +481,7 @@ fn draw_nav_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
         NavId::Facts => "FACTS (stub)",
         NavId::IrGraph => "SEMANTIC IR GRAPH",
         NavId::Agents => "AGENT CHAT",
+        NavId::Console => "DEBUGGER CONSOLE",
     };
     ui.label(
         RichText::new(title)
