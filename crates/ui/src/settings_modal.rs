@@ -258,6 +258,7 @@ pub fn build_diagnostics_json(
         "ws_connected": bus.connected,
         "sandbox_backend": backend,
         "settings": settings,
+        "memory": crate::memory::diag::latest_json(),
     })
 }
 
@@ -1699,6 +1700,32 @@ mod tests {
         let serialized = serde_json::to_string(&diag).unwrap().to_ascii_lowercase();
         assert!(!serialized.contains("\"token\""));
         assert!(!serialized.contains("host_token"));
+    }
+
+    #[test]
+    fn diagnostics_json_carries_the_memory_block() {
+        let diag = build_diagnostics_json(
+            &StatusSnapshot::default(),
+            &IrFeedState::default(),
+            &BusState::default(),
+            &UiSettings::default(),
+        );
+        let mem = &diag["memory"];
+        for key in [
+            "tier",
+            "center_w",
+            "bytes_per_row",
+            "drawer_placement",
+            "cursor",
+            "selection",
+            "epoch_rendered",
+            "pending_fetches",
+            "cache_bytes",
+            "frame_ms_p95",
+            "settled",
+        ] {
+            assert!(mem.get(key).is_some(), "memory block missing {key}");
+        }
     }
 
     #[test]

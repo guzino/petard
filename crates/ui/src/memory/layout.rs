@@ -9,7 +9,6 @@
 //! - Compact (`< 620 px`, including `422 px` 900x700 docked, `336 px` Review Expanded, and 150% DPI): single column
 
 use super::feed::RegionGroup;
-use crate::review::layout::CodeMetrics;
 use eframe::egui::Rect;
 
 pub const WIDE_MIN_WIDTH: f32 = 960.0;
@@ -20,9 +19,15 @@ pub const WIDE_RAIL_WIDTH_TIGHT: f32 = 200.0;
 pub const WIDE_DRAWER_WIDTH: f32 = 244.0;
 pub const WIDE_DRAWER_WIDTH_TIGHT: f32 = 228.0;
 pub const MEDIUM_RAIL_WIDTH: f32 = 196.0;
-pub const MEDIUM_BOTTOM_DRAWER_HEIGHT: f32 = 104.0;
-pub const COMPACT_BOTTOM_DRAWER_HEIGHT: f32 = 68.0;
+pub const MEDIUM_BOTTOM_DRAWER_HEIGHT: f32 = 132.0;
+pub const COMPACT_BOTTOM_DRAWER_HEIGHT: f32 = 112.0;
 pub const MIN_CANVAS_WIDTH: f32 = 220.0;
+/// Canvas padding (10 px each side) that the hex viewer's scrollbar sits inside.
+pub const CANVAS_INNER_PAD: f32 = 20.0;
+/// Canonical 12-hex-digit user-space address (`0x7a4a7390cb70`).
+pub const ADDR_CHARS: usize = 14;
+/// Full 16-hex-digit address for regions above 48 bits (e.g. `[vsyscall]`).
+pub const ADDR_CHARS_FULL: usize = 18;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryTier {
@@ -43,14 +48,31 @@ impl MemoryTier {
     }
 }
 
-/// M1 row-width override (exercised by density tests in M0).
-#[allow(dead_code)]
+/// Hex row-width preference; explicit widths degrade when they cannot fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RowWidthPref {
     #[default]
     Auto,
     Bytes8,
     Bytes16,
+}
+
+impl RowWidthPref {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Bytes8,
+            Self::Bytes8 => Self::Bytes16,
+            Self::Bytes16 => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Bytes8 => "8",
+            Self::Bytes16 => "16",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -66,10 +88,12 @@ pub struct MemoryLayout {
     pub canvas_w: f32,
     pub bytes_per_row: usize,
     pub show_ascii: bool,
+    pub char_w: f32,
 }
 
 /// Computes non-overlapping column widths and dynamic byte-row density from available width
-/// and `UiSettings.display.code_font_size`.
+/// and `UiSettings.display.code_font_size`, using the estimated monospace advance.
+#[cfg(test)]
 pub fn compute_layout(
     avail_w: f32,
     rail_open: bool,
@@ -77,9 +101,29 @@ pub fn compute_layout(
     row_pref: RowWidthPref,
     code_font_size: f32,
 ) -> MemoryLayout {
+    let char_w = crate::review::layout::CodeMetrics::new(code_font_size).char_width();
+    compute_layout_measured(
+        avail_w,
+        rail_open,
+        drawer_open,
+        row_pref,
+        char_w,
+        ADDR_CHARS,
+    )
+}
+
+/// Same as [`compute_layout`] with the monospace advance measured from the loaded font
+/// (`Fonts::glyph_width`), so density follows the real glyphs at any font size or UI scale.
+pub fn compute_layout_measured(
+    avail_w: f32,
+    rail_open: bool,
+    drawer_open: bool,
+    row_pref: RowWidthPref,
+    char_w: f32,
+    addr_chars: usize,
+) -> MemoryLayout {
     let avail_w = avail_w.max(240.0);
     let tier = MemoryTier::from_width(avail_w);
-    let metrics = CodeMetrics::new(code_font_size);
 
     let (show_left_rail, rail_w, show_right_drawer, right_drawer_w, show_bottom_drawer, bottom_drawer_h) =
         match tier {
@@ -127,9 +171,9 @@ pub fn compute_layout(
     let dividers = (if show_left_rail { 1.0 } else { 0.0 })
         + (if show_right_drawer { 1.0 } else { 0.0 });
     let canvas_w = (avail_w - rail_w - right_drawer_w - dividers).max(MIN_CANVAS_WIDTH);
-    let inner_canvas_w = (canvas_w - 20.0).max(160.0);
+    let inner_canvas_w = (canvas_w - CANVAS_INNER_PAD).max(160.0);
     let (bytes_per_row, show_ascii) =
-        resolve_hex_density(inner_canvas_w, metrics.char_width(), row_pref);
+        resolve_hex_density_for(inner_canvas_w, char_w, row_pref, addr_chars);
 
     MemoryLayout {
         tier,
@@ -143,37 +187,58 @@ pub fn compute_layout(
         canvas_w,
         bytes_per_row,
         show_ascii,
+        char_w,
     }
 }
 
-/// Computes `(bytes_per_row, show_ascii)` from actual inner canvas width and monospace
-/// character width so `1036 px` Wide and `code_font_size` 11..16 pt never clip horizontally.
-pub fn resolve_hex_density(
+/// Width of the hex viewer's painted scrollbar, reserved out of the row width.
+pub const HEX_SCROLLBAR_W: f32 = 12.0;
+
+/// Characters in one painted hex row: address, gap, `bpr` cells of `xx `, the mid-row gap at
+/// 16 B, and optionally a 2-char gap plus `bpr` ASCII glyphs.
+pub fn row_chars(bytes_per_row: usize, ascii: bool, addr_chars: usize) -> usize {
+    addr_chars
+        + 2
+        + 3 * bytes_per_row
+        + usize::from(bytes_per_row > 8)
+        + if ascii { 2 + bytes_per_row } else { 0 }
+}
+
+/// Computes `(bytes_per_row, show_ascii)` from the inner canvas width and monospace advance
+/// with a 12-hex-digit address column.
+#[cfg(test)]
+pub fn resolve_hex_density(inner_canvas_w: f32, char_w: f32, pref: RowWidthPref) -> (usize, bool) {
+    resolve_hex_density_for(inner_canvas_w, char_w, pref, ADDR_CHARS)
+}
+
+/// Picks the widest row that fits `inner_canvas_w` minus the scrollbar: 16 B + ASCII, 8 B +
+/// ASCII, 8 B, then 4 B. An explicit preference is honored only when it fits, otherwise it
+/// degrades to the next layout that does.
+pub fn resolve_hex_density_for(
     inner_canvas_w: f32,
     char_w: f32,
     pref: RowWidthPref,
+    addr_chars: usize,
 ) -> (usize, bool) {
-    // Row character budget using 14-char compact canonical address (`0x7a4a7390cb70`):
-    // 16 B + ASCII: 14 + 2 + 48 + 1 + 2 + 16 = 83 chars
-    // 8 B  + ASCII: 14 + 2 + 24 + 2 + 8      = 50 chars
-    // 8 B  no-ASCII: 14 + 2 + 24             = 40 chars
-    // 4 B  + ASCII: 14 + 2 + 12 + 2 + 4      = 34 chars
-    let max_chars = (inner_canvas_w / char_w.max(1.0)).floor() as usize;
-    match pref {
-        RowWidthPref::Bytes16 => (16, max_chars >= 83),
-        RowWidthPref::Bytes8 => (8, max_chars >= 50 && inner_canvas_w >= 370.0),
-        RowWidthPref::Auto => {
-            if max_chars >= 83 {
-                (16, true)
-            } else if max_chars >= 50 && inner_canvas_w >= 370.0 {
-                (8, true)
-            } else if max_chars >= 40 {
-                (8, false)
-            } else {
-                (4, max_chars >= 34)
-            }
+    let usable = (inner_canvas_w - HEX_SCROLLBAR_W).max(0.0);
+    let max_chars = (usable / char_w.max(1.0)).floor() as usize;
+    let fits = |bpr: usize, ascii: bool| row_chars(bpr, ascii, addr_chars) <= max_chars;
+    let ladder: &[(usize, bool)] = match pref {
+        RowWidthPref::Auto | RowWidthPref::Bytes16 => {
+            &[(16, true), (16, false), (8, true), (8, false), (4, true)]
         }
-    }
+        RowWidthPref::Bytes8 => &[(8, true), (8, false), (4, true)],
+    };
+    let ladder = if pref == RowWidthPref::Auto {
+        &[(16, true), (8, true), (8, false), (4, true)][..]
+    } else {
+        ladder
+    };
+    ladder
+        .iter()
+        .copied()
+        .find(|&(b, a)| fits(b, a))
+        .unwrap_or((4, false))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -235,6 +300,12 @@ pub struct MemoryLayoutReport {
     /// Intentional non-text graphic rects (e.g. the 6 px overview strip) checked for
     /// column bounds without the text-wrap heuristic.
     pub checked_graphics: Vec<(&'static str, Rect, Rect)>,
+    /// Rows whose children must read left to right without overlap (E3).
+    pub ltr_rows: Vec<(&'static str, Vec<Rect>)>,
+    /// Painted hex row width and the content width it must fit (E4).
+    pub hex_row_w: f32,
+    pub hex_content_w: f32,
+    pub settled: bool,
 }
 
 impl MemoryLayoutReport {
@@ -244,5 +315,46 @@ impl MemoryLayoutReport {
 
     pub fn record_graphic(&mut self, col: &'static str, col_rect: Rect, rect: Rect) {
         self.checked_graphics.push((col, col_rect, rect));
+    }
+
+    pub fn record_ltr(&mut self, row: &'static str, rects: Vec<Rect>) {
+        self.ltr_rows.push((row, rects));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_budget_matches_painted_geometry() {
+        assert_eq!(row_chars(16, true, ADDR_CHARS), 83);
+        assert_eq!(row_chars(8, true, ADDR_CHARS), 50);
+        assert_eq!(row_chars(8, false, ADDR_CHARS), 40);
+        assert_eq!(row_chars(4, true, ADDR_CHARS), 34);
+        assert_eq!(row_chars(16, true, ADDR_CHARS_FULL), 87);
+    }
+
+    #[test]
+    fn explicit_preference_degrades_when_it_cannot_fit() {
+        let cw = 7.0;
+        let w16 = row_chars(16, true, ADDR_CHARS) as f32 * cw + HEX_SCROLLBAR_W;
+        assert_eq!(resolve_hex_density(w16, cw, RowWidthPref::Auto), (16, true));
+        assert_eq!(
+            resolve_hex_density(w16 - 1.0, cw, RowWidthPref::Auto),
+            (8, true)
+        );
+        assert_eq!(
+            resolve_hex_density(w16, cw, RowWidthPref::Bytes8),
+            (8, true)
+        );
+        assert_eq!(
+            resolve_hex_density(w16 - 1.0, cw, RowWidthPref::Bytes16),
+            (16, false)
+        );
+        assert_eq!(
+            resolve_hex_density(100.0, cw, RowWidthPref::Bytes16),
+            (4, false)
+        );
     }
 }

@@ -1099,6 +1099,34 @@ impl Default for BottomBarLayoutReport {
     }
 }
 
+/// Pause through the same dispatch as F6 (used by the Memory running banner). Returns
+/// `false` when Pause is not enabled for the current run state.
+pub fn request_pause(
+    ctx: &egui::Context,
+    bar: &mut BottomBarState,
+    store: &Arc<Mutex<RunControlStore>>,
+    review_dirty: &Arc<AtomicBool>,
+) -> bool {
+    let view = store.lock().map(|g| g.view.clone()).unwrap_or_default();
+    let matrix = compute_control_matrix(&view);
+    let HostRunView::Live(run) = view else {
+        return false;
+    };
+    if !matrix.pause.enabled {
+        return false;
+    }
+    bar.flash_press(TransportButtonKind::Pause);
+    bar.close_overlay();
+    dispatch_control_async(
+        Arc::clone(store),
+        ControlAction::Pause,
+        *run,
+        Arc::clone(review_dirty),
+        ctx.clone(),
+    );
+    true
+}
+
 // ---------------------------------------------------------------------------
 // Global Shortcut Integration
 // ---------------------------------------------------------------------------
