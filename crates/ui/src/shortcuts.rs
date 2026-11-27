@@ -172,6 +172,21 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         chord: "R",
         action: "Refresh visible bytes (stopped target, no modifiers)",
     },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "M",
+        action: "Guard / constrain the selection, cursor word, or region",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "F10",
+        action: "Approve the pending write at the Mutation Gate (once per pause)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "Shift+F5",
+        action: "Stop the run from the Mutation Gate",
+    },
     // Review
     ShortcutEntry {
         scope: ShortcutScope::Review,

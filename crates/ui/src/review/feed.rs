@@ -267,6 +267,21 @@ pub struct ConstraintItemDto {
     pub author: ConstraintAuthor,
     #[serde(default)]
     pub active: bool,
+    /// Address range a memory-scoped constraint guards (`/api/constraints` `memory`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryConstraintDto>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryConstraintDto {
+    pub target_id: String,
+    pub addr: u64,
+    pub len: u64,
+    pub rule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

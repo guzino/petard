@@ -306,6 +306,8 @@ pub struct MemoryLayoutReport {
     pub hex_row_w: f32,
     pub hex_content_w: f32,
     pub settled: bool,
+    /// Painted Guard popover rect while it is open (E10).
+    pub guard_popover_rect: Option<Rect>,
 }
 
 impl MemoryLayoutReport {

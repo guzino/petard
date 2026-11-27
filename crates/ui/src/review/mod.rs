@@ -204,6 +204,10 @@ pub struct ReviewViewState {
     /// Measured natural height of the accountability + upper steer chrome from the last frame
     /// (replaces hardcoded height guesses so the sticky Steer action row never clips).
     pub measured_upper_bottom_h: f32,
+    /// Evidence chip to highlight (`(revision, op_id)`), set by Memory "Cited in Rev #N".
+    pub focused_evidence: Option<(u32, String)>,
+    /// Scroll the focused chip into view on the next frame.
+    pub scroll_to_evidence: bool,
 }
 
 impl Default for ReviewViewState {
@@ -248,6 +252,8 @@ impl Default for ReviewViewState {
             action_feedback: None,
             pending_action_results: Arc::new(Mutex::new(Vec::new())),
             measured_upper_bottom_h: 96.0,
+            focused_evidence: None,
+            scroll_to_evidence: false,
         }
     }
 }
@@ -352,6 +358,16 @@ impl ReviewViewState {
         };
         self.mode = target;
         self.unseen_proposed_pulse = false;
+    }
+
+    /// Opens the pane on the Source tab and highlights the evidence chip for `op_id`.
+    pub fn focus_evidence(&mut self, revision: u32, op_id: Option<String>) {
+        if self.mode == ReviewMode::Collapsed {
+            self.reopen_from_collapsed();
+        }
+        self.tab = ReviewTab::Source;
+        self.focused_evidence = op_id.map(|id| (revision, id));
+        self.scroll_to_evidence = self.focused_evidence.is_some();
     }
 
     pub fn toggle_docked_expanded(&mut self) {
@@ -547,6 +563,23 @@ mod tests {
             self.0.insert(key.to_string(), value);
         }
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn cited_in_rev_link_reopens_review_on_source_with_the_evidence_focused() {
+        let mut s = ReviewViewState {
+            mode: ReviewMode::Collapsed,
+            tab: ReviewTab::Ir,
+            ..Default::default()
+        };
+        s.focus_evidence(3, Some("op-0002".into()));
+        assert_ne!(s.mode, ReviewMode::Collapsed);
+        assert_eq!(s.tab, ReviewTab::Source);
+        assert_eq!(s.focused_evidence, Some((3, "op-0002".to_string())));
+        assert!(s.scroll_to_evidence);
+        s.focus_evidence(4, None);
+        assert_eq!(s.focused_evidence, None);
+        assert!(!s.scroll_to_evidence);
     }
 
     #[test]

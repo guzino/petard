@@ -1,18 +1,22 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! M0 Memory tab shell: 3-tier responsive layout, flat dark-neon chrome, honest lifecycle
-//! banners, IR-backed Address Space / Agent Activity / Guards rail, Regions table,
-//! placeholder hex canvas, Value & Provenance drawer, cross-tab deep links, and scoped shortcuts.
+//! Memory tab: 3-tier responsive layout, flat dark-neon chrome, honest lifecycle banners
+//! (Mutation Gate, post-mortem), Address Space / Agent Activity / Guards rail, Regions table,
+//! live hex canvas with provenance overlays, Value & Provenance drawer, Guard popover,
+//! cross-tab deep links, and scoped shortcuts.
 
 pub mod anchors;
 pub mod api;
 pub mod cache;
 pub mod diag;
 pub mod feed;
+pub mod guard;
 pub mod hex;
 pub mod inspector;
 pub mod layout;
+pub mod ledger;
+pub mod links;
 pub mod live;
 pub mod rail;
 mod view;
@@ -111,6 +115,8 @@ pub enum MemoryDeepLink {
     PendingWrite {
         summary: String,
         detail: Option<String>,
+        /// `pause.memory_preview.addr` when the host sends it.
+        addr: Option<u64>,
     },
 }
 
@@ -127,6 +133,17 @@ pub enum MemoryAction {
     FocusReview,
     /// Interrupt the running target through the control Pause dispatch (same as F6).
     Pause,
+    /// Approve the paused write at the Mutation Gate (same as F10; once per pause).
+    ApproveGate,
+    /// Stop the run from the Mutation Gate (same as Shift+F5).
+    StopRun,
+    /// Pre-fill the Chat composer with this text and focus it.
+    AskAgent(String),
+    /// Open Review on the revision that cites an op and highlight its evidence chip.
+    OpenReviewRev {
+        revision: u32,
+        op_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +177,12 @@ pub struct MemoryViewState {
     pub refresh_requested: bool,
     pub visible_pages: Vec<u64>,
     pub frame_stats: diag::FrameStats,
+    pub guard: guard::GuardPopover,
+    /// `M` (or a Guard button) asked for the popover; resolved against the model next draw.
+    pub guard_requested: bool,
+    /// Guard ids the rail asked to retire this frame.
+    pub guard_removals: Vec<String>,
+    pub op_filter: ledger::OpFilter,
 }
 
 impl Default for MemoryViewState {
@@ -193,6 +216,10 @@ impl Default for MemoryViewState {
             refresh_requested: false,
             visible_pages: Vec::new(),
             frame_stats: diag::FrameStats::default(),
+            guard: guard::GuardPopover::default(),
+            guard_requested: false,
+            guard_removals: Vec::new(),
+            op_filter: ledger::OpFilter::All,
         }
     }
 }
@@ -258,9 +285,15 @@ impl MemoryViewState {
         }
         if let Some(addr) = op.addr {
             self.goto_input = format_addr_compact(addr);
-            self.jump_to(addr);
+            self.select_span(addr, op.len.unwrap_or(1));
         }
         self.goto_feedback = None;
+    }
+
+    /// Jumps to `addr` and selects `[addr, addr + len)` (cursor at the start).
+    pub fn select_span(&mut self, addr: u64, len: u64) {
+        self.jump_to(addr);
+        self.hex.anchor = Some(addr.saturating_add(len.max(1) - 1));
     }
 
     pub fn queue_deep_link(&mut self, link: MemoryDeepLink) {
@@ -337,10 +370,15 @@ impl MemoryViewState {
                     self.jump_to(a);
                 }
             }
-            MemoryDeepLink::PendingWrite { summary, detail } => {
+            MemoryDeepLink::PendingWrite {
+                summary,
+                detail,
+                addr,
+            } => {
                 self.deep_link_banner = Some(format!("Mutation Gate: write_memory {summary}"));
                 self.selection = MemorySelection::PendingGate;
-                if let Some(a) = extract_hex_addr(&summary)
+                if let Some(a) = addr
+                    .or_else(|| extract_hex_addr(&summary))
                     .or_else(|| detail.as_deref().and_then(extract_hex_addr))
                 {
                     self.goto_input = format_addr_compact(a);
@@ -355,14 +393,53 @@ impl MemoryViewState {
 /// when the Memory tab is active. `Enter` (follow pointer) is handled by the focused canvas.
 /// Automatically suppressed when a modal is open, a text input has focus, or the narrow
 /// Review overlay drawer is blocking pointer/keyboard input.
+#[cfg(test)]
 pub fn handle_memory_shortcuts(
     ctx: &egui::Context,
     state: &mut MemoryViewState,
     review_drawer_open: bool,
 ) {
-    if shortcuts::is_modal_open(ctx) || ctx.wants_keyboard_input() || review_drawer_open {
+    handle_memory_shortcuts_gated(
+        ctx,
+        state,
+        ShortcutGates {
+            review_drawer_open,
+            review_pane_hovered: false,
+        },
+    );
+}
+
+/// Who else may own keys this frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShortcutGates {
+    /// Narrow Review overlay drawer blocks pointer and keyboard input.
+    pub review_drawer_open: bool,
+    /// The hovered Review pane owns bare letters (`J` / `K` / `N` / `P` / `U`).
+    pub review_pane_hovered: bool,
+}
+
+/// [`handle_memory_shortcuts`] with explicit ownership gates. Esc precedence: Settings modal
+/// (handled earlier), then the Guard popover, then clearing the selection. `M` opens the
+/// Guard popover; F10 / Shift+F5 at the gate go through the transport dispatch.
+pub fn handle_memory_shortcuts_gated(
+    ctx: &egui::Context,
+    state: &mut MemoryViewState,
+    gates: ShortcutGates,
+) {
+    if shortcuts::is_modal_open(ctx) {
         return;
     }
+    if state.guard.open {
+        // The popover owns the keyboard, even while one of its fields has focus.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            state.guard.close();
+        }
+        return;
+    }
+    if ctx.wants_keyboard_input() || gates.review_drawer_open {
+        return;
+    }
+    let letters = !gates.review_pane_hovered;
 
     let mut cycle_mode = false;
     let mut toggle_rail = false;
@@ -373,6 +450,7 @@ pub fn handle_memory_shortcuts(
     let mut forward = false;
     let mut cycle_width = false;
     let mut refresh = false;
+    let mut guard = false;
 
     ctx.input_mut(|i| {
         let ctrl_only =
@@ -390,14 +468,18 @@ pub fn handle_memory_shortcuts(
         forward |= i.pointer.button_pressed(egui::PointerButton::Extra2);
         let plain =
             !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
-        if plain && i.consume_key(egui::Modifiers::NONE, Key::T) {
+        let bare = plain && letters;
+        if bare && i.consume_key(egui::Modifiers::NONE, Key::T) {
             cycle_mode = true;
         }
-        if plain && i.consume_key(egui::Modifiers::NONE, Key::W) {
+        if bare && i.consume_key(egui::Modifiers::NONE, Key::W) {
             cycle_width = true;
         }
-        if plain && i.consume_key(egui::Modifiers::NONE, Key::R) {
+        if bare && i.consume_key(egui::Modifiers::NONE, Key::R) {
             refresh = true;
+        }
+        if bare && i.consume_key(egui::Modifiers::NONE, Key::M) {
+            guard = true;
         }
 
         // `[` / `]` must work both on US keyboards (plain key) and AltGr / Ctrl+Alt layouts.
@@ -444,6 +526,9 @@ pub fn handle_memory_shortcuts(
     if refresh {
         state.refresh_requested = true;
     }
+    if guard {
+        state.guard_requested = true;
+    }
     if toggle_rail {
         state.rail_open = !state.rail_open;
     }
@@ -481,6 +566,10 @@ pub fn draw_memory_panel_live(
 ) -> (Vec<MemoryAction>, MemoryLayoutReport) {
     let started = std::time::Instant::now();
     state.apply_pending_deep_link(model);
+    if std::mem::take(&mut state.guard_requested) {
+        let anchor = ui.ctx().pointer_latest_pos();
+        open_guard(model, state, anchor);
+    }
 
     let mut actions = Vec::new();
     let mut report = MemoryLayoutReport::default();
@@ -532,7 +621,16 @@ pub fn draw_memory_panel_live(
             ui.spacing_mut().item_spacing = Vec2::ZERO;
 
             if layout.show_left_rail {
-                rail::draw_left_rail(ui, t, model, state, layout.rail_w, main_h, &mut report);
+                rail::draw_left_rail(
+                    ui,
+                    t,
+                    model,
+                    state,
+                    layout.rail_w,
+                    main_h,
+                    &mut report,
+                    &mut actions,
+                );
                 paint_v_divider(ui, t, main_h);
             }
 
@@ -583,6 +681,30 @@ pub fn draw_memory_panel_live(
         }
     });
 
+    let status = model.live.as_ref().and_then(|l| l.guard_status.as_ref());
+    match guard::draw_guard_popover(ui.ctx(), t, &mut state.guard, status) {
+        guard::GuardOutcome::Submit(body) => match feed {
+            Some(f) => f.submit_constraint(body),
+            None => {
+                state.guard.submitted = false;
+                state.guard.error = Some("Guards need the live memory API".into());
+            }
+        },
+        guard::GuardOutcome::Closed => {
+            if let Some(live::GuardStatus::Added(id)) = status {
+                state.set_feedback(format!("Guard {id} added (advisory)"), false);
+            }
+        }
+        guard::GuardOutcome::None => {}
+    }
+    for id in std::mem::take(&mut state.guard_removals) {
+        match feed {
+            Some(f) => f.remove_constraint(&id),
+            None => state.set_feedback("Removing guards needs the live memory API".into(), true),
+        }
+    }
+    report.guard_popover_rect = state.guard.last_rect.filter(|_| state.guard.open);
+
     let reduce = diag::reduce_motion();
     if model.live.as_ref().is_some_and(|l| l.pending_fetches > 0) || state.pending_eval.is_some() {
         diag::schedule_pulse(ui.ctx(), reduce);
@@ -595,6 +717,119 @@ pub fn draw_memory_panel_live(
     diag::publish(d);
 
     (actions, report)
+}
+
+/// Range the Guard popover opens on: the selection, else the 8-byte word at the cursor
+/// (clipped to its region), else the selected region.
+pub fn guard_range(model: &MemoryModel, state: &MemoryViewState) -> Option<(u64, u64)> {
+    if state.hex.selection_len() > 1 {
+        let (a, b) = state.hex.selection()?;
+        return Some((a, b - a + 1));
+    }
+    if let Some(c) = state.hex.cursor {
+        let word = c & !7;
+        return Some(match anchors::find_region(&model.regions, c) {
+            Some(r) => {
+                let start = word.max(r.start);
+                (start, (word + 8).min(r.end) - start)
+            }
+            None => (word, 8),
+        });
+    }
+    match &state.selection {
+        MemorySelection::Region(id) => model
+            .regions
+            .iter()
+            .find(|r| &r.id == id)
+            .map(|r| (r.start, r.size.clamp(1, guard::MAX_GUARD_LEN))),
+        _ => None,
+    }
+}
+
+fn open_guard(model: &MemoryModel, state: &mut MemoryViewState, anchor: Option<Pos2>) {
+    let Some(target) = model
+        .live
+        .as_ref()
+        .and_then(|l| l.target_id())
+        .map(str::to_string)
+    else {
+        state.set_feedback("Guards need a live target on the memory API".into(), true);
+        return;
+    };
+    let Some((addr, len)) = guard_range(model, state) else {
+        state.set_feedback(
+            "Select bytes, a cursor word, or a region to guard".into(),
+            true,
+        );
+        return;
+    };
+    let region = anchors::find_region(&model.regions, addr).map(|r| {
+        if r.path.is_empty() {
+            r.group.clone()
+        } else {
+            r.path.clone()
+        }
+    });
+    state.guard.anchor = anchor;
+    state.guard.open_for(&target, addr, len, region);
+}
+
+/// Mutation Gate banner text: head, before vs proposed, truncation note, guard warnings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateBannerText {
+    pub head: String,
+    pub diff: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+pub fn gate_banner_text(
+    tool: &str,
+    summary: &str,
+    detail: Option<&str>,
+    preview: Option<&crate::transport::MemoryPreview>,
+) -> GateBannerText {
+    let Some(p) = preview else {
+        return GateBannerText {
+            head: format!("MUTATION GATE - {tool} {summary}"),
+            diff: detail.map(str::to_string),
+            warnings: Vec::new(),
+        };
+    };
+    let mut head = format!(
+        "MUTATION GATE - {tool} {} @ {} ({} B)",
+        p.target,
+        format_addr_compact(p.addr),
+        p.len
+    );
+    match (p.region.as_deref(), p.perms.as_deref()) {
+        (Some(r), Some(perms)) => head.push_str(&format!(" in {r} {perms}")),
+        (Some(r), None) => head.push_str(&format!(" in {r}")),
+        (None, Some(perms)) => head.push_str(&format!(" [{perms}]")),
+        (None, None) => {}
+    }
+    let proposed = api::decode_hex(&p.proposed_hex)
+        .map(|b| ledger::hex_preview(&b))
+        .unwrap_or_else(|_| p.proposed_hex.clone());
+    let before = match (p.before_hex.as_deref(), p.before_error.as_deref()) {
+        (Some(h), _) => api::decode_hex(h)
+            .map(|b| ledger::hex_preview(&b))
+            .unwrap_or_else(|_| h.to_string()),
+        (None, Some(e)) => format!("unreadable ({e})"),
+        (None, None) => "unknown".into(),
+    };
+    let mut diff = format!("before {before} -> proposed {proposed}");
+    if p.is_truncated() {
+        diff.push_str(&format!(" (preview truncated; {} B total)", p.len));
+    }
+    GateBannerText {
+        head,
+        diff: Some(diff),
+        warnings: p
+            .guard_hits
+            .iter()
+            .map(|h| format!("Guard hit: {h} (advisory)"))
+            .collect(),
+    }
 }
 
 /// Target picker, shown only when the control reports more than one target.
@@ -764,34 +999,79 @@ fn draw_lifecycle_banner(
         MemoryLifecycle::GatePending {
             tool,
             summary,
+            detail,
             addr,
+            preview,
+            pause_id,
             ..
         } => {
-            banner_strip(ui, avail_w, t.amber, |ui| {
+            let text = gate_banner_text(tool, summary, detail.as_deref(), preview.as_deref());
+            let sent =
+                pause_id.is_some() && crate::transport::gate_approval_sent_pause() == *pause_id;
+            banner_block(ui, avail_w, t.amber, |ui| {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("GATE PENDING: {tool} {summary}"))
+                        RichText::new(&text.head)
                             .monospace()
                             .size(11.5)
                             .color(t.amber),
                     )
                     .truncate(),
                 )
-                .on_hover_text(summary);
-                if addr.is_some() {
-                    let btn = egui::Button::new(RichText::new("Focus").size(10.5).color(t.ink))
-                        .fill(t.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.7)))
-                        .corner_radius(CornerRadius::same(4));
-                    if ui.add(btn).clicked() {
-                        state.selection = MemorySelection::PendingGate;
-                    }
+                .on_hover_text(&text.head);
+                if let Some(d) = text.diff.as_deref() {
+                    ui.add(
+                        egui::Label::new(RichText::new(d).monospace().size(10.5).color(t.ink))
+                            .truncate(),
+                    )
+                    .on_hover_text(d);
                 }
-                ui.label(
-                    RichText::new("F10 Approve | Shift+F5 Stop")
-                        .size(10.5)
-                        .color(t.muted),
-                );
+                for w in &text.warnings {
+                    ui.add(
+                        egui::Label::new(RichText::new(w).size(10.5).color(t.danger)).truncate(),
+                    )
+                    .on_hover_text(w);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    let (label, color) = if sent {
+                        ("Approve sent", t.muted)
+                    } else {
+                        ("Approve (F10)", t.ink)
+                    };
+                    let approve = egui::Button::new(RichText::new(label).size(10.5).color(color))
+                        .fill(t.amber.gamma_multiply(0.18))
+                        .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.8)))
+                        .corner_radius(CornerRadius::same(4));
+                    if ui
+                        .add_enabled(!sent, approve)
+                        .on_hover_text("Run this one write and pause again (once per pause)")
+                        .clicked()
+                    {
+                        actions.push(MemoryAction::ApproveGate);
+                    }
+                    let stop = egui::Button::new(
+                        RichText::new("Stop (Shift+F5)").size(10.5).color(t.danger),
+                    )
+                    .fill(t.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.6)))
+                    .corner_radius(CornerRadius::same(4));
+                    if ui.add(stop).clicked() {
+                        actions.push(MemoryAction::StopRun);
+                    }
+                    if let Some(a) = *addr {
+                        let btn =
+                            egui::Button::new(RichText::new("Inspect").size(10.5).color(t.ink))
+                                .fill(t.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.5)))
+                                .corner_radius(CornerRadius::same(4));
+                        if ui.add(btn).clicked() {
+                            state.selection = MemorySelection::PendingGate;
+                            let len = preview.as_ref().map_or(1, |p| p.len as u64);
+                            state.select_span(a, len);
+                        }
+                    }
+                });
             });
         }
         MemoryLifecycle::Running { pid, program } => {
@@ -856,17 +1136,41 @@ fn draw_lifecycle_banner(
             program,
             op_count,
         } => {
+            let msg = post_mortem_text(model, pid, program, *op_count);
+            let writes = model
+                .ops
+                .iter()
+                .filter(|o| o.kind == MemoryOpKind::Write)
+                .count();
             banner_strip(ui, avail_w, t.muted, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "Exited (pid {pid} {program}) - {op_count} recorded op(s); maps and cached pages stay browsable"
-                        ))
-                        .size(11.5)
-                        .color(t.muted),
+                let btn_w = if writes > 0 { 92.0 } else { 0.0 };
+                let text_w = (avail_w - 34.0 - btn_w).max(60.0);
+                ui.add_sized(
+                    Vec2::new(text_w, 18.0),
+                    egui::Label::new(RichText::new(&msg).size(11.5).color(t.muted)).truncate(),
+                )
+                .on_hover_text(&msg);
+                if writes > 0 {
+                    let btn = egui::Button::new(
+                        RichText::new(format!("{writes} diff(s)"))
+                            .size(10.5)
+                            .color(t.amber),
                     )
-                    .truncate(),
-                );
+                    .fill(t.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.45)))
+                    .corner_radius(CornerRadius::same(4));
+                    if ui
+                        .add(btn)
+                        .on_hover_text("List agent writes with their before -> after bytes")
+                        .clicked()
+                    {
+                        state.op_filter = ledger::OpFilter::Writes;
+                        state.rail_ops_open = true;
+                        if let Some(op) = model.ops.iter().find(|o| o.kind == MemoryOpKind::Write) {
+                            state.select_op(op);
+                        }
+                    }
+                }
             });
         }
         MemoryLifecycle::Offline => {
@@ -906,6 +1210,48 @@ fn draw_lifecycle_banner(
             }
         });
     }
+}
+
+/// `POST-MORTEM` banner text for an exited or detached target.
+pub fn post_mortem_text(model: &MemoryModel, pid: &str, program: &str, op_count: usize) -> String {
+    let state = model
+        .live
+        .as_ref()
+        .and_then(|l| l.target.as_ref())
+        .filter(|t| t.is_gone())
+        .map_or("exited", |t| t.state.as_str());
+    let ops = model
+        .live
+        .as_ref()
+        .map(|l| l.ops.len())
+        .filter(|n| *n > 0)
+        .unwrap_or(op_count);
+    let who = if pid.is_empty() {
+        program.to_string()
+    } else {
+        format!("pid {pid} {program}")
+    };
+    format!(
+        "POST-MORTEM: {who} {state} - {ops} recorded op(s); maps, cached bytes and op diffs stay browsable"
+    )
+}
+
+/// Multi-line banner (Mutation Gate) in the same flat accent style as [`banner_strip`].
+fn banner_block(ui: &mut Ui, avail_w: f32, accent: Color32, content: impl FnOnce(&mut Ui)) {
+    Frame::NONE
+        .fill(accent.gamma_multiply(0.10))
+        .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.45)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            let w = (avail_w - 18.0).max(160.0);
+            ui.set_width(w);
+            ui.set_max_width(w);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 3.0);
+                content(ui);
+            });
+        });
 }
 
 fn banner_strip(
@@ -1273,7 +1619,7 @@ fn draw_value_drawer(
                                                 ui, t, state, lf, cw, col_rect, report,
                                             ),
                                             DrawerTab::Info => draw_drawer_content(
-                                                ui, t, model, state, col_rect, actions, report,
+                                                ui, t, model, state, lf, col_rect, actions, report,
                                             ),
                                         }
                                         return;
@@ -1308,7 +1654,7 @@ fn draw_value_drawer(
                                         report,
                                     );
                                     draw_drawer_content(
-                                        ui, t, model, state, col_rect, actions, report,
+                                        ui, t, model, state, lf, col_rect, actions, report,
                                     );
                                 });
                             });
@@ -1323,81 +1669,94 @@ fn draw_drawer_content(
     ui: &mut Ui,
     t: &Tokens,
     model: &MemoryModel,
-    state: &MemoryViewState,
+    state: &mut MemoryViewState,
+    lf: &view::LiveFrame<'_>,
     col_rect: Rect,
     actions: &mut Vec<MemoryAction>,
     report: &mut MemoryLayoutReport,
 ) {
-    match &state.selection {
+    let line =
+        |ui: &mut Ui, report: &mut MemoryLayoutReport, text: &str, color: Color32, mono: bool| {
+            let rt = RichText::new(text).size(11.0).color(color);
+            let r = ui.add(egui::Label::new(if mono { rt.monospace() } else { rt }).truncate());
+            report.record("drawer", col_rect, r.rect);
+            r.on_hover_text(text);
+        };
+    match state.selection.clone() {
         MemorySelection::Region(id) => {
-            if let Some(r) = model.regions.iter().find(|r| &r.id == id) {
-                let line = format!(
+            if let Some(r) = model.regions.iter().find(|r| r.id == id) {
+                let head = format!(
                     "{} - {} ({} {})",
                     format_addr_compact(r.start),
                     format_addr_compact(r.end),
                     r.perms,
                     format_bytes(r.size)
                 );
-                let l1 = ui.add(
-                    egui::Label::new(RichText::new(&line).monospace().size(11.0).color(t.ink))
-                        .truncate(),
-                );
-                report.record("drawer", col_rect, l1.rect);
-                l1.on_hover_text(&line);
-
+                line(ui, report, &head, t.ink, true);
                 let path_lbl = if r.path.is_empty() {
                     format!("Group: {}", r.group)
                 } else {
                     format!("Path: {}", r.path)
                 };
-                let l2 = ui.add(
-                    egui::Label::new(RichText::new(&path_lbl).size(11.0).color(t.muted))
-                        .truncate(),
+                line(ui, report, &path_lbl, t.muted, false);
+                let counts = format!(
+                    "Agent ops: {} read, {} write, {} bp",
+                    r.read_count, r.write_count, r.bp_count
                 );
-                report.record("drawer", col_rect, l2.rect);
-                l2.on_hover_text(&path_lbl);
-
+                line(ui, report, &counts, t.muted, false);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    if drawer_action_btn(ui, t, "Reveal in IR Graph", t.purple, col_rect, report) {
+                    if drawer_action_btn(ui, t, "Show in IR", t.purple, col_rect, report) {
                         actions.push(MemoryAction::RevealIrNode(r.id.clone()));
                     }
+                    if drawer_action_btn(ui, t, "Guard region", t.purple, col_rect, report) {
+                        state.hex.cursor = None;
+                        state.guard_requested = true;
+                    }
                     if drawer_action_btn(ui, t, "Ask Agent", t.cyan, col_rect, report) {
-                        actions.push(MemoryAction::OpenAgents);
+                        let ctx = links::AskContext::for_range(model, r.start, r.size, Vec::new());
+                        actions.push(MemoryAction::AskAgent(ctx.prompt()));
                     }
                 });
             }
         }
         MemorySelection::Op(key) => {
-            if let Some(op) = model.ops.iter().find(|o| &o.key == key) {
-                let l1 = ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("[{}] {} - {}", op.kind.short_tag(), op.tool, op.summary))
-                            .monospace()
-                            .size(11.0)
-                            .color(t.ink),
-                    )
-                    .truncate(),
+            if let Some(op) = model.ops.iter().find(|o| o.key == key) {
+                let head = format!(
+                    "[{}] {} {} - {}",
+                    op.kind.short_tag(),
+                    op.op_id.as_deref().unwrap_or(""),
+                    op.tool,
+                    op.summary
                 );
-                report.record("drawer", col_rect, l1.rect);
-                l1.on_hover_text(&op.summary);
-
-                let l2 = ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("Region: {}", op.region_label))
-                            .size(11.0)
-                            .color(t.muted),
-                    )
-                    .truncate(),
+                line(ui, report, &head, t.ink, true);
+                line(
+                    ui,
+                    report,
+                    &format!("Region: {}", op.region_label),
+                    t.muted,
+                    false,
                 );
-                report.record("drawer", col_rect, l2.rect);
-
+                if let Some(p) = op.prov.as_ref() {
+                    line(
+                        ui,
+                        report,
+                        &format!("Turn / call: {}", p.correlation()),
+                        t.muted,
+                        true,
+                    );
+                    let color = if op.kind == MemoryOpKind::Write {
+                        t.amber
+                    } else {
+                        t.cyan
+                    };
+                    line(ui, report, &p.diff_summary(), color, true);
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    if let Some(ir_id) = op.ir_node_id.as_ref() {
-                        if drawer_action_btn(ui, t, "Reveal in IR Graph", t.purple, col_rect, report)
-                        {
-                            actions.push(MemoryAction::RevealIrNode(ir_id.clone()));
+                    if let Some(ir_id) = links::ir_node_for_op(model, op) {
+                        if drawer_action_btn(ui, t, "Show in IR", t.purple, col_rect, report) {
+                            actions.push(MemoryAction::RevealIrNode(ir_id));
                         }
                     }
                     if let Some(op_id) = op.op_id.as_ref() {
@@ -1408,34 +1767,58 @@ fn draw_drawer_content(
                             });
                         }
                     }
-                    if op.cited_in_rev.is_some()
-                        && drawer_action_btn(ui, t, "Open Review", t.purple, col_rect, report)
-                    {
-                        actions.push(MemoryAction::FocusReview);
+                    if let Some(rev) = op.cited_in_rev {
+                        let label = format!("Cited in Rev #{rev}");
+                        if drawer_action_btn(ui, t, &label, t.purple, col_rect, report) {
+                            actions.push(MemoryAction::OpenReviewRev {
+                                revision: rev,
+                                op_id: op.op_id.clone(),
+                            });
+                        }
+                    }
+                    if drawer_action_btn(ui, t, "Ask Agent", t.cyan, col_rect, report) {
+                        let (addr, len) = (op.addr.unwrap_or(0), op.len.unwrap_or(1));
+                        let bytes = lf.bytes(addr, len.min(32) as usize);
+                        let ctx = links::AskContext::for_range(model, addr, len, bytes).with_op(op);
+                        actions.push(MemoryAction::AskAgent(ctx.prompt()));
                     }
                 });
             }
         }
         MemorySelection::Guard(id) => {
-            if let Some(g) = model.guards.iter().find(|g| &g.id == id) {
-                let l1 = ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("{} ({}, {})", g.key, g.kind, g.author))
-                            .monospace()
-                            .size(11.0)
-                            .color(t.purple),
-                    )
-                    .truncate(),
+            if let Some(g) = model.guards.iter().find(|g| g.id == id) {
+                line(
+                    ui,
+                    report,
+                    &format!("{} ({}, {})", g.key, g.kind, g.author),
+                    t.purple,
+                    true,
                 );
-                report.record("drawer", col_rect, l1.rect);
-                let l2 = ui.add(
-                    egui::Label::new(RichText::new(&g.text).size(11.0).color(t.ink)).truncate(),
-                );
-                report.record("drawer", col_rect, l2.rect);
-                l2.on_hover_text(&g.text);
-                if drawer_action_btn(ui, t, "Manage in Review", t.purple, col_rect, report) {
-                    actions.push(MemoryAction::FocusReview);
+                line(ui, report, &g.text, t.ink, false);
+                if let Some(m) = g.memory.as_ref() {
+                    let range = format!(
+                        "{} +{} B on {} - {}",
+                        format_addr_compact(m.addr),
+                        m.len,
+                        m.target_id,
+                        m.rule
+                    );
+                    line(ui, report, &range, t.muted, true);
                 }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    if let Some(m) = g.memory.as_ref() {
+                        if drawer_action_btn(ui, t, "Jump", t.cyan, col_rect, report) {
+                            state.select_span(m.addr, m.len.min(1 << 20));
+                        }
+                    }
+                    if drawer_action_btn(ui, t, "Remove", t.danger, col_rect, report) {
+                        state.guard_removals.push(g.id.clone());
+                    }
+                    if drawer_action_btn(ui, t, "Manage in Review", t.purple, col_rect, report) {
+                        actions.push(MemoryAction::FocusReview);
+                    }
+                });
             }
         }
         MemorySelection::PendingGate => {
@@ -1443,40 +1826,86 @@ fn draw_drawer_content(
                 tool,
                 summary,
                 detail,
+                preview,
                 ..
             } = model.lifecycle()
             {
-                let l1 = ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("Pending Gate: {tool} {summary}"))
-                            .monospace()
-                            .size(11.0)
-                            .color(t.amber),
-                    )
-                    .truncate(),
-                );
-                report.record("drawer", col_rect, l1.rect);
-                l1.on_hover_text(&summary);
-                if let Some(d) = detail.as_deref() {
-                    let l2 = ui.add(
-                        egui::Label::new(RichText::new(d).monospace().size(10.5).color(t.muted))
-                            .truncate(),
-                    );
-                    report.record("drawer", col_rect, l2.rect);
-                    l2.on_hover_text(d);
+                let text = gate_banner_text(&tool, &summary, detail.as_deref(), preview.as_deref());
+                line(ui, report, &text.head, t.amber, true);
+                if let Some(d) = text.diff.as_deref() {
+                    line(ui, report, d, t.ink, true);
                 }
+                for w in &text.warnings {
+                    line(ui, report, w, t.danger, false);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    if drawer_action_btn(ui, t, "Approve (F10)", t.amber, col_rect, report) {
+                        actions.push(MemoryAction::ApproveGate);
+                    }
+                    if drawer_action_btn(ui, t, "Stop", t.danger, col_rect, report) {
+                        actions.push(MemoryAction::StopRun);
+                    }
+                });
             }
         }
         MemorySelection::None => {
-            let hint = ui.add(
-                egui::Label::new(
-                    RichText::new("Select a region, agent op, or guard to inspect provenance.")
-                        .size(11.0)
-                        .color(t.muted),
-                )
-                .truncate(),
+            let at_cursor: Vec<&MemoryOpItem> = state
+                .hex
+                .cursor
+                .map(|c| {
+                    model
+                        .ops
+                        .iter()
+                        .filter(|o| o.prov.as_ref().is_some_and(|p| p.covers(c)))
+                        .take(6)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if at_cursor.is_empty() {
+                line(
+                    ui,
+                    report,
+                    "Select a region, agent op, or guard to inspect provenance.",
+                    t.muted,
+                    false,
+                );
+                return;
+            }
+            line(
+                ui,
+                report,
+                &format!("{} agent op(s) at the cursor", at_cursor.len()),
+                t.muted,
+                false,
             );
-            report.record("drawer", col_rect, hint.rect);
+            let mut pick = None;
+            for op in at_cursor {
+                let txt = format!(
+                    "[{}] {} {}",
+                    op.kind.short_tag(),
+                    op.op_id.as_deref().unwrap_or(""),
+                    op.prov
+                        .as_ref()
+                        .map(|p| p.diff_summary())
+                        .unwrap_or_default()
+                );
+                let r = ui.add(
+                    egui::Label::new(RichText::new(&txt).monospace().size(10.5).color(t.ink))
+                        .truncate()
+                        .sense(Sense::click()),
+                );
+                report.record("drawer", col_rect, r.rect);
+                if r.on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(&txt)
+                    .clicked()
+                {
+                    pick = Some(op.clone());
+                }
+            }
+            if let Some(op) = pick {
+                state.select_op(&op);
+            }
         }
     }
 }
@@ -1564,6 +1993,20 @@ mod tests {
     use crate::StatusSnapshot;
     use layout::compute_layout;
 
+    fn gate_preview() -> crate::transport::MemoryPreview {
+        crate::transport::MemoryPreview {
+            target: "pid:40".into(),
+            addr: 0x401000,
+            addr_hex: "0x401000".into(),
+            len: 4,
+            proposed_hex: "2a000000".into(),
+            before_hex: Some("01000000".into()),
+            region: Some("/usr/local/bin/memfixture".into()),
+            perms: Some("r-xp".into()),
+            ..Default::default()
+        }
+    }
+
     fn sample_live_model() -> MemoryModel {
         let raw = include_str!("../ir_graph/fixtures/ir-live-v34.json");
         let graph: IrGraphDto = serde_json::from_str(raw).expect("valid ir-live-v34 fixture");
@@ -1599,6 +2042,7 @@ mod tests {
             text: "Keep header struct at 0x60e4e2a91000 immutable and never overflow past page boundary even with very long constraint text".into(),
             author: ConstraintAuthor::Human,
             active: true,
+            memory: None,
         });
         let review = ReviewFeedState {
             projection: Some(proj),
@@ -1627,6 +2071,8 @@ mod tests {
             summary: "0x401000 <- 2a000000 (4 B)".into(),
             detail: Some("addr=0x0000000000401000 len=4 bytes=2a 00 00 00".into()),
             addr: Some(0x401000),
+            preview: Some(Box::new(gate_preview())),
+            pause_id: Some(17),
         });
 
         let mut running_model = base_model.clone();
@@ -1869,6 +2315,7 @@ mod tests {
         state.queue_deep_link(MemoryDeepLink::PendingWrite {
             summary: "0x401000 <- 2a000000 (4 B)".into(),
             detail: Some("addr=0x0000000000401000 len=4".into()),
+            addr: None,
         });
         state.apply_pending_deep_link(&model);
         assert_eq!(state.selection, MemorySelection::PendingGate);
@@ -1954,6 +2401,7 @@ mod tests {
         maps["next_cursor"] = serde_json::Value::Null;
         api.reply("/api/memory/maps", 200, &maps.to_string());
         api.reply("/api/memory/regs", 200, &fixture("regs.json"));
+        api.reply("/api/memory/ops?", 200, &fixture("ops.json"));
         let feed = LiveFeed::new(
             Arc::clone(&api) as Arc<dyn api::MemoryApi>,
             Spawner::Inline,
@@ -2481,5 +2929,357 @@ mod tests {
             .unwrap()
             .iter()
             .all(|(p, _)| !p.contains("select")));
+    }
+
+    // ---- M1.6 overlays, gate, guards, links -------------------------------------------
+
+    fn gated_frame(
+        ctx: &egui::Context,
+        (w, h): (f32, f32),
+        feed: &LiveFeed,
+        state: &mut MemoryViewState,
+        events: Vec<egui::Event>,
+        gates: ShortcutGates,
+    ) -> (Vec<MemoryAction>, MemoryLayoutReport) {
+        let t = Tokens::default();
+        let model = live_model(feed);
+        let mut out = (Vec::new(), MemoryLayoutReport::default());
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                shortcuts::set_modal_open(ctx, false);
+                handle_memory_shortcuts_gated(ctx, state, gates);
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_deep))
+                    .show(ctx, |ui| {
+                        out = draw_memory_panel_live(ui, &t, &model, state, 12.0, Some(feed));
+                    });
+            },
+        );
+        out
+    }
+
+    #[test]
+    fn gate_banner_text_covers_normal_before_error_guard_hits_and_truncation() {
+        let p = gate_preview();
+        let g = gate_banner_text("write_memory", "s", None, Some(&p));
+        assert!(
+            g.head.starts_with("MUTATION GATE - write_memory pid:40 @ "),
+            "{}",
+            g.head
+        );
+        assert!(
+            g.head.ends_with("(4 B) in /usr/local/bin/memfixture r-xp"),
+            "{}",
+            g.head
+        );
+        assert_eq!(
+            g.diff.as_deref(),
+            Some("before 01 00 00 00 -> proposed 2a 00 00 00")
+        );
+        assert!(g.warnings.is_empty());
+
+        let mut e = gate_preview();
+        e.before_hex = None;
+        e.before_error = Some("EIO".into());
+        e.truncated = Some(true);
+        e.len = 4096;
+        e.guard_hits = vec!["c-1 forbid_write 0x401000 +4".into()];
+        let g = gate_banner_text("write_memory", "s", None, Some(&e));
+        let diff = g.diff.unwrap();
+        assert!(
+            diff.starts_with("before unreadable (EIO) -> proposed 2a 00 00 00"),
+            "{diff}"
+        );
+        assert!(
+            diff.ends_with("(preview truncated; 4096 B total)"),
+            "{diff}"
+        );
+        assert_eq!(
+            g.warnings,
+            vec!["Guard hit: c-1 forbid_write 0x401000 +4 (advisory)"]
+        );
+
+        let legacy = gate_banner_text("write_memory", "0x401000 <- 2a", Some("d"), None);
+        assert_eq!(legacy.head, "MUTATION GATE - write_memory 0x401000 <- 2a");
+        assert_eq!(legacy.diff.as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn pending_write_deep_link_prefers_the_memory_preview_address() {
+        let model = sample_live_model();
+        let mut state = MemoryViewState::default();
+        state.queue_deep_link(MemoryDeepLink::PendingWrite {
+            summary: "0x401000 <- 2a000000 (4 B)".into(),
+            detail: Some("addr=0x0000000000401000 len=4".into()),
+            addr: Some(0x404000),
+        });
+        state.apply_pending_deep_link(&model);
+        assert_eq!(state.selection, MemorySelection::PendingGate);
+        assert_eq!(state.goto_input, "0x000000404000");
+    }
+
+    #[test]
+    fn ledger_ops_merge_with_provenance_overlays_and_tooltips() {
+        let (feed, _) = stopped_feed();
+        let model = live_model(&feed);
+        let w = model
+            .ops
+            .iter()
+            .find(|o| o.op_id.as_deref() == Some("op-0002"))
+            .expect("ledger write merged");
+        let prov = w.prov.as_ref().expect("provenance attached");
+        assert_eq!(prov.correlation(), "turn-001 / call-001");
+        assert_eq!(prov.diff_summary(), "01 00 00 00 -> 2a 00 00 00");
+        assert!(model
+            .ops
+            .iter()
+            .any(|o| o.op_id.as_deref() == Some("op-0001")));
+
+        let state = MemoryViewState::default();
+        let pv = view::Provenance::build(&model, &state, 0x404000, 0x404010);
+        let m = pv.overlays.marks(0x404000);
+        assert!(m.read && m.write && !m.guard && m.ghost.is_none(), "{m:?}");
+        assert!(!pv.overlays.marks(0x404004).write);
+        let tip = pv.tooltip(0x404001).expect("tooltip at a written byte");
+        assert!(tip.starts_with("0x"), "{tip}");
+        assert!(
+            tip.contains("op-0002 write_memory (turn-001 / call-001)"),
+            "{tip}"
+        );
+        assert!(tip.contains("op-0001"), "{tip}");
+        assert!(pv.tooltip(0x404008).is_none());
+    }
+
+    #[test]
+    fn activity_filters_select_reads_writes_and_region() {
+        let (feed, _) = stopped_feed();
+        let model = live_model(&feed);
+        let mut state = MemoryViewState::default();
+        let ids = |state: &MemoryViewState| -> Vec<String> {
+            rail::filtered_ops(&model, state)
+                .iter()
+                .filter_map(|o| o.op_id.clone())
+                .collect()
+        };
+        let all = ids(&state);
+        assert!(all.contains(&"op-0001".to_string()) && all.contains(&"op-0002".to_string()));
+        state.op_filter = ledger::OpFilter::Writes;
+        let writes = ids(&state);
+        assert!(
+            writes.contains(&"op-0002".to_string()) && !writes.contains(&"op-0001".to_string())
+        );
+        state.op_filter = ledger::OpFilter::Reads;
+        let reads = ids(&state);
+        assert!(reads.contains(&"op-0001".to_string()) && !reads.contains(&"op-0002".to_string()));
+        state.op_filter = ledger::OpFilter::Region;
+        state.hex.cursor = Some(0x404002);
+        assert!(ids(&state).contains(&"op-0002".to_string()));
+        state.hex.cursor = Some(RSP);
+        assert!(!ids(&state).contains(&"op-0002".to_string()));
+    }
+
+    #[test]
+    fn post_mortem_keeps_ops_and_diffs_browsable_across_nine_widths() {
+        let (feed, _) = stopped_feed();
+        set_state(&feed, "exited");
+        let model = live_model(&feed);
+        assert!(matches!(model.lifecycle(), MemoryLifecycle::Exited { .. }));
+        let text = post_mortem_text(&model, "40", "memfixture", 2);
+        assert!(
+            text.starts_with("POST-MORTEM: pid 40 memfixture exited - 2 recorded op(s)"),
+            "{text}"
+        );
+        assert!(model
+            .ops
+            .iter()
+            .any(|o| o.prov.as_ref().is_some_and(|p| p.is_write())));
+        for &w in &WIDTHS {
+            let ctx = egui::Context::default();
+            let mut state = MemoryViewState::default();
+            let mut report = MemoryLayoutReport::default();
+            for _ in 0..2 {
+                report = panel_frame(&ctx, w, &feed, &mut state, 12.0, vec![], Default::default());
+            }
+            assert_layout(&report, &format!("post-mortem w={w}"));
+            assert!(report.hex_content_w > 0.0, "w={w}: bytes stay browsable");
+        }
+    }
+
+    #[test]
+    fn m_opens_a_constrained_guard_popover_at_760x700_and_375() {
+        for size in [(760.0, 700.0), (375.0, 640.0)] {
+            let (feed, _) = stopped_feed();
+            let ctx = egui::Context::default();
+            let mut state = MemoryViewState::default();
+            let gates = ShortcutGates::default();
+            for _ in 0..2 {
+                gated_frame(&ctx, size, &feed, &mut state, vec![], gates);
+            }
+            let cursor = state.hex.cursor.expect("cursor at $rip");
+            gated_frame(
+                &ctx,
+                size,
+                &feed,
+                &mut state,
+                vec![key(Key::M, Default::default())],
+                gates,
+            );
+            assert!(state.guard.open, "{size:?}: M opens the popover");
+            assert_eq!(state.guard.target_id, "pid:40");
+            let mut report = MemoryLayoutReport::default();
+            for _ in 0..2 {
+                report = gated_frame(&ctx, size, &feed, &mut state, vec![], gates).1;
+            }
+            let r = report.guard_popover_rect.expect("popover painted");
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(size.0, size.1));
+            assert!(
+                screen.expand(0.5).contains_rect(r),
+                "{size:?}: {r:?} escapes"
+            );
+            let body = state.guard.body().expect("valid body");
+            assert_eq!(body["memory"]["target_id"], "pid:40");
+            assert_eq!(body["memory"]["addr"], cursor & !7);
+
+            // Popover owns the keys: T does not cycle the mode, Esc closes before clearing.
+            state.selection = MemorySelection::PendingGate;
+            let mode = state.mode;
+            gated_frame(
+                &ctx,
+                size,
+                &feed,
+                &mut state,
+                vec![key(Key::T, Default::default())],
+                gates,
+            );
+            assert_eq!(state.mode, mode);
+            gated_frame(
+                &ctx,
+                size,
+                &feed,
+                &mut state,
+                vec![key(Key::Escape, Default::default())],
+                gates,
+            );
+            assert!(!state.guard.open);
+            assert_eq!(
+                state.selection,
+                MemorySelection::PendingGate,
+                "first Esc only closes"
+            );
+        }
+    }
+
+    #[test]
+    fn hovered_review_pane_owns_bare_letters_and_text_edit_suppresses_m() {
+        let ctx = egui::Context::default();
+        let mut state = MemoryViewState::default();
+        let run = |ctx: &egui::Context, state: &mut MemoryViewState, ev, gates| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![ev],
+                    ..Default::default()
+                },
+                |ctx| {
+                    shortcuts::set_modal_open(ctx, false);
+                    handle_memory_shortcuts_gated(ctx, state, gates);
+                },
+            );
+        };
+        let hovered = ShortcutGates {
+            review_pane_hovered: true,
+            ..Default::default()
+        };
+        run(&ctx, &mut state, key(Key::M, Default::default()), hovered);
+        run(&ctx, &mut state, key(Key::T, Default::default()), hovered);
+        assert!(!state.guard_requested);
+        assert_eq!(state.mode, MemoryViewMode::Hex);
+        // AltGr+M (Ctrl+Alt) is a character, never the shortcut.
+        let altgr = egui::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        run(
+            &ctx,
+            &mut state,
+            key(Key::M, altgr),
+            ShortcutGates::default(),
+        );
+        assert!(!state.guard_requested);
+        run(
+            &ctx,
+            &mut state,
+            key(Key::M, Default::default()),
+            ShortcutGates::default(),
+        );
+        assert!(state.guard_requested);
+
+        state.guard_requested = false;
+        let mut text = String::new();
+        let te = Id::new("memory_test_text_edit");
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut text).id(te))
+                    .request_focus();
+            });
+        });
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![key(Key::M, Default::default())],
+                ..Default::default()
+            },
+            |ctx| {
+                shortcuts::set_modal_open(ctx, false);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut text).id(te));
+                });
+                handle_memory_shortcuts_gated(ctx, &mut state, ShortcutGates::default());
+            },
+        );
+        assert!(!state.guard_requested, "TextEdit focus suppresses M");
+    }
+
+    #[test]
+    fn shortcut_registry_lists_m_f10_and_shift_f5_for_memory() {
+        let keys: Vec<&str> = shortcuts::SHORTCUTS
+            .iter()
+            .filter(|s| s.scope == shortcuts::ShortcutScope::Memory)
+            .map(|s| s.chord)
+            .collect();
+        for k in ["M", "F10", "Shift+F5"] {
+            assert!(keys.contains(&k), "{k} missing from {keys:?}");
+        }
+    }
+
+    #[test]
+    fn ask_agent_prompt_carries_address_bytes_and_op_provenance() {
+        let (feed, _) = stopped_feed();
+        let model = live_model(&feed);
+        let op = model
+            .ops
+            .iter()
+            .find(|o| o.op_id.as_deref() == Some("op-0002"))
+            .unwrap();
+        let ctx = links::AskContext::for_range(
+            &model,
+            0x404000,
+            4,
+            vec![Some(0x2a), Some(0), Some(0), Some(0)],
+        )
+        .with_op(op);
+        let prompt = ctx.prompt();
+        assert!(prompt.starts_with("[Memory] About "), "{prompt}");
+        assert!(prompt.contains("Address: 0x000000404000 +4 B"), "{prompt}");
+        assert!(prompt.contains("Bytes: 2a 00 00 00"), "{prompt}");
+        assert!(
+            prompt.contains("op-0002 write_memory (turn-001 / call-001)"),
+            "{prompt}"
+        );
+        assert!(prompt.ends_with("Question: "), "{prompt}");
     }
 }

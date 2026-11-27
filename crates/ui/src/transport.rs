@@ -170,6 +170,43 @@ pub struct PauseInfo {
     pub summary: String,
     #[serde(default)]
     pub args_detail: Option<String>,
+    /// Structured preview of a gated `write_memory` (M1.4); absent on older hosts.
+    #[serde(default)]
+    pub memory_preview: Option<MemoryPreview>,
+}
+
+/// Fault-safe preview of a gated `write_memory`: `before_hex` is missing (with
+/// `before_error`) when the before-read failed, and `proposed_hex` is capped at 4 KiB.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryPreview {
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub addr: u64,
+    #[serde(default)]
+    pub addr_hex: String,
+    #[serde(default)]
+    pub len: usize,
+    #[serde(default)]
+    pub proposed_hex: String,
+    #[serde(default)]
+    pub before_hex: Option<String>,
+    #[serde(default)]
+    pub before_error: Option<String>,
+    #[serde(default)]
+    pub truncated: Option<bool>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub perms: Option<String>,
+    #[serde(default)]
+    pub guard_hits: Vec<String>,
+}
+
+impl MemoryPreview {
+    pub fn is_truncated(&self) -> bool {
+        self.truncated == Some(true)
+    }
 }
 
 fn default_budget() -> u32 {
@@ -1127,6 +1164,136 @@ pub fn request_pause(
     true
 }
 
+/// Identity of one host pause: `(host epoch, pause_id)`.
+pub type PauseKey = (String, u64);
+
+/// Remembers the pause an approval (Step while paused) was already sent for, so F10, the
+/// bottom-bar Step button and the Memory gate Approve button fire at most once per pause.
+#[derive(Debug, Default)]
+pub struct GateLatch {
+    claimed: Option<PauseKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateClaim {
+    /// First approval for this pause: dispatch it.
+    Dispatch(PauseKey),
+    /// Already sent for this pause (or still in flight): do nothing.
+    AlreadySent,
+    /// Not paused with a `pause_id`; a plain step is not gated by the latch.
+    NotPaused,
+}
+
+impl GateLatch {
+    pub fn claim(&mut self, run: &RunSnapshot) -> GateClaim {
+        let Some(pid) = run.pause_id.filter(|_| run.state == RunState::Paused) else {
+            return GateClaim::NotPaused;
+        };
+        let key = (run.epoch.clone(), pid);
+        if self.claimed.as_ref() == Some(&key) {
+            return GateClaim::AlreadySent;
+        }
+        self.claimed = Some(key.clone());
+        GateClaim::Dispatch(key)
+    }
+
+    /// Re-arms after a failed request so the user can retry the same pause.
+    pub fn release(&mut self, key: &PauseKey) {
+        if self.claimed.as_ref() == Some(key) {
+            self.claimed = None;
+        }
+    }
+}
+
+fn gate_latch() -> &'static Mutex<GateLatch> {
+    static LATCH: std::sync::OnceLock<Mutex<GateLatch>> = std::sync::OnceLock::new();
+    LATCH.get_or_init(|| Mutex::new(GateLatch::default()))
+}
+
+/// `pause_id` the latch last approved, for the Memory gate banner.
+pub fn gate_approval_sent_pause() -> Option<u64> {
+    gate_latch()
+        .lock()
+        .ok()
+        .and_then(|g| g.claimed.as_ref().map(|(_, p)| *p))
+}
+
+/// Sends Step (approve) for the current run state through the once-per-pause latch.
+fn dispatch_step_once(
+    ctx: &egui::Context,
+    store: &Arc<Mutex<RunControlStore>>,
+    run: RunSnapshot,
+) -> bool {
+    let claim = gate_latch()
+        .lock()
+        .map(|mut g| g.claim(&run))
+        .unwrap_or(GateClaim::NotPaused);
+    let key = match claim {
+        GateClaim::AlreadySent => return false,
+        GateClaim::Dispatch(key) => Some(key),
+        GateClaim::NotPaused => None,
+    };
+    let body = build_control_payload(ControlAction::Step, &run, next_request_id());
+    let store = Arc::clone(store);
+    let ctx = ctx.clone();
+    std::thread::Builder::new()
+        .name("petard-run-step".into())
+        .spawn(move || {
+            let res = post_host_json("/api/host/run/control", "/run/control", body);
+            let ok = apply_control_response(&store, res, &ctx);
+            if let (false, Some(key)) = (ok, key.as_ref()) {
+                if let Ok(mut g) = gate_latch().lock() {
+                    g.release(key);
+                }
+            }
+        })
+        .ok();
+    true
+}
+
+/// Approves the paused gate (Step with `pause_id`) at most once per pause. Returns `false`
+/// when Step is disabled or this pause was already approved.
+pub fn approve_gate_once(
+    ctx: &egui::Context,
+    bar: &mut BottomBarState,
+    store: &Arc<Mutex<RunControlStore>>,
+) -> bool {
+    let view = store.lock().map(|g| g.view.clone()).unwrap_or_default();
+    let matrix = compute_control_matrix(&view);
+    let HostRunView::Live(run) = view else {
+        return false;
+    };
+    if !matrix.step.enabled || run.state != RunState::Paused {
+        return false;
+    }
+    if !dispatch_step_once(ctx, store, *run) {
+        return false;
+    }
+    bar.flash_press(TransportButtonKind::Step);
+    bar.close_overlay();
+    true
+}
+
+/// Stop through the same path as Shift+F5 (popover or direct, per Settings > Run).
+pub fn request_stop(
+    ctx: &egui::Context,
+    bar: &mut BottomBarState,
+    store: &Arc<Mutex<RunControlStore>>,
+    review_dirty: &Arc<AtomicBool>,
+) -> bool {
+    let view = store.lock().map(|g| g.view.clone()).unwrap_or_default();
+    let matrix = compute_control_matrix(&view);
+    let HostRunView::Live(run) = view else {
+        return false;
+    };
+    if !matrix.stop.enabled {
+        return false;
+    }
+    bar.flash_press(TransportButtonKind::Stop);
+    trigger_stop(ctx, bar, store, &run, review_dirty);
+    true
+}
+
 // ---------------------------------------------------------------------------
 // Global Shortcut Integration
 // ---------------------------------------------------------------------------
@@ -1187,15 +1354,10 @@ pub fn handle_shortcuts(
             TransportUiEffect::None
         }
         TransportShortcut::Step if matrix.step.enabled => {
-            bar.flash_press(TransportButtonKind::Step);
-            bar.close_overlay();
-            dispatch_control_async(
-                Arc::clone(store),
-                ControlAction::Step,
-                run,
-                Arc::clone(review_dirty),
-                ctx.clone(),
-            );
+            if dispatch_step_once(ctx, store, run) {
+                bar.flash_press(TransportButtonKind::Step);
+                bar.close_overlay();
+            }
             TransportUiEffect::None
         }
         TransportShortcut::FastForward if matrix.fast_forward.enabled => {
@@ -1456,15 +1618,10 @@ fn draw_bottom_bar_inner(
             report.control_rects.push(step_resp.rect);
             if step_resp.clicked() {
                 if let (true, Some(run)) = (matrix.step.enabled, live_run) {
-                    bar.flash_press(TransportButtonKind::Step);
-                    bar.close_overlay();
-                    dispatch_control_async(
-                        Arc::clone(store),
-                        ControlAction::Step,
-                        run.clone(),
-                        Arc::clone(review_dirty),
-                        ui.ctx().clone(),
-                    );
+                    if dispatch_step_once(ui.ctx(), store, run.clone()) {
+                        bar.flash_press(TransportButtonKind::Step);
+                        bar.close_overlay();
+                    }
                 }
             }
 
@@ -2751,6 +2908,35 @@ mod tests {
     }
 
     #[test]
+    fn gate_latch_fires_approve_at_most_once_per_pause() {
+        let mut latch = GateLatch::default();
+        let paused = |pid: u64| RunSnapshot {
+            epoch: "e1".into(),
+            state: RunState::Paused,
+            pause_id: Some(pid),
+            ..Default::default()
+        };
+        let key = match latch.claim(&paused(7)) {
+            GateClaim::Dispatch(k) => k,
+            other => panic!("first F10 must dispatch, got {other:?}"),
+        };
+        assert_eq!(key, ("e1".to_string(), 7));
+        assert_eq!(latch.claim(&paused(7)), GateClaim::AlreadySent);
+        assert_eq!(latch.claim(&paused(7)), GateClaim::AlreadySent);
+        latch.release(&key);
+        assert!(matches!(latch.claim(&paused(7)), GateClaim::Dispatch(_)));
+        assert!(matches!(latch.claim(&paused(8)), GateClaim::Dispatch(_)));
+        latch.release(&key);
+        assert_eq!(latch.claim(&paused(8)), GateClaim::AlreadySent);
+        let running = RunSnapshot {
+            state: RunState::Running,
+            pause_id: Some(9),
+            ..Default::default()
+        };
+        assert_eq!(latch.claim(&running), GateClaim::NotPaused);
+    }
+
+    #[test]
     fn epoch_seq_ordering_drops_stale_and_resets_on_new_epoch() {
         let mut store = RunControlStore::default();
         let r1 = RunSnapshot {
@@ -3322,6 +3508,7 @@ mod tests {
             intrusive: true,
             summary: r#"launch {"binary":"/usr/local/bin/hello"}"#.into(),
             args_detail: None,
+            memory_preview: None,
         };
         assert_eq!(
             format_pause_body(&dup),
@@ -3336,6 +3523,7 @@ mod tests {
             intrusive: true,
             summary: "0x401000 <- 2a000000 (4 B)".into(),
             args_detail: None,
+            memory_preview: None,
         };
         assert_eq!(
             format_pause_body(&distinct),
@@ -3350,6 +3538,7 @@ mod tests {
             intrusive: false,
             summary: "model replied without tool calls".into(),
             args_detail: None,
+            memory_preview: None,
         };
         assert_eq!(
             format_pause_body(&round_end),
@@ -3369,6 +3558,7 @@ mod tests {
                 intrusive: true,
                 summary: "0x401000 <- 2a000000 (4 B)".into(),
                 args_detail: None,
+                memory_preview: None,
             }),
             ..Default::default()
         };

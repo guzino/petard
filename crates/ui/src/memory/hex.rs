@@ -10,6 +10,7 @@
 use super::cache::{Cell, CellKind};
 use super::feed::format_addr_compact;
 use super::layout::{row_chars, ADDR_CHARS, ADDR_CHARS_FULL, HEX_SCROLLBAR_W};
+use super::ledger::{CellMarks, Overlays};
 use crate::theme::Tokens;
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, Event, EventFilter, FontId, Id, Key, Pos2, Rect,
@@ -222,6 +223,12 @@ pub struct HexInput<'a> {
     /// Dim the bytes (running target or stale epoch).
     pub dim: bool,
     pub cells: &'a mut dyn FnMut(u64, usize) -> Vec<Cell>,
+    /// Provenance marks (agent reads / writes, gate ghost bytes, guards) for visible cells.
+    pub overlays: Option<&'a Overlays>,
+    /// Provenance tooltip for a hovered address (E12).
+    pub provenance: Option<&'a mut dyn FnMut(u64) -> Option<String>>,
+    /// A popover owns input (E11): no clicks, wheel, keys, or tooltips reach the canvas.
+    pub input_blocked: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -236,6 +243,10 @@ pub struct HexOutput {
     pub any_missing: bool,
     /// Painted row width; must fit `content_rect` (E4).
     pub row_w: f32,
+    /// Context menu asked for the Guard popover (same as `M`).
+    pub guard_requested: bool,
+    /// Context menu asked to send the selection to Chat.
+    pub ask_agent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,9 +329,18 @@ pub fn draw_hex(
         state.center_pending = false;
     }
 
-    let resp = ui.interact(body, id, Sense::click_and_drag());
-    let sb_resp = ui.interact(sb_rect, id.with("sb"), Sense::click_and_drag());
-    let focused = resp.has_focus();
+    let blocked = input.input_blocked;
+    let sense = if blocked {
+        Sense::hover()
+    } else {
+        Sense::click_and_drag()
+    };
+    let resp = ui.interact(body, id, sense);
+    let sb_resp = ui.interact(sb_rect, id.with("sb"), sense);
+    if blocked && resp.has_focus() {
+        resp.surrender_focus();
+    }
+    let focused = resp.has_focus() && !blocked;
     if resp.clicked() || resp.drag_started() {
         resp.request_focus();
     }
@@ -351,7 +371,7 @@ pub fn draw_hex(
         (a < vp.end).then_some(a)
     };
 
-    if resp.hovered() {
+    if resp.hovered() && !blocked {
         let dy = ui.input(|i| i.smooth_scroll_delta.y);
         if dy != 0.0 {
             state.wheel_px += (-dy).round() as i64;
@@ -518,6 +538,15 @@ pub fn draw_hex(
             out.follow_cursor = true;
             ui.close_menu();
         }
+        ui.separator();
+        if ui.button("Guard / constrain (M)").clicked() {
+            out.guard_requested = true;
+            ui.close_menu();
+        }
+        if ui.button("Ask Agent about this").clicked() {
+            out.ask_agent = true;
+            ui.close_menu();
+        }
     });
     if let Some(text) = out.copied.as_ref() {
         ui.ctx().copy_text(text.clone());
@@ -604,7 +633,7 @@ fn paint(
     let sel = state.selection();
     let rows = visible.min(vp.total_rows() - vp.top_row);
     let hover_addr = pointer
-        .filter(|p| body.contains(*p) && resp.hovered())
+        .filter(|p| body.contains(*p) && resp.hovered() && !input.input_blocked)
         .and_then(|p| {
             let row = vp.top_row + ((p.y - body.top()) / geo.row_h) as u64;
             let col = geo.col_at(p.x - x0)?;
@@ -655,6 +684,8 @@ fn paint(
                     painter.rect_filled(ar, CornerRadius::ZERO, t.purple.gamma_multiply(0.28));
                 }
             }
+            let marks = input.overlays.map(|o| o.marks(a)).unwrap_or_default();
+            paint_mark_fill(&painter, t, cell_rect, &marks);
             if state.cursor == Some(a) {
                 let c = if focused {
                     t.cyan
@@ -691,6 +722,13 @@ fn paint(
             if cell.torn {
                 color = color.lerp_to_gamma(t.amber, 0.25);
             }
+            if marks.write {
+                color = color.lerp_to_gamma(t.amber, 0.55);
+            }
+            let (txt, color) = match marks.ghost {
+                Some(g) => (format!("{g:02x}"), t.amber),
+                None => (txt, color),
+            };
             painter.text(
                 Pos2::new(hx, cy),
                 egui::Align2::LEFT_CENTER,
@@ -698,6 +736,7 @@ fn paint(
                 font.clone(),
                 color,
             );
+            paint_mark_lines(&painter, t, cell_rect, hx, geo.char_w, &marks);
             if matches!(cell.kind, CellKind::Masked(_)) {
                 let uy = cell_rect.bottom() - 1.0;
                 painter.line_segment(
@@ -706,7 +745,8 @@ fn paint(
                 );
             }
             if geo.ascii {
-                let ch = match cell.value() {
+                let shown = marks.ghost.or(cell.value());
+                let ch = match shown {
                     Some(b) if (0x20..0x7f).contains(&b) => (b as char).to_string(),
                     Some(_) => ".".into(),
                     None => " ".into(),
@@ -739,6 +779,7 @@ fn paint(
     painter.rect_filled(thumb, CornerRadius::same(3), thumb_color);
 
     if let Some((a, cell)) = hover_cell {
+        let prov = input.provenance.as_mut().and_then(|f| f(a));
         let tip = match cell.kind {
             CellKind::Masked(orig) => Some(format!(
                 "{}: software breakpoint (int3 0xCC) masked; original byte 0x{orig:02x}",
@@ -758,6 +799,10 @@ fn paint(
             )),
             CellKind::Byte(_) => None,
         };
+        let tip = match (tip, prov) {
+            (Some(a), Some(b)) => Some(format!("{b}\n{a}")),
+            (a, b) => b.or(a),
+        };
         if let Some(text) = tip {
             egui::show_tooltip_at_pointer(
                 ui.ctx(),
@@ -771,6 +816,66 @@ fn paint(
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Text);
+    }
+}
+
+/// Under-text fills: agent write (amber wash) and pending gate write (stronger amber).
+fn paint_mark_fill(painter: &egui::Painter, t: &Tokens, cell: Rect, m: &CellMarks) {
+    if m.ghost.is_some() {
+        painter.rect_filled(cell, CornerRadius::same(2), t.amber.gamma_multiply(0.22));
+    } else if m.write {
+        painter.rect_filled(cell, CornerRadius::same(2), t.amber.gamma_multiply(0.12));
+    }
+}
+
+/// Over-text marks: read (cyan underline), write (amber underline), guard (purple dashed
+/// top edge), ghost (dashed amber outline). Each kind stays legible when they overlap.
+fn paint_mark_lines(
+    painter: &egui::Painter,
+    t: &Tokens,
+    cell: Rect,
+    hx: f32,
+    char_w: f32,
+    m: &CellMarks,
+) {
+    let x1 = hx + 2.0 * char_w;
+    if m.read {
+        let y = cell.bottom() - 0.5;
+        painter.line_segment(
+            [Pos2::new(hx, y), Pos2::new(x1, y)],
+            Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.9)),
+        );
+    }
+    if m.write {
+        let y = cell.bottom() - 2.5;
+        painter.line_segment(
+            [Pos2::new(hx, y), Pos2::new(x1, y)],
+            Stroke::new(1.5_f32, t.amber),
+        );
+    }
+    if m.guard {
+        let y = cell.top() + 0.5;
+        painter.extend(egui::Shape::dashed_line(
+            &[Pos2::new(cell.left(), y), Pos2::new(cell.right(), y)],
+            Stroke::new(1.0_f32, t.purple),
+            3.0,
+            2.0,
+        ));
+    }
+    if m.ghost.is_some() {
+        let r = cell.shrink(0.5);
+        painter.extend(egui::Shape::dashed_line(
+            &[
+                r.left_top(),
+                r.right_top(),
+                r.right_bottom(),
+                r.left_bottom(),
+                r.left_top(),
+            ],
+            Stroke::new(1.0_f32, t.amber),
+            2.0,
+            2.0,
+        ));
     }
 }
 
