@@ -222,7 +222,7 @@ impl HostState {
         } else {
             match last_decision {
                 Some("approve") => Some("approved"),
-                Some("reject") => Some("rejected"),
+                Some("reject") => Some("needs_revision"),
                 _ => None,
             }
         };
@@ -239,7 +239,7 @@ impl HostState {
             "state": r.state.as_str(),
             "substate": r.substate.map(|s| s.as_str()),
             "mode": self.run_mode().as_str(),
-            "pause_id": r.pause.as_ref().map(|p| p.id.clone()),
+            "pause_id": r.pause.as_ref().map(|p| p.id),
             "pause": r.pause_json(),
             "pending_calls": r.pending_calls,
             "rounds": r.rounds_json(),

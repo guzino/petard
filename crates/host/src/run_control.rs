@@ -164,7 +164,8 @@ pub fn resumes_target(tool: &str) -> bool {
 
 #[derive(Debug, Clone)]
 pub struct Pause {
-    pub id: String,
+    /// JSON number on the wire; increases on every pause of the process.
+    pub id: u64,
     pub reason: PauseReason,
     pub boundary: Boundary,
     pub tool: Option<String>,
@@ -222,7 +223,7 @@ pub struct Request {
     pub action: Action,
     pub request_id: String,
     pub turn_id: Option<String>,
-    pub pause_id: Option<String>,
+    pub pause_id: Option<u64>,
     /// Stop with `options.target: "kill"`; Reset always kills.
     pub kill: bool,
 }
@@ -240,7 +241,16 @@ impl Request {
         let action = Action::parse(&action).ok_or_else(|| format!("unknown action {action:?}"))?;
         let request_id = text("request_id").ok_or("request_id required")?;
         let turn_id = text("turn_id");
-        let pause_id = text("pause_id");
+        let pause_id = match body.get("pause_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => Some(n.as_u64().ok_or("pause_id must be a u64")?),
+            Some(Value::String(s)) => Some(
+                s.trim()
+                    .parse::<u64>()
+                    .map_err(|_| "pause_id must be a u64")?,
+            ),
+            Some(_) => return Err("pause_id must be a u64".into()),
+        };
         if matches!(
             action,
             Action::Pause | Action::Resume | Action::Step | Action::FastForward
@@ -499,9 +509,9 @@ impl RunControl {
         boundary: Boundary,
         tool: Option<&str>,
         args: Option<&Value>,
-    ) -> String {
+    ) -> u64 {
         self.pauses += 1;
-        let id = format!("p-{}", self.pauses);
+        let id = self.pauses;
         let args_text = args.map(|a| serde_json::to_string(a).unwrap_or_default());
         let summary = match (tool, args_text.as_deref()) {
             (Some(t), Some(a)) => truncate(&format!("{t} {a}"), SUMMARY_MAX),
@@ -509,7 +519,7 @@ impl RunControl {
             (None, _) => "model replied without tool calls".to_string(),
         };
         self.pause = Some(Pause {
-            id: id.clone(),
+            id,
             reason,
             boundary,
             tool: tool.map(str::to_string),
@@ -626,8 +636,8 @@ impl RunControl {
             req.action,
             Action::Resume | Action::Step | Action::FastForward
         ) {
-            let held = self.pause.as_ref().map(|p| p.id.as_str());
-            match (held, req.pause_id.as_deref()) {
+            let held = self.pause.as_ref().map(|p| p.id);
+            match (held, req.pause_id) {
                 (Some(h), Some(g)) if h == g => {}
                 (Some(_), None) => {
                     return Err(Rejection::BadRequest(
@@ -783,7 +793,7 @@ mod tests {
         "run_binary",
     ];
 
-    fn req(action: &str, turn: Option<&str>, pause: Option<&str>) -> Request {
+    fn req(action: &str, turn: Option<&str>, pause: Option<u64>) -> Request {
         let mut body = json!({ "action": action, "request_id": "r" });
         if let Some(t) = turn {
             body["turn_id"] = json!(t);
@@ -834,6 +844,20 @@ mod tests {
         )
         .unwrap();
         assert!(kill.kill);
+        let pid = |v: Value| {
+            Request::parse(
+                &json!({ "action": "resume", "request_id": "r", "turn_id": "t", "pause_id": v }),
+            )
+        };
+        assert_eq!(pid(json!(17)).unwrap().pause_id, Some(17));
+        assert_eq!(
+            pid(json!("17")).unwrap().pause_id,
+            Some(17),
+            "digit strings tolerated"
+        );
+        assert!(pid(json!("p-1")).unwrap_err().contains("u64"));
+        assert!(pid(json!(-1)).unwrap_err().contains("u64"));
+        assert!(pid(json!(1.5)).unwrap_err().contains("u64"));
         assert!(
             Request::parse(&json!({ "action": "reset", "request_id": "r" }))
                 .unwrap()
@@ -845,7 +869,7 @@ mod tests {
     fn idle_rejects_gate_actions_with_allowed_list() {
         let mut rc = RunControl::new("e".into());
         for a in ["pause", "resume", "step", "fast_forward"] {
-            let r = req(a, Some("t-1"), Some("p-1"));
+            let r = req(a, Some("t-1"), Some(1));
             assert_eq!(
                 rc.apply(Mode::SemanticStep, &r),
                 Err(Rejection::InvalidState),
@@ -891,21 +915,21 @@ mod tests {
         );
 
         assert_eq!(
-            rc.apply(Mode::SemanticStep, &req("resume", Some(&t), Some("p-999"))),
+            rc.apply(Mode::SemanticStep, &req("resume", Some(&t), Some(999))),
             Err(Rejection::StalePause)
         );
         assert_eq!(
-            rc.apply(Mode::SemanticStep, &req("resume", Some("t-0"), Some(&id))),
+            rc.apply(Mode::SemanticStep, &req("resume", Some("t-0"), Some(id))),
             Err(Rejection::StaleTurn)
         );
         let out = rc
-            .apply(Mode::SemanticStep, &req("resume", Some(&t), Some(&id)))
+            .apply(Mode::SemanticStep, &req("resume", Some(&t), Some(id)))
             .unwrap();
         assert_eq!(out.gate.unwrap()["decision"], "resumed");
         assert_eq!(rc.state, RunState::Running);
         assert!(rc.pause.is_none());
         assert_eq!(
-            rc.apply(Mode::SemanticStep, &req("resume", Some(&t), Some(&id))),
+            rc.apply(Mode::SemanticStep, &req("resume", Some(&t), Some(id))),
             Err(Rejection::StalePause),
             "a released pause is stale"
         );
@@ -928,7 +952,7 @@ mod tests {
         let mut rc = running();
         let t = rc.turn_id.clone().unwrap();
         assert_eq!(
-            rc.apply(Mode::SemanticStep, &req("step", Some(&t), Some("p-1"))),
+            rc.apply(Mode::SemanticStep, &req("step", Some(&t), Some(1))),
             Err(Rejection::StalePause)
         );
         rc.apply(Mode::SemanticStep, &req("step", Some(&t), None))
@@ -957,7 +981,7 @@ mod tests {
             Err(Rejection::BadRequest(_))
         ));
         let out = rc
-            .apply(Mode::SemanticStep, &req("step", Some(&t), Some(&id)))
+            .apply(Mode::SemanticStep, &req("step", Some(&t), Some(id)))
             .unwrap();
         assert_eq!(out.gate.unwrap()["decision"], "stepped");
         assert_eq!(rc.substate, Some(Substate::Stepping));
@@ -973,7 +997,7 @@ mod tests {
         let t = rc.turn_id.clone().unwrap();
         let mode = Mode::ToolStep;
         let id = rc.enter_pause(PauseReason::User, Boundary::Pre, Some("get_regs"), None);
-        rc.apply(mode, &req("step", Some(&t), Some(&id))).unwrap();
+        rc.apply(mode, &req("step", Some(&t), Some(id))).unwrap();
         assert_eq!(rc.decide(mode, Boundary::Post, Some("get_regs")), None);
         assert_eq!(
             rc.decide(mode, Boundary::Pre, Some("maps")),
@@ -981,7 +1005,7 @@ mod tests {
         );
 
         let id = rc.enter_pause(PauseReason::User, Boundary::Post, Some("maps"), None);
-        rc.apply(mode, &req("step", Some(&t), Some(&id))).unwrap();
+        rc.apply(mode, &req("step", Some(&t), Some(id))).unwrap();
         assert_eq!(
             rc.decide(mode, Boundary::Pre, Some("maps")),
             None,
@@ -1017,11 +1041,11 @@ mod tests {
             None,
         );
         assert_eq!(
-            rc.apply(mode, &req("fast_forward", Some(&t), Some(&id))),
+            rc.apply(mode, &req("fast_forward", Some(&t), Some(id))),
             Err(Rejection::InvalidState)
         );
         assert!(!rc.allowed(mode).contains(&"fast_forward"));
-        let out = rc.apply(mode, &req("resume", Some(&t), Some(&id))).unwrap();
+        let out = rc.apply(mode, &req("resume", Some(&t), Some(id))).unwrap();
         assert_eq!(out.gate.unwrap()["decision"], "approved");
         rc.note_execute(mode, "write_memory");
         rc.note_execute(mode, "set_regs");

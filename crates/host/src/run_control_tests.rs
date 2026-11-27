@@ -264,13 +264,9 @@ impl Rig {
     }
 
     /// Paused with a pause id other than `after`.
-    async fn paused(&self, after: Option<&str>) -> Value {
-        let after = after.map(str::to_string);
+    async fn paused(&self, after: Option<u64>) -> Value {
         self.until("paused", move |st| {
-            st.run
-                .pause
-                .as_ref()
-                .is_some_and(|p| Some(&p.id) != after.as_ref())
+            st.run.pause.as_ref().is_some_and(|p| Some(p.id) != after)
         })
         .await
     }
@@ -280,7 +276,7 @@ impl Rig {
             .await
     }
 
-    async fn act(&self, action: &str, pause_id: Option<&str>) -> (u16, Value) {
+    async fn act(&self, action: &str, pause_id: Option<u64>) -> (u16, Value) {
         let turn_id = self.state.lock().await.run.turn_id.clone();
         let mut body = json!({ "action": action, "request_id": rid(), "turn_id": turn_id });
         if let Some(p) = pause_id {
@@ -332,8 +328,11 @@ fn rid() -> String {
     format!("rq-{}", N.fetch_add(1, Ordering::SeqCst))
 }
 
-fn pause_id(run: &Value) -> String {
-    run["pause_id"].as_str().expect("paused").to_string()
+/// `pause_id` is a JSON number on the wire (plan 3.3, PR-U `Option<u64>`).
+fn pause_id(run: &Value) -> u64 {
+    run["pause_id"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("pause_id must be a JSON u64: {run}"))
 }
 
 // Check 8: invalid actions answer 409 with `allowed`; bad bodies 400; the route is served.
@@ -366,9 +365,8 @@ async fn invalid_actions_are_409_with_allowed_over_http() {
         let (mut sock, _) = listener.accept().await.unwrap();
         handle_http(&mut sock, st).await.unwrap();
     });
-    let body =
-        json!({ "action": "resume", "request_id": "h1", "turn_id": "t-1", "pause_id": "p-1" })
-            .to_string();
+    let body = json!({ "action": "resume", "request_id": "h1", "turn_id": "t-1", "pause_id": 1 })
+        .to_string();
     let mut sock = TcpStream::connect(addr).await.unwrap();
     let req = format!(
         "POST /run/control HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -415,9 +413,9 @@ async fn three_tool_steps_run_exactly_three_calls() {
 
     let mut id = pause_id(&run);
     for n in 1..=3 {
-        let (code, out) = r.act("step", Some(&id)).await;
+        let (code, out) = r.act("step", Some(id)).await;
         assert_eq!(code, 200, "{out}");
-        let run = r.paused(Some(&id)).await;
+        let run = r.paused(Some(id)).await;
         assert_eq!(r.executed().len(), n, "step {n}: {:?}", r.executed());
         assert_eq!(
             (
@@ -431,7 +429,7 @@ async fn three_tool_steps_run_exactly_three_calls() {
     }
     assert_eq!(r.executed(), ["get_regs", "maps", "read_memory"]);
     r.model.permits.add_permits(64);
-    r.act("resume", Some(&id)).await;
+    r.act("resume", Some(id)).await;
     r.finished().await;
     assert_eq!(r.executed().len(), 5);
 }
@@ -485,8 +483,8 @@ async fn semantic_step_runs_to_post_checkpoint() {
     let run = r.start_and_pause_mid_model("x").await;
     assert_eq!(run["mode"], "semantic_step");
     let id = pause_id(&run);
-    r.act("step", Some(&id)).await;
-    let run = r.paused(Some(&id)).await;
+    r.act("step", Some(id)).await;
+    let run = r.paused(Some(id)).await;
     assert_eq!(
         (
             run["pause"]["boundary"].as_str(),
@@ -506,7 +504,7 @@ async fn semantic_step_runs_to_post_checkpoint() {
         ]
     );
     r.model.permits.add_permits(64);
-    r.act("resume", Some(&pause_id(&run))).await;
+    r.act("resume", Some(pause_id(&run))).await;
     r.finished().await;
 }
 
@@ -534,15 +532,12 @@ async fn mutation_gate_holds_every_intrusive_call() {
     r.mode("mutation_gate").await;
     r.start("fix").await;
     let mut gated = Vec::new();
-    let mut last: Option<String> = None;
+    let mut last: Option<u64> = None;
     loop {
-        let after = last.clone();
+        let after = last;
         let run = r
             .until("gate or end", move |st| {
-                st.run
-                    .pause
-                    .as_ref()
-                    .is_some_and(|p| Some(&p.id) != after.as_ref())
+                st.run.pause.as_ref().is_some_and(|p| Some(p.id) != after)
                     || (st.turn.is_none() && !st.run.active())
             })
             .await;
@@ -554,7 +549,7 @@ async fn mutation_gate_holds_every_intrusive_call() {
         assert_eq!(run["pause"]["intrusive"], true);
         let id = pause_id(&run);
         if gated.is_empty() {
-            let (code, out) = r.act("fast_forward", Some(&id)).await;
+            let (code, out) = r.act("fast_forward", Some(id)).await;
             assert_eq!((code, out["error"].as_str()), (409, Some("invalid_state")));
             assert!(!out["allowed"]
                 .as_array()
@@ -564,7 +559,7 @@ async fn mutation_gate_holds_every_intrusive_call() {
         let tool = run["pause"]["tool"].as_str().unwrap().to_string();
         assert!(!r.executed().contains(&tool) || tool == "workspace_write");
         gated.push(tool);
-        let (code, out) = r.act("resume", Some(&id)).await;
+        let (code, out) = r.act("resume", Some(id)).await;
         assert_eq!(code, 200, "{out}");
         last = Some(id);
     }
@@ -605,6 +600,7 @@ async fn mutation_gate_holds_every_intrusive_call() {
                 if body["gate"]["decision"] == "approved" {
                     approvals += 1;
                     assert_eq!(body["gate"]["actor"], "human");
+                    assert!(body["gate"]["pause_id"].is_u64(), "{body}");
                 }
             }
         }
@@ -747,8 +743,12 @@ async fn reject_while_paused_queues() {
         "a rejection does not release the pause"
     );
     assert_eq!(now["review"]["queued_rejections"], 1);
+    assert_eq!(
+        now["review"]["status"], "needs_revision",
+        "plan 3.3 wording"
+    );
     r.model.permits.add_permits(64);
-    r.act("resume", Some(&pause_id(&run))).await;
+    r.act("resume", Some(pause_id(&run))).await;
     r.finished().await;
     assert_eq!(r.run().await["review"]["queued_rejections"], 0);
 }
@@ -792,9 +792,9 @@ async fn fast_forward_holds_at_post_project() {
     .await;
     let run = r.start_and_pause_mid_model("x").await;
     let id = pause_id(&run);
-    let (code, out) = r.act("fast_forward", Some(&id)).await;
+    let (code, out) = r.act("fast_forward", Some(id)).await;
     assert_eq!(code, 200, "{out}");
-    let run = r.paused(Some(&id)).await;
+    let run = r.paused(Some(id)).await;
     assert_eq!(
         (
             run["pause"]["reason"].as_str(),
