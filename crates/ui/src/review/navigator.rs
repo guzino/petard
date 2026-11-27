@@ -44,17 +44,20 @@ pub fn draw_change_story(
 
     if compact {
         ui.horizontal(|ui| {
-            let arrow = if *docked_open { "v" } else { ">" };
             let header = format!(
-                "{arrow} Change story · {} units ({reviewed_count}/{})",
+                "Change story - {} units ({reviewed_count}/{})",
                 units.len(),
                 units.len()
             );
-            let btn = ui.add(
-                egui::Button::new(RichText::new(header).size(11.0).color(t.muted).strong())
-                    .frame(false),
-            );
-            if btn.clicked() {
+            if crate::icons::disclosure_button(
+                ui,
+                *docked_open,
+                RichText::new(header).size(11.0).color(t.muted).strong(),
+                t.muted,
+                t.ink,
+            )
+            .clicked()
+            {
                 *docked_open = !*docked_open;
             }
         });

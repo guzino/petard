@@ -161,16 +161,32 @@ pub(super) fn draw_goto_bar(
             ui.set_max_width(avail_w);
             ui.spacing_mut().item_spacing.x = 6.0;
             let (back, fwd) = state.nav.depth();
-            let b = ui
-                .add_enabled(back > 0, nav_btn(t, "<"))
-                .on_hover_text("Back (Alt+Left)");
+            let b = crate::icons::chevron_icon_button(
+                ui,
+                crate::icons::ChevronDir::Left,
+                back > 0,
+                Vec2::new(NAV_BTN_W, 22.0),
+                t.bg_elevated,
+                t.border.gamma_multiply(0.55),
+                t.ink,
+                t.muted.gamma_multiply(0.5),
+            )
+            .on_hover_text("Back (Alt+Left)");
             ltr.push(b.rect);
             if b.clicked() {
                 state.history_back();
             }
-            let f = ui
-                .add_enabled(fwd > 0, nav_btn(t, ">"))
-                .on_hover_text("Forward (Alt+Right)");
+            let f = crate::icons::chevron_icon_button(
+                ui,
+                crate::icons::ChevronDir::Right,
+                fwd > 0,
+                Vec2::new(NAV_BTN_W, 22.0),
+                t.bg_elevated,
+                t.border.gamma_multiply(0.55),
+                t.ink,
+                t.muted.gamma_multiply(0.5),
+            )
+            .on_hover_text("Forward (Alt+Right)");
             ltr.push(f.rect);
             if f.clicked() {
                 state.history_forward();
@@ -253,19 +269,6 @@ pub(super) fn draw_goto_bar(
         let r = ui.add(egui::Label::new(RichText::new(msg).size(11.0).color(color)).truncate());
         report.record("goto", row_rect, r.rect);
     }
-}
-
-fn nav_btn(t: &Tokens, label: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(label.to_string())
-            .monospace()
-            .size(11.0)
-            .color(t.ink),
-    )
-    .fill(t.bg_elevated)
-    .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.55)))
-    .corner_radius(CornerRadius::same(4))
-    .min_size(Vec2::new(NAV_BTN_W, 22.0))
 }
 
 fn draw_pins_menu(
