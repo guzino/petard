@@ -198,6 +198,12 @@ pub struct SettingsModalEffect {
     pub sidebar_changed: Option<Option<bool>>,
     pub show_past_processes_changed: Option<bool>,
     pub toast: Option<String>,
+    #[cfg(test)]
+    pub modal_rect: Option<egui::Rect>,
+    #[cfg(test)]
+    pub rail_rect: Option<egui::Rect>,
+    #[cfg(test)]
+    pub content_rect: Option<egui::Rect>,
 }
 
 pub struct ModalContext<'a> {
@@ -267,10 +273,10 @@ pub fn show_modal(
     }
 
     let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 64.0).clamp(360.0, 760.0);
-    let modal_h = (screen.height() - 96.0).clamp(320.0, 560.0);
+    let modal_w = (screen.width() - 32.0).clamp(360.0, 720.0);
+    let modal_h = (screen.height() - 64.0).clamp(320.0, 560.0);
     let compact_rail = modal_w < 640.0;
-    let rail_w = if compact_rail { 48.0 } else { 176.0 };
+    let rail_w = if compact_rail { 48.0 } else { 172.0 };
 
     let t = mctx.t;
     let modal_frame = Frame::NONE
@@ -281,191 +287,254 @@ pub fn show_modal(
         .inner_margin(Margin::ZERO);
 
     let mut close_requested = false;
+    #[cfg(test)]
+    let mut measured_rail_rect: Option<egui::Rect> = None;
+    #[cfg(test)]
+    let mut measured_content_rect: Option<egui::Rect> = None;
+
     let modal_resp = Modal::new(Id::new("settings_modal"))
         .backdrop_color(Color32::from_black_alpha(140))
         .frame(modal_frame)
         .show(ctx, |ui| {
             ui.set_min_size(Vec2::new(modal_w, modal_h));
             ui.set_max_size(Vec2::new(modal_w, modal_h));
-
-            // 1. Header row (44 pt) with Settings title + close X.
-            let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(modal_w, 44.0), Sense::hover());
-            let cy = hdr_rect.center().y;
-            ui.painter().text(
-                egui::pos2(hdr_rect.left() + 18.0, cy),
-                egui::Align2::LEFT_CENTER,
-                "Settings",
-                egui::FontId::proportional(15.0),
-                t.ink,
-            );
-            // Subtle bold pass for 15 pt strong title.
-            ui.painter().text(
-                egui::pos2(hdr_rect.left() + 18.4, cy),
-                egui::Align2::LEFT_CENTER,
-                "Settings",
-                egui::FontId::proportional(15.0),
-                t.ink,
-            );
-
-            let close_rect = egui::Rect::from_center_size(
-                egui::pos2(hdr_rect.right() - 22.0, cy),
-                Vec2::splat(28.0),
-            );
-            let close_resp = ui
-                .interact(close_rect, Id::new("settings_modal_close"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Close (Esc)");
-            if close_resp.hovered() {
-                ui.painter()
-                    .rect_filled(close_rect, CornerRadius::same(6), t.caption_hover);
-            }
-            let x_col = if close_resp.hovered() { t.ink } else { t.muted };
-            let xc = close_rect.center();
-            let xs = 4.8;
-            ui.painter().line_segment(
-                [xc + Vec2::new(-xs, -xs), xc + Vec2::new(xs, xs)],
-                Stroke::new(1.4_f32, x_col),
-            );
-            ui.painter().line_segment(
-                [xc + Vec2::new(xs, -xs), xc + Vec2::new(-xs, xs)],
-                Stroke::new(1.4_f32, x_col),
-            );
-            if close_resp.clicked() {
-                close_requested = true;
-            }
-
-            // 1 px bottom hairline under header.
-            ui.painter().line_segment(
-                [
-                    egui::pos2(hdr_rect.left(), hdr_rect.bottom() - 0.5),
-                    egui::pos2(hdr_rect.right(), hdr_rect.bottom() - 0.5),
-                ],
-                Stroke::new(1.0_f32, t.border),
-            );
-
-            // 2. Body: left category rail + right scrollable content.
-            let body_h = (modal_h - 44.0).max(200.0);
-            let content_w = (modal_w - rail_w - 1.0).max(200.0);
-
-            ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
+                ui.set_width(modal_w);
 
-                // Category rail (`#0B0D11` fill).
-                Frame::NONE
-                    .fill(t.bg_deep)
-                    .inner_margin(Margin::symmetric(8, 10))
-                    .show(ui, |ui| {
-                        ui.set_min_size(Vec2::new(rail_w - 16.0, body_h - 20.0));
-                        ui.set_max_size(Vec2::new(rail_w - 16.0, body_h - 20.0));
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            let item_w = ui.available_width();
-                            for &(cat, icon, label) in SettingsCategory::ALL {
-                                let selected = state.category == cat;
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(Vec2::new(item_w, 34.0), Sense::click());
-                                let hovered = resp.hovered();
-                                if ui.is_rect_visible(rect) {
-                                    let fill = if selected {
-                                        t.purple.gamma_multiply(0.18)
-                                    } else if hovered {
-                                        t.bg_elevated
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    };
-                                    let stroke = if selected {
-                                        Stroke::new(1.0_f32, t.purple)
-                                    } else {
-                                        Stroke::NONE
-                                    };
-                                    ui.painter().rect(
-                                        rect,
-                                        CornerRadius::same(7),
-                                        fill,
-                                        stroke,
-                                        StrokeKind::Inside,
-                                    );
-                                    let col = if selected || hovered {
-                                        t.ink
-                                    } else {
-                                        t.muted
-                                    };
-                                    let icon_col = if selected { t.purple } else { col };
-                                    if compact_rail {
-                                        ui.painter().text(
-                                            rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            icon,
-                                            egui::FontId::proportional(17.0),
-                                            icon_col,
-                                        );
-                                    } else {
-                                        ui.painter().text(
-                                            egui::pos2(rect.left() + 18.0, rect.center().y),
-                                            egui::Align2::CENTER_CENTER,
-                                            icon,
-                                            egui::FontId::proportional(16.0),
-                                            icon_col,
-                                        );
-                                        ui.painter().text(
-                                            egui::pos2(rect.left() + 36.0, rect.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            label,
-                                            egui::FontId::proportional(13.0),
-                                            col,
-                                        );
-                                    }
-                                }
-                                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                                if resp.clicked() {
-                                    state.category = cat;
-                                }
-                                if compact_rail {
-                                    resp.on_hover_text(label);
-                                }
-                            }
-                        });
-                    });
+                // 1. Header row (44 pt) with Settings title + close X.
+                let (hdr_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(modal_w, 44.0), Sense::hover());
+                let cy = hdr_rect.center().y;
+                ui.painter().text(
+                    egui::pos2(hdr_rect.left() + 18.0, cy),
+                    egui::Align2::LEFT_CENTER,
+                    "Settings",
+                    egui::FontId::proportional(15.0),
+                    t.ink,
+                );
+                // Subtle bold pass for 15 pt strong title.
+                ui.painter().text(
+                    egui::pos2(hdr_rect.left() + 18.4, cy),
+                    egui::Align2::LEFT_CENTER,
+                    "Settings",
+                    egui::FontId::proportional(15.0),
+                    t.ink,
+                );
 
-                // Vertical 1 px divider between rail and content.
-                let (div_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, body_h), Sense::hover());
-                ui.painter().rect_filled(div_rect, CornerRadius::ZERO, t.border);
+                let close_rect = egui::Rect::from_center_size(
+                    egui::pos2(hdr_rect.right() - 22.0, cy),
+                    Vec2::splat(28.0),
+                );
+                let close_resp = ui
+                    .interact(close_rect, Id::new("settings_modal_close"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Close (Esc)");
+                if close_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(close_rect, CornerRadius::same(6), t.caption_hover);
+                }
+                let x_col = if close_resp.hovered() { t.ink } else { t.muted };
+                let xc = close_rect.center();
+                let xs = 4.8;
+                ui.painter().line_segment(
+                    [xc + Vec2::new(-xs, -xs), xc + Vec2::new(xs, xs)],
+                    Stroke::new(1.4_f32, x_col),
+                );
+                ui.painter().line_segment(
+                    [xc + Vec2::new(xs, -xs), xc + Vec2::new(-xs, xs)],
+                    Stroke::new(1.4_f32, x_col),
+                );
+                if close_resp.clicked() {
+                    close_requested = true;
+                }
 
-                // Scrollable content area.
-                Frame::NONE
-                    .inner_margin(Margin::symmetric(20, 14))
-                    .show(ui, |ui| {
-                        ui.set_min_size(Vec2::new(content_w - 40.0, body_h - 28.0));
-                        ui.set_max_size(Vec2::new(content_w - 40.0, body_h - 28.0));
-                        ScrollArea::vertical()
-                            .id_salt("settings_content_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 12.0;
-                                match state.category {
-                                    SettingsCategory::Connection => {
-                                        draw_connection_page(ui, state, mctx, &mut effect);
+                // 1 px bottom hairline under header.
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(hdr_rect.left(), hdr_rect.bottom() - 0.5),
+                        egui::pos2(hdr_rect.right(), hdr_rect.bottom() - 0.5),
+                    ],
+                    Stroke::new(1.0_f32, t.border),
+                );
+
+                // 2. Body: left category rail + 1 px divider + right scrollable content.
+                // Both panes explicitly establish `Layout::top_down(Align::Min)` so child
+                // widgets never inherit `horizontal_top`'s horizontal flow.
+                let body_h = (modal_h - 44.0).max(200.0);
+                let content_w = (modal_w - rail_w - 1.0).max(200.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                    // Left category rail (`#0B0D11` fill).
+                    let rail_resp = ui.allocate_ui_with_layout(
+                        Vec2::new(rail_w, body_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            Frame::NONE
+                                .fill(t.bg_deep)
+                                .inner_margin(Margin::symmetric(8, 10))
+                                .show(ui, |ui| {
+                                    ui.set_min_size(Vec2::new(rail_w - 16.0, body_h - 20.0));
+                                    ui.set_max_size(Vec2::new(rail_w - 16.0, body_h - 20.0));
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    let item_w = rail_w - 16.0;
+                                    for &(cat, icon, label) in SettingsCategory::ALL {
+                                        let selected = state.category == cat;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(item_w, 34.0),
+                                            Sense::click(),
+                                        );
+                                        let hovered = resp.hovered();
+                                        if ui.is_rect_visible(rect) {
+                                            let fill = if selected {
+                                                t.purple.gamma_multiply(0.18)
+                                            } else if hovered {
+                                                t.bg_elevated
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            };
+                                            let stroke = if selected {
+                                                Stroke::new(1.0_f32, t.purple)
+                                            } else {
+                                                Stroke::NONE
+                                            };
+                                            ui.painter().rect(
+                                                rect,
+                                                CornerRadius::same(7),
+                                                fill,
+                                                stroke,
+                                                StrokeKind::Inside,
+                                            );
+                                            let col = if selected || hovered {
+                                                t.ink
+                                            } else {
+                                                t.muted
+                                            };
+                                            let icon_col = if selected { t.purple } else { col };
+                                            if compact_rail {
+                                                ui.painter().text(
+                                                    rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    icon,
+                                                    egui::FontId::proportional(17.0),
+                                                    icon_col,
+                                                );
+                                            } else {
+                                                ui.painter().text(
+                                                    egui::pos2(rect.left() + 18.0, rect.center().y),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    icon,
+                                                    egui::FontId::proportional(16.0),
+                                                    icon_col,
+                                                );
+                                                ui.painter().text(
+                                                    egui::pos2(rect.left() + 36.0, rect.center().y),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    label,
+                                                    egui::FontId::proportional(13.0),
+                                                    col,
+                                                );
+                                            }
+                                        }
+                                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                        if resp.clicked() {
+                                            state.category = cat;
+                                        }
+                                        if compact_rail {
+                                            resp.on_hover_text(label);
+                                        }
                                     }
-                                    SettingsCategory::Run => {
-                                        draw_run_page(ui, state, mctx, &mut effect);
-                                    }
-                                    SettingsCategory::Display => {
-                                        draw_display_page(ui, mctx, &mut effect);
-                                    }
-                                    SettingsCategory::Layout => {
-                                        draw_layout_page(ui, mctx, &mut effect);
-                                    }
-                                    SettingsCategory::Shortcuts => {
-                                        draw_shortcuts_page(ui, mctx.t);
-                                    }
-                                    SettingsCategory::About => {
-                                        draw_about_page(ui, state, mctx, &mut effect);
-                                    }
-                                }
-                            });
-                    });
+                                });
+                        },
+                    );
+                    #[cfg(test)]
+                    {
+                        measured_rail_rect = Some(rail_resp.response.rect);
+                    }
+                    let _ = rail_resp;
+
+                    // Vertical 1 px divider between rail and content.
+                    let (div_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(1.0, body_h), Sense::hover());
+                    ui.painter().rect_filled(div_rect, CornerRadius::ZERO, t.border);
+
+                    // Right scrollable content pane (explicit vertical layout).
+                    let content_resp = ui.allocate_ui_with_layout(
+                        Vec2::new(content_w, body_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            Frame::NONE
+                                .inner_margin(Margin::symmetric(18, 14))
+                                .show(ui, |ui| {
+                                    let inner_w = (content_w - 36.0).max(160.0);
+                                    let inner_h = (body_h - 28.0).max(120.0);
+                                    ui.set_min_size(Vec2::new(inner_w, inner_h));
+                                    ui.set_max_size(Vec2::new(inner_w, inner_h));
+                                    ScrollArea::vertical()
+                                        .id_salt("settings_content_scroll")
+                                        .max_width(inner_w)
+                                        .max_height(inner_h)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            // Leave room for the floating/overlay scrollbar so
+                                            // right-aligned controls never clip.
+                                            let page_w = (inner_w - 10.0).max(140.0);
+                                            ui.vertical(|ui| {
+                                                ui.set_width(page_w);
+                                                ui.set_max_width(page_w);
+                                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
+                                                match state.category {
+                                                    SettingsCategory::Connection => {
+                                                        draw_connection_page(
+                                                            ui,
+                                                            state,
+                                                            mctx,
+                                                            &mut effect,
+                                                        );
+                                                    }
+                                                    SettingsCategory::Run => {
+                                                        draw_run_page(ui, state, mctx, &mut effect);
+                                                    }
+                                                    SettingsCategory::Display => {
+                                                        draw_display_page(ui, mctx, &mut effect);
+                                                    }
+                                                    SettingsCategory::Layout => {
+                                                        draw_layout_page(ui, mctx, &mut effect);
+                                                    }
+                                                    SettingsCategory::Shortcuts => {
+                                                        draw_shortcuts_page(ui, mctx.t);
+                                                    }
+                                                    SettingsCategory::About => {
+                                                        draw_about_page(
+                                                            ui,
+                                                            state,
+                                                            mctx,
+                                                            &mut effect,
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        });
+                                });
+                        },
+                    );
+                    #[cfg(test)]
+                    {
+                        measured_content_rect = Some(content_resp.response.rect);
+                    }
+                    let _ = content_resp;
+                });
             });
         });
+
+    #[cfg(test)]
+    {
+        effect.modal_rect = Some(modal_resp.response.rect);
+        effect.rail_rect = measured_rail_rect;
+        effect.content_rect = measured_content_rect;
+    }
 
     if close_requested || modal_resp.should_close() {
         state.close(mctx.store);
@@ -502,17 +571,19 @@ fn setting_row(
     description: &str,
     control: impl FnOnce(&mut Ui),
 ) {
-    let total_w = ui.available_width();
-    let control_w = 240.0_f32.min(total_w * 0.48);
-    let text_w = (total_w - control_w - 16.0).max(120.0);
+    let total_w = ui.available_width().max(240.0);
+    let control_w = 220.0_f32.min(total_w * 0.45);
+    let text_w = (total_w - control_w - 14.0).max(120.0);
 
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
         ui.allocate_ui_with_layout(
             Vec2::new(text_w, 0.0),
             Layout::top_down(Align::Min),
             |ui| {
+                ui.set_width(text_w);
                 ui.set_max_width(text_w);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new(label).size(13.0).color(t.ink));
                     source_tag(ui, t, tag);
@@ -525,9 +596,10 @@ fn setting_row(
         ui.add_space(12.0);
         ui.allocate_ui_with_layout(
             Vec2::new(control_w, 0.0),
-            Layout::top_down(Align::Max),
+            Layout::top_down(Align::Min),
             |ui| {
-                ui.set_min_width(control_w);
+                ui.set_width(control_w);
+                ui.set_max_width(control_w);
                 control(ui);
             },
         );
@@ -559,13 +631,14 @@ fn draw_connection_page(
         SourceTag::Local,
         "Control surface HTTP/WS base. Staged until you click Apply and reconnect.",
         |ui| {
+            let edit_w = (ui.available_width() - 4.0).clamp(120.0, 212.0);
             ui.add(
                 egui::TextEdit::singleline(&mut state.staged_surface_url)
-                    .desired_width(232.0)
+                    .desired_width(edit_w)
                     .hint_text(endpoints::DEFAULT_SURFACE),
             );
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let testing = state.test_in_flight.load(Ordering::Acquire);
                 let valid_ok = validation.is_ok();
                 if ui
@@ -647,9 +720,10 @@ fn draw_connection_page(
             }
             if fallback {
                 ui.add_space(4.0);
+                let host_w = (ui.available_width() - 4.0).clamp(120.0, 212.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut state.staged_host_url)
-                        .desired_width(232.0)
+                        .desired_width(host_w)
                         .hint_text(endpoints::DEFAULT_HOST),
                 );
                 if resp.lost_focus() {
@@ -925,7 +999,7 @@ fn draw_run_page(
         SourceTag::Local,
         "Ask opens the Keep / Kill popover; Keep frozen or Kill dispatches directly.",
         |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (val, lbl) in [
                     (StopBehavior::Ask, "Ask"),
                     (StopBehavior::KeepFrozen, "Keep frozen"),
@@ -1029,7 +1103,7 @@ fn draw_display_page(
         SourceTag::Local,
         "Live zoom factor synced with Ctrl+= / Ctrl+- / Ctrl+0.",
         |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let min_p = (UI_SCALE_MIN * 100.0).round() as i32;
                 let max_p = (UI_SCALE_MAX * 100.0).round() as i32;
                 if ui
@@ -1153,7 +1227,7 @@ fn draw_layout_page(
         SourceTag::Local,
         "Synced with the titlebar panel-left toggle and Ctrl+B.",
         |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (val, lbl) in [
                     (None, "Auto"),
                     (Some(false), "Expanded"),
@@ -1179,7 +1253,7 @@ fn draw_layout_page(
         SourceTag::Local,
         "Initial navigation page on launch (PETARD_UI_NAV still overrides).",
         |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (val, lbl) in [
                     (StartPage::IrGraph, "IR Graph"),
                     (StartPage::Agents, "Agents"),
@@ -1624,5 +1698,110 @@ mod tests {
         let serialized = serde_json::to_string(&diag).unwrap().to_ascii_lowercase();
         assert!(!serialized.contains("\"token\""));
         assert!(!serialized.contains("host_token"));
+    }
+
+    #[test]
+    fn all_six_categories_fit_within_viewport_and_stack_vertically_at_1280_and_760() {
+        let t = Tokens::default();
+        let snap = StatusSnapshot::default();
+        let ir = IrFeedState::default();
+        let bus = BusState::default();
+        let run_store = Arc::new(Mutex::new(RunControlStore::default()));
+
+        for (vp_w, vp_h) in [(1280.0_f32, 800.0_f32), (760.0_f32, 700.0_f32)] {
+            for &(cat, _, cat_name) in SettingsCategory::ALL {
+                let ctx = egui::Context::default();
+                let (mut store, _) = SettingsStore::open(None);
+                let mut state = SettingsModalState::default();
+                state.open_to(cat, &store.get());
+
+                let mut last_effect = SettingsModalEffect::default();
+                let mut last_shapes = Vec::new();
+                // Run 2 frames so egui's Modal settles its centered rect.
+                for _ in 0..2 {
+                    let raw = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(vp_w, vp_h))),
+                        ..Default::default()
+                    };
+                    let out = ctx.run(raw, |ctx| {
+                        let mut mctx = ModalContext {
+                            t: &t,
+                            snap: &snap,
+                            ir_feed: &ir,
+                            bus: &bus,
+                            run_store: &run_store,
+                            store: &mut store,
+                        };
+                        last_effect = show_modal(ctx, &mut state, &mut mctx);
+                    });
+                    last_shapes = out.shapes;
+                }
+
+                let mrect = last_effect
+                    .modal_rect
+                    .unwrap_or_else(|| panic!("{cat_name}@{vp_w}x{vp_h} missing modal_rect"));
+                let rrect = last_effect
+                    .rail_rect
+                    .unwrap_or_else(|| panic!("{cat_name}@{vp_w}x{vp_h} missing rail_rect"));
+                let crect = last_effect
+                    .content_rect
+                    .unwrap_or_else(|| panic!("{cat_name}@{vp_w}x{vp_h} missing content_rect"));
+
+                assert!(
+                    mrect.width() <= 760.0,
+                    "{cat_name}@{vp_w}x{vp_h}: modal width {} exceeded 760 px",
+                    mrect.width()
+                );
+                assert!(
+                    mrect.width() <= vp_w,
+                    "{cat_name}@{vp_w}x{vp_h}: modal width {} exceeded viewport {vp_w}",
+                    mrect.width()
+                );
+                assert!(
+                    mrect.left() >= -1.0 && mrect.right() <= vp_w + 1.0,
+                    "{cat_name}@{vp_w}x{vp_h}: modal rect {mrect:?} clipped outside 0..{vp_w}"
+                );
+                assert!(
+                    rrect.right() <= crect.left() + 2.0,
+                    "{cat_name}@{vp_w}x{vp_h}: rail {rrect:?} overlapped content {crect:?}"
+                );
+                assert!(
+                    crect.width() <= mrect.width(),
+                    "{cat_name}@{vp_w}x{vp_h}: content pane {} wider than modal {}",
+                    crect.width(),
+                    mrect.width()
+                );
+
+                // Verify rows inside the content pane stack vertically (separator rects
+                // inside `crect` have strictly increasing `y` and stay within `crect` width).
+                let mut sep_ys: Vec<f32> = last_shapes
+                    .iter()
+                    .filter_map(|cs| match &cs.shape {
+                        egui::Shape::Rect(rs)
+                            if (rs.rect.height() - 1.0).abs() < 0.2
+                                && rs.rect.left() >= crect.left() - 1.0
+                                && rs.rect.right() <= crect.right() + 1.0
+                                && rs.rect.width() > 100.0 =>
+                        {
+                            Some(rs.rect.top())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                sep_ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+                if cat != SettingsCategory::Shortcuts {
+                    assert!(
+                        sep_ys.len() >= 2,
+                        "{cat_name}@{vp_w}x{vp_h}: expected >=2 stacked row separators, got {sep_ys:?}"
+                    );
+                    for pair in sep_ys.windows(2) {
+                        assert!(
+                            pair[1] > pair[0] + 16.0,
+                            "{cat_name}@{vp_w}x{vp_h}: rows did not stack vertically: {sep_ys:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
