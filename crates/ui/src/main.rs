@@ -12,17 +12,19 @@ mod icons;
 mod ir_graph;
 mod review;
 mod theme;
+mod titlebar;
 mod transport;
+mod window_frame;
 
 use brand::BrandLogo;
 use bus::{BusState, LogTone};
 use chat::ChatState;
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, TextureHandle, Ui,
-    Vec2,
+    self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, Ui, Vec2,
 };
 use ir_graph::{IrFeedState, IrViewState};
-use review::{ReviewAction, ReviewFeedState, ReviewViewState};
+use review::{ReviewAction, ReviewFeedState, ReviewMode, ReviewViewState};
+use titlebar::{TitlebarAction, TitlebarModel};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -39,24 +41,64 @@ pub const APP_NAME: &str = "Petard";
 pub const LEGACY_APP_NAME: &str = "Petard IDE";
 
 #[derive(Debug, Clone, Default, Deserialize)]
-struct HostStatus {
+pub(crate) struct HostProject {
     #[serde(default)]
-    status: String,
+    pub(crate) id: String,
     #[serde(default)]
-    session_id: String,
+    pub(crate) name: String,
     #[serde(default)]
-    ok: bool,
+    pub(crate) kind: String,
     #[serde(default)]
-    provider: String,
+    pub(crate) toolchain: String,
     #[serde(default)]
-    last_error: Option<String>,
+    pub(crate) workspace_path: String,
+    #[serde(default)]
+    pub(crate) mount_status: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct HostRunInfo {
+    #[serde(default)]
+    pub(crate) guard: Option<String>,
+    #[serde(default)]
+    pub(crate) live_targets: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct HostStatus {
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) status: String,
+    #[serde(default)]
+    pub(crate) session_id: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) ok: bool,
+    #[serde(default)]
+    pub(crate) provider: String,
+    #[serde(default)]
+    pub(crate) model: String,
+    #[serde(default)]
+    pub(crate) fast_model: String,
+    #[serde(default)]
+    pub(crate) provider_ready: bool,
+    #[serde(default)]
+    pub(crate) control: String,
+    #[serde(default)]
+    pub(crate) last_error: Option<String>,
+    #[serde(default)]
+    pub(crate) project: Option<HostProject>,
+    #[serde(default)]
+    pub(crate) run: Option<HostRunInfo>,
 }
 
 #[derive(Debug, Clone)]
-struct StatusSnapshot {
-    source: String,
-    host: Option<HostStatus>,
-    error: Option<String>,
+pub(crate) struct StatusSnapshot {
+    pub(crate) source: String,
+    pub(crate) host: Option<HostStatus>,
+    pub(crate) error: Option<String>,
+    pub(crate) health_host_guard: Option<String>,
+    pub(crate) surface_latency_ms: Option<u64>,
 }
 
 impl Default for StatusSnapshot {
@@ -65,6 +107,8 @@ impl Default for StatusSnapshot {
             source: String::new(),
             host: None,
             error: Some("not polled yet".into()),
+            health_host_guard: None,
+            surface_latency_ms: None,
         }
     }
 }
@@ -159,7 +203,7 @@ struct PetardApp {
     run_store: Arc<Mutex<RunControlStore>>,
     transport_ui: BottomBarState,
     focus_chat_composer: bool,
-    settings_notice_until: Option<Instant>,
+    settings_open: bool,
     console_flash: Option<ConsoleFlash>,
     chat_draft: String,
     last_poll: Option<Instant>,
@@ -215,7 +259,7 @@ impl PetardApp {
             run_store,
             transport_ui: BottomBarState::default(),
             focus_chat_composer: false,
-            settings_notice_until: None,
+            settings_open: false,
             console_flash: None,
             chat_draft: String::new(),
             last_poll: None,
@@ -267,22 +311,54 @@ impl eframe::App for PetardApp {
             self.review_view.mode,
         );
         handle_sidebar_shortcut(ctx, collapsed, &mut self.nav_collapsed);
+        if handle_review_toggle_shortcut(ctx) {
+            toggle_review_pane(&mut self.review_view);
+        }
+        if handle_settings_shortcut(ctx) {
+            self.settings_open = !self.settings_open;
+        }
 
+        let tb_model = TitlebarModel::from_state(
+            &snap,
+            &ir_feed,
+            &bus,
+            self.review_view.mode,
+            self.review_view.unseen_proposed_pulse,
+            collapsed,
+        );
+        let mut tb_actions = Vec::new();
         egui::TopBottomPanel::top("top_bar")
-            .exact_height(52.0)
-            .frame(Frame::NONE.fill(t.bg_deep).inner_margin(egui::Margin::symmetric(14, 8)))
+            .exact_height(theme::TITLEBAR_H)
+            .frame(Frame::NONE.fill(t.bg_deep))
             .show(ctx, |ui| {
                 let logo_tex = self.logo.texture(ctx);
-                draw_title_bar(
-                    ui,
-                    t,
-                    &snap,
-                    logo_tex,
-                    collapsed,
-                    &mut self.nav_collapsed,
-                    &mut self.settings_notice_until,
-                );
+                tb_actions = titlebar::show(ui, t, &tb_model, logo_tex, self.settings_open);
             });
+        for action in tb_actions {
+            match action {
+                TitlebarAction::ToggleSidebar => {
+                    self.nav_collapsed = Some(!collapsed);
+                }
+                TitlebarAction::ToggleReview => {
+                    toggle_review_pane(&mut self.review_view);
+                }
+                TitlebarAction::OpenSettings | TitlebarAction::OpenConnectionSettings => {
+                    self.settings_open = !self.settings_open;
+                }
+                TitlebarAction::CopyDiagnostics => {
+                    let diag = serde_json::json!({
+                        "app": APP_NAME,
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "source": snap.source,
+                        "surface_latency_ms": snap.surface_latency_ms,
+                        "health_host_guard": snap.health_host_guard,
+                        "ws_connected": bus.connected,
+                        "sandbox_backend": ir_feed.graph.as_ref().map(|g| g.sandbox_backend.as_str()),
+                    });
+                    ctx.copy_text(diag.to_string());
+                }
+            }
+        }
 
         let shortcut_effect = transport::handle_shortcuts(
             ctx,
@@ -438,6 +514,8 @@ impl eframe::App for PetardApp {
                     other => draw_nav_stub(ui, t, other),
                 }
             });
+
+        window_frame::show_resize_handles(ctx);
     }
 }
 
@@ -475,280 +553,33 @@ fn handle_sidebar_shortcut(
     toggled
 }
 
-fn draw_title_bar(
-    ui: &mut Ui,
-    t: &Tokens,
-    snap: &StatusSnapshot,
-    logo: &TextureHandle,
-    collapsed: bool,
-    nav_collapsed: &mut Option<bool>,
-    settings_notice_until: &mut Option<Instant>,
-) {
-    let bar_rect = ui.max_rect();
-    // Exclude window controls (3 x 46) + Settings gear button + spacing from titlebar drag rect.
-    const CTRL_W: f32 = 46.0 * 3.0 + 44.0;
-
-    // Register titlebar drag / double-click maximize FIRST so interactive titlebar buttons
-    // rendered afterward win pointer hit-testing over the background drag sensor.
-    let drag_rect = egui::Rect::from_min_max(
-        bar_rect.left_top(),
-        egui::pos2(bar_rect.right() - CTRL_W, bar_rect.bottom()),
-    );
-    let drag = ui.interact(
-        drag_rect,
-        ui.id().with("title_drag"),
-        Sense::click_and_drag(),
-    );
-    if drag.double_clicked() {
-        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-    } else if drag.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::StartDrag);
+fn handle_review_toggle_shortcut(ctx: &egui::Context) -> bool {
+    if ctx.wants_keyboard_input() {
+        return false;
     }
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        ui.add(
-            egui::Image::new(logo)
-                .max_height(brand::TITLEBAR_LOGO_HEIGHT_PT)
-                .maintain_aspect_ratio(true),
-        );
-
-        let toggle_resp = titlebar_sidebar_toggle_btn(ui, t, !collapsed);
-        if toggle_resp.clicked() {
-            *nav_collapsed = Some(!collapsed);
-        }
-
-        ui.add_space(6.0);
-
-        let session = snap
-            .host
-            .as_ref()
-            .map(|h| {
-                if h.session_id.is_empty() {
-                    "Session -".into()
-                } else {
-                    format!("Session {}", h.session_id)
-                }
-            })
-            .unwrap_or_else(|| "Session -".into());
-        ui.label(RichText::new(session).color(t.purple).size(13.0));
-
-        badge(ui, "ISOLATED", t.purple, t.bg_elevated);
-
-        let (sandbox_label, active) = match &snap.host {
-            Some(h) if h.ok || !h.status.is_empty() => {
-                let label = if h.status == "running" {
-                    "Sandbox active"
-                } else {
-                    "Sandbox"
-                };
-                (format!("{label} · {}", display_status(h)), true)
-            }
-            _ => ("Sandbox - offline".into(), false),
-        };
-        let border = if active { t.cyan } else { t.muted };
-        framed_chip(ui, &sandbox_label, border, t.bg_elevated, t.ink, active.then_some(t.ok));
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            draw_window_controls(ui, t);
-
-            ui.add_space(4.0);
-            if titlebar_settings_btn(ui, t, settings_notice_until.is_some()).clicked() {
-                *settings_notice_until = Some(Instant::now() + Duration::from_secs(2));
-            }
-            if let Some(until) = *settings_notice_until {
-                if Instant::now() < until {
-                    ui.label(
-                        RichText::new("Settings (stub)")
-                            .color(t.muted)
-                            .size(11.5),
-                    );
-                    ui.ctx().request_repaint_after(Duration::from_millis(200));
-                } else {
-                    *settings_notice_until = None;
-                }
-            }
-
-            let ping = if let Some(err) = &snap.error {
-                RichText::new(format!("host: {err}")).color(t.danger).size(12.0)
-            } else if let Some(h) = &snap.host {
-                let detail = h
-                    .last_error
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!(" · err: {s}"))
-                    .unwrap_or_default();
-                RichText::new(format!(
-                    "{} · {} · via {}{}",
-                    display_status(h),
-                    if h.provider.is_empty() {
-                        "provider?"
-                    } else {
-                        h.provider.as_str()
-                    },
-                    snap.source,
-                    detail
-                ))
-                .color(t.muted)
-                .size(12.0)
-            } else {
-                RichText::new("host: …").color(t.muted).size(12.0)
-            };
-            ui.label(ping);
-        });
-    });
-}
-
-#[derive(Clone, Copy)]
-enum WinBtn {
-    Minimize,
-    Maximize,
-    Restore,
-    Close,
-}
-
-fn draw_window_controls(ui: &mut Ui, t: &Tokens) {
-    // right_to_left: close first (far right), then max/restore, then minimize.
-    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-    if window_btn(ui, WinBtn::Close, t).clicked() {
-        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-    }
-    let max_kind = if maximized {
-        WinBtn::Restore
-    } else {
-        WinBtn::Maximize
-    };
-    if window_btn(ui, max_kind, t).clicked() {
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-    }
-    if window_btn(ui, WinBtn::Minimize, t).clicked() {
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-    }
-}
-
-fn window_btn(ui: &mut Ui, kind: WinBtn, t: &Tokens) -> egui::Response {
-    let size = Vec2::new(46.0, 32.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    if !ui.is_rect_visible(rect) {
-        return response;
-    }
-    let hover = response.hovered();
-    let fill = match (kind, hover) {
-        (WinBtn::Close, true) => Color32::from_rgb(0xC4, 0x2B, 0x1C),
-        (_, true) => t.bg_elevated,
-        _ => Color32::TRANSPARENT,
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(4), fill);
-    let ink = if matches!(kind, WinBtn::Close) && hover {
-        Color32::WHITE
-    } else {
-        t.ink
-    };
-    let c = rect.center();
-    let p = ui.painter();
-    match kind {
-        WinBtn::Minimize => {
-            p.line_segment(
-                [c + Vec2::new(-5.0, 0.0), c + Vec2::new(5.0, 0.0)],
-                Stroke::new(1.5_f32, ink),
-            );
-        }
-        WinBtn::Maximize => {
-            let r = egui::Rect::from_center_size(c, Vec2::splat(10.0));
-            p.rect_stroke(
-                r,
-                CornerRadius::ZERO,
-                Stroke::new(1.5_f32, ink),
-                egui::StrokeKind::Outside,
-            );
-        }
-        WinBtn::Restore => {
-            let back = egui::Rect::from_min_size(c + Vec2::new(-2.0, -5.0), Vec2::splat(9.0));
-            let front = egui::Rect::from_min_size(c + Vec2::new(-5.0, -2.0), Vec2::splat(9.0));
-            p.rect_stroke(
-                back,
-                CornerRadius::ZERO,
-                Stroke::new(1.2_f32, ink),
-                egui::StrokeKind::Outside,
-            );
-            p.rect_filled(front, CornerRadius::ZERO, t.bg_deep);
-            p.rect_stroke(
-                front,
-                CornerRadius::ZERO,
-                Stroke::new(1.2_f32, ink),
-                egui::StrokeKind::Outside,
-            );
-        }
-        WinBtn::Close => {
-            let s = 5.0;
-            p.line_segment(
-                [c + Vec2::new(-s, -s), c + Vec2::new(s, s)],
-                Stroke::new(1.5_f32, ink),
-            );
-            p.line_segment(
-                [c + Vec2::new(s, -s), c + Vec2::new(-s, s)],
-                Stroke::new(1.5_f32, ink),
-            );
-        }
-    }
-    response.on_hover_text(match kind {
-        WinBtn::Minimize => "Minimize",
-        WinBtn::Maximize => "Maximize",
-        WinBtn::Restore => "Restore",
-        WinBtn::Close => "Close",
+    ctx.input_mut(|i| {
+        i.modifiers.command
+            && i.modifiers.alt
+            && !i.modifiers.shift
+            && i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::B)
     })
 }
 
-fn titlebar_sidebar_toggle_btn(ui: &mut Ui, t: &Tokens, expanded: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-    let hovered = response.hovered();
-    if ui.is_rect_visible(rect) {
-        if hovered {
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(7),
-                NAV_ITEM_HOVER_FILL,
-                Stroke::new(1.0_f32, NAV_ITEM_HOVER_BORDER),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let color = if hovered { t.ink } else { NAV_ITEM_IDLE_INK };
-        icons::panel_toggle(ui.painter(), rect.center(), true, expanded, color);
-    }
-    let tip = if expanded {
-        "Collapse sidebar (Ctrl+B)"
-    } else {
-        "Expand sidebar (Ctrl+B)"
-    };
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip)
+fn handle_settings_shortcut(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        i.modifiers.command
+            && !i.modifiers.alt
+            && !i.modifiers.shift
+            && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)
+    })
 }
 
-fn titlebar_settings_btn(ui: &mut Ui, t: &Tokens, active: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-    let hovered = response.hovered();
-    if ui.is_rect_visible(rect) {
-        let fill = if active || hovered {
-            t.bg_elevated
-        } else {
-            Color32::TRANSPARENT
-        };
-        if fill != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-        }
-        let color = if active || hovered { t.ink } else { t.muted };
-        icons::paint_settings_gear(ui.painter(), rect.center(), color);
+fn toggle_review_pane(review_view: &mut ReviewViewState) {
+    if review_view.mode == ReviewMode::Collapsed {
+        review_view.reopen_from_collapsed();
+    } else {
+        review_view.collapse();
     }
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Settings (stub)")
 }
 
 fn draw_nav(ui: &mut Ui, t: &Tokens, nav: &mut NavId, collapsed: bool) {
@@ -1531,17 +1362,6 @@ fn extract_live_target_labels(ir_feed: &IrFeedState) -> Vec<String> {
         .collect()
 }
 
-fn badge(ui: &mut Ui, text: &str, border: Color32, fill: Color32) {
-    Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(border).size(11.0).strong());
-        });
-}
-
 fn framed_chip(
     ui: &mut Ui,
     text: &str,
@@ -1563,18 +1383,6 @@ fn framed_chip(
                 ui.label(RichText::new(text).color(ink).size(12.0));
             });
         });
-}
-
-fn display_status(h: &HostStatus) -> &str {
-    if h.status.is_empty() {
-        if h.ok {
-            "ok"
-        } else {
-            "unknown"
-        }
-    } else {
-        h.status.as_str()
-    }
 }
 
 fn spawn_status_poller(
@@ -1623,7 +1431,28 @@ fn spawn_status_poller(
         .ok();
 }
 
+fn poll_surface_health() -> (Option<String>, Option<u64>) {
+    let started = Instant::now();
+    let Ok(resp) = ureq::get("http://127.0.0.1:7410/health")
+        .timeout(Duration::from_millis(600))
+        .call()
+    else {
+        return (None, None);
+    };
+    let latency = started.elapsed().as_millis() as u64;
+    let guard = resp
+        .into_json::<serde_json::Value>()
+        .ok()
+        .and_then(|v| {
+            v.get("host_guard")
+                .and_then(|g| g.as_str())
+                .map(str::to_string)
+        });
+    (guard, Some(latency))
+}
+
 fn ping_host() -> (StatusSnapshot, Option<serde_json::Value>) {
+    let (health_host_guard, surface_latency_ms) = poll_surface_health();
     let endpoints = [
         ("surface :7410", "http://127.0.0.1:7410/api/host/status"),
         ("host :7420", "http://127.0.0.1:7420/status"),
@@ -1638,6 +1467,8 @@ fn ping_host() -> (StatusSnapshot, Option<serde_json::Value>) {
                                 source: source.into(),
                                 host: Some(host),
                                 error: None,
+                                health_host_guard,
+                                surface_latency_ms,
                             },
                             Some(value),
                         );
@@ -1648,6 +1479,8 @@ fn ping_host() -> (StatusSnapshot, Option<serde_json::Value>) {
                                 source: source.into(),
                                 host: None,
                                 error: Some(format!("bad json: {e}")),
+                                health_host_guard,
+                                surface_latency_ms,
                             },
                             Some(value),
                         );
@@ -1659,6 +1492,8 @@ fn ping_host() -> (StatusSnapshot, Option<serde_json::Value>) {
                             source: source.into(),
                             host: None,
                             error: Some(format!("bad json: {e}")),
+                            health_host_guard,
+                            surface_latency_ms,
                         },
                         None,
                     );
@@ -1672,6 +1507,8 @@ fn ping_host() -> (StatusSnapshot, Option<serde_json::Value>) {
             source: String::new(),
             host: None,
             error: Some("unreachable (:7410 / :7420)".into()),
+            health_host_guard,
+            surface_latency_ms,
         },
         None,
     )
@@ -1917,6 +1754,39 @@ mod tests {
         assert_eq!(left_border, NAV_ITEM_SELECTED_BORDER_LEFT);
         assert_eq!(right_border, NAV_ITEM_SELECTED_BORDER_RIGHT);
         assert!(left_border.b() > right_border.b());
+    }
+
+    #[test]
+    fn review_toggle_collapses_and_reopens_and_ctrl_alt_b_fires() {
+        let mut rv = ReviewViewState::default();
+        assert_ne!(rv.mode, ReviewMode::Collapsed);
+        toggle_review_pane(&mut rv);
+        assert_eq!(rv.mode, ReviewMode::Collapsed);
+        toggle_review_pane(&mut rv);
+        assert_ne!(rv.mode, ReviewMode::Collapsed);
+
+        let ctx = egui::Context::default();
+        let mods = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1280.0, 800.0),
+            )),
+            modifiers: mods,
+            events: vec![egui::Event::Key {
+                key: egui::Key::B,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            }],
+            ..Default::default()
+        };
+        let mut fired = false;
+        let _ = ctx.run(raw, |ctx| {
+            fired = handle_review_toggle_shortcut(ctx);
+        });
+        assert!(fired);
     }
 
     #[test]

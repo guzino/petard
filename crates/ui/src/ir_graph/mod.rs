@@ -479,17 +479,18 @@ fn handle_keyboard_shortcuts(ui: &Ui, view: &mut IrViewState, canvas_rect: Rect)
     let mut clear_selection = false;
 
     ui.input(|i| {
+        let no_ctrl_alt = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
         if i.key_pressed(Key::Escape) {
             clear_selection = true;
-        } else if i.key_pressed(Key::F) {
+        } else if no_ctrl_alt && i.key_pressed(Key::F) {
             action = Some(ChromeAction::FitAll);
-        } else if i.key_pressed(Key::Num0) {
+        } else if no_ctrl_alt && i.key_pressed(Key::Num0) {
             action = Some(ChromeAction::Reset100);
-        } else if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
+        } else if no_ctrl_alt && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
             action = Some(ChromeAction::ZoomIn);
-        } else if i.key_pressed(Key::Minus) {
+        } else if no_ctrl_alt && i.key_pressed(Key::Minus) {
             action = Some(ChromeAction::ZoomOut);
-        } else if i.key_pressed(Key::L) {
+        } else if no_ctrl_alt && i.key_pressed(Key::L) {
             action = Some(ChromeAction::ToggleLock);
         }
     });
@@ -912,5 +913,50 @@ mod tests {
         assert_eq!(view.selected.as_deref(), Some(seg_id.as_str()));
         assert!((view.xf.zoom - 1.0).abs() < 1e-4);
         assert!(view.pending_reveal.is_none());
+    }
+
+    #[test]
+    fn ctrl_equals_does_not_zoom_graph() {
+        let ctx = egui::Context::default();
+        let mut view = IrViewState::default();
+        view.xf.zoom = 1.0;
+
+        let raw_ctrl_eq = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            modifiers: egui::Modifiers::COMMAND,
+            events: vec![egui::Event::Key {
+                key: Key::Equals,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_ctrl_eq, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                handle_keyboard_shortcuts(ui, &mut view, canvas());
+            });
+        });
+        assert!((view.xf.zoom - 1.0).abs() < 1e-4);
+
+        // Plain `=` (no Ctrl/Alt) still zooms the graph in.
+        let raw_plain_eq = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events: vec![egui::Event::Key {
+                key: Key::Equals,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_plain_eq, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                handle_keyboard_shortcuts(ui, &mut view, canvas());
+            });
+        });
+        assert!(view.xf.zoom > 1.0);
     }
 }
