@@ -143,6 +143,21 @@ impl PauseBoundary {
     }
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_null_default_budget<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or_else(default_budget))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PauseInfo {
     pub reason: PauseReason,
@@ -151,9 +166,9 @@ pub struct PauseInfo {
     pub tool: Option<String>,
     #[serde(default)]
     pub class: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub intrusive: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub summary: String,
     #[serde(default)]
     pub args_detail: Option<String>,
@@ -165,15 +180,18 @@ fn default_budget() -> u32 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoundsInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub used: u32,
-    #[serde(default = "default_budget")]
+    #[serde(
+        default = "default_budget",
+        deserialize_with = "deserialize_null_default_budget"
+    )]
     pub budget: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub nudge: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub host_local: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub r#final: bool,
 }
 
@@ -195,35 +213,35 @@ pub struct ReviewSummaryInfo {
     pub revision: Option<u32>,
     #[serde(default)]
     pub status: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub queued_rejections: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunSnapshot {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub epoch: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub seq: u64,
     #[serde(default)]
     pub turn_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub state: RunState,
     #[serde(default)]
     pub substate: Option<RunSubstate>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mode: StepMode,
     #[serde(default)]
     pub pause_id: Option<u64>,
     #[serde(default)]
     pub pause: Option<PauseInfo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub pending_calls: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub rounds: RoundsInfo,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub review: ReviewSummaryInfo,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub live_targets: u32,
     #[serde(default)]
     pub last_instruction_preview: Option<String>,
@@ -287,7 +305,10 @@ pub enum HostRunView {
         status: String,
         last_error: Option<String>,
     },
-    Live(RunSnapshot),
+    ParseError {
+        detail: String,
+    },
+    Live(Box<RunSnapshot>),
 }
 
 impl Default for HostRunView {
@@ -311,31 +332,41 @@ impl RunControlStore {
         if let HostRunView::Live(current) = &self.view {
             if !incoming.epoch.is_empty() && incoming.epoch != current.epoch {
                 // New host epoch resets sequence ordering.
-                self.view = HostRunView::Live(incoming);
+                self.view = HostRunView::Live(Box::new(incoming));
                 return true;
             }
             if incoming.epoch == current.epoch && incoming.seq <= current.seq {
                 return false;
             }
         }
-        self.view = HostRunView::Live(incoming);
+        self.view = HostRunView::Live(Box::new(incoming));
         true
     }
 
     /// Applies raw JSON returned by `GET /api/host/status` (or `:7420/status`).
     pub fn apply_status_value(&mut self, value: &Value) {
         if let Some(run_val) = value.get("run").filter(|v| !v.is_null()) {
-            if let Ok(mut run) = serde_json::from_value::<RunSnapshot>(run_val.clone()) {
-                // Fall back to top-level `last_error` if host omitted it inside `run`.
-                if run.last_error.is_none() {
-                    run.last_error = value
-                        .get("last_error")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
+            match serde_json::from_value::<RunSnapshot>(run_val.clone()) {
+                Ok(mut run) => {
+                    // Fall back to top-level `last_error` if host omitted it inside `run`.
+                    if run.last_error.is_none() {
+                        run.last_error = value
+                            .get("last_error")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                    }
+                    self.apply_run_snapshot(run);
                 }
-                self.apply_run_snapshot(run);
-                return;
+                Err(err) => {
+                    let detail = err.to_string();
+                    eprintln!("[petard-ui] failed to parse status.run: {detail}");
+                    self.view = HostRunView::ParseError {
+                        detail: detail.clone(),
+                    };
+                    self.set_notice(format!("Run state parse error: {detail}"), true);
+                }
             }
+            return;
         }
         // Host responded without `run` -> older host binary (legacy fallback).
         let status = value
@@ -449,6 +480,18 @@ pub fn compute_control_matrix(view: &HostRunView) -> ControlMatrix {
                 mode_dropdown: ControlSlot::off(tip),
             }
         }
+        HostRunView::ParseError { detail } => {
+            let tip = format!("Run state parse error: {detail}");
+            ControlMatrix {
+                reset: ControlSlot::off(tip.clone()),
+                pause: ControlSlot::off(tip.clone()),
+                play: ControlSlot::off(tip.clone()),
+                step: ControlSlot::off(tip.clone()),
+                fast_forward: ControlSlot::off(tip.clone()),
+                stop: ControlSlot::off(tip.clone()),
+                mode_dropdown: ControlSlot::off(tip),
+            }
+        }
         HostRunView::Live(run) => {
             let stopping = run.state == RunState::Stopping;
             let active_turn = run.has_active_turn();
@@ -505,14 +548,7 @@ pub fn compute_control_matrix(view: &HostRunView) -> ControlMatrix {
                         let detail = run
                             .pause
                             .as_ref()
-                            .map(|p| {
-                                let tool = p.tool.as_deref().unwrap_or("op");
-                                if p.summary.is_empty() {
-                                    tool.to_string()
-                                } else {
-                                    format!("{tool} {}", p.summary)
-                                }
-                            })
+                            .map(format_pause_action_detail)
                             .unwrap_or_else(|| "pending op".into());
                         ControlSlot::on(format!("Approve and run once: {detail} (F10)"))
                     } else {
@@ -823,10 +859,10 @@ pub fn dispatch_control_async(
         .name(format!("petard-run-{}", action.wire_name()))
         .spawn(move || {
             let res = post_host_json("/api/host/run/control", "/run/control", body);
-            if apply_control_response(&store, res, &ctx) {
-                if matches!(action, ControlAction::Reset | ControlAction::Stop(_)) {
-                    review_dirty.store(true, Ordering::Release);
-                }
+            if apply_control_response(&store, res, &ctx)
+                && matches!(action, ControlAction::Reset | ControlAction::Stop(_))
+            {
+                review_dirty.store(true, Ordering::Release);
             }
         })
         .ok();
@@ -985,6 +1021,7 @@ pub struct BottomBarLayoutReport {
     pub control_rects: Vec<Rect>,
     pub meter_rect: Option<Rect>,
     pub meter_ratio: f32,
+    pub zone_dividers_drawn: usize,
     pub showed_mode_label: bool,
     pub showed_meter: bool,
     pub compact_stop: bool,
@@ -997,6 +1034,7 @@ impl Default for BottomBarLayoutReport {
             control_rects: Vec::new(),
             meter_rect: None,
             meter_ratio: 0.0,
+            zone_dividers_drawn: 0,
             showed_mode_label: false,
             showed_meter: false,
             compact_stop: false,
@@ -1041,6 +1079,7 @@ pub fn handle_shortcuts(
     let HostRunView::Live(run) = view else {
         return TransportUiEffect::None;
     };
+    let run = *run;
 
     match shortcut {
         TransportShortcut::Play if matrix.play.enabled => {
@@ -1228,8 +1267,8 @@ fn draw_bottom_bar_inner(
     report.compact_stop = compact_stop;
 
     let matrix = compute_control_matrix(view);
-    let live_run = match view {
-        HostRunView::Live(r) => Some(r),
+    let live_run: Option<&RunSnapshot> = match view {
+        HostRunView::Live(r) => Some(r.as_ref()),
         _ => None,
     };
 
@@ -1251,11 +1290,9 @@ fn draw_bottom_bar_inner(
             );
             bar.reset_anchor = Some(reset_resp.rect);
             report.control_rects.push(reset_resp.rect);
-            if reset_resp.clicked() {
-                if matrix.reset.enabled {
-                    bar.flash_press(TransportButtonKind::Reset);
-                    bar.toggle_overlay(OpenOverlay::ResetPopover);
-                }
+            if reset_resp.clicked() && matrix.reset.enabled {
+                bar.flash_press(TransportButtonKind::Reset);
+                bar.toggle_overlay(OpenOverlay::ResetPopover);
             }
 
             paint_hairline(ui);
@@ -1347,9 +1384,16 @@ fn draw_bottom_bar_inner(
                 }
             }
 
-            // Divider 1
-            let div_pad = if total_w < 760.0 { 8.0 } else { 12.0 };
+            // Divider 1 (Transport | Step Mode)
+            let div_pad = if total_w < 760.0 {
+                8.0
+            } else if total_w < 900.0 {
+                10.0
+            } else {
+                12.0
+            };
             paint_zone_divider(ui, div_pad);
+            report.zone_dividers_drawn += 1;
 
             // --- Zone 2: Step Mode label + upward dropdown ---
             if show_mode_label {
@@ -1372,44 +1416,40 @@ fn draw_bottom_bar_inner(
             );
             bar.mode_anchor = Some(mode_resp.rect);
             report.control_rects.push(mode_resp.rect);
-            if mode_resp.clicked() {
-                if matrix.mode_dropdown.enabled {
-                    bar.toggle_overlay(OpenOverlay::StepModeMenu);
-                }
+            if mode_resp.clicked() && matrix.mode_dropdown.enabled {
+                bar.toggle_overlay(OpenOverlay::StepModeMenu);
             }
 
-            // Divider 2
+            // Divider 2 (Step Mode | Status Block)
             paint_zone_divider(ui, div_pad);
+            report.zone_dividers_drawn += 1;
 
-            // --- Reserve right side for Divider 3 + Stop Session ---
+            // --- Reserve right side for Divider 4 + Stop Session ---
             let stop_w = if compact_stop { 86.0 } else { 134.0 };
-            let right_total = div_pad * 2.0 + 1.0 + stop_w;
+            let div_w = div_pad * 2.0 + 1.0;
+            let right_total = div_w + stop_w;
             let middle_w = (ui.available_width() - right_total).max(120.0);
 
-            let has_pause_summary = live_run
-                .filter(|r| r.state == RunState::Paused)
-                .and_then(|r| r.pause.as_ref())
-                .is_some_and(|p| !p.summary.is_empty());
-
-            let (status_w, meter_gap, meter_w) = if show_meter {
+            // Fixed/viewport-only status block width so the 4th divider and progress meter
+            // left edge stay anchored regardless of line-2 pause summary length.
+            let (status_w, meter_w) = if show_meter {
                 let min_meter = if total_w >= 900.0 { 60.0 } else { 48.0 };
-                let gap = if total_w >= 900.0 { 14.0 } else { 10.0 };
-                let min_status = if total_w >= 900.0 { 148.0 } else { 136.0 };
-                let max_status = if has_pause_summary { 340.0 } else { 210.0 };
-                let sw = (middle_w - min_meter - gap).clamp(min_status, max_status);
-                let mw = (middle_w - sw - gap).clamp(min_meter, 560.0);
-                (sw, gap, mw)
+                let min_status = if total_w >= 900.0 { 148.0 } else { 132.0 };
+                let sw = (middle_w - div_w - min_meter).clamp(min_status, 240.0);
+                let mw = (middle_w - sw - div_w).clamp(min_meter, 560.0);
+                (sw, mw)
             } else {
-                (middle_w, 0.0, 0.0)
+                (middle_w, 0.0)
             };
 
             // --- Zone 3: 2-line Stacked Status Block ---
             let status_rect = draw_status_block(ui, t, view, notice, status_w);
             report.control_rects.push(status_rect);
 
-            // --- Zone 4: Rounded Round-Budget Progress Meter ---
+            // --- Divider 3 (Status Block | Progress Meter) + Zone 4: Progress Meter ---
             if show_meter {
-                ui.add_space(meter_gap);
+                paint_zone_divider(ui, div_pad);
+                report.zone_dividers_drawn += 1;
                 let (m_rect, ratio) = draw_round_meter(ui, view, meter_w);
                 report.meter_rect = Some(m_rect);
                 report.meter_ratio = ratio;
@@ -1422,8 +1462,9 @@ fn draw_bottom_bar_inner(
                 ui.add_space(leftover);
             }
 
-            // Divider 3
+            // Divider 4 (Progress Meter / Status | Stop Session)
             paint_zone_divider(ui, div_pad);
+            report.zone_dividers_drawn += 1;
 
             // --- Zone 5: Rightmost `[■ Stop Session]` ---
             let stop_resp = stop_session_button(
@@ -1766,6 +1807,12 @@ fn status_presentation(view: &HostRunView) -> (&'static str, Color32, bool, Stri
                 .unwrap_or_else(|| "Legacy petard-host (upgrade for run control)".into());
             (label, color, false, tip)
         }
+        HostRunView::ParseError { detail } => (
+            "Parse error",
+            COLOR_DOT_RED,
+            false,
+            format!("Failed to parse host run state: {detail}"),
+        ),
         HostRunView::Live(run) => match run.state {
             RunState::Idle => ("Idle", COLOR_DOT_IDLE, false, "Agent idle".into()),
             RunState::Running => match run.substate {
@@ -1806,12 +1853,7 @@ fn status_presentation(view: &HostRunView) -> (&'static str, Color32, bool, Stri
             }
             RunState::Paused => {
                 let mut tip = match run.pause.as_ref() {
-                    Some(p) => {
-                        let tool = p.tool.as_deref().unwrap_or("");
-                        format!("Paused {} {} {}", p.boundary.prefix(), tool, p.summary)
-                            .trim()
-                            .to_string()
-                    }
+                    Some(p) => format!("Paused {}", format_pause_body(p)),
                     None => "Paused at boundary".into(),
                 };
                 if run.review.queued_rejections > 0 {
@@ -1848,13 +1890,57 @@ fn status_presentation(view: &HostRunView) -> (&'static str, Color32, bool, Stri
     }
 }
 
+/// Formats `<tool> <summary>` without repeating `<tool>` when `summary` already starts with it.
+pub fn format_pause_action_detail(p: &PauseInfo) -> String {
+    let tool = p.tool.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let summary = p.summary.trim();
+    match (tool, summary.is_empty()) {
+        (Some(t), true) => t.to_string(),
+        (Some(t), false) => {
+            if summary_starts_with_tool(summary, t) {
+                summary.to_string()
+            } else {
+                format!("{t} {summary}")
+            }
+        }
+        (None, false) => summary.to_string(),
+        (None, true) => String::new(),
+    }
+}
+
+fn summary_starts_with_tool(summary: &str, tool: &str) -> bool {
+    let Some(rest) = summary.strip_prefix(tool) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with(char::is_whitespace)
+        || rest.starts_with(':')
+        || rest.starts_with('(')
+        || rest.starts_with('{')
+}
+
+/// Formats `<boundary> <deduped tool + summary>` (e.g. `before launch {...}`).
+pub fn format_pause_body(p: &PauseInfo) -> String {
+    let detail = format_pause_action_detail(p);
+    if detail.is_empty() {
+        p.boundary.prefix().to_string()
+    } else {
+        format!("{} {detail}", p.boundary.prefix())
+    }
+}
+
 pub fn format_round_counter(view: &HostRunView) -> String {
     match view {
-        HostRunView::Offline { .. } => "Round: - / -".into(),
-        HostRunView::Legacy { .. } => "Round: - / -".into(),
+        HostRunView::Offline { .. }
+        | HostRunView::Legacy { .. }
+        | HostRunView::ParseError { .. } => "Round: - / -".into(),
         HostRunView::Live(run) => {
             if run.never_run() {
-                format!("Round: - / {}", run.rounds.budget)
+                if run.rounds.budget == 0 {
+                    "Round: - / -".into()
+                } else {
+                    format!("Round: - / {}", run.rounds.budget)
+                }
             } else if run.rounds.nudge > 0 {
                 format!(
                     "Round: {} / {} +{}",
@@ -1915,16 +2001,7 @@ fn draw_status_block(
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(RichText::new(&round_str).size(12.0).color(t.muted));
             if let Some(p) = pause_info {
-                let mut gate_line = String::from("- ");
-                gate_line.push_str(p.boundary.prefix());
-                if let Some(tool) = p.tool.as_deref().filter(|s| !s.is_empty()) {
-                    gate_line.push(' ');
-                    gate_line.push_str(tool);
-                }
-                if !p.summary.is_empty() {
-                    gate_line.push(' ');
-                    gate_line.push_str(&p.summary);
-                }
+                let gate_line = format!("- {}", format_pause_body(p));
                 ui.add(
                     egui::Label::new(RichText::new(gate_line).size(11.5).color(COLOR_DOT_AMBER))
                         .truncate(),
@@ -1935,6 +2012,11 @@ fn draw_status_block(
 
     line2.on_hover_ui(|ui| {
         if let Some(p) = pause_info {
+            ui.label(
+                RichText::new(format!("Paused {}", format_pause_body(p)))
+                    .size(11.5)
+                    .color(COLOR_DOT_AMBER),
+            );
             if let Some(detail) = p.args_detail.as_deref().filter(|s| !s.is_empty()) {
                 ui.label(
                     RichText::new(detail)
@@ -1942,8 +2024,8 @@ fn draw_status_block(
                         .size(11.5)
                         .color(COLOR_DOT_AMBER),
                 );
-                ui.separator();
             }
+            ui.separator();
         }
         ui.label(RichText::new(ROUND_METER_TOOLTIP).size(11.5).color(t.ink));
         if let HostRunView::Live(r) = view {
@@ -1987,7 +2069,9 @@ fn paint_status_indicator(ui: &mut Ui, color: Color32, spinning: bool) {
 fn draw_round_meter(ui: &mut Ui, view: &HostRunView, width: f32) -> (Rect, f32) {
     let (target_ratio, fill_color, host_local) = match view {
         HostRunView::Live(run) => (run.meter_ratio(), run.meter_color(), run.rounds.host_local),
-        HostRunView::Offline { .. } | HostRunView::Legacy { .. } => (0.0, COLOR_DOT_PURPLE, 0),
+        HostRunView::Offline { .. }
+        | HostRunView::Legacy { .. }
+        | HostRunView::ParseError { .. } => (0.0, COLOR_DOT_PURPLE, 0),
     };
 
     // Animate only between real value changes (no shimmer / idle motion).
@@ -2139,7 +2223,7 @@ fn draw_open_overlay(
                                 dispatch_control_async(
                                     Arc::clone(store),
                                     ControlAction::Reset,
-                                    run.clone(),
+                                    (**run).clone(),
                                     Arc::clone(review_dirty),
                                     ctx.clone(),
                                 );
@@ -2158,7 +2242,7 @@ fn draw_open_overlay(
                                     bar.close_overlay();
                                     dispatch_reset_and_restore_async(
                                         Arc::clone(store),
-                                        run.clone(),
+                                        (**run).clone(),
                                         snap.id.clone(),
                                         Arc::clone(review_dirty),
                                         ctx.clone(),
@@ -2239,7 +2323,7 @@ fn draw_open_overlay(
                                     dispatch_control_async(
                                         Arc::clone(store),
                                         ControlAction::Stop(StopTargetOption::Keep),
-                                        run.clone(),
+                                        (**run).clone(),
                                         Arc::clone(review_dirty),
                                         ctx.clone(),
                                     );
@@ -2257,7 +2341,7 @@ fn draw_open_overlay(
                                     dispatch_control_async(
                                         Arc::clone(store),
                                         ControlAction::Stop(StopTargetOption::Kill),
-                                        run.clone(),
+                                        (**run).clone(),
                                         Arc::clone(review_dirty),
                                         ctx.clone(),
                                     );
@@ -2286,7 +2370,7 @@ fn draw_open_overlay(
                                     dispatch_control_async(
                                         Arc::clone(store),
                                         ControlAction::Stop(StopTargetOption::Kill),
-                                        run.clone(),
+                                        (**run).clone(),
                                         Arc::clone(review_dirty),
                                         ctx.clone(),
                                     );
@@ -2445,6 +2529,10 @@ mod tests {
         (
             "paused_post_breakpoint",
             include_str!("../fixtures/bottom_bar/paused_post_breakpoint.json"),
+        ),
+        (
+            "paused_round_end",
+            include_str!("../fixtures/bottom_bar/paused_round_end.json"),
         ),
         ("stepping", include_str!("../fixtures/bottom_bar/stepping.json")),
         ("fast_forward", include_str!("../fixtures/bottom_bar/fast_forward.json")),
@@ -2693,6 +2781,11 @@ mod tests {
                 assert_eq!(rep.showed_mode_label, w >= 900.0, "{name} @ {w}");
                 assert_eq!(rep.showed_meter, w >= 760.0, "{name} @ {w}");
                 assert_eq!(rep.compact_stop, w < 760.0, "{name} @ {w}");
+                assert_eq!(
+                    rep.zone_dividers_drawn,
+                    if w >= 760.0 { 4 } else { 3 },
+                    "{name} @ {w}: expected 4 zone dividers with meter (3 when meter hidden)"
+                );
                 if w >= 760.0 {
                     assert!(
                         (rep.meter_ratio - expected_ratio).abs() < 1e-5,
@@ -2943,5 +3036,123 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.len(), 36);
         assert_eq!(&a[14..15], "4");
+    }
+
+    #[test]
+    fn paused_round_end_with_null_intrusive_parses_cleanly_as_paused() {
+        let view = parse_status_fixture(include_str!(
+            "../fixtures/bottom_bar/paused_round_end.json"
+        ));
+        let HostRunView::Live(run) = view else {
+            panic!("round_end pause with null intrusive must parse as Live, got {view:?}");
+        };
+        assert_eq!(run.state, RunState::Paused);
+        assert_eq!(run.mode, StepMode::MutationGate);
+        let pause = run.pause.as_ref().expect("pause present");
+        assert_eq!(pause.boundary, PauseBoundary::RoundEnd);
+        assert_eq!(pause.tool, None);
+        assert_eq!(pause.class, None);
+        assert!(!pause.intrusive);
+        assert_eq!(pause.summary, "model replied without tool calls");
+
+        let m = compute_control_matrix(&HostRunView::Live(run));
+        assert!(m.play.enabled && m.step.enabled && m.stop.enabled);
+        assert!(!m.fast_forward.enabled);
+    }
+
+    #[test]
+    fn malformed_run_object_surfaces_parse_error_not_legacy_host() {
+        let malformed = serde_json::json!({
+            "ok": true,
+            "status": "running",
+            "run": {
+                "state": "not_a_real_state_variant",
+                "seq": 99
+            }
+        });
+        let mut store = RunControlStore::default();
+        store.apply_status_value(&malformed);
+        assert!(
+            matches!(store.view, HostRunView::ParseError { .. }),
+            "malformed status.run must surface ParseError, got {:?}",
+            store.view
+        );
+        let m = compute_control_matrix(&store.view);
+        assert!(!m.play.enabled);
+        assert!(
+            !m.play.tooltip.to_ascii_lowercase().contains("host too old"),
+            "parse error tooltip must not falsely blame old host: {}",
+            m.play.tooltip
+        );
+        assert!(m.play.tooltip.to_ascii_lowercase().contains("parse error"));
+    }
+
+    #[test]
+    fn meter_left_edge_stays_anchored_across_running_and_paused_states() {
+        let running = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
+        let paused = parse_status_fixture(include_str!(
+            "../fixtures/bottom_bar/paused_guard_write_memory.json"
+        ));
+        let (rep_run, _) = render_fixture_at(running, 1280.0, 800.0);
+        let (rep_paused, _) = render_fixture_at(paused, 1280.0, 800.0);
+        let mr_run = rep_run.meter_rect.expect("running meter");
+        let mr_paused = rep_paused.meter_rect.expect("paused meter");
+        assert!(
+            (mr_run.left() - mr_paused.left()).abs() < 0.5,
+            "meter left edge shifted: running={} paused={}",
+            mr_run.left(),
+            mr_paused.left()
+        );
+        assert!(
+            (mr_run.width() - mr_paused.width()).abs() < 0.5,
+            "meter width shifted: running={} paused={}",
+            mr_run.width(),
+            mr_paused.width()
+        );
+    }
+
+    #[test]
+    fn pause_summary_deduplicates_leading_tool_name() {
+        let dup = PauseInfo {
+            reason: PauseReason::MutationGate,
+            boundary: PauseBoundary::Pre,
+            tool: Some("launch".into()),
+            class: Some("lifecycle".into()),
+            intrusive: true,
+            summary: r#"launch {"binary":"/usr/local/bin/hello"}"#.into(),
+            args_detail: None,
+        };
+        assert_eq!(
+            format_pause_body(&dup),
+            r#"before launch {"binary":"/usr/local/bin/hello"}"#
+        );
+
+        let distinct = PauseInfo {
+            reason: PauseReason::MutationGate,
+            boundary: PauseBoundary::Pre,
+            tool: Some("write_memory".into()),
+            class: Some("mutate-live".into()),
+            intrusive: true,
+            summary: "0x401000 <- 2a000000 (4 B)".into(),
+            args_detail: None,
+        };
+        assert_eq!(
+            format_pause_body(&distinct),
+            "before write_memory 0x401000 <- 2a000000 (4 B)"
+        );
+
+        let round_end = PauseInfo {
+            reason: PauseReason::Step,
+            boundary: PauseBoundary::RoundEnd,
+            tool: None,
+            class: None,
+            intrusive: false,
+            summary: "model replied without tool calls".into(),
+            args_detail: None,
+        };
+        assert_eq!(
+            format_pause_body(&round_end),
+            "at round end model replied without tool calls"
+        );
     }
 }

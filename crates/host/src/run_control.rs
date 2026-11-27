@@ -12,6 +12,7 @@ const REPLY_CACHE: usize = 64;
 const ARGS_DETAIL_MAX: usize = 2048;
 const SUMMARY_MAX: usize = 160;
 const INSTRUCTION_PREVIEW: usize = 80;
+pub const DEFAULT_ROUND_BUDGET: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -180,12 +181,23 @@ struct StepArm {
     skip_pre: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rounds {
     pub used: u32,
     pub budget: u32,
     pub host_local: u32,
     pub final_: bool,
+}
+
+impl Default for Rounds {
+    fn default() -> Self {
+        Self {
+            used: 0,
+            budget: DEFAULT_ROUND_BUDGET,
+            host_local: 0,
+            final_: false,
+        }
+    }
 }
 
 impl Rounds {
@@ -353,6 +365,15 @@ impl Default for RunControl {
 
 impl RunControl {
     pub fn new(epoch: String) -> Self {
+        Self::new_with_budget(epoch, DEFAULT_ROUND_BUDGET)
+    }
+
+    pub fn new_with_budget(epoch: String, default_budget: u32) -> Self {
+        let budget = if default_budget == 0 {
+            DEFAULT_ROUND_BUDGET
+        } else {
+            default_budget
+        };
         Self {
             epoch,
             seq: 0,
@@ -368,7 +389,10 @@ impl RunControl {
             pauses: 0,
             pending_calls: 0,
             current_tool: None,
-            rounds: Rounds::default(),
+            rounds: Rounds {
+                budget,
+                ..Rounds::default()
+            },
             last_instruction_preview: None,
             guard: "off".into(),
             proposed: false,
@@ -408,7 +432,10 @@ impl RunControl {
         self.pause = None;
         self.pending_calls = 0;
         self.current_tool = None;
-        self.rounds = Rounds::default();
+        self.rounds = Rounds {
+            budget: self.rounds.budget,
+            ..Rounds::default()
+        };
         self.last_instruction_preview = None;
         self.proposed = false;
         self.proposed_revision = None;
@@ -862,7 +889,7 @@ mod tests {
         let seq = rc.seq;
         assert!(rc.clear_for_project());
         assert_eq!(rc.state, RunState::Idle);
-        assert_eq!((rc.rounds.used, rc.rounds.budget), (0, 0));
+        assert_eq!((rc.rounds.used, rc.rounds.budget), (0, DEFAULT_ROUND_BUDGET));
         assert!(!rc.rounds.final_ && rc.last_instruction_preview.is_none());
         assert_eq!((rc.proposed, rc.proposed_revision), (false, None));
         assert_eq!(rc.seq, seq, "seq stays monotonic for control");
