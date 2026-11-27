@@ -34,6 +34,8 @@ Agents and browsers should prefer **surface** proxies (`/api/host/*`, `/api/proj
 | GET | `/events/recent` | — | Board event bus snapshot |
 | POST | `/events/host_op` | — | Host-local tool strip (`workspace_*`); `{tool, args_summary, ok, error?, duration_ms?}` |
 | GET | `/companion` | — | Companion IR peek |
+| GET | `/api/ir` | — | Live IR graph UI view (`type=ir_graph`, node `class`, edge `flow`) |
+| GET | `/api/ir/delta` | — | Incremental IR changes since `since_version` |
 | GET | `/review/*` | — | Projected review files |
 | WS | `/ws` | — | Live board events |
 
@@ -130,6 +132,48 @@ Creates parents as needed; max 256 KiB. Path must stay under `project.workspace_
   "active_pid": null
 }
 ```
+
+#### `GET /api/ir` (surface only)
+
+Live in-memory IR for the native Semantic IR Graph panel. Query: optional `limit` (default 200, max 2000).
+
+```json
+{
+  "type": "ir_graph",
+  "version": 50,
+  "phase": 4,
+  "updated_at_unix_ms": 0,
+  "active_process_id": "process:55",
+  "sandbox_backend": "docker",
+  "source": "live",
+  "node_count": 18,
+  "edge_count": 17,
+  "truncated": false,
+  "nodes": [
+    { "id": "…", "kind": "process", "label": "…", "class": "logic|memory", "props": {} }
+  ],
+  "edges": [
+    { "id": "…", "kind": "contains", "from": "…", "to": "…", "flow": "data|memory" }
+  ]
+}
+```
+
+`class=memory` is `memory_region` only (cyan); other kinds are `logic` (purple). `flow=memory` when an endpoint is memory-class or edge kind is `maps_to`; else `data`. Projected file `/review/ir.json` remains the human-review artifact and is not required for live paint.
+
+#### `GET /api/ir/delta?since_version=N` (surface only)
+
+```json
+{
+  "since_version": 0,
+  "current_version": 50,
+  "phase": 4,
+  "needs_full": false,
+  "change_count": 0,
+  "changes": []
+}
+```
+
+When `needs_full` is true, clients should refetch `GET /api/ir`.
 
 ---
 

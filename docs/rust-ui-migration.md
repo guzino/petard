@@ -11,7 +11,7 @@ Petard is moving the human surface from the HTML board/shell toward a **native e
 | Agents chat | Left-nav **Agents** → host chat pane (Attach / New chat project / messages + Send) via `:7410` `/api/host/status|start`, `/api/project`, `/api/chat` |
 | R1 (rest) | Ops timeline scrub + stop/step wiring |
 | R2 | Human review drawer with project diff; Approve/Reject (needs API) |
-| R3 | Semantic IR graph from `/review/ir.json` |
+| R3 | Semantic IR graph from live `GET /api/ir` (+ `/api/ir/delta`; `/review/ir.json` fallback) |
 | R4 | Memory / facts panes |
 
 HTML `/board` remains until parity (dual-run).
