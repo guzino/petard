@@ -4,6 +4,7 @@
 //! Host turn runners: offline stub sequence and live model tool loop (H2).
 
 use crate::provider::{self, ChatMsg, ModelConfig};
+use crate::review_client::{self, ConstraintSet};
 use crate::toolchain;
 use crate::workspace_fs;
 use anyhow::{anyhow, Result};
@@ -130,10 +131,7 @@ fn note_build_result(stats: &mut TurnStats, result: &Value) {
         .get("cache")
         .and_then(|v| v.as_str())
         .unwrap_or("miss");
-    let ms = result
-        .get("build_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let ms = result.get("build_ms").and_then(|v| v.as_u64()).unwrap_or(0);
     stats.last_build_ms = ms;
     stats.last_build_cache = Some(cache.to_string());
     if cache == "hit" {
@@ -163,8 +161,14 @@ fn build_args_equivalent(a: &Value, b: &Value) -> bool {
     if !srcs_a.is_empty() || !srcs_b.is_empty() {
         return srcs_a == srcs_b;
     }
-    let sa = a.get("source").and_then(|v| v.as_str()).unwrap_or("bugsum.c");
-    let sb = b.get("source").and_then(|v| v.as_str()).unwrap_or("bugsum.c");
+    let sa = a
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("bugsum.c");
+    let sb = b
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("bugsum.c");
     sa == sb
 }
 
@@ -270,10 +274,7 @@ async fn model_turn_inner(
 
     let (workspace_path, project_name, toolchain, history, pack, pack_chars) = {
         let st = state.lock().await;
-        let path = st
-            .project
-            .as_ref()
-            .map(|p| p.workspace_path.clone());
+        let path = st.project.as_ref().map(|p| p.workspace_path.clone());
         let name = st.project.as_ref().map(|p| p.name.clone());
         let id = st.project.as_ref().map(|p| p.id.clone());
         let tc = st.project.as_ref().map(|p| p.toolchain.clone());
@@ -316,20 +317,10 @@ async fn model_turn_inner(
                     .and_then(|arr| arr.first())
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
-                    .or_else(|| {
-                        a.get("source")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                    })
+                    .or_else(|| a.get("source").and_then(|v| v.as_str()).map(str::to_string))
             })
             .or_else(|| {
-                for cand in [
-                    "kernel.c",
-                    "heisen.c",
-                    "sticky8.c",
-                    "bugsum.c",
-                    "main.c",
-                ] {
+                for cand in ["kernel.c", "heisen.c", "sticky8.c", "bugsum.c", "main.c"] {
                     if let Some(r) = root.as_ref() {
                         if workspace_fs::read_file(r, cand).is_ok() {
                             return Some(cand.to_string());
@@ -389,6 +380,17 @@ async fn model_turn_inner(
     if !pack.is_empty() {
         sys.push_str(&pack);
     }
+    let surface = state.lock().await.surface_url.clone();
+    let mut seen_constraints = match review_client::fetch_constraints(&surface).await {
+        Ok(set) => {
+            sys.push_str(&provider::constraints_section(&set));
+            Some(set)
+        }
+        Err(e) => {
+            tracing::debug!("constraints unavailable at turn start: {e:#}");
+            None
+        }
+    };
     messages.push(ChatMsg::system(sys));
     // Prior turns except the just-appended user message (already in history last).
     for (role, text) in history.iter().take(history.len().saturating_sub(1)) {
@@ -501,9 +503,12 @@ async fn model_turn_inner(
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("cancelled"));
         }
-        if loop_closed
-            || provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write)
-        {
+        if let Some(rev) = take_review_approval(state).await {
+            final_text = approved_text(rev);
+            loop_closed = true;
+            break;
+        }
+        if loop_closed || provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
             loop_closed = true;
             if final_text.is_empty() {
                 final_text = "Host closed the fix loop (promote verified + project).".into();
@@ -553,6 +558,15 @@ async fn model_turn_inner(
             );
             break;
         }
+        let review = review_round(state, &surface, &mut seen_constraints).await;
+        if !review.rejections.is_empty() {
+            reopen_fix_loop(
+                &mut turn_tools,
+                &mut saw_workspace_write,
+                &mut run_binary_ok_after_write,
+            );
+        }
+        messages.extend(review.into_messages());
         let use_fast = provider::mechanical_phase(&turn_tools) && cfg.uses_distinct_fast_model();
         let active_cfg = if use_fast {
             cfg.with_mechanical_model()
@@ -573,8 +587,7 @@ async fn model_turn_inner(
             rounds_since_wm = rounds_since_wm.saturating_add(1);
         }
         stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
-        let outcome =
-            provider::chat_completions(&active_cfg, &messages, &openai_tools).await?;
+        let outcome = provider::chat_completions(&active_cfg, &messages, &openai_tools).await?;
         let tool_calls = provider::extract_tool_calls(&outcome.message);
 
         if tool_calls.is_empty() {
@@ -612,8 +625,7 @@ async fn model_turn_inner(
                 }
                 if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
                     loop_closed = true;
-                    final_text =
-                        "Host closed the fix loop (rebuild/golden/project).".into();
+                    final_text = "Host closed the fix loop (rebuild/golden/project).".into();
                     break;
                 }
             }
@@ -710,6 +722,9 @@ async fn model_turn_inner(
             if name == "exec_build" {
                 note_build_result(&mut stats, &result);
             }
+            if name == "run_binary" {
+                record_run_outcome(&mut client, saw_workspace_write, &args_for_note, &result).await;
+            }
             // P3: after live proof + promote, start background rebuild while other
             // tools in this batch (and any model think) continue.
             if name == "workspace_write"
@@ -730,10 +745,7 @@ async fn model_turn_inner(
                 }
             }
             update_debugger_from_tool(state, &name, &args_for_note, &result).await;
-            let duration_ms = result
-                .get("build_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            let duration_ms = result.get("build_ms").and_then(|v| v.as_u64()).unwrap_or(0);
             emit_host_op(
                 &name,
                 &args_summary,
@@ -848,9 +860,7 @@ async fn model_turn_inner(
                 close_loop_nudges = close_loop_nudges.saturating_add(1);
                 let mut text = nudge.to_string();
                 if cfg.uses_distinct_fast_model() {
-                    text.push_str(
-                        " Host will route this mechanical continue to the fast model.",
-                    );
+                    text.push_str(" Host will route this mechanical continue to the fast model.");
                 }
                 messages.push(ChatMsg::user(text));
             }
@@ -891,8 +901,7 @@ async fn model_turn_inner(
             if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
                 loop_closed = true;
                 if final_text.is_empty() {
-                    final_text =
-                        "Host closed the fix loop (rebuild/golden/project).".into();
+                    final_text = "Host closed the fix loop (rebuild/golden/project).".into();
                 }
             }
         }
@@ -904,9 +913,8 @@ async fn model_turn_inner(
         && !cancel.load(Ordering::SeqCst)
     {
         let nudge = if !hot_path_fired {
-            provider::hot_path_after_live_proof(&turn_tools).or_else(|| {
-                provider::close_loop_gap(&turn_tools, run_binary_ok_after_write)
-            })
+            provider::hot_path_after_live_proof(&turn_tools)
+                .or_else(|| provider::close_loop_gap(&turn_tools, run_binary_ok_after_write))
         } else {
             provider::close_loop_gap(&turn_tools, run_binary_ok_after_write)
         };
@@ -917,13 +925,30 @@ async fn model_turn_inner(
             hot_path_fired = true;
             stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
         }
-        tracing::info!(nudge = close_loop_nudges + 1, "host close-loop nudge after tool budget");
+        tracing::info!(
+            nudge = close_loop_nudges + 1,
+            "host close-loop nudge after tool budget"
+        );
         close_loop_nudges += 1;
         messages.push(ChatMsg::user(nudge.to_string()));
         for extra in 0..4u32 {
             if cancel.load(Ordering::SeqCst) {
                 break;
             }
+            if let Some(rev) = take_review_approval(state).await {
+                final_text = approved_text(rev);
+                loop_closed = true;
+                break;
+            }
+            let review = review_round(state, &surface, &mut seen_constraints).await;
+            if !review.rejections.is_empty() {
+                reopen_fix_loop(
+                    &mut turn_tools,
+                    &mut saw_workspace_write,
+                    &mut run_binary_ok_after_write,
+                );
+            }
+            messages.extend(review.into_messages());
             let use_fast =
                 provider::mechanical_phase(&turn_tools) && cfg.uses_distinct_fast_model();
             let active_cfg = if use_fast {
@@ -942,8 +967,7 @@ async fn model_turn_inner(
                 stats.fast_model_rounds = stats.fast_model_rounds.saturating_add(1);
             }
             stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
-            let outcome =
-                provider::chat_completions(&active_cfg, &messages, &openai_tools).await?;
+            let outcome = provider::chat_completions(&active_cfg, &messages, &openai_tools).await?;
             let tool_calls = provider::extract_tool_calls(&outcome.message);
             if tool_calls.is_empty() {
                 final_text = outcome
@@ -995,15 +1019,12 @@ async fn model_turn_inner(
                     &mut last_build_args,
                     &mut last_run_binary_path,
                 );
+                if name == "run_binary" {
+                    record_run_outcome(&mut client, saw_workspace_write, &args_for_note, &result)
+                        .await;
+                }
                 update_debugger_from_tool(state, &name, &args_for_note, &result).await;
-                emit_host_op(
-                    &name,
-                    &args_summary,
-                    board_ok,
-                    board_err.as_deref(),
-                    0,
-                )
-                .await;
+                emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), 0).await;
                 {
                     let mut st = state.lock().await;
                     st.push_board_op(&name, board_ok, 0);
@@ -1044,8 +1065,7 @@ async fn model_turn_inner(
                 .await?;
                 if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
                     loop_closed = true;
-                    final_text =
-                        "Host closed the fix loop (rebuild/golden/project).".into();
+                    final_text = "Host closed the fix loop (rebuild/golden/project).".into();
                     break;
                 }
             }
@@ -1063,13 +1083,12 @@ async fn model_turn_inner(
             final_text = "Host closed the fix loop (rebuild/golden/project).".into();
         } else if !cancel.load(Ordering::SeqCst) {
             // Cap reached with only tool rounds — one last completion without tools.
-            let summary_cfg = if provider::mechanical_phase(&turn_tools)
-                && cfg.uses_distinct_fast_model()
-            {
-                cfg.with_mechanical_model()
-            } else {
-                cfg.clone()
-            };
+            let summary_cfg =
+                if provider::mechanical_phase(&turn_tools) && cfg.uses_distinct_fast_model() {
+                    cfg.with_mechanical_model()
+                } else {
+                    cfg.clone()
+                };
             let outcome = provider::chat_completions(&summary_cfg, &messages, &[]).await;
             if let Ok(o) = outcome {
                 final_text = o
@@ -1105,18 +1124,8 @@ async fn model_turn_inner(
 
     {
         let mut st = state.lock().await;
-        // Replace trailing placeholder assistant line if present.
-        if let Some(last) = st.chat.last_mut() {
-            if last.role == "assistant"
-                && (last.text.starts_with("Running stub") || last.text.starts_with("Running model"))
-            {
-                last.text = final_text.clone();
-            } else {
-                st.chat.push(ChatMessage {
-                    role: "assistant".into(),
-                    text: final_text.clone(),
-                });
-            }
+        if let Some(placeholder) = crate::last_turn_placeholder(&mut st.chat) {
+            placeholder.text = final_text;
         } else {
             st.chat.push(ChatMessage {
                 role: "assistant".into(),
@@ -1126,6 +1135,87 @@ async fn model_turn_inner(
     }
 
     Ok(stats)
+}
+
+fn approved_text(rev: u32) -> String {
+    format!("Human approved rev {rev}; stopping edits.")
+}
+
+/// Revision the human approved while this turn ran; the turn stops editing at this boundary.
+async fn take_review_approval(state: &Arc<Mutex<HostState>>) -> Option<u32> {
+    state.lock().await.review_stop.take()
+}
+
+/// What the model must see before its next round.
+#[derive(Debug, Default)]
+struct ReviewRound {
+    rejections: Vec<String>,
+    constraint_nudge: Option<String>,
+}
+
+impl ReviewRound {
+    fn into_messages(self) -> impl Iterator<Item = ChatMsg> {
+        self.rejections
+            .into_iter()
+            .chain(self.constraint_nudge)
+            .map(ChatMsg::user)
+    }
+}
+
+/// Drains rejections queued by `/review/feedback` and re-checks the constraints hash.
+/// Call only right before a model round so nothing is drained that the model will not see;
+/// anything still queued when the turn ends starts a revision turn in `finish_turn`.
+async fn review_round(
+    state: &Arc<Mutex<HostState>>,
+    surface: &str,
+    seen: &mut Option<ConstraintSet>,
+) -> ReviewRound {
+    let rejections = std::mem::take(&mut state.lock().await.review_inbox);
+    let constraint_nudge = match review_client::fetch_constraints(surface).await {
+        Ok(now) => {
+            let nudge = provider::constraint_change_nudge(seen.as_ref(), &now);
+            *seen = Some(now);
+            nudge
+        }
+        Err(e) => {
+            tracing::debug!("constraints re-check skipped: {e:#}");
+            None
+        }
+    };
+    ReviewRound {
+        rejections,
+        constraint_nudge,
+    }
+}
+
+/// A rejection supersedes the proposed revision: the fix loop only closes again after a
+/// fresh promote, verify, and project, and host-local policy must not re-propose stale source.
+fn reopen_fix_loop(tools: &mut Vec<String>, saw_ww: &mut bool, rb_ok: &mut Option<bool>) {
+    tools.retain(|t| t != "workspace_write" && t != "project");
+    *saw_ww = false;
+    *rb_ok = None;
+}
+
+/// Golden is a run_binary after a promote this turn; anything earlier is a plain run.
+/// Control stamps the Test node with the current revision and tree hash.
+async fn record_run_outcome(
+    client: &mut McpClient,
+    after_promote: bool,
+    args: &Value,
+    result: &Value,
+) {
+    if result.get("skipped").and_then(|v| v.as_bool()) == Some(true) {
+        return;
+    }
+    let source = if after_promote {
+        "golden"
+    } else {
+        "run_binary"
+    };
+    let rt = review_client::record_test_args(source, args, result);
+    if let Err(e) = client.tool("record_test", rt).await {
+        tracing::debug!(source, "record_test skipped: {e:#}");
+    }
 }
 
 async fn update_debugger_from_tool(
@@ -1211,9 +1301,8 @@ async fn maybe_spawn_speculative(
         return;
     };
     let args_for_task = args.clone();
-    let handle = tokio::spawn(async move {
-        toolchain::exec_build(&root, profile, &args_for_task).await
-    });
+    let handle =
+        tokio::spawn(async move { toolchain::exec_build(&root, profile, &args_for_task).await });
     *speculative = Some(SpeculativeRebuild { args, handle });
     stats.speculative_rebuilds = stats.speculative_rebuilds.saturating_add(1);
     {
@@ -1234,18 +1323,14 @@ async fn record_completed_build(
     joined_speculative: bool,
 ) -> bool {
     let ok = result.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-    let build_ms = result
-        .get("build_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let build_ms = result.get("build_ms").and_then(|v| v.as_u64()).unwrap_or(0);
     let cache = result
         .get("cache")
         .and_then(|v| v.as_str())
         .unwrap_or("miss");
     note_build_result(stats, result);
     if joined_speculative {
-        stats.speculative_rebuild_joined =
-            stats.speculative_rebuild_joined.saturating_add(1);
+        stats.speculative_rebuild_joined = stats.speculative_rebuild_joined.saturating_add(1);
     }
     turn_tools.push("exec_build".to_string());
     if ok {
@@ -1260,7 +1345,11 @@ async fn record_completed_build(
         "source={}, output={}, cache={cache}{}",
         args.get("source").and_then(|v| v.as_str()).unwrap_or("-"),
         args.get("output").and_then(|v| v.as_str()).unwrap_or("-"),
-        if joined_speculative { ", speculative" } else { "" }
+        if joined_speculative {
+            ", speculative"
+        } else {
+            ""
+        }
     );
     emit_host_op("exec_build", &summary, ok, None, build_ms).await;
     {
@@ -1291,7 +1380,7 @@ async fn host_local_exec_one(
     control: &str,
     state: &Arc<Mutex<HostState>>,
     cancel: &AtomicBool,
-    client: Option<&mut McpClient>,
+    mut client: Option<&mut McpClient>,
     name: &str,
     args: Value,
     turn_tools: &mut Vec<String>,
@@ -1310,7 +1399,7 @@ async fn host_local_exec_one(
         control,
         state,
         cancel,
-        client,
+        client.as_deref_mut(),
         format!("host_local_{}", stats.ops + 1),
         name.to_string(),
         args.clone(),
@@ -1337,13 +1426,20 @@ async fn host_local_exec_one(
         if *saw_ww {
             *rb_ok = Some(result.get("ok").and_then(|x| x.as_bool()).unwrap_or(false));
         }
+        if let Some(c) = client {
+            record_run_outcome(c, *saw_ww, &args, &result).await;
+        }
     }
     update_debugger_from_tool(state, &name, &args, &result).await;
-    let duration_ms = result
-        .get("build_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), duration_ms).await;
+    let duration_ms = result.get("build_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    emit_host_op(
+        &name,
+        &args_summary,
+        board_ok,
+        board_err.as_deref(),
+        duration_ms,
+    )
+    .await;
     {
         let mut st = state.lock().await;
         st.push_board_op(&name, board_ok, duration_ms);
@@ -1616,13 +1712,7 @@ async fn execute_one_tool(
         if skip {
             let summary = args
                 .as_object()
-                .map(|o| {
-                    o.keys()
-                        .take(4)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
+                .map(|o| o.keys().take(4).cloned().collect::<Vec<_>>().join(","))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "-".into());
             let result = json!({
@@ -1638,7 +1728,8 @@ async fn execute_one_tool(
     let t0 = std::time::Instant::now();
     let (result, board_ok, board_err, args_summary) = if provider::is_host_local_tool(&name) {
         let summary = host_local_args_summary(&name, &args);
-        match run_host_local_tool(state, &name, &args).await {
+        let op_id = Some(call_id.as_str()).filter(|s| !s.is_empty());
+        match run_host_local_tool(state, &name, &args, op_id).await {
             Ok(v) => {
                 let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
                 (v, ok, None, summary)
@@ -1656,13 +1747,7 @@ async fn execute_one_tool(
     } else {
         let summary = args
             .as_object()
-            .map(|o| {
-                o.keys()
-                    .take(4)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
+            .map(|o| o.keys().take(4).cloned().collect::<Vec<_>>().join(","))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "-".into());
         let call_result = if let Some(c) = client {
@@ -1723,15 +1808,13 @@ async fn run_host_local_tool(
     state: &Arc<Mutex<HostState>>,
     name: &str,
     args: &Value,
+    op_id: Option<&str>,
 ) -> Result<Value> {
     let st = state.lock().await;
     let root = workspace_fs::require_project_root(st.project.as_ref())?;
     match name {
         "workspace_list" => {
-            let path = args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or(".");
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             workspace_fs::list_dir(&root, path)
         }
         "workspace_read" => {
@@ -1750,7 +1833,12 @@ async fn run_host_local_tool(
                 .get("content")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("content required"))?;
-            workspace_fs::write_file(&root, path, content)
+            let written = workspace_fs::write_file(&root, path, content)?;
+            drop(st);
+            let rel = written["path"].as_str().unwrap_or(path);
+            let rationale = args.get("rationale").and_then(|v| v.as_str());
+            crate::review_touch(state, rel, op_id, rationale).await;
+            Ok(written)
         }
         "exec_build" | "run_binary" => {
             let profile = toolchain::ToolchainProfile::parse(
@@ -1790,10 +1878,7 @@ async fn emit_host_op(
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "http://127.0.0.1:7410".to_string());
-    let url = format!(
-        "{}/events/host_op",
-        surface.trim_end_matches('/')
-    );
+    let url = format!("{}/events/host_op", surface.trim_end_matches('/'));
     let body = json!({
         "tool": tool,
         "args_summary": args_summary,
@@ -1847,6 +1932,7 @@ async fn finish_turn(
     kind: &str,
 ) {
     let mut st = state.lock().await;
+    let completed = result.is_ok();
     match result {
         Ok(stats) => {
             st.turns_completed = st.turns_completed.saturating_add(1);
@@ -1867,16 +1953,11 @@ async fn finish_turn(
             st.status = HostStatus::Idle;
             st.last_error = None;
             if kind == "stub" {
-                if let Some(last) = st.chat.last_mut() {
-                    if last.role == "assistant"
-                        && (last.text.starts_with("Running stub")
-                            || last.text.starts_with("Running model"))
-                    {
-                        last.text = format!(
-                            "Stub turn complete ({} tool calls: reset/launch/get_regs/project/reset).",
-                            stats.ops
-                        );
-                    }
+                if let Some(placeholder) = crate::last_turn_placeholder(&mut st.chat) {
+                    placeholder.text = format!(
+                        "Stub turn complete ({} tool calls: reset/launch/get_regs/project/reset).",
+                        stats.ops
+                    );
                 }
             }
             tracing::info!(
@@ -1906,17 +1987,152 @@ async fn finish_turn(
                 st.status = HostStatus::Error;
                 st.last_error = Some(e.to_string());
                 tracing::error!(kind, "turn failed: {e:#}");
-                if let Some(last) = st.chat.last_mut() {
-                    if last.role == "assistant"
-                        && (last.text.starts_with("Running stub")
-                            || last.text.starts_with("Running model"))
-                    {
-                        last.text = format!("Turn failed: {e}");
-                    }
+                if let Some(placeholder) = crate::last_turn_placeholder(&mut st.chat) {
+                    placeholder.text = format!("Turn failed: {e}");
                 }
             }
         }
     }
     st.turn = None;
     st.cancel.store(false, Ordering::SeqCst);
+    if completed {
+        resume_pending_review(&mut st, state);
+    }
+}
+
+/// Rejections that arrived after the turn's last model round start a revision turn.
+/// The feedback is already in chat, so without a model or project it is left there.
+fn resume_pending_review(st: &mut HostState, state: &Arc<Mutex<HostState>>) {
+    if st.status != HostStatus::Idle || st.review_inbox.is_empty() {
+        return;
+    }
+    let pending = std::mem::take(&mut st.review_inbox);
+    if !st.model.ready() || workspace_fs::require_project_root(st.project.as_ref()).is_err() {
+        return;
+    }
+    tracing::info!(
+        n = pending.len(),
+        "review feedback arrived late; starting revision turn"
+    );
+    st.chat.push(crate::turn_placeholder(true));
+    crate::spawn_chat_turn_locked(st, state, pending.join("\n\n"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review_client::test_support::{closed_surface, fake_surface};
+
+    fn constraints_body(hash: &str, keys: &[&str]) -> String {
+        let items: Vec<Value> = keys
+            .iter()
+            .map(|k| {
+                json!({
+                    "id": format!("contract:{k}"), "key": k, "kind": "contract",
+                    "text": format!("rule {k}"), "author": "human", "active": true
+                })
+            })
+            .collect();
+        json!({ "hash": hash, "constraints": items }).to_string()
+    }
+
+    #[tokio::test]
+    async fn review_round_drains_inbox_and_nudges_only_on_hash_delta() {
+        let hash = Arc::new(std::sync::Mutex::new("h1".to_string()));
+        let h = Arc::clone(&hash);
+        let (base, _seen) = fake_surface(move |_, _| {
+            let hash = h.lock().unwrap().clone();
+            let keys: &[&str] = if hash == "h1" {
+                &["api"]
+            } else {
+                &["api", "null-guard"]
+            };
+            (200, constraints_body(&hash, keys))
+        })
+        .await;
+        let state = crate::tests::test_state(&base);
+        let mut seen = review_client::fetch_constraints(&base).await.ok();
+
+        let quiet = review_round(&state, &base, &mut seen).await;
+        assert!(quiet.rejections.is_empty() && quiet.constraint_nudge.is_none());
+
+        state
+            .lock()
+            .await
+            .review_inbox
+            .push("[Human Review - Rejected rev 2]".into());
+        *hash.lock().unwrap() = "h2".into();
+        let round = review_round(&state, &base, &mut seen).await;
+        assert_eq!(
+            round.rejections,
+            vec!["[Human Review - Rejected rev 2]".to_string()]
+        );
+        let nudge = round.constraint_nudge.as_deref().unwrap();
+        assert!(
+            nudge.contains("Added:\n- [human contract] null-guard"),
+            "{nudge}"
+        );
+        assert_eq!(seen.as_ref().unwrap().hash, "h2");
+        assert!(state.lock().await.review_inbox.is_empty());
+        let msgs: Vec<ChatMsg> = round.into_messages().collect();
+        assert_eq!(msgs.len(), 2);
+
+        let again = review_round(&state, &base, &mut seen).await;
+        assert!(again.rejections.is_empty() && again.constraint_nudge.is_none());
+    }
+
+    #[tokio::test]
+    async fn review_round_survives_unreachable_surface() {
+        let base = closed_surface().await;
+        let state = crate::tests::test_state(&base);
+        state.lock().await.review_inbox.push("reject".into());
+        let mut seen = None;
+        let round = review_round(&state, &base, &mut seen).await;
+        assert_eq!(round.rejections, vec!["reject".to_string()]);
+        assert!(round.constraint_nudge.is_none() && seen.is_none());
+    }
+
+    #[tokio::test]
+    async fn approval_is_taken_once() {
+        let state = crate::tests::test_state("http://127.0.0.1:9");
+        state.lock().await.review_stop = Some(5);
+        assert_eq!(take_review_approval(&state).await, Some(5));
+        assert_eq!(take_review_approval(&state).await, None);
+        assert_eq!(approved_text(5), "Human approved rev 5; stopping edits.");
+    }
+
+    #[test]
+    fn reopen_fix_loop_requires_fresh_promote_verify_and_project() {
+        let mut tools: Vec<String> = ["write_memory", "workspace_write", "run_binary", "project"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (mut saw_ww, mut rb_ok) = (true, Some(true));
+        assert!(provider::fix_loop_closed(&tools, rb_ok));
+        reopen_fix_loop(&mut tools, &mut saw_ww, &mut rb_ok);
+        assert_eq!(
+            tools,
+            vec!["write_memory".to_string(), "run_binary".to_string()]
+        );
+        assert!(!saw_ww && rb_ok.is_none());
+        assert!(!provider::fix_loop_closed(&tools, Some(true)));
+        assert_eq!(
+            provider::host_local_mechanical_action(&tools, None, true, true),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn late_rejection_resumes_only_with_model_and_project() {
+        let state = crate::tests::test_state("http://127.0.0.1:9");
+        {
+            let mut st = state.lock().await;
+            st.review_inbox
+                .push("[Human Review - Rejected rev 1]".into());
+            resume_pending_review(&mut st, &state);
+            assert!(st.review_inbox.is_empty());
+            assert_eq!(st.status, HostStatus::Idle);
+            assert!(st.turn.is_none());
+        }
+    }
 }

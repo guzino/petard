@@ -5,6 +5,7 @@
 
 mod mount;
 mod provider;
+mod review_client;
 mod toolchain;
 mod turn;
 mod workspace_fs;
@@ -12,6 +13,7 @@ mod workspace_fs;
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use provider::ModelConfig;
+use review_client::{Decision, ReviewFeedback};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -130,6 +132,14 @@ struct HostState {
     last_run_binary_path: Option<String>,
     /// Last run_binary args (path + argv) so host-local verify matches seed/golden.
     last_run_binary_args: Option<Value>,
+    /// Control HTTP surface (review session, touch, constraints).
+    surface_url: String,
+    /// Rejection feedback for the running turn, drained at the next tool round.
+    review_inbox: Vec<String>,
+    /// Revision the human approved mid-turn; the turn stops editing at the next round.
+    review_stop: Option<u32>,
+    last_review: Option<Value>,
+    review_session: Option<Value>,
     cancel: Arc<AtomicBool>,
     turn: Option<JoinHandle<()>>,
 }
@@ -166,6 +176,11 @@ impl HostState {
             last_build_args: None,
             last_run_binary_path: None,
             last_run_binary_args: None,
+            surface_url: review_client::surface_url_from_env(),
+            review_inbox: Vec::new(),
+            review_stop: None,
+            last_review: None,
+            review_session: None,
             cancel: Arc::new(AtomicBool::new(false)),
             turn: None,
         }
@@ -214,6 +229,11 @@ impl HostState {
             "provider_ready": self.model.ready(),
             "model": self.model.model,
             "debugger": self.debugger,
+            "review": {
+                "session": self.review_session,
+                "last_feedback": self.last_review,
+                "pending_feedback": self.review_inbox.len(),
+            },
         })
     }
 }
@@ -292,13 +312,17 @@ fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
         ));
     }
     if kind == "github" && source.is_none() {
-        return Err(anyhow!("github requires source (https://github.com/... URL)"));
+        return Err(anyhow!(
+            "github requires source (https://github.com/... URL)"
+        ));
     }
     let toolchain_raw = body
         .get("toolchain")
         .and_then(|v| v.as_str())
         .unwrap_or("none");
-    let toolchain = toolchain::ToolchainProfile::parse(toolchain_raw)?.as_str().to_string();
+    let toolchain = toolchain::ToolchainProfile::parse(toolchain_raw)?
+        .as_str()
+        .to_string();
 
     let id = new_project_id();
     let dest = mount::project_dir(workspace, &id);
@@ -388,7 +412,9 @@ fn mount_upload(
         }
         mount::extract_zip_bytes(&bytes, dest, workspace)?;
         let n = mount::count_entries(dest);
-        return Ok(format!("Extracted uploaded zip ({n} files) into project dir."));
+        return Ok(format!(
+            "Extracted uploaded zip ({n} files) into project dir."
+        ));
     }
     let src = source.ok_or_else(|| anyhow!("missing zip source"))?;
     let zip_path = mount::resolve_zip_path(workspace, src)?;
@@ -427,20 +453,31 @@ async fn start_stub_turn(state: Arc<Mutex<HostState>>) -> Result<Value> {
 
 async fn start_chat_turn(state: Arc<Mutex<HostState>>, user_text: String) -> Result<Value> {
     let mut st = state.lock().await;
+    spawn_chat_turn_locked(&mut st, &state, user_text);
+    Ok(st.snapshot())
+}
+
+/// Starts a chat turn while the caller holds the state lock. Returns false (no-op)
+/// when a turn is already active.
+pub(crate) fn spawn_chat_turn_locked(
+    st: &mut HostState,
+    state: &Arc<Mutex<HostState>>,
+    user_text: String,
+) -> bool {
     match st.status {
-        HostStatus::Starting | HostStatus::Running | HostStatus::Stopping => {
-            return Ok(st.snapshot());
-        }
+        HostStatus::Starting | HostStatus::Running | HostStatus::Stopping => return false,
         HostStatus::Idle | HostStatus::Error => {}
     }
     st.cancel.store(false, Ordering::SeqCst);
     st.last_error = None;
+    st.review_inbox.clear();
+    st.review_stop = None;
     st.status = HostStatus::Starting;
     let control = st.control.clone();
     let cancel = Arc::clone(&st.cancel);
     let model = st.model.clone();
     let use_model = model.ready();
-    let state_bg = Arc::clone(&state);
+    let state_bg = Arc::clone(state);
     let handle = if use_model {
         tokio::spawn(async move {
             turn::run_model_turn(control, cancel, state_bg, model, user_text).await;
@@ -451,7 +488,181 @@ async fn start_chat_turn(state: Arc<Mutex<HostState>>, user_text: String) -> Res
         })
     };
     st.turn = Some(handle);
-    Ok(st.snapshot())
+    true
+}
+
+const MODEL_TURN_PLACEHOLDER: &str = "Running model tool loop against control…";
+const STUB_TURN_PLACEHOLDER: &str = "Running stub host turn (launch / get_regs / project)…";
+
+pub(crate) fn turn_placeholder(model_ready: bool) -> ChatMessage {
+    let text = if model_ready {
+        MODEL_TURN_PLACEHOLDER
+    } else {
+        STUB_TURN_PLACEHOLDER
+    };
+    ChatMessage {
+        role: "assistant".into(),
+        text: text.into(),
+    }
+}
+
+/// The in-flight turn's assistant placeholder. Review feedback can land after it,
+/// so it is not always the last message.
+pub(crate) fn last_turn_placeholder(chat: &mut [ChatMessage]) -> Option<&mut ChatMessage> {
+    chat.iter_mut().rev().find(|m| {
+        m.role == "assistant"
+            && (m.text.starts_with("Running stub") || m.text.starts_with("Running model"))
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewAction {
+    /// Reject while a turn runs: deliver at the next tool round.
+    InjectNextRound,
+    /// Reject while idle: start a revision turn with the feedback as the prompt.
+    StartRevisionTurn,
+    /// Approve while a turn runs: stop editing at the next round boundary.
+    EndTurn,
+    /// Keep in chat only (approve while idle, or no model/project to revise with).
+    Record,
+}
+
+impl ReviewAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            ReviewAction::InjectNextRound => "inject_next_round",
+            ReviewAction::StartRevisionTurn => "start_revision_turn",
+            ReviewAction::EndTurn => "end_turn",
+            ReviewAction::Record => "record",
+        }
+    }
+}
+
+fn review_action(decision: Decision, status: HostStatus, can_revise: bool) -> ReviewAction {
+    let running = matches!(status, HostStatus::Starting | HostStatus::Running);
+    match decision {
+        Decision::Reject if running => ReviewAction::InjectNextRound,
+        Decision::Reject if can_revise && status != HostStatus::Stopping => {
+            ReviewAction::StartRevisionTurn
+        }
+        Decision::Approve if running => ReviewAction::EndTurn,
+        _ => ReviewAction::Record,
+    }
+}
+
+/// `POST /review/feedback` from control. Never cancels a tool call or touches files:
+/// a reject reaches the agent at a round boundary (or starts a revision turn when idle),
+/// an approve ends the active turn gracefully.
+async fn handle_review_feedback(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
+    let (fb, decision) = match ReviewFeedback::parse(body) {
+        Ok(parsed) => parsed,
+        Err(e) => return (400, json!({ "ok": false, "error": format!("{e:#}") })),
+    };
+    let message = provider::review_feedback_message(&fb, decision);
+    let mut st = state.lock().await;
+    let can_revise =
+        st.model.ready() && workspace_fs::require_project_root(st.project.as_ref()).is_ok();
+    let action = review_action(decision, st.status, can_revise);
+    st.last_review = Some(json!({
+        "decision": decision.as_str(),
+        "revision": fb.revision,
+        "note": fb.note(),
+        "hunk_ids": fb.hunk_ids,
+        "constraint_id": fb.constraint_id,
+        "action": action.as_str(),
+    }));
+    let role = match decision {
+        Decision::Reject => "user",
+        Decision::Approve => "system",
+    };
+    st.chat.push(ChatMessage {
+        role: role.into(),
+        text: message.clone(),
+    });
+    match action {
+        ReviewAction::InjectNextRound => st.review_inbox.push(message),
+        ReviewAction::EndTurn => st.review_stop = Some(fb.revision),
+        ReviewAction::StartRevisionTurn => {
+            st.chat.push(turn_placeholder(true));
+            spawn_chat_turn_locked(&mut st, state, message);
+        }
+        ReviewAction::Record => {}
+    }
+    (
+        200,
+        json!({
+            "ok": true,
+            "decision": decision.as_str(),
+            "revision": fb.revision,
+            "action": action.as_str(),
+        }),
+    )
+}
+
+/// Best effort: control scopes the live review diff to this project and captures its baseline.
+async fn register_review_session(state: &Arc<Mutex<HostState>>, project: &Project) -> Result<()> {
+    let surface = state.lock().await.surface_url.clone();
+    let head = workspace_fs::git_head(Path::new(&project.workspace_path));
+    let payload = review_client::session_payload(
+        &project.id,
+        &project.workspace_path,
+        &project.kind,
+        head.as_deref(),
+    );
+    let result = review_client::register_session(&surface, &payload).await;
+    let mut st = state.lock().await;
+    if st.project.as_ref().map(|p| p.id.as_str()) != Some(project.id.as_str()) {
+        return Ok(());
+    }
+    let (summary, out) = match result {
+        Ok(v) => (
+            json!({
+                "ok": true,
+                "project_id": project.id,
+                "git_head": head,
+                "status": v.get("status"),
+                "baseline_source": v.get("baseline_source"),
+            }),
+            Ok(()),
+        ),
+        Err(e) => (
+            json!({ "ok": false, "project_id": project.id, "error": format!("{e:#}") }),
+            Err(e),
+        ),
+    };
+    st.review_session = Some(summary);
+    out
+}
+
+/// Best effort: after a project write, refresh control's live diff for `path`. Re-registers
+/// the review session once if control lost it.
+pub(crate) async fn review_touch(
+    state: &Arc<Mutex<HostState>>,
+    path: &str,
+    op_id: Option<&str>,
+    rationale: Option<&str>,
+) {
+    let (surface, project) = {
+        let st = state.lock().await;
+        (st.surface_url.clone(), st.project.clone())
+    };
+    let payload = review_client::touch_payload(path, op_id, rationale);
+    let err = match review_client::touch(&surface, &payload).await {
+        Ok(_) => return,
+        Err(e) => e,
+    };
+    let retried = match project {
+        Some(p) if review_client::is_no_session(&err) => {
+            match register_review_session(state, &p).await {
+                Ok(()) => review_client::touch(&surface, &payload).await.map(|_| ()),
+                Err(e) => Err(e),
+            }
+        }
+        _ => Err(err),
+    };
+    if let Err(e) = retried {
+        tracing::debug!(%path, "review touch skipped: {e:#}");
+    }
 }
 
 async fn stop_turn(state: Arc<Mutex<HostState>>) -> Value {
@@ -637,9 +848,18 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                             ),
                         });
                     }
-                    let ok = project.mount_status == "ready"
-                        || project.mount_status == "sandbox_ready";
+                    let ok =
+                        project.mount_status == "ready" || project.mount_status == "sandbox_ready";
                     st.project = Some(project.clone());
+                    st.review_session = None;
+                    if ok {
+                        let (state_bg, mounted) = (Arc::clone(&state), project.clone());
+                        tokio::spawn(async move {
+                            if let Err(e) = register_review_session(&state_bg, &mounted).await {
+                                tracing::warn!(project = %mounted.id, "review session not registered: {e:#}");
+                            }
+                        });
+                    }
                     (
                         200,
                         json!({
@@ -701,20 +921,14 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                         })),
                     )
                 } else {
-                    let placeholder = if st.model.ready() {
-                        "Running model tool loop against control…".to_string()
-                    } else {
-                        "Running stub host turn (launch / get_regs / project)…".to_string()
-                    };
+                    let placeholder = turn_placeholder(st.model.ready());
                     st.chat.push(ChatMessage {
                         role: "user".into(),
                         text: text.clone(),
                     });
-                    st.chat.push(ChatMessage {
-                        role: "assistant".into(),
-                        text: placeholder.clone(),
-                    });
-                    (placeholder, None)
+                    let placeholder_text = placeholder.text.clone();
+                    st.chat.push(placeholder);
+                    (placeholder_text, None)
                 }
             };
             if let Some(err) = reject {
@@ -779,15 +993,29 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 )
                 .await;
             };
-            let st = state.lock().await;
-            match workspace_fs::require_project_root(st.project.as_ref())
-                .and_then(|root| workspace_fs::write_file(&root, &rel, &content))
-            {
-                Ok(v) => (200, v),
+            let written = {
+                let st = state.lock().await;
+                workspace_fs::require_project_root(st.project.as_ref())
+                    .and_then(|root| workspace_fs::write_file(&root, &rel, &content))
+            };
+            match written {
+                Ok(v) => {
+                    let path = v["path"].as_str().unwrap_or(&rel).to_string();
+                    let rationale = body_json["rationale"].as_str().map(str::to_string);
+                    let state_bg = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        review_touch(&state_bg, &path, None, rationale.as_deref()).await;
+                    });
+                    (200, v)
+                }
                 Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
             }
         }
-        ("GET", "/toolchains") => (200, json!({ "ok": true, "toolchains": toolchain::profiles_json() })),
+        ("POST", "/review/feedback") => handle_review_feedback(&state, &body_json).await,
+        ("GET", "/toolchains") => (
+            200,
+            json!({ "ok": true, "toolchains": toolchain::profiles_json() }),
+        ),
         ("POST", "/exec_build") => {
             let prepared = {
                 let st = state.lock().await;
@@ -805,14 +1033,8 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     match toolchain::exec_build(&root, profile, &body_json).await {
                         Ok(v) => {
                             let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-                            let build_ms = v
-                                .get("build_ms")
-                                .and_then(|x| x.as_u64())
-                                .unwrap_or(0);
-                            let cache = v
-                                .get("cache")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("miss");
+                            let build_ms = v.get("build_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let cache = v.get("cache").and_then(|x| x.as_str()).unwrap_or("miss");
                             let summary = format!(
                                 "source={}, output={}, cache={cache}",
                                 body_json
@@ -824,26 +1046,17 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                                     .and_then(|x| x.as_str())
                                     .unwrap_or("-")
                             );
-                            turn::emit_host_op_pub(
-                                "exec_build",
-                                &summary,
-                                ok,
-                                None,
-                                build_ms,
-                            )
-                            .await;
+                            turn::emit_host_op_pub("exec_build", &summary, ok, None, build_ms)
+                                .await;
                             {
                                 let mut st = state.lock().await;
                                 st.last_build_ms = build_ms;
                                 st.last_build_cache = Some(cache.to_string());
                                 if cache == "hit" {
-                                    st.build_cache_hits =
-                                        st.build_cache_hits.saturating_add(1);
+                                    st.build_cache_hits = st.build_cache_hits.saturating_add(1);
                                 } else {
-                                    st.build_cache_misses =
-                                        st.build_cache_misses.saturating_add(1);
-                                    st.rebuilds_this_turn =
-                                        st.rebuilds_this_turn.saturating_add(1);
+                                    st.build_cache_misses = st.build_cache_misses.saturating_add(1);
+                                    st.rebuilds_this_turn = st.rebuilds_this_turn.saturating_add(1);
                                 }
                                 if ok {
                                     st.last_build_args = Some(body_json.clone());
@@ -922,7 +1135,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     "/health", "/status", "/start", "/stop", "/last_error",
                     "/project", "/chat",
                     "/workspace/list", "/workspace/read", "/workspace/write",
-                    "/toolchains", "/exec_build", "/run_binary"
+                    "/toolchains", "/exec_build", "/run_binary", "/review/feedback"
                 ]
             }),
         ),
@@ -1002,4 +1215,296 @@ async fn main() -> Result<()> {
     );
     let state = Arc::new(Mutex::new(HostState::new(control, workspace, model)));
     serve_http(&bind, state).await
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::review_client::test_support::{closed_surface, fake_surface};
+    use provider::ProviderKind;
+
+    fn model(ready: bool) -> ModelConfig {
+        ModelConfig {
+            kind: if ready {
+                ProviderKind::OpenaiCompatible
+            } else {
+                ProviderKind::Stub
+            },
+            label: "test".into(),
+            api_key: ready.then(|| "k".to_string()),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "m".into(),
+            fast_model: String::new(),
+            max_rounds: 2,
+        }
+    }
+
+    pub(crate) fn test_state(surface: &str) -> Arc<Mutex<HostState>> {
+        let mut st = HostState::new("127.0.0.1:1".into(), std::env::temp_dir(), model(false));
+        st.surface_url = surface.to_string();
+        Arc::new(Mutex::new(st))
+    }
+
+    fn project(id: &str, root: &Path) -> Project {
+        Project {
+            id: id.into(),
+            name: id.into(),
+            kind: "chat".into(),
+            toolchain: "none".into(),
+            source: None,
+            workspace_path: root.display().to_string(),
+            mount_status: "ready".into(),
+            mount_note: String::new(),
+        }
+    }
+
+    fn project_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("petard-host-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn reject_body(rev: u32) -> Value {
+        json!({
+            "decision": "reject", "revision": rev, "note": "Add NULL guard",
+            "hunk_ids": ["a1b2c3d4e5f6"], "constraint_id": "contract:null-guard"
+        })
+    }
+
+    /// Control MCP stand-in that hangs up on connect, so a spawned model turn fails fast.
+    async fn hangup_control() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                drop(sock);
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn review_action_routes_by_decision_and_turn_state() {
+        use HostStatus::*;
+        let (rej, app) = (Decision::Reject, Decision::Approve);
+        for running in [Starting, Running] {
+            assert_eq!(
+                review_action(rej, running, true),
+                ReviewAction::InjectNextRound
+            );
+            assert_eq!(
+                review_action(rej, running, false),
+                ReviewAction::InjectNextRound
+            );
+            assert_eq!(review_action(app, running, true), ReviewAction::EndTurn);
+        }
+        for idle in [Idle, Error] {
+            assert_eq!(
+                review_action(rej, idle, true),
+                ReviewAction::StartRevisionTurn
+            );
+            assert_eq!(review_action(rej, idle, false), ReviewAction::Record);
+            assert_eq!(review_action(app, idle, true), ReviewAction::Record);
+        }
+        assert_eq!(review_action(rej, Stopping, true), ReviewAction::Record);
+        assert_eq!(review_action(app, Stopping, true), ReviewAction::Record);
+    }
+
+    #[tokio::test]
+    async fn reject_while_running_queues_for_next_round() {
+        let state = test_state(&closed_surface().await);
+        state.lock().await.status = HostStatus::Running;
+        let (code, out) = handle_review_feedback(&state, &reject_body(3)).await;
+        assert_eq!(code, 200);
+        assert_eq!(out["action"], "inject_next_round");
+        let st = state.lock().await;
+        assert_eq!(st.review_inbox.len(), 1);
+        assert!(st.review_inbox[0].starts_with("[Human Review - Rejected rev 3]"));
+        assert!(st.review_inbox[0].contains("Hunks flagged: a1b2c3d4e5f6"));
+        let last = st.chat.last().unwrap();
+        assert_eq!(
+            (last.role.as_str(), &last.text),
+            ("user", &st.review_inbox[0])
+        );
+        assert_eq!(st.review_stop, None);
+        assert_eq!(st.status, HostStatus::Running);
+        assert_eq!(
+            st.snapshot()["review"]["last_feedback"]["constraint_id"],
+            "contract:null-guard"
+        );
+    }
+
+    #[tokio::test]
+    async fn approve_while_running_ends_turn_without_touching_work() {
+        let state = test_state(&closed_surface().await);
+        state.lock().await.status = HostStatus::Running;
+        let body = json!({ "decision": "approve", "revision": 4, "note": null, "hunk_ids": [], "constraint_id": null });
+        let (code, out) = handle_review_feedback(&state, &body).await;
+        assert_eq!((code, out["action"].as_str()), (200, Some("end_turn")));
+        let st = state.lock().await;
+        assert_eq!(st.review_stop, Some(4));
+        assert!(st.review_inbox.is_empty());
+        assert!(!st.cancel.load(Ordering::SeqCst));
+        assert_eq!(st.status, HostStatus::Running);
+        let last = st.chat.last().unwrap();
+        assert_eq!(last.role, "system");
+        assert!(last.text.contains("approved rev 4; stop editing."));
+    }
+
+    #[tokio::test]
+    async fn approve_or_reject_while_idle_without_model_only_records() {
+        let state = test_state(&closed_surface().await);
+        let (_, out) =
+            handle_review_feedback(&state, &json!({ "decision": "approve", "revision": 1 })).await;
+        assert_eq!(out["action"], "record");
+        let (_, out) = handle_review_feedback(&state, &reject_body(1)).await;
+        assert_eq!(out["action"], "record");
+        let st = state.lock().await;
+        assert_eq!(st.status, HostStatus::Idle);
+        assert!(st.turn.is_none() && st.review_inbox.is_empty() && st.review_stop.is_none());
+        assert_eq!(st.chat.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reject_while_idle_starts_revision_turn() {
+        let state = test_state(&closed_surface().await);
+        {
+            let mut st = state.lock().await;
+            st.model = model(true);
+            st.control = hangup_control().await;
+            st.project = Some(project("proj-r", &project_dir("revise")));
+        }
+        let (code, out) = handle_review_feedback(&state, &reject_body(2)).await;
+        assert_eq!(
+            (code, out["action"].as_str()),
+            (200, Some("start_revision_turn"))
+        );
+        let handle = {
+            let mut st = state.lock().await;
+            assert_eq!(st.status, HostStatus::Starting);
+            let roles: Vec<&str> = st.chat.iter().map(|m| m.role.as_str()).collect();
+            assert_eq!(roles, ["user", "assistant"]);
+            assert_eq!(st.chat[1].text, MODEL_TURN_PLACEHOLDER);
+            st.turn.take().unwrap()
+        };
+        handle.await.unwrap();
+        let st = state.lock().await;
+        assert_eq!(st.status, HostStatus::Error);
+        assert!(
+            st.chat[1].text.starts_with("Turn failed:"),
+            "{}",
+            st.chat[1].text
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_feedback_is_400_and_changes_nothing() {
+        let state = test_state(&closed_surface().await);
+        let (code, out) =
+            handle_review_feedback(&state, &json!({ "decision": "maybe", "revision": 1 })).await;
+        assert_eq!((code, out["ok"].as_bool()), (400, Some(false)));
+        let st = state.lock().await;
+        assert!(st.chat.is_empty() && st.last_review.is_none());
+    }
+
+    #[tokio::test]
+    async fn feedback_route_is_served_on_the_host_api() {
+        let state = test_state(&closed_surface().await);
+        state.lock().await.status = HostStatus::Running;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            handle_http(&mut sock, st).await.unwrap();
+        });
+        let body = reject_body(7).to_string();
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /review/feedback HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        sock.read_to_string(&mut raw).await.unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+        let json: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(json["action"], "inject_next_round");
+        assert_eq!(state.lock().await.review_inbox.len(), 1);
+    }
+
+    #[test]
+    fn placeholder_is_found_behind_review_messages() {
+        let mut chat = vec![
+            ChatMessage {
+                role: "user".into(),
+                text: "fix it".into(),
+            },
+            turn_placeholder(false),
+            ChatMessage {
+                role: "user".into(),
+                text: "[Human Review - Rejected rev 1]".into(),
+            },
+        ];
+        last_turn_placeholder(&mut chat).unwrap().text = "done".into();
+        assert_eq!(chat[1].text, "done");
+        assert!(last_turn_placeholder(&mut chat).is_none());
+    }
+
+    #[tokio::test]
+    async fn mount_session_and_touch_reregister_on_no_session() {
+        let sessions = Arc::new(AtomicU64::new(0));
+        let s = Arc::clone(&sessions);
+        let (base, mut seen) = fake_surface(move |_, path| match path {
+            "/api/review/session" => {
+                s.fetch_add(1, Ordering::SeqCst);
+                (
+                    200,
+                    r#"{"ok":true,"status":"active","baseline_source":"snapshot"}"#.into(),
+                )
+            }
+            "/api/review/touch" if s.load(Ordering::SeqCst) < 2 => {
+                (409, r#"{"ok":false,"reason":"no_session"}"#.into())
+            }
+            _ => (200, r#"{"ok":true}"#.into()),
+        })
+        .await;
+        let state = test_state(&base);
+        let root = project_dir("session");
+        let p = project("proj-s", &root);
+        state.lock().await.project = Some(p.clone());
+
+        register_review_session(&state, &p).await.unwrap();
+        let (method, path, body) = seen.recv().await.unwrap();
+        assert_eq!(
+            (method.as_str(), path.as_str()),
+            ("POST", "/api/review/session")
+        );
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["project_id"], "proj-s");
+        assert_eq!(body["root"], root.display().to_string());
+        assert_eq!(body["kind"], "chat");
+        assert!(body.get("git_head").is_none());
+        let session = state.lock().await.review_session.clone().unwrap();
+        assert_eq!(
+            (session["ok"].as_bool(), session["baseline_source"].as_str()),
+            (Some(true), Some("snapshot"))
+        );
+
+        review_touch(&state, "src/a.c", Some("call_3"), Some("guard NULL")).await;
+        let paths: Vec<(String, Value)> = [seen.recv().await, seen.recv().await, seen.recv().await]
+            .into_iter()
+            .map(|r| {
+                let (_, path, body) = r.unwrap();
+                (path, serde_json::from_str(&body).unwrap())
+            })
+            .collect();
+        assert_eq!(paths[0].0, "/api/review/touch");
+        assert_eq!(paths[1].0, "/api/review/session");
+        assert_eq!(paths[2].0, "/api/review/touch");
+        assert_eq!(
+            paths[2].1,
+            json!({ "path": "src/a.c", "op_id": "call_3", "rationale": "guard NULL" })
+        );
+    }
 }
