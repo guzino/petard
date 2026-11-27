@@ -1,0 +1,499 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Loopback client for control's review surface (`:7410`): project session, write
+//! touches, and active constraints. Also the review feedback body control sends to
+//! host `POST /review/feedback`.
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+/// Baseline capture copies or archives the project tree, so session gets longer.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub fn surface_url_from_env() -> String {
+    std::env::var("PETARD_SURFACE_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:7410".to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Constraint {
+    pub id: String,
+    #[serde(default)]
+    pub key: String,
+    pub kind: String,
+    pub text: String,
+    #[serde(default = "default_author")]
+    pub author: String,
+    #[serde(default = "default_active")]
+    pub active: bool,
+}
+
+fn default_author() -> String {
+    "agent".into()
+}
+
+fn default_active() -> bool {
+    true
+}
+
+impl Constraint {
+    pub fn is_contract(&self) -> bool {
+        self.kind == "contract"
+    }
+}
+
+/// `GET /api/constraints` body. `hash` changes whenever a constraint is added or retired.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ConstraintSet {
+    pub hash: String,
+    #[serde(default)]
+    pub constraints: Vec<Constraint>,
+}
+
+impl ConstraintSet {
+    pub fn active(&self) -> impl Iterator<Item = &Constraint> {
+        self.constraints.iter().filter(|c| c.active)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Approve,
+    Reject,
+}
+
+impl Decision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Decision::Approve => "approve",
+            Decision::Reject => "reject",
+        }
+    }
+}
+
+/// Body of host `POST /review/feedback`, as forwarded by control after a human decision.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReviewFeedback {
+    decision: String,
+    pub revision: u32,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub hunk_ids: Vec<String>,
+    #[serde(default)]
+    pub constraint_id: Option<String>,
+}
+
+impl ReviewFeedback {
+    pub fn parse(body: &Value) -> Result<(Self, Decision)> {
+        let fb: Self =
+            serde_json::from_value(body.clone()).context("invalid review feedback body")?;
+        let decision = match fb.decision.trim().to_ascii_lowercase().as_str() {
+            "approve" | "approved" => Decision::Approve,
+            "reject" | "rejected" | "needs_revision" => Decision::Reject,
+            other => bail!("decision must be approve or reject, got {other:?}"),
+        };
+        Ok((fb, decision))
+    }
+
+    pub fn note(&self) -> Option<&str> {
+        self.note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+pub fn session_payload(project_id: &str, root: &str, kind: &str, git_head: Option<&str>) -> Value {
+    let mut body = json!({ "project_id": project_id, "root": root, "kind": kind });
+    if let Some(head) = git_head {
+        body["git_head"] = json!(head);
+    }
+    body
+}
+
+pub fn touch_payload(path: &str, op_id: Option<&str>, rationale: Option<&str>) -> Value {
+    let mut body = json!({ "path": path, "op_id": op_id });
+    if let Some(r) = rationale.map(str::trim).filter(|s| !s.is_empty()) {
+        body["rationale"] = json!(r);
+    }
+    body
+}
+
+/// MCP `record_test` arguments for a golden or plain `run_binary` outcome; control
+/// stamps `rev` and `tree_hash`.
+pub fn record_test_args(source: &str, run_args: &Value, result: &Value) -> Value {
+    let path = run_args.get("path").and_then(|v| v.as_str()).unwrap_or("-");
+    let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut detail = match result.get("exit_code").and_then(|v| v.as_i64()) {
+        Some(code) => format!("exit={code}"),
+        None => result
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|e| format!("error={e}"))
+            .unwrap_or_else(|| "exit=?".into()),
+    };
+    if let Some(line) = result
+        .get("stderr")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+    {
+        detail.push_str(&format!(
+            " stderr: {}",
+            line.chars().take(160).collect::<String>()
+        ));
+    }
+    let key = if source == "golden" {
+        "golden".to_string()
+    } else {
+        format!("run-{path}")
+    };
+    json!({
+        "key": key,
+        "name": format!("{source} {path}"),
+        "result": if ok { "pass" } else { "fail" },
+        "detail": detail,
+        "source": source,
+    })
+}
+
+pub async fn register_session(base: &str, payload: &Value) -> Result<Value> {
+    expect_ok(
+        request_json(
+            base,
+            "POST",
+            "/api/review/session",
+            Some(payload),
+            SESSION_TIMEOUT,
+        )
+        .await?,
+    )
+}
+
+pub async fn touch(base: &str, payload: &Value) -> Result<Value> {
+    expect_ok(
+        request_json(
+            base,
+            "POST",
+            "/api/review/touch",
+            Some(payload),
+            REQUEST_TIMEOUT,
+        )
+        .await?,
+    )
+}
+
+pub async fn fetch_constraints(base: &str) -> Result<ConstraintSet> {
+    let body =
+        expect_ok(request_json(base, "GET", "/api/constraints", None, REQUEST_TIMEOUT).await?)?;
+    serde_json::from_value(body).context("parse /api/constraints")
+}
+
+/// Non-2xx reply from the control surface.
+#[derive(Debug)]
+pub struct SurfaceError {
+    pub status: u16,
+    pub body: Value,
+}
+
+impl std::fmt::Display for SurfaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "control surface returned {}: {}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for SurfaceError {}
+
+/// Control has no review session yet (it restarted, or was down when the project mounted).
+pub fn is_no_session(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<SurfaceError>()
+        .is_some_and(|e| e.status == 409 && e.body["reason"] == "no_session")
+}
+
+fn expect_ok((status, body): (u16, Value)) -> Result<Value> {
+    if (200..300).contains(&status) {
+        Ok(body)
+    } else {
+        Err(SurfaceError { status, body }.into())
+    }
+}
+
+fn surface_addr(base: &str) -> Result<String> {
+    let rest = base
+        .trim_end_matches('/')
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("PETARD_SURFACE_URL must be http://host:port, got {base}"))?;
+    Ok(rest
+        .split_once('/')
+        .map(|(a, _)| a)
+        .unwrap_or(rest)
+        .to_string())
+}
+
+/// Plain HTTP/1.1 on loopback (no proxy env), JSON in and out.
+async fn request_json(
+    base: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> Result<(u16, Value)> {
+    let addr = surface_addr(base)?;
+    let payload = match body {
+        Some(v) => serde_json::to_vec(v)?,
+        None => Vec::new(),
+    };
+    let exchange = async {
+        let mut stream = TcpStream::connect(&addr)
+            .await
+            .with_context(|| format!("connect control surface at {addr}"))?;
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(&payload).await?;
+        stream.flush().await?;
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await?;
+        parse_response(&raw)
+    };
+    tokio::time::timeout(timeout, exchange)
+        .await
+        .map_err(|_| anyhow!("{method} {path} timed out after {}s", timeout.as_secs()))?
+}
+
+fn parse_response(raw: &[u8]) -> Result<(u16, Value)> {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| anyhow!("response missing header terminator"))?;
+    let status = std::str::from_utf8(&raw[..sep])
+        .ok()
+        .and_then(|h| h.lines().next())
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| anyhow!("response missing status line"))?;
+    let body = serde_json::from_slice(&raw[sep + 4..]).unwrap_or(Value::Null);
+    Ok((status, body))
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
+    /// Fake control surface: answers each request from `route(method, path)` and reports
+    /// `(method, path, body)` for every request it saw.
+    pub async fn fake_surface<F>(
+        route: F,
+    ) -> (String, mpsc::UnboundedReceiver<(String, String, String)>)
+    where
+        F: Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Some(sep) = text.find("\r\n\r\n") {
+                        let len = text[..sep]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().to_string())
+                            })
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= sep + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let mut first = text.lines().next().unwrap_or("").split_whitespace();
+                let method = first.next().unwrap_or("").to_string();
+                let path = first.next().unwrap_or("").to_string();
+                let body = text
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.to_string())
+                    .unwrap_or_default();
+                let (status, reply) = route(&method, &path);
+                let _ = tx.send((method, path, body));
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (base, rx)
+    }
+
+    /// Base URL of a loopback port with nothing listening.
+    pub async fn closed_surface() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::fake_surface;
+    use super::*;
+
+    #[test]
+    fn session_payload_matches_control_contract() {
+        let with_head = session_payload(
+            "proj-1",
+            "/workspace/projects/proj-1",
+            "github",
+            Some("0123abcd"),
+        );
+        assert_eq!(
+            with_head,
+            json!({ "project_id": "proj-1", "root": "/workspace/projects/proj-1", "kind": "github", "git_head": "0123abcd" })
+        );
+        let no_head = session_payload("proj-2", "/workspace/projects/proj-2", "chat", None);
+        assert!(no_head.get("git_head").is_none());
+        assert_eq!(no_head["kind"], "chat");
+    }
+
+    #[test]
+    fn touch_payload_carries_path_op_and_optional_rationale() {
+        assert_eq!(
+            touch_payload("src/a.c", Some("call_7"), Some("  add NULL guard ")),
+            json!({ "path": "src/a.c", "op_id": "call_7", "rationale": "add NULL guard" })
+        );
+        assert_eq!(
+            touch_payload("a.c", None, Some("  ")),
+            json!({ "path": "a.c", "op_id": null })
+        );
+    }
+
+    #[test]
+    fn feedback_parses_control_bodies_and_aliases() {
+        let (fb, d) = ReviewFeedback::parse(&json!({
+            "decision": "reject", "revision": 3, "note": "Add NULL guard",
+            "hunk_ids": ["a1b2c3d4e5f6"], "constraint_id": "contract:null-guard"
+        }))
+        .unwrap();
+        assert_eq!(d, Decision::Reject);
+        assert_eq!((fb.revision, fb.note()), (3, Some("Add NULL guard")));
+        assert_eq!(fb.hunk_ids, vec!["a1b2c3d4e5f6".to_string()]);
+
+        let (fb, d) = ReviewFeedback::parse(&json!({
+            "decision": "approve", "revision": 2, "note": null, "hunk_ids": [], "constraint_id": null
+        }))
+        .unwrap();
+        assert_eq!(
+            (d, fb.note(), fb.constraint_id.as_deref()),
+            (Decision::Approve, None, None)
+        );
+
+        let (_, d) =
+            ReviewFeedback::parse(&json!({ "decision": "needs_revision", "revision": 1 })).unwrap();
+        assert_eq!(d, Decision::Reject);
+        assert!(ReviewFeedback::parse(&json!({ "decision": "maybe", "revision": 1 })).is_err());
+        assert!(ReviewFeedback::parse(&json!({ "decision": "approve" })).is_err());
+        assert!(ReviewFeedback::parse(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn record_test_args_split_golden_and_run_binary() {
+        let golden = record_test_args(
+            "golden",
+            &json!({ "path": "bugsum" }),
+            &json!({ "ok": true, "exit_code": 0, "stderr": "" }),
+        );
+        assert_eq!(
+            golden,
+            json!({ "key": "golden", "name": "golden bugsum", "result": "pass", "detail": "exit=0", "source": "golden" })
+        );
+        let run = record_test_args(
+            "run_binary",
+            &json!({ "path": "bugsum" }),
+            &json!({ "ok": false, "exit_code": 139, "stderr": "\nSegmentation fault\n" }),
+        );
+        assert_eq!(run["key"], "run-bugsum");
+        assert_eq!(run["result"], "fail");
+        assert_eq!(run["detail"], "exit=139 stderr: Segmentation fault");
+    }
+
+    #[tokio::test]
+    async fn session_touch_and_constraints_hit_control_routes() {
+        let (base, mut seen) = fake_surface(|method, path| match (method, path) {
+            ("GET", "/api/constraints") => (
+                200,
+                r#"{"hash":"h1","constraints":[{"id":"contract:api","key":"api","kind":"contract","text":"Keep API","author":"human","active":true}]}"#.into(),
+            ),
+            ("POST", "/api/review/touch") => (409, r#"{"reason":"no_session"}"#.into()),
+            _ => (200, r#"{"ok":true,"captured":true}"#.into()),
+        })
+        .await;
+
+        let out = register_session(
+            &base,
+            &session_payload("p1", "/workspace/projects/p1", "chat", None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["captured"], true);
+        let (method, path, body) = seen.recv().await.unwrap();
+        assert_eq!(
+            (method.as_str(), path.as_str()),
+            ("POST", "/api/review/session")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["project_id"],
+            "p1"
+        );
+
+        let err = touch(&base, &touch_payload("a.c", Some("op-1"), None))
+            .await
+            .unwrap_err();
+        assert!(is_no_session(&err), "{err:#}");
+        let (_, path, body) = seen.recv().await.unwrap();
+        assert_eq!(path, "/api/review/touch");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({ "path": "a.c", "op_id": "op-1" })
+        );
+
+        let set = fetch_constraints(&base).await.unwrap();
+        assert_eq!(set.hash, "h1");
+        assert!(set.constraints[0].is_contract());
+        assert_eq!(set.constraints[0].author, "human");
+    }
+
+    #[tokio::test]
+    async fn unreachable_surface_is_an_error_not_a_hang() {
+        let base = super::test_support::closed_surface().await;
+        assert!(fetch_constraints(&base).await.is_err());
+        assert!(fetch_constraints("https://surface").await.is_err());
+    }
+}

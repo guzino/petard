@@ -53,7 +53,9 @@ fn resolve_under_project(project_root: &Path, rel: &str) -> Result<(PathBuf, Pat
         full.canonicalize().unwrap_or(full.clone())
     } else if let Some(parent) = full.parent() {
         let parent_c = if parent.exists() {
-            parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf())
+            parent
+                .canonicalize()
+                .unwrap_or_else(|_| parent.to_path_buf())
         } else {
             parent.to_path_buf()
         };
@@ -151,11 +153,9 @@ pub fn write_file(project_root: &Path, rel: &str, content: &str) -> Result<Value
         );
     }
     if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("mkdir {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
     }
-    fs::write(&full, content.as_bytes())
-        .with_context(|| format!("write {}", full.display()))?;
+    fs::write(&full, content.as_bytes()).with_context(|| format!("write {}", full.display()))?;
     Ok(json!({
         "ok": true,
         "path": display_rel(&clean),
@@ -172,6 +172,36 @@ fn display_rel(clean: &Path) -> String {
     }
 }
 
+/// Commit id checked out in `project_root/.git` (detached, loose ref, or packed ref).
+/// Reads the files directly so the host needs no git binary for review sessions.
+pub fn git_head(project_root: &Path) -> Option<String> {
+    let git = project_root.join(".git");
+    let head = fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = head.trim();
+    let sha = match head.strip_prefix("ref:") {
+        None => head.to_string(),
+        Some(r) => {
+            let r = r.trim();
+            if safe_rel(r).is_err() || !r.starts_with("refs/") {
+                return None;
+            }
+            match fs::read_to_string(git.join(r)) {
+                Ok(s) => s.trim().to_string(),
+                Err(_) => fs::read_to_string(git.join("packed-refs"))
+                    .ok()?
+                    .lines()
+                    .filter(|l| !l.starts_with('#') && !l.starts_with('^'))
+                    .find_map(|l| {
+                        let (sha, name) = l.split_once(' ')?;
+                        (name.trim() == r).then(|| sha.to_string())
+                    })?,
+            }
+        }
+    };
+    let is_oid = matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    is_oid.then(|| sha.to_ascii_lowercase())
+}
+
 pub fn require_project_root(project: Option<&crate::Project>) -> Result<PathBuf> {
     let p = project.ok_or_else(|| anyhow!("no active project; create one first"))?;
     if p.mount_status != "ready" && p.mount_status != "sandbox_ready" {
@@ -182,4 +212,42 @@ pub fn require_project_root(project: Option<&crate::Project>) -> Result<PathBuf>
         bail!("project workspace_path missing: {}", p.workspace_path);
     }
     Ok(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("petard-host-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".git/refs/heads")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn git_head_resolves_detached_loose_and_packed_refs() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let root = scratch("git-head");
+        assert_eq!(git_head(&root.join("missing")), None);
+
+        fs::write(root.join(".git/HEAD"), format!("{}\n", sha.to_uppercase())).unwrap();
+        assert_eq!(git_head(&root).as_deref(), Some(sha));
+
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(root.join(".git/refs/heads/main"), format!("{sha}\n")).unwrap();
+        assert_eq!(git_head(&root).as_deref(), Some(sha));
+
+        fs::remove_file(root.join(".git/refs/heads/main")).unwrap();
+        let packed = format!("# pack-refs with: peeled\n{sha} refs/heads/main\n^ffff\n");
+        fs::write(root.join(".git/packed-refs"), packed).unwrap();
+        assert_eq!(git_head(&root).as_deref(), Some(sha));
+
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/unborn\n").unwrap();
+        assert_eq!(git_head(&root), None);
+        fs::write(root.join(".git/HEAD"), "ref: ../../etc/passwd\n").unwrap();
+        assert_eq!(git_head(&root), None);
+        fs::write(root.join(".git/HEAD"), "not-a-sha\n").unwrap();
+        assert_eq!(git_head(&root), None);
+    }
 }

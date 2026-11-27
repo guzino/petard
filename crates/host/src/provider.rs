@@ -4,6 +4,7 @@
 //! Pluggable model provider for host chat turns (H2).
 //! Default is stub (offline). `openai` / `xai` / `openrouter` use OpenAI-compatible chat completions.
 
+use crate::review_client::{Constraint, ConstraintSet, Decision, ReviewFeedback};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -309,15 +310,13 @@ pub async fn chat_completions(
         .and_then(|r| r.as_str())
         .unwrap_or("assistant")
         .to_string();
-    let content = message
-        .get("content")
-        .and_then(|c| {
-            if c.is_null() {
-                None
-            } else {
-                c.as_str().map(str::to_string)
-            }
-        });
+    let content = message.get("content").and_then(|c| {
+        if c.is_null() {
+            None
+        } else {
+            c.as_str().map(str::to_string)
+        }
+    });
     let tool_calls = message.get("tool_calls").cloned().filter(|v| !v.is_null());
 
     Ok(CompletionOutcome {
@@ -370,7 +369,8 @@ pub fn workspace_tool_schemas() -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
-                        "content": { "type": "string" }
+                        "content": { "type": "string" },
+                        "rationale": { "type": "string", "description": "Optional one-line reason, shown to the human reviewer with the live diff" }
                     },
                     "required": ["path", "content"]
                 }
@@ -508,6 +508,127 @@ pub fn system_prompt(
     s
 }
 
+fn constraint_line(c: &Constraint) -> String {
+    let id = if c.key.is_empty() { &c.id } else { &c.key };
+    format!("- [{} {}] {}: {}\n", c.author, c.kind, id, c.text.trim())
+}
+
+/// Active human-review constraints for the system prompt. Contracts are hard rules;
+/// intents are guidance. Empty when there are none.
+pub fn constraints_section(set: &ConstraintSet) -> String {
+    let contracts: Vec<&Constraint> = set.active().filter(|c| c.is_contract()).collect();
+    let intents: Vec<&Constraint> = set.active().filter(|c| !c.is_contract()).collect();
+    if contracts.is_empty() && intents.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(
+        "\n--- Active constraints (human review) ---\n\
+         The human reviews every `project` revision. [human] rules were set by the reviewer; \
+         [agent] rules were recorded by an agent and carry less weight than human ones.\n",
+    );
+    if !contracts.is_empty() {
+        s.push_str("Contracts (hard rules; a change that breaks one will be rejected):\n");
+        for c in contracts {
+            s.push_str(&constraint_line(c));
+        }
+    }
+    if !intents.is_empty() {
+        s.push_str("Intents (guidance; follow unless a contract says otherwise):\n");
+        for c in intents {
+            s.push_str(&constraint_line(c));
+        }
+    }
+    s
+}
+
+/// Mid-turn nudge when the active constraint set changed since the model last saw it.
+/// `seen` is `None` when the turn started without constraints from control.
+pub fn constraint_change_nudge(
+    seen: Option<&ConstraintSet>,
+    now: &ConstraintSet,
+) -> Option<String> {
+    let empty = ConstraintSet::default();
+    let before = match seen {
+        Some(s) if s.hash == now.hash => return None,
+        Some(s) => s,
+        None if now.active().next().is_none() => return None,
+        None => &empty,
+    };
+    let was: Vec<&Constraint> = before.active().collect();
+    let is: Vec<&Constraint> = now.active().collect();
+    let added: Vec<&Constraint> = is
+        .iter()
+        .copied()
+        .filter(|c| !was.iter().any(|w| w.id == c.id))
+        .collect();
+    let retired: Vec<&Constraint> = was
+        .iter()
+        .copied()
+        .filter(|w| !is.iter().any(|c| c.id == w.id))
+        .collect();
+    let changed: Vec<&Constraint> = is
+        .iter()
+        .copied()
+        .filter(|c| {
+            was.iter()
+                .any(|w| w.id == c.id && (w.text != c.text || w.kind != c.kind))
+        })
+        .collect();
+    if added.is_empty() && retired.is_empty() && changed.is_empty() {
+        return None;
+    }
+    let mut s = String::from(
+        "[Human Review - Constraints changed] The reviewer updated the rules while you were working. \
+         Re-check your pending and already promoted edits against them before continuing.\n",
+    );
+    for (label, list) in [
+        ("Added", &added),
+        ("Changed", &changed),
+        ("Retired (no longer applies)", &retired),
+    ] {
+        if !list.is_empty() {
+            s.push_str(&format!("{label}:\n"));
+            for c in list.iter() {
+                s.push_str(&constraint_line(c));
+            }
+        }
+    }
+    s.push_str(constraints_section(now).trim_start());
+    Some(s)
+}
+
+/// Agent-facing text for a human review decision forwarded by control.
+pub fn review_feedback_message(fb: &ReviewFeedback, decision: Decision) -> String {
+    let rev = fb.revision;
+    match decision {
+        Decision::Reject => {
+            let mut s = format!("[Human Review - Rejected rev {rev}]\n");
+            s.push_str(&format!("Reason: {}\n", fb.note().unwrap_or("(no note)")));
+            if !fb.hunk_ids.is_empty() {
+                s.push_str(&format!("Hunks flagged: {}\n", fb.hunk_ids.join(", ")));
+            }
+            if let Some(id) = fb.constraint_id.as_deref().filter(|s| !s.is_empty()) {
+                s.push_str(&format!(
+                    "New constraint: {id} (now in the active constraint list).\n"
+                ));
+            }
+            s.push_str(
+                "Revise the source to address this review, verify with run_binary, then call \
+                 project to propose a new revision.",
+            );
+            s
+        }
+        Decision::Approve => {
+            let mut s =
+                format!("[Human Review - Approved rev {rev}] approved rev {rev}; stop editing.");
+            if let Some(note) = fb.note() {
+                s.push_str(&format!(" Note: {note}"));
+            }
+            s
+        }
+    }
+}
+
 /// Debugger / control tools that count as live process ownership.
 pub fn is_debugger_tool(name: &str) -> bool {
     matches!(
@@ -608,9 +729,10 @@ pub fn close_loop_gap(
         );
     }
     // Promote-before-live-proof when no write_memory was later followed by a promote.
-    let wm_then_ww = tools.iter().enumerate().any(|(i, t)| {
-        t == "write_memory" && tools[i + 1..].iter().any(|u| u == "workspace_write")
-    });
+    let wm_then_ww = tools
+        .iter()
+        .enumerate()
+        .any(|(i, t)| t == "write_memory" && tools[i + 1..].iter().any(|u| u == "workspace_write"));
     if has_launch
         && has_wm
         && has_ww
@@ -750,7 +872,13 @@ pub fn build_context_pack(input: &ContextPackInput) -> String {
     if input.recent_ops.is_empty() {
         ops_line.push_str(" (none).");
     } else {
-        for op in input.recent_ops.iter().rev().take(CONTEXT_PACK_RECENT_OPS).rev() {
+        for op in input
+            .recent_ops
+            .iter()
+            .rev()
+            .take(CONTEXT_PACK_RECENT_OPS)
+            .rev()
+        {
             ops_line.push_str(&format!(
                 " {}{}{}ms;",
                 op.tool,
@@ -841,8 +969,8 @@ pub const POST_PROOF_MODEL_ROUND_CAP: u32 = 2;
 pub fn fix_loop_closed(tools: &[String], run_binary_ok_after_write: Option<bool>) -> bool {
     let has_ww = tools.iter().any(|t| t == "workspace_write");
     let has_project = tools.iter().any(|t| t == "project");
-    let live = tools.iter().any(|t| t == "write_memory")
-        || tools.iter().any(|t| is_debugger_tool(t));
+    let live =
+        tools.iter().any(|t| t == "write_memory") || tools.iter().any(|t| is_debugger_tool(t));
     has_ww && has_project && live && run_binary_ok_after_write == Some(true)
 }
 
@@ -929,10 +1057,11 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_context_pack, close_loop_gap, fix_loop_closed, host_local_mechanical_action,
-        hot_path_after_live_proof, is_parallel_safe_tool, mechanical_phase, pack_workspace_outline,
-        system_prompt, BoardOpBrief, CONTEXT_PACK_MAX_CHARS, ContextPackInput, DebuggerBrief,
-        HostLocalAction,
+        build_context_pack, close_loop_gap, constraint_change_nudge, constraints_section,
+        fix_loop_closed, host_local_mechanical_action, hot_path_after_live_proof,
+        is_parallel_safe_tool, mechanical_phase, pack_workspace_outline, review_feedback_message,
+        system_prompt, BoardOpBrief, Constraint, ConstraintSet, ContextPackInput, DebuggerBrief,
+        HostLocalAction, ReviewFeedback, CONTEXT_PACK_MAX_CHARS,
     };
 
     #[test]
@@ -955,11 +1084,7 @@ mod tests {
 
     #[test]
     fn close_loop_gap_requires_promote_after_write_memory() {
-        let tools = vec![
-            "launch".into(),
-            "write_memory".into(),
-            "continue".into(),
-        ];
+        let tools = vec!["launch".into(), "write_memory".into(), "continue".into()];
         let gap = close_loop_gap(&tools, None).expect("gap");
         assert!(gap.contains("write_memory"));
         assert!(gap.contains("workspace_write"));
@@ -990,11 +1115,7 @@ mod tests {
 
     #[test]
     fn close_loop_gap_launch_promote_without_write_memory() {
-        let tools = vec![
-            "launch".into(),
-            "workspace_write".into(),
-            "project".into(),
-        ];
+        let tools = vec!["launch".into(), "workspace_write".into(), "project".into()];
         let gap = close_loop_gap(&tools, Some(true)).expect("gap");
         assert!(gap.contains("without write_memory"));
     }
@@ -1109,10 +1230,7 @@ mod tests {
 
     #[test]
     fn host_local_actions_after_promote() {
-        let tools = vec![
-            "write_memory".into(),
-            "workspace_write".into(),
-        ];
+        let tools = vec!["write_memory".into(), "workspace_write".into()];
         assert_eq!(
             host_local_mechanical_action(&tools, Some(true), true, true),
             Some(HostLocalAction::ProjectOnly)
@@ -1132,7 +1250,11 @@ mod tests {
         ];
         assert!(host_local_mechanical_action(&done, Some(true), true, true).is_none());
         // E6-style: debugger + promote golden → project only (no write_memory).
-        let e6 = vec!["launch".into(), "workspace_write".into(), "run_binary".into()];
+        let e6 = vec![
+            "launch".into(),
+            "workspace_write".into(),
+            "run_binary".into(),
+        ];
         assert_eq!(
             host_local_mechanical_action(&e6, Some(true), true, true),
             Some(HostLocalAction::ProjectOnly)
@@ -1140,7 +1262,11 @@ mod tests {
         // Without golden yet, do not host-rebuild without write_memory.
         assert!(host_local_mechanical_action(&e6, None, true, true).is_none());
         assert!(fix_loop_closed(
-            &["write_memory".into(), "workspace_write".into(), "project".into()],
+            &[
+                "write_memory".into(),
+                "workspace_write".into(),
+                "project".into()
+            ],
             Some(true)
         ));
         assert!(!fix_loop_closed(
@@ -1149,4 +1275,120 @@ mod tests {
         ));
     }
 
+    fn constraint(id: &str, kind: &str, author: &str, text: &str) -> Constraint {
+        Constraint {
+            id: format!("{kind}:{id}"),
+            key: id.into(),
+            kind: kind.into(),
+            text: text.into(),
+            author: author.into(),
+            active: true,
+        }
+    }
+
+    fn set(hash: &str, constraints: Vec<Constraint>) -> ConstraintSet {
+        ConstraintSet {
+            hash: hash.into(),
+            constraints,
+        }
+    }
+
+    #[test]
+    fn constraints_section_splits_contracts_and_intents_with_authors() {
+        assert_eq!(constraints_section(&ConstraintSet::default()), "");
+        let mut retired = constraint("old", "contract", "human", "Old rule");
+        retired.active = false;
+        let s = constraints_section(&set(
+            "h",
+            vec![
+                constraint("style", "intent", "agent", "Prefer early return"),
+                constraint(
+                    "public-api",
+                    "contract",
+                    "human",
+                    "Keep sum_array signature",
+                ),
+                retired,
+            ],
+        ));
+        let contracts = s.find("Contracts (hard rules").unwrap();
+        let intents = s.find("Intents (guidance").unwrap();
+        let api = s
+            .find("- [human contract] public-api: Keep sum_array signature")
+            .unwrap();
+        let style = s
+            .find("- [agent intent] style: Prefer early return")
+            .unwrap();
+        assert!(contracts < api && api < intents && intents < style, "{s}");
+        assert!(!s.contains("Old rule"));
+        assert!(!s.contains('\u{2026}') && !s.contains('\u{2014}'));
+
+        let only_intent =
+            constraints_section(&set("h", vec![constraint("a", "intent", "human", "x")]));
+        assert!(only_intent.contains("Intents") && !only_intent.contains("Contracts"));
+    }
+
+    #[test]
+    fn constraint_nudge_reports_added_changed_and_retired() {
+        let api = constraint("api", "contract", "human", "Keep API");
+        let style = constraint("style", "intent", "agent", "Early return");
+        let before = set("h1", vec![api.clone(), style.clone()]);
+        assert_eq!(
+            constraint_change_nudge(Some(&before), &before.clone()),
+            None
+        );
+
+        let guard = constraint("null-guard", "contract", "human", "Guard NULL before deref");
+        let mut api2 = api.clone();
+        api2.text = "Keep API and ABI".into();
+        let after = set("h2", vec![api2, guard]);
+        let nudge = constraint_change_nudge(Some(&before), &after).unwrap();
+        assert!(nudge.starts_with("[Human Review - Constraints changed]"));
+        let added = nudge.find("Added:\n- [human contract] null-guard").unwrap();
+        let changed = nudge
+            .find("Changed:\n- [human contract] api: Keep API and ABI")
+            .unwrap();
+        let retired = nudge
+            .find("Retired (no longer applies):\n- [agent intent] style")
+            .unwrap();
+        assert!(added < changed && changed < retired);
+        assert!(nudge.contains("Contracts (hard rules"));
+
+        assert_eq!(
+            constraint_change_nudge(None, &ConstraintSet::default()),
+            None
+        );
+        let late = constraint_change_nudge(None, &before).unwrap();
+        assert!(late.contains("Added:\n- [human contract] api"));
+        let same_rules_new_hash = set("h3", before.constraints.clone());
+        assert_eq!(
+            constraint_change_nudge(Some(&before), &same_rules_new_hash),
+            None
+        );
+    }
+
+    #[test]
+    fn review_feedback_messages_for_reject_and_approve() {
+        let (fb, d) = ReviewFeedback::parse(&serde_json::json!({
+            "decision": "reject", "revision": 3, "note": "Add NULL guard",
+            "hunk_ids": ["a1b2c3d4e5f6", "0f0f0f0f0f0f"], "constraint_id": "contract:null-guard"
+        }))
+        .unwrap();
+        assert_eq!(
+            review_feedback_message(&fb, d),
+            "[Human Review - Rejected rev 3]\nReason: Add NULL guard\n\
+             Hunks flagged: a1b2c3d4e5f6, 0f0f0f0f0f0f\n\
+             New constraint: contract:null-guard (now in the active constraint list).\n\
+             Revise the source to address this review, verify with run_binary, then call \
+             project to propose a new revision."
+        );
+        let (fb, d) = ReviewFeedback::parse(
+            &serde_json::json!({ "decision": "approve", "revision": 4, "note": " ship it " }),
+        )
+        .unwrap();
+        assert_eq!(
+            review_feedback_message(&fb, d),
+            "[Human Review - Approved rev 4] approved rev 4; stop editing. Note: ship it"
+        );
+    }
 }
