@@ -261,6 +261,14 @@ pub fn is_modal_open(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(Id::new(MODAL_OPEN_ID)).unwrap_or(false))
 }
 
+/// `true` only while a `TextEdit` (Go-to, Guard fields, search, Chat composer) holds focus.
+/// Unlike `Context::wants_keyboard_input`, a focused painted canvas (the Memory hex view)
+/// does not count, so chords keep working after clicking a byte.
+pub fn text_input_focused(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused())
+        .is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some())
+}
+
 /// Processes highest-priority modal shortcuts (`Ctrl+,` and `Esc` when modal is open).
 ///
 /// - `Ctrl+,` works even while a `TextEdit` has focus and is consumed via `consume_shortcut`

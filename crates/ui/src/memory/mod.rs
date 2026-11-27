@@ -183,6 +183,10 @@ pub struct MemoryViewState {
     /// Guard ids the rail asked to retire this frame.
     pub guard_removals: Vec<String>,
     pub op_filter: ledger::OpFilter,
+    /// A jump moved the cursor; the Go-to text follows it unless the field is being typed in.
+    pub goto_sync: bool,
+    /// Hex window of the last frame, reused while live maps are momentarily absent.
+    pub last_window: Option<(u64, u64, Option<MemoryRegionItem>)>,
 }
 
 impl Default for MemoryViewState {
@@ -220,6 +224,8 @@ impl Default for MemoryViewState {
             guard_requested: false,
             guard_removals: Vec::new(),
             op_filter: ledger::OpFilter::All,
+            goto_sync: false,
+            last_window: None,
         }
     }
 }
@@ -231,6 +237,7 @@ impl MemoryViewState {
         self.nav.visit(self.hex.cursor, addr);
         anchors::push_recent(&mut self.recent, addr);
         self.hex.jump(addr);
+        self.goto_sync = true;
     }
 
     pub fn history_back(&mut self) -> bool {
@@ -240,6 +247,7 @@ impl MemoryViewState {
         match self.nav.go_back(cur) {
             Some(a) => {
                 self.hex.jump(a);
+                self.goto_sync = true;
                 true
             }
             None => false,
@@ -253,6 +261,7 @@ impl MemoryViewState {
         match self.nav.go_forward(cur) {
             Some(a) => {
                 self.hex.jump(a);
+                self.goto_sync = true;
                 true
             }
             None => false,
@@ -313,6 +322,15 @@ impl MemoryViewState {
                 ir_node_id,
             } => {
                 self.deep_link_banner = Some(format!("From IR Graph: {label}"));
+                let process_like =
+                    ir_node_id.starts_with("process:") || ir_node_id.starts_with("thread:");
+                // A process / thread card's `start` prop is not an address.
+                if let Some(a) = process_like.then(|| process_focus_addr(model)).flatten() {
+                    self.selection = MemorySelection::None;
+                    self.goto_input = format_addr_compact(a);
+                    self.jump_to(a);
+                    return;
+                }
                 if let Some(a) = addr {
                     self.goto_input = format_addr_compact(a);
                     self.jump_to(a);
@@ -389,6 +407,30 @@ impl MemoryViewState {
     }
 }
 
+/// Where a process or thread node opens: `$rip`, else near the top of `[stack]`, else the
+/// first executable region.
+pub fn process_focus_addr(model: &MemoryModel) -> Option<u64> {
+    let rip = model
+        .live
+        .as_ref()
+        .and_then(|l| l.regs.as_ref())
+        .and_then(|r| r.regs.get("rip").copied());
+    rip.or_else(|| {
+        model
+            .regions
+            .iter()
+            .find(|r| r.group == "[stack]")
+            .map(|r| (r.end.saturating_sub(0x1000) & !0xfff).max(r.start))
+    })
+    .or_else(|| {
+        model
+            .regions
+            .iter()
+            .find(|r| r.perms.contains('x'))
+            .map(|r| r.start)
+    })
+}
+
 /// Processes Memory shortcuts (`T`, `[`, `]`, `Esc`, `Ctrl+G`, `Alt+Left/Right`, `W`, `R`)
 /// when the Memory tab is active. `Enter` (follow pointer) is handled by the focused canvas.
 /// Automatically suppressed when a modal is open, a text input has focus, or the narrow
@@ -436,7 +478,7 @@ pub fn handle_memory_shortcuts_gated(
         }
         return;
     }
-    if ctx.wants_keyboard_input() || gates.review_drawer_open {
+    if shortcuts::text_input_focused(ctx) || gates.review_drawer_open {
         return;
     }
     let letters = !gates.review_pane_hovered;
@@ -782,21 +824,30 @@ pub struct GateBannerText {
     pub warnings: Vec<String>,
 }
 
+/// `post` is a step pause after the call ran: it reads "STEP PAUSE - {tool} completed" and
+/// the diff shows what was written, so it never looks like a pending gate.
 pub fn gate_banner_text(
     tool: &str,
     summary: &str,
     detail: Option<&str>,
     preview: Option<&crate::transport::MemoryPreview>,
+    post: bool,
 ) -> GateBannerText {
+    let lead = if post {
+        format!("STEP PAUSE - {tool} completed")
+    } else {
+        format!("MUTATION GATE - {tool}")
+    };
     let Some(p) = preview else {
+        let rest = feed::strip_tool(tool, summary);
         return GateBannerText {
-            head: format!("MUTATION GATE - {tool} {summary}"),
+            head: format!("{lead} {rest}").trim_end().to_string(),
             diff: detail.map(str::to_string),
             warnings: Vec::new(),
         };
     };
     let mut head = format!(
-        "MUTATION GATE - {tool} {} @ {} ({} B)",
+        "{lead} {} @ {} ({} B)",
         p.target,
         format_addr_compact(p.addr),
         p.len
@@ -817,7 +868,8 @@ pub fn gate_banner_text(
         (None, Some(e)) => format!("unreadable ({e})"),
         (None, None) => "unknown".into(),
     };
-    let mut diff = format!("before {before} -> proposed {proposed}");
+    let verb = if post { "written" } else { "proposed" };
+    let mut diff = format!("before {before} -> {verb} {proposed}");
     if p.is_truncated() {
         diff.push_str(&format!(" (preview truncated; {} B total)", p.len));
     }
@@ -1003,9 +1055,11 @@ fn draw_lifecycle_banner(
             addr,
             preview,
             pause_id,
+            post,
             ..
         } => {
-            let text = gate_banner_text(tool, summary, detail.as_deref(), preview.as_deref());
+            let text =
+                gate_banner_text(tool, summary, detail.as_deref(), preview.as_deref(), *post);
             let sent =
                 pause_id.is_some() && crate::transport::gate_approval_sent_pause() == *pause_id;
             banner_block(ui, avail_w, t.amber, |ui| {
@@ -1034,10 +1088,16 @@ fn draw_lifecycle_banner(
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    let (label, color) = if sent {
-                        ("Approve sent", t.muted)
+                    let (label, color) = match (sent, *post) {
+                        (true, false) => ("Approve sent", t.muted),
+                        (false, false) => ("Approve (F10)", t.ink),
+                        (true, true) => ("Continue sent", t.muted),
+                        (false, true) => ("Continue (F10)", t.ink),
+                    };
+                    let hover = if *post {
+                        "The write already ran; continue to the next step"
                     } else {
-                        ("Approve (F10)", t.ink)
+                        "Run this one write and pause again (once per pause)"
                     };
                     let approve = egui::Button::new(RichText::new(label).size(10.5).color(color))
                         .fill(t.amber.gamma_multiply(0.18))
@@ -1045,7 +1105,7 @@ fn draw_lifecycle_banner(
                         .corner_radius(CornerRadius::same(4));
                     if ui
                         .add_enabled(!sent, approve)
-                        .on_hover_text("Run this one write and pause again (once per pause)")
+                        .on_hover_text(hover)
                         .clicked()
                     {
                         actions.push(MemoryAction::ApproveGate);
@@ -1594,10 +1654,21 @@ fn draw_value_drawer(
                         ui.set_clip_rect(ui.max_rect());
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
+                        // The tab strip stays pinned above the scrolled body.
+                        let mut scroll_h = inner_h;
+                        if horizontal_strip {
+                            let top = ui.cursor().min;
+                            view::draw_drawer_tabs(ui, t, state, col_rect, report);
+                            let bottom = ui.cursor().min.y;
+                            report.drawer_tabs_rect =
+                                Some(Rect::from_min_max(top, Pos2::new(top.x + inner_w, bottom)));
+                            scroll_h = (inner_h - (bottom - top.y)).max(24.0);
+                        }
+
                         ScrollArea::vertical()
                             .id_salt("memory_drawer_scroll")
                             .max_width(inner_w)
-                            .max_height(inner_h)
+                            .max_height(scroll_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 let cw = (inner_w - 6.0).max(110.0);
@@ -1607,7 +1678,6 @@ fn draw_value_drawer(
                                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
                                     if horizontal_strip {
-                                        view::draw_drawer_tabs(ui, t, state, col_rect, report);
                                         match state.drawer_tab {
                                             DrawerTab::Value => view::draw_value_section(
                                                 ui, t, model, state, lf, cw, col_rect, report,
@@ -1827,10 +1897,12 @@ fn draw_drawer_content(
                 summary,
                 detail,
                 preview,
+                post,
                 ..
             } = model.lifecycle()
             {
-                let text = gate_banner_text(&tool, &summary, detail.as_deref(), preview.as_deref());
+                let text =
+                    gate_banner_text(&tool, &summary, detail.as_deref(), preview.as_deref(), post);
                 line(ui, report, &text.head, t.amber, true);
                 if let Some(d) = text.diff.as_deref() {
                     line(ui, report, d, t.ink, true);
@@ -1840,7 +1912,12 @@ fn draw_drawer_content(
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    if drawer_action_btn(ui, t, "Approve (F10)", t.amber, col_rect, report) {
+                    let approve = if post {
+                        "Continue (F10)"
+                    } else {
+                        "Approve (F10)"
+                    };
+                    if drawer_action_btn(ui, t, approve, t.amber, col_rect, report) {
                         actions.push(MemoryAction::ApproveGate);
                     }
                     if drawer_action_btn(ui, t, "Stop", t.danger, col_rect, report) {
@@ -1863,10 +1940,15 @@ fn draw_drawer_content(
                 })
                 .unwrap_or_default();
             if at_cursor.is_empty() {
+                let uncaptured = state.hex.cursor.is_some_and(|c| lf.uncaptured(model, c));
                 line(
                     ui,
                     report,
-                    "Select a region, agent op, or guard to inspect provenance.",
+                    if uncaptured {
+                        view::UNCAPTURED_MSG
+                    } else {
+                        "Select a region, agent op, or guard to inspect provenance."
+                    },
                     t.muted,
                     false,
                 );
@@ -2073,6 +2155,7 @@ mod tests {
             addr: Some(0x401000),
             preview: Some(Box::new(gate_preview())),
             pause_id: Some(17),
+            post: false,
         });
 
         let mut running_model = base_model.clone();
@@ -2931,6 +3014,572 @@ mod tests {
             .all(|(p, _)| !p.contains("select")));
     }
 
+    // ---- Memory v1 UI fixes (live Win32 acceptance) -----------------------------------
+
+    fn model_frame(
+        ctx: &egui::Context,
+        (w, h): (f32, f32),
+        model: &MemoryModel,
+        feed: &LiveFeed,
+        state: &mut MemoryViewState,
+        events: Vec<egui::Event>,
+    ) -> MemoryLayoutReport {
+        let t = Tokens::default();
+        let mut report = MemoryLayoutReport::default();
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                shortcuts::set_modal_open(ctx, false);
+                handle_memory_shortcuts_gated(ctx, state, ShortcutGates::default());
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_deep))
+                    .show(ctx, |ui| {
+                        report = draw_memory_panel_live(ui, &t, model, state, 12.0, Some(feed)).1;
+                    });
+            },
+        );
+        report
+    }
+
+    #[test]
+    fn focused_hex_canvas_never_swallows_memory_chords() {
+        let (feed, _api) = stopped_feed();
+        let hex_id = Id::new("memory_hex_viewer");
+        let model = live_model(&feed);
+        let size = (1280.0, 800.0);
+        let focus_hex = |ctx: &egui::Context, state: &mut MemoryViewState, path: &str| {
+            let mut report = MemoryLayoutReport::default();
+            for _ in 0..2 {
+                report = model_frame(ctx, size, &model, &feed, state, vec![]);
+            }
+            if path == "click a byte" {
+                let canvas = report.canvas_rect.expect("canvas drawn");
+                let p = Pos2::new(canvas.left() + canvas.width() * 0.3, canvas.center().y);
+                let press = |pressed| egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                model_frame(
+                    ctx,
+                    size,
+                    &model,
+                    &feed,
+                    state,
+                    vec![egui::Event::PointerMoved(p), press(true)],
+                );
+                model_frame(ctx, size, &model, &feed, state, vec![press(false)]);
+                model_frame(ctx, size, &model, &feed, state, vec![]);
+            } else {
+                let ctrl_g = key(Key::G, egui::Modifiers::COMMAND);
+                model_frame(ctx, size, &model, &feed, state, vec![ctrl_g]);
+                model_frame(ctx, size, &model, &feed, state, vec![]);
+                state.goto_input = "0x401010".into();
+                let enter = key(Key::Enter, egui::Modifiers::NONE);
+                model_frame(ctx, size, &model, &feed, state, vec![enter]);
+                model_frame(ctx, size, &model, &feed, state, vec![]);
+            }
+            assert!(
+                ctx.memory(|m| m.has_focus(hex_id)),
+                "{path}: hex holds focus"
+            );
+            assert!(
+                !shortcuts::text_input_focused(ctx),
+                "{path}: no TextEdit focus"
+            );
+        };
+        for path in ["click a byte", "Ctrl+G then Enter"] {
+            let ctx = egui::Context::default();
+            let mut state = MemoryViewState::default();
+
+            focus_hex(&ctx, &mut state, path);
+            let mode = state.mode;
+            let t = key(Key::T, egui::Modifiers::NONE);
+            model_frame(&ctx, size, &model, &feed, &mut state, vec![t]);
+            assert_ne!(state.mode, mode, "{path}: T fires without Esc");
+            state.mode = mode;
+
+            focus_hex(&ctx, &mut state, path);
+            let width = state.row_width_pref;
+            let w = key(Key::W, egui::Modifiers::NONE);
+            model_frame(&ctx, size, &model, &feed, &mut state, vec![w]);
+            assert_ne!(state.row_width_pref, width, "{path}: W fires without Esc");
+
+            focus_hex(&ctx, &mut state, path);
+            let m = key(Key::M, egui::Modifiers::NONE);
+            model_frame(&ctx, size, &model, &feed, &mut state, vec![m]);
+            assert!(
+                state.guard_requested || state.guard.open,
+                "{path}: M fires without Esc"
+            );
+            state.guard.close();
+            state.guard_requested = false;
+
+            focus_hex(&ctx, &mut state, path);
+            let ctrl_g = key(Key::G, egui::Modifiers::COMMAND);
+            model_frame(&ctx, size, &model, &feed, &mut state, vec![ctrl_g]);
+            model_frame(&ctx, size, &model, &feed, &mut state, vec![]);
+            assert!(
+                ctx.memory(|mem| mem.has_focus(Id::new(GOTO_INPUT_ID))),
+                "{path}: Ctrl+G fires without Esc"
+            );
+            // While Go-to is typed into, letters stay text.
+            let mode = state.mode;
+            model_frame(&ctx, size, &model, &feed, &mut state, vec![t_key()]);
+            assert_eq!(state.mode, mode, "T while typing is text, not a chord");
+        }
+    }
+
+    fn t_key() -> egui::Event {
+        key(Key::T, egui::Modifiers::NONE)
+    }
+
+    #[test]
+    fn exited_target_says_not_captured_for_uncached_pages_only() {
+        let (feed, _api) = stopped_feed();
+        set_state(&feed, "exited");
+        let model = live_model(&feed);
+        let state = MemoryViewState::default();
+        let lf = view::live_frame(&model, &state, Some(&feed));
+        assert_eq!(lf.mode, view::FetchMode::Gone);
+        let uncached = 0x7f00_0000_0000;
+        assert!(lf.uncaptured(&model, uncached));
+        assert!(!lf.uncaptured(&model, 0x401010), "cached before exit");
+
+        set_state(&feed, "stopped");
+        let model = live_model(&feed);
+        let lf = view::live_frame(&model, &state, Some(&feed));
+        assert!(
+            !lf.uncaptured(&model, uncached),
+            "stopped pages load, not uncaptured"
+        );
+
+        // The exited panel renders the placeholder without layout regressions.
+        set_state(&feed, "exited");
+        let ctx = egui::Context::default();
+        let mut state = MemoryViewState::default();
+        state.jump_to(uncached);
+        state.drawer_tab = DrawerTab::Info;
+        for &w in &[1280.0, 506.0] {
+            let report = panel_frame(&ctx, w, &feed, &mut state, 12.0, vec![], Default::default());
+            assert_layout(&report, &format!("uncaptured w={w}"));
+        }
+        assert_eq!(view::UNCAPTURED_MSG, "Not captured before exit");
+    }
+
+    fn region(start: u64, end: u64, perms: &str, path: &str) -> MemoryRegionItem {
+        MemoryRegionItem {
+            id: feed::region_id(start, end),
+            start,
+            end,
+            size: end - start,
+            perms: perms.into(),
+            path: path.into(),
+            offset: 0,
+            group: if path.is_empty() {
+                "[anon]".into()
+            } else {
+                path.into()
+            },
+            jit_like: false,
+            rwx: false,
+            read_count: 0,
+            write_count: 0,
+            bp_count: 0,
+        }
+    }
+
+    #[test]
+    fn ir_process_inspect_focuses_rip_then_stack_then_first_executable() {
+        let (feed, _api) = stopped_feed();
+        let model = live_model(&feed);
+        let link = || MemoryDeepLink::Address {
+            addr: Some(0x6d2f_1a00),
+            label: "pid 40 hello".into(),
+            ir_node_id: "process:40".into(),
+        };
+        let mut state = MemoryViewState::default();
+        state.jump_to(0x404000);
+        state.selection = MemorySelection::Op("x".into());
+        state.queue_deep_link(link());
+        state.apply_pending_deep_link(&model);
+        assert_eq!(state.hex.cursor, Some(RIP), "$rip first");
+        assert_eq!(state.goto_input, format_addr_compact(RIP));
+        assert_eq!(state.selection, MemorySelection::None);
+
+        let mut no_regs = model.clone();
+        no_regs.live = None;
+        no_regs.regions = vec![
+            region(0x400000, 0x401000, "r--p", "/bin/hello"),
+            region(0x401000, 0x402000, "r-xp", "/bin/hello"),
+            region(0x7ffd_0000_0000, 0x7ffd_0002_1000, "rw-p", "[stack]"),
+        ];
+        state.queue_deep_link(link());
+        state.apply_pending_deep_link(&no_regs);
+        assert_eq!(state.hex.cursor, Some(0x7ffd_0002_0000), "[stack] top page");
+
+        no_regs.regions.pop();
+        state.queue_deep_link(MemoryDeepLink::Address {
+            addr: None,
+            label: "thread 40".into(),
+            ir_node_id: "thread:40".into(),
+        });
+        state.apply_pending_deep_link(&no_regs);
+        assert_eq!(state.hex.cursor, Some(0x401000), "first executable region");
+    }
+
+    #[test]
+    fn rail_labels_stay_single_line_with_ellipsis_at_1280_and_narrow_widths() {
+        let (feed, _api) = stopped_feed();
+        // IR regions carry the long `ld-linux-x86-64.so.2` group from the acceptance run.
+        let model = sample_live_model();
+        let mut any_elided = false;
+        let mut saw = (false, false, false);
+        for &(w, h) in &[
+            (1280.0, 800.0),
+            (1036.0, 720.0),
+            (802.0, 720.0),
+            (686.0, 720.0),
+        ] {
+            let ctx = egui::Context::default();
+            let mut state = MemoryViewState {
+                rail_open: true,
+                ..Default::default()
+            };
+            for g in &model.groups {
+                state.expanded_groups.insert(g.key.clone());
+            }
+            let mut report = MemoryLayoutReport::default();
+            for _ in 0..2 {
+                report = model_frame(&ctx, (w, h), &model, &feed, &mut state, vec![]);
+            }
+            if report.rail_rect.is_none() {
+                continue;
+            }
+            assert_layout(&report, &format!("rail w={w}"));
+            for rt in &report.rail_texts {
+                let label = format!("w={w} {} {:?}", rt.kind, rt.text);
+                assert_eq!(rt.rows, 1, "{label}: single line");
+                assert!(
+                    rt.painted.right() <= rt.band.right() + 0.5,
+                    "{label}: overflows band"
+                );
+                assert!(
+                    rt.painted.height() <= rt.band.height(),
+                    "{label}: taller than row"
+                );
+                let font = match rt.kind {
+                    "group" => egui::FontId::proportional(11.5),
+                    "segment" => egui::FontId::monospace(10.0),
+                    "op" => egui::FontId::monospace(10.5),
+                    _ => egui::FontId::proportional(11.0),
+                };
+                let full = ctx.fonts(|f| {
+                    f.layout_no_wrap(rt.text.clone(), font, egui::Color32::WHITE)
+                        .size()
+                        .x
+                });
+                if full > rt.band.width() + 1.0 {
+                    assert!(rt.elided, "{label}: clipped without an ellipsis");
+                }
+                any_elided |= rt.elided;
+                match rt.kind {
+                    "group" => saw.0 = true,
+                    "segment" => saw.1 = true,
+                    "op" => saw.2 = true,
+                    _ => {}
+                }
+            }
+            if w == 1280.0 {
+                let rail = report.rail_rect.unwrap();
+                assert!(
+                    (200.0..=260.0).contains(&rail.width()),
+                    "rail ~220 px: {rail:?}"
+                );
+                assert!(report
+                    .rail_texts
+                    .iter()
+                    .any(|r| r.kind == "group" && r.text.contains("ld-linux-x86-64.so.2")));
+            }
+        }
+        assert!(
+            saw.0 && saw.1 && saw.2,
+            "group, segment and op rows measured: {saw:?}"
+        );
+        assert!(any_elided, "a narrow rail elides at least one label");
+    }
+
+    #[test]
+    fn rail_scopes_ops_and_badges_to_the_selected_target_and_counts_regions() {
+        let (feed, _api) = stopped_feed();
+        let mut m = sample_live_model();
+        assert!(
+            m.ops
+                .iter()
+                .filter(|o| o.key.starts_with("ir:"))
+                .all(|o| o.target_pid.as_deref() == Some("40")),
+            "IR ops carry their process pid"
+        );
+        let mk = |key: &str, pid: Option<&str>| MemoryOpItem {
+            key: key.into(),
+            kind: MemoryOpKind::Write,
+            op_id: None,
+            tool: "write_memory".into(),
+            addr: Some(0x401010),
+            len: Some(4),
+            region_label: String::new(),
+            summary: "0x401010 +4 B".into(),
+            ir_node_id: None,
+            cited_in_rev: None,
+            prov: None,
+            target_pid: pid.map(str::to_string),
+        };
+        m.ops = vec![
+            mk("ir:old", Some("145")),
+            mk("ir:cur", Some("40")),
+            mk("rev:x", None),
+        ];
+        m.apply_live(LiveView::capture(&feed, None, None));
+        assert!(
+            !m.ops.iter().any(|o| o.key == "ir:old"),
+            "pid 145 op hidden"
+        );
+        assert!(m.ops.iter().any(|o| o.key == "ir:cur"));
+        assert!(m.ops.iter().any(|o| o.key == "rev:x"));
+        let r = m
+            .regions
+            .iter()
+            .find(|r| r.start <= 0x401010 && 0x401010 < r.end)
+            .expect("code region");
+        let writes = m
+            .ops
+            .iter()
+            .filter(|o| matches!(o.kind, MemoryOpKind::Write | MemoryOpKind::Gate))
+            .filter(|o| o.addr.is_some_and(|a| r.start <= a && a < r.end))
+            .count();
+        assert_eq!(
+            r.write_count, writes,
+            "W badge counts only this target's writes"
+        );
+
+        // Region count copy: live maps never say "IR cap"; running / exited keep the count.
+        for st in ["stopped", "running", "exited"] {
+            set_state(&feed, st);
+            let model = live_model(&feed);
+            assert!(model.live.as_ref().unwrap().maps_loaded);
+            assert_eq!(model.regions.len(), 8, "{st}");
+            assert!(model.maps_total >= model.regions.len(), "{st}");
+        }
+    }
+
+    #[test]
+    fn past_target_guards_are_flagged_and_never_jump() {
+        let (feed, _api) = stopped_feed();
+        let mut model = live_model(&feed);
+        let guard = |id: &str, target: &str| feed::MemoryGuardItem {
+            id: id.into(),
+            key: id.into(),
+            kind: "forbid_write".into(),
+            text: "keep the counter".into(),
+            author: "user".into(),
+            active: true,
+            memory: Some(ledger::GuardRange {
+                id: id.into(),
+                kind: "forbid_write".into(),
+                target_id: target.into(),
+                addr: 0x404000,
+                len: 8,
+                rule: "forbid_write".into(),
+            }),
+        };
+        model.guards = vec![guard("c-1", "pid:145"), guard("c-2", "pid:40")];
+        let current = model.live.as_ref().and_then(|l| l.target_id());
+        assert!(rail::guard_is_past_target(&model.guards[0], current));
+        assert!(!rail::guard_is_past_target(&model.guards[1], current));
+
+        let ctx = egui::Context::default();
+        let mut state = MemoryViewState {
+            rail_open: true,
+            ..Default::default()
+        };
+        let mut report = MemoryLayoutReport::default();
+        for _ in 0..2 {
+            report = model_frame(&ctx, (1280.0, 800.0), &model, &feed, &mut state, vec![]);
+        }
+        let kinds: Vec<&str> = report
+            .rail_texts
+            .iter()
+            .filter(|r| r.kind.starts_with("guard"))
+            .map(|r| r.kind)
+            .collect();
+        assert_eq!(kinds, vec!["guard_past", "guard"]);
+        let past = report
+            .rail_texts
+            .iter()
+            .find(|r| r.kind == "guard_past")
+            .unwrap();
+        let cur = report
+            .rail_texts
+            .iter()
+            .find(|r| r.kind == "guard")
+            .unwrap();
+        assert!(
+            past.band.width() < cur.band.width(),
+            "room reserved for the past-target chip"
+        );
+    }
+
+    #[test]
+    fn resume_and_peek_live_keep_the_viewport_and_drawer_tabs_stay_pinned() {
+        let (feed, _api) = stopped_feed();
+        let ctx = egui::Context::default();
+        let mut state = MemoryViewState::default();
+        let size = (1280.0, 800.0);
+        let model = live_model(&feed);
+        for _ in 0..2 {
+            model_frame(&ctx, size, &model, &feed, &mut state, vec![]);
+        }
+        state.jump_to(0x401000);
+        for _ in 0..2 {
+            model_frame(&ctx, size, &model, &feed, &mut state, vec![]);
+        }
+        let (cursor, top) = (state.hex.cursor, state.hex.top_addr);
+        assert_eq!(cursor, Some(0x401000));
+
+        set_state(&feed, "running");
+        for peek in [false, true] {
+            state.peek_live = peek;
+            let model = live_model(&feed);
+            for _ in 0..3 {
+                model_frame(&ctx, size, &model, &feed, &mut state, vec![]);
+            }
+            assert_eq!(
+                (state.hex.cursor, state.hex.top_addr),
+                (cursor, top),
+                "peek={peek}"
+            );
+        }
+        // Maps momentarily absent (refetch after resume): the window and scroll hold.
+        feed.with(|s| s.maps.clear());
+        let model = live_model(&feed);
+        assert!(model.live.as_ref().is_some_and(|l| !l.maps_loaded));
+        let mut gone = model.clone();
+        gone.regions.clear();
+        gone.groups.clear();
+        for _ in 0..3 {
+            model_frame(&ctx, size, &gone, &feed, &mut state, vec![]);
+        }
+        assert_eq!(
+            (state.hex.cursor, state.hex.top_addr),
+            (cursor, top),
+            "maps gone"
+        );
+        assert!(state.last_window.as_ref().is_some_and(|w| w.2.is_some()));
+
+        // Drawer tab strip sits above the scrolled body wherever the strip layout is used.
+        let mut pinned = 0;
+        for &w in &WIDTHS {
+            let ctx = egui::Context::default();
+            let mut state = MemoryViewState::default();
+            let mut report = MemoryLayoutReport::default();
+            for _ in 0..2 {
+                report = panel_frame(&ctx, w, &feed, &mut state, 12.0, vec![], Default::default());
+            }
+            if let (Some(tabs), Some(drawer)) = (report.drawer_tabs_rect, report.drawer_rect) {
+                pinned += 1;
+                assert!(
+                    tabs.top() <= drawer.top() + 12.0,
+                    "w={w}: tabs at drawer top"
+                );
+                assert!(
+                    tabs.height() > 0.0 && tabs.height() < 40.0,
+                    "w={w}: {tabs:?}"
+                );
+            }
+        }
+        assert!(pinned > 0, "some width uses the horizontal drawer strip");
+    }
+
+    #[test]
+    fn goto_text_follows_jumps_unless_typed_into() {
+        let (feed, _api) = stopped_feed();
+        let model = live_model(&feed);
+        let ctx = egui::Context::default();
+        let mut state = MemoryViewState::default();
+        let size = (1280.0, 800.0);
+        model_frame(&ctx, size, &model, &feed, &mut state, vec![]);
+        state.goto_input = "0x401010".into();
+        state.jump_to(0x404000);
+        model_frame(&ctx, size, &model, &feed, &mut state, vec![]);
+        assert_eq!(
+            state.goto_input,
+            format_addr_compact(0x404000),
+            "Inspect / chase jump"
+        );
+        state.jump_to(0x401000);
+        state.history_back();
+        model_frame(&ctx, size, &model, &feed, &mut state, vec![]);
+        assert_eq!(
+            state.goto_input,
+            format_addr_compact(0x404000),
+            "history jump"
+        );
+
+        let ctrl_g = key(Key::G, egui::Modifiers::COMMAND);
+        model_frame(&ctx, size, &model, &feed, &mut state, vec![ctrl_g]);
+        model_frame(&ctx, size, &model, &feed, &mut state, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(Id::new(GOTO_INPUT_ID))));
+        state.goto_input = "0x40".into();
+        state.jump_to(0x401000);
+        model_frame(&ctx, size, &model, &feed, &mut state, vec![]);
+        assert_eq!(state.goto_input, "0x40", "typing is never overwritten");
+    }
+
+    #[test]
+    fn post_boundary_pause_is_a_step_pause_not_a_gate() {
+        let raw = include_str!("../../fixtures/bottom_bar/paused_guard_write_memory.json");
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let mut run_snap: RunSnapshot = serde_json::from_value(parsed["run"].clone()).unwrap();
+        run_snap.pause.as_mut().unwrap().boundary = crate::transport::PauseBoundary::Post;
+        let run = RunControlStore {
+            view: HostRunView::Live(Box::new(run_snap)),
+            ..Default::default()
+        };
+        let model = MemoryModel::from_sources(
+            &IrFeedState::default(),
+            &BusState::default(),
+            &ReviewFeedState::default(),
+            &run,
+            &StatusSnapshot::default(),
+        );
+        assert!(matches!(
+            model.lifecycle(),
+            MemoryLifecycle::GatePending { post: true, .. }
+        ));
+        assert_eq!(model.lifecycle().badge_label(), "Paused - write_memory");
+        assert!(
+            view::gate_ghost(&model, None).is_none(),
+            "no ghost bytes after the write"
+        );
+        assert!(
+            !model.ops.iter().any(|o| o.kind == MemoryOpKind::Gate),
+            "no pending gate row"
+        );
+    }
+
     // ---- M1.6 overlays, gate, guards, links -------------------------------------------
 
     fn gated_frame(
@@ -2966,7 +3615,7 @@ mod tests {
     #[test]
     fn gate_banner_text_covers_normal_before_error_guard_hits_and_truncation() {
         let p = gate_preview();
-        let g = gate_banner_text("write_memory", "s", None, Some(&p));
+        let g = gate_banner_text("write_memory", "s", None, Some(&p), false);
         assert!(
             g.head.starts_with("MUTATION GATE - write_memory pid:40 @ "),
             "{}",
@@ -2989,7 +3638,7 @@ mod tests {
         e.truncated = Some(true);
         e.len = 4096;
         e.guard_hits = vec!["c-1 forbid_write 0x401000 +4".into()];
-        let g = gate_banner_text("write_memory", "s", None, Some(&e));
+        let g = gate_banner_text("write_memory", "s", None, Some(&e), false);
         let diff = g.diff.unwrap();
         assert!(
             diff.starts_with("before unreadable (EIO) -> proposed 2a 00 00 00"),
@@ -3004,9 +3653,46 @@ mod tests {
             vec!["Guard hit: c-1 forbid_write 0x401000 +4 (advisory)"]
         );
 
-        let legacy = gate_banner_text("write_memory", "0x401000 <- 2a", Some("d"), None);
+        let legacy = gate_banner_text("write_memory", "0x401000 <- 2a", Some("d"), None, false);
         assert_eq!(legacy.head, "MUTATION GATE - write_memory 0x401000 <- 2a");
         assert_eq!(legacy.diff.as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn post_step_pause_reads_completed_and_never_repeats_the_tool_name() {
+        let p = gate_preview();
+        let g = gate_banner_text("write_memory", "s", None, Some(&p), true);
+        assert!(
+            g.head
+                .starts_with("STEP PAUSE - write_memory completed pid:40 @ "),
+            "{}",
+            g.head
+        );
+        assert!(g.diff.unwrap().contains(" -> written 2a 00 00 00"));
+        let dup = "write_memory pid:40 0x401000 <- 2a (1 B)";
+        let pre = gate_banner_text("write_memory", dup, None, None, false);
+        assert_eq!(
+            pre.head,
+            "MUTATION GATE - write_memory pid:40 0x401000 <- 2a (1 B)"
+        );
+        let post = gate_banner_text("write_memory", dup, None, None, true);
+        assert_eq!(
+            post.head,
+            "STEP PAUSE - write_memory completed pid:40 0x401000 <- 2a (1 B)"
+        );
+        assert_eq!(
+            feed::tool_summary("write_memory", "write_memory 0x1 <- 2a"),
+            "write_memory 0x1 <- 2a"
+        );
+        assert_eq!(
+            feed::tool_summary("write_memory", "0x1 <- 2a"),
+            "write_memory 0x1 <- 2a"
+        );
+        assert_eq!(
+            feed::tool_summary("read", "read_memory x"),
+            "read read_memory x"
+        );
+        assert_eq!(feed::tool_summary("", "x"), "x");
     }
 
     #[test]

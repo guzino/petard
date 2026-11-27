@@ -201,6 +201,7 @@ mod tests {
             ir_node_id: None,
             cited_in_rev: Some(3),
             prov: Some(Arc::new(prov)),
+            target_pid: None,
         }
     }
 

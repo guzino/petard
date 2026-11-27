@@ -229,6 +229,37 @@ pub struct HexInput<'a> {
     pub provenance: Option<&'a mut dyn FnMut(u64) -> Option<String>>,
     /// A popover owns input (E11): no clicks, wheel, keys, or tooltips reach the canvas.
     pub input_blocked: bool,
+    /// Target exited or detached: cells never cached will not load, so they say so.
+    pub uncaptured: bool,
+}
+
+/// Which sides of a guarded cell get a bracket, so a guard span reads as one enclosed box.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuardEdges {
+    pub top: bool,
+    pub bottom: bool,
+    pub left: bool,
+    pub right: bool,
+}
+
+/// Edges of the guarded cell `addr` (column `col` of a `row_len`-cell row, `bpr` bytes per
+/// row): a side is open toward a guarded neighbour and closed at row ends and span ends.
+pub fn guard_edges(
+    guarded: impl Fn(u64) -> bool,
+    addr: u64,
+    col: usize,
+    row_len: usize,
+    bpr: u64,
+) -> GuardEdges {
+    if !guarded(addr) {
+        return GuardEdges::default();
+    }
+    GuardEdges {
+        top: addr < bpr || !guarded(addr - bpr),
+        bottom: !guarded(addr.saturating_add(bpr)),
+        left: col == 0 || !guarded(addr - 1),
+        right: col + 1 >= row_len || !guarded(addr + 1),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -685,6 +716,10 @@ fn paint(
                 }
             }
             let marks = input.overlays.map(|o| o.marks(a)).unwrap_or_default();
+            let edges = match input.overlays {
+                Some(o) if marks.guard => guard_edges(|x| o.marks(x).guard, a, i, len, vp.bpr),
+                _ => GuardEdges::default(),
+            };
             paint_mark_fill(&painter, t, cell_rect, &marks);
             if state.cursor == Some(a) {
                 let c = if focused {
@@ -710,6 +745,9 @@ fn paint(
                 ),
                 CellKind::Masked(b) => (format!("{b:02x}"), t.amber),
                 CellKind::Hole(_) => ("--".to_string(), t.muted.gamma_multiply(0.6)),
+                CellKind::Missing if input.uncaptured => {
+                    ("~~".to_string(), t.muted.gamma_multiply(0.25))
+                }
                 CellKind::Missing => {
                     out.any_missing = true;
                     ("..".to_string(), t.muted.gamma_multiply(0.35))
@@ -736,7 +774,7 @@ fn paint(
                 font.clone(),
                 color,
             );
-            paint_mark_lines(&painter, t, cell_rect, hx, geo.char_w, &marks);
+            paint_mark_lines(&painter, t, cell_rect, hx, geo.char_w, &marks, edges);
             if matches!(cell.kind, CellKind::Masked(_)) {
                 let uy = cell_rect.bottom() - 1.0;
                 painter.line_segment(
@@ -778,7 +816,8 @@ fn paint(
     };
     painter.rect_filled(thumb, CornerRadius::same(3), thumb_color);
 
-    if let Some((a, cell)) = hover_cell {
+    let menu_open = resp.context_menu_opened() || ui.ctx().is_context_menu_open();
+    if let Some((a, cell)) = hover_cell.filter(|_| !menu_open) {
         let prov = input.provenance.as_mut().and_then(|f| f(a));
         let tip = match cell.kind {
             CellKind::Masked(orig) => Some(format!(
@@ -788,6 +827,10 @@ fn paint(
             CellKind::Hole(reason) => {
                 Some(format!("{}: {}", format_addr_compact(a), reason.explain()))
             }
+            CellKind::Missing if input.uncaptured => Some(format!(
+                "{}: Not captured before exit",
+                format_addr_compact(a)
+            )),
             CellKind::Missing => Some(format!("{}: loading", format_addr_compact(a))),
             CellKind::Byte(_) if cell.stale => Some(format!(
                 "{}: from an older epoch; refreshing",
@@ -819,17 +862,21 @@ fn paint(
     }
 }
 
-/// Under-text fills: agent write (amber wash) and pending gate write (stronger amber).
+/// Under-text fills: agent write (amber wash), pending gate write (stronger amber), and a
+/// faint purple wash for guarded bytes.
 fn paint_mark_fill(painter: &egui::Painter, t: &Tokens, cell: Rect, m: &CellMarks) {
     if m.ghost.is_some() {
         painter.rect_filled(cell, CornerRadius::same(2), t.amber.gamma_multiply(0.22));
     } else if m.write {
         painter.rect_filled(cell, CornerRadius::same(2), t.amber.gamma_multiply(0.12));
+    } else if m.guard {
+        painter.rect_filled(cell, CornerRadius::ZERO, t.purple.gamma_multiply(0.08));
     }
 }
 
-/// Over-text marks: read (cyan underline), write (amber underline), guard (purple dashed
-/// top edge), ghost (dashed amber outline). Each kind stays legible when they overlap.
+/// Over-text marks: read (cyan underline), write (amber underline), guard (purple frame
+/// around the guarded span: dashed top / bottom, solid side brackets), ghost (dashed amber
+/// outline). Each kind stays legible when they overlap.
 fn paint_mark_lines(
     painter: &egui::Painter,
     t: &Tokens,
@@ -837,6 +884,7 @@ fn paint_mark_lines(
     hx: f32,
     char_w: f32,
     m: &CellMarks,
+    edges: GuardEdges,
 ) {
     let x1 = hx + 2.0 * char_w;
     if m.read {
@@ -854,13 +902,23 @@ fn paint_mark_lines(
         );
     }
     if m.guard {
-        let y = cell.top() + 0.5;
-        painter.extend(egui::Shape::dashed_line(
-            &[Pos2::new(cell.left(), y), Pos2::new(cell.right(), y)],
-            Stroke::new(1.0_f32, t.purple),
-            3.0,
-            2.0,
-        ));
+        let r = cell.shrink(0.5);
+        let stroke = Stroke::new(1.0_f32, t.purple);
+        for (on, y) in [(edges.top, r.top()), (edges.bottom, r.bottom())] {
+            if on {
+                painter.extend(egui::Shape::dashed_line(
+                    &[Pos2::new(r.left(), y), Pos2::new(r.right(), y)],
+                    stroke,
+                    3.0,
+                    2.0,
+                ));
+            }
+        }
+        for (on, x) in [(edges.left, r.left()), (edges.right, r.right())] {
+            if on {
+                painter.line_segment([Pos2::new(x, r.top()), Pos2::new(x, r.bottom())], stroke);
+            }
+        }
     }
     if m.ghost.is_some() {
         let r = cell.shrink(0.5);
@@ -959,6 +1017,34 @@ mod tests {
         assert!(g.hex_x(8) - g.hex_x(7) > 3.0 * 7.0, "mid-row gap");
         assert_eq!(g.width(), 83.0 * 7.0);
         assert!(g.ascii_x(15) + 7.0 <= g.width() + 0.01);
+    }
+
+    #[test]
+    fn guard_edges_enclose_the_span_and_open_toward_guarded_neighbours() {
+        let guarded = |a: u64| (0x4040c8..0x4040d0).contains(&a);
+        let first = guard_edges(guarded, 0x4040c8, 0, 8, 8);
+        assert_eq!(
+            first,
+            GuardEdges {
+                top: true,
+                bottom: true,
+                left: true,
+                right: false
+            }
+        );
+        let mid = guard_edges(guarded, 0x4040cb, 3, 8, 8);
+        assert!(mid.top && mid.bottom && !mid.left && !mid.right);
+        let last = guard_edges(guarded, 0x4040cf, 7, 8, 8);
+        assert!(last.right && !last.left);
+        assert_eq!(
+            guard_edges(guarded, 0x4040c0, 0, 8, 8),
+            GuardEdges::default()
+        );
+        // A two-row span has no interior line between its rows.
+        let tall = |a: u64| (0x4040c0..0x4040d0).contains(&a);
+        assert!(!guard_edges(tall, 0x4040c2, 2, 8, 8).bottom);
+        assert!(!guard_edges(tall, 0x4040ca, 2, 8, 8).top);
+        assert!(guard_edges(tall, 0x4040ca, 2, 8, 8).bottom);
     }
 
     #[test]

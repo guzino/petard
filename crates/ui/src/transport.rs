@@ -1307,7 +1307,7 @@ pub fn handle_shortcuts(
     if crate::shortcuts::is_modal_open(ctx) {
         return TransportUiEffect::None;
     }
-    let wants_kb = ctx.wants_keyboard_input();
+    let wants_kb = crate::shortcuts::text_input_focused(ctx);
     let has_overlay = bar.open_overlay.is_some();
     let inp = ctx.input(|i| TransportShortcutInput {
         wants_keyboard_input: wants_kb,
