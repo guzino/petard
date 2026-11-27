@@ -1,0 +1,355 @@
+{
+  "active_process_id": "process:40",
+  "edge_count": 17,
+  "edges": [
+    {
+      "flow": "data",
+      "from": "process:34",
+      "id": "contains:process:34->module:/usr/local/bin/hello",
+      "kind": "contains",
+      "to": "module:/usr/local/bin/hello"
+    },
+    {
+      "flow": "data",
+      "from": "process:36",
+      "id": "contains:process:36->module:/usr/local/bin/hello",
+      "kind": "contains",
+      "to": "module:/usr/local/bin/hello"
+    },
+    {
+      "flow": "memory",
+      "from": "process:40",
+      "id": "contains:process:40->memory_region:0x60e4e2a8e000-0x60e4e2a8f000",
+      "kind": "contains",
+      "to": "memory_region:0x60e4e2a8e000-0x60e4e2a8f000"
+    },
+    {
+      "flow": "memory",
+      "from": "process:40",
+      "id": "contains:process:40->memory_region:0x60e4e2a8f000-0x60e4e2a90000",
+      "kind": "contains",
+      "to": "memory_region:0x60e4e2a8f000-0x60e4e2a90000"
+    },
+    {
+      "flow": "memory",
+      "from": "process:40",
+      "id": "contains:process:40->memory_region:0x60e4e2a90000-0x60e4e2a91000",
+      "kind": "contains",
+      "to": "memory_region:0x60e4e2a90000-0x60e4e2a91000"
+    },
+    {
+      "flow": "memory",
+      "from": "process:40",
+      "id": "contains:process:40->memory_region:0x60e4e2a91000-0x60e4e2a93000",
+      "kind": "contains",
+      "to": "memory_region:0x60e4e2a91000-0x60e4e2a93000"
+    },
+    {
+      "flow": "memory",
+      "from": "process:40",
+      "id": "contains:process:40->memory_region:0x7a4a738f2000-0x7a4a738f3000",
+      "kind": "contains",
+      "to": "memory_region:0x7a4a738f2000-0x7a4a738f3000"
+    },
+    {
+      "flow": "memory",
+      "from": "process:40",
+      "id": "contains:process:40->memory_region:0x7a4a738f3000-0x7a4a73919000",
+      "kind": "contains",
+      "to": "memory_region:0x7a4a738f3000-0x7a4a73919000"
+    },
+    {
+      "flow": "memory",
+      "from": "process:40",
+      "id": "contains:process:40->memory_region:0x7a4a73919000-0x7a4a73923000",
+      "kind": "contains",
+      "to": "memory_region:0x7a4a73919000-0x7a4a73923000"
+    },
+    {
+      "flow": "memory",
+      "from": "process:40",
+      "id": "contains:process:40->memory_region:0x7a4a73923000-0x7a4a73927000",
+      "kind": "contains",
+      "to": "memory_region:0x7a4a73923000-0x7a4a73927000"
+    },
+    {
+      "flow": "memory",
+      "from": "process:40",
+      "id": "contains:process:40->memory_region:0x7ffd9e2ca000-0x7ffd9e2eb000",
+      "kind": "contains",
+      "to": "memory_region:0x7ffd9e2ca000-0x7ffd9e2eb000"
+    },
+    {
+      "flow": "memory",
+      "from": "process:40",
+      "id": "contains:process:40->memory_region:0x7ffd9e3ba000-0x7ffd9e3be000",
+      "kind": "contains",
+      "to": "memory_region:0x7ffd9e3ba000-0x7ffd9e3be000"
+    },
+    {
+      "flow": "memory",
+      "from": "process:40",
+      "id": "contains:process:40->memory_region:0x7ffd9e3be000-0x7ffd9e3c0000",
+      "kind": "contains",
+      "to": "memory_region:0x7ffd9e3be000-0x7ffd9e3c0000"
+    },
+    {
+      "flow": "data",
+      "from": "process:40",
+      "id": "contains:process:40->module:/usr/local/bin/hello",
+      "kind": "contains",
+      "to": "module:/usr/local/bin/hello"
+    },
+    {
+      "flow": "data",
+      "from": "process:40",
+      "id": "contains:process:40->thread:40",
+      "kind": "contains",
+      "to": "thread:40"
+    },
+    {
+      "flow": "memory",
+      "from": "address_range:0x7a4a7390cb70:32:read_memory",
+      "id": "maps_to:address_range:0x7a4a7390cb70:32:read_memory->process:40",
+      "kind": "maps_to",
+      "to": "process:40"
+    },
+    {
+      "flow": "memory",
+      "from": "breakpoint:0x7a4a7390cb70",
+      "id": "maps_to:breakpoint:0x7a4a7390cb70->process:40",
+      "kind": "maps_to",
+      "to": "process:40"
+    }
+  ],
+  "node_count": 18,
+  "nodes": [
+    {
+      "class": "logic",
+      "id": "address_range:0x7a4a7390cb70:32:read_memory",
+      "kind": "address_range",
+      "label": "read_memory@0x7a4a7390cb70+32",
+      "props": {
+        "addr": 134460185037680,
+        "addr_hex": "0x7a4a7390cb70",
+        "len": 32,
+        "op": "read_memory"
+      }
+    },
+    {
+      "class": "logic",
+      "id": "breakpoint:0x7a4a7390cb70",
+      "kind": "breakpoint",
+      "label": "bp@software@0x7a4a7390cb70",
+      "props": {
+        "addr": 134460185037680,
+        "addr_hex": "0x7a4a7390cb70",
+        "enabled": true,
+        "hit_count": 0,
+        "kind": "software",
+        "runtime_id": 1
+      }
+    },
+    {
+      "class": "memory",
+      "id": "memory_region:0x60e4e2a8e000-0x60e4e2a8f000",
+      "kind": "memory_region",
+      "label": "/usr/local/bin/hello@0x60e4e2a8e000",
+      "props": {
+        "end": 106536171532288,
+        "path": "/usr/local/bin/hello",
+        "perms": "r--p",
+        "start": 106536171528192
+      }
+    },
+    {
+      "class": "memory",
+      "id": "memory_region:0x60e4e2a8f000-0x60e4e2a90000",
+      "kind": "memory_region",
+      "label": "/usr/local/bin/hello@0x60e4e2a8f000",
+      "props": {
+        "end": 106536171536384,
+        "path": "/usr/local/bin/hello",
+        "perms": "r-xp",
+        "start": 106536171532288
+      }
+    },
+    {
+      "class": "memory",
+      "id": "memory_region:0x60e4e2a90000-0x60e4e2a91000",
+      "kind": "memory_region",
+      "label": "/usr/local/bin/hello@0x60e4e2a90000",
+      "props": {
+        "end": 106536171540480,
+        "path": "/usr/local/bin/hello",
+        "perms": "r--p",
+        "start": 106536171536384
+      }
+    },
+    {
+      "class": "memory",
+      "id": "memory_region:0x60e4e2a91000-0x60e4e2a93000",
+      "kind": "memory_region",
+      "label": "/usr/local/bin/hello@0x60e4e2a91000",
+      "props": {
+        "end": 106536171548672,
+        "path": "/usr/local/bin/hello",
+        "perms": "rw-p",
+        "start": 106536171540480
+      }
+    },
+    {
+      "class": "memory",
+      "id": "memory_region:0x7a4a738f2000-0x7a4a738f3000",
+      "kind": "memory_region",
+      "label": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2@0x7a4a738f2000",
+      "props": {
+        "end": 134460184932352,
+        "path": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        "perms": "r--p",
+        "start": 134460184928256
+      }
+    },
+    {
+      "class": "memory",
+      "id": "memory_region:0x7a4a738f3000-0x7a4a73919000",
+      "kind": "memory_region",
+      "label": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2@0x7a4a738f3000",
+      "props": {
+        "end": 134460185088000,
+        "path": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        "perms": "r-xp",
+        "start": 134460184932352
+      }
+    },
+    {
+      "class": "memory",
+      "id": "memory_region:0x7a4a73919000-0x7a4a73923000",
+      "kind": "memory_region",
+      "label": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2@0x7a4a73919000",
+      "props": {
+        "end": 134460185128960,
+        "path": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        "perms": "r--p",
+        "start": 134460185088000
+      }
+    },
+    {
+      "class": "memory",
+      "id": "memory_region:0x7a4a73923000-0x7a4a73927000",
+      "kind": "memory_region",
+      "label": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2@0x7a4a73923000",
+      "props": {
+        "end": 134460185145344,
+        "path": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        "perms": "rw-p",
+        "start": 134460185128960
+      }
+    },
+    {
+      "class": "memory",
+      "id": "memory_region:0x7ffd9e2ca000-0x7ffd9e2eb000",
+      "kind": "memory_region",
+      "label": "[stack]@0x7ffd9e2ca000",
+      "props": {
+        "end": 140727257313280,
+        "path": "[stack]",
+        "perms": "rw-p",
+        "start": 140727257178112
+      }
+    },
+    {
+      "class": "memory",
+      "id": "memory_region:0x7ffd9e3ba000-0x7ffd9e3be000",
+      "kind": "memory_region",
+      "label": "[vvar]@0x7ffd9e3ba000",
+      "props": {
+        "end": 140727258177536,
+        "path": "[vvar]",
+        "perms": "r--p",
+        "start": 140727258161152
+      }
+    },
+    {
+      "class": "memory",
+      "id": "memory_region:0x7ffd9e3be000-0x7ffd9e3c0000",
+      "kind": "memory_region",
+      "label": "[vdso]@0x7ffd9e3be000",
+      "props": {
+        "end": 140727258185728,
+        "path": "[vdso]",
+        "perms": "r-xp",
+        "start": 140727258177536
+      }
+    },
+    {
+      "class": "logic",
+      "id": "module:/usr/local/bin/hello",
+      "kind": "module",
+      "label": "/usr/local/bin/hello",
+      "props": {
+        "path": "/usr/local/bin/hello"
+      }
+    },
+    {
+      "class": "logic",
+      "id": "process:34",
+      "kind": "process",
+      "label": "process:34",
+      "props": {
+        "args": [],
+        "binary": "/usr/local/bin/hello",
+        "live": false,
+        "pid": 34,
+        "state": "reset"
+      }
+    },
+    {
+      "class": "logic",
+      "id": "process:36",
+      "kind": "process",
+      "label": "process:36",
+      "props": {
+        "args": [],
+        "binary": "/usr/local/bin/hello",
+        "live": false,
+        "pid": 36,
+        "state": "reset"
+      }
+    },
+    {
+      "class": "logic",
+      "id": "process:40",
+      "kind": "process",
+      "label": "process:40",
+      "props": {
+        "args": [],
+        "binary": "/usr/local/bin/hello",
+        "ir_map_limit": 64,
+        "ir_map_regions": 11,
+        "live": true,
+        "maps_total": 11,
+        "pid": 40,
+        "state": "stopped"
+      }
+    },
+    {
+      "class": "logic",
+      "id": "thread:40",
+      "kind": "thread",
+      "label": "thread:40",
+      "props": {
+        "process_id": "process:40",
+        "state": "t",
+        "tid": 40
+      }
+    }
+  ],
+  "phase": 4,
+  "sandbox_backend": "docker",
+  "source": "live",
+  "truncated": false,
+  "type": "ir_graph",
+  "updated_at_unix_ms": 1795773564276,
+  "version": 34
+}
