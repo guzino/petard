@@ -166,6 +166,39 @@ impl EventBus {
         }
     }
 
+    /// Copy of the recent ring (oldest first), for projection evidence chips.
+    pub fn recent_events(&self) -> Vec<Value> {
+        let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent.iter().cloned().collect()
+    }
+
+    pub fn emit_projection_updated(&self, revision: u32, status: &str, etag: &str, stats: Value) {
+        self.push_and_broadcast(json!({
+            "type": "projection_updated",
+            "revision": revision,
+            "status": status,
+            "etag": etag,
+            "stats": stats,
+        }));
+    }
+
+    pub fn emit_review_decided(&self, revision: u32, decision: &str, note: Option<&str>) {
+        self.push_and_broadcast(json!({
+            "type": "review_decided",
+            "revision": revision,
+            "decision": decision,
+            "note": note,
+        }));
+    }
+
+    pub fn emit_constraint_changed(&self, count: usize, hash: &str) {
+        self.push_and_broadcast(json!({
+            "type": "constraint_changed",
+            "count": count,
+            "hash": hash,
+        }));
+    }
+
     /// Artifact links for project / IR tools.
     pub fn links_for_tool(tool: &str, value: &Value) -> Vec<Value> {
         match tool {
@@ -237,8 +270,9 @@ pub fn now_ms() -> u64 {
 /// Pressed / released language for the operations board.
 pub fn press_on_start(tool: &str) -> Option<&'static str> {
     match tool {
-        "set_breakpoint" | "stop" | "attach" | "launch" | "write_memory" | "step"
-        | "step_over" => Some("pressed"),
+        "set_breakpoint" | "stop" | "attach" | "launch" | "write_memory" | "step" | "step_over" => {
+            Some("pressed")
+        }
         "remove_breakpoint" | "continue" | "detach" | "reset" => Some("released"),
         _ => None,
     }
@@ -270,7 +304,9 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
         "set_breakpoint" => format!(
             "addr=0x{:x} kind={}",
             args.get("addr").and_then(|v| v.as_u64()).unwrap_or(0),
-            args.get("kind").and_then(|v| v.as_str()).unwrap_or("software")
+            args.get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("software")
         ),
         "remove_breakpoint" => format!(
             "id={}",
@@ -280,10 +316,7 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
             "addr=0x{:x}",
             args.get("addr").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
-        "evaluate" => truncate(
-            args.get("expr").and_then(|v| v.as_str()).unwrap_or(""),
-            48,
-        ),
+        "evaluate" => truncate(args.get("expr").and_then(|v| v.as_str()).unwrap_or(""), 48),
         "apply_constraint" | "record_test" | "record_trace" => truncate(
             args.get("key")
                 .or_else(|| args.get("text"))
@@ -355,10 +388,18 @@ mod tests {
         while let Ok(line) = rx.try_recv() {
             let v: Value = serde_json::from_str(&line).unwrap();
             if v.get("type").and_then(|t| t.as_str()) == Some("press_timeline") {
-                timeline_tools.push(v.get("tool").and_then(|t| t.as_str()).unwrap_or("").to_string());
+                timeline_tools.push(
+                    v.get("tool")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                );
             }
         }
-        assert_eq!(timeline_tools, vec!["launch".to_string(), "reset".to_string()]);
+        assert_eq!(
+            timeline_tools,
+            vec!["launch".to_string(), "reset".to_string()]
+        );
 
         let snap = bus.recent_snapshot();
         let events = snap.get("events").and_then(|e| e.as_array()).unwrap();
@@ -367,8 +408,37 @@ mod tests {
             .filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("press_timeline"))
             .collect();
         assert_eq!(ticks.len(), 2);
-        assert_eq!(ticks[0].get("press").and_then(|p| p.as_str()), Some("pressed"));
-        assert_eq!(ticks[1].get("press").and_then(|p| p.as_str()), Some("released"));
+        assert_eq!(
+            ticks[0].get("press").and_then(|p| p.as_str()),
+            Some("pressed")
+        );
+        assert_eq!(
+            ticks[1].get("press").and_then(|p| p.as_str()),
+            Some("released")
+        );
+    }
+
+    #[test]
+    fn review_events_match_contract_shapes() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        bus.emit_projection_updated(3, "proposed", "3:proposed:abc", json!({ "files": 1 }));
+        bus.emit_review_decided(3, "reject", Some("add guard"));
+        bus.emit_constraint_changed(2, "beef");
+
+        let lines: Vec<Value> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|l| serde_json::from_str(&l).unwrap())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                json!({ "type": "projection_updated", "revision": 3, "status": "proposed",
+                        "etag": "3:proposed:abc", "stats": { "files": 1 } }),
+                json!({ "type": "review_decided", "revision": 3, "decision": "reject", "note": "add guard" }),
+                json!({ "type": "constraint_changed", "count": 2, "hash": "beef" }),
+            ]
+        );
+        assert_eq!(bus.recent_events().len(), 3);
     }
 
     #[test]

@@ -4,12 +4,17 @@
 //! Live agent surface: IDE shell + board + review artifacts + WebSocket feed.
 
 use crate::events::EventBus;
+use crate::ir::ConstraintSource;
 use crate::mcp::AppState;
+use crate::review::{self, DiffScope, ReviewError, ViewQuery};
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
@@ -19,6 +24,7 @@ use tokio_tungstenite::tungstenite::Message;
 const SHELL_HTML: &str = include_str!("../static/shell.html");
 const BOARD_HTML: &str = include_str!("../static/board.html");
 const DIFF_PEEK_LINES: usize = 48;
+const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn host_base() -> String {
     std::env::var("PETARD_HOST_URL")
@@ -211,10 +217,7 @@ async fn handle_conn(
             .and_then(|v| v.as_str())
             .unwrap_or("-")
             .to_string();
-        let ok = payload
-            .get("ok")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
         let error = payload
             .get("error")
             .and_then(|v| v.as_str())
@@ -265,6 +268,19 @@ async fn handle_conn(
         .await?;
         return Ok(());
     }
+    if is_review_api(path) {
+        let if_none_match = header_value(&req, "if-none-match");
+        let reply = review_api(
+            method_of(&req),
+            path,
+            query,
+            &body_of(&raw),
+            if_none_match,
+            &state,
+        )
+        .await;
+        return write_http(&mut stream, reply.status, reply.content_type, &reply.body).await;
+    }
     if let Some(rel) = path.strip_prefix("/review/") {
         return serve_review_file(&mut stream, &review, rel).await;
     }
@@ -272,12 +288,570 @@ async fn handle_conn(
     Ok(())
 }
 
+fn is_review_api(path: &str) -> bool {
+    ["/api/review", "/api/constraints", "/api/snapshots"]
+        .iter()
+        .any(|p| {
+            path == *p
+                || path
+                    .strip_prefix(p)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+}
+
+fn header_value(req: &str, name: &str) -> Option<String> {
+    req.lines()
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_string())
+        })
+}
+
+struct Reply {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(status: u16, v: &Value) -> Self {
+        Self {
+            status,
+            content_type: "application/json; charset=utf-8",
+            body: v.to_string().into_bytes(),
+        }
+    }
+
+    fn ok(v: Value) -> Self {
+        Self::json(200, &v)
+    }
+
+    fn error(e: ReviewError) -> Self {
+        Self::json(e.status, &e.body)
+    }
+
+    fn bad(message: impl Into<String>) -> Self {
+        Self::error(ReviewError::bad_request(message))
+    }
+
+    fn not_found(reason: &str, message: impl Into<String>) -> Self {
+        Self::json(404, &json!({ "reason": reason, "error": message.into() }))
+    }
+}
+
+type Routed = std::result::Result<Reply, Reply>;
+
+/// Review work touches the filesystem and git, so it runs off the async runtime.
+async fn with_app<T, F>(state: &Arc<Mutex<AppState>>, f: F) -> std::result::Result<T, Reply>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut AppState) -> T + Send + 'static,
+{
+    let state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || f(&mut state.blocking_lock()))
+        .await
+        .map_err(|e| {
+            Reply::json(
+                500,
+                &json!({ "reason": "internal", "error": e.to_string() }),
+            )
+        })
+}
+
+fn parse_body<T: DeserializeOwned>(body: &[u8]) -> std::result::Result<T, Reply> {
+    let src: &[u8] = if body.iter().all(u8::is_ascii_whitespace) {
+        b"{}"
+    } else {
+        body
+    };
+    serde_json::from_slice(src).map_err(|e| Reply::bad(format!("invalid JSON body: {e}")))
+}
+
+fn query_u32(
+    params: &std::collections::BTreeMap<String, String>,
+    key: &str,
+) -> std::result::Result<Option<u32>, Reply> {
+    match params.get(key).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) => s
+            .parse()
+            .map(Some)
+            .map_err(|_| Reply::bad(format!("{key} must be a non-negative integer"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionReq {
+    project_id: String,
+    root: String,
+    git_head: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TouchReq {
+    path: String,
+    op_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApproveReq {
+    revision: u32,
+    note: Option<String>,
+    #[serde(default)]
+    create_snapshot: bool,
+}
+
+#[derive(Deserialize)]
+struct RejectReq {
+    revision: u32,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    hunk_ids: Vec<String>,
+    constraint: Option<ConstraintReq>,
+}
+
+#[derive(Deserialize)]
+struct ExportReq {
+    revision: u32,
+    #[serde(default = "default_export_mode")]
+    mode: String,
+}
+
+fn default_export_mode() -> String {
+    "patch".into()
+}
+
+#[derive(Deserialize)]
+struct ConstraintReq {
+    key: Option<String>,
+    kind: Option<String>,
+    #[serde(default)]
+    text: String,
+    target: Option<String>,
+    expression: Option<String>,
+}
+
+impl ConstraintReq {
+    /// `(key, kind)` after validation, so a bad constraint never half-applies a rejection.
+    fn validated(&self) -> std::result::Result<(String, String), Reply> {
+        let text = self.text.trim();
+        if text.is_empty() {
+            return Err(Reply::bad("constraint text required"));
+        }
+        let kind = self
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .unwrap_or("contract");
+        if kind != "contract" && kind != "intent" {
+            return Err(Reply::bad("constraint kind must be contract or intent"));
+        }
+        let key = self
+            .key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| review::constraint_key_for(text));
+        Ok((key, kind.to_string()))
+    }
+
+    fn apply(&self, app: &mut AppState) -> std::result::Result<String, Reply> {
+        let (key, kind) = self.validated()?;
+        let (id, _) = app
+            .session
+            .ir
+            .apply_constraint(
+                &key,
+                &kind,
+                self.text.trim(),
+                self.target.as_deref(),
+                self.expression.as_deref(),
+                ConstraintSource::Human,
+            )
+            .map_err(Reply::bad)?;
+        Ok(id)
+    }
+}
+
+fn constraints_body(app: &AppState) -> Value {
+    let items = review::constraint_items(&app.session.ir);
+    json!({ "hash": review::constraints_hash(&items), "constraints": items })
+}
+
+/// Singular `/api/review*`, `/api/constraints*`, `/api/snapshots*`. Approve, reject, export,
+/// constraint retirement, and workspace restore exist only here, never as MCP tools.
+async fn review_api(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    if_none_match: Option<String>,
+    state: &Arc<Mutex<AppState>>,
+) -> Reply {
+    let params = parse_query(query);
+    let routed = match (method, path) {
+        ("GET", "/api/review") => get_view(&params, if_none_match, state).await,
+        ("GET", "/api/review/context") => get_context(&params, state).await,
+        ("GET", "/api/review/patch") => get_patch(&params, state).await,
+        ("POST", "/api/review/session") => post_session(body, state).await,
+        ("POST", "/api/review/touch") => post_touch(body, state).await,
+        ("POST", "/api/review/approve") => post_approve(body, state).await,
+        ("POST", "/api/review/reject") => post_reject(body, state).await,
+        ("POST", "/api/review/export") => post_export(body, state).await,
+        ("GET", "/api/constraints") => {
+            with_app(state, |app| Reply::ok(constraints_body(app))).await
+        }
+        ("POST", "/api/constraints") => post_constraint(body, state).await,
+        ("DELETE", p) if p.starts_with("/api/constraints/") => {
+            retire_constraint(percent_decode(&p["/api/constraints/".len()..]), state).await
+        }
+        ("GET", "/api/snapshots") => {
+            with_app(state, |app| match app.snapshots.list() {
+                Ok(v) => Reply::ok(v),
+                Err(e) => Reply::error(e.into()),
+            })
+            .await
+        }
+        ("POST", "/api/snapshots") => post_snapshot(body, state).await,
+        ("POST", p) if p.starts_with("/api/snapshots/") && p.ends_with("/restore") => {
+            let id = &p["/api/snapshots/".len()..p.len() - "/restore".len()];
+            restore_snapshot(percent_decode(id), state).await
+        }
+        _ => Err(Reply::not_found(
+            "no_route",
+            format!("no route for {method} {path}"),
+        )),
+    };
+    routed.unwrap_or_else(|r| r)
+}
+
+async fn get_view(
+    params: &std::collections::BTreeMap<String, String>,
+    if_none_match: Option<String>,
+    state: &Arc<Mutex<AppState>>,
+) -> Routed {
+    let scope = params.get("scope").map(String::as_str).unwrap_or("");
+    let scope = DiffScope::parse(scope)
+        .ok_or_else(|| Reply::bad("scope must be cumulative, delta, or since_rev"))?;
+    let q = ViewQuery {
+        scope,
+        rev: query_u32(params, "rev")?,
+        base: query_u32(params, "base")?,
+    };
+    let seen = params
+        .get("etag")
+        .cloned()
+        .or(if_none_match)
+        .map(|s| s.trim().trim_matches('"').to_string());
+    let view = with_app(state, move |app| {
+        let snapshots = app.snapshots.list_meta().unwrap_or_default();
+        let AppState {
+            session, review, ..
+        } = app;
+        review.view(&session.ir, snapshots, q)
+    })
+    .await?
+    .map_err(Reply::error)?;
+    if seen.as_deref() == Some(view.etag.as_str()) {
+        return Ok(Reply {
+            status: 304,
+            content_type: "application/json; charset=utf-8",
+            body: Vec::new(),
+        });
+    }
+    serde_json::to_value(&view)
+        .map(Reply::ok)
+        .map_err(|e| Reply::error(e.into()))
+}
+
+async fn get_context(
+    params: &std::collections::BTreeMap<String, String>,
+    state: &Arc<Mutex<AppState>>,
+) -> Routed {
+    let path = params.get("path").cloned().unwrap_or_default();
+    let start = query_u32(params, "start")?.ok_or_else(|| Reply::bad("start required"))?;
+    let end = query_u32(params, "end")?.ok_or_else(|| Reply::bad("end required"))?;
+    let rev = query_u32(params, "rev")?;
+    let lines = with_app(state, move |app| app.review.context(&path, start, end, rev))
+        .await?
+        .map_err(Reply::error)?;
+    Ok(Reply::ok(json!({ "lines": lines })))
+}
+
+async fn get_patch(
+    params: &std::collections::BTreeMap<String, String>,
+    state: &Arc<Mutex<AppState>>,
+) -> Routed {
+    let scope = params.get("scope").map(String::as_str).unwrap_or("");
+    let scope =
+        DiffScope::parse(scope).ok_or_else(|| Reply::bad("scope must be cumulative or delta"))?;
+    let rev = query_u32(params, "rev")?;
+    let patch = with_app(state, move |app| app.review.patch(scope, rev))
+        .await?
+        .map_err(Reply::error)?;
+    Ok(Reply {
+        status: 200,
+        content_type: "text/plain; charset=utf-8",
+        body: patch.into_bytes(),
+    })
+}
+
+async fn post_session(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+    let req: SessionReq = parse_body(body)?;
+    with_app(state, move |app| {
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        let out = review
+            .register_session(
+                &req.project_id,
+                Path::new(&req.root),
+                req.git_head.as_deref(),
+                &session.ir,
+            )
+            .map_err(Reply::error)?;
+        app.emit_projection();
+        Ok(Reply::ok(out))
+    })
+    .await?
+}
+
+async fn post_touch(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+    let req: TouchReq = parse_body(body)?;
+    let (out, generation) = with_app(state, move |app| {
+        app.review.touch(&req.path, req.op_id.as_deref())
+    })
+    .await?
+    .map_err(Reply::error)?;
+    schedule_live_refresh(Arc::clone(state), generation);
+    Ok(Reply::ok(out))
+}
+
+/// Debounced live diff: only the last touch in a burst rescans and broadcasts.
+fn schedule_live_refresh(state: Arc<Mutex<AppState>>, generation: u64) {
+    tokio::spawn(async move {
+        tokio::time::sleep(review::TOUCH_DEBOUNCE).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut app = state.blocking_lock();
+            if app.review.touch_generation() != generation {
+                return;
+            }
+            match app.review.refresh_live(true) {
+                Ok(()) => app.emit_projection(),
+                Err(e) => tracing::warn!("live review refresh failed: {:?}", e.body),
+            }
+        })
+        .await;
+    });
+}
+
+async fn post_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+    let req: ApproveReq = parse_body(body)?;
+    let revision = req.revision;
+    let (feedback, snapshot) = with_app(state, move |app| {
+        let feedback = app
+            .review
+            .approve(req.revision, req.note.as_deref())
+            .map_err(Reply::error)?;
+        let snapshot = req.create_snapshot.then(|| {
+            let note = format!("approved rev {}", req.revision);
+            let AppState {
+                session, snapshots, ..
+            } = &mut *app;
+            snapshots
+                .create(&mut session.ir, None, &note, Some(req.revision))
+                .unwrap_or_else(|e| json!({ "error": format!("{e:#}") }))
+        });
+        app.events
+            .emit_review_decided(req.revision, "approve", feedback["note"].as_str());
+        app.emit_projection();
+        Ok::<_, Reply>((feedback, snapshot))
+    })
+    .await??;
+    let host_feedback = forward_feedback(&host_base(), &feedback).await;
+    Ok(Reply::ok(json!({
+        "ok": true,
+        "revision": revision,
+        "status": "approved",
+        "feedback": feedback,
+        "host_feedback": host_feedback,
+        "snapshot": snapshot,
+    })))
+}
+
+async fn post_reject(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+    let req: RejectReq = parse_body(body)?;
+    if let Some(c) = &req.constraint {
+        c.validated()?;
+    }
+    let revision = req.revision;
+    let feedback = with_app(state, move |app| {
+        let mut feedback = app
+            .review
+            .reject(req.revision, &req.reason, &req.hunk_ids, None)
+            .map_err(Reply::error)?;
+        if let Some(c) = &req.constraint {
+            feedback["constraint_id"] = json!(c.apply(app)?);
+            app.emit_constraints();
+        }
+        app.events
+            .emit_review_decided(req.revision, "reject", feedback["note"].as_str());
+        app.emit_projection();
+        Ok::<_, Reply>(feedback)
+    })
+    .await??;
+    let host_feedback = forward_feedback(&host_base(), &feedback).await;
+    Ok(Reply::ok(json!({
+        "ok": true,
+        "revision": revision,
+        "status": "needs_revision",
+        "feedback": feedback,
+        "host_feedback": host_feedback,
+    })))
+}
+
+async fn post_export(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+    let req: ExportReq = parse_body(body)?;
+    with_app(state, move |app| {
+        let constraints = review::constraint_items(&app.session.ir);
+        let out = app
+            .review
+            .export(req.revision, &req.mode, &constraints)
+            .map_err(Reply::error)?;
+        app.emit_projection();
+        Ok(Reply::ok(out))
+    })
+    .await?
+}
+
+async fn post_constraint(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+    let req: ConstraintReq = parse_body(body)?;
+    with_app(state, move |app| {
+        let id = req.apply(app)?;
+        app.emit_constraints();
+        let mut out = constraints_body(app);
+        out["ok"] = json!(true);
+        out["id"] = json!(id);
+        Ok(Reply::ok(out))
+    })
+    .await?
+}
+
+async fn retire_constraint(id: String, state: &Arc<Mutex<AppState>>) -> Routed {
+    with_app(state, move |app| {
+        let id = app
+            .session
+            .ir
+            .retire_constraint(&id)
+            .map_err(|e| Reply::not_found("no_constraint", e))?;
+        app.emit_constraints();
+        let mut out = constraints_body(app);
+        out["ok"] = json!(true);
+        out["id"] = json!(id);
+        Ok(Reply::ok(out))
+    })
+    .await?
+}
+
+#[derive(Deserialize)]
+struct SnapshotReq {
+    id: Option<String>,
+    #[serde(default)]
+    note: String,
+}
+
+async fn post_snapshot(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+    let req: SnapshotReq = parse_body(body)?;
+    with_app(state, move |app| {
+        let revision = Some(app.review.latest_rev()).filter(|r| *r > 0);
+        let AppState {
+            session, snapshots, ..
+        } = &mut *app;
+        snapshots
+            .create(&mut session.ir, req.id.as_deref(), &req.note, revision)
+            .map(Reply::ok)
+            .map_err(|e| Reply::bad(format!("{e:#}")))
+    })
+    .await?
+}
+
+/// Restores IR plus the active project's files. Refused while a debuggee is attached,
+/// because the live process would no longer match the restored source and graph.
+async fn restore_snapshot(id: String, state: &Arc<Mutex<AppState>>) -> Routed {
+    with_app(state, move |app| {
+        if app.session.has_live_target() {
+            return Err(Reply::json(
+                409,
+                &json!({
+                    "reason": "live_target_attached",
+                    "error": "detach or reset the live target before restoring a snapshot",
+                }),
+            ));
+        }
+        if !app.snapshots.exists(&id) {
+            return Err(Reply::not_found(
+                "no_snapshot",
+                format!("snapshot not found: {id}"),
+            ));
+        }
+        let AppState {
+            session, snapshots, ..
+        } = &mut *app;
+        let ir = snapshots
+            .restore(&mut session.ir, &id)
+            .map_err(|e| Reply::error(e.into()))?;
+        let workspace = match app.review.project_root().map(Path::to_path_buf) {
+            Some(root) => {
+                let restored = app
+                    .snapshots
+                    .restore_workspace(&id, &root)
+                    .unwrap_or_else(|e| json!({ "error": format!("{e:#}") }));
+                app.review.mark_dirty();
+                restored
+            }
+            None => Value::Null,
+        };
+        app.emit_constraints();
+        app.emit_projection();
+        Ok(Reply::ok(
+            json!({ "ok": true, "ir": ir, "workspace": workspace }),
+        ))
+    })
+    .await?
+}
+
+/// Best effort: the human decision is already recorded, so an absent host (404 before
+/// the feedback endpoint ships, or connection refused) is reported, never an error.
+async fn forward_feedback(base: &str, payload: &Value) -> Value {
+    let Some(addr) = host_addr(base) else {
+        return json!({ "delivered": false, "error": format!("invalid PETARD_HOST_URL: {base}") });
+    };
+    let body = payload.to_string();
+    let sent = tokio::time::timeout(
+        FEEDBACK_TIMEOUT,
+        forward_http(&addr, "POST", "/review/feedback", body.as_bytes()),
+    )
+    .await;
+    match sent {
+        Ok(Ok((status, _))) => {
+            json!({ "delivered": (200..300).contains(&status), "status": status })
+        }
+        Ok(Err(e)) => json!({ "delivered": false, "error": format!("{e:#}") }),
+        Err(_) => json!({ "delivered": false, "error": "timed out" }),
+    }
+}
+
 async fn companion_payload(state: &Arc<Mutex<AppState>>, review: &Path, query: &str) -> String {
     let params = parse_query(query);
     let tool = params.get("tool").map(String::as_str);
-    let pid = params
-        .get("pid")
-        .and_then(|s| s.parse::<i32>().ok());
+    let pid = params.get("pid").and_then(|s| s.parse::<i32>().ok());
     let op_id = params.get("op_id").cloned();
 
     let app = state.lock().await;
@@ -457,12 +1031,8 @@ async fn proxy_host(
         p if p.starts_with('/') => p,
         _ => return write_http(stream, 404, "text/plain; charset=utf-8", b"not found").await,
     };
-    let host_url = base.trim_end_matches('/');
-    let host_addr = match host_url.strip_prefix("http://") {
-        Some(rest) => rest
-            .split_once('/')
-            .map(|(addr, _)| addr.to_string())
-            .unwrap_or_else(|| rest.to_string()),
+    let host_addr = match host_addr(&base) {
+        Some(addr) => addr,
         None => {
             let body = json!({
                 "status": "error",
@@ -502,12 +1072,17 @@ async fn proxy_host(
     }
 }
 
-async fn forward_http(
-    addr: &str,
-    method: &str,
-    path: &str,
-    body: &[u8],
-) -> Result<(u16, Vec<u8>)> {
+fn host_addr(base: &str) -> Option<String> {
+    let rest = base.trim_end_matches('/').strip_prefix("http://")?;
+    Some(
+        rest.split_once('/')
+            .map(|(addr, _)| addr)
+            .unwrap_or(rest)
+            .to_string(),
+    )
+}
+
+async fn forward_http(addr: &str, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
     let mut up = TcpStream::connect(addr)
         .await
         .with_context(|| format!("connect petard-host at {addr}"))?;
@@ -545,8 +1120,11 @@ async fn write_http(
 ) -> Result<()> {
     let reason = match status {
         200 => "OK",
+        304 => "Not Modified",
         400 => "Bad Request",
         404 => "Not Found",
+        409 => "Conflict",
+        500 => "Internal Server Error",
         502 => "Bad Gateway",
         _ => "Error",
     };
@@ -570,9 +1148,7 @@ async fn accept_ws_with_preface(
     // complete handshake manually, then frame with tungstenite on the stream.
     // Prefer: PeekableIO - custom AsyncRead that yields preface first.
     let stream = PrefaceStream::new(stream, preface.to_vec());
-    let ws = accept_async(stream)
-        .await
-        .context("websocket accept")?;
+    let ws = accept_async(stream).await.context("websocket accept")?;
     let (mut sink, mut stream) = ws.split();
 
     // Initial snapshot so a late browser catches recent ops.
@@ -663,5 +1239,289 @@ impl tokio::io::AsyncWrite for PrefaceStream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), std::io::Error>> {
         std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review::test_support::scratch;
+
+    /// One-shot fake host: answers the next request with `status` and returns what it received.
+    async fn fake_host(status: u16) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let raw = read_http_message(&mut sock, 1 << 20).await.unwrap();
+            let reply =
+                format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8(raw).unwrap()
+        });
+        (base, handle)
+    }
+
+    fn feedback() -> Value {
+        json!({ "decision": "reject", "revision": 2, "note": "guard", "hunk_ids": [], "constraint_id": null })
+    }
+
+    #[tokio::test]
+    async fn feedback_forward_tolerates_missing_endpoint() {
+        let (base, host) = fake_host(404).await;
+        let out = forward_feedback(&base, &feedback()).await;
+        assert_eq!(out, json!({ "delivered": false, "status": 404 }));
+        let req = host.await.unwrap();
+        assert!(req.starts_with("POST /review/feedback HTTP/1.1"));
+        let body: Value = serde_json::from_slice(&body_of(req.as_bytes())).unwrap();
+        assert_eq!(body, feedback());
+    }
+
+    #[tokio::test]
+    async fn feedback_forward_reports_delivery() {
+        let (base, host) = fake_host(200).await;
+        let out = forward_feedback(&base, &feedback()).await;
+        assert_eq!(out, json!({ "delivered": true, "status": 200 }));
+        host.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn feedback_forward_tolerates_connection_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let out = forward_feedback(&base, &feedback()).await;
+        assert_eq!(out["delivered"], false);
+        assert!(out["error"]
+            .as_str()
+            .unwrap()
+            .contains("connect petard-host"));
+
+        let out = forward_feedback("https://nope", &feedback()).await;
+        assert_eq!(out["delivered"], false);
+    }
+
+    #[test]
+    fn review_api_paths_and_headers() {
+        assert!(is_review_api("/api/review"));
+        assert!(is_review_api("/api/review/approve"));
+        assert!(is_review_api("/api/constraints/contract%3Aapi"));
+        assert!(is_review_api("/api/snapshots/s1/restore"));
+        assert!(!is_review_api("/api/reviews"));
+        assert!(!is_review_api("/api/ir"));
+        let req =
+            "GET /api/review HTTP/1.1\r\nHost: x\r\nIf-None-Match: \"1:proposed:abc\"\r\n\r\n";
+        assert_eq!(
+            header_value(req, "if-none-match").as_deref(),
+            Some("\"1:proposed:abc\"")
+        );
+        assert_eq!(header_value(req, "etag"), None);
+    }
+
+    async fn call(
+        state: &Arc<Mutex<AppState>>,
+        method: &str,
+        target: &str,
+        body: Value,
+    ) -> (u16, Value) {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let raw = if body.is_null() {
+            Vec::new()
+        } else {
+            body.to_string().into_bytes()
+        };
+        let reply = review_api(method, path, query, &raw, None, state).await;
+        let value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+        (reply.status, value)
+    }
+
+    #[tokio::test]
+    async fn review_routes_end_to_end() {
+        let base = scratch("surface-e2e");
+        let workspace = base.join("workspace");
+        let root = workspace.join("p1");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.c"), "int a;\n").unwrap();
+        let state = Arc::new(Mutex::new(AppState::new(
+            workspace.clone(),
+            base.join("review"),
+        )));
+
+        let (status, idle) = call(&state, "GET", "/api/review", Value::Null).await;
+        assert_eq!((status, idle["status"].as_str()), (200, Some("idle")));
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/api/review/touch",
+            json!({ "path": "src/a.c" }),
+        )
+        .await;
+        assert_eq!((status, body["reason"].as_str()), (409, Some("no_session")));
+
+        let session = json!({ "project_id": "p1", "root": root.display().to_string() });
+        let (status, body) = call(&state, "POST", "/api/review/session", session).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["captured"], true);
+
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/api/snapshots",
+            json!({ "id": "before", "note": "clean" }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+
+        std::fs::write(root.join("src/a.c"), "int a = 1;\n").unwrap();
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/api/review/touch",
+            json!({ "path": "src/a.c", "op_id": "op-1" }),
+        )
+        .await;
+        assert_eq!((status, body["status"].as_str()), (200, Some("evolving")));
+        {
+            let mut app = state.lock().await;
+            let AppState {
+                session, review, ..
+            } = &mut *app;
+            review
+                .propose(&session.ir, &[], &Default::default())
+                .unwrap();
+        }
+
+        let (status, view) = call(&state, "GET", "/api/review", Value::Null).await;
+        assert_eq!((status, view["status"].as_str()), (200, Some("proposed")));
+        let etag = view["etag"].as_str().unwrap().to_string();
+        let reply = review_api(
+            "GET",
+            "/api/review",
+            &format!("etag={etag}"),
+            &[],
+            None,
+            &state,
+        )
+        .await;
+        assert_eq!((reply.status, reply.body.len()), (304, 0));
+        let reply = review_api(
+            "GET",
+            "/api/review",
+            "",
+            &[],
+            Some(format!("\"{etag}\"")),
+            &state,
+        )
+        .await;
+        assert_eq!(reply.status, 304);
+        let (status, _) = call(&state, "GET", "/api/review?scope=sideways", Value::Null).await;
+        assert_eq!(status, 400);
+
+        let (status, ctx) = call(
+            &state,
+            "GET",
+            "/api/review/context?path=src/a.c&start=1&end=1&rev=1",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(ctx["lines"][0]["text"], "int a = 1;");
+        let reply = review_api("GET", "/api/review/patch", "rev=1", &[], None, &state).await;
+        assert_eq!(reply.content_type, "text/plain; charset=utf-8");
+        assert!(String::from_utf8(reply.body)
+            .unwrap()
+            .contains("+int a = 1;"));
+
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/api/constraints",
+            json!({ "kind": "intent", "text": "Prefer early return" }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let id = body["id"].as_str().unwrap().to_string();
+        assert_eq!(body["constraints"][0]["author"], "human");
+        let (status, body) = call(
+            &state,
+            "DELETE",
+            &format!("/api/constraints/{}", id.replace(':', "%3A")),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["constraints"], json!([]));
+        let (status, _) = call(
+            &state,
+            "DELETE",
+            "/api/constraints/contract:missing",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, 404);
+        let (status, _) = call(
+            &state,
+            "POST",
+            "/api/constraints",
+            json!({ "kind": "rule", "text": "x" }),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/api/review/reject",
+            json!({
+                "revision": 1, "reason": "add a guard", "constraint": { "kind": "law", "text": "x" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            status, 400,
+            "invalid constraint must not record the rejection: {body}"
+        );
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/api/review/export",
+            json!({ "revision": 1 }),
+        )
+        .await;
+        assert_eq!(
+            (status, body["reason"].as_str()),
+            (409, Some("not_approved"))
+        );
+
+        std::fs::write(root.join("src/a.c"), "int a = 2;\n").unwrap();
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/api/review/approve",
+            json!({ "revision": 1 }),
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(
+            body,
+            json!({ "reason": "stale", "current_rev": 1, "changed_files": ["src/a.c"] })
+        );
+
+        let (status, body) = call(&state, "POST", "/api/snapshots/nope/restore", Value::Null).await;
+        assert_eq!(
+            (status, body["reason"].as_str()),
+            (404, Some("no_snapshot"))
+        );
+        let (status, body) =
+            call(&state, "POST", "/api/snapshots/before/restore", Value::Null).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/a.c")).unwrap(),
+            "int a;\n"
+        );
+        assert_eq!(body["workspace"]["files_written"], 1);
+
+        let (status, _) = call(&state, "POST", "/api/review/approve/now", Value::Null).await;
+        assert_eq!(status, 404);
     }
 }

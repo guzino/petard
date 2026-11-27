@@ -402,6 +402,17 @@ Body: `{ "revision": 3, "mode": "patch|branch" }`. Requires an `approved` revisi
 | `review_decided` | `{ "type": "review_decided", "revision": 3, "decision": "approve|reject", "note": "…" }` |
 | `constraint_changed` | `{ "type": "constraint_changed", "count": 2, "hash": "…" }` |
 
+### As built in control (Wave 1)
+
+- Errors are JSON `{ "reason": "...", "error": "..." }`. `409` reasons: `stale` (approve/reject; body as above), `not_proposed` (revision already decided), `not_approved` (export before approve), `no_session` (touch/approve/reject/export/patch/context before `POST /api/review/session`), `live_target_attached` (snapshot restore). `400` covers bad input and `not_git_project` (`mode: "branch"` without a git project); `404` covers unknown revisions, files, constraints, and snapshots.
+- Without a session, `GET /api/review` returns an empty `idle` view. The first MCP `project` call without a session registers the whole workspace as project `workspace`.
+- Baseline and live scans also skip `node_modules`, `__pycache__`, `.venv`, `*.a`, `*.obj`, `*.pyc`, `*.d`, ELF executables (in-place C build outputs), and symlinks.
+- `history[]` entries carry an optional `note` (approve note or reject reason); `snapshots[]` entries carry an optional `revision` (latest review revision when taken).
+- Approve and reject reply `{ "ok", "revision", "status", "feedback", "host_feedback" }`, where `feedback` is the body sent to host `POST /review/feedback` and `host_feedback` is `{ "delivered": bool, "status": <http code> }` or `{ "delivered": false, "error": "..." }`. The decision is recorded before forwarding (2 s timeout), so a missing endpoint (`404`) or an unreachable host is reported, never an error. Approve with `create_snapshot: true` adds `snapshot`. Reject with `constraint` validates it first, applies it as a `human` constraint after the rejection is recorded, and sets `feedback.constraint_id`.
+- Export replies `{ "ok", "revision", "mode", "patch_path", "patch_href", "patch_bytes", "skipped_binary" }`, plus `branch`, `commit`, and `base` for `mode: "branch"`. Binary files are listed in `skipped_binary` and noted at the top of the patch rather than encoded.
+- `POST /api/snapshots/:id/restore` restores the IR and mirrors the snapshot's copy of the active project root back onto disk (`workspace.files_written`, `workspace.paths_removed`; dotfiles, `.git`, and `target` are left alone). MCP `restore_snapshot` stays IR-only.
+- MCP `record_test` accepts optional `source` and is stamped with the latest `rev` and the live `tree_hash`. `DELETE /api/constraints/:id` keeps the node with `active: false`; re-applying the same key reactivates it.
+
 ### `POST /review/feedback` (host `:7420`, control-only)
 
 Body: `{ "decision": "approve|reject", "revision": 3, "note": "optional", "hunk_ids": [], "constraint_id": null }`.

@@ -97,6 +97,21 @@ impl Provenance {
     }
 }
 
+/// Who authored a constraint: humans via HTTP, the agent via MCP `apply_constraint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstraintSource {
+    Human,
+    Agent,
+}
+
+/// Projection stamp for `record_test`; control fills `rev` and `tree_hash`, callers only `source`.
+#[derive(Debug, Clone, Default)]
+pub struct TestStamp {
+    pub source: Option<String>,
+    pub rev: u32,
+    pub tree_hash: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {
     pub id: NodeId,
@@ -505,11 +520,7 @@ impl IrGraph {
         }
     }
 
-    pub fn sync_memory_maps(
-        &mut self,
-        maps: &[(u64, u64, &str, &str)],
-        process_id: &str,
-    ) {
+    pub fn sync_memory_maps(&mut self, maps: &[(u64, u64, &str, &str)], process_id: &str) {
         let mut keep = BTreeMap::<String, ()>::new();
         for (start, end, perms, path) in maps {
             let key = format!("0x{start:x}-0x{end:x}");
@@ -648,6 +659,7 @@ impl IrGraph {
         self.record_change(IrChangeOp::Meta, "tag_jit_regions", Some("memory_region"));
     }
 
+    /// Test evidence stamped with the projection revision and working tree hash at record time.
     pub fn record_test(
         &mut self,
         key: &str,
@@ -655,6 +667,7 @@ impl IrGraph {
         result: &str,
         covers: Option<&str>,
         detail: Option<&str>,
+        stamp: &TestStamp,
     ) -> Result<(NodeId, Option<String>), String> {
         let key = key.trim();
         if key.is_empty() {
@@ -665,6 +678,18 @@ impl IrGraph {
         props.insert("result".into(), json!(result));
         if let Some(d) = detail.map(str::trim).filter(|s| !s.is_empty()) {
             props.insert("detail".into(), json!(d));
+        }
+        if let Some(s) = stamp
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            props.insert("source".into(), json!(s));
+        }
+        props.insert("rev".into(), json!(stamp.rev));
+        if let Some(h) = &stamp.tree_hash {
+            props.insert("tree_hash".into(), json!(h));
         }
         let node_id = self.upsert_node(
             NodeKind::Test,
@@ -741,10 +766,12 @@ impl IrGraph {
         self.active_process_id.clone()
     }
 
-    /// Human constraint into the graph: Contract or IntentNote + ConstrainedBy.
+    /// Constraint into the graph: Contract or IntentNote + ConstrainedBy.
     ///
     /// `kind` is `contract` (hard rule) or `intent` (guidance). Optional `target`
-    /// is a node id to constrain; defaults to active process when live.
+    /// is a node id to constrain; defaults to active process when live. `source`
+    /// records whether a human (HTTP) or the agent (MCP) authored it; re-applying
+    /// a retired key reactivates it.
     pub fn apply_constraint(
         &mut self,
         key: &str,
@@ -752,6 +779,7 @@ impl IrGraph {
         text: &str,
         target: Option<&str>,
         expression: Option<&str>,
+        source: ConstraintSource,
     ) -> Result<(NodeId, Option<String>), String> {
         let key = key.trim();
         let text = text.trim();
@@ -764,11 +792,7 @@ impl IrGraph {
         let node_kind = match kind {
             "contract" => NodeKind::Contract,
             "intent" => NodeKind::IntentNote,
-            other => {
-                return Err(format!(
-                    "kind must be contract or intent, got {other}"
-                ))
-            }
+            other => return Err(format!("kind must be contract or intent, got {other}")),
         };
         let target_id = match target {
             Some(t) if !t.is_empty() => {
@@ -783,6 +807,7 @@ impl IrGraph {
         let mut props = BTreeMap::new();
         props.insert("text".into(), json!(text));
         props.insert("kind".into(), json!(kind));
+        props.insert("active".into(), json!(true));
         if let Some(expr) = expression.map(str::trim).filter(|s| !s.is_empty()) {
             props.insert("expression".into(), json!(expr));
         }
@@ -790,26 +815,43 @@ impl IrGraph {
             props.insert("target".into(), json!(t));
         }
 
-        let node_id = self.upsert_node(
-            node_kind,
-            key,
-            format!("{kind}:{key}"),
-            props,
-            Provenance::human("apply_constraint"),
-        );
+        let provenance = || match source {
+            ConstraintSource::Human => Provenance::human("apply_constraint"),
+            ConstraintSource::Agent => Provenance::agent("apply_constraint"),
+        };
+        let node_id =
+            self.upsert_node(node_kind, key, format!("{kind}:{key}"), props, provenance());
 
-        let edge_id = if let Some(ref t) = target_id {
-            Some(self.upsert_edge(
+        let edge_id = target_id.map(|t| {
+            self.upsert_edge(
                 EdgeKind::ConstrainedBy,
-                t,
+                &t,
                 &node_id,
                 BTreeMap::new(),
-                Provenance::human("apply_constraint"),
-            ))
-        } else {
-            None
-        };
+                provenance(),
+            )
+        });
         Ok((node_id, edge_id))
+    }
+
+    /// Retire a constraint (`active: false`); the node and its edges stay for the audit trail.
+    pub fn retire_constraint(&mut self, id: &str) -> Result<NodeId, String> {
+        let node = self
+            .nodes
+            .get_mut(id)
+            .filter(|n| matches!(n.kind, NodeKind::Contract | NodeKind::IntentNote))
+            .ok_or_else(|| format!("constraint not found: {id}"))?;
+        node.props.insert("active".into(), json!(false));
+        node.props
+            .insert("retired_at_unix_ms".into(), json!(now_ms()));
+        node.provenance.touch();
+        let kind = serde_json::to_value(node.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string));
+        let id = node.id.clone();
+        self.touch();
+        self.record_change(IrChangeOp::UpsertNode, &id, kind.as_deref());
+        Ok(id)
     }
 
     pub fn constraint_nodes(&self) -> Vec<&Node> {
@@ -978,12 +1020,13 @@ impl IrGraph {
             .values()
             .filter(|n| kinds.iter().any(|k| n.kind == *k))
             .filter(|n| match (pid, n.kind) {
-                (Some(p), NodeKind::Process) => n
-                    .props
-                    .get("pid")
-                    .and_then(|v| v.as_i64())
-                    .map(|x| x as i32)
-                    == Some(p),
+                (Some(p), NodeKind::Process) => {
+                    n.props
+                        .get("pid")
+                        .and_then(|v| v.as_i64())
+                        .map(|x| x as i32)
+                        == Some(p)
+                }
                 (Some(p), NodeKind::Thread) => n
                     .props
                     .get("pid")
@@ -1432,7 +1475,13 @@ mod tests {
     #[test]
     fn ui_view_classifies_logic_and_memory() {
         let mut g = IrGraph::new();
-        g.upsert_node(NodeKind::Process, "1", "proc", BTreeMap::new(), Provenance::system("t"));
+        g.upsert_node(
+            NodeKind::Process,
+            "1",
+            "proc",
+            BTreeMap::new(),
+            Provenance::system("t"),
+        );
         g.upsert_node(
             NodeKind::MemoryRegion,
             "0x10-0x20",
@@ -1717,5 +1766,85 @@ mod tests {
         assert_eq!(view["truncated"], true);
         assert_eq!(view["node_count"], 5);
         assert_eq!(view["nodes"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn constraints_record_author_and_retire() {
+        let mut g = IrGraph::default();
+        let (human, _) = g
+            .apply_constraint(
+                "api",
+                "contract",
+                "Keep signature",
+                None,
+                None,
+                ConstraintSource::Human,
+            )
+            .unwrap();
+        let (agent, _) = g
+            .apply_constraint(
+                "style",
+                "intent",
+                "Prefer early return",
+                None,
+                None,
+                ConstraintSource::Agent,
+            )
+            .unwrap();
+        assert_eq!(g.nodes[&human].provenance.author, "human");
+        assert_eq!(g.nodes[&agent].provenance.author, "agent");
+        assert_eq!(g.nodes[&human].props["active"], true);
+
+        let before = g.version;
+        assert_eq!(g.retire_constraint(&human).unwrap(), human);
+        assert_eq!(g.nodes[&human].props["active"], false);
+        assert!(g.nodes[&human].props.contains_key("retired_at_unix_ms"));
+        assert!(g.version > before);
+
+        assert!(g.retire_constraint("missing").is_err());
+        let module = g.upsert_node(
+            NodeKind::Module,
+            "m",
+            "m".to_string(),
+            BTreeMap::new(),
+            Provenance::system("t"),
+        );
+        assert!(g.retire_constraint(&module).is_err());
+
+        g.apply_constraint(
+            "api",
+            "contract",
+            "Keep signature",
+            None,
+            None,
+            ConstraintSource::Human,
+        )
+        .unwrap();
+        assert_eq!(g.nodes[&human].props["active"], true);
+    }
+
+    #[test]
+    fn record_test_stamps_revision_and_tree() {
+        let mut g = IrGraph::default();
+        let stamp = TestStamp {
+            source: Some("make test".into()),
+            rev: 3,
+            tree_hash: Some("abc123".into()),
+        };
+        let (id, _) = g
+            .record_test("golden", "golden_sum", "pass", None, None, &stamp)
+            .unwrap();
+        let props = &g.nodes[&id].props;
+        assert_eq!(props["rev"], 3);
+        assert_eq!(props["tree_hash"], "abc123");
+        assert_eq!(props["source"], "make test");
+
+        let (id, _) = g
+            .record_test("bare", "bare", "fail", None, None, &TestStamp::default())
+            .unwrap();
+        let props = &g.nodes[&id].props;
+        assert_eq!(props["rev"], 0);
+        assert!(!props.contains_key("tree_hash"));
+        assert!(!props.contains_key("source"));
     }
 }

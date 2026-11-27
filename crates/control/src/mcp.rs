@@ -7,7 +7,9 @@ use crate::debug::DebugSession;
 use crate::events::{
     now_ms, press_on_end, press_on_start, summarize_args, EventBus, OpEnded, OpStarted,
 };
+use crate::ir::{ConstraintSource, TestStamp};
 use crate::project::Projector;
+use crate::review::{self, ProposeArgs, ReviewError, ReviewStore};
 use crate::snapshot::SnapshotStore;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -26,6 +28,7 @@ pub struct AppState {
     pub session: DebugSession,
     pub projector: Projector,
     pub snapshots: SnapshotStore,
+    pub review: ReviewStore,
     pub events: EventBus,
 }
 
@@ -34,10 +37,34 @@ impl AppState {
         Self {
             session: DebugSession::new(),
             snapshots: SnapshotStore::new(review.clone(), workspace.clone()),
+            review: ReviewStore::new(workspace.clone(), review.clone()),
             projector: Projector::new(workspace, review),
             events: EventBus::new(),
         }
     }
+
+    /// Broadcast `projection_updated` for the default review view (no-op without a session).
+    pub fn emit_projection(&mut self) {
+        let AppState {
+            session,
+            review,
+            events,
+            ..
+        } = self;
+        if let Some((rev, status, etag, stats)) = review.projection_summary(&session.ir) {
+            events.emit_projection_updated(rev, status, &etag, json!(stats));
+        }
+    }
+
+    pub fn emit_constraints(&self) {
+        let items = review::constraint_items(&self.session.ir);
+        self.events
+            .emit_constraint_changed(items.len(), &review::constraints_hash(&items));
+    }
+}
+
+fn review_err(e: ReviewError) -> anyhow::Error {
+    anyhow::anyhow!("{}", e.body)
 }
 
 pub fn tool_schemas() -> Value {
@@ -188,12 +215,21 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "project",
-            "description": "Project IR + diffs + evidence into review/, including dashboard.html. Required before ending a fix turn so the human can review the projected change.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Project IR + diffs + evidence into review/, including dashboard.html, and freeze the working tree as a proposed review revision. Required before ending a fix turn so the human can review the projected change. Only the human can approve, reject, or export it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string", "description": "One-line summary of the change" },
+                    "rationale": { "type": "string", "description": "Why this change fixes the problem" },
+                    "confidence": { "type": "string", "enum": ["low", "medium", "high"] },
+                    "confidence_note": { "type": "string" },
+                    "evidence_node_ids": { "type": "array", "items": { "type": "string" }, "description": "IR node ids that back the change" }
+                }
+            }
         },
         {
             "name": "apply_constraint",
-            "description": "Apply a human constraint into the IR as a Contract or IntentNote with a ConstrainedBy edge.",
+            "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -264,7 +300,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "record_test",
-            "description": "Record a Test evidence node (optional covers edge to a target node).",
+            "description": "Record a Test evidence node (optional covers edge to a target node), stamped with the current review revision and working tree hash.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -272,7 +308,8 @@ pub fn tool_schemas() -> Value {
                     "name": { "type": "string" },
                     "result": { "type": "string", "description": "pass|fail|skip|error|..." },
                     "covers": { "type": "string", "description": "Optional node id covered by this test" },
-                    "detail": { "type": "string" }
+                    "detail": { "type": "string" },
+                    "source": { "type": "string", "description": "Optional command or harness that produced the result" }
                 },
                 "required": ["key", "name", "result"]
             }
@@ -321,7 +358,11 @@ async fn handle_stream(stream: TcpStream, state: Arc<Mutex<AppState>>) -> Result
     handle_rw(BufReader::new(reader), writer, state).await
 }
 
-async fn handle_rw<R, W>(mut reader: BufReader<R>, mut writer: W, state: Arc<Mutex<AppState>>) -> Result<()>
+async fn handle_rw<R, W>(
+    mut reader: BufReader<R>,
+    mut writer: W,
+    state: Arc<Mutex<AppState>>,
+) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -454,10 +495,10 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                 app.session.launch(binary, &arg_list, &env_map)
             }
             "attach" => {
-                let pid = args
-                    .get("pid")
-                    .and_then(|v| v.as_i64())
-                    .ok_or_else(|| anyhow::anyhow!("pid required"))? as i32;
+                let pid =
+                    args.get("pid")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| anyhow::anyhow!("pid required"))? as i32;
                 app.session.attach(pid)
             }
             "stop" => app.session.stop(),
@@ -474,7 +515,8 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                 let len = args
                     .get("len")
                     .and_then(|v| v.as_u64())
-                    .ok_or_else(|| anyhow::anyhow!("len required"))? as usize;
+                    .ok_or_else(|| anyhow::anyhow!("len required"))?
+                    as usize;
                 app.session.read_memory(addr, len)
             }
             "write_memory" => {
@@ -528,7 +570,23 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                 Ok(json!({ "maps": maps }))
             }
             "snapshot_ir" => Ok(app.session.snapshot_ir()),
-            "project" => app.projector.project(&app.session.ir),
+            "project" => {
+                let propose: ProposeArgs =
+                    serde_json::from_value(args.clone()).context("project arguments")?;
+                let mut out = app.projector.project(&app.session.ir)?;
+                let recent = app.events.recent_events();
+                let AppState {
+                    session, review, ..
+                } = &mut *app;
+                let proposed = review
+                    .propose(&session.ir, &recent, &propose)
+                    .map_err(review_err)?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("review".into(), proposed);
+                }
+                app.emit_projection();
+                Ok(out)
+            }
             "apply_constraint" => {
                 let key = args
                     .get("key")
@@ -547,8 +605,9 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                 let (node_id, edge_id) = app
                     .session
                     .ir
-                    .apply_constraint(key, kind, text, target, expression)
+                    .apply_constraint(key, kind, text, target, expression, ConstraintSource::Agent)
                     .map_err(|e| anyhow::anyhow!(e))?;
+                app.emit_constraints();
                 Ok(json!({
                     "ok": true,
                     "node_id": node_id,
@@ -559,10 +618,11 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
             "snapshot_sandbox" => {
                 let id = args.get("id").and_then(|v| v.as_str());
                 let note = args.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                let revision = Some(app.review.latest_rev()).filter(|r| *r > 0);
                 let AppState {
                     session, snapshots, ..
                 } = &mut *app;
-                snapshots.create(&mut session.ir, id, note)
+                snapshots.create(&mut session.ir, id, note, revision)
             }
             "list_snapshots" => app.snapshots.list(),
             "restore_snapshot" => {
@@ -580,10 +640,10 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
             }
             "list_targets" => Ok(app.session.list_targets()),
             "select_target" => {
-                let pid = args
-                    .get("pid")
-                    .and_then(|v| v.as_i64())
-                    .ok_or_else(|| anyhow::anyhow!("pid required"))? as i32;
+                let pid =
+                    args.get("pid")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| anyhow::anyhow!("pid required"))? as i32;
                 app.session.select_target(pid)
             }
             "list_threads" => app.session.list_threads(),
@@ -609,16 +669,28 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                     .ok_or_else(|| anyhow::anyhow!("result required"))?;
                 let covers = args.get("covers").and_then(|v| v.as_str());
                 let detail = args.get("detail").and_then(|v| v.as_str());
+                let (rev, tree_hash) = app.review.test_stamp();
+                let stamp = TestStamp {
+                    source: args
+                        .get("source")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    rev,
+                    tree_hash,
+                };
                 let (node_id, edge_id) = app
                     .session
                     .ir
-                    .record_test(key, name, result, covers, detail)
+                    .record_test(key, name, result, covers, detail, &stamp)
                     .map_err(|e| anyhow::anyhow!(e))?;
+                app.emit_projection();
                 Ok(json!({
                     "ok": true,
                     "node_id": node_id,
                     "edge_id": edge_id,
                     "ir_version": app.session.ir.version,
+                    "rev": stamp.rev,
+                    "tree_hash": stamp.tree_hash,
                 }))
             }
             "record_trace" => {
@@ -705,4 +777,66 @@ fn sync_board_target(app: &AppState) {
         None => app.events.set_target(None, None),
     }
     app.events.set_targets(app.session.list_targets());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_only_review_actions_are_not_mcp_tools() {
+        let schemas = tool_schemas();
+        let names: Vec<&str> = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for forbidden in [
+            "approve",
+            "reject",
+            "export",
+            "retire",
+            "restore_workspace",
+            "touch",
+        ] {
+            assert!(
+                !names.iter().any(|n| n.contains(forbidden)),
+                "{forbidden} must stay HTTP-only, found in {names:?}"
+            );
+        }
+        let project = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "project")
+            .unwrap();
+        let props = project["inputSchema"]["properties"].as_object().unwrap();
+        for key in [
+            "summary",
+            "rationale",
+            "confidence",
+            "confidence_note",
+            "evidence_node_ids",
+        ] {
+            assert!(props.contains_key(key), "project schema missing {key}");
+        }
+        assert!(project["inputSchema"].get("required").is_none());
+        assert!(
+            !props.contains_key("status"),
+            "the agent cannot set review status"
+        );
+    }
+
+    #[test]
+    fn project_args_parse_with_and_without_fields() {
+        let none: ProposeArgs = serde_json::from_value(json!({})).unwrap();
+        assert!(none.summary.is_none() && none.evidence_node_ids.is_empty());
+        let full: ProposeArgs = serde_json::from_value(json!({
+            "summary": "fix", "confidence": "high", "evidence_node_ids": ["n1"]
+        }))
+        .unwrap();
+        assert_eq!(full.summary.as_deref(), Some("fix"));
+        assert_eq!(full.evidence_node_ids, vec!["n1".to_string()]);
+    }
 }
