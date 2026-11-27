@@ -206,14 +206,155 @@ pub fn panel_toggle(p: &Painter, c: Pos2, left_side: bool, expanded: bool, color
     );
 }
 
-/// Paints a minimal crisp Settings gear icon for the titlebar right-side controls.
+pub const GEAR_TEETH: usize = 6;
+pub const GEAR_ROOT_R: f32 = 5.5;
+pub const GEAR_TIP_R: f32 = 7.9;
+pub const GEAR_HUB_R: f32 = 2.3;
+const GEAR_BASE_HALF: f32 = 13.0 * PI / 180.0;
+const GEAR_TIP_HALF: f32 = 8.0 * PI / 180.0;
+const GEAR_ROOT_STEPS: usize = 4;
+
+/// Closed outline of a 6-tooth gear centered on `c`, one tooth pointing straight up.
+/// Each tooth is a tapered trapezoid (13 deg half-width at the root, 8 deg at the tip)
+/// with a three-point tip arc; the valleys follow the root circle. The 34 deg valleys
+/// leave ~1.7 px of open space at the root under a 1.6 px stroke.
+pub fn settings_gear_outline(c: Pos2) -> Vec<Pos2> {
+    let at = |a: f32, r: f32| c + Vec2::new(a.cos(), a.sin()) * r;
+    let pitch = TAU / GEAR_TEETH as f32;
+    let mut pts = Vec::with_capacity(GEAR_TEETH * (7 + GEAR_ROOT_STEPS));
+    for i in 0..GEAR_TEETH {
+        let mid = -PI / 2.0 + pitch * i as f32;
+        pts.push(at(mid - GEAR_BASE_HALF, GEAR_ROOT_R));
+        pts.push(at(mid - GEAR_TIP_HALF, GEAR_TIP_R));
+        pts.push(at(mid, GEAR_TIP_R));
+        pts.push(at(mid + GEAR_TIP_HALF, GEAR_TIP_R));
+        pts.push(at(mid + GEAR_BASE_HALF, GEAR_ROOT_R));
+        let valley = pitch - 2.0 * GEAR_BASE_HALF;
+        for s in 1..GEAR_ROOT_STEPS {
+            let a = mid + GEAR_BASE_HALF + valley * s as f32 / GEAR_ROOT_STEPS as f32;
+            pts.push(at(a, GEAR_ROOT_R));
+        }
+    }
+    pts
+}
+
+/// Paints the hollow-stroke Settings gear in the `panel_toggle` / nav icon family.
+/// The center is snapped to a physical pixel center so the outline stays sharp at any
+/// `pixels_per_point`.
 pub fn paint_settings_gear(p: &Painter, c: Pos2, color: Color32) {
-    let stroke = Stroke::new(1.5_f32, color);
-    p.circle_stroke(c, 2.6, stroke);
-    p.circle_stroke(c, 5.4, stroke);
-    for i in 0..8 {
-        let a = TAU * (i as f32 / 8.0);
-        let dir = Vec2::new(a.cos(), a.sin());
-        p.line_segment([c + dir * 5.4, c + dir * 7.6], Stroke::new(1.9_f32, color));
+    let ppp = p.pixels_per_point();
+    let c = Pos2::new(
+        ((c.x * ppp).floor() + 0.5) / ppp,
+        ((c.y * ppp).floor() + 0.5) / ppp,
+    );
+    let stroke = Stroke::new(1.6_f32, color);
+    p.add(Shape::closed_line(settings_gear_outline(c), stroke));
+    p.circle_stroke(c, GEAR_HUB_R, stroke);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{self, epaint::PathShape, LayerId};
+
+    #[test]
+    fn settings_gear_outline_is_a_symmetric_six_tooth_ring() {
+        let c = Pos2::new(100.0, 50.0);
+        let pts = settings_gear_outline(c);
+        assert_eq!(pts.len(), GEAR_TEETH * (5 + GEAR_ROOT_STEPS - 1));
+
+        let radii: Vec<f32> = pts.iter().map(|p| (*p - c).length()).collect();
+        for r in &radii {
+            assert!(
+                (r - GEAR_ROOT_R).abs() < 1e-3 || (r - GEAR_TIP_R).abs() < 1e-3,
+                "every vertex sits on the root or tip circle, got {r}"
+            );
+        }
+        let tips = radii
+            .iter()
+            .filter(|r| (*r - GEAR_TIP_R).abs() < 1e-3)
+            .count();
+        assert_eq!(tips, GEAR_TEETH * 3);
+
+        let top = pts[2];
+        assert!(
+            (top.x - c.x).abs() < 1e-3 && top.y < c.y,
+            "tooth 0 points up: {top:?}"
+        );
+        for p in &pts {
+            let mirrored = Pos2::new(2.0 * c.x - p.x, p.y);
+            assert!(
+                pts.iter().any(|q| (*q - mirrored).length() < 1e-3),
+                "outline is mirror-symmetric about the vertical axis"
+            );
+        }
+
+        let root_gap = (TAU / GEAR_TEETH as f32 - 2.0 * GEAR_BASE_HALF) * GEAR_ROOT_R;
+        assert!(
+            root_gap - 1.6 > 1.5,
+            "valleys stay open under the stroke: {root_gap}"
+        );
+    }
+
+    const _: () = assert!(
+        GEAR_ROOT_R - GEAR_HUB_R - 1.6 >= 1.5,
+        "hub ring clear of the outline"
+    );
+    const _: () = assert!(
+        2.0 * GEAR_TIP_R + 1.6 <= crate::theme::TOOL_BTN - 10.0,
+        "fits the button"
+    );
+
+    #[test]
+    fn settings_gear_paints_hollow_strokes_snapped_to_pixel_centers() {
+        for ppp in [1.0_f32, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                viewports: std::iter::once((
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        native_pixels_per_point: Some(ppp),
+                        ..Default::default()
+                    },
+                ))
+                .collect(),
+                ..Default::default()
+            };
+            let color = Color32::from_rgb(1, 2, 3);
+            let out = ctx.run(input, |ctx| {
+                let p = ctx.layer_painter(LayerId::background());
+                paint_settings_gear(&p, Pos2::new(40.3, 20.7), color);
+            });
+            let shapes: Vec<Shape> = out.shapes.into_iter().map(|s| s.shape).collect();
+            assert_eq!(shapes.len(), 2, "outline + hub ring at ppp {ppp}");
+            let Shape::Path(PathShape {
+                points,
+                closed,
+                fill,
+                stroke,
+            }) = &shapes[0]
+            else {
+                panic!("first shape is the gear outline path");
+            };
+            assert!(*closed);
+            assert_eq!(
+                *fill,
+                Color32::TRANSPARENT,
+                "gear is hollow, not a filled blob"
+            );
+            assert!((1.5..=1.65).contains(&stroke.width));
+            assert_eq!(points.len(), GEAR_TEETH * (5 + GEAR_ROOT_STEPS - 1));
+            let Shape::Circle(hub) = &shapes[1] else {
+                panic!("second shape is the hub ring");
+            };
+            assert_eq!(hub.fill, Color32::TRANSPARENT);
+            for v in [hub.center.x, hub.center.y] {
+                let frac = (v * ppp).fract();
+                assert!(
+                    (frac - 0.5).abs() < 1e-3,
+                    "center {v} snapped to pixel center at ppp {ppp}"
+                );
+            }
+        }
     }
 }

@@ -6,7 +6,7 @@
 //! Layout (left / center / right):
 //! - Left: logo (18 pt), `Petard` wordmark, `panel-left` sidebar toggle, active project identity.
 //! - Center: flat sandbox/guard chip and connection chip, both backed by real host/IR/health data.
-//! - Right: `panel-right` Review toggle (with unseen-proposed purple dot), Settings gear, and
+//! - Right: Settings gear, `panel-right` Review toggle (with unseen-proposed purple dot), and
 //!   flush 46 x 40 Windows caption buttons.
 
 use crate::brand;
@@ -340,6 +340,50 @@ pub struct TitlebarLayout {
     pub drag_gap: f32,
 }
 
+const TOOL_PAIR_GAP: f32 = 4.0;
+
+/// Fixed right-zone width: Settings (28) + 4 + panel-right (28) + 8 + 3 caption buttons (3 * 46).
+pub const RIGHT_ZONE_W: f32 = TOOL_BTN + TOOL_PAIR_GAP + TOOL_BTN + ITEM_GAP + CAPTION_BTN_W * 3.0;
+
+/// Right-zone hit rects, left to right: `[Settings] [panel-right] [min][max][close]`.
+/// The order is the same in every tier; only the left and center zones shrink.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RightZone {
+    pub settings: Rect,
+    pub panel_right: Rect,
+    pub minimize: Rect,
+    pub maximize: Rect,
+    pub close: Rect,
+}
+
+pub fn right_zone_rects(bar: Rect) -> RightZone {
+    let caption = |right: f32| {
+        Rect::from_min_size(
+            Pos2::new(right - CAPTION_BTN_W, bar.top()),
+            Vec2::new(CAPTION_BTN_W, TITLEBAR_H),
+        )
+    };
+    let close = caption(bar.right());
+    let maximize = caption(close.left());
+    let minimize = caption(maximize.left());
+    let cy = bar.center().y;
+    let panel_right = Rect::from_center_size(
+        Pos2::new(minimize.left() - ITEM_GAP - TOOL_BTN * 0.5, cy),
+        Vec2::splat(TOOL_BTN),
+    );
+    let settings = Rect::from_center_size(
+        Pos2::new(panel_right.left() - TOOL_PAIR_GAP - TOOL_BTN * 0.5, cy),
+        Vec2::splat(TOOL_BTN),
+    );
+    RightZone {
+        settings,
+        panel_right,
+        minimize,
+        maximize,
+        close,
+    }
+}
+
 fn approx_text_w(text: &str, font_size: f32) -> f32 {
     text.chars().count() as f32 * font_size * 0.56
 }
@@ -361,8 +405,7 @@ pub fn compute_layout(model: &TitlebarModel, total_w: f32) -> TitlebarLayout {
     let mut show_connection_label = t != Tier::Narrow;
     let center_chips = t == Tier::Full;
 
-    // Right zone is fixed: 3 caption buttons (3 * 46) + 8 + gear (28) + 4 + panel-right (28).
-    let right_w = CAPTION_BTN_W * 3.0 + ITEM_GAP + TOOL_BTN + 4.0 + TOOL_BTN;
+    let right_w = RIGHT_ZONE_W;
 
     let measure = |show_wm: bool,
                    show_meta: bool,
@@ -695,19 +738,14 @@ pub fn show(
         .on_hover_text(&model.project_tooltip);
     let left_end_x = x;
 
-    // 3. Right zone (right-to-left): flush 46 x 40 caption buttons, gear, panel-right toggle.
-    let close_rect = Rect::from_min_size(
-        Pos2::new(bar_rect.right() - CAPTION_BTN_W, bar_rect.top()),
-        Vec2::new(CAPTION_BTN_W, TITLEBAR_H),
-    );
-    let max_rect = Rect::from_min_size(
-        Pos2::new(close_rect.left() - CAPTION_BTN_W, bar_rect.top()),
-        Vec2::new(CAPTION_BTN_W, TITLEBAR_H),
-    );
-    let min_rect = Rect::from_min_size(
-        Pos2::new(max_rect.left() - CAPTION_BTN_W, bar_rect.top()),
-        Vec2::new(CAPTION_BTN_W, TITLEBAR_H),
-    );
+    // 3. Right zone: [Settings] [panel-right] [min][max][close].
+    let RightZone {
+        settings: gear_rect,
+        panel_right: right_toggle_rect,
+        minimize: min_rect,
+        maximize: max_rect,
+        close: close_rect,
+    } = right_zone_rects(bar_rect);
     if caption_btn(ui, t, close_rect, CaptionKind::Close, focused).clicked() {
         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
     }
@@ -724,10 +762,6 @@ pub fn show(
         ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
     }
 
-    let gear_rect = Rect::from_center_size(
-        Pos2::new(min_rect.left() - ITEM_GAP - TOOL_BTN * 0.5, cy),
-        Vec2::splat(TOOL_BTN),
-    );
     if tool_icon_button(
         ui,
         t,
@@ -743,10 +777,6 @@ pub fn show(
         actions.push(TitlebarAction::OpenSettings);
     }
 
-    let right_toggle_rect = Rect::from_center_size(
-        Pos2::new(gear_rect.left() - 4.0 - TOOL_BTN * 0.5, cy),
-        Vec2::splat(TOOL_BTN),
-    );
     if tool_icon_button(
         ui,
         t,
@@ -766,7 +796,7 @@ pub fn show(
     {
         actions.push(TitlebarAction::ToggleReview);
     }
-    let right_start_x = right_toggle_rect.left();
+    let right_start_x = gear_rect.left();
 
     // 4. Center zone: Sandbox chip + Connection chip.
     let sb_color = match model.sandbox_state {
@@ -1246,6 +1276,18 @@ mod tests {
         maximized: bool,
         time: f64,
     ) -> (Vec<TitlebarAction>, Vec<ViewportCommand>) {
+        run_titlebar_frame_w(ctx, logo, model, events, maximized, time, 1280.0)
+    }
+
+    fn run_titlebar_frame_w(
+        ctx: &egui::Context,
+        logo: &TextureHandle,
+        model: &TitlebarModel,
+        events: Vec<Event>,
+        maximized: bool,
+        time: f64,
+        width: f32,
+    ) -> (Vec<TitlebarAction>, Vec<ViewportCommand>) {
         let t = Tokens::default();
         let vp = egui::ViewportInfo {
             maximized: Some(maximized),
@@ -1255,7 +1297,7 @@ mod tests {
         viewports.insert(ViewportId::ROOT, vp);
         let raw = RawInput {
             time: Some(time),
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 800.0))),
             viewports,
             events,
             ..Default::default()
@@ -1342,9 +1384,9 @@ mod tests {
             "empty bar drag must emit StartDrag, got {cmds:?}"
         );
 
-        // Click on Settings gear (right of panel-right, left of minimize):
-        // minimize starts at 1280 - 3*46 = 1142; gear center is 1142 - 8 - 14 = 1120.
-        let gear_pos = Pos2::new(1120.0, 20.0);
+        // Click on Settings gear (left of panel-right): minimize starts at 1280 - 3*46 = 1142,
+        // panel-right center is 1142 - 8 - 14 = 1120, gear center is 1120 - 14 - 4 - 14 = 1088.
+        let gear_pos = Pos2::new(1088.0, 20.0);
         let (_, cmds_press) = run_titlebar_frame(
             &ctx,
             &logo,
@@ -1380,6 +1422,90 @@ mod tests {
         assert!(!cmds_press.contains(&ViewportCommand::StartDrag));
         assert!(!cmds_rel.contains(&ViewportCommand::StartDrag));
         assert_eq!(acts_rel, vec![TitlebarAction::OpenSettings]);
+    }
+
+    #[test]
+    fn right_zone_orders_settings_then_panel_right_then_captions_in_every_tier() {
+        let model = TitlebarModel::from_state(
+            &sample_status(Some("on"), Some("on"), &"p".repeat(60)),
+            &ir_with_backend("docker"),
+            &BusState::default(),
+            ReviewMode::Docked,
+            false,
+            true,
+        );
+        for (w, want) in [
+            (760.0, Tier::Narrow),
+            (1000.0, Tier::Compact),
+            (1440.0, Tier::Full),
+        ] {
+            let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, TITLEBAR_H));
+            let z = right_zone_rects(bar);
+            let order = [z.settings, z.panel_right, z.minimize, z.maximize, z.close];
+            for pair in order.windows(2) {
+                assert!(
+                    pair[0].right() <= pair[1].left() + 0.01,
+                    "width {w}: right zone must read [Settings][panel-right][min][max][close]"
+                );
+            }
+            assert!((z.panel_right.right() + ITEM_GAP - z.minimize.left()).abs() < 0.01);
+            assert!((z.settings.right() + TOOL_PAIR_GAP - z.panel_right.left()).abs() < 0.01);
+            assert!((z.close.right() - w).abs() < 0.01);
+            assert!((w - z.settings.left() - RIGHT_ZONE_W).abs() < 0.01);
+
+            let l = compute_layout(&model, w);
+            assert_eq!(l.tier, want);
+            assert_eq!(l.right_w, RIGHT_ZONE_W);
+            assert!(
+                l.drag_gap >= MIN_DRAG_GAP - 0.5,
+                "width {w}: drag gap {}",
+                l.drag_gap
+            );
+        }
+    }
+
+    #[test]
+    fn settings_and_panel_right_clicks_hit_swapped_positions_in_every_tier() {
+        let ctx = egui::Context::default();
+        let logo = dummy_logo(&ctx);
+        let model = TitlebarModel::from_state(
+            &sample_status(Some("on"), Some("on"), "demo"),
+            &ir_with_backend("docker"),
+            &BusState::default(),
+            ReviewMode::Docked,
+            false,
+            false,
+        );
+        let mut time = 0.0;
+        for w in [760.0_f32, 1000.0, 1440.0] {
+            let z = right_zone_rects(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, TITLEBAR_H)));
+            for (pos, want) in [
+                (z.settings.center(), TitlebarAction::OpenSettings),
+                (z.panel_right.center(), TitlebarAction::ToggleReview),
+            ] {
+                let _ = run_titlebar_frame_w(&ctx, &logo, &model, vec![], false, time, w);
+                let press = vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ];
+                let _ = run_titlebar_frame_w(&ctx, &logo, &model, press, false, time + 0.05, w);
+                let release = vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }];
+                let (acts, _) =
+                    run_titlebar_frame_w(&ctx, &logo, &model, release, false, time + 0.1, w);
+                assert_eq!(acts, vec![want], "width {w} at {pos:?}");
+                time += 1.0;
+            }
+        }
     }
 
     #[test]
@@ -1445,7 +1571,7 @@ mod tests {
         );
 
         // Double-click on gear must not maximize.
-        let gear = Pos2::new(1120.0, 20.0);
+        let gear = Pos2::new(1088.0, 20.0);
         let _ = click_at(&ctx, gear, false, 5.0);
         let (_, cmds_gear) = click_at(&ctx, gear, false, 5.15);
         assert!(
