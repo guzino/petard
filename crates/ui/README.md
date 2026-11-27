@@ -2,7 +2,7 @@
 
 Native desktop shell for Petard IDE (egui/eframe). Talks to existing loopback APIs:
 
-- Surface `http://127.0.0.1:7410` (`/api/host/status`) and `ws://127.0.0.1:7410/ws` (Debugger Console op strips)
+- Surface `http://127.0.0.1:7410` (`/api/host/status`) and `ws://127.0.0.1:7410/ws` (Debugger Console log lines)
 - Host `http://127.0.0.1:7420/status` (fallback)
 
 Control/host daemons are unchanged. HTML `/board` stays until native parity.
@@ -33,4 +33,4 @@ With daemons up (`docker compose up`), the top bar polls host status every 2s.
 
 ## Layout (R0)
 
-Custom title bar (`decorations = false`): flame mark from `assets/petard-logo-flame.svg` (transparent, tight crop) as window icon + header logo, drag-to-move, min/max/close. Left nav, IR stub, Debugger Console full-width board strips (WS + HTTP seed) and mockup log lines, human-review stub, footer transport strip. Icons use `egui_material_icons` (plus drawn status dots) so mockup chrome never shows tofu. See Project store plan `docs/rust-ui-migration-plan.md`.
+Custom title bar (`decorations = false`): flame mark from `assets/petard-logo-flame.svg` (transparent, tight crop) as window icon + header logo, drag-to-move, min/max/close. Left nav, IR stub, Debugger Console mockup log lines (WS + HTTP seed, filtered tags), human-review stub, footer transport strip. Icons use `egui_material_icons` (plus drawn status dots) so mockup chrome never shows tofu. See Project store plan `docs/rust-ui-migration-plan.md`.
