@@ -1,11 +1,13 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Petard IDE native shell (R0): mockup chrome + host status ping.
+//! Petard IDE native shell (R0): mockup chrome + host status ping + WS ops console.
 
+mod bus;
 mod icons;
 mod theme;
 
+use bus::{BusState, OpRow};
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, Ui, Vec2};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
@@ -55,6 +57,7 @@ struct PetardApp {
     tokens: Tokens,
     nav: NavId,
     status: Arc<Mutex<StatusSnapshot>>,
+    bus: Arc<Mutex<BusState>>,
     last_poll: Option<Instant>,
 }
 
@@ -64,17 +67,25 @@ impl PetardApp {
         egui_material_icons::initialize(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &tokens);
         let status = Arc::new(Mutex::new(StatusSnapshot::default()));
-        spawn_status_poller(Arc::clone(&status));
+        let bus = Arc::new(Mutex::new(BusState::default()));
+        let host_up = Arc::new(Mutex::new(false));
+        spawn_status_poller(Arc::clone(&status), Arc::clone(&host_up));
+        bus::spawn_bus_poller(Arc::clone(&bus), host_up);
         Self {
             tokens,
             nav: NavId::IrGraph,
             status,
+            bus,
             last_poll: None,
         }
     }
 
     fn snapshot(&self) -> StatusSnapshot {
         self.status.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn bus_snapshot(&self) -> BusState {
+        self.bus.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
@@ -91,6 +102,7 @@ impl eframe::App for PetardApp {
         }
 
         let snap = self.snapshot();
+        let bus = self.bus_snapshot();
         let t = &self.tokens;
 
         egui::TopBottomPanel::top("top_bar")
@@ -157,7 +169,7 @@ impl eframe::App for PetardApp {
                     .show(ui, |ui| {
                         ui.set_min_height(console_h);
                         ui.set_max_height(console_h);
-                        draw_console_stub(ui, t);
+                        draw_console(ui, t, &bus);
                     });
             });
     }
@@ -319,7 +331,7 @@ fn draw_ir_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
     });
 }
 
-fn draw_console_stub(ui: &mut Ui, t: &Tokens) {
+fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("DEBUGGER CONSOLE")
@@ -327,34 +339,149 @@ fn draw_console_stub(ui: &mut Ui, t: &Tokens) {
                 .color(t.ink)
                 .size(13.0),
         );
-        icons::status_dot(ui, t.ok);
-        ui.label(RichText::new("Live").color(t.ok).size(12.0));
+        let (dot, label, label_color) = if bus.connected {
+            (t.ok, "Live", t.ok)
+        } else if bus.stub_note.as_deref().is_some_and(|n| n.starts_with("Host")) {
+            (t.cyan, "Host", t.cyan)
+        } else {
+            (t.danger, "Offline", t.danger)
+        };
+        icons::status_dot(ui, dot);
+        ui.label(RichText::new(label).color(label_color).size(12.0));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new("Agent: SemanticStepper (stub)").color(t.muted).size(12.0));
+            let right = if bus.connected {
+                format!("WS :7410 · {} ops", bus.ops.len())
+            } else if let Some(note) = &bus.stub_note {
+                note.clone()
+            } else {
+                "WS disconnected".into()
+            };
+            ui.label(RichText::new(right).color(t.muted).size(12.0));
         });
     });
     ui.add_space(6.0);
     Frame::NONE
         .fill(t.bg_deep)
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(10))
+        .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_min_height(ui.available_height());
             egui::ScrollArea::vertical().show(ui, |ui| {
-                let lines = [
-                    ("12:01:04", "[Agent]", "Waiting for WS bus (R1)…", t.ink),
-                    ("12:01:04", "[IR]", "No companion payload yet", t.muted),
-                    ("12:01:04", "[OK]", "Shell chrome up — status ping active", t.ok),
-                ];
-                for (ts, tag, msg, color) in lines {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(ts).color(t.muted).monospace().size(12.0));
-                        ui.label(RichText::new(tag).color(t.cyan).monospace().size(12.0));
-                        ui.label(RichText::new(msg).color(color).monospace().size(12.0));
-                    });
+                if bus.ops.is_empty() {
+                    ui.label(
+                        RichText::new("No op strips yet — waiting for surface WS snapshot.")
+                            .color(t.muted)
+                            .size(12.0),
+                    );
+                    return;
+                }
+                // Column header (board-like)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    header_cell(ui, t, "op", 72.0);
+                    header_cell(ui, t, "tool", 110.0);
+                    header_cell(ui, t, "route", 220.0);
+                    header_cell(ui, t, "dur", 72.0);
+                    header_cell(ui, t, "press", 72.0);
+                    header_cell(ui, t, "status", 90.0);
+                });
+                ui.add_space(4.0);
+                for row in &bus.ops {
+                    draw_op_strip(ui, t, row);
                 }
             });
         });
+}
+
+fn header_cell(ui: &mut Ui, t: &Tokens, label: &str, width: f32) {
+    ui.add_sized(
+        Vec2::new(width, 14.0),
+        egui::Label::new(RichText::new(label).color(t.muted).size(10.0).strong()),
+    );
+}
+
+fn draw_op_strip(ui: &mut Ui, t: &Tokens, row: &OpRow) {
+    let bg = if row.status == "in-flight" {
+        t.purple.gamma_multiply(0.12)
+    } else {
+        Color32::TRANSPARENT
+    };
+    Frame::NONE
+        .fill(bg)
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                strip_cell(
+                    ui,
+                    RichText::new(&row.op_id).monospace().size(11.0).color(t.muted),
+                    72.0,
+                );
+                let tool = if let Some(pid) = row.target_pid {
+                    format!("{}  pid {pid}", row.tool)
+                } else {
+                    row.tool.clone()
+                };
+                strip_cell(
+                    ui,
+                    RichText::new(tool).monospace().size(11.0).color(t.cyan),
+                    110.0,
+                );
+                let route = if row.args_summary.is_empty() {
+                    "-"
+                } else {
+                    row.args_summary.as_str()
+                };
+                strip_cell(
+                    ui,
+                    RichText::new(route).monospace().size(11.0).color(t.ink),
+                    220.0,
+                );
+                strip_cell(
+                    ui,
+                    RichText::new(bus::fmt_ms(bus::elapsed_or_duration(row)))
+                        .monospace()
+                        .size(11.0)
+                        .color(t.muted),
+                    72.0,
+                );
+                let press = row.press.as_deref().unwrap_or("-");
+                let press_color = match press {
+                    "pressed" => t.purple,
+                    "released" => t.ok,
+                    _ => t.muted,
+                };
+                strip_cell(
+                    ui,
+                    RichText::new(press).monospace().size(11.0).color(press_color),
+                    72.0,
+                );
+                let status_color = match row.status.as_str() {
+                    "in-flight" | "live" => t.ok,
+                    "error" | "failed" => t.danger,
+                    "pending" => t.muted,
+                    _ => t.ink,
+                };
+                let status_label = if let Some(stop) = &row.stop_kind {
+                    format!("{} · {stop}", row.status)
+                } else {
+                    row.status.clone()
+                };
+                strip_cell(
+                    ui,
+                    RichText::new(status_label)
+                        .monospace()
+                        .size(11.0)
+                        .color(status_color),
+                    90.0,
+                );
+            });
+        });
+}
+
+fn strip_cell(ui: &mut Ui, text: RichText, width: f32) {
+    ui.add_sized(Vec2::new(width, 16.0), egui::Label::new(text).truncate());
 }
 
 fn draw_review_stub(ui: &mut Ui, t: &Tokens) {
@@ -523,11 +650,15 @@ fn display_status(h: &HostStatus) -> &str {
     }
 }
 
-fn spawn_status_poller(slot: Arc<Mutex<StatusSnapshot>>) {
+fn spawn_status_poller(slot: Arc<Mutex<StatusSnapshot>>, host_up: Arc<Mutex<bool>>) {
     std::thread::Builder::new()
         .name("petard-status-ping".into())
         .spawn(move || loop {
             let next = ping_host();
+            let up = next.error.is_none() && next.host.is_some();
+            if let Ok(mut g) = host_up.lock() {
+                *g = up;
+            }
             if let Ok(mut g) = slot.lock() {
                 *g = next;
             }
