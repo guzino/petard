@@ -664,7 +664,7 @@ fn paint(
                 painter.rect_stroke(
                     cell_rect,
                     CornerRadius::same(2),
-                    Stroke::new(1.0, c),
+                    Stroke::new(1.0_f32, c),
                     StrokeKind::Inside,
                 );
             }
@@ -702,7 +702,7 @@ fn paint(
                 let uy = cell_rect.bottom() - 1.0;
                 painter.line_segment(
                     [Pos2::new(hx, uy), Pos2::new(hx + 2.0 * geo.char_w, uy)],
-                    Stroke::new(1.5, t.amber),
+                    Stroke::new(1.5_f32, t.amber),
                 );
             }
             if geo.ascii {
