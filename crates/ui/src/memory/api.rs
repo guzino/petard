@@ -6,6 +6,8 @@
 //! Every call goes through [`MemoryApi`] so the UI thread never performs HTTP itself: the live
 //! feed runs these on worker threads, and tests substitute a mock transport.
 
+use super::ledger::{MemOpDto, OpsDto};
+use crate::review::feed::ConstraintItemDto;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -15,6 +17,8 @@ use std::time::Duration;
 pub const SCHEMA: u32 = 1;
 pub const MAPS_PAGE_LIMIT: usize = 2048;
 pub const MAPS_MAX_PAGES: usize = 8;
+pub const OPS_PAGE_LIMIT: usize = 1000;
+pub const OPS_MAX_PAGES: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TargetDto {
@@ -232,6 +236,9 @@ pub struct MemoryWsEvent {
     pub hash: Option<String>,
     #[serde(default)]
     pub total: Option<u64>,
+    /// Ledger summary carried by a `memory_op` event (no bytes).
+    #[serde(skip)]
+    pub op: Option<MemOpDto>,
 }
 
 impl MemoryWsEvent {
@@ -243,7 +250,11 @@ impl MemoryWsEvent {
         ) {
             return None;
         }
-        serde_json::from_value(v.clone()).ok()
+        let mut ev: Self = serde_json::from_value(v.clone()).ok()?;
+        if kind == "memory_op" {
+            ev.op = serde_json::from_value(v.clone()).ok();
+        }
+        Some(ev)
     }
 }
 
@@ -285,6 +296,7 @@ impl ApiError {
 pub trait MemoryApi: Send + Sync + 'static {
     fn get(&self, path: &str) -> Result<(u16, String), String>;
     fn post(&self, path: &str, body: &Value) -> Result<(u16, String), String>;
+    fn delete(&self, path: &str) -> Result<(u16, String), String>;
 }
 
 /// Production transport against the configured control surface.
@@ -299,6 +311,12 @@ impl MemoryApi for UreqApi {
     fn post(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
         let req = ureq::post(&crate::endpoints::surface(path)).timeout(Duration::from_millis(2000));
         finish(req.send_json(body.clone()))
+    }
+
+    fn delete(&self, path: &str) -> Result<(u16, String), String> {
+        let req =
+            ureq::delete(&crate::endpoints::surface(path)).timeout(Duration::from_millis(2000));
+        finish(req.call())
     }
 }
 
@@ -435,6 +453,61 @@ pub fn eval(
     parse_reply(api.post("/api/memory/eval", &body))
 }
 
+/// One page of agent memory ops after `since_seq` (ascending), with bytes.
+pub fn fetch_ops(
+    api: &dyn MemoryApi,
+    target: &str,
+    since_seq: Option<u64>,
+) -> Result<OpsDto, ApiError> {
+    let mut path =
+        format!("/api/memory/ops?target={target}&include_bytes=1&limit={OPS_PAGE_LIMIT}");
+    if let Some(s) = since_seq {
+        path.push_str(&format!("&since_seq={s}"));
+    }
+    parse_reply(api.get(&path))
+}
+
+/// Follows `next_seq` (bounded) from `since_seq`.
+pub fn fetch_all_ops(
+    api: &dyn MemoryApi,
+    target: &str,
+    since_seq: Option<u64>,
+) -> Result<OpsDto, ApiError> {
+    let mut first = fetch_ops(api, target, since_seq)?;
+    let mut pages = 1;
+    while let Some(next) = first.next_seq.take() {
+        if pages >= OPS_MAX_PAGES {
+            break;
+        }
+        let page = fetch_ops(api, target, Some(next))?;
+        first.ops.extend(page.ops);
+        first.next_seq = page.next_seq;
+        pages += 1;
+    }
+    Ok(first)
+}
+
+/// Reply of `POST /api/constraints` and `DELETE /api/constraints/:id`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ConstraintsReplyDto {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub constraints: Vec<ConstraintItemDto>,
+}
+
+pub fn post_constraint(api: &dyn MemoryApi, body: &Value) -> Result<ConstraintsReplyDto, ApiError> {
+    parse_reply(api.post("/api/constraints", body))
+}
+
+pub fn delete_constraint(api: &dyn MemoryApi, id: &str) -> Result<ConstraintsReplyDto, ApiError> {
+    let path = format!(
+        "/api/constraints/{}",
+        crate::review::feed::percent_encode(id)
+    );
+    parse_reply(api.delete(&path))
+}
+
 pub fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
     if !s.len().is_multiple_of(2) {
@@ -502,6 +575,10 @@ pub(crate) mod tests {
 
         fn post(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
             self.answer(&format!("{path} {body}"))
+        }
+
+        fn delete(&self, path: &str) -> Result<(u16, String), String> {
+            self.answer(&format!("DELETE {path}"))
         }
     }
 
@@ -621,6 +698,62 @@ pub(crate) mod tests {
         let calls = api.calls.lock().unwrap();
         assert!(calls[1].0.contains("addr=0x401190&len=16&epoch=0"));
         assert!(calls[4].0.contains("\"epoch\":0"));
+    }
+
+    #[test]
+    fn ops_pages_follow_next_seq_and_constraint_calls_hit_their_routes() {
+        let api = MockApi::default();
+        let mut first: Value = serde_json::from_str(&fixture("ops.json")).unwrap();
+        first["ops"] = json!([first["ops"][0].clone()]);
+        first["next_seq"] = json!(1);
+        api.reply("/api/memory/ops?", 200, &first.to_string());
+        api.reply("/api/memory/ops?", 200, &fixture("ops.json"));
+        let all = fetch_all_ops(&api, "pid:40", Some(0)).unwrap();
+        assert_eq!(all.ops.len(), 3, "both pages concatenated");
+        {
+            let calls = api.calls.lock().unwrap();
+            assert!(calls[0].0.contains("target=pid:40&include_bytes=1"));
+            assert!(calls[0].0.ends_with("&since_seq=0"));
+            assert!(calls[1].0.ends_with("&since_seq=1"));
+        }
+
+        let reply = json!({"ok": true, "id": "contract:protect-header",
+            "constraints": [serde_json::from_str::<Value>(&fixture("constraint_memory.json")).unwrap()]});
+        api.reply("/api/constraints ", 200, &reply.to_string());
+        let out = post_constraint(&api, &json!({"text": "x"})).unwrap();
+        assert_eq!(out.constraints[0].memory.as_ref().unwrap().addr, 0x404000);
+        api.reply(
+            "DELETE /api/constraints/contract%3Aprotect-header",
+            200,
+            r#"{"constraints":[]}"#,
+        );
+        assert!(delete_constraint(&api, "contract:protect-header")
+            .unwrap()
+            .constraints
+            .is_empty());
+        api.reply(
+            "DELETE /api/constraints/",
+            404,
+            r#"{"error":"no_constraint"}"#,
+        );
+        assert!(matches!(
+            delete_constraint(&api, "contract:gone").unwrap_err(),
+            ApiError::NotFound(_)
+        ));
+    }
+
+    #[test]
+    fn ws_memory_op_carries_a_ledger_summary() {
+        let v: Value = serde_json::from_str(&fixture("ws_memory_op.json")).unwrap();
+        let ev = MemoryWsEvent::parse(&v).unwrap();
+        let op = ev.op.unwrap();
+        assert_eq!(
+            (op.seq, op.op_id.as_str(), op.kind.as_str()),
+            (2, "op-0002", "write")
+        );
+        assert!(op.after_b64.is_none());
+        let epoch: Value = serde_json::from_str(&fixture("ws_memory_epoch.json")).unwrap();
+        assert!(MemoryWsEvent::parse(&epoch).unwrap().op.is_none());
     }
 
     #[test]

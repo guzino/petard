@@ -6,13 +6,15 @@
 //! live `/api/memory/*` view (full maps, target state, registers) when the control serves it.
 
 use super::api::{RegionDto, TargetDto};
-use super::live::{Availability, LiveFeed, RegsState};
+use super::ledger::{GuardRange, LedgerOp};
+use super::live::{Availability, GuardStatus, LiveFeed, RegsState};
 use crate::bus::BusState;
 use crate::ir_graph::feed::{IrFeedState, IrNodeDto};
 use crate::review::feed::{ConstraintItemDto, OpChipDto, ReviewFeedState};
-use crate::transport::{HostRunView, PauseInfo, RunControlStore, RunState};
+use crate::transport::{HostRunView, MemoryPreview, PauseInfo, RunControlStore, RunState};
 use crate::StatusSnapshot;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryLifecycle {
@@ -35,6 +37,9 @@ pub enum MemoryLifecycle {
         summary: String,
         detail: Option<String>,
         addr: Option<u64>,
+        /// Structured `pause.memory_preview` (M1.4); `None` on older hosts.
+        preview: Option<Box<MemoryPreview>>,
+        pause_id: Option<u64>,
     },
     Exited {
         pid: String,
@@ -122,6 +127,8 @@ pub struct MemoryOpItem {
     pub summary: String,
     pub ir_node_id: Option<String>,
     pub cited_in_rev: Option<u32>,
+    /// Ledger record (turn, call, bytes) when `/api/memory/ops` served this op.
+    pub prov: Option<Arc<LedgerOp>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +139,8 @@ pub struct MemoryGuardItem {
     pub text: String,
     pub author: String,
     pub active: bool,
+    /// Address range of a memory-scoped constraint.
+    pub memory: Option<GuardRange>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -168,6 +177,11 @@ pub struct LiveView {
     pub cache_bytes: usize,
     pub last_fetch_ms: Option<u64>,
     pub sandbox_backend: String,
+    /// Ledger ops of the shown target, newest first.
+    pub ops: Vec<Arc<LedgerOp>>,
+    /// Constraints returned by our last POST/DELETE, until the Review feed catches up.
+    pub constraints: Option<Vec<ConstraintItemDto>>,
+    pub guard_status: Option<GuardStatus>,
 }
 
 impl LiveView {
@@ -187,12 +201,19 @@ impl LiveView {
                     .map(|m| m.total.max(m.regions.len() as u64))
                     .unwrap_or(0),
                 regions: maps.map(|m| m.regions.clone()).unwrap_or_default(),
-                target,
                 last_error: s.last_error.clone(),
                 pending_fetches: s.pending_fetches,
                 cache_bytes: s.cache.bytes(),
                 last_fetch_ms: s.last_fetch_ms,
                 sandbox_backend: s.sandbox_backend.clone(),
+                ops: target
+                    .as_ref()
+                    .and_then(|t| s.ledgers.get(&t.target_id))
+                    .map(|l| l.newest_first())
+                    .unwrap_or_default(),
+                constraints: s.constraints_override.clone(),
+                guard_status: s.guard_status.clone(),
+                target,
             }
         })
     }
@@ -400,6 +421,7 @@ impl MemoryModel {
                             summary,
                             ir_node_id: Some(n.id.clone()),
                             cited_in_rev: None,
+                            prov: None,
                         });
                     }
                     "breakpoint" => {
@@ -427,6 +449,7 @@ impl MemoryModel {
                             summary,
                             ir_node_id: Some(n.id.clone()),
                             cited_in_rev: None,
+                            prov: None,
                         });
                     }
                     _ => {}
@@ -512,6 +535,7 @@ impl MemoryModel {
                 summary: line.message.clone(),
                 ir_node_id: None,
                 cited_in_rev: None,
+                prov: None,
             });
         }
 
@@ -524,8 +548,7 @@ impl MemoryModel {
             _ => None,
         };
         if let Some(p) = pending_write_pause {
-            let addr = extract_hex_addr(&p.summary)
-                .or_else(|| p.args_detail.as_deref().and_then(extract_hex_addr));
+            let addr = pause_write_addr(p);
             let region_label = addr
                 .and_then(|a| find_containing_region(&model.regions, a))
                 .map(|r| format!("{} {}", r.group, r.perms).trim().to_string())
@@ -543,6 +566,7 @@ impl MemoryModel {
                     summary: p.summary.clone(),
                     ir_node_id: None,
                     cited_in_rev: None,
+                    prov: None,
                 },
             );
         }
@@ -559,15 +583,18 @@ impl MemoryModel {
         model.lifecycle = Some(if surface_offline {
             MemoryLifecycle::Offline
         } else if let Some(p) = pending_write_pause {
-            let addr = extract_hex_addr(&p.summary)
-                .or_else(|| p.args_detail.as_deref().and_then(extract_hex_addr));
             MemoryLifecycle::GatePending {
                 pid: pid_str,
                 program: prog_str,
                 tool: p.tool.clone().unwrap_or_else(|| "write_memory".into()),
                 summary: p.summary.clone(),
                 detail: p.args_detail.clone(),
-                addr,
+                addr: pause_write_addr(p),
+                preview: p.memory_preview.clone().map(Box::new),
+                pause_id: match &run.view {
+                    HostRunView::Live(r) => r.pause_id,
+                    _ => None,
+                },
             }
         } else if has_live_target {
             let is_running = matches!(
@@ -609,6 +636,14 @@ impl MemoryModel {
         }
         if !live.sandbox_backend.is_empty() {
             self.sandbox_backend = live.sandbox_backend.clone();
+        }
+        self.merge_ledger(&live.ops);
+        if let Some(cs) = live.constraints.as_ref() {
+            self.guards = cs
+                .iter()
+                .filter(|c| c.active)
+                .map(guard_from_constraint)
+                .collect();
         }
         let keep = matches!(
             self.lifecycle,
@@ -673,6 +708,91 @@ impl MemoryModel {
         }
         self.live = Some(live);
     }
+
+    /// Folds ledger ops (newest first) into the activity list: IR / Review / WS items with
+    /// the same `op_id` gain provenance, `[Mem]` log lines they explain are dropped, and the
+    /// rest follow. The pending gate stays first.
+    fn merge_ledger(&mut self, ledger: &[Arc<LedgerOp>]) {
+        if ledger.is_empty() {
+            return;
+        }
+        let mut rest = std::mem::take(&mut self.ops);
+        let gate: Vec<MemoryOpItem> = rest
+            .iter()
+            .position(|o| o.kind == MemoryOpKind::Gate)
+            .map(|i| vec![rest.remove(i)])
+            .unwrap_or_default();
+        let mut merged = Vec::with_capacity(ledger.len() + rest.len());
+        for op in ledger {
+            let d = &op.dto;
+            let kind = if op.is_write() {
+                MemoryOpKind::Write
+            } else {
+                MemoryOpKind::Read
+            };
+            let mut item = match rest
+                .iter()
+                .position(|o| o.op_id.as_deref() == Some(d.op_id.as_str()))
+            {
+                Some(i) => rest.remove(i),
+                None => MemoryOpItem {
+                    key: format!("op:{}", d.op_id),
+                    kind,
+                    op_id: Some(d.op_id.clone()),
+                    tool: d.tool.clone(),
+                    addr: None,
+                    len: None,
+                    region_label: String::new(),
+                    summary: String::new(),
+                    ir_node_id: None,
+                    cited_in_rev: None,
+                    prov: None,
+                },
+            };
+            item.kind = kind;
+            item.addr = Some(d.addr);
+            item.len = Some(d.len.max(1));
+            if !d.tool.is_empty() {
+                item.tool = d.tool.clone();
+            }
+            item.summary = format!("{} +{} B", format_addr_compact(d.addr), d.len);
+            item.region_label = find_containing_region(&self.regions, d.addr)
+                .map(|r| format!("{} {}", r.group, r.perms).trim().to_string())
+                .unwrap_or_else(|| {
+                    if d.region.is_empty() {
+                        "unmapped".into()
+                    } else {
+                        path_basename(&d.region).to_string()
+                    }
+                });
+            if item.ir_node_id.is_none() {
+                item.ir_node_id = d.ir_node_id.clone();
+            }
+            if item.cited_in_rev.is_none() {
+                item.cited_in_rev = d.review_rev;
+            }
+            item.prov = Some(Arc::clone(op));
+            merged.push(item);
+        }
+        rest.retain(|o| {
+            !(o.key.starts_with("ws:")
+                && ledger.iter().any(|l| {
+                    Some(l.dto.addr) == o.addr && l.is_write() == (o.kind == MemoryOpKind::Write)
+                }))
+        });
+        self.ops = gate;
+        self.ops.extend(merged);
+        self.ops.extend(rest);
+    }
+}
+
+/// Paused write address: the structured preview when present, else parsed from the text.
+fn pause_write_addr(p: &PauseInfo) -> Option<u64> {
+    p.memory_preview
+        .as_ref()
+        .map(|m| m.addr)
+        .or_else(|| extract_hex_addr(&p.summary))
+        .or_else(|| p.args_detail.as_deref().and_then(extract_hex_addr))
 }
 
 /// Returns `true` if a Review `evidence_ops` tool routes to the Memory tab.
@@ -748,6 +868,7 @@ fn op_from_review_evidence(
         summary: ev.summary.clone(),
         ir_node_id: None,
         cited_in_rev: Some(rev),
+        prov: None,
     }
 }
 
@@ -759,6 +880,14 @@ fn guard_from_constraint(c: &ConstraintItemDto) -> MemoryGuardItem {
         text: c.text.clone(),
         author: format!("{:?}", c.author).to_ascii_lowercase(),
         active: c.active,
+        memory: c.memory.as_ref().map(|m| GuardRange {
+            id: c.id.clone(),
+            target_id: m.target_id.clone(),
+            addr: m.addr,
+            len: m.len,
+            rule: m.rule.clone(),
+            kind: format!("{:?}", c.kind).to_ascii_lowercase(),
+        }),
     }
 }
 

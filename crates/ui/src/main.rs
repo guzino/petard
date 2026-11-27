@@ -549,19 +549,27 @@ impl eframe::App for PetardApp {
                 self.focus_chat_composer = true;
             }
             TransportUiEffect::InspectPendingWrite => {
-                let (summary, detail) = self
+                let (summary, detail, addr) = self
                     .run_store
                     .lock()
                     .ok()
                     .and_then(|g| match &g.view {
                         transport::HostRunView::Live(r) => r.pause.as_ref().map(|p| {
-                            (p.summary.clone(), p.args_detail.clone())
+                            (
+                                p.summary.clone(),
+                                p.args_detail.clone(),
+                                p.memory_preview.as_ref().map(|m| m.addr),
+                            )
                         }),
                         _ => None,
                     })
                     .unwrap_or_default();
                 self.memory_view
-                    .queue_deep_link(MemoryDeepLink::PendingWrite { summary, detail });
+                    .queue_deep_link(MemoryDeepLink::PendingWrite {
+                        summary,
+                        detail,
+                        addr,
+                    });
                 self.nav = NavId::Memory;
             }
             TransportUiEffect::None => {}
@@ -693,7 +701,14 @@ impl eframe::App for PetardApp {
                 ctx.screen_rect().width(),
                 self.review_view.mode,
             );
-            memory::handle_memory_shortcuts(ctx, &mut self.memory_view, review_drawer_open);
+            memory::handle_memory_shortcuts_gated(
+                ctx,
+                &mut self.memory_view,
+                memory::ShortcutGates {
+                    review_drawer_open,
+                    review_pane_hovered: self.review_view.pane_hovered,
+                },
+            );
         }
 
         let mut memory_actions: Vec<MemoryAction> = Vec::new();
@@ -756,6 +771,10 @@ impl eframe::App for PetardApp {
                             Some(&self.memory_live),
                         );
                         memory_actions = acts;
+                        if self.memory_live.take_review_refresh() {
+                            self.review_dirty
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                     NavId::Console => draw_console(ui, t, &bus, &mut self.console_flash),
                     other => draw_nav_stub(ui, t, other),
@@ -802,6 +821,35 @@ impl eframe::App for PetardApp {
                             Instant::now(),
                         ));
                     }
+                }
+                MemoryAction::ApproveGate => {
+                    if !transport::approve_gate_once(ctx, &mut self.transport_ui, &self.run_store) {
+                        self.toast = Some((
+                            "Approve already sent for this pause, or Step is unavailable".into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                MemoryAction::StopRun => {
+                    if !transport::request_stop(
+                        ctx,
+                        &mut self.transport_ui,
+                        &self.run_store,
+                        &self.review_dirty,
+                    ) {
+                        self.toast = Some((
+                            "Stop is not available in the current run state".into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                MemoryAction::AskAgent(text) => {
+                    apply_ask_agent(&mut self.chat_draft, &text);
+                    self.nav = NavId::Agents;
+                    self.focus_chat_composer = true;
+                }
+                MemoryAction::OpenReviewRev { revision, op_id } => {
+                    self.review_view.focus_evidence(revision, op_id);
                 }
             }
         }
@@ -1300,6 +1348,17 @@ fn draw_agents_chat(
                 });
         },
     );
+}
+
+/// Pre-fills the Chat composer from Memory "Ask Agent": replaces an empty draft, else
+/// appends after a blank line so nothing the user typed is lost.
+fn apply_ask_agent(draft: &mut String, text: &str) {
+    if draft.trim().is_empty() {
+        *draft = text.to_string();
+    } else {
+        draft.push_str("\n\n");
+        draft.push_str(text);
+    }
 }
 
 fn draw_agents_composer(
@@ -1954,6 +2013,16 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ask_agent_prefills_an_empty_composer_and_appends_to_a_draft() {
+        let mut draft = String::new();
+        apply_ask_agent(&mut draft, "[Memory] About pid 40\nQuestion: ");
+        assert_eq!(draft, "[Memory] About pid 40\nQuestion: ");
+        let mut typed = "why is this 42?".to_string();
+        apply_ask_agent(&mut typed, "[Memory] About pid 40");
+        assert_eq!(typed, "why is this 42?\n\n[Memory] About pid 40");
+    }
 
     #[test]
     fn nav_auto_collapses_below_threshold() {

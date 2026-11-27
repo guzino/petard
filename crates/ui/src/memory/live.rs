@@ -1,14 +1,17 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Live Memory feed: targets, full maps, registers and page reads from `/api/memory/*`, plus
-//! WS `memory_epoch` / `memory_regions_changed`.
+//! Live Memory feed: targets, full maps, registers, page reads and the agent op ledger from
+//! `/api/memory/*`, memory guards via `/api/constraints`, plus WS `memory_epoch` /
+//! `memory_regions_changed` / `memory_op`.
 //!
 //! The UI thread only queues work and reads shared state; every request runs on a worker
 //! thread and ends with a repaint. Nothing here selects or resumes a target.
 
 use super::api::{self, ApiError, MapsDto, MemoryApi, MemoryWsEvent, RegsDto, TargetDto};
 use super::cache::{self, Cell, PageCache, PageKey, Version};
+use super::ledger::Ledger;
+use crate::review::feed::ConstraintItemDto;
 use eframe::egui;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,6 +20,11 @@ use std::time::{Duration, Instant};
 const TARGETS_REFRESH: Duration = Duration::from_millis(1500);
 const OFFLINE_RETRY: Duration = Duration::from_millis(3000);
 const MAX_READS_IN_FLIGHT: usize = 2;
+const OPS_REFRESH: Duration = Duration::from_millis(3000);
+/// Exited and detached targets keep their ledger; it only changes when review cites an op.
+const OPS_REFRESH_GONE: Duration = Duration::from_millis(15_000);
+/// Our POST/DELETE reply wins over the Review feed this long, until it refreshes.
+const CONSTRAINTS_OVERRIDE_TTL: Duration = Duration::from_millis(4000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Availability {
@@ -57,6 +65,15 @@ pub enum EvalOutcome {
     Error(String),
 }
 
+/// Outcome of the last guard submit or removal, shown in the popover and the rail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardStatus {
+    Sending,
+    Added(String),
+    Removed(String),
+    Failed(String),
+}
+
 #[derive(Debug, Default)]
 pub struct LiveShared {
     pub availability: Availability,
@@ -79,6 +96,18 @@ pub struct LiveShared {
     pub next_eval_id: u64,
     /// Bumped whenever shared state changes, so the UI can skip rebuilding derived models.
     pub generation: u64,
+    pub ledgers: HashMap<String, Ledger>,
+    pub ops_in_flight: HashSet<String>,
+    pub ops_fetched: HashMap<String, Instant>,
+    /// Targets with WS `memory_op` summaries whose bytes are not fetched yet.
+    pub ops_dirty: HashSet<String>,
+    /// The control serves no `/api/memory/ops` (pre-M1.3).
+    pub ops_missing: bool,
+    pub constraints_override: Option<Vec<ConstraintItemDto>>,
+    pub constraints_at: Option<Instant>,
+    pub guard_status: Option<GuardStatus>,
+    /// Set after a constraint changed, until the app marks Review dirty.
+    pub review_refresh: bool,
 }
 
 impl LiveShared {
@@ -89,6 +118,21 @@ impl LiveShared {
     fn apply_ws(&mut self, ev: &MemoryWsEvent) {
         self.generation += 1;
         self.needs_targets = true;
+        if let Some(op) = ev.op.clone() {
+            let target = if op.target_id.is_empty() {
+                ev.target_id.clone()
+            } else {
+                op.target_id.clone()
+            };
+            if self
+                .ledgers
+                .entry(target.clone())
+                .or_default()
+                .ingest_summary(op)
+            {
+                self.ops_dirty.insert(target);
+            }
+        }
         if let Some(t) = self
             .targets
             .iter_mut()
@@ -205,6 +249,45 @@ impl LiveShared {
         }
     }
 
+    fn apply_ops(&mut self, target: &str, res: Result<super::ledger::OpsDto, ApiError>) {
+        self.ops_in_flight.remove(target);
+        self.ops_fetched.insert(target.to_string(), Instant::now());
+        self.generation += 1;
+        match res {
+            Ok(dto) => {
+                self.ledgers
+                    .entry(target.to_string())
+                    .or_default()
+                    .ingest_page(dto.ops);
+            }
+            Err(ApiError::NotFound(e)) if e == "no_route" || e == "not_found" => {
+                self.ops_missing = true;
+            }
+            Err(ApiError::NotFound(_)) => {}
+            Err(e) => self.last_error = Some(e.message()),
+        }
+    }
+
+    fn apply_constraints(
+        &mut self,
+        res: Result<api::ConstraintsReplyDto, ApiError>,
+        removed: Option<&str>,
+    ) {
+        self.generation += 1;
+        match res {
+            Ok(dto) => {
+                self.guard_status = Some(match removed {
+                    Some(id) => GuardStatus::Removed(id.to_string()),
+                    None => GuardStatus::Added(dto.id.unwrap_or_default()),
+                });
+                self.constraints_override = Some(dto.constraints);
+                self.constraints_at = Some(Instant::now());
+                self.review_refresh = true;
+            }
+            Err(e) => self.guard_status = Some(GuardStatus::Failed(e.message())),
+        }
+    }
+
     fn finish_read(&mut self, keys: &[PageKey], elapsed: Duration) {
         for k in keys {
             self.inflight.remove(k);
@@ -314,9 +397,15 @@ impl LiveFeed {
         }
     }
 
-    /// Per-frame scheduling: refresh the roster, then maps and registers of `selected`.
+    /// Per-frame scheduling: refresh the roster, then maps, registers and ops of `selected`.
     pub fn tick(&self, selected: Option<&str>) {
-        let (want_targets, want_maps, want_regs) = self.with(|s| {
+        let (want_targets, want_maps, want_regs, want_ops) = self.with(|s| {
+            if s.constraints_at
+                .is_some_and(|t| t.elapsed() >= CONSTRAINTS_OVERRIDE_TTL)
+            {
+                s.constraints_override = None;
+                s.constraints_at = None;
+            }
             let age_limit = if s.availability == Availability::Offline {
                 OFFLINE_RETRY
             } else {
@@ -348,7 +437,23 @@ impl LiveFeed {
                     t.target_id.clone()
                 })
             });
-            (want_targets, want_maps, want_regs)
+            let want_ops = sel.as_ref().filter(|_| !s.ops_missing).and_then(|t| {
+                let id = &t.target_id;
+                let every = if t.is_gone() {
+                    OPS_REFRESH_GONE
+                } else {
+                    OPS_REFRESH
+                };
+                let due = s.ops_fetched.get(id).is_none_or(|at| at.elapsed() >= every);
+                let need = (due || s.ops_dirty.contains(id)) && !s.ops_in_flight.contains(id);
+                need.then(|| {
+                    s.ops_in_flight.insert(id.clone());
+                    s.ops_dirty.remove(id);
+                    let since = s.ledgers.get(id).map(|l| l.page_seq).filter(|n| *n > 0);
+                    (id.clone(), since)
+                })
+            });
+            (want_targets, want_maps, want_regs, want_ops)
         });
 
         if want_targets {
@@ -384,6 +489,57 @@ impl LiveFeed {
                 }),
             );
         }
+        if let Some((target, since)) = want_ops {
+            let (api, shared, repaint) = self.parts();
+            self.spawn(
+                "ops",
+                Box::new(move || {
+                    let res = api::fetch_all_ops(api.as_ref(), &target, since);
+                    lock(&shared).apply_ops(&target, res);
+                    Self::done(&repaint);
+                }),
+            );
+        }
+    }
+
+    /// Posts a memory constraint (`/api/constraints` with `memory`) on a worker thread.
+    pub fn submit_constraint(&self, body: serde_json::Value) {
+        self.with(|s| {
+            s.guard_status = Some(GuardStatus::Sending);
+            s.generation += 1;
+        });
+        let (api, shared, repaint) = self.parts();
+        self.spawn(
+            "guard-add",
+            Box::new(move || {
+                let res = api::post_constraint(api.as_ref(), &body);
+                lock(&shared).apply_constraints(res, None);
+                Self::done(&repaint);
+            }),
+        );
+    }
+
+    /// Retires a constraint (`DELETE /api/constraints/:id`) on a worker thread.
+    pub fn remove_constraint(&self, id: &str) {
+        self.with(|s| {
+            s.guard_status = Some(GuardStatus::Sending);
+            s.generation += 1;
+        });
+        let (api, shared, repaint) = self.parts();
+        let id = id.to_string();
+        self.spawn(
+            "guard-del",
+            Box::new(move || {
+                let res = api::delete_constraint(api.as_ref(), &id);
+                lock(&shared).apply_constraints(res, Some(&id));
+                Self::done(&repaint);
+            }),
+        );
+    }
+
+    /// `true` once after a constraint changed, so the app can refresh Review.
+    pub fn take_review_refresh(&self) -> bool {
+        self.with(|s| std::mem::take(&mut s.review_refresh))
     }
 
     fn parts(
@@ -742,6 +898,83 @@ pub(crate) mod tests {
         ev.write_seq = Some(2);
         feed.apply_ws_event(&ev);
         assert_eq!(seq(), 7);
+    }
+
+    #[test]
+    fn ops_load_incrementally_and_ws_summaries_trigger_a_byte_fetch() {
+        let api = Arc::new(MockApi::default());
+        api.reply("/api/memory/targets", 200, &fixture("targets.json"));
+        api.reply("/api/memory/maps", 200, &maps_page(&fixture("maps.json")));
+        api.reply("/api/memory/regs", 200, &fixture("regs.json"));
+        api.reply("/api/memory/ops?", 200, &fixture("ops.json"));
+        let feed = inline_feed(Arc::clone(&api));
+        feed.tick(None);
+        feed.tick(Some("pid:40"));
+        assert_eq!(feed.with(|s| s.ledgers["pid:40"].len()), 2);
+        assert_eq!(feed.with(|s| s.ledgers["pid:40"].page_seq), 2);
+
+        // Not due yet: no refetch until a WS summary arrives.
+        let n_calls = api.calls.lock().unwrap().len();
+        feed.tick(Some("pid:40"));
+        let ops_calls = |api: &MockApi| {
+            api.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(p, _)| p.starts_with("/api/memory/ops"))
+                .count()
+        };
+        assert_eq!(ops_calls(&api), 1);
+        let raw = serde_json::json!({
+            "type": "memory_op", "target_id": "pid:40", "seq": 3, "op_id": "op-0003",
+            "kind": "read", "addr": 4210692, "len": 4, "write_seq": 1
+        });
+        feed.apply_ws_event(&MemoryWsEvent::parse(&raw).unwrap());
+        assert_eq!(feed.with(|s| s.ledgers["pid:40"].len()), 3);
+        api.reply("/api/memory/ops?", 200, r#"{"ops":[],"next_seq":null}"#);
+        feed.tick(Some("pid:40"));
+        assert_eq!(ops_calls(&api), 2);
+        let calls = api.calls.lock().unwrap();
+        assert!(calls.len() > n_calls);
+        assert!(
+            calls.last().unwrap().0.ends_with("&since_seq=2"),
+            "incremental from the last page seq: {:?}",
+            calls.last()
+        );
+    }
+
+    #[test]
+    fn constraint_submit_and_remove_override_review_until_it_refreshes() {
+        let api = Arc::new(MockApi::default());
+        let item: serde_json::Value =
+            serde_json::from_str(&fixture("constraint_memory.json")).unwrap();
+        let reply =
+            serde_json::json!({"ok": true, "id": "contract:protect-header", "constraints": [item]});
+        api.reply("/api/constraints ", 200, &reply.to_string());
+        let feed = inline_feed(Arc::clone(&api));
+        feed.submit_constraint(serde_json::json!({"text": "guard"}));
+        assert_eq!(
+            feed.with(|s| s.guard_status.clone()),
+            Some(GuardStatus::Added("contract:protect-header".into()))
+        );
+        assert_eq!(
+            feed.with(|s| s.constraints_override.as_ref().map(|c| c.len())),
+            Some(1)
+        );
+        assert!(feed.take_review_refresh());
+        assert!(!feed.take_review_refresh());
+
+        api.reply(
+            "DELETE /api/constraints/",
+            404,
+            r#"{"error":"no_constraint"}"#,
+        );
+        feed.remove_constraint("contract:gone");
+        assert!(matches!(
+            feed.with(|s| s.guard_status.clone()),
+            Some(GuardStatus::Failed(_))
+        ));
+        assert!(!feed.take_review_refresh());
     }
 
     #[test]

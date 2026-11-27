@@ -9,13 +9,15 @@ use super::feed::{
     format_addr_compact, format_bytes, MemoryModel, MemoryOpItem, MemoryOpKind, MemoryRegionItem,
 };
 use super::layout::{log_scaled_strip_bars, MemoryLayoutReport};
-use super::{MemorySelection, MemoryViewState, RegionFilter};
+use super::ledger::OpFilter;
+use super::{MemoryAction, MemorySelection, MemoryViewState, RegionFilter};
 use crate::theme::Tokens;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_left_rail(
     ui: &mut Ui,
     t: &Tokens,
@@ -24,6 +26,7 @@ pub fn draw_left_rail(
     rail_w: f32,
     body_h: f32,
     report: &mut MemoryLayoutReport,
+    actions: &mut Vec<MemoryAction>,
 ) {
     let col_resp = ui.allocate_ui_with_layout(
         Vec2::new(rail_w, body_h),
@@ -62,7 +65,7 @@ pub fn draw_left_rail(
                                     );
                                     ui.add_space(6.0);
                                     draw_activity_section(
-                                        ui, t, model, state, content_w, col_rect, report,
+                                        ui, t, model, state, content_w, col_rect, report, actions,
                                     );
                                     ui.add_space(6.0);
                                     draw_guards_section(
@@ -436,6 +439,7 @@ fn draw_region_segment_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_activity_section(
     ui: &mut Ui,
     t: &Tokens,
@@ -444,6 +448,7 @@ fn draw_activity_section(
     width: f32,
     col_rect: Rect,
     report: &mut MemoryLayoutReport,
+    actions: &mut Vec<MemoryAction>,
 ) {
     section_header(
         ui,
@@ -471,11 +476,89 @@ fn draw_activity_section(
         return;
     }
 
-    for op in model.ops.iter().take(24) {
-        draw_op_row(ui, t, op, state, width, col_rect, report);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+        for (flt, label) in OpFilter::ALL {
+            let active = state.op_filter == flt;
+            let btn = egui::Button::new(RichText::new(label).size(10.0).color(if active {
+                t.cyan
+            } else {
+                t.muted
+            }))
+            .fill(if active {
+                t.cyan.gamma_multiply(0.14)
+            } else {
+                t.bg_elevated
+            })
+            .stroke(Stroke::new(
+                1.0_f32,
+                if active {
+                    t.cyan.gamma_multiply(0.6)
+                } else {
+                    t.border.gamma_multiply(0.5)
+                },
+            ))
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(0.0, 18.0));
+            let resp = ui.add(btn).on_hover_cursor(CursorIcon::PointingHand);
+            report.record("rail", col_rect, resp.rect);
+            if resp.clicked() {
+                state.op_filter = flt;
+            }
+        }
+    });
+
+    let filtered = filtered_ops(model, state);
+    if filtered.is_empty() {
+        let empty = ui.add(
+            egui::Label::new(
+                RichText::new("No ops match filter")
+                    .size(11.0)
+                    .color(t.muted),
+            )
+            .truncate(),
+        );
+        report.record("rail", col_rect, empty.rect);
+        return;
+    }
+    for op in filtered.into_iter().take(24) {
+        draw_op_row(ui, t, op, state, width, col_rect, report, actions);
     }
 }
 
+/// Activity rows after the rail filter; `Region` keeps ops inside the region holding the
+/// hex cursor (or the selected region).
+pub fn filtered_ops<'a>(model: &'a MemoryModel, state: &MemoryViewState) -> Vec<&'a MemoryOpItem> {
+    let region = state
+        .hex
+        .cursor
+        .and_then(|c| {
+            model
+                .regions
+                .iter()
+                .filter(|r| r.start <= c && c < r.end)
+                .min_by_key(|r| r.size)
+        })
+        .or_else(|| match &state.selection {
+            MemorySelection::Region(id) => model.regions.iter().find(|r| &r.id == id),
+            _ => None,
+        })
+        .map(|r| (r.start, r.end));
+    model
+        .ops
+        .iter()
+        .filter(|o| {
+            let w = match o.kind {
+                MemoryOpKind::Read => Some(false),
+                MemoryOpKind::Write | MemoryOpKind::Gate => Some(true),
+                MemoryOpKind::Breakpoint => None,
+            };
+            state.op_filter.matches(w, o.addr, region)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_op_row(
     ui: &mut Ui,
     t: &Tokens,
@@ -484,6 +567,7 @@ fn draw_op_row(
     width: f32,
     col_rect: Rect,
     report: &mut MemoryLayoutReport,
+    actions: &mut Vec<MemoryAction>,
 ) {
     let selected = matches!(&state.selection, MemorySelection::Op(k) if k == &op.key)
         || (op.kind == MemoryOpKind::Gate && state.selection == MemorySelection::PendingGate);
@@ -495,6 +579,19 @@ fn draw_op_row(
         MemoryOpKind::Write | MemoryOpKind::Gate => t.amber,
         MemoryOpKind::Breakpoint => t.purple,
     };
+    // "Cited in Rev #N" badge on the right; its own hit area opens Review.
+    let rev_rect = op.cited_in_rev.map(|rev| {
+        let txt = format!("#{rev}");
+        let w = 8.0 + 6.5 * txt.len() as f32;
+        (
+            rev,
+            txt,
+            Rect::from_min_size(
+                Pos2::new(rect.right() - 3.0 - w, rect.center().y - 7.0),
+                Vec2::new(w, 14.0),
+            ),
+        )
+    });
 
     if ui.is_rect_visible(rect) {
         if selected {
@@ -532,9 +629,12 @@ fn draw_op_row(
         );
 
         let text_left = tag_rect.right() + 5.0;
+        let text_right = rev_rect
+            .as_ref()
+            .map_or(rect.right() - 4.0, |(_, _, r)| r.left() - 3.0);
         let clip = Rect::from_min_max(
             Pos2::new(text_left, rect.top()),
-            Pos2::new((rect.right() - 4.0).max(text_left + 12.0), rect.bottom()),
+            Pos2::new(text_right.max(text_left + 12.0), rect.bottom()),
         );
         ui.painter().with_clip_rect(clip).text(
             Pos2::new(text_left, rect.center().y),
@@ -543,9 +643,39 @@ fn draw_op_row(
             egui::FontId::monospace(10.5),
             t.ink,
         );
+        if let Some((_, txt, r)) = rev_rect.as_ref() {
+            ui.painter().rect(
+                *r,
+                CornerRadius::same(3),
+                t.purple.gamma_multiply(0.16),
+                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.6)),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                txt,
+                egui::FontId::monospace(9.5),
+                t.purple,
+            );
+        }
+    }
+    if let Some((rev, _, r)) = rev_rect {
+        let badge = ui.interact(r, ui.id().with(("mem_op_rev", &op.key)), Sense::click());
+        if badge
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("Cited in Rev #{rev}: open Review on this evidence"))
+            .clicked()
+        {
+            actions.push(MemoryAction::OpenReviewRev {
+                revision: rev,
+                op_id: op.op_id.clone(),
+            });
+            return;
+        }
     }
 
-    let tip = format!(
+    let mut tip = format!(
         "{}{}\n{}\nregion: {}",
         op.op_id
             .as_deref()
@@ -555,6 +685,9 @@ fn draw_op_row(
         op.summary,
         op.region_label
     );
+    if let Some(p) = op.prov.as_ref() {
+        tip.push_str(&format!("\n{}\n{}", p.correlation(), p.diff_summary()));
+    }
     if resp
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tip)
@@ -597,6 +730,54 @@ fn draw_guards_section(
     );
     report.record("rail", col_rect, note.rect);
 
+    let memory_guards: Vec<String> = model
+        .guards
+        .iter()
+        .filter(|g| g.memory.is_some())
+        .map(|g| g.id.clone())
+        .collect();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+        let add = egui::Button::new(RichText::new("+ Guard (M)").size(10.0).color(t.purple))
+            .fill(t.bg_elevated)
+            .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.55)))
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(0.0, 18.0));
+        let resp = ui.add(add).on_hover_cursor(CursorIcon::PointingHand);
+        report.record("rail", col_rect, resp.rect);
+        if resp
+            .on_hover_text("Guard the selection, the cursor word, or the region")
+            .clicked()
+        {
+            state.guard_requested = true;
+        }
+        if !memory_guards.is_empty() {
+            let clear = egui::Button::new(RichText::new("Clear").size(10.0).color(t.muted))
+                .fill(t.bg_elevated)
+                .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.5)))
+                .corner_radius(CornerRadius::same(4))
+                .min_size(Vec2::new(0.0, 18.0));
+            let resp = ui.add(clear).on_hover_cursor(CursorIcon::PointingHand);
+            report.record("rail", col_rect, resp.rect);
+            if resp
+                .on_hover_text("Retire every memory guard (DELETE /api/constraints/:id)")
+                .clicked()
+            {
+                state.guard_removals.extend(memory_guards.iter().cloned());
+            }
+        }
+    });
+    if let Some(st) = model.live.as_ref().and_then(|l| l.guard_status.as_ref()) {
+        let (txt, color) = match st {
+            super::live::GuardStatus::Sending => ("Sending...".to_string(), t.muted),
+            super::live::GuardStatus::Added(id) => (format!("Added {id}"), t.ok),
+            super::live::GuardStatus::Removed(id) => (format!("Removed {id}"), t.muted),
+            super::live::GuardStatus::Failed(e) => (format!("Failed: {e}"), t.danger),
+        };
+        let r = ui.add(egui::Label::new(RichText::new(&txt).size(10.0).color(color)).truncate());
+        report.record("rail", col_rect, r.rect);
+    }
+
     if model.guards.is_empty() {
         let empty = ui.add(
             egui::Label::new(
@@ -613,6 +794,12 @@ fn draw_guards_section(
     for g in model.guards.iter().take(16) {
         let selected = matches!(&state.selection, MemorySelection::Guard(id) if id == &g.id);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+        let x_rect = g.memory.as_ref().map(|_| {
+            Rect::from_min_size(
+                Pos2::new(rect.right() - 19.0, rect.center().y - 7.5),
+                Vec2::new(16.0, 15.0),
+            )
+        });
         report.record("rail", col_rect, rect);
         if ui.is_rect_visible(rect) {
             if selected {
@@ -646,25 +833,61 @@ fn draw_guards_section(
                 t.purple,
             );
             let text_left = badge_rect.right() + 5.0;
+            let text_right = x_rect.map_or(rect.right() - 4.0, |r| r.left() - 3.0);
             let clip = Rect::from_min_max(
                 Pos2::new(text_left, rect.top()),
-                Pos2::new((rect.right() - 4.0).max(text_left + 12.0), rect.bottom()),
+                Pos2::new(text_right.max(text_left + 12.0), rect.bottom()),
             );
+            let label = match g.memory.as_ref() {
+                Some(m) => format!("{} +{} {}", format_addr_compact(m.addr), m.len, g.text),
+                None => g.text.clone(),
+            };
             ui.painter().with_clip_rect(clip).text(
                 Pos2::new(text_left, rect.center().y),
                 egui::Align2::LEFT_CENTER,
-                &g.text,
+                label,
                 egui::FontId::proportional(11.0),
                 t.ink,
             );
+            if let Some(r) = x_rect {
+                ui.painter().text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "x",
+                    egui::FontId::monospace(10.5),
+                    t.muted,
+                );
+            }
         }
-        let tip = format!("{} ({}, {})\n{}", g.key, g.kind, g.author, g.text);
+        if let Some(r) = x_rect {
+            let x = ui.interact(r, ui.id().with(("mem_guard_x", &g.id)), Sense::click());
+            if x.on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Remove guard")
+                .clicked()
+            {
+                state.guard_removals.push(g.id.clone());
+                continue;
+            }
+        }
+        let mut tip = format!("{} ({}, {})\n{}", g.key, g.kind, g.author, g.text);
+        if let Some(m) = g.memory.as_ref() {
+            tip.push_str(&format!(
+                "\n{} +{} B on {} ({})\nClick to jump",
+                format_addr_compact(m.addr),
+                m.len,
+                m.target_id,
+                m.rule
+            ));
+        }
         if resp
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tip)
             .clicked()
         {
             state.selection = MemorySelection::Guard(g.id.clone());
+            if let Some(m) = g.memory.as_ref() {
+                state.select_span(m.addr, m.len.min(1 << 20));
+            }
         }
     }
 }

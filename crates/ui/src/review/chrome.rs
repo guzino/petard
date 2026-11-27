@@ -289,6 +289,10 @@ pub fn draw_accountability_strip(
 
                     for op in &view.provenance.evidence_ops {
                         let is_mem_op = crate::memory::feed::is_memory_evidence_tool(&op.tool);
+                        let focused = state
+                            .focused_evidence
+                            .as_ref()
+                            .is_some_and(|(_, id)| *id == op.op_id);
                         let label = format!("{} {}", op.op_id, op.tool);
                         let hover = if is_mem_op {
                             format!(
@@ -303,12 +307,26 @@ pub fn draw_accountability_strip(
                                 egui::Button::new(
                                     RichText::new(label).monospace().size(10.5).color(t.cyan),
                                 )
-                                .fill(t.bg_elevated)
-                                .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.55)))
+                                .fill(if focused {
+                                    t.cyan.gamma_multiply(0.22)
+                                } else {
+                                    t.bg_elevated
+                                })
+                                .stroke(Stroke::new(
+                                    if focused { 1.5_f32 } else { 1.0_f32 },
+                                    if focused {
+                                        t.cyan
+                                    } else {
+                                        t.cyan.gamma_multiply(0.55)
+                                    },
+                                ))
                                 .corner_radius(CornerRadius::same(4))
                                 .min_size(Vec2::new(24.0, 19.0)),
                             )
                             .on_hover_text(hover);
+                        if focused && std::mem::take(&mut state.scroll_to_evidence) {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }

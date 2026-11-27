@@ -9,9 +9,14 @@ use super::cache::{self, Cell, Version};
 use super::diag;
 use super::hex::{self, HexInput};
 use super::inspector;
+use super::ledger::{self, GhostWrite, GuardRange, LedgerOp, Overlays};
 use super::live::{EvalOutcome, LiveFeed, RegsState};
 use super::*;
 use eframe::egui::Id;
+use std::sync::Arc;
+
+/// Overlay window around the viewport: covers any visible rows plus a jump's re-centering.
+const OVERLAY_SPAN: u64 = 16 * 1024;
 
 /// How the canvas may read bytes this frame (Decision C2: never auto-poll a running target).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,8 +535,16 @@ pub(super) fn draw_hex_canvas(
         Vec2::new(inner_w, (inner_h - 28.0).max(60.0)),
     );
     ui.allocate_rect(rect, Sense::hover());
-    let lf_cells = |a: u64, n: usize| lf.cells(a, n);
-    let mut cells_fn = lf_cells;
+    let prov = Provenance::build(model, state, base, end);
+    let historic = matches!(lf.mode, FetchMode::Gone | FetchMode::Unavailable);
+    let mut cells_fn = |a: u64, n: usize| {
+        let mut cells = lf.cells(a, n);
+        if historic {
+            prov.fill_historic(a, &mut cells);
+        }
+        cells
+    };
+    let mut tip_fn = |a: u64| prov.tooltip(a);
     let out = hex::draw_hex(
         ui,
         t,
@@ -545,9 +558,30 @@ pub(super) fn draw_hex_canvas(
             char_w: layout.char_w,
             dim: lf.dim(),
             cells: &mut cells_fn,
+            overlays: Some(&prov.overlays),
+            provenance: Some(&mut tip_fn),
+            input_blocked: state.guard.open,
         },
         &mut state.hex,
     );
+    if out.guard_requested {
+        state.guard_requested = true;
+    }
+    if out.ask_agent {
+        if let Some((a, b)) = state.hex.selection() {
+            let len = b - a + 1;
+            let bytes = lf.bytes(a, len.min(32) as usize);
+            let mut ctx = links::AskContext::for_range(model, a, len, bytes);
+            if let Some(op) = model
+                .ops
+                .iter()
+                .find(|o| o.prov.as_ref().is_some_and(|p| p.covers(a)))
+            {
+                ctx = ctx.with_op(op);
+            }
+            actions.push(MemoryAction::AskAgent(ctx.prompt()));
+        }
+    }
     if let Some(c) = out.content_rect {
         report.record_graphic("canvas", col_rect, c);
         report.hex_row_w = out.row_w;
@@ -585,6 +619,108 @@ pub(super) fn draw_hex_canvas(
         let n = state.hex.selection_len();
         state.set_feedback(format!("Copied {n} byte(s)"), false);
     }
+}
+
+/// Provenance for the window around the viewport: overlay spans, ledger ops near it, the
+/// pending gate's ghost bytes, and memory guards of the shown target.
+pub(super) struct Provenance {
+    pub overlays: Overlays,
+    pub ops: Vec<Arc<LedgerOp>>,
+    pub guards: Vec<GuardRange>,
+    pub target_id: Option<String>,
+}
+
+impl Provenance {
+    pub fn build(model: &MemoryModel, state: &MemoryViewState, base: u64, end: u64) -> Self {
+        let top = state.hex.top_addr.unwrap_or(base);
+        let cur = state.hex.cursor.unwrap_or(top);
+        let lo = top.min(cur).saturating_sub(OVERLAY_SPAN).max(base);
+        let hi = top.max(cur).saturating_add(OVERLAY_SPAN).min(end);
+        let target_id = model
+            .live
+            .as_ref()
+            .and_then(|l| l.target_id())
+            .map(str::to_string);
+        let guards: Vec<GuardRange> = model
+            .guards
+            .iter()
+            .filter_map(|g| g.memory.clone())
+            .collect();
+        let ops: Vec<Arc<LedgerOp>> = model
+            .live
+            .as_ref()
+            .map(|l| {
+                l.ops
+                    .iter()
+                    .filter(|o| o.overlaps(lo, hi))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let spans = ledger::spans_in(
+            model.ops.iter().filter_map(|o| {
+                let w = match o.kind {
+                    MemoryOpKind::Read => false,
+                    MemoryOpKind::Write => true,
+                    _ => return None,
+                };
+                Some((w, o.addr?, o.len.unwrap_or(1)))
+            }),
+            &guards,
+            target_id.as_deref(),
+            lo,
+            hi,
+        );
+        let ghost = gate_ghost(model, target_id.as_deref());
+        Self {
+            overlays: Overlays { spans, ghost },
+            ops,
+            guards,
+            target_id,
+        }
+    }
+
+    pub fn tooltip(&self, addr: u64) -> Option<String> {
+        ledger::provenance_tooltip(
+            addr,
+            &self.ops,
+            self.overlays.ghost.as_ref(),
+            &self.guards,
+            self.target_id.as_deref(),
+        )
+    }
+
+    /// Post-mortem: bytes the ledger kept fill cells the cache never loaded (shown stale).
+    pub fn fill_historic(&self, addr: u64, cells: &mut [Cell]) {
+        if self.ops.is_empty() {
+            return;
+        }
+        for (i, c) in cells.iter_mut().enumerate() {
+            if matches!(c.kind, cache::CellKind::Missing) {
+                if let Some(b) = ledger::historical_byte(&self.ops, addr + i as u64) {
+                    *c = Cell {
+                        kind: cache::CellKind::Byte(b),
+                        stale: true,
+                        torn: false,
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// Ghost bytes of a paused `write_memory` on the shown target.
+pub(super) fn gate_ghost(model: &MemoryModel, target_id: Option<&str>) -> Option<GhostWrite> {
+    let MemoryLifecycle::GatePending {
+        preview: Some(p), ..
+    } = model.lifecycle()
+    else {
+        return None;
+    };
+    if !p.target.is_empty() && target_id.is_some_and(|t| t != p.target) {
+        return None;
+    }
+    GhostWrite::from_preview(&p)
 }
 
 fn draw_empty_state(
