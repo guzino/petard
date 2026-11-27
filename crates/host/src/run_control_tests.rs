@@ -1,0 +1,847 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bottom bar acceptance checks 8-17: the real turn loop against a scripted model,
+//! a fake control MCP that records executed tools, and a fake control surface.
+
+use super::*;
+use crate::provider::ProviderKind;
+use crate::review_client::test_support::fake_surface;
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicUsize;
+use std::sync::Mutex as StdMutex;
+use std::time::Instant;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::Semaphore;
+
+const MCP_TOOLS: &[&str] = &[
+    "launch",
+    "attach",
+    "stop",
+    "detach",
+    "reset",
+    "continue",
+    "step",
+    "step_over",
+    "read_memory",
+    "write_memory",
+    "get_regs",
+    "set_regs",
+    "set_breakpoint",
+    "remove_breakpoint",
+    "runtime_info",
+    "maps",
+    "project",
+    "list_targets",
+    "record_test",
+];
+
+type Reply = Arc<dyn Fn(usize, &str) -> Value + Send + Sync>;
+
+fn tool_reply(calls: &[(&str, Value)]) -> Value {
+    let calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, args))| {
+            json!({
+                "id": format!("c{i}"), "type": "function",
+                "function": { "name": name, "arguments": args.to_string() }
+            })
+        })
+        .collect();
+    json!({ "choices": [{
+        "message": { "role": "assistant", "content": null, "tool_calls": calls },
+        "finish_reason": "tool_calls"
+    }]})
+}
+
+fn tools(names: &[&str]) -> Value {
+    let calls: Vec<(&str, Value)> = names.iter().map(|n| (*n, json!({}))).collect();
+    tool_reply(&calls)
+}
+
+fn text_reply(text: &str) -> Value {
+    json!({ "choices": [{
+        "message": { "role": "assistant", "content": text },
+        "finish_reason": "stop"
+    }]})
+}
+
+/// Replies in order, then plain text forever.
+fn script(replies: Vec<Value>) -> Reply {
+    let queue = StdMutex::new(VecDeque::from(replies));
+    Arc::new(move |_, _| {
+        queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| text_reply("done"))
+    })
+}
+
+struct FakeModel {
+    base: String,
+    /// Each request waits for one permit before it is answered.
+    permits: Arc<Semaphore>,
+    requests: Arc<AtomicUsize>,
+}
+
+async fn fake_model(reply: Reply, gated: bool) -> FakeModel {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let permits = Arc::new(Semaphore::new(if gated { 0 } else { 1 << 20 }));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (p, n) = (Arc::clone(&permits), Arc::clone(&requests));
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (p, n, reply) = (Arc::clone(&p), Arc::clone(&n), Arc::clone(&reply));
+            tokio::spawn(async move {
+                let Ok(raw) = read_http_message(&mut sock, 8 << 20).await else {
+                    return;
+                };
+                let body = String::from_utf8_lossy(&raw).into_owned();
+                let idx = n.fetch_add(1, Ordering::SeqCst);
+                let Ok(permit) = p.acquire().await else {
+                    return;
+                };
+                permit.forget();
+                let out = reply(idx, &body).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    FakeModel {
+        base,
+        permits,
+        requests,
+    }
+}
+
+/// Control MCP stand-in: answers every tool and records the ones the agent ran.
+async fn fake_mcp() -> (String, Arc<StdMutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    let seen = Arc::clone(&calls);
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let result = match req["method"].as_str() {
+                        Some("tools/list") => json!({ "tools": MCP_TOOLS
+                            .iter()
+                            .map(|n| json!({ "name": n, "description": "", "inputSchema": { "type": "object" } }))
+                            .collect::<Vec<_>>() }),
+                        Some("tools/call") => {
+                            let name = req["params"]["name"].as_str().unwrap_or("").to_string();
+                            if name != "record_test" {
+                                seen.lock().unwrap().push(name.clone());
+                            }
+                            json!({ "ok": true, "tool": name })
+                        }
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+                    if w.write_all(format!("{resp}\n").as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, calls)
+}
+
+type Seen = mpsc::UnboundedReceiver<(String, String, String)>;
+
+struct Rig {
+    state: Arc<Mutex<HostState>>,
+    mcp: Arc<StdMutex<Vec<String>>>,
+    model: FakeModel,
+    surface: Seen,
+}
+
+async fn rig(reply: Reply, gated: bool, older_control: bool) -> Rig {
+    let (surface_url, surface) = fake_surface(move |_, path| match path {
+        "/api/debug/interrupt" | "/api/debug/reset" | "/events/agent_state" if older_control => {
+            (404, r#"{"error":"not found"}"#.into())
+        }
+        "/api/debug/interrupt" => (200, r#"{"ok":true,"pid":null,"was_running":false}"#.into()),
+        "/api/debug/reset" => (200, r#"{"ok":true,"killed":[]}"#.into()),
+        "/health" => (200, r#"{"ok":true,"host_guard":"on"}"#.into()),
+        "/events/agent_state" => (204, String::new()),
+        _ => (404, "{}".into()),
+    })
+    .await;
+    let (control, mcp) = fake_mcp().await;
+    let model = fake_model(reply, gated).await;
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "petard-run-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = ModelConfig {
+        kind: ProviderKind::OpenaiCompatible,
+        label: "test".into(),
+        api_key: Some("k".into()),
+        base_url: model.base.clone(),
+        model: "m".into(),
+        fast_model: String::new(),
+        max_rounds: 8,
+    };
+    let mut st = HostState::new(control, std::env::temp_dir(), cfg);
+    st.surface_url = surface_url;
+    st.host_token = Some("tok".into());
+    st.project = Some(Project {
+        id: "proj-run".into(),
+        name: "run".into(),
+        kind: "chat".into(),
+        toolchain: "none".into(),
+        source: None,
+        workspace_path: dir.display().to_string(),
+        mount_status: "ready".into(),
+        mount_note: String::new(),
+    });
+    Rig {
+        state: Arc::new(Mutex::new(st)),
+        mcp,
+        model,
+        surface,
+    }
+}
+
+impl Rig {
+    async fn start(&self, text: &str) {
+        let mut st = self.state.lock().await;
+        st.chat.push(ChatMessage {
+            role: "user".into(),
+            text: text.into(),
+        });
+        st.chat.push(turn_placeholder(true));
+        assert!(spawn_chat_turn_locked(&mut st, &self.state, text.into()));
+    }
+
+    fn executed(&self) -> Vec<String> {
+        self.mcp.lock().unwrap().clone()
+    }
+
+    async fn run(&self) -> Value {
+        self.state.lock().await.run_json()
+    }
+
+    async fn until(&self, what: &str, f: impl Fn(&HostState) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            {
+                let st = self.state.lock().await;
+                if f(&st) {
+                    return st.run_json();
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn requests(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.model.requests.load(Ordering::SeqCst) < n {
+            assert!(Instant::now() < deadline, "model never got request {n}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Paused with a pause id other than `after`.
+    async fn paused(&self, after: Option<u64>) -> Value {
+        self.until("paused", move |st| {
+            st.run.pause.as_ref().is_some_and(|p| Some(p.id) != after)
+        })
+        .await
+    }
+
+    async fn finished(&self) -> Value {
+        self.until("turn end", |st| st.turn.is_none() && !st.run.active())
+            .await
+    }
+
+    async fn act(&self, action: &str, pause_id: Option<u64>) -> (u16, Value) {
+        let turn_id = self.state.lock().await.run.turn_id.clone();
+        let mut body = json!({ "action": action, "request_id": rid(), "turn_id": turn_id });
+        if let Some(p) = pause_id {
+            body["pause_id"] = json!(p);
+        }
+        handle_run_control(&self.state, &body).await
+    }
+
+    async fn mode(&self, mode: &str) {
+        let (code, out) =
+            handle_run_mode(&self.state, &json!({ "mode": mode, "request_id": rid() })).await;
+        assert_eq!((code, out["run"]["mode"].as_str()), (200, Some(mode)));
+    }
+
+    /// Start a turn on a gated model and Pause while the first model call is in flight.
+    async fn start_and_pause_mid_model(&self, text: &str) -> Value {
+        self.start(text).await;
+        self.requests(1).await;
+        let run = self
+            .until("waiting_model", |st| {
+                st.run.substate == Some(run_control::Substate::WaitingModel)
+            })
+            .await;
+        assert_eq!(run["state"], "running");
+        let (code, out) = self.act("pause", None).await;
+        assert_eq!(code, 200, "{out}");
+        assert_eq!(
+            (
+                out["run"]["state"].as_str(),
+                out["run"]["substate"].as_str()
+            ),
+            (Some("pausing"), Some("waiting_model"))
+        );
+        self.model.permits.add_permits(1);
+        self.paused(None).await
+    }
+
+    fn drain_surface(&mut self) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        while let Ok((_, path, body)) = self.surface.try_recv() {
+            out.push((path, serde_json::from_str(&body).unwrap_or(Value::Null)));
+        }
+        out
+    }
+}
+
+fn rid() -> String {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    format!("rq-{}", N.fetch_add(1, Ordering::SeqCst))
+}
+
+/// `pause_id` is a JSON number on the wire (plan 3.3, PR-U `Option<u64>`).
+fn pause_id(run: &Value) -> u64 {
+    run["pause_id"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("pause_id must be a JSON u64: {run}"))
+}
+
+// Check 8: invalid actions answer 409 with `allowed`; bad bodies 400; the route is served.
+#[tokio::test]
+async fn invalid_actions_are_409_with_allowed_over_http() {
+    let r = rig(script(vec![]), false, false).await;
+    let (code, out) = handle_run_control(
+        &r.state,
+        &json!({ "action": "pause", "request_id": rid(), "turn_id": "t-9" }),
+    )
+    .await;
+    assert_eq!(code, 409);
+    assert_eq!(out["error"], "invalid_state");
+    assert_eq!(out["allowed"], json!(["stop", "reset"]));
+    assert_eq!(out["run"]["state"], "idle");
+
+    let (code, out) = handle_run_control(&r.state, &json!({ "action": "pause" })).await;
+    assert_eq!((code, out["error"].as_str()), (400, Some("bad_request")));
+    let (code, _) = handle_run_mode(&r.state, &json!({ "mode": "warp", "request_id": "m" })).await;
+    assert_eq!(code, 400);
+
+    let (code, out) =
+        handle_run_control(&r.state, &json!({ "action": "stop", "request_id": rid() })).await;
+    assert_eq!((code, out["noop"].as_bool()), (200, Some(true)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st = Arc::clone(&r.state);
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        handle_http(&mut sock, st).await.unwrap();
+    });
+    let body = json!({ "action": "resume", "request_id": "h1", "turn_id": "t-1", "pause_id": 1 })
+        .to_string();
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST /run/control HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    sock.read_to_string(&mut raw).await.unwrap();
+    assert!(raw.starts_with("HTTP/1.1 409 Conflict"), "{raw}");
+    let snapshot = r.state.lock().await.snapshot();
+    assert_eq!(snapshot["status"], "idle", "legacy status keeps its enum");
+    assert_eq!(snapshot["run"]["guard"], "off");
+}
+
+// Checks 9 and 14: Pause mid model call lands at pre(first) with all calls pending;
+// three Tool Steps run exactly three calls.
+#[tokio::test]
+async fn three_tool_steps_run_exactly_three_calls() {
+    let r = rig(
+        script(vec![tools(&[
+            "get_regs",
+            "maps",
+            "read_memory",
+            "runtime_info",
+            "list_targets",
+        ])]),
+        true,
+        false,
+    )
+    .await;
+    r.mode("tool_step").await;
+    let run = r.start_and_pause_mid_model("inspect").await;
+    assert_eq!(run["state"], "paused");
+    assert_eq!(run["pause"]["boundary"], "pre");
+    assert_eq!(run["pause"]["reason"], "user");
+    assert_eq!(run["pause"]["tool"], "get_regs");
+    assert_eq!(run["pending_calls"], 5);
+    assert_eq!(
+        r.state.lock().await.status,
+        HostStatus::Running,
+        "legacy status while paused"
+    );
+    assert!(r.executed().is_empty());
+
+    let mut id = pause_id(&run);
+    for n in 1..=3 {
+        let (code, out) = r.act("step", Some(id)).await;
+        assert_eq!(code, 200, "{out}");
+        let run = r.paused(Some(id)).await;
+        assert_eq!(r.executed().len(), n, "step {n}: {:?}", r.executed());
+        assert_eq!(
+            (
+                run["pause"]["boundary"].as_str(),
+                run["pause"]["reason"].as_str()
+            ),
+            (Some("pre"), Some("step"))
+        );
+        assert_eq!(run["pending_calls"], 5 - n as u64);
+        id = pause_id(&run);
+    }
+    assert_eq!(r.executed(), ["get_regs", "maps", "read_memory"]);
+    r.model.permits.add_permits(64);
+    r.act("resume", Some(id)).await;
+    r.finished().await;
+    assert_eq!(r.executed().len(), 5);
+}
+
+// Check 10: two clicks on one pause: one 200, one 409 stale_pause; a retried request_id
+// gets the cached reply.
+#[tokio::test]
+async fn duplicate_pause_id_is_stale_and_request_id_is_idempotent() {
+    let r = rig(script(vec![tools(&["get_regs", "maps"])]), true, false).await;
+    let run = r.start_and_pause_mid_model("x").await;
+    let id = pause_id(&run);
+    let turn = run["turn_id"].clone();
+    let body =
+        |rq: &str| json!({ "action": "resume", "request_id": rq, "turn_id": turn, "pause_id": id });
+    let (a, b) = (body("dup-a"), body("dup-b"));
+    let (ra, rb) = tokio::join!(
+        handle_run_control(&r.state, &a),
+        handle_run_control(&r.state, &b)
+    );
+    let mut codes = [ra.0, rb.0];
+    codes.sort();
+    assert_eq!(codes, [200, 409]);
+    let (winner, ok, stale) = if ra.0 == 200 {
+        ("dup-a", ra, rb)
+    } else {
+        ("dup-b", rb, ra)
+    };
+    assert_eq!(stale.1["error"], "stale_pause");
+    let again = handle_run_control(&r.state, &body(winner)).await;
+    assert_eq!(again, ok, "retried request_id returns the cached 200");
+    r.model.permits.add_permits(64);
+    r.finished().await;
+}
+
+// Check 11: Semantic Step runs four reads and a continue as one step, holding at post(continue).
+#[tokio::test]
+async fn semantic_step_runs_to_post_checkpoint() {
+    let r = rig(
+        script(vec![tools(&[
+            "read_memory",
+            "get_regs",
+            "maps",
+            "runtime_info",
+            "continue",
+            "get_regs",
+        ])]),
+        true,
+        false,
+    )
+    .await;
+    let run = r.start_and_pause_mid_model("x").await;
+    assert_eq!(run["mode"], "semantic_step");
+    let id = pause_id(&run);
+    r.act("step", Some(id)).await;
+    let run = r.paused(Some(id)).await;
+    assert_eq!(
+        (
+            run["pause"]["boundary"].as_str(),
+            run["pause"]["tool"].as_str(),
+            run["pause"]["reason"].as_str()
+        ),
+        (Some("post"), Some("continue"), Some("step"))
+    );
+    assert_eq!(
+        r.executed(),
+        [
+            "read_memory",
+            "get_regs",
+            "maps",
+            "runtime_info",
+            "continue"
+        ]
+    );
+    r.model.permits.add_permits(64);
+    r.act("resume", Some(pause_id(&run))).await;
+    r.finished().await;
+}
+
+// Check 12: Mutation Gate holds every intrusive call at pre, never exec_build or project,
+// runs zero intrusive calls without a gate event, and refuses Fast-Forward.
+#[tokio::test]
+async fn mutation_gate_holds_every_intrusive_call() {
+    let mut r = rig(
+        script(vec![tool_reply(&[
+            ("read_memory", json!({})),
+            ("write_memory", json!({ "addr": 1, "bytes": "00" })),
+            ("set_breakpoint", json!({ "addr": 2 })),
+            ("exec_build", json!({})),
+            ("launch", json!({ "binary": "/bin/x" })),
+            ("project", json!({})),
+            (
+                "workspace_write",
+                json!({ "path": "a.c", "content": "int x;" }),
+            ),
+        ])]),
+        false,
+        false,
+    )
+    .await;
+    r.mode("mutation_gate").await;
+    r.start("fix").await;
+    let mut gated = Vec::new();
+    let mut last: Option<u64> = None;
+    loop {
+        let after = last;
+        let run = r
+            .until("gate or end", move |st| {
+                st.run.pause.as_ref().is_some_and(|p| Some(p.id) != after)
+                    || (st.turn.is_none() && !st.run.active())
+            })
+            .await;
+        if run["state"] != "paused" {
+            break;
+        }
+        assert_eq!(run["pause"]["reason"], "mutation_gate", "{run}");
+        assert_eq!(run["pause"]["boundary"], "pre");
+        assert_eq!(run["pause"]["intrusive"], true);
+        let id = pause_id(&run);
+        if gated.is_empty() {
+            let (code, out) = r.act("fast_forward", Some(id)).await;
+            assert_eq!((code, out["error"].as_str()), (409, Some("invalid_state")));
+            assert!(!out["allowed"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("fast_forward")));
+        }
+        let tool = run["pause"]["tool"].as_str().unwrap().to_string();
+        assert!(!r.executed().contains(&tool) || tool == "workspace_write");
+        gated.push(tool);
+        let (code, out) = r.act("resume", Some(id)).await;
+        assert_eq!(code, 200, "{out}");
+        last = Some(id);
+    }
+    assert_eq!(
+        gated,
+        [
+            "write_memory",
+            "set_breakpoint",
+            "launch",
+            "workspace_write"
+        ]
+    );
+    let executed = r.executed();
+    for t in [
+        "read_memory",
+        "write_memory",
+        "set_breakpoint",
+        "launch",
+        "project",
+    ] {
+        assert!(
+            executed.contains(&t.to_string()),
+            "{t} missing from {executed:?}"
+        );
+    }
+    let st = r.state.lock().await;
+    assert_eq!(st.run.ungated_intrusive, 0);
+    assert_eq!(st.run_json()["state"], "awaiting_review", "project landed");
+    drop(st);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut approvals = 0;
+    let mut seqs = Vec::new();
+    while approvals < 4 {
+        for (path, body) in r.drain_surface() {
+            if path == "/events/agent_state" {
+                seqs.push(body["run"]["seq"].as_u64().unwrap());
+                if body["gate"]["decision"] == "approved" {
+                    approvals += 1;
+                    assert_eq!(body["gate"]["actor"], "human");
+                    assert!(body["gate"]["pause_id"].is_u64(), "{body}");
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "only {approvals} approvals pushed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        seqs.windows(2).all(|w| w[0] < w[1]),
+        "agent_state out of order: {seqs:?}"
+    );
+}
+
+// Check 13: Stop during a model call that would sleep for 30 s reaches idle in under 1 s,
+// and no tool from that round ever runs.
+#[tokio::test]
+async fn stop_mid_model_call_is_fast_and_runs_nothing() {
+    let mut r = rig(script(vec![tools(&["write_memory"])]), true, false).await;
+    r.start("x").await;
+    r.requests(1).await;
+    r.until("waiting_model", |st| {
+        st.run.substate == Some(run_control::Substate::WaitingModel)
+    })
+    .await;
+    let t0 = Instant::now();
+    let (code, out) = r.act("stop", None).await;
+    let took = t0.elapsed();
+    assert_eq!(code, 200, "{out}");
+    assert!(took < Duration::from_secs(1), "stop took {took:?}");
+    assert_eq!(out["run"]["state"], "idle");
+    assert_eq!(out["noop"], false);
+    {
+        let st = r.state.lock().await;
+        assert_eq!(st.status, HostStatus::Idle);
+        assert!(st.turn.is_none());
+    }
+    r.model.permits.add_permits(64);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(r.executed().is_empty(), "{:?}", r.executed());
+    let calls = r.drain_surface();
+    let interrupt = calls
+        .iter()
+        .find(|(p, _)| p == "/api/debug/interrupt")
+        .expect("stop keep interrupts");
+    assert_eq!(interrupt.1["reason"], "stop");
+    assert!(
+        !calls.iter().any(|(p, _)| p == "/api/debug/reset"),
+        "keep never kills"
+    );
+}
+
+// Stop kill / Reset: control reset with the right reason; Reset zeroes the meter and never
+// re-runs; an older control (404) still ends the turn.
+#[tokio::test]
+async fn stop_kill_and_reset_use_control_reset_and_tolerate_old_control() {
+    for older in [false, true] {
+        let mut r = rig(script(vec![tools(&["launch"])]), false, older).await;
+        r.start("x").await;
+        r.finished().await;
+        assert_eq!(r.run().await["live_targets"], 1);
+        let (code, out) = handle_run_control(
+            &r.state,
+            &json!({ "action": "stop", "request_id": rid(), "options": { "target": "kill" } }),
+        )
+        .await;
+        assert_eq!(code, 200, "{out}");
+        assert_eq!(out["run"]["live_targets"], if older { 1 } else { 0 });
+
+        r.state.lock().await.debugger.attached = true;
+        let before = r.model.requests.load(Ordering::SeqCst);
+        let used = r.run().await["rounds"]["used"].as_u64().unwrap();
+        assert!(used > 0);
+        let (code, out) =
+            handle_run_control(&r.state, &json!({ "action": "reset", "request_id": rid() })).await;
+        assert_eq!(code, 200, "{out}");
+        assert_eq!(out["run"]["state"], "idle");
+        assert_eq!(out["run"]["rounds"]["used"], 0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            r.model.requests.load(Ordering::SeqCst),
+            before,
+            "reset never re-runs"
+        );
+        assert!(r.state.lock().await.turn.is_none());
+
+        let resets: Vec<Value> = r
+            .drain_surface()
+            .into_iter()
+            .filter(|(p, _)| p == "/api/debug/reset")
+            .map(|(_, b)| b["reason"].clone())
+            .collect();
+        assert_eq!(resets, [json!("stop"), json!("reset")], "older={older}");
+    }
+}
+
+// Check 15a: approve while paused ends the turn without running the held call.
+#[tokio::test]
+async fn approve_while_paused_ends_turn() {
+    let r = rig(
+        script(vec![tools(&["write_memory", "set_regs"])]),
+        true,
+        false,
+    )
+    .await;
+    r.start_and_pause_mid_model("x").await;
+    r.model.permits.add_permits(64);
+    let (code, out) =
+        handle_review_feedback(&r.state, &json!({ "decision": "approve", "revision": 3 })).await;
+    assert_eq!((code, out["action"].as_str()), (200, Some("end_turn")));
+    let run = r.finished().await;
+    assert_eq!(run["state"], "idle");
+    assert!(r.executed().is_empty(), "{:?}", r.executed());
+    let st = r.state.lock().await;
+    assert_eq!(st.status, HostStatus::Idle);
+    assert!(st
+        .chat
+        .iter()
+        .any(|m| m.text.contains("Human approved rev 3")));
+}
+
+// Check 15b: reject while paused queues; the next model round drains it.
+#[tokio::test]
+async fn reject_while_paused_queues() {
+    let r = rig(script(vec![tools(&["get_regs"])]), true, false).await;
+    let run = r.start_and_pause_mid_model("x").await;
+    let (code, out) = handle_review_feedback(
+        &r.state,
+        &json!({ "decision": "reject", "revision": 2, "note": "guard NULL" }),
+    )
+    .await;
+    assert_eq!(
+        (code, out["action"].as_str()),
+        (200, Some("inject_next_round"))
+    );
+    let now = r.run().await;
+    assert_eq!(
+        now["state"], "paused",
+        "a rejection does not release the pause"
+    );
+    assert_eq!(now["review"]["queued_rejections"], 1);
+    assert_eq!(
+        now["review"]["status"], "needs_revision",
+        "plan 3.3 wording"
+    );
+    r.model.permits.add_permits(64);
+    r.act("resume", Some(pause_id(&run))).await;
+    r.finished().await;
+    assert_eq!(r.run().await["review"]["queued_rejections"], 0);
+}
+
+// Check 15c: a revision turn started by a rejection inherits Mutation Gate.
+#[tokio::test]
+async fn revision_turn_inherits_mutation_gate() {
+    let reply: Reply = Arc::new(|_, body| {
+        if body.contains("Rejected rev") && !body.contains("\"role\":\"tool\"") {
+            tools(&["write_memory"])
+        } else {
+            text_reply("done")
+        }
+    });
+    let r = rig(reply, false, false).await;
+    r.mode("mutation_gate").await;
+    r.start("look").await;
+    r.finished().await;
+    let (_, out) = handle_review_feedback(
+        &r.state,
+        &json!({ "decision": "reject", "revision": 1, "note": "redo" }),
+    )
+    .await;
+    assert_eq!(out["action"], "start_revision_turn");
+    let run = r.paused(None).await;
+    assert_eq!(run["mode"], "mutation_gate");
+    assert_eq!(run["pause"]["reason"], "mutation_gate");
+    assert_eq!(run["pause"]["tool"], "write_memory");
+    assert!(r.executed().is_empty());
+    r.act("stop", None).await;
+}
+
+// Check 16: Fast-Forward runs to the proposal and holds at post(project).
+#[tokio::test]
+async fn fast_forward_holds_at_post_project() {
+    let r = rig(
+        script(vec![tools(&["get_regs", "project", "continue"])]),
+        true,
+        false,
+    )
+    .await;
+    let run = r.start_and_pause_mid_model("x").await;
+    let id = pause_id(&run);
+    let (code, out) = r.act("fast_forward", Some(id)).await;
+    assert_eq!(code, 200, "{out}");
+    let run = r.paused(Some(id)).await;
+    assert_eq!(
+        (
+            run["pause"]["reason"].as_str(),
+            run["pause"]["boundary"].as_str(),
+            run["pause"]["tool"].as_str()
+        ),
+        (Some("proposal"), Some("post"), Some("project"))
+    );
+    assert_eq!(r.executed(), ["get_regs", "project"]);
+    r.act("stop", None).await;
+    assert_eq!(
+        r.executed(),
+        ["get_regs", "project"],
+        "held turn never continues"
+    );
+}
+
+// Check 17: the round meter tracks model rounds live and matches what finish_turn records.
+#[tokio::test]
+async fn round_meter_matches_model_rounds() {
+    let r = rig(
+        script(vec![
+            tools(&["get_regs"]),
+            tools(&["maps"]),
+            text_reply("done"),
+        ]),
+        true,
+        false,
+    )
+    .await;
+    r.start("x").await;
+    r.requests(1).await;
+    let live = r.until("first round", |st| st.run.rounds.used == 1).await;
+    assert_eq!(live["rounds"]["final"], false);
+    assert_eq!(live["rounds"]["budget"], 8);
+    assert_eq!(live["last_instruction_preview"], "x");
+    r.model.permits.add_permits(64);
+    let run = r.finished().await;
+    let st = r.state.lock().await;
+    assert_eq!(run["rounds"]["used"], st.last_model_rounds);
+    assert!(st.last_model_rounds >= 3);
+    assert_eq!(run["rounds"]["budget"], st.model.max_rounds);
+    assert_eq!(run["rounds"]["final"], true);
+    assert_eq!(
+        run["rounds"]["nudge"],
+        st.last_model_rounds.saturating_sub(st.model.max_rounds)
+    );
+    assert_eq!(run["rounds"]["host_local"], st.host_local_mechanical_ops);
+    assert_eq!(run["guard"], "on", "mirrored from control /health");
+}

@@ -6,6 +6,9 @@
 mod mount;
 mod provider;
 mod review_client;
+mod run_control;
+#[cfg(test)]
+mod run_control_tests;
 mod toolchain;
 mod turn;
 mod workspace_fs;
@@ -14,15 +17,20 @@ use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use provider::ModelConfig;
 use review_client::{Decision, ReviewFeedback};
+use run_control::{Action, Mode, Rejection, Request, RunControl, RunState};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinHandle;
+
+/// Stop/Reset waits this long for the turn to unwind before aborting its task.
+const STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -142,6 +150,14 @@ struct HostState {
     review_session: Option<Value>,
     cancel: Arc<AtomicBool>,
     turn: Option<JoinHandle<()>>,
+    /// Bottom bar run control (`run` in `/status`).
+    run: RunControl,
+    /// Wakes a turn held at a gate after a release or a stop.
+    run_notify: Arc<Notify>,
+    /// `X-Petard-Host-Token` for control's guarded host routes.
+    host_token: Option<String>,
+    /// Ordered `POST /events/agent_state` queue; started on first publish.
+    publisher: Option<mpsc::UnboundedSender<Value>>,
 }
 
 impl HostState {
@@ -183,7 +199,60 @@ impl HostState {
             review_session: None,
             cancel: Arc::new(AtomicBool::new(false)),
             turn: None,
+            run: RunControl::default(),
+            run_notify: Arc::new(Notify::new()),
+            host_token: review_client::host_token_from_env(),
+            publisher: None,
         }
+    }
+
+    fn run_mode(&self) -> Mode {
+        self.run.mode(self.project.as_ref().map(|p| p.id.as_str()))
+    }
+
+    fn run_json(&self) -> Value {
+        let r = &self.run;
+        let last_decision = self
+            .last_review
+            .as_ref()
+            .and_then(|v| v.get("decision"))
+            .and_then(Value::as_str);
+        let status = if r.state == RunState::AwaitingReview {
+            Some("proposed")
+        } else {
+            match last_decision {
+                Some("approve") => Some("approved"),
+                Some("reject") => Some("needs_revision"),
+                _ => None,
+            }
+        };
+        let revision = r.proposed_revision.or_else(|| {
+            self.last_review
+                .as_ref()
+                .and_then(|v| v.get("revision"))
+                .and_then(Value::as_u64)
+        });
+        json!({
+            "epoch": r.epoch,
+            "seq": r.seq,
+            "turn_id": r.turn_id,
+            "state": r.state.as_str(),
+            "substate": r.substate.map(|s| s.as_str()),
+            "mode": self.run_mode().as_str(),
+            "pause_id": r.pause.as_ref().map(|p| p.id),
+            "pause": r.pause_json(),
+            "pending_calls": r.pending_calls,
+            "rounds": r.rounds_json(),
+            "review": {
+                "revision": revision,
+                "status": status,
+                "queued_rejections": self.review_inbox.len(),
+            },
+            "live_targets": u32::from(self.debugger.attached),
+            "last_instruction_preview": r.last_instruction_preview,
+            "last_error": self.last_error,
+            "guard": r.guard,
+        })
     }
 
     fn push_board_op(&mut self, tool: &str, ok: bool, duration_ms: u64) {
@@ -234,7 +303,98 @@ impl HostState {
                 "last_feedback": self.last_review,
                 "pending_feedback": self.review_inbox.len(),
             },
+            "run": self.run_json(),
         })
+    }
+}
+
+/// Bumps `run.seq` and queues `POST /events/agent_state {run, gate?}` for control.
+/// Best effort and non-blocking; one worker keeps pushes in `seq` order.
+pub(crate) fn publish_run(st: &mut HostState, gate: Option<Value>) {
+    st.run.seq += 1;
+    let mut body = json!({ "run": st.run_json() });
+    if let Some(g) = gate {
+        body["gate"] = g;
+    }
+    if st.publisher.as_ref().is_none_or(|tx| tx.is_closed()) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(push_agent_state(
+            st.surface_url.clone(),
+            st.host_token.clone(),
+            rx,
+        ));
+        st.publisher = Some(tx);
+    }
+    if let Some(tx) = &st.publisher {
+        let _ = tx.send(body);
+    }
+}
+
+/// Sends every gate event, but only the newest `run` from a backlog: control keeps the latest.
+async fn push_agent_state(
+    surface: String,
+    token: Option<String>,
+    mut rx: mpsc::UnboundedReceiver<Value>,
+) {
+    while let Some(first) = rx.recv().await {
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        let last = batch.len() - 1;
+        for (i, body) in batch.into_iter().enumerate() {
+            if i != last && body.get("gate").is_none() {
+                continue;
+            }
+            match review_client::post_host_route(
+                &surface,
+                "/events/agent_state",
+                &body,
+                token.as_deref(),
+            )
+            .await
+            {
+                Ok((s, _)) if (200..300).contains(&s) => {}
+                Ok((404, _)) => tracing::debug!("control has no /events/agent_state (older build)"),
+                Ok((s, b)) => tracing::warn!(status = s, %b, "control rejected agent_state"),
+                Err(e) => tracing::debug!("agent_state push failed: {e:#}"),
+            }
+        }
+    }
+}
+
+/// Mirrors control's `/health` `host_guard` into `run.guard`.
+fn spawn_guard_refresh(state: &Arc<Mutex<HostState>>, surface: String) {
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        let Ok(guard) = review_client::fetch_host_guard(&surface).await else {
+            return;
+        };
+        let mut st = state.lock().await;
+        if st.run.guard != guard {
+            st.run.guard = guard;
+            publish_run(&mut st, None);
+        }
+    });
+}
+
+/// Best effort call to a control debug route. An older control without it answers 404:
+/// logged, and the caller carries on (the turn still cancels).
+async fn control_debug(surface: &str, token: Option<&str>, path: &str, reason: &str) -> bool {
+    match review_client::post_host_route(surface, path, &json!({ "reason": reason }), token).await {
+        Ok((s, _)) if (200..300).contains(&s) => true,
+        Ok((404, _)) => {
+            tracing::info!(%path, "control predates {path}; continuing without it");
+            false
+        }
+        Ok((s, b)) => {
+            tracing::warn!(%path, status = s, %b, "control debug route failed");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(%path, "control debug route unreachable: {e:#}");
+            false
+        }
     }
 }
 
@@ -441,6 +601,9 @@ async fn start_stub_turn(state: Arc<Mutex<HostState>>) -> Result<Value> {
     st.last_error = None;
     st.session_id = new_session_id();
     st.status = HostStatus::Starting;
+    st.run.begin_turn(0, "stub turn");
+    publish_run(&mut st, None);
+    spawn_guard_refresh(&state, st.surface_url.clone());
     let control = st.control.clone();
     let cancel = Arc::clone(&st.cancel);
     let state_bg = Arc::clone(&state);
@@ -473,6 +636,14 @@ pub(crate) fn spawn_chat_turn_locked(
     st.review_inbox.clear();
     st.review_stop = None;
     st.status = HostStatus::Starting;
+    let budget = if st.model.ready() {
+        st.model.max_rounds
+    } else {
+        0
+    };
+    st.run.begin_turn(budget, &user_text);
+    publish_run(st, None);
+    spawn_guard_refresh(state, st.surface_url.clone());
     let control = st.control.clone();
     let cancel = Arc::clone(&st.cancel);
     let model = st.model.clone();
@@ -603,15 +774,25 @@ async fn handle_review_feedback(state: &Arc<Mutex<HostState>>, body: &Value) -> 
         role: role.into(),
         text: message.clone(),
     });
+    st.run.proposed = false;
+    if st.run.state == RunState::AwaitingReview {
+        st.run.state = RunState::Idle;
+    }
+    let mut gate = None;
     match action {
         ReviewAction::InjectNextRound => st.review_inbox.push(message),
-        ReviewAction::EndTurn => st.review_stop = Some(fb.revision),
+        ReviewAction::EndTurn => {
+            st.review_stop = Some(fb.revision);
+            gate = st.run.release_for_review_approval();
+            st.run_notify.notify_waiters();
+        }
         ReviewAction::StartRevisionTurn => {
             st.chat.push(turn_placeholder(true));
             spawn_chat_turn_locked(&mut st, state, message);
         }
         ReviewAction::Record => {}
     }
+    publish_run(&mut st, gate);
     (
         200,
         json!({
@@ -690,22 +871,180 @@ pub(crate) async fn review_touch(
     }
 }
 
-async fn stop_turn(state: Arc<Mutex<HostState>>) -> Value {
-    let mut st = state.lock().await;
-    st.cancel.store(true, Ordering::SeqCst);
-    if matches!(st.status, HostStatus::Starting | HostStatus::Running) {
-        st.status = HostStatus::Stopping;
-    }
-    let handle = st.turn.take();
-    drop(st);
-    if let Some(h) = handle {
-        let _ = h.await;
+/// Stop (`kill` = also end the debuggee) or Reset (always kills, zeroes the round meter).
+/// Cancels the turn, discards any held call, interrupts the target through control, and
+/// returns after the turn task has joined. Reset never starts a new turn.
+async fn run_stop(state: &Arc<Mutex<HostState>>, reset: bool, kill: bool) -> (u16, Value) {
+    let reason = if reset { "reset" } else { "stop" };
+    let (handle, surface, token) = {
+        let mut st = state.lock().await;
+        if st.turn.is_none() && !st.run.active() && !st.debugger.attached {
+            return (
+                200,
+                json!({ "ok": true, "noop": true, "run": st.run_json() }),
+            );
+        }
+        st.cancel.store(true, Ordering::SeqCst);
+        if matches!(st.status, HostStatus::Starting | HostStatus::Running) {
+            st.status = HostStatus::Stopping;
+        }
+        let gate = st.run.begin_stop();
+        publish_run(&mut st, gate);
+        st.run_notify.notify_waiters();
+        (
+            st.turn.take(),
+            st.surface_url.clone(),
+            st.host_token.clone(),
+        )
+    };
+    let path = if kill {
+        "/api/debug/reset"
+    } else {
+        "/api/debug/interrupt"
+    };
+    let control_ok = control_debug(&surface, token.as_deref(), path, reason).await;
+    if let Some(mut h) = handle {
+        if tokio::time::timeout(STOP_JOIN_TIMEOUT, &mut h)
+            .await
+            .is_err()
+        {
+            tracing::warn!(reason, "turn did not unwind in time; aborting its task");
+            h.abort();
+        }
     }
     let mut st = state.lock().await;
     if st.status == HostStatus::Stopping {
         st.status = HostStatus::Idle;
     }
-    st.snapshot()
+    st.turn = None;
+    st.cancel.store(false, Ordering::SeqCst);
+    st.run.end_turn(RunState::Idle);
+    if kill && control_ok {
+        st.debugger = DebuggerBrief::default();
+    }
+    if reset {
+        st.run.reset_rounds();
+    }
+    publish_run(&mut st, None);
+    (
+        200,
+        json!({ "ok": true, "noop": false, "run": st.run_json() }),
+    )
+}
+
+fn run_rejection(st: &HostState, rejection: Rejection) -> (u16, Value) {
+    match rejection {
+        Rejection::BadRequest(detail) => (
+            400,
+            json!({ "ok": false, "error": "bad_request", "detail": detail }),
+        ),
+        other => (
+            409,
+            json!({
+                "ok": false,
+                "error": other.as_str(),
+                "allowed": st.run.allowed(st.run_mode()),
+                "run": st.run_json(),
+            }),
+        ),
+    }
+}
+
+/// `POST /run/control`. Replies are cached by `request_id`, so a retried click is idempotent.
+async fn handle_run_control(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
+    let req = match Request::parse(body) {
+        Ok(r) => r,
+        Err(detail) => {
+            return (
+                400,
+                json!({ "ok": false, "error": "bad_request", "detail": detail }),
+            )
+        }
+    };
+    if let Some(reply) = state.lock().await.run.cached_reply(&req.request_id) {
+        return reply;
+    }
+    let reply = match req.action {
+        Action::Stop | Action::Reset => {
+            let rejected = {
+                let st = state.lock().await;
+                st.run.check(&req).err().map(|r| run_rejection(&st, r))
+            };
+            match rejected {
+                Some(reply) => reply,
+                None => run_stop(state, req.action == Action::Reset, req.kill).await,
+            }
+        }
+        _ => {
+            let mut st = state.lock().await;
+            let mode = st.run_mode();
+            match st.run.apply(mode, &req) {
+                Ok(applied) => {
+                    if !applied.noop {
+                        publish_run(&mut st, applied.gate);
+                        st.run_notify.notify_waiters();
+                    }
+                    if applied.interrupt {
+                        let (surface, token) = (st.surface_url.clone(), st.host_token.clone());
+                        tokio::spawn(async move {
+                            control_debug(
+                                &surface,
+                                token.as_deref(),
+                                "/api/debug/interrupt",
+                                "pause",
+                            )
+                            .await;
+                        });
+                    }
+                    (
+                        200,
+                        json!({ "ok": true, "noop": applied.noop, "run": st.run_json() }),
+                    )
+                }
+                Err(r) => run_rejection(&st, r),
+            }
+        }
+    };
+    state
+        .lock()
+        .await
+        .run
+        .remember_reply(&req.request_id, reply.clone());
+    reply
+}
+
+/// `POST /run/mode`: per-project step mode; applies at the next boundary.
+async fn handle_run_mode(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
+    let bad = |detail: &str| {
+        (
+            400,
+            json!({ "ok": false, "error": "bad_request", "detail": detail }),
+        )
+    };
+    let Some(request_id) = body
+        .get("request_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return bad("request_id required");
+    };
+    let Some(mode) = body
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(Mode::parse)
+    else {
+        return bad("mode must be semantic_step, tool_step, or mutation_gate");
+    };
+    let mut st = state.lock().await;
+    if let Some(reply) = st.run.cached_reply(request_id) {
+        return reply;
+    }
+    let project = st.project.as_ref().map(|p| p.id.clone());
+    st.run.set_mode(project.as_deref(), mode);
+    publish_run(&mut st, None);
+    let reply = (200, json!({ "ok": true, "run": st.run_json() }));
+    st.run.remember_reply(request_id, reply.clone());
+    reply
 }
 
 fn parse_http_request(raw: &[u8]) -> Result<(String, String, String, Vec<u8>)> {
@@ -839,7 +1178,12 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 (500, st.snapshot())
             }
         },
-        ("POST", "/stop") => (200, stop_turn(Arc::clone(&state)).await),
+        ("POST", "/stop") => {
+            run_stop(&state, false, false).await;
+            (200, state.lock().await.snapshot())
+        }
+        ("POST", "/run/control") => handle_run_control(&state, &body_json).await,
+        ("POST", "/run/mode") => handle_run_mode(&state, &body_json).await,
         ("GET", "/project") => {
             let st = state.lock().await;
             (
@@ -1158,6 +1502,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 "error": "not found",
                 "paths": [
                     "/health", "/status", "/start", "/stop", "/last_error",
+                    "/run/control", "/run/mode",
                     "/project", "/chat",
                     "/workspace/list", "/workspace/read", "/workspace/write",
                     "/toolchains", "/exec_build", "/run_binary", "/review/feedback"
@@ -1175,6 +1520,7 @@ async fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> Result
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        409 => "Conflict",
         _ => "Error",
     };
     let header = format!(
@@ -1239,6 +1585,8 @@ async fn main() -> Result<()> {
         "petard-host starting"
     );
     let state = Arc::new(Mutex::new(HostState::new(control, workspace, model)));
+    let surface = state.lock().await.surface_url.clone();
+    spawn_guard_refresh(&state, surface);
     serve_http(&bind, state).await
 }
 

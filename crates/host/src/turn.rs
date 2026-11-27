@@ -3,26 +3,185 @@
 
 //! Host turn runners: offline stub sequence and live model tool loop (H2).
 
-use crate::provider::{self, ChatMsg, ModelConfig};
+use crate::provider::{self, ChatMsg, CompletionOutcome, ModelConfig};
 use crate::review_client::{self, ConstraintSet};
+use crate::run_control::{Boundary, RunState, Substate};
 use crate::toolchain;
 use crate::workspace_fs;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::{ChatMessage, HostState, HostStatus};
+use crate::{publish_run, ChatMessage, HostState, HostStatus};
+
+/// How often a cancellable wait re-checks the cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+/// Fallback re-check while held at a gate, in case a wake-up is missed.
+const GATE_POLL: Duration = Duration::from_millis(50);
 
 /// Background rebuild started after a safe promote (live proof already done).
 struct SpeculativeRebuild {
     args: Value,
     handle: JoinHandle<Result<Value>>,
+}
+
+impl Drop for SpeculativeRebuild {
+    /// A cancelled turn must not leave a compile running.
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Races `work` against the turn's cancel flag; Stop/Reset drop the in-flight future.
+async fn cancellable<T>(cancel: &AtomicBool, work: impl Future<Output = Result<T>>) -> Result<T> {
+    let cancelled = async {
+        while !cancel.load(Ordering::SeqCst) {
+            tokio::time::sleep(CANCEL_POLL).await;
+        }
+    };
+    tokio::select! {
+        out = work => out,
+        () = cancelled => Err(anyhow!("cancelled")),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GatePass {
+    Proceed,
+    /// Review approved while paused: do not run this call; the turn ends at its next round.
+    Skip,
+}
+
+/// Run-control boundary. Holds the turn while paused; a Stop or Reset turns the hold into
+/// a cancellation.
+async fn gate(
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    boundary: Boundary,
+    tool: Option<&str>,
+    args: Option<&Value>,
+) -> Result<GatePass> {
+    let notify = {
+        let mut st = state.lock().await;
+        if cancel.load(Ordering::SeqCst) {
+            return Err(anyhow!("cancelled"));
+        }
+        if boundary == Boundary::Pre && st.run.ending {
+            return Ok(GatePass::Skip);
+        }
+        let mode = st.run_mode();
+        let Some(reason) = st.run.decide(mode, boundary, tool) else {
+            return Ok(GatePass::Proceed);
+        };
+        let pause_id = st.run.enter_pause(reason, boundary, tool, args);
+        tracing::info!(
+            %pause_id,
+            reason = reason.as_str(),
+            boundary = boundary.as_str(),
+            tool = tool.unwrap_or("-"),
+            "run paused"
+        );
+        publish_run(&mut st, None);
+        Arc::clone(&st.run_notify)
+    };
+    loop {
+        let released = notify.notified();
+        {
+            let st = state.lock().await;
+            if cancel.load(Ordering::SeqCst) {
+                return Err(anyhow!("cancelled"));
+            }
+            if st.run.pause.is_none() {
+                return Ok(if boundary == Boundary::Pre && st.run.ending {
+                    GatePass::Skip
+                } else {
+                    GatePass::Proceed
+                });
+            }
+        }
+        let _ = tokio::time::timeout(GATE_POLL, released).await;
+    }
+}
+
+/// Shows what the turn waits on. `None` falls back to stepping / fast_forward / nothing.
+async fn set_substate(state: &Arc<Mutex<HostState>>, sub: Option<Substate>) {
+    let mut st = state.lock().await;
+    if !matches!(st.run.state, RunState::Running | RunState::Pausing) {
+        return;
+    }
+    let next = sub.or_else(|| st.run.resting_substate());
+    if st.run.substate != next {
+        st.run.substate = next;
+        publish_run(&mut st, None);
+    }
+}
+
+async fn model_round(
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    cfg: &ModelConfig,
+    messages: &[ChatMsg],
+    tools: &[Value],
+) -> Result<CompletionOutcome> {
+    set_substate(state, Some(Substate::WaitingModel)).await;
+    let out = cancellable(cancel, provider::chat_completions(cfg, messages, tools)).await;
+    set_substate(state, None).await;
+    out
+}
+
+/// Live round meter for the bottom bar.
+async fn note_rounds(state: &Arc<Mutex<HostState>>, stats: &TurnStats) {
+    let mut st = state.lock().await;
+    let r = &mut st.run.rounds;
+    if (r.used, r.host_local) != (stats.model_rounds, stats.host_local_mechanical_ops) {
+        r.used = stats.model_rounds;
+        r.host_local = stats.host_local_mechanical_ops;
+        publish_run(&mut st, None);
+    }
+}
+
+async fn set_pending_calls(state: &Arc<Mutex<HostState>>, n: usize) {
+    state.lock().await.run.pending_calls = u32::try_from(n).unwrap_or(u32::MAX);
+}
+
+async fn begin_call(state: &Arc<Mutex<HostState>>, name: &str) {
+    let mut st = state.lock().await;
+    let mode = st.run_mode();
+    st.run.note_execute(mode, name);
+    st.run.current_tool = Some(name.to_string());
+    if matches!(st.run.state, RunState::Running | RunState::Pausing)
+        && st.run.substate != Some(Substate::Interrupting)
+    {
+        st.run.substate = Some(Substate::WaitingTool);
+    }
+    publish_run(&mut st, None);
+}
+
+async fn end_call(state: &Arc<Mutex<HostState>>, name: &str, result: Option<(&Value, bool)>) {
+    let mut st = state.lock().await;
+    st.run.pending_calls = st.run.pending_calls.saturating_sub(1);
+    if result.is_none() {
+        return;
+    }
+    st.run.current_tool = None;
+    if let Some((v, true)) = result.filter(|_| name == "project") {
+        st.run.proposed = true;
+        st.run.proposed_revision = ["revision", "rev"]
+            .iter()
+            .find_map(|k| v.get(*k).and_then(Value::as_u64));
+    }
+    if matches!(st.run.state, RunState::Running | RunState::Pausing) {
+        st.run.substate = st.run.resting_substate();
+    }
+    publish_run(&mut st, None);
 }
 
 struct McpClient {
@@ -226,8 +385,14 @@ async fn stub_turn_inner(
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("cancelled"));
         }
+        if gate(state, cancel, Boundary::Pre, Some(name), Some(&args)).await? == GatePass::Skip {
+            continue;
+        }
         tracing::info!(tool = name, "host tool call");
-        client.tool(name, args).await?;
+        begin_call(state, name).await;
+        let out = client.tool(name, args).await?;
+        end_call(state, name, Some((&out, true))).await;
+        gate(state, cancel, Boundary::Post, Some(name), None).await?;
         ops += 1;
         {
             let mut st = state.lock().await;
@@ -587,10 +752,12 @@ async fn model_turn_inner(
             rounds_since_wm = rounds_since_wm.saturating_add(1);
         }
         stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
-        let outcome = provider::chat_completions(&active_cfg, &messages, &openai_tools).await?;
+        note_rounds(state, &stats).await;
+        let outcome = model_round(state, cancel, &active_cfg, &messages, &openai_tools).await?;
         let tool_calls = provider::extract_tool_calls(&outcome.message);
 
         if tool_calls.is_empty() {
+            gate(state, cancel, Boundary::RoundEnd, None, None).await?;
             final_text = outcome
                 .message
                 .content
@@ -673,6 +840,7 @@ async fn model_turn_inner(
             );
         }
 
+        set_pending_calls(state, tool_calls.len()).await;
         for (call_id, name, args) in tool_calls {
             if cancel.load(Ordering::SeqCst) {
                 return Err(anyhow!("cancelled"));
@@ -967,9 +1135,11 @@ async fn model_turn_inner(
                 stats.fast_model_rounds = stats.fast_model_rounds.saturating_add(1);
             }
             stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
-            let outcome = provider::chat_completions(&active_cfg, &messages, &openai_tools).await?;
+            note_rounds(state, &stats).await;
+            let outcome = model_round(state, cancel, &active_cfg, &messages, &openai_tools).await?;
             let tool_calls = provider::extract_tool_calls(&outcome.message);
             if tool_calls.is_empty() {
+                gate(state, cancel, Boundary::RoundEnd, None, None).await?;
                 final_text = outcome
                     .message
                     .content
@@ -985,6 +1155,7 @@ async fn model_turn_inner(
                 break;
             }
             messages.push(outcome.message);
+            set_pending_calls(state, tool_calls.len()).await;
             for (call_id, name, args) in tool_calls {
                 if name == "launch" {
                     if let Some(bin) = args.get("binary").and_then(|v| v.as_str()) {
@@ -1089,7 +1260,10 @@ async fn model_turn_inner(
                 } else {
                     cfg.clone()
                 };
-            let outcome = provider::chat_completions(&summary_cfg, &messages, &[]).await;
+            let outcome = model_round(state, cancel, &summary_cfg, &messages, &[]).await;
+            if cancel.load(Ordering::SeqCst) {
+                return Err(anyhow!("cancelled"));
+            }
             if let Ok(o) = outcome {
                 final_text = o
                     .message
@@ -1372,6 +1546,7 @@ async fn record_completed_build(
     }
     stats.ops = stats.ops.saturating_add(1);
     stats.host_local_mechanical_ops = stats.host_local_mechanical_ops.saturating_add(1);
+    note_rounds(state, stats).await;
     ok
 }
 
@@ -1463,6 +1638,7 @@ async fn host_local_exec_one(
     }
     stats.ops = stats.ops.saturating_add(1);
     stats.host_local_mechanical_ops = stats.host_local_mechanical_ops.saturating_add(1);
+    note_rounds(state, stats).await;
     // Do not inject tool_result into the LLM transcript (no matching assistant
     // tool_calls). Board + turn_tools already record the mechanical step.
     let _ = (call_id, result);
@@ -1500,9 +1676,9 @@ async fn run_host_local_mechanical(
         provider::HostLocalAction::RebuildVerifyProject => {
             if let Some(build_args) = last_build.clone() {
                 let mut used_speculative = false;
-                if let Some(spec) = speculative.take() {
+                if let Some(mut spec) = speculative.take() {
                     if build_args_equivalent(&spec.args, &build_args) {
-                        match spec.handle.await {
+                        match (&mut spec.handle).await {
                             Ok(Ok(result)) => {
                                 let ok = record_completed_build(
                                     state,
@@ -1721,15 +1897,35 @@ async fn execute_one_tool(
                 "reason": "inspect context fresh; reuse prior payload unless golden fails",
                 "tool": name,
             });
+            end_call(state, &name, None).await;
             return Ok((call_id, name, result, true, None, summary, true));
         }
     }
+
+    if gate(state, cancel, Boundary::Pre, Some(&name), Some(&args)).await? == GatePass::Skip {
+        end_call(state, &name, None).await;
+        let result = json!({
+            "ok": false,
+            "skipped": true,
+            "reason": "human approved the proposal; the turn is ending",
+            "tool": name,
+        });
+        return Ok((call_id, name, result, true, None, "-".into(), false));
+    }
+    begin_call(state, &name).await;
 
     let t0 = std::time::Instant::now();
     let (result, board_ok, board_err, args_summary) = if provider::is_host_local_tool(&name) {
         let summary = host_local_args_summary(&name, &args);
         let op_id = Some(call_id.as_str()).filter(|s| !s.is_empty());
-        match run_host_local_tool(state, &name, &args, op_id).await {
+        let work = run_host_local_tool(state, &name, &args, op_id);
+        // Builds and runs die with their child; a workspace write always lands whole.
+        let outcome = if matches!(name.as_str(), "exec_build" | "run_binary") {
+            cancellable(cancel, work).await
+        } else {
+            work.await
+        };
+        match outcome {
             Ok(v) => {
                 let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
                 (v, ok, None, summary)
@@ -1766,6 +1962,8 @@ async fn execute_one_tool(
     };
     let _duration_ms = t0.elapsed().as_millis() as u64;
     let _ = _duration_ms;
+    end_call(state, &name, Some((&result, board_ok))).await;
+    gate(state, cancel, Boundary::Post, Some(&name), None).await?;
     Ok((
         call_id,
         name,
@@ -1933,6 +2131,16 @@ async fn finish_turn(
 ) {
     let mut st = state.lock().await;
     let completed = result.is_ok();
+    let run_end = match &result {
+        Ok(_) if st.run.proposed => RunState::AwaitingReview,
+        Ok(_) => RunState::Idle,
+        Err(_) if cancel.load(Ordering::SeqCst) => RunState::Idle,
+        Err(_) => RunState::Error,
+    };
+    if let Ok(stats) = &result {
+        st.run.rounds.used = stats.model_rounds;
+        st.run.rounds.host_local = stats.host_local_mechanical_ops;
+    }
     match result {
         Ok(stats) => {
             st.turns_completed = st.turns_completed.saturating_add(1);
@@ -1995,6 +2203,8 @@ async fn finish_turn(
     }
     st.turn = None;
     st.cancel.store(false, Ordering::SeqCst);
+    st.run.end_turn(run_end);
+    publish_run(&mut st, None);
     if completed {
         resume_pending_review(&mut st, state);
     }
