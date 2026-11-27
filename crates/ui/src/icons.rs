@@ -7,8 +7,8 @@
 use eframe::egui::{self, Color32, Pos2, RichText, Sense, Ui, Vec2};
 use egui_material_icons::icons::{
     ICON_ACCOUNT_TREE, ICON_CHECK, ICON_CLOSE, ICON_DATABASE, ICON_FAST_FORWARD, ICON_MEMORY,
-    ICON_PAUSE, ICON_PLAY_ARROW, ICON_REFRESH, ICON_SETTINGS, ICON_SKIP_NEXT, ICON_SKIP_PREVIOUS,
-    ICON_SMART_TOY, ICON_STOP,
+    ICON_OPEN_IN_FULL, ICON_PAUSE, ICON_PLAY_ARROW, ICON_REFRESH, ICON_SETTINGS, ICON_SKIP_NEXT,
+    ICON_SKIP_PREVIOUS, ICON_SMART_TOY, ICON_STOP,
 };
 
 use crate::NavId;
@@ -24,6 +24,7 @@ pub const SETTINGS: &str = ICON_SETTINGS;
 pub const APPROVE: &str = ICON_CHECK;
 pub const REJECT: &str = ICON_CLOSE;
 pub const STOP: &str = ICON_STOP;
+pub const EXPAND: &str = ICON_OPEN_IN_FULL;
 
 pub const TRANSPORT: &[(&str, &str)] = &[
     (ICON_REFRESH, "Reset (stub)"),

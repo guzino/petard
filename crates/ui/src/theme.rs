@@ -18,7 +18,8 @@ pub struct Tokens {
     pub muted: Color32,
     pub ok: Color32,
     pub danger: Color32,
-    /// Board amber (op id / duration / press).
+    /// Accent reserved for step / press chrome (mockup amber).
+    #[allow(dead_code)]
     pub amber: Color32,
 }
 
