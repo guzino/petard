@@ -8,7 +8,7 @@ use eframe::egui::{self, Color32, Pos2, RichText, Sense, Ui, Vec2};
 use egui_material_icons::icons::{
     ICON_ACCOUNT_TREE, ICON_CHECK, ICON_CLOSE, ICON_DATABASE, ICON_FAST_FORWARD, ICON_MEMORY,
     ICON_OPEN_IN_FULL, ICON_PAUSE, ICON_PLAY_ARROW, ICON_REFRESH, ICON_SETTINGS, ICON_SKIP_NEXT,
-    ICON_SKIP_PREVIOUS, ICON_SMART_TOY, ICON_STOP,
+    ICON_SKIP_PREVIOUS, ICON_SMART_TOY, ICON_STOP, ICON_TERMINAL,
 };
 
 use crate::NavId;
@@ -18,6 +18,7 @@ pub const NAV: &[(NavId, &str, &str)] = &[
     (NavId::Memory, ICON_MEMORY, "Memory"),
     (NavId::Facts, ICON_DATABASE, "Facts"),
     (NavId::Agents, ICON_SMART_TOY, "Agents"),
+    (NavId::Console, ICON_TERMINAL, "Console"),
 ];
 
 pub const SETTINGS: &str = ICON_SETTINGS;
