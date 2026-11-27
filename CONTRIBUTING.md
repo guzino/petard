@@ -4,9 +4,10 @@ Product: **Petard** (agent-native IDE). Architecture and run instructions: [READ
 
 ## Before you open a PR
 
-1. Read [docs/engineering-guidelines.md](docs/engineering-guidelines.md) (UTF-8, no control bytes in comments, commit/PR shape, naming).
-2. Prefer one concern per PR.
-3. Verify with Docker on Linux (or Docker Desktop):
+1. Read [AGENTS.md](AGENTS.md) and [docs/use-cases.md](docs/use-cases.md) (Petard's target domains, product direction, and agent design heuristics).
+2. Read [docs/engineering-guidelines.md](docs/engineering-guidelines.md) (UTF-8, no control bytes in comments, commit/PR shape, naming).
+3. Prefer one concern per PR.
+4. Verify with Docker on Linux (or Docker Desktop):
 
 ```text
 docker compose up --build
