@@ -171,6 +171,7 @@ pub(crate) struct Publish {
 
 impl HostState {
     fn new(control: String, workspace: PathBuf, model: ModelConfig) -> Self {
+        let default_budget = model.max_rounds;
         Self {
             status: HostStatus::Idle,
             session_id: new_session_id(),
@@ -208,7 +209,13 @@ impl HostState {
             review_session: None,
             cancel: Arc::new(AtomicBool::new(false)),
             turn: None,
-            run: RunControl::default(),
+            run: {
+                let mut rc = RunControl::default();
+                if default_budget > 0 {
+                    rc.rounds.budget = default_budget;
+                }
+                rc
+            },
             run_notify: Arc::new(Notify::new()),
             host_token: review_client::host_token_from_env(),
             publisher: None,

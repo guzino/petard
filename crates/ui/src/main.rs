@@ -1259,7 +1259,14 @@ fn extract_live_target_labels(ir_feed: &IrFeedState) -> Vec<String> {
     graph
         .nodes
         .iter()
-        .filter(|n| n.kind == "process")
+        .filter(|n| {
+            n.kind == "process"
+                && n.props.get("live").and_then(|v| v.as_bool()) == Some(true)
+                && !matches!(
+                    n.props.get("state").and_then(|v| v.as_str()),
+                    Some("reset" | "exited" | "dead" | "detached")
+                )
+        })
         .map(|n| {
             let pid = n
                 .props
@@ -1273,6 +1280,13 @@ fn extract_live_target_labels(ir_feed: &IrFeedState) -> Vec<String> {
                 .or_else(|| n.props.get("program"))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    n.props
+                        .get("binary")
+                        .and_then(|v| v.as_str())
+                        .and_then(|b| b.rsplit('/').next())
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or(n.label.as_str());
             if name.is_empty() || name == pid {
                 pid
@@ -1562,6 +1576,40 @@ mod tests {
             ),
             "main.rs must suppress the Windows console window in non-test builds"
         );
+    }
+
+    #[test]
+    fn extract_live_target_labels_skips_reset_and_exited_processes() {
+        let graph: ir_graph::feed::IrGraphDto = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "nodes": [
+                {
+                    "id": "process:60",
+                    "kind": "process",
+                    "label": "process:60",
+                    "props": { "pid": 60, "binary": "/usr/local/bin/hello", "state": "reset", "live": false }
+                },
+                {
+                    "id": "process:63",
+                    "kind": "process",
+                    "label": "process:63",
+                    "props": { "pid": 63, "binary": "/usr/local/bin/hello", "state": "exited", "live": true }
+                },
+                {
+                    "id": "process:70",
+                    "kind": "process",
+                    "label": "process:70",
+                    "props": { "pid": 70, "binary": "/usr/local/bin/hello", "state": "stopped", "live": true }
+                }
+            ],
+            "edges": []
+        }))
+        .expect("parse graph");
+        let feed = IrFeedState {
+            graph: Some(graph),
+            ..Default::default()
+        };
+        assert_eq!(extract_live_target_labels(&feed), vec!["pid 70 hello"]);
     }
 
     #[test]

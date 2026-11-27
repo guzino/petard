@@ -1,0 +1,31 @@
+{
+  "ok": true,
+  "status": "running",
+  "session_id": "s-01",
+  "provider": "openai",
+  "run": {
+    "epoch": "s-01",
+    "seq": 372,
+    "turn_id": "t-01HF9B",
+    "state": "paused",
+    "substate": null,
+    "mode": "mutation_gate",
+    "pause_id": 19,
+    "pause": {
+      "reason": "step",
+      "boundary": "round_end",
+      "tool": null,
+      "class": null,
+      "intrusive": null,
+      "summary": "model replied without tool calls",
+      "args_detail": null
+    },
+    "pending_calls": 0,
+    "rounds": { "used": 4, "budget": 8, "nudge": 0, "host_local": 0, "final": false },
+    "review": { "revision": 4, "status": null, "queued_rejections": 0 },
+    "live_targets": 1,
+    "last_instruction_preview": "launch hello and inspect main",
+    "last_error": null,
+    "guard": "on"
+  }
+}
