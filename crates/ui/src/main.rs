@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Petard IDE native shell: mockup chrome + host status + Console nav (WS logs) + Agents chat + IR graph.
+//! Petard native shell: mockup chrome + host status + Console nav (WS logs) + Agents chat + IR graph.
 
 mod brand;
 mod bus;
@@ -11,6 +11,7 @@ mod ir_graph;
 mod review;
 mod theme;
 
+use brand::BrandLogo;
 use bus::{BusState, LogTone};
 use chat::ChatState;
 use eframe::egui::{
@@ -20,10 +21,16 @@ use eframe::egui::{
 use ir_graph::{IrFeedState, IrViewState};
 use review::{ReviewAction, ReviewFeedState, ReviewViewState};
 use serde::Deserialize;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::Tokens;
+
+/// OS-visible application name and eframe persistence ID.
+pub const APP_NAME: &str = "Petard";
+/// Legacy app ID used prior to renaming `Petard IDE` -> `Petard` (migrated safely on startup).
+pub const LEGACY_APP_NAME: &str = "Petard IDE";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct HostStatus {
@@ -117,7 +124,7 @@ impl ConsoleFlash {
 
 struct PetardApp {
     tokens: Tokens,
-    logo: TextureHandle,
+    logo: BrandLogo,
     nav: NavId,
     /// `None` means responsive auto-collapse below `NAV_AUTO_COLLAPSE_WIDTH` (or 1400 px when
     /// Review is Expanded).
@@ -140,7 +147,7 @@ impl PetardApp {
         let tokens = Tokens::default();
         egui_material_icons::initialize(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &tokens);
-        let logo = brand::load_logo(&cc.egui_ctx);
+        let logo = BrandLogo::new(&cc.egui_ctx);
         let status = Arc::new(Mutex::new(StatusSnapshot::default()));
         let bus = Arc::new(Mutex::new(BusState::default()));
         let chat = Arc::new(Mutex::new(ChatState::default()));
@@ -218,7 +225,8 @@ impl eframe::App for PetardApp {
             .exact_height(52.0)
             .frame(Frame::NONE.fill(t.bg_deep).inner_margin(egui::Margin::symmetric(14, 8)))
             .show(ctx, |ui| {
-                draw_title_bar(ui, t, &snap, &self.logo);
+                let logo_tex = self.logo.texture(ctx);
+                draw_title_bar(ui, t, &snap, logo_tex);
             });
 
         egui::TopBottomPanel::bottom("footer")
@@ -371,17 +379,11 @@ fn draw_title_bar(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot, logo: &Texture
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.add(
             egui::Image::new(logo)
-                .max_height(28.0)
+                .max_height(brand::TITLEBAR_LOGO_HEIGHT_PT)
                 .maintain_aspect_ratio(true),
         );
-        ui.label(
-            RichText::new("Petard IDE")
-                .size(18.0)
-                .strong()
-                .color(t.ink),
-        );
 
-        ui.add_space(18.0);
+        ui.add_space(12.0);
 
         let session = snap
             .host
@@ -1363,18 +1365,92 @@ fn ping_host() -> (StatusSnapshot, Option<serde_json::Value>) {
     )
 }
 
+/// Copies legacy eframe storage (`%APPDATA%\Petard IDE`) into the renamed `Petard` storage dir
+/// if `new_dir` does not yet have persisted state. Non-destructive: never overwrites existing
+/// files in `new_dir` and leaves `old_dir` intact.
+fn migrate_storage_dir(old_dir: &Path, new_dir: &Path) -> std::io::Result<bool> {
+    if !old_dir.is_dir() {
+        return Ok(false);
+    }
+    if new_dir.join("app.ron").is_file() {
+        return Ok(false);
+    }
+    copy_dir_non_destructive(old_dir, new_dir)?;
+    Ok(true)
+}
+
+fn copy_dir_non_destructive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_non_destructive(&src_path, &dst_path)?;
+        } else if !dst_path.exists() {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the platform eframe storage directory for `app_id`, matching `eframe::storage_dir`:
+/// - Windows: `%APPDATA%\<app_id>\data`
+/// - macOS:   `~/Library/Application Support/<app_id-with-dashes>`
+/// - Linux:   `$XDG_DATA_HOME/<appid>` or `~/.local/share/<appid>`
+fn app_storage_dir(app_id: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join(app_id).join("data"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|p| {
+            PathBuf::from(p)
+                .join("Library")
+                .join("Application Support")
+                .join(app_id.replace(|c: char| c.is_ascii_whitespace(), "-"))
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+            })?;
+        Some(
+            base.join(
+                app_id
+                    .to_lowercase()
+                    .replace(|c: char| c.is_ascii_whitespace(), ""),
+            ),
+        )
+    }
+}
+
+fn migrate_legacy_storage() {
+    if let (Some(old_dir), Some(new_dir)) =
+        (app_storage_dir(LEGACY_APP_NAME), app_storage_dir(APP_NAME))
+    {
+        let _ = migrate_storage_dir(&old_dir, &new_dir);
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    migrate_legacy_storage();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([760.0, 600.0])
-            .with_title("Petard IDE")
+            .with_title(APP_NAME)
             .with_decorations(false)
             .with_icon(brand::window_icon()),
         ..Default::default()
     };
     eframe::run_native(
-        "Petard IDE",
+        APP_NAME,
         options,
         Box::new(|cc| Ok(Box::new(PetardApp::new(cc)))),
     )
@@ -1404,5 +1480,46 @@ mod tests {
             labels,
             vec!["IR Graph", "Memory", "Facts", "Agents", "Console"]
         );
+    }
+
+    #[test]
+    fn app_name_is_petard_not_petard_ide() {
+        assert_eq!(APP_NAME, "Petard");
+        assert!(!APP_NAME.contains("IDE"));
+        assert_eq!(LEGACY_APP_NAME, "Petard IDE");
+    }
+
+    #[test]
+    fn legacy_storage_migration_copies_once_and_never_overwrites_existing() {
+        let base = std::env::temp_dir().join(format!(
+            "petard-storage-migration-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let old_dir = base.join("Petard IDE");
+        let new_dir = base.join("Petard");
+
+        // Missing old dir is a clean no-op.
+        assert!(!migrate_storage_dir(&old_dir, &new_dir).expect("noop"));
+        assert!(!new_dir.exists());
+
+        // Populate legacy storage and migrate.
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("app.ron"), "mode: expanded").unwrap();
+        assert!(migrate_storage_dir(&old_dir, &new_dir).expect("migrate"));
+        assert_eq!(
+            std::fs::read_to_string(new_dir.join("app.ron")).unwrap(),
+            "mode: expanded"
+        );
+
+        // Once new storage exists, later runs never overwrite user's updated settings.
+        std::fs::write(new_dir.join("app.ron"), "mode: docked").unwrap();
+        assert!(!migrate_storage_dir(&old_dir, &new_dir).expect("skip existing"));
+        assert_eq!(
+            std::fs::read_to_string(new_dir.join("app.ron")).unwrap(),
+            "mode: docked"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

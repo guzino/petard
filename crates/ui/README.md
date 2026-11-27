@@ -1,6 +1,6 @@
 # petard-ui (R0)
 
-Native desktop shell for Petard IDE (egui/eframe). Talks to existing loopback APIs:
+Native desktop shell for Petard (egui/eframe). Talks to existing loopback APIs:
 
 - Surface `http://127.0.0.1:7410` (`/api/host/status`, `/api/host/start`, `/api/project`, `/api/chat`, `/api/ir`) and `ws://127.0.0.1:7410/ws` (Debugger Console log lines)
 - Host `http://127.0.0.1:7420` equivalents (fallback when surface is down)
