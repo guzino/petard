@@ -1,0 +1,23 @@
+{
+  "ok": true,
+  "status": "running",
+  "session_id": "s-01",
+  "provider": "openai",
+  "run": {
+    "epoch": "s-01",
+    "seq": 410,
+    "turn_id": "t-01HF9D",
+    "state": "running",
+    "substate": null,
+    "mode": "semantic_step",
+    "pause_id": null,
+    "pause": null,
+    "pending_calls": 0,
+    "rounds": { "used": 9, "budget": 8, "nudge": 1, "host_local": 3, "final": false },
+    "review": { "revision": 3, "status": null, "queued_rejections": 0 },
+    "live_targets": 1,
+    "last_instruction_preview": "fix concurrency race in worker queue",
+    "last_error": null,
+    "guard": "on"
+  }
+}

@@ -1,0 +1,2947 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bottom Bar App Control: run-state DTOs, `(epoch, seq)` ordering, state-to-enable matrix,
+//! `/api/host/run/*` HTTP client, Painter glyphs, inline popovers, shortcuts, and responsive bar.
+
+use crate::theme::Tokens;
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout, Margin, Order,
+    Painter, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const SURFACE_BASE: &str = "http://127.0.0.1:7410";
+const HOST_BASE: &str = "http://127.0.0.1:7420";
+
+pub const FOOTER_HEIGHT: f32 = 50.0;
+const PRESSED_FLASH_MS: u128 = 150;
+const ROUND_METER_TOOLTIP: &str = "Model rounds used of this turn's budget. Turns usually finish before the budget; this is not a time or completion estimate.";
+
+// Section 2 exact visual palette constants.
+const COLOR_BG_BAR: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x11);
+const COLOR_TOP_STROKE: Color32 = Color32::from_rgb(0x1E, 0x24, 0x30);
+const COLOR_ZONE_DIVIDER: Color32 = Color32::from_rgb(0x1F, 0x26, 0x33);
+const COLOR_HAIRLINE: Color32 = Color32::from_rgb(0x26, 0x2D, 0x3B);
+const COLOR_ICON_HOVER_FILL: Color32 = Color32::from_rgb(0x1A, 0x20, 0x30);
+const COLOR_ICON_PRESSED_FILL: Color32 = Color32::from_rgb(0x24, 0x2C, 0x42);
+const COLOR_CONTROL_FILL: Color32 = Color32::from_rgb(0x11, 0x15, 0x1E);
+const COLOR_CONTROL_BORDER: Color32 = Color32::from_rgb(0x27, 0x2E, 0x3D);
+const COLOR_CONTROL_BORDER_HOVER: Color32 = Color32::from_rgb(0x3A, 0x44, 0x5A);
+const COLOR_STOP_HOVER_FILL: Color32 = Color32::from_rgb(0x1D, 0x13, 0x18);
+const COLOR_METER_TRACK: Color32 = Color32::from_rgb(0x22, 0x27, 0x36);
+
+const COLOR_PLAY_ENABLED: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
+const COLOR_PLAY_HOVER: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
+const COLOR_PLAY_DISABLED: Color32 = Color32::from_rgb(0x5B, 0x44, 0x9C);
+
+const COLOR_DOT_RUNNING: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
+const COLOR_DOT_PURPLE: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
+const COLOR_DOT_AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
+const COLOR_DOT_IDLE: Color32 = Color32::from_rgb(0x6B, 0x72, 0x80);
+const COLOR_DOT_RED: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
+
+static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+// ---------------------------------------------------------------------------
+// DTOs matching `docs/bottom-bar-plan.md` Section 3.3
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    #[default]
+    Idle,
+    Running,
+    Pausing,
+    Paused,
+    AwaitingReview,
+    Stopping,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunSubstate {
+    Starting,
+    Stepping,
+    FastForward,
+    WaitingModel,
+    WaitingTool,
+    Interrupting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepMode {
+    #[default]
+    SemanticStep,
+    ToolStep,
+    MutationGate,
+}
+
+impl StepMode {
+    pub const ALL: [StepMode; 3] = [
+        StepMode::SemanticStep,
+        StepMode::ToolStep,
+        StepMode::MutationGate,
+    ];
+
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            StepMode::SemanticStep => "semantic_step",
+            StepMode::ToolStep => "tool_step",
+            StepMode::MutationGate => "mutation_gate",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StepMode::SemanticStep => "Semantic Step",
+            StepMode::ToolStep => "Tool Step",
+            StepMode::MutationGate => "Mutation Gate",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            StepMode::SemanticStep => "Step to the next new fact or change",
+            StepMode::ToolStep => "Step one tool call",
+            StepMode::MutationGate => "Approve every memory, register, source or process change",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseReason {
+    User,
+    Step,
+    MutationGate,
+    Proposal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseBoundary {
+    Pre,
+    Post,
+    RoundEnd,
+}
+
+impl PauseBoundary {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            PauseBoundary::Pre => "before",
+            PauseBoundary::Post => "after",
+            PauseBoundary::RoundEnd => "at round end",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseInfo {
+    pub reason: PauseReason,
+    pub boundary: PauseBoundary,
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub class: Option<String>,
+    #[serde(default)]
+    pub intrusive: bool,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub args_detail: Option<String>,
+}
+
+fn default_budget() -> u32 {
+    8
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundsInfo {
+    #[serde(default)]
+    pub used: u32,
+    #[serde(default = "default_budget")]
+    pub budget: u32,
+    #[serde(default)]
+    pub nudge: u32,
+    #[serde(default)]
+    pub host_local: u32,
+    #[serde(default)]
+    pub r#final: bool,
+}
+
+impl Default for RoundsInfo {
+    fn default() -> Self {
+        Self {
+            used: 0,
+            budget: default_budget(),
+            nudge: 0,
+            host_local: 0,
+            r#final: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSummaryInfo {
+    #[serde(default)]
+    pub revision: Option<u32>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub queued_rejections: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSnapshot {
+    #[serde(default)]
+    pub epoch: String,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub state: RunState,
+    #[serde(default)]
+    pub substate: Option<RunSubstate>,
+    #[serde(default)]
+    pub mode: StepMode,
+    #[serde(default)]
+    pub pause_id: Option<u64>,
+    #[serde(default)]
+    pub pause: Option<PauseInfo>,
+    #[serde(default)]
+    pub pending_calls: u32,
+    #[serde(default)]
+    pub rounds: RoundsInfo,
+    #[serde(default)]
+    pub review: ReviewSummaryInfo,
+    #[serde(default)]
+    pub live_targets: u32,
+    #[serde(default)]
+    pub last_instruction_preview: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub guard: Option<String>,
+}
+
+impl RunSnapshot {
+    pub fn has_active_turn(&self) -> bool {
+        matches!(
+            self.state,
+            RunState::Running | RunState::Pausing | RunState::Paused
+        )
+    }
+
+    pub fn never_run(&self) -> bool {
+        self.turn_id.is_none() && self.rounds.used == 0 && !self.rounds.r#final
+    }
+
+    pub fn meter_ratio(&self) -> f32 {
+        if self.never_run() || self.rounds.budget == 0 {
+            0.0
+        } else {
+            (self.rounds.used as f32 / self.rounds.budget as f32).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn meter_color(&self) -> Color32 {
+        let raw_ratio = if self.rounds.budget == 0 {
+            0.0
+        } else {
+            self.rounds.used as f32 / self.rounds.budget as f32
+        };
+        let base = if raw_ratio >= 1.0 {
+            COLOR_DOT_RED
+        } else if raw_ratio >= 0.75 {
+            COLOR_DOT_AMBER
+        } else {
+            COLOR_DOT_PURPLE
+        };
+        if self.rounds.r#final {
+            base.gamma_multiply(0.55)
+        } else {
+            base
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Store & `(epoch, seq)` Monotonicity
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostRunView {
+    Offline {
+        reason: String,
+    },
+    Legacy {
+        status: String,
+        last_error: Option<String>,
+    },
+    Live(RunSnapshot),
+}
+
+impl Default for HostRunView {
+    fn default() -> Self {
+        Self::Offline {
+            reason: "not polled yet".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunControlStore {
+    pub view: HostRunView,
+    pub last_notice: Option<(String, bool)>, // (message, is_error)
+}
+
+impl RunControlStore {
+    /// Applies a `RunSnapshot` from WS `agent_state`, `/status`, or a `/run/*` response.
+    /// Returns `true` when accepted, `false` when dropped as stale/duplicate.
+    pub fn apply_run_snapshot(&mut self, incoming: RunSnapshot) -> bool {
+        if let HostRunView::Live(current) = &self.view {
+            if !incoming.epoch.is_empty() && incoming.epoch != current.epoch {
+                // New host epoch resets sequence ordering.
+                self.view = HostRunView::Live(incoming);
+                return true;
+            }
+            if incoming.epoch == current.epoch && incoming.seq <= current.seq {
+                return false;
+            }
+        }
+        self.view = HostRunView::Live(incoming);
+        true
+    }
+
+    /// Applies raw JSON returned by `GET /api/host/status` (or `:7420/status`).
+    pub fn apply_status_value(&mut self, value: &Value) {
+        if let Some(run_val) = value.get("run").filter(|v| !v.is_null()) {
+            if let Ok(mut run) = serde_json::from_value::<RunSnapshot>(run_val.clone()) {
+                // Fall back to top-level `last_error` if host omitted it inside `run`.
+                if run.last_error.is_none() {
+                    run.last_error = value
+                        .get("last_error")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                }
+                self.apply_run_snapshot(run);
+                return;
+            }
+        }
+        // Host responded without `run` -> older host binary (legacy fallback).
+        let status = value
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("idle")
+            .to_string();
+        let last_error = value
+            .get("last_error")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        self.view = HostRunView::Legacy { status, last_error };
+    }
+
+    pub fn mark_offline(&mut self, reason: impl Into<String>) {
+        self.view = HostRunView::Offline {
+            reason: reason.into(),
+        };
+    }
+
+    pub fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.last_notice = Some((msg.into(), is_error));
+    }
+
+    pub fn clear_notice(&mut self) {
+        self.last_notice = None;
+    }
+}
+
+/// Parses a status fixture JSON (matching either live, legacy, or offline payloads) into `HostRunView`.
+#[cfg(test)]
+pub fn parse_status_fixture(raw: &str) -> HostRunView {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return HostRunView::Offline {
+            reason: "invalid json".into(),
+        };
+    };
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(false) && val.get("run").is_none() {
+        let reason = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("host offline")
+            .to_string();
+        return HostRunView::Offline { reason };
+    }
+    let mut store = RunControlStore::default();
+    store.apply_status_value(&val);
+    store.view
+}
+
+// ---------------------------------------------------------------------------
+// Pure State-to-Enable Matrix (Section 1.6 & 2.2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlSlot {
+    pub enabled: bool,
+    pub tooltip: String,
+}
+
+impl ControlSlot {
+    fn on(tooltip: impl Into<String>) -> Self {
+        Self {
+            enabled: true,
+            tooltip: tooltip.into(),
+        }
+    }
+
+    fn off(tooltip: impl Into<String>) -> Self {
+        Self {
+            enabled: false,
+            tooltip: tooltip.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlMatrix {
+    pub reset: ControlSlot,
+    pub pause: ControlSlot,
+    pub play: ControlSlot,
+    pub step: ControlSlot,
+    pub fast_forward: ControlSlot,
+    pub stop: ControlSlot,
+    pub mode_dropdown: ControlSlot,
+}
+
+pub fn compute_control_matrix(view: &HostRunView) -> ControlMatrix {
+    match view {
+        HostRunView::Offline { reason } => {
+            let tip = format!("Host offline ({reason})");
+            ControlMatrix {
+                reset: ControlSlot::off(tip.clone()),
+                pause: ControlSlot::off(tip.clone()),
+                play: ControlSlot::off(tip.clone()),
+                step: ControlSlot::off(tip.clone()),
+                fast_forward: ControlSlot::off(tip.clone()),
+                stop: ControlSlot::off(tip.clone()),
+                mode_dropdown: ControlSlot::off(tip),
+            }
+        }
+        HostRunView::Legacy { .. } => {
+            let tip = "Host too old (upgrade petard-host for run control)";
+            ControlMatrix {
+                reset: ControlSlot::off(tip),
+                pause: ControlSlot::off(tip),
+                play: ControlSlot::off(tip),
+                step: ControlSlot::off(tip),
+                fast_forward: ControlSlot::off(tip),
+                stop: ControlSlot::off(tip),
+                mode_dropdown: ControlSlot::off(tip),
+            }
+        }
+        HostRunView::Live(run) => {
+            let stopping = run.state == RunState::Stopping;
+            let active_turn = run.has_active_turn();
+            let intrusive_pause = run.state == RunState::Paused
+                && run.mode == StepMode::MutationGate
+                && run.pause.as_ref().is_some_and(|p| p.intrusive);
+
+            // Reset
+            let reset = if stopping {
+                ControlSlot::off("Stopping in progress")
+            } else if run.turn_id.is_some()
+                || active_turn
+                || run.live_targets > 0
+                || run.rounds.used > 0
+            {
+                ControlSlot::on("Reset session (Ctrl+Shift+F5)")
+            } else {
+                ControlSlot::off("Nothing to reset (idle, no live targets, 0 rounds)")
+            };
+
+            // Pause
+            let pause = match run.state {
+                RunState::Running => ControlSlot::on("Pause at next boundary (F6)"),
+                RunState::Pausing => ControlSlot::off("Pausing at next boundary..."),
+                RunState::Paused => ControlSlot::off("Already paused"),
+                RunState::Stopping => ControlSlot::off("Stopping in progress"),
+                RunState::Idle | RunState::AwaitingReview | RunState::Error => {
+                    ControlSlot::off("No running turn to pause")
+                }
+            };
+
+            // Play
+            let play = match run.state {
+                RunState::Paused => {
+                    if intrusive_pause {
+                        ControlSlot::on("Approve and continue to the next change (F5)")
+                    } else {
+                        ControlSlot::on("Resume execution (F5)")
+                    }
+                }
+                RunState::Idle | RunState::AwaitingReview => {
+                    ControlSlot::on("Start a turn: type an instruction (F5)")
+                }
+                RunState::Running => ControlSlot::off("Turn is already running"),
+                RunState::Pausing => ControlSlot::off("Waiting for turn to pause"),
+                RunState::Stopping => ControlSlot::off("Stopping in progress"),
+                RunState::Error => ControlSlot::off("Turn failed: check error or send a new instruction"),
+            };
+
+            // Step
+            let step = match run.state {
+                RunState::Paused => {
+                    if intrusive_pause {
+                        let detail = run
+                            .pause
+                            .as_ref()
+                            .map(|p| {
+                                let tool = p.tool.as_deref().unwrap_or("op");
+                                if p.summary.is_empty() {
+                                    tool.to_string()
+                                } else {
+                                    format!("{tool} {}", p.summary)
+                                }
+                            })
+                            .unwrap_or_else(|| "pending op".into());
+                        ControlSlot::on(format!("Approve and run once: {detail} (F10)"))
+                    } else {
+                        ControlSlot::on(format!("Step once ({}) (F10)", run.mode.label()))
+                    }
+                }
+                RunState::Running => {
+                    ControlSlot::on(format!("Pause after current unit ({}) (F10)", run.mode.label()))
+                }
+                RunState::Pausing => ControlSlot::off("Waiting for turn to pause"),
+                RunState::Stopping => ControlSlot::off("Stopping in progress"),
+                RunState::Idle | RunState::AwaitingReview | RunState::Error => {
+                    ControlSlot::off("Paused or running only: start a turn first")
+                }
+            };
+
+            // Fast-Forward (locked decision: disabled in Mutation Gate with tooltip)
+            let fast_forward = if run.mode == StepMode::MutationGate {
+                ControlSlot::off(
+                    "Disabled in Mutation Gate: intrusive changes always need your approval",
+                )
+            } else {
+                match run.state {
+                    RunState::Running | RunState::Paused => {
+                        ControlSlot::on("Fast-Forward to proposal (Ctrl+F5)")
+                    }
+                    RunState::Pausing => ControlSlot::off("Waiting for turn to pause"),
+                    RunState::Stopping => ControlSlot::off("Stopping in progress"),
+                    RunState::Idle | RunState::AwaitingReview | RunState::Error => {
+                        ControlSlot::off("Start or pause a turn to fast-forward")
+                    }
+                }
+            };
+
+            // Stop Session
+            let stop = if stopping {
+                ControlSlot::off("Stopping in progress")
+            } else if active_turn || run.live_targets > 0 {
+                if run.live_targets > 0 && active_turn {
+                    ControlSlot::on("Stop session: keep or kill live target (Shift+F5)")
+                } else if run.live_targets > 0 {
+                    ControlSlot::on("Kill and detach live target(s) (Shift+F5)")
+                } else {
+                    ControlSlot::on("Stop active turn (Shift+F5)")
+                }
+            } else {
+                ControlSlot::off("No active turn or live target")
+            };
+
+            // Step Mode dropdown (always allowed in any Live state)
+            let mode_dropdown = ControlSlot::on(format!(
+                "Step Mode: {} - {}",
+                run.mode.label(),
+                run.mode.description()
+            ));
+
+            ControlMatrix {
+                reset,
+                pause,
+                play,
+                step,
+                fast_forward,
+                stop,
+                mode_dropdown,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard Shortcuts (Section 2.3 — pure decision function for unit tests)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportShortcut {
+    Play,
+    Pause,
+    Step,
+    FastForward,
+    Stop,
+    Reset,
+    ClosePopover,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TransportShortcutInput {
+    pub wants_keyboard_input: bool,
+    pub has_open_overlay: bool,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub key_f5: bool,
+    pub key_f6: bool,
+    pub key_f10: bool,
+    pub key_esc: bool,
+}
+
+pub fn decide_transport_shortcut(inp: TransportShortcutInput) -> Option<TransportShortcut> {
+    if inp.key_esc && inp.has_open_overlay {
+        return Some(TransportShortcut::ClosePopover);
+    }
+    if inp.wants_keyboard_input {
+        return None;
+    }
+    if inp.key_f5 {
+        if inp.ctrl && inp.shift {
+            return Some(TransportShortcut::Reset);
+        }
+        if inp.ctrl {
+            return Some(TransportShortcut::FastForward);
+        }
+        if inp.shift {
+            return Some(TransportShortcut::Stop);
+        }
+        return Some(TransportShortcut::Play);
+    }
+    if inp.key_f6 {
+        return Some(TransportShortcut::Pause);
+    }
+    if inp.key_f10 {
+        return Some(TransportShortcut::Step);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Commands (`POST /api/host/run/control`, `/api/host/run/mode`, Reset+Restore)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopTargetOption {
+    Keep,
+    Kill,
+}
+
+impl StopTargetOption {
+    fn as_str(self) -> &'static str {
+        match self {
+            StopTargetOption::Keep => "keep",
+            StopTargetOption::Kill => "kill",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlAction {
+    Pause,
+    Resume,
+    Step,
+    FastForward,
+    Stop(StopTargetOption),
+    Reset,
+}
+
+impl ControlAction {
+    fn wire_name(self) -> &'static str {
+        match self {
+            ControlAction::Pause => "pause",
+            ControlAction::Resume => "resume",
+            ControlAction::Step => "step",
+            ControlAction::FastForward => "fast_forward",
+            ControlAction::Stop(_) => "stop",
+            ControlAction::Reset => "reset",
+        }
+    }
+}
+
+/// Generates a unique UUID-v4-formatted request ID without adding extra crate dependencies.
+pub fn next_request_id() -> String {
+    let seq = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let hi = splitmix64(nanos ^ (pid.wrapping_shl(32)) ^ seq);
+    let lo = splitmix64(hi ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&hi.to_be_bytes());
+    b[8..].copy_from_slice(&lo.to_be_bytes());
+    // Set RFC 4122 version 4 and variant 10xx bits.
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3],
+        b[4], b[5],
+        b[6], b[7],
+        b[8], b[9],
+        b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Builds the JSON request body for `POST /api/host/run/control` per Section 3.1.
+pub fn build_control_payload(
+    action: ControlAction,
+    run: &RunSnapshot,
+    request_id: String,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("action".into(), json!(action.wire_name()));
+    obj.insert("request_id".into(), json!(request_id));
+    if let Some(tid) = run.turn_id.as_deref() {
+        obj.insert("turn_id".into(), json!(tid));
+    }
+    match action {
+        ControlAction::Resume => {
+            if let Some(pid) = run.pause_id {
+                obj.insert("pause_id".into(), json!(pid));
+            }
+        }
+        ControlAction::Step | ControlAction::FastForward => {
+            if run.state == RunState::Paused {
+                if let Some(pid) = run.pause_id {
+                    obj.insert("pause_id".into(), json!(pid));
+                }
+            }
+        }
+        ControlAction::Stop(target) => {
+            obj.insert("options".into(), json!({ "target": target.as_str() }));
+        }
+        ControlAction::Pause | ControlAction::Reset => {}
+    }
+    Value::Object(obj)
+}
+
+fn post_host_json(
+    surface_path: &str,
+    host_path: &str,
+    body: Value,
+) -> Result<(u16, Value), String> {
+    let urls = [
+        format!("{SURFACE_BASE}{surface_path}"),
+        format!("{HOST_BASE}{host_path}"),
+    ];
+    let mut last_err = "unreachable".to_string();
+    for url in urls {
+        match ureq::post(&url)
+            .timeout(Duration::from_secs(10))
+            .send_json(body.clone())
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                let val = resp.into_json::<Value>().unwrap_or(Value::Null);
+                return Ok((status, val));
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let val = resp.into_json::<Value>().unwrap_or(Value::Null);
+                return Ok((code, val));
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn apply_control_response(
+    store: &Arc<Mutex<RunControlStore>>,
+    res: Result<(u16, Value), String>,
+    ctx: &egui::Context,
+) -> bool {
+    let mut ok = false;
+    if let Ok(mut g) = store.lock() {
+        match res {
+            Ok((code, val)) => {
+                if let Some(run_val) = val.get("run").filter(|v| !v.is_null()) {
+                    if let Ok(run) = serde_json::from_value::<RunSnapshot>(run_val.clone()) {
+                        g.apply_run_snapshot(run);
+                    }
+                }
+                if (200..300).contains(&code) {
+                    g.clear_notice();
+                    ok = true;
+                } else {
+                    let err = val
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("request rejected");
+                    g.set_notice(format!("HTTP {code}: {err}"), true);
+                }
+            }
+            Err(e) => {
+                g.set_notice(format!("Command failed: {e}"), true);
+            }
+        }
+    }
+    ctx.request_repaint();
+    ok
+}
+
+pub fn dispatch_control_async(
+    store: Arc<Mutex<RunControlStore>>,
+    action: ControlAction,
+    run: RunSnapshot,
+    review_dirty: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
+    let body = build_control_payload(action, &run, next_request_id());
+    std::thread::Builder::new()
+        .name(format!("petard-run-{}", action.wire_name()))
+        .spawn(move || {
+            let res = post_host_json("/api/host/run/control", "/run/control", body);
+            if apply_control_response(&store, res, &ctx) {
+                if matches!(action, ControlAction::Reset | ControlAction::Stop(_)) {
+                    review_dirty.store(true, Ordering::Release);
+                }
+            }
+        })
+        .ok();
+}
+
+pub fn dispatch_mode_async(
+    store: Arc<Mutex<RunControlStore>>,
+    mode: StepMode,
+    ctx: egui::Context,
+) {
+    let body = json!({
+        "mode": mode.wire_name(),
+        "request_id": next_request_id(),
+    });
+    std::thread::Builder::new()
+        .name("petard-run-mode".into())
+        .spawn(move || {
+            let res = post_host_json("/api/host/run/mode", "/run/mode", body);
+            apply_control_response(&store, res, &ctx);
+        })
+        .ok();
+}
+
+pub fn dispatch_reset_and_restore_async(
+    store: Arc<Mutex<RunControlStore>>,
+    run: RunSnapshot,
+    snapshot_id: String,
+    review_dirty: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
+    let body = build_control_payload(ControlAction::Reset, &run, next_request_id());
+    std::thread::Builder::new()
+        .name("petard-run-reset-restore".into())
+        .spawn(move || {
+            let res = post_host_json("/api/host/run/control", "/run/control", body);
+            if !apply_control_response(&store, res, &ctx) {
+                return;
+            }
+            let encoded = percent_encode_segment(&snapshot_id);
+            let url = format!("{SURFACE_BASE}/api/snapshots/{encoded}/restore");
+            match ureq::post(&url).timeout(Duration::from_secs(6)).call() {
+                Ok(_) => {
+                    if let Ok(mut g) = store.lock() {
+                        g.set_notice(format!("Reset and restored snapshot {snapshot_id}"), false);
+                    }
+                    review_dirty.store(true, Ordering::Release);
+                }
+                Err(ureq::Error::Status(409, _)) => {
+                    if let Ok(mut g) = store.lock() {
+                        g.set_notice(
+                            "Snapshot restore blocked (409 live target still attached)",
+                            true,
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut g) = store.lock() {
+                        g.set_notice(format!("Snapshot restore failed: {e}"), true);
+                    }
+                }
+            }
+            ctx.request_repaint();
+        })
+        .ok();
+}
+
+fn percent_encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// UI State, Effects, and Context Inputs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportButtonKind {
+    Reset,
+    Pause,
+    Play,
+    Step,
+    FastForward,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenOverlay {
+    StepModeMenu,
+    ResetPopover,
+    StopPopover,
+}
+
+#[derive(Debug, Default)]
+pub struct BottomBarState {
+    pub open_overlay: Option<OpenOverlay>,
+    pub overlay_just_opened: bool,
+    pub pressed: Option<(TransportButtonKind, Instant)>,
+    pub reset_anchor: Option<Rect>,
+    pub mode_anchor: Option<Rect>,
+    pub stop_anchor: Option<Rect>,
+}
+
+impl BottomBarState {
+    fn flash_press(&mut self, kind: TransportButtonKind) {
+        self.pressed = Some((kind, Instant::now()));
+    }
+
+    fn is_pressed(&self, kind: TransportButtonKind) -> bool {
+        self.pressed
+            .is_some_and(|(k, at)| k == kind && at.elapsed().as_millis() < PRESSED_FLASH_MS)
+    }
+
+    pub fn close_overlay(&mut self) {
+        self.open_overlay = None;
+        self.overlay_just_opened = false;
+    }
+
+    fn toggle_overlay(&mut self, which: OpenOverlay) {
+        if self.open_overlay == Some(which) {
+            self.close_overlay();
+        } else {
+            self.open_overlay = Some(which);
+            self.overlay_just_opened = true;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestSnapshotInfo {
+    pub id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BottomBarContext {
+    pub latest_snapshot: Option<LatestSnapshotInfo>,
+    pub live_target_labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportUiEffect {
+    None,
+    FocusComposer,
+}
+
+#[derive(Debug, Clone)]
+pub struct BottomBarLayoutReport {
+    pub footer_rect: Rect,
+    pub control_rects: Vec<Rect>,
+    pub meter_rect: Option<Rect>,
+    pub meter_ratio: f32,
+    pub showed_mode_label: bool,
+    pub showed_meter: bool,
+    pub compact_stop: bool,
+}
+
+impl Default for BottomBarLayoutReport {
+    fn default() -> Self {
+        Self {
+            footer_rect: Rect::NOTHING,
+            control_rects: Vec::new(),
+            meter_rect: None,
+            meter_ratio: 0.0,
+            showed_mode_label: false,
+            showed_meter: false,
+            compact_stop: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global Shortcut Integration
+// ---------------------------------------------------------------------------
+
+pub fn handle_shortcuts(
+    ctx: &egui::Context,
+    bar: &mut BottomBarState,
+    store: &Arc<Mutex<RunControlStore>>,
+    review_dirty: &Arc<AtomicBool>,
+) -> TransportUiEffect {
+    let wants_kb = ctx.wants_keyboard_input();
+    let has_overlay = bar.open_overlay.is_some();
+    let inp = ctx.input(|i| TransportShortcutInput {
+        wants_keyboard_input: wants_kb,
+        has_open_overlay: has_overlay,
+        ctrl: i.modifiers.ctrl || i.modifiers.command,
+        shift: i.modifiers.shift,
+        key_f5: i.key_pressed(Key::F5),
+        key_f6: i.key_pressed(Key::F6),
+        key_f10: i.key_pressed(Key::F10),
+        key_esc: i.key_pressed(Key::Escape),
+    });
+
+    let Some(shortcut) = decide_transport_shortcut(inp) else {
+        return TransportUiEffect::None;
+    };
+
+    if shortcut == TransportShortcut::ClosePopover {
+        bar.close_overlay();
+        return TransportUiEffect::None;
+    }
+
+    let view = store.lock().map(|g| g.view.clone()).unwrap_or_default();
+    let matrix = compute_control_matrix(&view);
+    let HostRunView::Live(run) = view else {
+        return TransportUiEffect::None;
+    };
+
+    match shortcut {
+        TransportShortcut::Play if matrix.play.enabled => {
+            bar.flash_press(TransportButtonKind::Play);
+            trigger_play(ctx, bar, store, &run, review_dirty)
+        }
+        TransportShortcut::Pause if matrix.pause.enabled => {
+            bar.flash_press(TransportButtonKind::Pause);
+            bar.close_overlay();
+            dispatch_control_async(
+                Arc::clone(store),
+                ControlAction::Pause,
+                run,
+                Arc::clone(review_dirty),
+                ctx.clone(),
+            );
+            TransportUiEffect::None
+        }
+        TransportShortcut::Step if matrix.step.enabled => {
+            bar.flash_press(TransportButtonKind::Step);
+            bar.close_overlay();
+            dispatch_control_async(
+                Arc::clone(store),
+                ControlAction::Step,
+                run,
+                Arc::clone(review_dirty),
+                ctx.clone(),
+            );
+            TransportUiEffect::None
+        }
+        TransportShortcut::FastForward if matrix.fast_forward.enabled => {
+            bar.flash_press(TransportButtonKind::FastForward);
+            bar.close_overlay();
+            dispatch_control_async(
+                Arc::clone(store),
+                ControlAction::FastForward,
+                run,
+                Arc::clone(review_dirty),
+                ctx.clone(),
+            );
+            TransportUiEffect::None
+        }
+        TransportShortcut::Stop if matrix.stop.enabled => {
+            bar.flash_press(TransportButtonKind::Stop);
+            trigger_stop(ctx, bar, store, &run, review_dirty);
+            TransportUiEffect::None
+        }
+        TransportShortcut::Reset if matrix.reset.enabled => {
+            bar.flash_press(TransportButtonKind::Reset);
+            bar.toggle_overlay(OpenOverlay::ResetPopover);
+            TransportUiEffect::None
+        }
+        _ => TransportUiEffect::None,
+    }
+}
+
+fn trigger_play(
+    ctx: &egui::Context,
+    bar: &mut BottomBarState,
+    store: &Arc<Mutex<RunControlStore>>,
+    run: &RunSnapshot,
+    review_dirty: &Arc<AtomicBool>,
+) -> TransportUiEffect {
+    bar.close_overlay();
+    if matches!(run.state, RunState::Idle | RunState::AwaitingReview) {
+        return TransportUiEffect::FocusComposer;
+    }
+    dispatch_control_async(
+        Arc::clone(store),
+        ControlAction::Resume,
+        run.clone(),
+        Arc::clone(review_dirty),
+        ctx.clone(),
+    );
+    TransportUiEffect::None
+}
+
+fn trigger_stop(
+    ctx: &egui::Context,
+    bar: &mut BottomBarState,
+    store: &Arc<Mutex<RunControlStore>>,
+    run: &RunSnapshot,
+    review_dirty: &Arc<AtomicBool>,
+) {
+    if run.live_targets > 0 {
+        bar.toggle_overlay(OpenOverlay::StopPopover);
+    } else {
+        bar.close_overlay();
+        dispatch_control_async(
+            Arc::clone(store),
+            ControlAction::Stop(StopTargetOption::Keep),
+            run.clone(),
+            Arc::clone(review_dirty),
+            ctx.clone(),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bottom Bar Rendering (Section 2 fidelity to `media/bottom-bar-mockup.png`)
+// ---------------------------------------------------------------------------
+
+pub fn show_bottom_bar(
+    ctx: &egui::Context,
+    t: &Tokens,
+    bar: &mut BottomBarState,
+    store: &Arc<Mutex<RunControlStore>>,
+    review_dirty: &Arc<AtomicBool>,
+    bar_ctx: &BottomBarContext,
+) -> (TransportUiEffect, BottomBarLayoutReport) {
+    let (view, notice) = store
+        .lock()
+        .map(|g| (g.view.clone(), g.last_notice.clone()))
+        .unwrap_or_default();
+
+    let mut effect = TransportUiEffect::None;
+    let mut report = BottomBarLayoutReport::default();
+
+    let panel_resp = egui::TopBottomPanel::bottom("footer")
+        .exact_height(FOOTER_HEIGHT)
+        .frame(
+            Frame::NONE
+                .fill(COLOR_BG_BAR)
+                .inner_margin(Margin::symmetric(14, 0)),
+        )
+        .show(ctx, |ui| {
+            let (eff, rep) = draw_bottom_bar_inner(
+                ui,
+                t,
+                bar,
+                &view,
+                notice.as_ref(),
+                store,
+                review_dirty,
+            );
+            effect = eff;
+            report = rep;
+        });
+
+    let footer_rect = panel_resp.response.rect;
+    report.footer_rect = footer_rect;
+
+    // 1 px top stroke `#1E2430` across the flat footer.
+    ctx.layer_painter(panel_resp.response.layer_id).line_segment(
+        [
+            Pos2::new(footer_rect.left(), footer_rect.top() + 0.5),
+            Pos2::new(footer_rect.right(), footer_rect.top() + 0.5),
+        ],
+        Stroke::new(1.0_f32, COLOR_TOP_STROKE),
+    );
+
+    // Keep pressed highlight crisp for 150 ms.
+    if let Some((_, at)) = bar.pressed {
+        if at.elapsed().as_millis() < PRESSED_FLASH_MS {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else {
+            bar.pressed = None;
+        }
+    }
+
+    // Draw upward-opening dropdown or inline popovers on foreground layer.
+    draw_open_overlay(ctx, t, bar, &view, store, review_dirty, bar_ctx);
+
+    (effect, report)
+}
+
+fn draw_bottom_bar_inner(
+    ui: &mut Ui,
+    t: &Tokens,
+    bar: &mut BottomBarState,
+    view: &HostRunView,
+    notice: Option<&(String, bool)>,
+    store: &Arc<Mutex<RunControlStore>>,
+    review_dirty: &Arc<AtomicBool>,
+) -> (TransportUiEffect, BottomBarLayoutReport) {
+    let mut effect = TransportUiEffect::None;
+    let mut report = BottomBarLayoutReport::default();
+
+    let total_w = ui.ctx().screen_rect().width();
+    let show_mode_label = total_w >= 900.0;
+    let show_meter = total_w >= 760.0;
+    let compact_stop = total_w < 760.0;
+    report.showed_mode_label = show_mode_label;
+    report.showed_meter = show_meter;
+    report.compact_stop = compact_stop;
+
+    let matrix = compute_control_matrix(view);
+    let live_run = match view {
+        HostRunView::Live(r) => Some(r),
+        _ => None,
+    };
+
+    let bar_h = ui.available_height().max(FOOTER_HEIGHT);
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), bar_h),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
+            // --- Zone 1: Transport icon cluster (`[↻] | [⏸] | [▶] | [▶|] | [⏩]`) ---
+            let reset_resp = transport_icon_btn(
+                ui,
+                TransportButtonKind::Reset,
+                &matrix.reset,
+                bar.is_pressed(TransportButtonKind::Reset)
+                    || bar.open_overlay == Some(OpenOverlay::ResetPopover),
+                t,
+            );
+            bar.reset_anchor = Some(reset_resp.rect);
+            report.control_rects.push(reset_resp.rect);
+            if reset_resp.clicked() {
+                if matrix.reset.enabled {
+                    bar.flash_press(TransportButtonKind::Reset);
+                    bar.toggle_overlay(OpenOverlay::ResetPopover);
+                }
+            }
+
+            paint_hairline(ui);
+
+            let pause_resp = transport_icon_btn(
+                ui,
+                TransportButtonKind::Pause,
+                &matrix.pause,
+                bar.is_pressed(TransportButtonKind::Pause),
+                t,
+            );
+            report.control_rects.push(pause_resp.rect);
+            if pause_resp.clicked() {
+                if let (true, Some(run)) = (matrix.pause.enabled, live_run) {
+                    bar.flash_press(TransportButtonKind::Pause);
+                    bar.close_overlay();
+                    dispatch_control_async(
+                        Arc::clone(store),
+                        ControlAction::Pause,
+                        run.clone(),
+                        Arc::clone(review_dirty),
+                        ui.ctx().clone(),
+                    );
+                }
+            }
+
+            paint_hairline(ui);
+
+            let play_resp = transport_icon_btn(
+                ui,
+                TransportButtonKind::Play,
+                &matrix.play,
+                bar.is_pressed(TransportButtonKind::Play),
+                t,
+            );
+            report.control_rects.push(play_resp.rect);
+            if play_resp.clicked() {
+                if let (true, Some(run)) = (matrix.play.enabled, live_run) {
+                    bar.flash_press(TransportButtonKind::Play);
+                    effect = trigger_play(ui.ctx(), bar, store, run, review_dirty);
+                }
+            }
+
+            paint_hairline(ui);
+
+            let step_resp = transport_icon_btn(
+                ui,
+                TransportButtonKind::Step,
+                &matrix.step,
+                bar.is_pressed(TransportButtonKind::Step),
+                t,
+            );
+            report.control_rects.push(step_resp.rect);
+            if step_resp.clicked() {
+                if let (true, Some(run)) = (matrix.step.enabled, live_run) {
+                    bar.flash_press(TransportButtonKind::Step);
+                    bar.close_overlay();
+                    dispatch_control_async(
+                        Arc::clone(store),
+                        ControlAction::Step,
+                        run.clone(),
+                        Arc::clone(review_dirty),
+                        ui.ctx().clone(),
+                    );
+                }
+            }
+
+            paint_hairline(ui);
+
+            let ff_resp = transport_icon_btn(
+                ui,
+                TransportButtonKind::FastForward,
+                &matrix.fast_forward,
+                bar.is_pressed(TransportButtonKind::FastForward),
+                t,
+            );
+            report.control_rects.push(ff_resp.rect);
+            if ff_resp.clicked() {
+                if let (true, Some(run)) = (matrix.fast_forward.enabled, live_run) {
+                    bar.flash_press(TransportButtonKind::FastForward);
+                    bar.close_overlay();
+                    dispatch_control_async(
+                        Arc::clone(store),
+                        ControlAction::FastForward,
+                        run.clone(),
+                        Arc::clone(review_dirty),
+                        ui.ctx().clone(),
+                    );
+                }
+            }
+
+            // Divider 1
+            let div_pad = if total_w < 760.0 { 8.0 } else { 12.0 };
+            paint_zone_divider(ui, div_pad);
+
+            // --- Zone 2: Step Mode label + upward dropdown ---
+            if show_mode_label {
+                ui.label(RichText::new("Step Mode").size(12.5).color(t.muted));
+                ui.add_space(10.0);
+            }
+            let mode_w = if total_w < 760.0 { 134.0 } else { 148.0 };
+            let active_mode = live_run.map(|r| r.mode).unwrap_or_default();
+            let guard_off = live_run
+                .and_then(|r| r.guard.as_deref())
+                .is_some_and(|g| g == "off");
+            let mode_resp = step_mode_button(
+                ui,
+                t,
+                mode_w,
+                active_mode,
+                guard_off && active_mode == StepMode::MutationGate,
+                &matrix.mode_dropdown,
+                bar.open_overlay == Some(OpenOverlay::StepModeMenu),
+            );
+            bar.mode_anchor = Some(mode_resp.rect);
+            report.control_rects.push(mode_resp.rect);
+            if mode_resp.clicked() {
+                if matrix.mode_dropdown.enabled {
+                    bar.toggle_overlay(OpenOverlay::StepModeMenu);
+                }
+            }
+
+            // Divider 2
+            paint_zone_divider(ui, div_pad);
+
+            // --- Reserve right side for Divider 3 + Stop Session ---
+            let stop_w = if compact_stop { 86.0 } else { 134.0 };
+            let right_total = div_pad * 2.0 + 1.0 + stop_w;
+            let middle_w = (ui.available_width() - right_total).max(120.0);
+
+            let has_pause_summary = live_run
+                .filter(|r| r.state == RunState::Paused)
+                .and_then(|r| r.pause.as_ref())
+                .is_some_and(|p| !p.summary.is_empty());
+
+            let (status_w, meter_gap, meter_w) = if show_meter {
+                let min_meter = if total_w >= 900.0 { 60.0 } else { 48.0 };
+                let gap = if total_w >= 900.0 { 14.0 } else { 10.0 };
+                let min_status = if total_w >= 900.0 { 148.0 } else { 136.0 };
+                let max_status = if has_pause_summary { 340.0 } else { 210.0 };
+                let sw = (middle_w - min_meter - gap).clamp(min_status, max_status);
+                let mw = (middle_w - sw - gap).clamp(min_meter, 560.0);
+                (sw, gap, mw)
+            } else {
+                (middle_w, 0.0, 0.0)
+            };
+
+            // --- Zone 3: 2-line Stacked Status Block ---
+            let status_rect = draw_status_block(ui, t, view, notice, status_w);
+            report.control_rects.push(status_rect);
+
+            // --- Zone 4: Rounded Round-Budget Progress Meter ---
+            if show_meter {
+                ui.add_space(meter_gap);
+                let (m_rect, ratio) = draw_round_meter(ui, view, meter_w);
+                report.meter_rect = Some(m_rect);
+                report.meter_ratio = ratio;
+                report.control_rects.push(m_rect);
+            }
+
+            // Absorb any leftover flex space above 560 px meter cap before right-aligned Stop.
+            let leftover = (ui.available_width() - right_total).max(0.0);
+            if leftover > 0.5 {
+                ui.add_space(leftover);
+            }
+
+            // Divider 3
+            paint_zone_divider(ui, div_pad);
+
+            // --- Zone 5: Rightmost `[■ Stop Session]` ---
+            let stop_resp = stop_session_button(
+                ui,
+                t,
+                stop_w,
+                compact_stop,
+                &matrix.stop,
+                bar.is_pressed(TransportButtonKind::Stop)
+                    || bar.open_overlay == Some(OpenOverlay::StopPopover),
+            );
+            bar.stop_anchor = Some(stop_resp.rect);
+            report.control_rects.push(stop_resp.rect);
+            if stop_resp.clicked() {
+                if let (true, Some(run)) = (matrix.stop.enabled, live_run) {
+                    bar.flash_press(TransportButtonKind::Stop);
+                    trigger_stop(ui.ctx(), bar, store, run, review_dirty);
+                }
+            }
+        },
+    );
+
+    (effect, report)
+}
+
+fn paint_hairline(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(5.0, 30.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let x = rect.center().x.round() + 0.5;
+        let cy = rect.center().y;
+        ui.painter().line_segment(
+            [Pos2::new(x, cy - 7.0), Pos2::new(x, cy + 7.0)],
+            Stroke::new(1.0_f32, COLOR_HAIRLINE),
+        );
+    }
+}
+
+fn paint_zone_divider(ui: &mut Ui, side_pad: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(side_pad * 2.0 + 1.0, 34.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let x = rect.center().x.round() + 0.5;
+        let cy = rect.center().y;
+        ui.painter().line_segment(
+            [Pos2::new(x, cy - 14.0), Pos2::new(x, cy + 14.0)],
+            Stroke::new(1.0_f32, COLOR_ZONE_DIVIDER),
+        );
+    }
+}
+
+fn transport_icon_btn(
+    ui: &mut Ui,
+    kind: TransportButtonKind,
+    slot: &ControlSlot,
+    pressed: bool,
+    t: &Tokens,
+) -> Response {
+    let sense = if slot.enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), sense);
+    let hovered = response.hovered();
+
+    if ui.is_rect_visible(rect) {
+        let bg = if pressed && slot.enabled {
+            COLOR_ICON_PRESSED_FILL
+        } else if hovered && slot.enabled {
+            COLOR_ICON_HOVER_FILL
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+        }
+
+        let glyph_color = match kind {
+            TransportButtonKind::Play => {
+                if !slot.enabled {
+                    COLOR_PLAY_DISABLED
+                } else if hovered {
+                    COLOR_PLAY_HOVER
+                } else {
+                    COLOR_PLAY_ENABLED
+                }
+            }
+            _ => {
+                if !slot.enabled {
+                    t.muted.gamma_multiply(0.45)
+                } else if hovered {
+                    Color32::WHITE
+                } else {
+                    t.ink
+                }
+            }
+        };
+
+        paint_transport_glyph(ui.painter(), rect.center(), kind, glyph_color);
+    }
+
+    let response = if slot.enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.on_hover_text(&slot.tooltip)
+}
+
+fn paint_transport_glyph(p: &Painter, c: Pos2, kind: TransportButtonKind, color: Color32) {
+    match kind {
+        TransportButtonKind::Reset => {
+            // Crisp 285-degree circular arc + filled arrowhead.
+            let r = 6.2_f32;
+            let start_deg: f32 = -130.0;
+            let sweep_deg: f32 = 285.0;
+            let segs = 24usize;
+            let pts: Vec<Pos2> = (0..=segs)
+                .map(|i| {
+                    let deg = start_deg + sweep_deg * (i as f32 / segs as f32);
+                    let rad = deg.to_radians();
+                    Pos2::new(c.x + r * rad.cos(), c.y + r * rad.sin())
+                })
+                .collect();
+            p.add(Shape::line(pts, Stroke::new(1.75_f32, color)));
+            // Arrowhead at the start of the arc pointing counter-clockwise/down-left.
+            let tip_rad = start_deg.to_radians();
+            let tip = Pos2::new(c.x + r * tip_rad.cos(), c.y + r * tip_rad.sin());
+            let arrow = vec![
+                tip + Vec2::new(-1.0, 2.2),
+                tip + Vec2::new(3.6, 0.8),
+                tip + Vec2::new(0.4, -3.2),
+            ];
+            p.add(Shape::convex_polygon(arrow, color, Stroke::NONE));
+        }
+        TransportButtonKind::Pause => {
+            let left = Rect::from_center_size(c + Vec2::new(-3.2, 0.0), Vec2::new(3.0, 12.0));
+            let right = Rect::from_center_size(c + Vec2::new(3.2, 0.0), Vec2::new(3.0, 12.0));
+            p.rect_filled(left, CornerRadius::same(1), color);
+            p.rect_filled(right, CornerRadius::same(1), color);
+        }
+        TransportButtonKind::Play => {
+            let tri = vec![
+                c + Vec2::new(-4.5, -6.5),
+                c + Vec2::new(6.5, 0.0),
+                c + Vec2::new(-4.5, 6.5),
+            ];
+            p.add(Shape::convex_polygon(tri, color, Stroke::NONE));
+        }
+        TransportButtonKind::Step => {
+            let tri = vec![
+                c + Vec2::new(-6.0, -5.6),
+                c + Vec2::new(2.2, 0.0),
+                c + Vec2::new(-6.0, 5.6),
+            ];
+            p.add(Shape::convex_polygon(tri, color, Stroke::NONE));
+            let bar = Rect::from_center_size(c + Vec2::new(4.8, 0.0), Vec2::new(2.3, 11.4));
+            p.rect_filled(bar, CornerRadius::same(1), color);
+        }
+        TransportButtonKind::FastForward => {
+            let t1 = vec![
+                c + Vec2::new(-7.4, -5.2),
+                c + Vec2::new(-0.4, 0.0),
+                c + Vec2::new(-7.4, 5.2),
+            ];
+            let t2 = vec![
+                c + Vec2::new(-0.4, -5.2),
+                c + Vec2::new(6.6, 0.0),
+                c + Vec2::new(-0.4, 5.2),
+            ];
+            p.add(Shape::convex_polygon(t1, color, Stroke::NONE));
+            p.add(Shape::convex_polygon(t2, color, Stroke::NONE));
+        }
+        TransportButtonKind::Stop => {
+            let sq = Rect::from_center_size(c, Vec2::splat(10.0));
+            p.rect_filled(sq, CornerRadius::same(1), color);
+        }
+    }
+}
+
+fn paint_chevron_down(p: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.5_f32, color);
+    p.line_segment([c + Vec2::new(-4.0, -1.8), c + Vec2::new(0.0, 2.2)], s);
+    p.line_segment([c + Vec2::new(0.0, 2.2), c + Vec2::new(4.0, -1.8)], s);
+}
+
+fn step_mode_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    width: f32,
+    mode: StepMode,
+    show_guard_warn: bool,
+    slot: &ControlSlot,
+    open: bool,
+) -> Response {
+    let sense = if slot.enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), sense);
+    let hovered = response.hovered();
+
+    if ui.is_rect_visible(rect) {
+        let border = if open || (hovered && slot.enabled) {
+            COLOR_CONTROL_BORDER_HOVER
+        } else {
+            COLOR_CONTROL_BORDER
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(6),
+            COLOR_CONTROL_FILL,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        let text_color = if slot.enabled {
+            t.ink
+        } else {
+            t.muted.gamma_multiply(0.55)
+        };
+        ui.painter().text(
+            Pos2::new(rect.left() + 11.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            mode.label(),
+            FontId::proportional(12.5),
+            text_color,
+        );
+        if show_guard_warn {
+            ui.painter().circle_filled(
+                Pos2::new(rect.right() - 25.0, rect.center().y),
+                3.0,
+                COLOR_DOT_AMBER,
+            );
+        }
+        paint_chevron_down(
+            ui.painter(),
+            Pos2::new(rect.right() - 13.0, rect.center().y),
+            if slot.enabled {
+                t.muted
+            } else {
+                t.muted.gamma_multiply(0.45)
+            },
+        );
+    }
+
+    let response = if slot.enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.on_hover_text(&slot.tooltip)
+}
+
+fn stop_session_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    width: f32,
+    compact: bool,
+    slot: &ControlSlot,
+    pressed: bool,
+) -> Response {
+    let sense = if slot.enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), sense);
+    let hovered = response.hovered();
+
+    if ui.is_rect_visible(rect) {
+        let fill = if (hovered || pressed) && slot.enabled {
+            COLOR_STOP_HOVER_FILL
+        } else {
+            COLOR_CONTROL_FILL
+        };
+        let border = if (hovered || pressed) && slot.enabled {
+            COLOR_DOT_RED
+        } else {
+            COLOR_CONTROL_BORDER
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(6),
+            fill,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+
+        let sq_color = if slot.enabled {
+            COLOR_DOT_RED
+        } else {
+            COLOR_DOT_RED.gamma_multiply(0.38)
+        };
+        let sq_x = rect.left() + if compact { 14.0 } else { 18.0 };
+        let sq_rect = Rect::from_center_size(Pos2::new(sq_x, rect.center().y), Vec2::splat(10.0));
+        ui.painter()
+            .rect_filled(sq_rect, CornerRadius::same(2), sq_color);
+
+        let label = if compact { "Stop" } else { "Stop Session" };
+        let text_color = if slot.enabled {
+            t.ink
+        } else {
+            t.muted.gamma_multiply(0.55)
+        };
+        ui.painter().text(
+            Pos2::new(sq_rect.right() + 9.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.5),
+            text_color,
+        );
+    }
+
+    let response = if slot.enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.on_hover_text(&slot.tooltip)
+}
+
+fn status_presentation(view: &HostRunView) -> (&'static str, Color32, bool, String) {
+    match view {
+        HostRunView::Offline { reason } => (
+            "Offline",
+            COLOR_DOT_RED,
+            false,
+            format!("Host unreachable: {reason}"),
+        ),
+        HostRunView::Legacy { status, last_error } => {
+            let (label, color) = match status.as_str() {
+                "running" | "starting" => ("Running", COLOR_DOT_RUNNING),
+                "error" => ("Error", COLOR_DOT_RED),
+                _ => ("Idle", COLOR_DOT_IDLE),
+            };
+            let tip = last_error
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|e| format!("Legacy host error: {e}"))
+                .unwrap_or_else(|| "Legacy petard-host (upgrade for run control)".into());
+            (label, color, false, tip)
+        }
+        HostRunView::Live(run) => match run.state {
+            RunState::Idle => ("Idle", COLOR_DOT_IDLE, false, "Agent idle".into()),
+            RunState::Running => match run.substate {
+                Some(RunSubstate::FastForward) => (
+                    "Fast-Forward",
+                    COLOR_DOT_PURPLE,
+                    false,
+                    "Running to next Human Review proposal".into(),
+                ),
+                Some(RunSubstate::Stepping) => (
+                    "Stepping",
+                    COLOR_DOT_RUNNING,
+                    false,
+                    format!("Stepping ({})", run.mode.label()),
+                ),
+                Some(RunSubstate::Starting) => {
+                    ("Starting", COLOR_DOT_RUNNING, false, "Starting turn".into())
+                }
+                _ => ("Running", COLOR_DOT_RUNNING, false, "Agent running".into()),
+            },
+            RunState::Pausing => {
+                let label = match run.substate {
+                    Some(RunSubstate::WaitingModel) => "Pausing - model reply",
+                    Some(RunSubstate::Interrupting) => "Interrupting target",
+                    Some(RunSubstate::WaitingTool) => "Pausing - tool",
+                    _ => "Pausing",
+                };
+                let tip = match run.substate {
+                    Some(RunSubstate::WaitingModel) => {
+                        "Pausing: waiting for in-flight model reply, then holding tool calls"
+                    }
+                    Some(RunSubstate::Interrupting) => {
+                        "Pausing: interrupting live debuggee target (SIGSTOP)"
+                    }
+                    _ => "Pausing at next safe boundary",
+                };
+                (label, COLOR_DOT_AMBER, true, tip.into())
+            }
+            RunState::Paused => {
+                let mut tip = match run.pause.as_ref() {
+                    Some(p) => {
+                        let tool = p.tool.as_deref().unwrap_or("");
+                        format!("Paused {} {} {}", p.boundary.prefix(), tool, p.summary)
+                            .trim()
+                            .to_string()
+                    }
+                    None => "Paused at boundary".into(),
+                };
+                if run.review.queued_rejections > 0 {
+                    tip.push_str(&format!(
+                        "\n{} rejection(s) queued",
+                        run.review.queued_rejections
+                    ));
+                }
+                ("Paused", COLOR_DOT_AMBER, false, tip)
+            }
+            RunState::AwaitingReview => {
+                let tip = match run.review.revision {
+                    Some(rev) => format!("Awaiting human review (rev {rev})"),
+                    None => "Awaiting human review".into(),
+                };
+                ("Awaiting review", COLOR_DOT_PURPLE, false, tip)
+            }
+            RunState::Stopping => (
+                "Stopping",
+                COLOR_DOT_AMBER,
+                true,
+                "Stopping active turn and targets".into(),
+            ),
+            RunState::Error => {
+                let tip = run
+                    .last_error
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|e| format!("Turn failed: {e}"))
+                    .unwrap_or_else(|| "Last turn failed".into());
+                ("Error", COLOR_DOT_RED, false, tip)
+            }
+        },
+    }
+}
+
+pub fn format_round_counter(view: &HostRunView) -> String {
+    match view {
+        HostRunView::Offline { .. } => "Round: - / -".into(),
+        HostRunView::Legacy { .. } => "Round: - / -".into(),
+        HostRunView::Live(run) => {
+            if run.never_run() {
+                format!("Round: - / {}", run.rounds.budget)
+            } else if run.rounds.nudge > 0 {
+                format!(
+                    "Round: {} / {} +{}",
+                    run.rounds.used, run.rounds.budget, run.rounds.nudge
+                )
+            } else if run.rounds.r#final {
+                format!("Round: {} / {} · done", run.rounds.used, run.rounds.budget)
+            } else {
+                format!("Round: {} / {}", run.rounds.used, run.rounds.budget)
+            }
+        }
+    }
+}
+
+fn draw_status_block(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &HostRunView,
+    notice: Option<&(String, bool)>,
+    width: f32,
+) -> Rect {
+    let (state_text, dot_color, spinning, mut line1_tip) = status_presentation(view);
+    if let Some((msg, _)) = notice {
+        line1_tip.push_str(&format!("\n{msg}"));
+    }
+
+    let (block_rect, _) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(block_rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.set_clip_rect(block_rect);
+    child.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
+
+    // Line 1: `Agent Status: ● Running`
+    let line1 = child
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.label(RichText::new("Agent Status:").size(12.0).color(t.muted));
+            paint_status_indicator(ui, dot_color, spinning);
+            ui.add(
+                egui::Label::new(RichText::new(state_text).size(12.0).color(t.ink)).truncate(),
+            );
+        })
+        .response;
+    line1.on_hover_text(line1_tip);
+
+    // Line 2: `Round: 3 / 8` + optional amber paused-gate summary
+    let round_str = format_round_counter(view);
+    let pause_info = match view {
+        HostRunView::Live(r) if r.state == RunState::Paused => r.pause.as_ref(),
+        _ => None,
+    };
+
+    let line2 = child
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new(&round_str).size(12.0).color(t.muted));
+            if let Some(p) = pause_info {
+                let mut gate_line = String::from("- ");
+                gate_line.push_str(p.boundary.prefix());
+                if let Some(tool) = p.tool.as_deref().filter(|s| !s.is_empty()) {
+                    gate_line.push(' ');
+                    gate_line.push_str(tool);
+                }
+                if !p.summary.is_empty() {
+                    gate_line.push(' ');
+                    gate_line.push_str(&p.summary);
+                }
+                ui.add(
+                    egui::Label::new(RichText::new(gate_line).size(11.5).color(COLOR_DOT_AMBER))
+                        .truncate(),
+                );
+            }
+        })
+        .response;
+
+    line2.on_hover_ui(|ui| {
+        if let Some(p) = pause_info {
+            if let Some(detail) = p.args_detail.as_deref().filter(|s| !s.is_empty()) {
+                ui.label(
+                    RichText::new(detail)
+                        .monospace()
+                        .size(11.5)
+                        .color(COLOR_DOT_AMBER),
+                );
+                ui.separator();
+            }
+        }
+        ui.label(RichText::new(ROUND_METER_TOOLTIP).size(11.5).color(t.ink));
+        if let HostRunView::Live(r) = view {
+            if r.rounds.host_local > 0 {
+                ui.label(
+                    RichText::new(format!("+{} host-local mechanical step(s)", r.rounds.host_local))
+                        .size(11.0)
+                        .color(t.muted),
+                );
+            }
+        }
+    });
+
+    block_rect
+}
+
+fn paint_status_indicator(ui: &mut Ui, color: Color32, spinning: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let c = rect.center();
+    if spinning {
+        let t = ui.input(|i| i.time) as f32;
+        let start = t * 5.0;
+        let segs = 14usize;
+        let r = 3.8_f32;
+        let pts: Vec<Pos2> = (0..=segs)
+            .map(|k| {
+                let a = start + (std::f32::consts::PI * 1.35) * (k as f32 / segs as f32);
+                Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
+            })
+            .collect();
+        ui.painter().add(Shape::line(pts, Stroke::new(1.6_f32, color)));
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    } else {
+        ui.painter().circle_filled(c, 3.5, color);
+    }
+}
+
+fn draw_round_meter(ui: &mut Ui, view: &HostRunView, width: f32) -> (Rect, f32) {
+    let (target_ratio, fill_color, host_local) = match view {
+        HostRunView::Live(run) => (run.meter_ratio(), run.meter_color(), run.rounds.host_local),
+        HostRunView::Offline { .. } | HostRunView::Legacy { .. } => (0.0, COLOR_DOT_PURPLE, 0),
+    };
+
+    // Animate only between real value changes (no shimmer / idle motion).
+    let animated = ui.ctx().animate_value_with_time(
+        ui.id().with("bottom_bar_round_meter"),
+        target_ratio,
+        0.16,
+    );
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 10.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), COLOR_METER_TRACK);
+        if animated > 0.001 {
+            let fill_w = (rect.width() * animated).max(6.0).min(rect.width());
+            let fill = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+            ui.painter()
+                .rect_filled(fill, CornerRadius::same(5), fill_color);
+        }
+    }
+
+    let mut tip = ROUND_METER_TOOLTIP.to_string();
+    if host_local > 0 {
+        tip.push_str(&format!("\n+{host_local} host-local"));
+    }
+    resp.on_hover_text(tip);
+    (rect, target_ratio)
+}
+
+// ---------------------------------------------------------------------------
+// Upward Step Mode Dropdown & Inline Non-Modal Popovers (Section 2.1 & 2.5)
+// ---------------------------------------------------------------------------
+
+fn draw_open_overlay(
+    ctx: &egui::Context,
+    t: &Tokens,
+    bar: &mut BottomBarState,
+    view: &HostRunView,
+    store: &Arc<Mutex<RunControlStore>>,
+    review_dirty: &Arc<AtomicBool>,
+    bar_ctx: &BottomBarContext,
+) {
+    let Some(overlay) = bar.open_overlay else {
+        return;
+    };
+    let HostRunView::Live(run) = view else {
+        bar.close_overlay();
+        return;
+    };
+
+    // Close on Escape unconditionally.
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        bar.close_overlay();
+        return;
+    }
+
+    let just_opened = std::mem::take(&mut bar.overlay_just_opened);
+    let (overlay_rect, anchor_rect) = match overlay {
+        OpenOverlay::StepModeMenu => {
+            let anchor = bar.mode_anchor;
+            let pos = bar
+                .mode_anchor
+                .map(|r| Pos2::new(r.left(), r.top() - 6.0))
+                .unwrap_or_else(|| Pos2::new(220.0, ctx.screen_rect().bottom() - FOOTER_HEIGHT - 6.0));
+            let guard_off = run.guard.as_deref() == Some("off");
+            let resp = egui::Area::new(egui::Id::new("bottom_bar_step_mode_menu"))
+                .order(Order::Foreground)
+                .pivot(egui::Align2::LEFT_BOTTOM)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    popover_frame(t).show(ui, |ui| {
+                        ui.set_min_width(292.0);
+                        ui.set_max_width(320.0);
+                        for mode in StepMode::ALL {
+                            let selected = run.mode == mode;
+                            let item_resp = draw_mode_menu_item(
+                                ui,
+                                t,
+                                mode,
+                                selected,
+                                mode == StepMode::MutationGate && guard_off,
+                            );
+                            if item_resp.clicked() {
+                                bar.close_overlay();
+                                if !selected {
+                                    dispatch_mode_async(Arc::clone(store), mode, ctx.clone());
+                                }
+                            }
+                        }
+                    });
+                });
+            (Some(resp.response.rect), anchor)
+        }
+        OpenOverlay::ResetPopover => {
+            let anchor = bar.reset_anchor;
+            let pos = bar
+                .reset_anchor
+                .map(|r| Pos2::new(r.left(), r.top() - 8.0))
+                .unwrap_or_else(|| Pos2::new(14.0, ctx.screen_rect().bottom() - FOOTER_HEIGHT - 8.0));
+            let resp = egui::Area::new(egui::Id::new("bottom_bar_reset_popover"))
+                .order(Order::Foreground)
+                .pivot(egui::Align2::LEFT_BOTTOM)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    popover_frame(t).show(ui, |ui| {
+                        ui.set_max_width(360.0);
+                        ui.label(
+                            RichText::new("Reset session")
+                                .strong()
+                                .size(13.0)
+                                .color(t.ink),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Reset session: cancels the turn and kills {} live process(es). Source edits, review revisions, snapshots and constraints are kept.",
+                                run.live_targets
+                            ))
+                            .size(12.0)
+                            .color(t.muted),
+                        );
+                        if let Some(prev) = run
+                            .last_instruction_preview
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                        {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("Last instruction: '{prev}'"))
+                                    .size(11.5)
+                                    .color(t.ink),
+                            );
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let reset_btn = popover_btn(
+                                ui,
+                                "Reset Session",
+                                COLOR_CONTROL_FILL,
+                                t.purple,
+                                t.ink,
+                            );
+                            if just_opened {
+                                reset_btn.request_focus();
+                            }
+                            if reset_btn.clicked() {
+                                bar.close_overlay();
+                                dispatch_control_async(
+                                    Arc::clone(store),
+                                    ControlAction::Reset,
+                                    run.clone(),
+                                    Arc::clone(review_dirty),
+                                    ctx.clone(),
+                                );
+                            }
+
+                            if let Some(snap) = &bar_ctx.latest_snapshot {
+                                let label = format!("Restore \"{}\"", snap.display_name);
+                                let restore_btn = popover_btn(
+                                    ui,
+                                    &label,
+                                    COLOR_CONTROL_FILL,
+                                    t.cyan.gamma_multiply(0.75),
+                                    t.ink,
+                                );
+                                if restore_btn.clicked() {
+                                    bar.close_overlay();
+                                    dispatch_reset_and_restore_async(
+                                        Arc::clone(store),
+                                        run.clone(),
+                                        snap.id.clone(),
+                                        Arc::clone(review_dirty),
+                                        ctx.clone(),
+                                    );
+                                }
+                            }
+
+                            let cancel_btn = popover_btn(
+                                ui,
+                                "Cancel",
+                                Color32::TRANSPARENT,
+                                COLOR_CONTROL_BORDER,
+                                t.muted,
+                            );
+                            if cancel_btn.clicked() {
+                                bar.close_overlay();
+                            }
+                        });
+                    });
+                });
+            (Some(resp.response.rect), anchor)
+        }
+        OpenOverlay::StopPopover => {
+            let anchor = bar.stop_anchor;
+            let pos = bar
+                .stop_anchor
+                .map(|r| Pos2::new(r.right(), r.top() - 8.0))
+                .unwrap_or_else(|| {
+                    Pos2::new(
+                        ctx.screen_rect().right() - 14.0,
+                        ctx.screen_rect().bottom() - FOOTER_HEIGHT - 8.0,
+                    )
+                });
+            let active_turn = run.has_active_turn();
+            let target_summary = format_live_targets_summary(
+                run.live_targets,
+                &bar_ctx.live_target_labels,
+            );
+            let resp = egui::Area::new(egui::Id::new("bottom_bar_stop_popover"))
+                .order(Order::Foreground)
+                .pivot(egui::Align2::RIGHT_BOTTOM)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    popover_frame(t).show(ui, |ui| {
+                        ui.set_max_width(370.0);
+                        ui.label(
+                            RichText::new(if active_turn {
+                                "Stop session"
+                            } else {
+                                "Live target attached"
+                            })
+                            .strong()
+                            .size(13.0)
+                            .color(t.ink),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Stop the agent. {target_summary}"))
+                                .size(12.0)
+                                .color(t.muted),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if active_turn {
+                                let keep_btn = popover_btn(
+                                    ui,
+                                    "Stop, keep target frozen",
+                                    COLOR_CONTROL_FILL,
+                                    t.purple,
+                                    t.ink,
+                                );
+                                if just_opened {
+                                    keep_btn.request_focus();
+                                }
+                                if keep_btn.clicked() {
+                                    bar.close_overlay();
+                                    dispatch_control_async(
+                                        Arc::clone(store),
+                                        ControlAction::Stop(StopTargetOption::Keep),
+                                        run.clone(),
+                                        Arc::clone(review_dirty),
+                                        ctx.clone(),
+                                    );
+                                }
+
+                                let kill_btn = popover_btn(
+                                    ui,
+                                    "Stop and kill target",
+                                    COLOR_STOP_HOVER_FILL,
+                                    COLOR_DOT_RED,
+                                    t.ink,
+                                );
+                                if kill_btn.clicked() {
+                                    bar.close_overlay();
+                                    dispatch_control_async(
+                                        Arc::clone(store),
+                                        ControlAction::Stop(StopTargetOption::Kill),
+                                        run.clone(),
+                                        Arc::clone(review_dirty),
+                                        ctx.clone(),
+                                    );
+                                }
+
+                                let cancel_btn = popover_btn(
+                                    ui,
+                                    "Cancel",
+                                    Color32::TRANSPARENT,
+                                    COLOR_CONTROL_BORDER,
+                                    t.muted,
+                                );
+                                if cancel_btn.clicked() {
+                                    bar.close_overlay();
+                                }
+                            } else {
+                                let kill_btn = popover_btn(
+                                    ui,
+                                    "Kill and detach target(s)",
+                                    COLOR_STOP_HOVER_FILL,
+                                    COLOR_DOT_RED,
+                                    t.ink,
+                                );
+                                if kill_btn.clicked() {
+                                    bar.close_overlay();
+                                    dispatch_control_async(
+                                        Arc::clone(store),
+                                        ControlAction::Stop(StopTargetOption::Kill),
+                                        run.clone(),
+                                        Arc::clone(review_dirty),
+                                        ctx.clone(),
+                                    );
+                                }
+
+                                let cancel_btn = popover_btn(
+                                    ui,
+                                    "Cancel",
+                                    COLOR_CONTROL_FILL,
+                                    COLOR_CONTROL_BORDER_HOVER,
+                                    t.ink,
+                                );
+                                if just_opened {
+                                    cancel_btn.request_focus();
+                                }
+                                if cancel_btn.clicked() {
+                                    bar.close_overlay();
+                                }
+                            }
+                        });
+                    });
+                });
+            (Some(resp.response.rect), anchor)
+        }
+    };
+
+    // Dismiss on click outside both the popover and its anchor button (never on the open frame).
+    if !just_opened {
+        let clicked_outside = ctx.input(|i| {
+            if !i.pointer.any_pressed() {
+                return false;
+            }
+            let Some(pos) = i.pointer.interact_pos() else {
+                return false;
+            };
+            let in_overlay = overlay_rect.is_some_and(|r| r.contains(pos));
+            let in_anchor = anchor_rect.is_some_and(|r| r.contains(pos));
+            !in_overlay && !in_anchor
+        });
+        if clicked_outside {
+            bar.close_overlay();
+        }
+    }
+}
+
+fn popover_frame(_t: &Tokens) -> Frame {
+    Frame::NONE
+        .fill(Color32::from_rgb(0x13, 0x17, 0x22))
+        .stroke(Stroke::new(1.0_f32, COLOR_CONTROL_BORDER_HOVER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(12))
+}
+
+fn popover_btn(
+    ui: &mut Ui,
+    label: &str,
+    fill: Color32,
+    border: Color32,
+    text_color: Color32,
+) -> Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.0).color(text_color))
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, border))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(0.0, 28.0)),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn draw_mode_menu_item(
+    ui: &mut Ui,
+    t: &Tokens,
+    mode: StepMode,
+    selected: bool,
+    show_guard_off: bool,
+) -> Response {
+    let w = ui.available_width().max(260.0);
+    let h = 44.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let hovered = resp.hovered();
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            t.purple.gamma_multiply(0.18)
+        } else if hovered {
+            COLOR_ICON_HOVER_FILL
+        } else {
+            Color32::TRANSPARENT
+        };
+        let stroke = if selected {
+            Stroke::new(1.0_f32, t.purple.gamma_multiply(0.7))
+        } else {
+            Stroke::NONE
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(6),
+            fill,
+            stroke,
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            Pos2::new(rect.left() + 10.0, rect.top() + 14.0),
+            egui::Align2::LEFT_CENTER,
+            mode.label(),
+            FontId::proportional(12.5),
+            if selected { Color32::WHITE } else { t.ink },
+        );
+        if show_guard_off {
+            ui.painter().text(
+                Pos2::new(rect.right() - 10.0, rect.top() + 14.0),
+                egui::Align2::RIGHT_CENTER,
+                "host guard off",
+                FontId::proportional(10.5),
+                COLOR_DOT_AMBER,
+            );
+        }
+        ui.painter().text(
+            Pos2::new(rect.left() + 10.0, rect.top() + 31.0),
+            egui::Align2::LEFT_CENTER,
+            mode.description(),
+            FontId::proportional(11.0),
+            t.muted,
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+pub fn format_live_targets_summary(live_targets: u32, labels: &[String]) -> String {
+    if labels.is_empty() {
+        format!("{live_targets} live process(es).")
+    } else {
+        format!("{live_targets} live process(es): {}.", labels.join(", "))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests, Fixture Matrix & Headless Render Verification
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURES: &[(&str, &str)] = &[
+        ("offline", include_str!("../fixtures/bottom_bar/offline.json")),
+        ("legacy_host", include_str!("../fixtures/bottom_bar/legacy_host.json")),
+        ("idle_never", include_str!("../fixtures/bottom_bar/idle_never.json")),
+        ("idle_done", include_str!("../fixtures/bottom_bar/idle_done.json")),
+        ("running", include_str!("../fixtures/bottom_bar/running.json")),
+        ("pausing_model", include_str!("../fixtures/bottom_bar/pausing_model.json")),
+        (
+            "paused_guard_write_memory",
+            include_str!("../fixtures/bottom_bar/paused_guard_write_memory.json"),
+        ),
+        (
+            "paused_post_breakpoint",
+            include_str!("../fixtures/bottom_bar/paused_post_breakpoint.json"),
+        ),
+        ("stepping", include_str!("../fixtures/bottom_bar/stepping.json")),
+        ("fast_forward", include_str!("../fixtures/bottom_bar/fast_forward.json")),
+        ("awaiting_review", include_str!("../fixtures/bottom_bar/awaiting_review.json")),
+        ("stopping", include_str!("../fixtures/bottom_bar/stopping.json")),
+        ("error", include_str!("../fixtures/bottom_bar/error.json")),
+        ("over_budget", include_str!("../fixtures/bottom_bar/over_budget.json")),
+    ];
+
+    fn render_fixture_at(
+        view: HostRunView,
+        width: f32,
+        height: f32,
+    ) -> (BottomBarLayoutReport, egui::FullOutput) {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        crate::theme::apply(&ctx, &t);
+
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view,
+            last_notice: None,
+        }));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut bar = BottomBarState::default();
+        let bar_ctx = BottomBarContext {
+            latest_snapshot: Some(LatestSnapshotInfo {
+                id: "snap-1".into(),
+                display_name: "before-patch".into(),
+            }),
+            live_target_labels: vec!["pid 4242 bugsum".into()],
+        };
+
+        let mut report = BottomBarLayoutReport::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            let (_eff, rep) = show_bottom_bar(ctx, &t, &mut bar, &store, &dirty, &bar_ctx);
+            report = rep;
+        });
+        (report, out)
+    }
+
+    #[test]
+    fn no_empty_clicked_handlers_in_transport() {
+        let src = include_str!("transport.rs");
+        let bytes = src.as_bytes();
+        let needle = ".clicked()";
+        let mut pos = 0;
+        let mut count = 0;
+        while let Some(idx) = src[pos..].find(needle) {
+            let abs = pos + idx + needle.len();
+            pos = abs;
+            // Skip self-reference inside this test function.
+            if src[..abs].ends_with("\".clicked()") {
+                continue;
+            }
+            count += 1;
+            let rest = &src[abs..];
+            if let Some(brace_rel) = rest.find('{') {
+                // Only inspect `{ ... }` directly belonging to this `if ...clicked() {`.
+                let between = &rest[..brace_rel];
+                if between.contains(';') {
+                    continue;
+                }
+                let after_open = &rest[brace_rel + 1..];
+                let mut trimmed = after_open.trim_start();
+                while trimmed.starts_with("//") {
+                    if let Some(nl) = trimmed.find('\n') {
+                        trimmed = trimmed[nl + 1..].trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                assert!(
+                    !trimmed.starts_with('}'),
+                    "empty .clicked() handler found near byte offset {abs} in transport.rs"
+                );
+            }
+            let _ = bytes;
+        }
+        assert!(count >= 10, "expected real .clicked() handlers in transport.rs, saw {count}");
+    }
+
+    #[test]
+    fn epoch_seq_ordering_drops_stale_and_resets_on_new_epoch() {
+        let mut store = RunControlStore::default();
+        let r1 = RunSnapshot {
+            epoch: "e1".into(),
+            seq: 10,
+            state: RunState::Running,
+            ..Default::default()
+        };
+        assert!(store.apply_run_snapshot(r1));
+
+        // Older seq in same epoch is dropped.
+        let stale = RunSnapshot {
+            epoch: "e1".into(),
+            seq: 9,
+            state: RunState::Idle,
+            ..Default::default()
+        };
+        assert!(!store.apply_run_snapshot(stale));
+        assert!(matches!(
+            store.view,
+            HostRunView::Live(ref r) if r.seq == 10 && r.state == RunState::Running
+        ));
+
+        // Equal seq in same epoch is dropped.
+        let dup = RunSnapshot {
+            epoch: "e1".into(),
+            seq: 10,
+            state: RunState::Paused,
+            ..Default::default()
+        };
+        assert!(!store.apply_run_snapshot(dup));
+
+        // Newer seq in same epoch is accepted.
+        let next = RunSnapshot {
+            epoch: "e1".into(),
+            seq: 11,
+            state: RunState::Paused,
+            pause_id: Some(3),
+            ..Default::default()
+        };
+        assert!(store.apply_run_snapshot(next));
+        assert!(matches!(
+            store.view,
+            HostRunView::Live(ref r) if r.seq == 11 && r.state == RunState::Paused
+        ));
+
+        // New epoch resets ordering even with lower seq.
+        let new_epoch = RunSnapshot {
+            epoch: "e2".into(),
+            seq: 1,
+            state: RunState::Idle,
+            ..Default::default()
+        };
+        assert!(store.apply_run_snapshot(new_epoch));
+        assert!(matches!(
+            store.view,
+            HostRunView::Live(ref r) if r.epoch == "e2" && r.seq == 1
+        ));
+    }
+
+    #[test]
+    fn state_to_enable_matrix_matches_spec_for_all_fixtures() {
+        let by_name = |name: &str| -> HostRunView {
+            let raw = FIXTURES
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, s)| *s)
+                .expect("fixture exists");
+            parse_status_fixture(raw)
+        };
+
+        // Offline: all disabled with non-empty tooltips.
+        let m = compute_control_matrix(&by_name("offline"));
+        assert!(!m.reset.enabled && !m.pause.enabled && !m.play.enabled);
+        assert!(!m.step.enabled && !m.fast_forward.enabled && !m.stop.enabled);
+        assert!(!m.mode_dropdown.enabled);
+        assert!(m.play.tooltip.contains("offline"));
+
+        // Legacy host: all disabled with "Host too old" tooltip.
+        let m = compute_control_matrix(&by_name("legacy_host"));
+        assert!(!m.play.enabled && !m.stop.enabled && !m.mode_dropdown.enabled);
+        assert!(m.play.tooltip.to_ascii_lowercase().contains("host too old"));
+
+        // Idle (never run): Play focuses composer, Reset/Pause/Step/FF/Stop disabled.
+        let m = compute_control_matrix(&by_name("idle_never"));
+        assert!(!m.reset.enabled);
+        assert!(!m.pause.enabled);
+        assert!(m.play.enabled);
+        assert!(!m.step.enabled);
+        assert!(!m.fast_forward.enabled);
+        assert!(!m.stop.enabled);
+        assert!(m.mode_dropdown.enabled);
+
+        // Idle (done, rounds.used > 0): Reset enabled, Stop disabled (no live targets).
+        let m = compute_control_matrix(&by_name("idle_done"));
+        assert!(m.reset.enabled);
+        assert!(m.play.enabled);
+        assert!(!m.stop.enabled);
+
+        // Running: Reset, Pause, Step, FF, Stop enabled; Play disabled.
+        let m = compute_control_matrix(&by_name("running"));
+        assert!(m.reset.enabled && m.pause.enabled && !m.play.enabled);
+        assert!(m.step.enabled && m.fast_forward.enabled && m.stop.enabled);
+
+        // Pausing: Pause/Play/Step/FF disabled, Stop still enabled to abort slow model call.
+        let m = compute_control_matrix(&by_name("pausing_model"));
+        assert!(!m.pause.enabled && !m.play.enabled && !m.step.enabled && !m.fast_forward.enabled);
+        assert!(m.stop.enabled);
+
+        // Paused in Mutation Gate on intrusive write_memory:
+        // Play + Step approve; Fast-Forward MUST be disabled with explicit tooltip.
+        let m = compute_control_matrix(&by_name("paused_guard_write_memory"));
+        assert!(m.play.enabled && m.step.enabled && m.stop.enabled && m.reset.enabled);
+        assert!(!m.pause.enabled);
+        assert!(!m.fast_forward.enabled);
+        assert!(m.fast_forward.tooltip.contains("Mutation Gate"));
+        assert!(m.step.tooltip.contains("Approve and run once: write_memory"));
+        assert!(m.play.tooltip.contains("Approve and continue"));
+
+        // Paused in Semantic Step: Play, Step, FF, Stop, Reset all enabled.
+        let m = compute_control_matrix(&by_name("paused_post_breakpoint"));
+        assert!(m.play.enabled && m.step.enabled && m.fast_forward.enabled && m.stop.enabled);
+        assert!(!m.pause.enabled);
+
+        // Awaiting review (with live_targets == 1): Play (composer focus), Reset, Stop enabled.
+        let m = compute_control_matrix(&by_name("awaiting_review"));
+        assert!(m.play.enabled && m.reset.enabled && m.stop.enabled);
+        assert!(!m.pause.enabled && !m.step.enabled && !m.fast_forward.enabled);
+
+        // Stopping: all transport controls disabled (no duplicate Stop/Pause clicks).
+        let m = compute_control_matrix(&by_name("stopping"));
+        assert!(!m.reset.enabled && !m.pause.enabled && !m.play.enabled);
+        assert!(!m.step.enabled && !m.fast_forward.enabled && !m.stop.enabled);
+
+        // Error: Reset enabled (rounds.used == 2), others disabled.
+        let m = compute_control_matrix(&by_name("error"));
+        assert!(m.reset.enabled && !m.pause.enabled && !m.play.enabled && !m.stop.enabled);
+    }
+
+    #[test]
+    fn all_fixtures_render_cleanly_at_1280_900_and_740_without_clipping() {
+        for &(name, raw) in FIXTURES {
+            let view = parse_status_fixture(raw);
+            let expected_ratio = match &view {
+                HostRunView::Live(r) => r.meter_ratio(),
+                _ => 0.0,
+            };
+
+            for (w, h) in [(1280.0_f32, 800.0_f32), (900.0, 700.0), (740.0, 700.0)] {
+                let (rep, out) = render_fixture_at(view.clone(), w, h);
+                assert!(
+                    !out.shapes.is_empty(),
+                    "fixture {name} @ {w}x{h} rendered zero shapes"
+                );
+                assert!(
+                    (rep.footer_rect.height() - FOOTER_HEIGHT).abs() < 1.0,
+                    "fixture {name} @ {w}x{h} footer height {} != {FOOTER_HEIGHT}",
+                    rep.footer_rect.height()
+                );
+                assert_eq!(rep.showed_mode_label, w >= 900.0, "{name} @ {w}");
+                assert_eq!(rep.showed_meter, w >= 760.0, "{name} @ {w}");
+                assert_eq!(rep.compact_stop, w < 760.0, "{name} @ {w}");
+                if w >= 760.0 {
+                    assert!(
+                        (rep.meter_ratio - expected_ratio).abs() < 1e-5,
+                        "fixture {name}: meter_ratio {} != expected {expected_ratio}",
+                        rep.meter_ratio
+                    );
+                }
+                for rect in &rep.control_rects {
+                    assert!(
+                        rect.left() >= -0.5 && rect.right() <= w + 0.5,
+                        "fixture {name} @ {w}x{h}: control rect {rect:?} clipped horizontally"
+                    );
+                    assert!(
+                        rect.top() >= rep.footer_rect.top() - 1.0
+                            && rect.bottom() <= rep.footer_rect.bottom() + 1.0,
+                        "fixture {name} @ {w}x{h}: control rect {rect:?} overflowed footer {:?}",
+                        rep.footer_rect
+                    );
+                }
+                for pair in rep.control_rects.windows(2) {
+                    assert!(
+                        pair[0].right() <= pair[1].left() + 0.5,
+                        "fixture {name} @ {w}x{h}: overlapping controls {:?} and {:?}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_and_awaiting_review_play_focuses_composer_without_network() {
+        let ctx = egui::Context::default();
+        let store = Arc::new(Mutex::new(RunControlStore::default()));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut bar = BottomBarState::default();
+
+        for fixture in [
+            include_str!("../fixtures/bottom_bar/idle_never.json"),
+            include_str!("../fixtures/bottom_bar/awaiting_review.json"),
+        ] {
+            let HostRunView::Live(run) = parse_status_fixture(fixture) else {
+                panic!("expected live view");
+            };
+            let eff = trigger_play(&ctx, &mut bar, &store, &run, &dirty);
+            assert_eq!(eff, TransportUiEffect::FocusComposer);
+        }
+    }
+
+    #[test]
+    fn upward_dropdown_and_inline_popovers_render_above_footer_and_close_on_esc() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        crate::theme::apply(&ctx, &t);
+
+        let bar_ctx = BottomBarContext {
+            latest_snapshot: Some(LatestSnapshotInfo {
+                id: "snap-9".into(),
+                display_name: "clean-baseline".into(),
+            }),
+            live_target_labels: vec!["pid 4242 bugsum".into()],
+        };
+        let dirty = Arc::new(AtomicBool::new(false));
+
+        for (overlay, fixture) in [
+            (
+                OpenOverlay::StepModeMenu,
+                include_str!("../fixtures/bottom_bar/paused_guard_write_memory.json"),
+            ),
+            (
+                OpenOverlay::ResetPopover,
+                include_str!("../fixtures/bottom_bar/running.json"),
+            ),
+            (
+                OpenOverlay::StopPopover,
+                include_str!("../fixtures/bottom_bar/running.json"),
+            ),
+            (
+                OpenOverlay::StopPopover,
+                include_str!("../fixtures/bottom_bar/awaiting_review.json"),
+            ),
+        ] {
+            let view = parse_status_fixture(fixture);
+            let store = Arc::new(Mutex::new(RunControlStore {
+                view,
+                last_notice: None,
+            }));
+            let mut bar = BottomBarState::default();
+            bar.toggle_overlay(overlay);
+
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                let _ = show_bottom_bar(ctx, &t, &mut bar, &store, &dirty, &bar_ctx);
+            });
+            assert!(!out.shapes.is_empty());
+            assert_eq!(bar.open_overlay, Some(overlay));
+
+            // Pressing Escape closes the overlay with zero side effects.
+            let esc_raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(esc_raw, |ctx| {
+                let _ = show_bottom_bar(ctx, &t, &mut bar, &store, &dirty, &bar_ctx);
+            });
+            assert_eq!(bar.open_overlay, None, "Esc must close {overlay:?}");
+        }
+    }
+
+    #[test]
+    fn round_counter_and_meter_colors_follow_budget_thresholds() {
+        let never = parse_status_fixture(include_str!("../fixtures/bottom_bar/idle_never.json"));
+        assert_eq!(format_round_counter(&never), "Round: - / 8");
+        if let HostRunView::Live(r) = &never {
+            assert_eq!(r.meter_ratio(), 0.0);
+        }
+
+        let running = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
+        assert_eq!(format_round_counter(&running), "Round: 3 / 8");
+        if let HostRunView::Live(r) = &running {
+            assert!((r.meter_ratio() - 3.0 / 8.0).abs() < 1e-5);
+            assert_eq!(r.meter_color(), COLOR_DOT_PURPLE);
+        }
+
+        let ff = parse_status_fixture(include_str!("../fixtures/bottom_bar/fast_forward.json"));
+        if let HostRunView::Live(r) = &ff {
+            // 6 / 8 == 0.75 -> amber budget threshold.
+            assert_eq!(r.meter_color(), COLOR_DOT_AMBER);
+        }
+
+        let over = parse_status_fixture(include_str!("../fixtures/bottom_bar/over_budget.json"));
+        assert_eq!(format_round_counter(&over), "Round: 9 / 8 +1");
+        if let HostRunView::Live(r) = &over {
+            assert_eq!(r.meter_ratio(), 1.0);
+            assert_eq!(r.meter_color(), COLOR_DOT_RED);
+        }
+    }
+
+    #[test]
+    fn shortcuts_respect_keyboard_focus_and_modifier_precedence() {
+        // Typing suppresses all transport shortcuts.
+        assert_eq!(
+            decide_transport_shortcut(TransportShortcutInput {
+                wants_keyboard_input: true,
+                key_f5: true,
+                ..Default::default()
+            }),
+            None
+        );
+        // Esc closes an open popover even when focus is inside a widget.
+        assert_eq!(
+            decide_transport_shortcut(TransportShortcutInput {
+                wants_keyboard_input: true,
+                has_open_overlay: true,
+                key_esc: true,
+                ..Default::default()
+            }),
+            Some(TransportShortcut::ClosePopover)
+        );
+        // Modifier precedence on F5.
+        assert_eq!(
+            decide_transport_shortcut(TransportShortcutInput {
+                ctrl: true,
+                shift: true,
+                key_f5: true,
+                ..Default::default()
+            }),
+            Some(TransportShortcut::Reset)
+        );
+        assert_eq!(
+            decide_transport_shortcut(TransportShortcutInput {
+                ctrl: true,
+                key_f5: true,
+                ..Default::default()
+            }),
+            Some(TransportShortcut::FastForward)
+        );
+        assert_eq!(
+            decide_transport_shortcut(TransportShortcutInput {
+                shift: true,
+                key_f5: true,
+                ..Default::default()
+            }),
+            Some(TransportShortcut::Stop)
+        );
+        assert_eq!(
+            decide_transport_shortcut(TransportShortcutInput {
+                key_f5: true,
+                ..Default::default()
+            }),
+            Some(TransportShortcut::Play)
+        );
+        assert_eq!(
+            decide_transport_shortcut(TransportShortcutInput {
+                key_f6: true,
+                ..Default::default()
+            }),
+            Some(TransportShortcut::Pause)
+        );
+        assert_eq!(
+            decide_transport_shortcut(TransportShortcutInput {
+                key_f10: true,
+                ..Default::default()
+            }),
+            Some(TransportShortcut::Step)
+        );
+    }
+
+    #[test]
+    fn control_payload_includes_required_ids_and_options() {
+        let HostRunView::Live(paused) = parse_status_fixture(include_str!(
+            "../fixtures/bottom_bar/paused_guard_write_memory.json"
+        )) else {
+            panic!("expected live snapshot");
+        };
+
+        let step = build_control_payload(ControlAction::Step, &paused, "req-1".into());
+        assert_eq!(step["action"], "step");
+        assert_eq!(step["request_id"], "req-1");
+        assert_eq!(step["turn_id"], "t-01HF9B");
+        assert_eq!(step["pause_id"], 17);
+
+        let stop = build_control_payload(
+            ControlAction::Stop(StopTargetOption::Kill),
+            &paused,
+            "req-2".into(),
+        );
+        assert_eq!(stop["action"], "stop");
+        assert_eq!(stop["options"]["target"], "kill");
+        assert!(stop.get("pause_id").is_none());
+    }
+
+    #[test]
+    fn request_ids_are_unique_uuid_v4_shaped() {
+        let a = next_request_id();
+        let b = next_request_id();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 36);
+        assert_eq!(&a[14..15], "4");
+    }
+}

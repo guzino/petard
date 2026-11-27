@@ -1,0 +1,24 @@
+{
+  "ok": true,
+  "status": "error",
+  "session_id": "s-01",
+  "provider": "openai",
+  "last_error": "provider HTTP 503 upstream timeout",
+  "run": {
+    "epoch": "s-01",
+    "seq": 400,
+    "turn_id": "t-01HF9C",
+    "state": "error",
+    "substate": null,
+    "mode": "semantic_step",
+    "pause_id": null,
+    "pause": null,
+    "pending_calls": 0,
+    "rounds": { "used": 2, "budget": 8, "nudge": 0, "host_local": 0, "final": true },
+    "review": { "revision": 3, "status": null, "queued_rejections": 0 },
+    "live_targets": 0,
+    "last_instruction_preview": "re-check heap alignment",
+    "last_error": "provider HTTP 503 upstream timeout",
+    "guard": "on"
+  }
+}

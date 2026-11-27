@@ -1,0 +1,31 @@
+{
+  "ok": true,
+  "status": "running",
+  "session_id": "s-01",
+  "provider": "openai",
+  "run": {
+    "epoch": "s-01",
+    "seq": 342,
+    "turn_id": "t-01HF9B",
+    "state": "paused",
+    "substate": null,
+    "mode": "mutation_gate",
+    "pause_id": 17,
+    "pause": {
+      "reason": "mutation_gate",
+      "boundary": "pre",
+      "tool": "write_memory",
+      "class": "mutate-live",
+      "intrusive": true,
+      "summary": "0x401000 <- 2a000000 (4 B)",
+      "args_detail": "addr=0x0000000000401000 len=4 bytes=2a 00 00 00 (was 01 00 00 00)"
+    },
+    "pending_calls": 2,
+    "rounds": { "used": 3, "budget": 8, "nudge": 0, "host_local": 2, "final": false },
+    "review": { "revision": 2, "status": null, "queued_rejections": 1 },
+    "live_targets": 1,
+    "last_instruction_preview": "patch the off-by-one counter in live memory and verify",
+    "last_error": null,
+    "guard": "off"
+  }
+}

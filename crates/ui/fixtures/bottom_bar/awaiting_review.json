@@ -1,0 +1,23 @@
+{
+  "ok": true,
+  "status": "idle",
+  "session_id": "s-01",
+  "provider": "openai",
+  "run": {
+    "epoch": "s-01",
+    "seq": 390,
+    "turn_id": "t-01HF9B",
+    "state": "awaiting_review",
+    "substate": null,
+    "mode": "semantic_step",
+    "pause_id": null,
+    "pause": null,
+    "pending_calls": 0,
+    "rounds": { "used": 6, "budget": 8, "nudge": 0, "host_local": 3, "final": true },
+    "review": { "revision": 3, "status": "proposed", "queued_rejections": 0 },
+    "live_targets": 1,
+    "last_instruction_preview": "investigate why bugsum computes 41 instead of 42",
+    "last_error": null,
+    "guard": "on"
+  }
+}
