@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Live agent surface event bus (op lifecycle for the operations board).
+//! Live surface event bus: op lifecycle, targets, and review events for `/ws`.
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -90,7 +90,7 @@ impl EventBus {
         self.push_and_broadcast(v);
     }
 
-    /// Full multi-target roster for board filters (from `list_targets`).
+    /// Full multi-target roster (from `list_targets`).
     pub fn set_targets(&self, roster: Value) {
         if let Ok(mut t) = self.target.lock() {
             t.roster = roster.clone();
@@ -202,19 +202,10 @@ impl EventBus {
     /// Artifact links for project / IR tools.
     pub fn links_for_tool(tool: &str, value: &Value) -> Vec<Value> {
         match tool {
-            "project" => {
-                let mut links = vec![json!({
-                    "label": "dashboard",
-                    "href": "/review/dashboard.html",
-                })];
-                if value.get("files").and_then(|f| f.as_array()).is_some() {
-                    links.push(json!({
-                        "label": "ir.json",
-                        "href": "/review/ir.json",
-                    }));
-                }
-                links
-            }
+            "project" if value.get("files").and_then(|f| f.as_array()).is_some() => vec![
+                json!({ "label": "ir.json", "href": "/review/ir.json" }),
+                json!({ "label": "DIFF.ir.patch", "href": "/review/DIFF.ir.patch" }),
+            ],
             "snapshot_ir" | "snapshot_ir_delta" => vec![json!({
                 "label": "ir snapshot",
                 "href": "/review/ir.json",
@@ -267,7 +258,7 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Pressed / released language for the operations board.
+/// Pressed / released language for the op timeline.
 pub fn press_on_start(tool: &str) -> Option<&'static str> {
     match tool {
         "set_breakpoint" | "stop" | "attach" | "launch" | "write_memory" | "step" | "step_over" => {
@@ -439,22 +430,5 @@ mod tests {
             ]
         );
         assert_eq!(bus.recent_events().len(), 3);
-    }
-
-    #[test]
-    fn board_html_route_track_uses_minmax_zero() {
-        let html = include_str!("../static/board.html");
-        assert!(
-            html.contains("minmax(0, 1fr)"),
-            "route column must use minmax(0, 1fr) so long routes ellipsize"
-        );
-        assert!(
-            html.contains(".row .route-cell") && html.contains("min-width: 0"),
-            "route-cell needs min-width: 0"
-        );
-        assert!(
-            html.contains("function clearBoardSession"),
-            "snapshot reconnect must clear board session"
-        );
     }
 }

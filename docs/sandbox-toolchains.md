@@ -27,7 +27,7 @@ Seccomp (`seccomp/ptrace.json`) allows `vfork` so gcc/rustc can spawn their help
 - `POST /api/host/run_binary` — `{ path, args? }`
 - `POST /api/project` — optional `toolchain` field
 
-Model tools: `exec_build`, `run_binary` (plus workspace_*). Board strips via `/events/host_op`.
+Model tools: `exec_build`, `run_binary` (plus workspace_*). Their ops reach the live event feed (Debugger Console) via `/events/host_op`.
 
 ## Smoke
 

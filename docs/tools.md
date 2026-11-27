@@ -40,7 +40,7 @@ Supports register atoms (`$rip`, `rax`, ...), integer/hex literals, and `*(u8|u1
 
 ## maps / snapshot_ir / snapshot_ir_delta / project
 
-`snapshot_ir` phase is `4`. `snapshot_ir_delta` returns incremental `change_log` entries. `project` writes `dashboard.html` + evidence.
+`snapshot_ir` phase is `4`. `snapshot_ir_delta` returns incremental `change_log` entries. `project` freezes the working tree as a proposed Human Review revision (optional `summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) and writes `review/ir.json` + `review/DIFF.ir.patch`. Approve, reject, and export are human-only HTTP routes, never MCP tools ([host-surface-api.md](host-surface-api.md)).
 
 ## list_targets / select_target / list_threads
 
@@ -48,4 +48,4 @@ Multi-process session and `/proc` Thread IR nodes.
 
 ## apply_constraint / record_test / record_trace / snapshot_sandbox
 
-Human constraints and evidence as in Phase 2-3.
+Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stamps the result with the current revision and tree hash, so Human Review can mark it stale on later revisions. Human constraints are added and retired over HTTP only.

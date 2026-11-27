@@ -6,10 +6,10 @@
 
 | Listener | Default | Role |
 |----------|---------|------|
-| Surface | `http://127.0.0.1:7410` | Shell, board, proxies `/api/*` to host, `/events/recent` |
+| Surface | `http://127.0.0.1:7410` | API for the Petard desktop app: IR, review, constraints, snapshots, `/ws`, `/events/recent`; proxies `/api/host/*`, `/api/project`, `/api/chat` to host |
 | Host | `http://127.0.0.1:7420` (in-container) | Session, project, chat, workspace FS |
 
-Agents and browsers should prefer **surface** proxies (`/api/host/*`, `/api/project`, `/api/chat`).
+The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/api/project`, `/api/chat`). The surface serves JSON, patches, and WebSocket events only; there is no browser UI.
 
 ---
 
@@ -19,8 +19,6 @@ Agents and browsers should prefer **surface** proxies (`/api/host/*`, `/api/proj
 
 | Method | Path | Proxies to host | Notes |
 |--------|------|-----------------|-------|
-| GET | `/` | — | Session shell HTML |
-| GET | `/board` | — | Ops board HTML |
 | GET | `/health` | — | `{ "ok": true }` |
 | GET | `/api/host/status` | `GET /status` | Session snapshot |
 | GET | `/api/host/last_error` | `GET /last_error` | Same snapshot |
@@ -31,9 +29,8 @@ Agents and browsers should prefer **surface** proxies (`/api/host/*`, `/api/proj
 | POST | `/api/host/workspace/write` | `POST /workspace/write` | B4 |
 | GET/POST | `/api/project` | `/project` | Create / get project |
 | GET/POST | `/api/chat` | `/chat` | Chat history / send |
-| GET | `/events/recent` | — | Board event bus snapshot |
-| POST | `/events/host_op` | — | Host-local tool strip (`workspace_*`); `{tool, args_summary, ok, error?, duration_ms?}` |
-| GET | `/companion` | — | Companion IR peek |
+| GET | `/events/recent` | — | Live op event bus snapshot (Debugger Console seed when WS is down) |
+| POST | `/events/host_op` | — | Host-local tool op (`workspace_*`, `exec_build`, `run_binary`); `{tool, args_summary, ok, error?, duration_ms?}` |
 | GET | `/api/ir` | — | Live IR graph UI view (`type=ir_graph`, node `class`, edge `flow`) |
 | GET | `/api/ir/delta` | — | Incremental IR changes since `since_version` |
 | GET | `/api/review` | — | Projected source/IR review (`ProjectionView`, supports `scope`, `rev`, `base`, `etag` -> `304`) |
@@ -48,8 +45,8 @@ Agents and browsers should prefer **surface** proxies (`/api/host/*`, `/api/proj
 | DELETE | `/api/constraints/:id` | — | Human-only: retire constraint (`active: false` in IR, audit trail kept) |
 | GET/POST | `/api/snapshots` | — | List or create IR + workspace snapshot |
 | POST | `/api/snapshots/:id/restore` | — | Human-only: restore snapshot (`409` if live target attached) |
-| GET | `/review/*` | — | Projected review files |
-| WS | `/ws` | — | Live board & review events |
+| GET | `/review/*` | — | Review files: `ir.json`, `DIFF.ir.patch` (written by `project`), `ACCEPTED*.patch` (export) |
+| WS | `/ws` | — | Live op, target, and review events |
 
 Any `/api/host/<rest>` is forwarded to host `/<rest>` (including query string).
 
@@ -228,6 +225,8 @@ When `needs_full` is true, clients should refetch `GET /api/ir`.
 ## Projected Diffs & Human Review API (R2)
 
 `petard-control` (`:7410`) owns `Projection` state, per-project baselines (`/review/projects/<project_id>/baseline/`), immutable revisions (`/review/projects/<project_id>/revs/rev-<N>/`), constraints, snapshots, and export from frozen revision trees. `petard-host` (`:7420`) owns project session/touch notifications, constraint prompt injection, test outcome recording, and turning human review decisions into agent feedback.
+
+MCP `project` freezes the active session's working tree as the next `proposed` revision and writes two IR files: `/review/ir.json` (canonical graph) and `/review/DIFF.ir.patch` (unified diff against the previous `ir.json`). Its result lists `files`, IR counts, and the proposed revision under `review`.
 
 **Human-only accountability invariants:**
 - `POST /api/review/approve`, `POST /api/review/reject`, `POST /api/review/export`, `DELETE /api/constraints/:id`, and `POST /api/snapshots/:id/restore` are **HTTP-only** and are never exposed as MCP tools to the agent.

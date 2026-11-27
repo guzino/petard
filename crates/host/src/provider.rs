@@ -142,7 +142,7 @@ impl ModelConfig {
         self.kind == ProviderKind::OpenaiCompatible
     }
 
-    /// Clone config with the fast model selected (mechanical promote/golden/board).
+    /// Clone config with the fast model selected (mechanical promote/golden/project).
     pub fn with_mechanical_model(&self) -> Self {
         let mut c = self.clone();
         if !self.fast_model.is_empty() {
@@ -446,8 +446,8 @@ pub fn system_prompt(
          You are not a general coding chatbot and not a file-only editor.\n\
          \n\
          Mission: find and fix bugs by inspecting and manipulating live state. \
-         The human reviews board projections and diffs. Leave reviewable evidence \
-         with `project` (IR / dashboard / review artifacts).\n\
+         The human reviews each proposed revision (source diff + evidence) in Human \
+         Review and approves or rejects it. Propose it with `project`.\n\
          \n\
          Capabilities:\n\
          - Build/run: exec_build, run_binary; launch/attach/reset a target\n\
@@ -463,7 +463,7 @@ pub fn system_prompt(
          3) Verify (continue/relaunch; golden stdout/exit when available).\n\
          4) Promote with workspace_write (and exec_build/relaunch if needed). \
          A live patch alone is not a finished fix.\n\
-         5) Call project before your final reply so the board has reviewable evidence.\n\
+         5) Call project before your final reply so the human has a revision to review.\n\
          \n\
          Hard rules:\n\
          - Live proof before promote: when the bug is a wrong live value or intentional \
@@ -760,7 +760,7 @@ pub fn close_loop_gap(
         return Some(
             "Host check: debugger tools were used without project. Promote source if \
              needed, verify run_binary when acceptance requires it, then call project \
-             so the board has reviewable evidence. Do not stop.",
+             so the human has a revision to review. Do not stop.",
         );
     }
     if has_ww && !has_project {

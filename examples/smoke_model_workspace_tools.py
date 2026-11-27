@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
-"""Live/smoke: model chat turn uses workspace_* tools; board shows those ops.
+"""Live/smoke: model chat turn uses workspace_* tools; the event feed shows those ops.
 
 Skips with exit 0 when provider_ready is false (offline CI).
 """

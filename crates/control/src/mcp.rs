@@ -37,8 +37,8 @@ impl AppState {
         Self {
             session: DebugSession::new(),
             snapshots: SnapshotStore::new(review.clone(), workspace.clone()),
-            review: ReviewStore::new(workspace.clone(), review.clone()),
-            projector: Projector::new(workspace, review),
+            review: ReviewStore::new(workspace, review.clone()),
+            projector: Projector::new(review),
             events: EventBus::new(),
         }
     }
@@ -215,7 +215,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "project",
-            "description": "Project IR + diffs + evidence into review/, including dashboard.html, and freeze the working tree as a proposed review revision. Required before ending a fix turn so the human can review the projected change. Only the human can approve, reject, or export it.",
+            "description": "Freeze the working tree as a proposed review revision (source diff + evidence for Human Review) and write review/ir.json + review/DIFF.ir.patch. Required before ending a fix turn so the human can review the projected change. Only the human can approve, reject, or export it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

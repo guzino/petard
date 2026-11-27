@@ -1,83 +1,70 @@
-# petard
+# Petard
 
-**Agent-native IDE — session shell + live operations board (L0–L3, I0/H0/H2, I1/I2).**
+**Agent-native IDE: you direct and review, the agent debugs live processes.**
 
-An AI agent controls live process(es) inside a Docker sandbox via MCP. Humans start from a **session shell** (attach the petard host agent, create a project), then watch an airport-style **operations board** while tools run: each strip shows the op id, tool, target pid, route summary, live duration, pressed/released, stop_reason, and links into `project` / IR artifacts. Selecting a strip opens the **companion** pane: IR subgraph for that flight, ATC instructions, and a projection/diff peek. L3 adds **target filters** for concurrent debuggees and **replay** over the flight event log. Agent chat is a side pane (not the center).
+An AI agent works inside an isolated Linux sandbox. It builds the program, runs it under a real ptrace debugger (breakpoints, stepping, registers, reading and writing live memory), keeps a live **Semantic IR Graph** of the process, and proposes each fix as a frozen, evidenced revision. You approve it, or reject it with a note and an optional rule the agent must follow next time.
 
-Product name: **petard**. Private repo: `guzino/petard`.
+Product name: **Petard**. Private repo: `guzino/petard`.
 
 ---
 
-## One command (dogfood)
+## Architecture
 
-```bash
-docker compose up --build
+```text
+ Petard desktop app (crates/ui, petard-ui)            Docker sandbox (petard-control:phase4)
+ +-------------------------------------+        +-------------------------------------------+
+ | Agents chat | Debugger Console      |  HTTP  | petard-control                            |
+ | Semantic IR Graph                   | <----> |   :7410 surface API (HTTP + WS)           |
+ | Projected Diffs & Human Review      |   WS   |   :7400 MCP JSON-RPC (debugger, IR, ...)  |
+ +-------------------------------------+        |   ptrace, IR, review store, snapshots     |
+                                                | petard-host (loopback :7420)              |
+ Cursor / any MCP client --- :7400 ---------->  |   projects, toolchains, model tool loop,  |
+                                                |   review feedback -> revision turns       |
+                                                +-------------------------------------------+
+                                                   ./workspace -> /workspace   ./review -> /review
 ```
 
-Open the **session shell**:
+- **Petard desktop app** (`crates/ui`, binary `petard-ui`, egui). The only human UI. Left nav: **IR Graph** (live `GET /api/ir`), **Agents** (host chat), **Console** (Debugger Console from `/ws`), plus Memory / Facts stubs. The **Human Review** pane docks beside every page.
+- **`petard-control`** (`crates/control`). MCP server on `:7400` with the debugger, memory, IR, `project`, `record_test`, constraint, and snapshot tools. Surface on `:7410` serves the JSON/WS API the app uses: IR, review, constraints, snapshots, the live op feed, `/review/*` files, and proxies to the host. It serves no HTML.
+- **`petard-host`** (`crates/host`). Runs in the same container on loopback `:7420`. Mounts projects under `/workspace/projects/<id>/`, runs build toolchains, drives the model tool loop (offline stub or an OpenAI-compatible provider), injects active constraints into the system prompt, and turns review decisions into revision turns.
 
-**http://127.0.0.1:7410/**
+## Projected Diffs & Human Review
 
-1. Click **Set up / Attach AI host agent** — `petard-host` runs a stub MCP turn against control `:7400` (attach always uses the offline stub).
-2. When the host chip shows ready, click **New project** and choose:
-   - **Agent chat** — board + side chat pane; messages run a host turn (stub by default, or a real model tool loop when H2 env is set).
-   - **Repo upload** — choose a zip (small) or place one under `workspace/uploads/` and paste `uploads/your.zip`; extracts into `/workspace/projects/<id>/`.
-   - **GitHub link** — paste `https://github.com/org/repo.git`; shallow-clones into `/workspace/projects/<id>/`. Private repos: `https://USER:TOKEN@github.com/guzino/petard.git`.
-3. Board chrome shows host status + project name + mount status (`ready` / `failed`). Session returns to the shell.
+1. While the agent edits project files, the host notifies control (`/api/review/touch`) and Human Review shows a live **Evolving** diff.
+2. The agent calls MCP `project` to freeze the working tree as a **Proposed** revision. The revision carries its rationale, the debugger ops and IR nodes behind it, tests recorded with `record_test` (stamped with revision + tree hash, so older results show as stale), and the active constraints.
+3. You review cumulative or since-last-revision diffs (word-level highlights, folded context, IR tab), then:
+   - **Reject** with a note and an optional contract/intent rule. The host starts a revision turn with that feedback.
+   - **Approve**. Refused with `409` if the revision is not the latest or the files changed since it was frozen.
+   - **Export** the approved revision as a `git apply`-compatible patch or a local branch `petard/rev-<N>`. Nothing is pushed.
 
-Dogfood this repo into the sandbox (private — needs a PAT with `contents:read`):
+Approve, reject, export, constraint retirement, and snapshot restore are HTTP-only. The agent has no MCP tool for any of them. API: [docs/host-surface-api.md](docs/host-surface-api.md).
 
-```bash
-# In the shell chooser: GitHub link →
-# https://USER:TOKEN@github.com/guzino/petard.git
-```
+---
 
-Direct board URL: **http://127.0.0.1:7410/board**
-
-MCP remains on **localhost:7400**. Host APIs are on loopback `:7420` and proxied as `/api/host/*`, `/api/project`, `/api/chat`, `/api/host/workspace/*`. Projection still lands in `review/`.
-
-**Cursor → petard-host bridge (B0–B4):** stdio MCP `examples/petard_mcp.py` drives attach / project / chat / workspace FS through `:7410`. Docs: [docs/host-surface-api.md](docs/host-surface-api.md), [docs/cursor-mcp-petard-host.md](docs/cursor-mcp-petard-host.md), [docs/dogfood-mcp-drive.md](docs/dogfood-mcp-drive.md).
-
-**Sandbox toolchains (T0–T5):** read-only root, builds under `/workspace`; profiles `c-gnu` / `python3` / `node22` / `rust-stable`; host tools `exec_build` / `run_binary`. Docs: [docs/sandbox-toolchains.md](docs/sandbox-toolchains.md).
-
-Smoke:
+## Quick start
 
 ```bash
-python examples/smoke_host_shell.py
-python examples/smoke_i1_project.py
-python examples/smoke_i2_mount.py
-python examples/smoke_h2_provider.py
-python examples/smoke_petard_mcp_drive.py
-python examples/smoke_workspace_fs.py
-python examples/smoke_model_workspace_tools.py
-python examples/smoke_toolchain_c.py
-python examples/smoke_live_surface.py
-python examples/smoke_l1_surface.py
-python examples/smoke_l2_surface.py
-python examples/smoke_l3_surface.py
-python examples/smoke_replay_scrub.py
+docker compose up --build          # control + host in the sandbox
+cargo run -p petard-ui --release   # desktop app (on the host machine)
 ```
 
-### Host process (H0/H2 + I1/I2)
+Windows toolchain notes for the app: [docs/rust-ui-migration.md](docs/rust-ui-migration.md).
 
-`petard-host` mirrors the control tool surface over MCP, owns a session/project, mounts workspaces, and exposes:
+In the app, open **Agents**, click **Attach** (stub host turn), then **New chat project** and send a message. The turn's ops stream into the Console, the IR Graph updates live, and the proposed revision appears in Human Review.
 
-| Method | Path | Role |
-|--------|------|------|
-| GET | `/status` (`/api/host/status`) | status, session, project, chat, provider, last_error |
-| POST | `/start` | stub attach turn (launch / get_regs / project / reset) |
-| POST | `/stop` | cancel in-flight turn |
-| POST | `/project` (`/api/project`) | create + mount `{name, kind, source?, zip_base64?}` → `ready`/`failed` |
-| GET | `/project` | current project |
-| POST | `/chat` (`/api/chat`) | chat message → stub turn or model tool loop (kind=chat) |
+Repo upload and GitHub projects are created through the API:
 
-Projects land under **`/workspace/projects/<id>/`** (Docker volume `./workspace`). Markers also update `.petard/project.json` and `PROJECT.md` at the workspace root. Model turns inject a host **system playbook** (`provider::system_prompt`): identity as a live debugger IDE host (not a general chatbot), mission to find/fix via live state + `project` evidence, tool capabilities, and a preferred inspect → live patch → verify → workspace_write → `project` loop.
+```bash
+# kind: chat | upload | github; upload takes zip_base64 or a workspace-relative zip path in "source" (e.g. uploads/repo.zip)
+curl -X POST http://127.0.0.1:7410/api/project -H "Content-Type: application/json" \
+  -d '{"name":"petard","kind":"github","source":"https://USER:TOKEN@github.com/guzino/petard.git"}'
+```
 
-#### Real model provider (H2 dogfood)
+### Real model provider
 
-Default is **stub** (no network, CI-safe). For a live OpenAI-compatible chat completions loop:
+Default is **stub** (no network, CI-safe). For a live OpenAI-compatible tool loop:
 
-1. Copy `.env.example` → `.env` (gitignored).
+1. Copy `.env.example` to `.env` (gitignored).
 2. Set:
 
 ```text
@@ -86,13 +73,13 @@ PETARD_MODEL_API_KEY=sk-...
 # optional: PETARD_MODEL_BASE_URL=https://api.openai.com/v1
 # optional: PETARD_MODEL=gpt-4o-mini
 
-# xAI (Grok) — same OpenAI-compatible HTTP path; default base https://api.x.ai/v1
+# xAI (Grok) - same OpenAI-compatible HTTP path; default base https://api.x.ai/v1
 # PETARD_MODEL_PROVIDER=xai
 # PETARD_MODEL_API_KEY=...
 # PETARD_MODEL=grok-4
 # PETARD_MODEL_FAST=grok-4-fast-non-reasoning
 
-# OpenRouter — same path; default base https://openrouter.ai/api/v1
+# OpenRouter - same path; default base https://openrouter.ai/api/v1
 # PETARD_MODEL_PROVIDER=openrouter
 # PETARD_MODEL_API_KEY=...   # or OPENROUTER_API_KEY
 # PETARD_MODEL=anthropic/claude-opus-4.5
@@ -100,12 +87,11 @@ PETARD_MODEL_API_KEY=sk-...
 
 `OPENAI_API_KEY` / `XAI_API_KEY` / `OPENROUTER_API_KEY` are also accepted if `PETARD_MODEL_API_KEY` is empty. `PETARD_MODEL_NAME` is an alias for `PETARD_MODEL`. Never commit `.env` or paste keys into the repo.
 
-3. `docker compose up --build` (Compose substitutes vars from `.env` into the container).
-4. Attach → New project → Agent chat → send a message. Board strips show real tool ops; `/api/host/status` reports `provider=openai` and `provider_ready=true`.
+3. `docker compose up --build`. `/api/host/status` then reports the provider and `provider_ready=true`.
 
-`python examples/smoke_h2_provider.py` always checks the stub path; the live path runs only when the running host is `provider_ready`.
+Model turns use the host system playbook (`provider::system_prompt`): inspect live state, prove a fix live when useful, verify, promote with `workspace_write`, then propose with `project`.
 
-Compose entrypoint starts control + host together. Manual host:
+Manual host (the compose entrypoint already starts it):
 
 ```bash
 petard-host --control 127.0.0.1:7400 --bind 127.0.0.1:7420 --workspace /workspace
@@ -113,55 +99,23 @@ petard-host --control 127.0.0.1:7400 --bind 127.0.0.1:7420 --workspace /workspac
 
 ---
 
-## Attach a Cursor agent (optional MCP path)
+## Drive Petard from Cursor (optional)
 
-The board still lights up from any MCP client — including a Cursor agent — if you prefer that over petard-host.
-
-1. Keep `docker compose up --build` running.
-2. Open **http://127.0.0.1:7410/board** (or Attach from the shell).
-3. Point Cursor MCP at petard via the **stdio bridge** (not `agent_loop.py` — that is a scripted demo client):
-
-```bash
-python examples/mcp_stdio_bridge.py --host 127.0.0.1 --port 7400
-```
-
-Optional scripted demo (fills the board without Cursor):
-
-```bash
-python examples/agent_loop.py
-```
-
-### Cursor MCP config sketch
-
-Cursor expects stdio MCP servers. Use `mcp_stdio_bridge.py` to speak Content-Length framing on stdio and NDJSON on TCP `:7400`:
+- **Host tools** (attach, projects, chat, workspace FS) through the surface: `examples/petard_mcp.py`. See [docs/cursor-mcp-petard-host.md](docs/cursor-mcp-petard-host.md) and [docs/dogfood-mcp-drive.md](docs/dogfood-mcp-drive.md).
+- **Raw control tools** (debugger, IR, `project`) through the stdio bridge to `:7400`:
 
 ```json
 {
   "mcpServers": {
     "petard": {
       "command": "python",
-      "args": [
-        "C:/Users/Public/repos/petard/examples/mcp_stdio_bridge.py",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "7400"
-      ]
+      "args": ["C:/Users/Public/repos/petard/examples/mcp_stdio_bridge.py", "--host", "127.0.0.1", "--port", "7400"]
     }
   }
 }
 ```
 
-Each Cursor `tools/call` hits the same control process the board watches. Strips show pid / stop_reason; BP and continue feed the press timeline; `project` adds links to `/review/dashboard.html` on the board host (`:7410`).
-
-### Replay (flight scrubber)
-
-1. Run some tools (or a smoke / `agent_loop`) so the board has strips.
-2. Drag the **Replay** slider — each tick is an `op_started` / `op_ended` flight mark (not every WS noise event). The board rebuilds to that point in history.
-3. Release the pointer to settle the companion pane (companion is deferred while dragging so the UI does not flicker).
-4. Click **Live** to jump back to the live tail and resume following new ops.
-
-While Replay is active, new live events are logged but not applied until you return to Live.
+Every `tools/call` hits the same control process the app watches, so ops show up in the Console and IR Graph. `python examples/agent_loop.py` is a scripted demo client.
 
 ---
 
@@ -170,30 +124,50 @@ While Replay is active, new live events are logged but not applied until you ret
 | Port | Role |
 |------|------|
 | `7400` | MCP JSON-RPC (newline-delimited) |
-| `7410` | Session shell + board HTTP + WebSocket (`/`, `/board`, `/api/host/*`) |
-| `7420` | petard-host attach API (loopback inside the container; use surface proxy) |
+| `7410` | Surface HTTP + WebSocket API (`/api/ir`, `/api/review*`, `/api/constraints`, `/api/snapshots`, `/api/host/*`, `/ws`, `/review/*`) |
+| `7420` | petard-host API (loopback inside the container; use the surface proxy) |
 
 ---
 
-## Tool surface
+## Tests and smoke
 
-Debugger/IR tools from Phases 0-4 still apply (`launch`, breakpoints, `evaluate`, `project`, ...). Schemas: [docs/tools.md](docs/tools.md). Isolation: [docs/isolation.md](docs/isolation.md).
+```bash
+cargo test -p petard-host -p petard-ui           # native
+docker run --rm -v "$PWD:/src" -w /src rust:1.88-bookworm cargo test -p petard-control   # ptrace needs Linux
+```
+
+With `docker compose up` running:
+
+```bash
+python examples/smoke_review_fixes.py
+python examples/smoke_phase1_ir.py
+python examples/smoke_phase2_human.py
+python examples/smoke_live_surface.py
+python examples/smoke_l1_surface.py
+python examples/smoke_l3_surface.py
+python examples/smoke_host_shell.py
+python examples/smoke_i1_project.py
+python examples/smoke_i2_mount.py
+python examples/smoke_h2_provider.py
+python examples/smoke_petard_mcp_drive.py
+python examples/smoke_workspace_fs.py
+python examples/smoke_toolchain_c.py
+```
 
 ---
 
-## Windows notes
+## Docs
 
-Linux-in-container, x86_64-only. MCP and the board are unauthenticated on the published ports.
+- MCP tools: [docs/tools.md](docs/tools.md)
+- Surface and host HTTP, review API: [docs/host-surface-api.md](docs/host-surface-api.md)
+- Sandbox toolchains: [docs/sandbox-toolchains.md](docs/sandbox-toolchains.md)
+- Isolation backends: [docs/isolation.md](docs/isolation.md)
+- Native UI releases: [docs/rust-ui-migration.md](docs/rust-ui-migration.md)
+- Review directory layout: [review/README.md](review/README.md)
 
----
+## Platform notes
 
-## Success check
-
-1. Compose is healthy; logs show MCP on `7400` and surface on `7410`.
-2. Browser shows **petard** and an empty board, then strips while `smoke_live_surface.py` or a Cursor agent runs.
-3. Host stays outside the ptrace boundary.
-
----
+Linux in the container, x86_64 only. MCP and the surface are unauthenticated on the published loopback ports. The Firecracker backend needs a Linux host with KVM.
 
 ## License
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
-"""Smoke Phase 2: apply_constraint, sandbox snapshots, review dashboard."""
+"""Smoke Phase 2: apply_constraint, sandbox snapshots, projected IR."""
 
 from __future__ import annotations
 
@@ -142,19 +142,14 @@ def main() -> int:
         ), ir["edges"]
 
         projected = c.tool("project")
-        assert "dashboard.html" in projected.get("files", [])
+        assert projected.get("files") == ["ir.json", "DIFF.ir.patch"], projected
         assert projected.get("constraints", 0) >= 2
-        dash = REVIEW / "dashboard.html"
-        evidence = REVIEW / "EVIDENCE.md"
-        assert dash.is_file(), dash
-        assert evidence.is_file(), evidence
-        html = dash.read_text(encoding="utf-8")
-        assert "petard" in html.lower()
-        assert "Diff (IR)" in html
-        assert "Evidence" in html
-        ev = evidence.read_text(encoding="utf-8")
-        assert "no-x-writes" in ev
-        assert snap_id in ev or "snapshot" in ev.lower()
+        ir_file = REVIEW / "ir.json"
+        assert ir_file.is_file(), ir_file
+        projected_ir = json.loads(ir_file.read_text(encoding="utf-8"))
+        assert "contract:no-x-writes" in projected_ir["nodes"]
+        assert any(n.get("kind") == "snapshot" for n in projected_ir["nodes"].values())
+        assert (REVIEW / "DIFF.ir.patch").is_file()
 
         print(
             "PHASE2 HUMAN SMOKE OK",
@@ -162,7 +157,7 @@ def main() -> int:
                 "pid": pid,
                 "constraints": projected.get("constraints"),
                 "snapshot": snap["id"],
-                "dashboard": str(dash),
+                "ir": str(ir_file),
             },
         )
         return 0
