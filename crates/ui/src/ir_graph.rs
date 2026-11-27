@@ -481,7 +481,9 @@ pub fn draw_ir_panel(
     });
     ui.add_space(6.0);
 
-    let canvas_h = (ui.available_height() - 36.0).max(80.0);
+    // Reserve chrome (status + zoom + selection) so canvas + footer stay in-panel.
+    let chrome_budget = 48.0_f32;
+    let canvas_h = (ui.available_height() - chrome_budget).max(80.0);
     let (canvas_rect, canvas_resp) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), canvas_h),
         Sense::click_and_drag(),
