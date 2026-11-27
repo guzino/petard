@@ -552,7 +552,9 @@ fn review_action(decision: Decision, status: HostStatus, can_revise: bool) -> Re
 
 /// `POST /review/feedback` from control. Never cancels a tool call or touches files:
 /// a reject reaches the agent at a round boundary (or starts a revision turn when idle),
-/// an approve ends the active turn gracefully.
+/// an approve ends the active turn gracefully. When `project_id` is supplied, it must match
+/// the host's active project or the feedback is ignored (409) so a review action on Project A
+/// can never fire a live model turn inside Project B.
 async fn handle_review_feedback(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
     let (fb, decision) = match ReviewFeedback::parse(body) {
         Ok(parsed) => parsed,
@@ -560,10 +562,32 @@ async fn handle_review_feedback(state: &Arc<Mutex<HostState>>, body: &Value) -> 
     };
     let message = provider::review_feedback_message(&fb, decision);
     let mut st = state.lock().await;
+    if let Some(fb_project) = fb.project_id() {
+        let active_project = st.project.as_ref().map(|p| p.id.as_str());
+        if active_project != Some(fb_project) {
+            let reason = if active_project.is_none() {
+                "no_active_project"
+            } else {
+                "project_mismatch"
+            };
+            return (
+                409,
+                json!({
+                    "ok": false,
+                    "ignored": true,
+                    "reason": reason,
+                    "action": "ignored",
+                    "feedback_project_id": fb_project,
+                    "active_project_id": active_project,
+                }),
+            );
+        }
+    }
     let can_revise =
         st.model.ready() && workspace_fs::require_project_root(st.project.as_ref()).is_ok();
     let action = review_action(decision, st.status, can_revise);
     st.last_review = Some(json!({
+        "project_id": fb.project_id(),
         "decision": decision.as_str(),
         "revision": fb.revision,
         "note": fb.note(),
@@ -592,6 +616,7 @@ async fn handle_review_feedback(state: &Arc<Mutex<HostState>>, body: &Value) -> 
         200,
         json!({
             "ok": true,
+            "project_id": fb.project_id(),
             "decision": decision.as_str(),
             "revision": fb.revision,
             "action": action.as_str(),
@@ -1506,5 +1531,56 @@ pub(crate) mod tests {
             paths[2].1,
             json!({ "path": "src/a.c", "op_id": "call_3", "rationale": "guard NULL" })
         );
+    }
+
+    #[tokio::test]
+    async fn feedback_for_mismatched_or_missing_project_is_ignored_without_starting_turn() {
+        let state = test_state(&closed_surface().await);
+        {
+            let mut st = state.lock().await;
+            st.model = model(true);
+            st.control = hangup_control().await;
+        }
+
+        let mut body = reject_body(2);
+        body["project_id"] = json!("proj-a");
+
+        // No active project on host -> 409 ignored, no turn started, no chat/last_review mutation.
+        let (code, out) = handle_review_feedback(&state, &body).await;
+        assert_eq!(code, 409, "{out}");
+        assert_eq!(out["ignored"], true);
+        assert_eq!(out["reason"], "no_active_project");
+        {
+            let st = state.lock().await;
+            assert_eq!(st.status, HostStatus::Idle);
+            assert!(st.turn.is_none() && st.chat.is_empty() && st.last_review.is_none());
+        }
+
+        // Active project is proj-b -> feedback for proj-a is 409 ignored, never touches proj-b.
+        {
+            let mut st = state.lock().await;
+            st.project = Some(project("proj-b", &project_dir("proj-b")));
+        }
+        let (code, out) = handle_review_feedback(&state, &body).await;
+        assert_eq!(code, 409, "{out}");
+        assert_eq!(out["ignored"], true);
+        assert_eq!(out["reason"], "project_mismatch");
+        assert_eq!(out["feedback_project_id"], "proj-a");
+        assert_eq!(out["active_project_id"], "proj-b");
+        {
+            let st = state.lock().await;
+            assert_eq!(st.status, HostStatus::Idle);
+            assert!(st.turn.is_none() && st.chat.is_empty() && st.last_review.is_none());
+        }
+
+        // Matching project_id -> starts revision turn normally.
+        body["project_id"] = json!("proj-b");
+        let (code, out) = handle_review_feedback(&state, &body).await;
+        assert_eq!(
+            (code, out["action"].as_str(), out["project_id"].as_str()),
+            (200, Some("start_revision_turn"), Some("proj-b"))
+        );
+        let handle = state.lock().await.turn.take().unwrap();
+        handle.await.unwrap();
     }
 }
