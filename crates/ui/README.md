@@ -33,4 +33,4 @@ With daemons up (`docker compose up`), the top bar polls host status every 2s.
 
 ## Layout (R0)
 
-Top brand/session/isolation chrome (flame mark from `assets/petard-logo-flame.jpg` as window icon + header logo), left nav, IR stub, Debugger Console op strips (WS bus), human-review stub, footer transport strip. Icons use `egui_material_icons` (plus drawn status dots) so mockup chrome never shows tofu. See Project store plan `docs/rust-ui-migration-plan.md`.
+Custom title bar (`decorations = false`): flame mark from `assets/petard-logo-flame.svg` (transparent, tight crop) as window icon + header logo, drag-to-move, min/max/close. Left nav, IR stub, Debugger Console op strips (WS bus), human-review stub, footer transport strip. Icons use `egui_material_icons` (plus drawn status dots) so mockup chrome never shows tofu. See Project store plan `docs/rust-ui-migration-plan.md`.
