@@ -2662,6 +2662,7 @@ dependencies = [
  "egui_material_icons",
  "serde",
  "serde_json",
+ "tungstenite",
  "ureq",
 ]
 
