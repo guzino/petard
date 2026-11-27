@@ -62,10 +62,20 @@ pub(crate) enum NavId {
     Console,
 }
 
+const NAV_WIDTH_EXPANDED: f32 = 160.0;
+const NAV_WIDTH_COLLAPSED: f32 = 60.0;
+const NAV_AUTO_COLLAPSE_WIDTH: f32 = 1020.0;
+
+fn is_nav_collapsed(pref: Option<bool>, window_width: f32) -> bool {
+    pref.unwrap_or(window_width < NAV_AUTO_COLLAPSE_WIDTH)
+}
+
 struct PetardApp {
     tokens: Tokens,
     logo: TextureHandle,
     nav: NavId,
+    /// `None` means responsive auto-collapse below `NAV_AUTO_COLLAPSE_WIDTH`.
+    nav_collapsed: Option<bool>,
     status: Arc<Mutex<StatusSnapshot>>,
     bus: Arc<Mutex<BusState>>,
     chat: Arc<Mutex<ChatState>>,
@@ -93,6 +103,7 @@ impl PetardApp {
             tokens,
             logo,
             nav: start_nav_from_env(),
+            nav_collapsed: None,
             status,
             bus,
             chat,
@@ -152,13 +163,32 @@ impl eframe::App for PetardApp {
                 draw_footer(ui, t, &snap);
             });
 
-        egui::SidePanel::left("nav")
-            .exact_width(64.0)
+        let collapsed = is_nav_collapsed(self.nav_collapsed, ctx.screen_rect().width());
+        let nav_width = if collapsed {
+            NAV_WIDTH_COLLAPSED
+        } else {
+            NAV_WIDTH_EXPANDED
+        };
+        let nav_resp = egui::SidePanel::left("nav")
+            .exact_width(nav_width)
             .resizable(false)
-            .frame(Frame::NONE.fill(t.bg_panel).inner_margin(egui::Margin::symmetric(8, 10)))
+            .frame(
+                Frame::NONE
+                    .fill(t.bg_panel)
+                    .inner_margin(egui::Margin::symmetric(8, 10)),
+            )
             .show(ctx, |ui| {
-                draw_nav(ui, t, &mut self.nav);
+                draw_nav(ui, t, &mut self.nav, collapsed, &mut self.nav_collapsed);
             });
+        // Quiet 1 px right border separating the rail from the page canvas.
+        let nav_rect = nav_resp.response.rect;
+        ctx.layer_painter(nav_resp.response.layer_id).line_segment(
+            [
+                egui::pos2(nav_rect.right() - 0.5, nav_rect.top()),
+                egui::pos2(nav_rect.right() - 0.5, nav_rect.bottom()),
+            ],
+            Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
+        );
 
         egui::SidePanel::right("review")
             .default_width(320.0)
@@ -432,43 +462,135 @@ fn window_btn(ui: &mut Ui, kind: WinBtn, t: &Tokens) -> egui::Response {
     })
 }
 
-fn draw_nav(ui: &mut Ui, t: &Tokens, nav: &mut NavId) {
-    ui.vertical_centered(|ui| {
-        for &(id, glyph, tip) in icons::NAV {
+fn draw_nav(
+    ui: &mut Ui,
+    t: &Tokens,
+    nav: &mut NavId,
+    collapsed: bool,
+    nav_collapsed: &mut Option<bool>,
+) {
+    let item_w = ui.available_width();
+    let item_h = 42.0_f32;
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for &(id, glyph, label) in icons::NAV {
             let selected = *nav == id;
-            let fill = if selected {
-                t.purple.gamma_multiply(0.35)
-            } else {
-                Color32::TRANSPARENT
-            };
-            let stroke = if selected {
-                Stroke::new(1.0_f32, t.purple)
-            } else {
-                Stroke::NONE
-            };
-            let (rect, response) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(item_w, item_h), Sense::click());
+            let hovered = response.hovered();
             if ui.is_rect_visible(rect) {
-                ui.painter()
-                    .rect(rect, CornerRadius::same(10), fill, stroke, egui::StrokeKind::Inside);
-                icons::paint_nav_glyph(
-                    ui,
-                    rect.center(),
-                    glyph,
-                    if selected { t.ink } else { t.muted },
+                let fill = if selected {
+                    t.purple.gamma_multiply(0.18)
+                } else if hovered {
+                    t.bg_elevated
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let stroke = if selected {
+                    Stroke::new(1.0_f32, t.purple)
+                } else {
+                    Stroke::NONE
+                };
+                ui.painter().rect(
+                    rect,
+                    CornerRadius::same(8),
+                    fill,
+                    stroke,
+                    egui::StrokeKind::Inside,
                 );
+                let icon_color = if selected { t.purple } else { t.muted };
+                if collapsed {
+                    icons::paint_nav_glyph(ui, rect.center(), glyph, icon_color);
+                } else {
+                    let icon_center = egui::pos2(rect.left() + 22.0, rect.center().y);
+                    icons::paint_nav_glyph(ui, icon_center, glyph, icon_color);
+                    let text_color = if selected { t.ink } else { t.muted };
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 42.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        egui::FontId::proportional(14.0),
+                        text_color,
+                    );
+                }
             }
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             if response.clicked() {
                 *nav = id;
             }
-            response.on_hover_text(tip);
-            ui.add_space(8.0);
+            if collapsed {
+                response.on_hover_text(label);
+            }
         }
-        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-            ui.add_space(4.0);
-            ui.label(icons::glyph(icons::SETTINGS, 18.0, t.muted))
-                .on_hover_text("Settings (stub)");
-        });
+
+        let toggle_icon = if collapsed {
+            icons::CHEVRON_RIGHT
+        } else {
+            icons::CHEVRON_LEFT
+        };
+        let toggle_tip = if collapsed {
+            "Expand navigation"
+        } else {
+            "Collapse navigation"
+        };
+
+        if collapsed {
+            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                ui.add_space(4.0);
+                ui.label(icons::glyph(icons::SETTINGS, 18.0, t.muted))
+                    .on_hover_text("Settings (stub)");
+                ui.add_space(6.0);
+                if nav_icon_button(ui, t, toggle_icon, toggle_tip).clicked() {
+                    *nav_collapsed = Some(!collapsed);
+                }
+            });
+        } else {
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let settings = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add_space(6.0);
+                            ui.label(icons::glyph(icons::SETTINGS, 18.0, t.muted));
+                            ui.label(RichText::new("Settings").size(13.0).color(t.muted));
+                        })
+                        .response;
+                    settings.on_hover_text("Settings (stub)");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if nav_icon_button(ui, t, toggle_icon, toggle_tip).clicked() {
+                            *nav_collapsed = Some(!collapsed);
+                        }
+                    });
+                });
+            });
+        }
     });
+}
+
+fn nav_icon_button(ui: &mut Ui, t: &Tokens, icon: &str, tip: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let hovered = response.hovered();
+    if ui.is_rect_visible(rect) {
+        let fill = if hovered {
+            t.bg_elevated
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            icon,
+            egui::FontId::proportional(18.0),
+            if hovered { t.ink } else { t.muted },
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
 }
 
 fn draw_nav_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
@@ -1181,4 +1303,31 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(PetardApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nav_auto_collapses_below_threshold() {
+        assert!(!is_nav_collapsed(None, 1280.0));
+        assert!(!is_nav_collapsed(None, NAV_AUTO_COLLAPSE_WIDTH));
+        assert!(is_nav_collapsed(None, NAV_AUTO_COLLAPSE_WIDTH - 1.0));
+    }
+
+    #[test]
+    fn nav_manual_preference_overrides_auto() {
+        assert!(is_nav_collapsed(Some(true), 1600.0));
+        assert!(!is_nav_collapsed(Some(false), 960.0));
+    }
+
+    #[test]
+    fn nav_items_match_expected_labels() {
+        let labels: Vec<&str> = icons::NAV.iter().map(|&(_, _, label)| label).collect();
+        assert_eq!(
+            labels,
+            vec!["IR Graph", "Memory", "Facts", "Agents", "Console"]
+        );
+    }
 }
