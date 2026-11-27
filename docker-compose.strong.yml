@@ -12,5 +12,6 @@ services:
     environment:
       PETARD_SANDBOX: strong-docker
       RUST_LOG: petard_control=info
+      PETARD_HOST_TOKEN: ${PETARD_HOST_TOKEN:-}
     tmpfs:
       - /tmp:size=32m,mode=1777

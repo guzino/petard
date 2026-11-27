@@ -1,0 +1,460 @@
+{
+  "tools": [
+    {
+      "description": "Launch a binary under ptrace. Returns pid and initial memory maps.",
+      "inputSchema": {
+        "properties": {
+          "args": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "binary": {
+            "description": "Path to executable inside the sandbox",
+            "type": "string"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "type": "object"
+          }
+        },
+        "required": [
+          "binary"
+        ],
+        "type": "object"
+      },
+      "name": "launch"
+    },
+    {
+      "description": "Attach to an existing pid with ptrace.",
+      "inputSchema": {
+        "properties": {
+          "pid": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid"
+        ],
+        "type": "object"
+      },
+      "name": "attach"
+    },
+    {
+      "description": "Stop the target (SIGSTOP). Clears the session if the target is already gone.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "stop"
+    },
+    {
+      "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "detach"
+    },
+    {
+      "description": "SIGKILL the target if alive and clear the session. Use after a wedged/dead target.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "reset"
+    },
+    {
+      "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "continue"
+    },
+    {
+      "description": "Single-step one instruction.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "step"
+    },
+    {
+      "description": "Phase 0 naive step-over (currently single-step).",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "step_over"
+    },
+    {
+      "description": "Read target memory. Returns data_hex.",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "description": "Start address (integer)",
+            "type": "integer"
+          },
+          "len": {
+            "description": "Byte length",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "addr",
+          "len"
+        ],
+        "type": "object"
+      },
+      "name": "read_memory"
+    },
+    {
+      "description": "Write target memory from hex-encoded bytes. For wrong live values / traps: call this to prove golden under the debugger BEFORE workspace_write. Live patch proves a fix only for this process; you must still promote with workspace_write and call project before ending the turn.",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "type": "integer"
+          },
+          "data": {
+            "description": "Hex-encoded bytes",
+            "type": "string"
+          }
+        },
+        "required": [
+          "addr",
+          "data"
+        ],
+        "type": "object"
+      },
+      "name": "write_memory"
+    },
+    {
+      "description": "Get general-purpose registers (x86_64).",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_regs"
+    },
+    {
+      "description": "Set registers from a partial or full regs object.",
+      "inputSchema": {
+        "properties": {
+          "regs": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "regs"
+        ],
+        "type": "object"
+      },
+      "name": "set_regs"
+    },
+    {
+      "description": "Plant a breakpoint at addr. kind=software (int3, default) or hardware (DR0..DR3, max 4 on x86_64).",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "type": "integer"
+          },
+          "kind": {
+            "default": "software",
+            "enum": [
+              "software",
+              "hardware"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
+      },
+      "name": "set_breakpoint"
+    },
+    {
+      "description": "Remove a software or hardware breakpoint by id.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "remove_breakpoint"
+    },
+    {
+      "description": "Report software vs hardware breakpoint capacity and current usage for the active target.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "breakpoint_limits"
+    },
+    {
+      "description": "JIT/dynamic-language hints from maps (executable anon regions) and binary path.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "runtime_info"
+    },
+    {
+      "description": "Higher-level expression eval: $rip / regs, literals, *(u8|u16|u32|u64)ADDR.",
+      "inputSchema": {
+        "properties": {
+          "expr": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "expr"
+        ],
+        "type": "object"
+      },
+      "name": "evaluate"
+    },
+    {
+      "description": "Return /proc/pid/maps entries.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "maps"
+    },
+    {
+      "description": "Return the current IR graph JSON.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "snapshot_ir"
+    },
+    {
+      "description": "Freeze the working tree as a proposed review revision (source diff + evidence for Human Review) and write review/ir.json + review/DIFF.ir.patch. Required before ending a fix turn so the human can review the projected change. Only the human can approve, reject, or export it.",
+      "inputSchema": {
+        "properties": {
+          "confidence": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "confidence_note": {
+            "type": "string"
+          },
+          "evidence_node_ids": {
+            "description": "IR node ids that back the change",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rationale": {
+            "description": "Why this change fixes the problem",
+            "type": "string"
+          },
+          "summary": {
+            "description": "One-line summary of the change",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "project"
+    },
+    {
+      "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge.",
+      "inputSchema": {
+        "properties": {
+          "expression": {
+            "description": "Optional machine-oriented expression",
+            "type": "string"
+          },
+          "key": {
+            "description": "Stable constraint key (becomes node id suffix)",
+            "type": "string"
+          },
+          "kind": {
+            "default": "contract",
+            "enum": [
+              "contract",
+              "intent"
+            ],
+            "type": "string"
+          },
+          "target": {
+            "description": "Optional node id to constrain; defaults to active process",
+            "type": "string"
+          },
+          "text": {
+            "description": "Human-readable constraint text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "apply_constraint"
+    },
+    {
+      "description": "Save IR + workspace under review/snapshots/{id}. Does not capture a live ptrace image.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Optional snapshot id (ascii, -/_)",
+            "type": "string"
+          },
+          "note": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "snapshot_sandbox"
+    },
+    {
+      "description": "List sandbox snapshots under review/snapshots/.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_snapshots"
+    },
+    {
+      "description": "Restore IR from a sandbox snapshot. Requires no live target. Does not reattach a process.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "restore_snapshot"
+    },
+    {
+      "description": "List live debuggee processes in the multi-target session.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_targets"
+    },
+    {
+      "description": "Select which live pid is active for subsequent control tools.",
+      "inputSchema": {
+        "properties": {
+          "pid": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid"
+        ],
+        "type": "object"
+      },
+      "name": "select_target"
+    },
+    {
+      "description": "List threads for the active process (/proc/pid/task) and sync Thread IR nodes.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_threads"
+    },
+    {
+      "description": "Incremental IR change log since a prior version (needs_full if ring buffer missed).",
+      "inputSchema": {
+        "properties": {
+          "since_version": {
+            "default": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "snapshot_ir_delta"
+    },
+    {
+      "description": "Record a Test evidence node (optional covers edge to a target node), stamped with the current review revision and working tree hash.",
+      "inputSchema": {
+        "properties": {
+          "covers": {
+            "description": "Optional node id covered by this test",
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "result": {
+            "description": "pass|fail|skip|error|...",
+            "type": "string"
+          },
+          "source": {
+            "description": "Optional command or harness that produced the result",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "result"
+        ],
+        "type": "object"
+      },
+      "name": "record_test"
+    },
+    {
+      "description": "Record a Trace evidence node linked to a target (default: active process).",
+      "inputSchema": {
+        "properties": {
+          "events": {},
+          "key": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "name": "record_trace"
+    }
+  ]
+}

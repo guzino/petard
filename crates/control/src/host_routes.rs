@@ -1,0 +1,397 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Host-only surface routes for bottom-bar run control: interrupt and reset the
+//! debuggee on the human path, and relay the host's run state onto `/ws`.
+//! None of these are MCP tools; the agent cannot reach them through tool calls.
+
+use crate::debug::InterruptGate;
+use crate::events::EventBus;
+use crate::mcp::{sync_board_target, AppState};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+pub const TOKEN_HEADER: &str = "x-petard-host-token";
+
+pub struct HostRoutes {
+    gate: Arc<InterruptGate>,
+    token: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct HostReply {
+    pub status: u16,
+    pub body: Option<Value>,
+}
+
+impl HostReply {
+    fn json(status: u16, body: Value) -> Self {
+        Self {
+            status,
+            body: Some(body),
+        }
+    }
+
+    fn bad(detail: impl Into<String>) -> Self {
+        Self::json(
+            400,
+            json!({ "ok": false, "error": "bad_request", "detail": detail.into() }),
+        )
+    }
+}
+
+impl HostRoutes {
+    pub fn new(gate: Arc<InterruptGate>, token: Option<String>) -> Self {
+        Self {
+            gate,
+            token: token.filter(|t| !t.is_empty()),
+        }
+    }
+
+    pub fn from_env(gate: Arc<InterruptGate>) -> Self {
+        Self::new(gate, std::env::var("PETARD_HOST_TOKEN").ok())
+    }
+
+    /// `on` when `PETARD_HOST_TOKEN` is set, so callers must present it.
+    pub fn guard_label(&self) -> &'static str {
+        if self.token.is_some() {
+            "on"
+        } else {
+            "off"
+        }
+    }
+
+    pub fn is_host_route(method: &str, path: &str) -> bool {
+        method == "POST"
+            && matches!(
+                path,
+                "/api/debug/interrupt" | "/api/debug/reset" | "/events/agent_state"
+            )
+    }
+
+    fn authorize(&self, presented: Option<&str>) -> Result<(), HostReply> {
+        let Some(expected) = self.token.as_deref() else {
+            return Ok(());
+        };
+        match presented {
+            Some(p) if constant_time_eq(p.as_bytes(), expected.as_bytes()) => Ok(()),
+            _ => Err(HostReply::json(401, json!({ "error": "host_token" }))),
+        }
+    }
+
+    /// Serve one host-only route. Call only when [`Self::is_host_route`] is true.
+    pub async fn handle(
+        &self,
+        path: &str,
+        presented_token: Option<&str>,
+        body: &[u8],
+        bus: &EventBus,
+        state: &Arc<Mutex<AppState>>,
+    ) -> HostReply {
+        if let Err(reply) = self.authorize(presented_token) {
+            return reply;
+        }
+        let body: Value = if body.iter().all(u8::is_ascii_whitespace) {
+            Value::Null
+        } else {
+            match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => return HostReply::bad(format!("invalid JSON body: {e}")),
+            }
+        };
+        match path {
+            "/api/debug/interrupt" => self.interrupt(&body, bus),
+            "/api/debug/reset" => self.reset(&body, bus, state).await,
+            "/events/agent_state" => agent_state(&body, bus),
+            _ => HostReply::json(404, json!({ "error": "not_found" })),
+        }
+    }
+
+    fn interrupt(&self, body: &Value, bus: &EventBus) -> HostReply {
+        let reason = match reason_of(body, &["pause", "stop", "reset"]) {
+            Ok(r) => r,
+            Err(reply) => return reply,
+        };
+        match self.gate.interrupt() {
+            Ok(out) => {
+                if out.was_running {
+                    bus.emit_target_interrupted(out.pid, reason, true);
+                }
+                HostReply::json(
+                    200,
+                    json!({ "ok": true, "pid": out.pid, "was_running": out.was_running }),
+                )
+            }
+            Err(e) => HostReply::json(500, json!({ "ok": false, "error": format!("{e:#}") })),
+        }
+    }
+
+    async fn reset(&self, body: &Value, bus: &EventBus, state: &Arc<Mutex<AppState>>) -> HostReply {
+        let reason = match reason_of(body, &["stop", "reset"]) {
+            Ok(r) => r,
+            Err(reply) => return reply,
+        };
+        // A running `continue` holds the AppState lock until the target stops.
+        if let Ok(out) = self.gate.interrupt() {
+            if out.was_running {
+                bus.emit_target_interrupted(out.pid, reason, true);
+            }
+        }
+        let state = Arc::clone(state);
+        let result = tokio::task::spawn_blocking(move || {
+            let mut app = state.blocking_lock();
+            let out = app.session.reset();
+            sync_board_target(&app);
+            out
+        })
+        .await;
+        match result {
+            Ok(Ok(out)) => HostReply::json(
+                200,
+                json!({ "ok": true, "killed": out.get("killed").cloned().unwrap_or(json!([])) }),
+            ),
+            Ok(Err(e)) => HostReply::json(500, json!({ "ok": false, "error": format!("{e:#}") })),
+            Err(e) => HostReply::json(500, json!({ "ok": false, "error": e.to_string() })),
+        }
+    }
+}
+
+fn agent_state(body: &Value, bus: &EventBus) -> HostReply {
+    let Some(run) = body.get("run").filter(|r| r.is_object()) else {
+        return HostReply::bad("run object required");
+    };
+    match body.get("gate") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(gate)) => bus.emit_run_gate(gate),
+        Some(_) => return HostReply::bad("gate must be an object"),
+    }
+    bus.emit_agent_state(run.clone());
+    HostReply {
+        status: 204,
+        body: None,
+    }
+}
+
+fn reason_of<'a>(body: &Value, allowed: &[&'a str]) -> Result<&'a str, HostReply> {
+    let given = body.get("reason").and_then(Value::as_str).unwrap_or("");
+    allowed
+        .iter()
+        .copied()
+        .find(|r| *r == given)
+        .ok_or_else(|| HostReply::bad(format!("reason must be one of {allowed:?}")))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review::test_support::scratch;
+
+    fn routes(token: Option<&str>) -> HostRoutes {
+        HostRoutes::new(
+            Arc::new(InterruptGate::default()),
+            token.map(str::to_string),
+        )
+    }
+
+    fn app() -> Arc<Mutex<AppState>> {
+        let base = scratch("host-routes");
+        Arc::new(Mutex::new(AppState::new(
+            base.join("workspace"),
+            base.join("review"),
+        )))
+    }
+
+    #[tokio::test]
+    async fn token_guard_rejects_missing_or_wrong_token_on_every_route() {
+        let r = routes(Some("s3cret"));
+        assert_eq!(r.guard_label(), "on");
+        let state = app();
+        let bus = state.lock().await.events.clone();
+        let body = br#"{"reason":"stop","run":{"seq":1}}"#;
+        for path in [
+            "/api/debug/interrupt",
+            "/api/debug/reset",
+            "/events/agent_state",
+        ] {
+            for presented in [None, Some("wrong"), Some("s3cre"), Some("")] {
+                let reply = r.handle(path, presented, body, &bus, &state).await;
+                assert_eq!(reply.status, 401, "{path} with {presented:?}");
+                assert_eq!(reply.body, Some(json!({ "error": "host_token" })));
+            }
+        }
+        let ok = r
+            .handle(
+                "/api/debug/interrupt",
+                Some("s3cret"),
+                br#"{"reason":"pause"}"#,
+                &bus,
+                &state,
+            )
+            .await;
+        assert_eq!(ok.status, 200);
+    }
+
+    #[tokio::test]
+    async fn guard_off_allows_calls_and_reports_off() {
+        let r = routes(Some(""));
+        assert_eq!(r.guard_label(), "off");
+        let state = app();
+        let bus = state.lock().await.events.clone();
+        let reply = r
+            .handle(
+                "/api/debug/interrupt",
+                None,
+                br#"{"reason":"stop"}"#,
+                &bus,
+                &state,
+            )
+            .await;
+        assert_eq!(
+            reply.body,
+            Some(json!({ "ok": true, "pid": null, "was_running": false }))
+        );
+    }
+
+    #[tokio::test]
+    async fn bodies_are_validated() {
+        let r = routes(None);
+        let state = app();
+        let bus = state.lock().await.events.clone();
+        for (path, body) in [
+            ("/api/debug/interrupt", &b""[..]),
+            ("/api/debug/interrupt", br#"{"reason":"nap"}"#),
+            ("/api/debug/reset", br#"{"reason":"pause"}"#),
+            ("/events/agent_state", br#"{}"#),
+            ("/events/agent_state", br#"{"run":{},"gate":1}"#),
+            ("/events/agent_state", b"not json"),
+        ] {
+            let reply = r.handle(path, None, body, &bus, &state).await;
+            assert_eq!(
+                reply.status,
+                400,
+                "{path} {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        assert!(!HostRoutes::is_host_route("GET", "/api/debug/reset"));
+        assert!(HostRoutes::is_host_route("POST", "/events/agent_state"));
+    }
+
+    #[tokio::test]
+    async fn reset_without_targets_kills_nothing() {
+        let r = routes(None);
+        let state = app();
+        let bus = state.lock().await.events.clone();
+        let mut rx = bus.subscribe();
+        let reply = r
+            .handle(
+                "/api/debug/reset",
+                None,
+                br#"{"reason":"reset"}"#,
+                &bus,
+                &state,
+            )
+            .await;
+        assert_eq!(reply.body, Some(json!({ "ok": true, "killed": [] })));
+        let types: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|l| {
+                serde_json::from_str::<Value>(&l).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert!(types.contains(&"targets_changed".to_string()), "{types:?}");
+        assert!(!types.contains(&"target_interrupted".to_string()));
+    }
+
+    #[tokio::test]
+    async fn agent_state_relays_in_seq_order_and_caches_latest() {
+        let r = routes(None);
+        let state = app();
+        let bus = state.lock().await.events.clone();
+        let mut rx = bus.subscribe();
+        let post = |seq: u64, epoch: &str, gate: Option<Value>| {
+            let mut body = json!({ "run": { "epoch": epoch, "seq": seq, "state": "running" } });
+            if let Some(g) = gate {
+                body["gate"] = g;
+            }
+            body.to_string().into_bytes()
+        };
+        let gate = json!({ "turn_id": "t-1", "pause_id": 4, "decision": "approved",
+                           "tool": "write_memory", "summary": "0x401000 <- 2a (1 B)" });
+        for (seq, epoch, g) in [
+            (1, "e1", None),
+            (3, "e1", Some(gate.clone())),
+            (2, "e1", None),
+            (3, "e1", None),
+            (1, "e2", None),
+        ] {
+            let reply = r
+                .handle(
+                    "/events/agent_state",
+                    None,
+                    &post(seq, epoch, g),
+                    &bus,
+                    &state,
+                )
+                .await;
+            assert_eq!(
+                reply,
+                HostReply {
+                    status: 204,
+                    body: None
+                }
+            );
+        }
+        let events: Vec<Value> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|l| serde_json::from_str(&l).unwrap())
+            .collect();
+        let seen: Vec<(String, u64)> = events
+            .iter()
+            .filter(|e| e["type"] == "agent_state")
+            .map(|e| {
+                (
+                    e["run"]["epoch"].as_str().unwrap().into(),
+                    e["run"]["seq"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![("e1".into(), 1), ("e1".into(), 3), ("e2".into(), 1)],
+            "stale and duplicate seqs are dropped; a new epoch restarts ordering"
+        );
+        let gates: Vec<&Value> = events.iter().filter(|e| e["type"] == "run_gate").collect();
+        assert_eq!(gates.len(), 1);
+        assert_eq!(gates[0]["decision"], "approved");
+        assert_eq!(gates[0]["pause_id"], 4);
+        assert_eq!(gates[0]["actor"], "human");
+
+        let snap = bus.recent_snapshot();
+        assert_eq!(snap["agent_state"]["epoch"], "e2");
+        assert_eq!(snap["agent_state"]["seq"], 1);
+        let ring = snap["events"].as_array().unwrap();
+        assert!(ring.iter().any(|e| e["type"] == "run_gate"));
+        assert!(
+            !ring.iter().any(|e| e["type"] == "agent_state"),
+            "agent_state must not evict op events from the recent ring"
+        );
+    }
+
+    #[test]
+    fn constant_time_eq_matches_only_identical_bytes() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(constant_time_eq(b"", b""));
+    }
+}

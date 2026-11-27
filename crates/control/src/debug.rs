@@ -18,6 +18,8 @@ use std::io::{IoSlice, IoSliceMut};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapEntry {
@@ -68,9 +70,124 @@ struct TargetSlot {
     pending_rearm: Option<u64>,
 }
 
+/// Human interrupt for a target that is inside `PTRACE_CONT`.
+///
+/// `cont` holds the `AppState` lock while it blocks in `waitpid`, so the surface
+/// must reach the running pid without that lock. This gate has its own tiny mutex,
+/// never held across a wait. `kill(SIGSTOP)` is legal from any thread, unlike
+/// ptrace requests, which only the tracer thread may issue.
+///
+/// An interrupt can race a breakpoint hit: the SIGSTOP is then still queued when
+/// `cont` returns. Such signals are recorded as stale per pid and swallowed the
+/// next time the target is resumed, so a later `continue` or `step` never stops
+/// on a SIGSTOP nobody asked for.
+#[derive(Default)]
+pub struct InterruptGate {
+    inner: Mutex<GateInner>,
+}
+
+#[derive(Default)]
+struct GateInner {
+    running: Option<i32>,
+    pending: u32,
+    stale: HashMap<i32, u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Interrupted {
+    pub pid: Option<i32>,
+    pub was_running: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StopDisposition {
+    Interrupted,
+    Stale,
+    Normal,
+}
+
+impl InterruptGate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// SIGSTOP the pid currently inside `PTRACE_CONT`, if any.
+    pub fn interrupt(&self) -> Result<Interrupted> {
+        let mut g = self.lock();
+        let Some(pid) = g.running else {
+            return Ok(Interrupted {
+                pid: None,
+                was_running: false,
+            });
+        };
+        match nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGSTOP) {
+            Ok(()) => {
+                g.pending += 1;
+                Ok(Interrupted {
+                    pid: Some(pid),
+                    was_running: true,
+                })
+            }
+            Err(Errno::ESRCH) => Ok(Interrupted {
+                pid: Some(pid),
+                was_running: false,
+            }),
+            Err(e) => Err(anyhow!("SIGSTOP {pid}: {e}")),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn running_pid(&self) -> Option<i32> {
+        self.lock().running
+    }
+
+    fn enter(&self, pid: i32) {
+        self.lock().running = Some(pid);
+    }
+
+    fn leave_locked(g: &mut GateInner, pid: i32) {
+        g.running = None;
+        if g.pending > 0 {
+            *g.stale.entry(pid).or_default() += g.pending;
+            g.pending = 0;
+        }
+    }
+
+    fn leave(&self, pid: i32) {
+        Self::leave_locked(&mut self.lock(), pid);
+    }
+
+    fn on_stop(&self, pid: i32, sigstop: bool) -> StopDisposition {
+        let mut g = self.lock();
+        if sigstop && g.pending > 0 {
+            g.pending -= 1;
+            Self::leave_locked(&mut g, pid);
+            return StopDisposition::Interrupted;
+        }
+        if sigstop {
+            if let Some(n) = g.stale.get_mut(&pid).filter(|n| **n > 0) {
+                *n -= 1;
+                return StopDisposition::Stale;
+            }
+        }
+        Self::leave_locked(&mut g, pid);
+        StopDisposition::Normal
+    }
+
+    fn forget(&self, pid: i32) {
+        let mut g = self.lock();
+        g.stale.remove(&pid);
+        if g.running == Some(pid) {
+            g.running = None;
+            g.pending = 0;
+        }
+    }
+}
+
 pub struct DebugSession {
     targets: std::collections::BTreeMap<i32, TargetSlot>,
     active_pid: Option<i32>,
+    gate: Arc<InterruptGate>,
     pub ir: IrGraph,
 }
 
@@ -79,8 +196,13 @@ impl DebugSession {
         Self {
             targets: std::collections::BTreeMap::new(),
             active_pid: None,
+            gate: Arc::new(InterruptGate::default()),
             ir: IrGraph::new(),
         }
+    }
+
+    pub fn interrupt_gate(&self) -> Arc<InterruptGate> {
+        Arc::clone(&self.gate)
     }
 
     fn active_slot(&self) -> Result<&TargetSlot> {
@@ -329,19 +451,19 @@ impl DebugSession {
     /// Kill all live targets and clear the session.
     pub fn reset(&mut self) -> Result<serde_json::Value> {
         let pids: Vec<i32> = self.targets.keys().copied().collect();
-        for pid in pids {
+        for &pid in &pids {
             if let Some(slot) = self.targets.get(&pid) {
                 restore_slot_originals(slot);
             }
             let p = Pid::from_raw(pid);
             let _ = nix::sys::signal::kill(p, Signal::SIGKILL);
-            let _ = waitpid(p, Some(WaitPidFlag::WNOHANG));
+            reap_killed(p);
             let _ = ptrace::detach(p, None);
             self.forget_pid(pid, "reset");
         }
         self.active_pid = None;
         self.ir.clear_session_runtime();
-        Ok(serde_json::json!({ "ok": true }))
+        Ok(serde_json::json!({ "ok": true, "killed": pids }))
     }
 
     pub fn stop(&mut self) -> Result<serde_json::Value> {
@@ -380,8 +502,12 @@ impl DebugSession {
         self.step_past_pending_rearm()?;
         let pid = self.require_live_pid()?;
         self.apply_all_breakpoints().map_err(|e| self.escalate_gone(e))?;
-        ptrace::cont(pid, None).map_err(|e| self.escalate_gone(anyhow!("PTRACE_CONT: {e}")))?;
-        let reason = self.wait_stop_reason()?;
+        self.gate.enter(pid.as_raw());
+        if let Err(e) = ptrace::cont(pid, None) {
+            self.gate.leave(pid.as_raw());
+            return Err(self.escalate_gone(anyhow!("PTRACE_CONT: {e}")));
+        }
+        let reason = self.wait_stop_reason(cont_resume)?;
         Ok(serde_json::json!({ "stop_reason": reason }))
     }
 
@@ -404,7 +530,7 @@ impl DebugSession {
         self.apply_breakpoints_except_rip(pid)
             .map_err(|e| self.escalate_gone(e))?;
         ptrace::step(pid, None).map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
-        let reason = self.wait_stop_reason()?;
+        let reason = self.wait_stop_reason(step_resume)?;
         Ok(serde_json::json!({ "stop_reason": reason }))
     }
 
@@ -732,6 +858,7 @@ impl DebugSession {
             .unwrap_or_default();
         self.ir
             .set_process(pid, &binary, &args, state, "session_clear");
+        self.gate.forget(pid);
         self.targets.remove(&pid);
         if self.active_pid == Some(pid) {
             self.active_pid = self.targets.keys().next().copied();
@@ -768,6 +895,7 @@ impl DebugSession {
                     .insert("exit_code".into(), serde_json::json!(code));
             }
         }
+        self.gate.forget(pid.as_raw());
         self.targets.remove(&pid.as_raw());
         if self.active_pid == Some(pid.as_raw()) {
             self.active_pid = self.targets.keys().next().copied();
@@ -892,7 +1020,7 @@ impl DebugSession {
         };
         write_proc_mem(pid, addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         ptrace::step(pid, None).map_err(|e| self.escalate_gone(anyhow!("step past BP: {e}")))?;
-        let status = wait_for_stop(pid).map_err(|e| self.escalate_gone(e))?;
+        let (status, _) = self.wait_gated(pid, step_resume)?;
         match status {
             WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _) => {
                 self.note_process_gone(pid, &status);
@@ -910,9 +1038,48 @@ impl DebugSession {
         Ok(())
     }
 
-    fn wait_stop_reason(&mut self) -> Result<StopReason> {
+    /// Wait for the next stop, swallowing stale interrupt SIGSTOPs by resuming
+    /// the same way the caller did. `true` means a human interrupt caused it.
+    fn wait_gated(
+        &mut self,
+        pid: Pid,
+        resume: fn(Pid) -> nix::Result<()>,
+    ) -> Result<(WaitStatus, bool)> {
+        let raw = pid.as_raw();
+        loop {
+            let status = match wait_for_stop(pid) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.gate.leave(raw);
+                    return Err(self.escalate_gone(e));
+                }
+            };
+            let sigstop = matches!(status, WaitStatus::Stopped(_, Signal::SIGSTOP));
+            match self.gate.on_stop(raw, sigstop) {
+                StopDisposition::Interrupted => return Ok((status, true)),
+                StopDisposition::Normal => return Ok((status, false)),
+                StopDisposition::Stale => {
+                    if let Err(e) = resume(pid) {
+                        self.gate.leave(raw);
+                        return Err(self.escalate_gone(anyhow!("resume past stale SIGSTOP: {e}")));
+                    }
+                }
+            }
+        }
+    }
+
+    fn wait_stop_reason(&mut self, resume: fn(Pid) -> nix::Result<()>) -> Result<StopReason> {
         let pid = self.require_pid()?;
-        let status = wait_for_stop(pid).map_err(|e| self.escalate_gone(e))?;
+        let (status, interrupted) = self.wait_gated(pid, resume)?;
+        if interrupted {
+            self.sync_ir_process("stopped");
+            return Ok(StopReason {
+                kind: "interrupted".into(),
+                signal: Some("SIGSTOP".into()),
+                exit_code: None,
+                breakpoint_id: None,
+            });
+        }
         match status {
             WaitStatus::Exited(_, code) => {
                 self.note_process_gone(pid, &status);
@@ -1149,6 +1316,26 @@ fn is_esrch_anyhow(err: &anyhow::Error) -> bool {
     s.contains("ESRCH") || s.contains("No such process") || s.contains("os error 3")
 }
 
+fn cont_resume(pid: Pid) -> nix::Result<()> {
+    ptrace::cont(pid, None)
+}
+
+fn step_resume(pid: Pid) -> nix::Result<()> {
+    ptrace::step(pid, None)
+}
+
+/// Reap a SIGKILLed tracee so it does not linger as a zombie in `ps`.
+fn reap_killed(pid: Pid) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
+            Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) | Err(_) => return,
+            Ok(_) if Instant::now() >= deadline => return,
+            Ok(_) => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+}
+
 fn wait_for_stop(pid: Pid) -> Result<WaitStatus> {
     loop {
         let status = waitpid(pid, Some(WaitPidFlag::empty())).context("waitpid")?;
@@ -1375,4 +1562,194 @@ fn set_user_regs(pid: Pid, regs_json: &serde_json::Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Owns a `DebugSession` on one thread: Linux only accepts ptrace requests
+    /// from the tracer thread, while interrupts may come from anywhere.
+    pub(crate) struct Owner {
+        pub pid: i32,
+        pub gate: Arc<InterruptGate>,
+        cmd: mpsc::Sender<&'static str>,
+        reply: mpsc::Receiver<Result<serde_json::Value>>,
+    }
+
+    impl Owner {
+        pub(crate) fn busy_loop() -> Self {
+            let (cmd_tx, cmd_rx) = mpsc::channel::<&'static str>();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut s = DebugSession::new();
+                let args = ["-c".to_string(), "while :; do :; done".to_string()];
+                let pid = s.launch("/bin/sh", &args, &HashMap::new()).expect("launch")["pid"]
+                    .as_i64()
+                    .unwrap() as i32;
+                ready_tx.send((pid, s.interrupt_gate())).unwrap();
+                for cmd in cmd_rx {
+                    let out = match cmd {
+                        "cont" => s.cont(),
+                        "step" => s.step(),
+                        "reset" => s.reset(),
+                        _ => unreachable!(),
+                    };
+                    if reply_tx.send(out).is_err() {
+                        break;
+                    }
+                }
+                let _ = s.reset();
+            });
+            let (pid, gate) = ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("launched");
+            Self {
+                pid,
+                gate,
+                cmd: cmd_tx,
+                reply: reply_rx,
+            }
+        }
+
+        pub(crate) fn send(&self, cmd: &'static str) {
+            self.cmd.send(cmd).unwrap();
+        }
+
+        pub(crate) fn wait(&self, within: Duration) -> serde_json::Value {
+            self.reply
+                .recv_timeout(within)
+                .expect("owner replied in time")
+                .expect("debug op ok")
+        }
+
+        pub(crate) fn still_busy(&self) -> bool {
+            matches!(self.reply.try_recv(), Err(mpsc::TryRecvError::Empty))
+        }
+    }
+
+    pub(crate) fn proc_state(pid: i32) -> Option<char> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?.1.trim_start().chars().next()
+    }
+
+    fn kind(v: &serde_json::Value) -> &str {
+        v["stop_reason"]["kind"].as_str().unwrap_or("")
+    }
+
+    #[test]
+    fn interrupt_stops_runaway_continue_and_resume_has_no_stray_stop() {
+        let o = Owner::busy_loop();
+        o.send("cont");
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(o.still_busy(), "busy loop must not stop on its own");
+        assert_eq!(o.gate.running_pid(), Some(o.pid));
+
+        let t0 = Instant::now();
+        let out = o.gate.interrupt().unwrap();
+        assert_eq!(
+            out,
+            Interrupted {
+                pid: Some(o.pid),
+                was_running: true
+            }
+        );
+        let stopped = o.wait(Duration::from_secs(2));
+        let latency = t0.elapsed();
+        eprintln!("interrupt latency: {latency:?}");
+        assert!(
+            latency < Duration::from_millis(300),
+            "interrupt took {latency:?}"
+        );
+        assert_eq!(kind(&stopped), "interrupted");
+        assert_eq!(stopped["stop_reason"]["signal"], "SIGSTOP");
+        assert_eq!(o.gate.running_pid(), None);
+        assert_eq!(proc_state(o.pid), Some('t'), "tracee held in ptrace stop");
+        assert_eq!(
+            o.gate.interrupt().unwrap(),
+            Interrupted {
+                pid: None,
+                was_running: false
+            },
+            "nothing to interrupt while stopped"
+        );
+
+        o.send("cont");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(o.still_busy(), "resume must not stop on a stray SIGSTOP");
+        assert_eq!(proc_state(o.pid), Some('R'));
+        let t1 = Instant::now();
+        assert!(o.gate.interrupt().unwrap().was_running);
+        assert_eq!(kind(&o.wait(Duration::from_secs(2))), "interrupted");
+        assert!(t1.elapsed() < Duration::from_millis(300));
+
+        o.send("reset");
+        let reset = o.wait(Duration::from_secs(3));
+        assert_eq!(reset["killed"], serde_json::json!([o.pid]));
+        assert!(
+            !Path::new(&format!("/proc/{}", o.pid)).exists(),
+            "reset must kill and reap (no zombie)"
+        );
+    }
+
+    #[test]
+    fn stale_sigstop_from_raced_interrupt_is_swallowed_on_resume() {
+        let o = Owner::busy_loop();
+        // Replay the race: the interrupt lands just after the target stopped on
+        // its own, so its SIGSTOP is still queued when `cont` returns.
+        o.gate.enter(o.pid);
+        assert!(o.gate.interrupt().unwrap().was_running);
+        o.gate.leave(o.pid);
+
+        o.send("cont");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            o.still_busy(),
+            "the stale SIGSTOP must be swallowed, not reported"
+        );
+        assert_eq!(proc_state(o.pid), Some('R'));
+        assert!(o.gate.interrupt().unwrap().was_running);
+        assert_eq!(kind(&o.wait(Duration::from_secs(2))), "interrupted");
+
+        // A stale stop must not be mistaken for a single-step result either.
+        o.gate.enter(o.pid);
+        assert!(o.gate.interrupt().unwrap().was_running);
+        o.gate.leave(o.pid);
+        o.send("step");
+        let stepped = o.wait(Duration::from_secs(2));
+        assert_eq!(stepped["stop_reason"]["signal"], "SIGTRAP");
+        assert_eq!(kind(&stepped), "signal");
+
+        o.send("reset");
+        o.wait(Duration::from_secs(3));
+    }
+
+    #[test]
+    fn gate_bookkeeping_without_a_process() {
+        let g = InterruptGate::default();
+        assert_eq!(
+            g.on_stop(7, true),
+            StopDisposition::Normal,
+            "external SIGSTOP"
+        );
+        {
+            let mut inner = g.lock();
+            inner.running = Some(7);
+            inner.pending = 2;
+        }
+        assert_eq!(g.on_stop(7, true), StopDisposition::Interrupted);
+        assert_eq!(
+            g.lock().stale.get(&7),
+            Some(&1),
+            "double interrupt leaves one stale"
+        );
+        assert_eq!(g.on_stop(7, false), StopDisposition::Normal);
+        assert_eq!(g.on_stop(7, true), StopDisposition::Stale);
+        assert_eq!(g.on_stop(7, true), StopDisposition::Normal);
+        g.lock().stale.insert(7, 3);
+        g.forget(7);
+        assert!(g.lock().stale.is_empty());
+    }
 }

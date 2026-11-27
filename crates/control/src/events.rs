@@ -49,6 +49,9 @@ pub struct EventBus {
     tx: broadcast::Sender<String>,
     recent: ArcRecent,
     target: std::sync::Arc<Mutex<TargetState>>,
+    /// Latest host run state. Kept out of the recent ring: it changes on every
+    /// boundary and would evict the op events that projection evidence reads.
+    agent_state: std::sync::Arc<Mutex<Option<Value>>>,
     next_id: std::sync::Arc<AtomicU64>,
 }
 
@@ -64,6 +67,7 @@ impl EventBus {
                 roster: json!({ "targets": [], "active_pid": null }),
                 ..TargetState::default()
             })),
+            agent_state: std::sync::Arc::new(Mutex::new(None)),
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
         }
     }
@@ -111,8 +115,14 @@ impl EventBus {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let agent_state = self
+            .agent_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         json!({
             "type": "snapshot",
+            "agent_state": agent_state,
             "events": recent.iter().cloned().collect::<Vec<_>>(),
             "target": {
                 "pid": target.pid,
@@ -199,6 +209,45 @@ impl EventBus {
         }));
     }
 
+    /// Cache and broadcast the host run state. A `run` whose `(epoch, seq)` is not
+    /// newer than the cached one is dropped, so late best-effort posts cannot
+    /// roll the UI back. Returns whether it was accepted.
+    pub fn emit_agent_state(&self, run: Value) -> bool {
+        {
+            let mut cached = self.agent_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = cached.as_ref() {
+                if !run_is_newer(prev, &run) {
+                    return false;
+                }
+            }
+            *cached = Some(run.clone());
+        }
+        let line = json!({ "type": "agent_state", "ts_ms": now_ms(), "run": run }).to_string();
+        let _ = self.tx.send(line);
+        true
+    }
+
+    /// Audit record of a human releasing (or Stop discarding) a held agent call.
+    pub fn emit_run_gate(&self, gate: &serde_json::Map<String, Value>) {
+        let mut v = json!({ "type": "run_gate", "ts_ms": now_ms() });
+        let obj = v.as_object_mut().expect("object literal");
+        for key in ["turn_id", "pause_id", "decision", "tool", "summary"] {
+            obj.insert(key.into(), gate.get(key).cloned().unwrap_or(Value::Null));
+        }
+        obj.insert("actor".into(), json!("human"));
+        self.push_and_broadcast(v);
+    }
+
+    pub fn emit_target_interrupted(&self, pid: Option<i32>, reason: &str, was_running: bool) {
+        self.push_and_broadcast(json!({
+            "type": "target_interrupted",
+            "ts_ms": now_ms(),
+            "pid": pid,
+            "reason": reason,
+            "was_running": was_running,
+        }));
+    }
+
     /// Artifact links for project / IR tools.
     pub fn links_for_tool(tool: &str, value: &Value) -> Vec<Value> {
         match tool {
@@ -249,6 +298,12 @@ impl Default for EventBus {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn run_is_newer(prev: &Value, next: &Value) -> bool {
+    let seq = |v: &Value| v.get("seq").and_then(Value::as_u64).unwrap_or(0);
+    let epoch = |v: &Value| v.get("epoch").cloned().unwrap_or(Value::Null);
+    epoch(prev) != epoch(next) || seq(next) > seq(prev)
 }
 
 pub fn now_ms() -> u64 {

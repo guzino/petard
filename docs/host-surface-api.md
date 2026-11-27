@@ -19,7 +19,7 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 
 | Method | Path | Proxies to host | Notes |
 |--------|------|-----------------|-------|
-| GET | `/health` | — | `{ "ok": true }` |
+| GET | `/health` | — | `{ "ok": true, "host_guard": "on|off" }` |
 | GET | `/api/host/status` | `GET /status` | Session snapshot |
 | GET | `/api/host/last_error` | `GET /last_error` | Same snapshot |
 | POST | `/api/host/start` | `POST /start` | Attach / stub turn |
@@ -31,6 +31,9 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | GET/POST | `/api/chat` | `/chat` | Chat history / send |
 | GET | `/events/recent` | — | Live op event bus snapshot (Debugger Console seed when WS is down) |
 | POST | `/events/host_op` | — | Host-local tool op (`workspace_*`, `exec_build`, `run_binary`); `{tool, args_summary, ok, error?, duration_ms?}` |
+| POST | `/events/agent_state` | — | Host-only (token guard): relay the host run state and optional `run_gate` audit record to `/ws` |
+| POST | `/api/debug/interrupt` | — | Host-only (token guard): SIGSTOP a target running under `continue`, without the session lock |
+| POST | `/api/debug/reset` | — | Host-only (token guard): interrupt, then kill and reap every target |
 | GET | `/api/ir` | — | Live IR graph UI view (`type=ir_graph`, node `class`, edge `flow`) |
 | GET | `/api/ir/delta` | — | Incremental IR changes since `since_version` |
 | GET | `/api/review` | — | Projected source/IR review (`ProjectionView`, supports `scope`, `rev`, `base`, `etag` -> `304`) |
@@ -138,9 +141,12 @@ Creates parents as needed; max 256 KiB. Path must stay under `project.workspace_
 {
   "event_count": 0,
   "events": [ { "type": "op_started|op_ended|…", "tool": "…", "op_id": "…" } ],
-  "active_pid": null
+  "active_pid": null,
+  "agent_state": null
 }
 ```
+
+`agent_state` is the latest run object posted to `/events/agent_state` (or `null`). See [Bottom bar run control](#bottom-bar-run-control-surface-7410).
 
 #### `GET /api/ir` (surface only)
 
@@ -417,6 +423,46 @@ Body: `{ "revision": 3, "mode": "patch|branch" }`. Requires an `approved` revisi
 Body: `{ "decision": "approve|reject", "revision": 3, "note": "optional", "hunk_ids": [], "constraint_id": null }`.
 - On `reject`: injects `[Human Review - Rejected rev N]` into the running turn at the next round, or starts a revision turn automatically when idle.
 - On `approve`: injects `"approved rev N; stop editing"` and ends the active turn.
+
+---
+
+## Bottom bar run control (surface `:7410`)
+
+The bottom bar drives the agent turn through host `/run/control` (proxied as `/api/host/run/control`). The host uses the routes below to stop the debuggee and to publish its run state. None of them are MCP tools, and the MCP `tools/list` is pinned by a snapshot test (`crates/control/tests/fixtures/mcp-tools-list.json`).
+
+**Host-only guard.** When `PETARD_HOST_TOKEN` is set, every route in this section requires the header `X-Petard-Host-Token` with the same value (constant-time compare). Otherwise the route returns `401 {"error": "host_token"}`. When it is unset, the routes are open and `GET /health` reports `"host_guard": "off"`. Both compose files pass `PETARD_HOST_TOKEN` through. Invalid bodies return `400 {"ok": false, "error": "bad_request", "detail": "..."}`.
+
+### `POST /api/debug/interrupt`
+
+Body: `{"reason": "pause|stop|reset"}`. Reply: `200 {"ok": true, "pid": 4242, "was_running": true}`, or `{"ok": true, "pid": null, "was_running": false}` when no target is inside `continue`.
+
+- MCP `continue` holds the session lock while it waits for the target, so this route never takes that lock. It sends SIGSTOP to the pid currently inside `PTRACE_CONT`, and the blocked `continue` returns `stop_reason: {"kind": "interrupted", "signal": "SIGSTOP"}`.
+- The next `continue` resumes without a stray stop. If an interrupt races a breakpoint hit, its queued SIGSTOP is swallowed on the next resume rather than reported.
+- Emits `target_interrupted` when `was_running`.
+
+### `POST /api/debug/reset`
+
+Body: `{"reason": "stop|reset"}`. Reply: `200 {"ok": true, "killed": [4242]}`.
+
+Interrupts a running `continue` first (so the session lock frees), then does what MCP `reset` does: restores soft-breakpoint bytes, SIGKILLs every target, and reaps it, so no zombie remains. It then broadcasts `target_changed` and `targets_changed`. MCP `reset` results also gain `killed`.
+
+### `POST /events/agent_state`
+
+Body: `{"run": {...}, "gate": {...}}`, where `gate` is optional. Reply: `204`.
+
+- `run` is the host `status.run` object, and its schema is owned by the host. Control caches the newest `run` and broadcasts it as `agent_state`. A `run` whose `(epoch, seq)` is not newer than the cached one (same `epoch`, `seq` not greater) is dropped, so a late post cannot roll the UI back. A new `epoch` (host restart) always replaces the cache.
+- `agent_state` is not appended to the recent ring, because it changes on every boundary and would evict the op events that `project` evidence reads. Reconnecting clients get it from the `agent_state` field of `GET /events/recent` and the initial `/ws` snapshot.
+- When `gate` is present, control emits `run_gate` (before `agent_state`) and keeps it in the recent ring as the audit trail.
+
+### Run-control WebSocket events
+
+| Event `type` | Payload |
+|--------------|---------|
+| `agent_state` | `{ "type": "agent_state", "ts_ms": 1764256000000, "run": { ...host status.run... } }` |
+| `target_interrupted` | `{ "type": "target_interrupted", "ts_ms": 1764256000000, "pid": 4242, "reason": "pause|stop|reset", "was_running": true }` |
+| `run_gate` | `{ "type": "run_gate", "ts_ms": 1764256000000, "turn_id": "t-...", "pause_id": 17, "decision": "approved|stepped|resumed|fast_forwarded|stopped|discarded", "tool": "write_memory", "summary": "...", "actor": "human" }` |
+
+`run_gate` copies `turn_id`, `pause_id`, `decision`, `tool` and `summary` from the posted `gate` (missing keys become `null`), and always sets `actor` to `"human"`.
 
 ---
 

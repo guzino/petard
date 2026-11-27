@@ -36,6 +36,7 @@ services:
       PETARD_MODEL_NAME: ${PETARD_MODEL_NAME:-}
       PETARD_MODEL_FAST: ${PETARD_MODEL_FAST:-}
       PETARD_MODEL_MAX_ROUNDS: ${PETARD_MODEL_MAX_ROUNDS:-}
+      PETARD_HOST_TOKEN: ${PETARD_HOST_TOKEN:-}
     # Isolation defaults for Phase 0. ptrace requires SYS_PTRACE.
     # I2 git clone needs outbound HTTPS (default bridge NAT).
     cap_drop:
