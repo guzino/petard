@@ -160,6 +160,43 @@ async fn handle_conn(
         .await?;
         return Ok(());
     }
+    if path == "/api/ir" {
+        let params = parse_query(query);
+        let limit = params
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(200)
+            .clamp(1, 2000);
+        let app = state.lock().await;
+        let body = app.session.ir.ui_view(limit).to_string();
+        drop(app);
+        write_http(
+            &mut stream,
+            200,
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await?;
+        return Ok(());
+    }
+    if path == "/api/ir/delta" {
+        let params = parse_query(query);
+        let since = params
+            .get("since_version")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let app = state.lock().await;
+        let body = app.session.ir.delta_since(since).to_string();
+        drop(app);
+        write_http(
+            &mut stream,
+            200,
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await?;
+        return Ok(());
+    }
     // Host-local tools (workspace_*) emit board strips without going through control MCP.
     if path == "/events/host_op" && method_of(&req) == "POST" {
         let body_bytes = body_of(&raw);

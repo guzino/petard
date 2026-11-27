@@ -855,6 +855,79 @@ impl IrGraph {
         serde_json::to_string_pretty(self)
     }
 
+    /// Human UI graph DTO for native IR panel (`GET /api/ir`).
+    /// Arrays + `class`/`flow` for purple(logic)/cyan(memory); soft-capped.
+    pub fn ui_view(&self, limit: usize) -> Value {
+        let limit = limit.max(1);
+        let mut node_ids: Vec<NodeId> = self.nodes.keys().cloned().collect();
+        node_ids.sort();
+        let total_nodes = node_ids.len();
+        let truncated = total_nodes > limit;
+        if truncated {
+            node_ids.truncate(limit);
+        }
+        let id_set: std::collections::BTreeSet<_> = node_ids.iter().cloned().collect();
+
+        let nodes: Vec<Value> = node_ids
+            .iter()
+            .filter_map(|id| self.nodes.get(id))
+            .map(|n| {
+                json!({
+                    "id": n.id,
+                    "kind": n.kind,
+                    "label": n.label,
+                    "class": node_ui_class(n.kind),
+                    "props": n.props,
+                })
+            })
+            .collect();
+
+        let mut edges: Vec<Value> = self
+            .edges
+            .values()
+            .filter(|e| id_set.contains(&e.from) && id_set.contains(&e.to))
+            .map(|e| {
+                let from_class = self
+                    .nodes
+                    .get(&e.from)
+                    .map(|n| node_ui_class(n.kind))
+                    .unwrap_or("logic");
+                let to_class = self
+                    .nodes
+                    .get(&e.to)
+                    .map(|n| node_ui_class(n.kind))
+                    .unwrap_or("logic");
+                json!({
+                    "id": e.id,
+                    "kind": e.kind,
+                    "from": e.from,
+                    "to": e.to,
+                    "flow": edge_ui_flow(e.kind, from_class, to_class),
+                })
+            })
+            .collect();
+        edges.sort_by(|a, b| {
+            let ai = a.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let bi = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            ai.cmp(bi)
+        });
+
+        json!({
+            "type": "ir_graph",
+            "version": self.version,
+            "phase": self.phase,
+            "updated_at_unix_ms": self.updated_at_unix_ms,
+            "active_process_id": self.active_process_id,
+            "sandbox_backend": self.sandbox_backend,
+            "source": "live",
+            "node_count": total_nodes,
+            "edge_count": self.edges.len(),
+            "truncated": truncated,
+            "nodes": nodes,
+            "edges": edges,
+        })
+    }
+
     /// Compact IR subgraph for the live board companion pane.
     pub fn companion_view(&self, tool: Option<&str>, pid: Option<i32>) -> Value {
         let kinds = companion_kinds(tool);
@@ -969,6 +1042,21 @@ impl IrGraph {
     }
 }
 
+fn node_ui_class(kind: NodeKind) -> &'static str {
+    match kind {
+        NodeKind::MemoryRegion => "memory",
+        _ => "logic",
+    }
+}
+
+fn edge_ui_flow(kind: EdgeKind, from_class: &str, to_class: &str) -> &'static str {
+    if matches!(kind, EdgeKind::MapsTo) || from_class == "memory" || to_class == "memory" {
+        "memory"
+    } else {
+        "data"
+    }
+}
+
 fn companion_kinds(tool: Option<&str>) -> Vec<NodeKind> {
     match tool.unwrap_or("") {
         "set_breakpoint" | "remove_breakpoint" | "continue" | "stop" | "step" | "step_over" => {
@@ -1031,4 +1119,71 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_view_classifies_logic_and_memory() {
+        let mut g = IrGraph::new();
+        g.upsert_node(NodeKind::Process, "1", "proc", BTreeMap::new(), Provenance::system("t"));
+        g.upsert_node(
+            NodeKind::MemoryRegion,
+            "0x10-0x20",
+            "mem",
+            BTreeMap::new(),
+            Provenance::system("t"),
+        );
+        let proc_id = IrGraph::stable_id(NodeKind::Process, "1");
+        let mem_id = IrGraph::stable_id(NodeKind::MemoryRegion, "0x10-0x20");
+        g.upsert_edge(
+            EdgeKind::Contains,
+            &proc_id,
+            &mem_id,
+            BTreeMap::new(),
+            Provenance::system("t"),
+        );
+
+        let view = g.ui_view(200);
+        assert_eq!(view["type"], "ir_graph");
+        assert_eq!(view["source"], "live");
+        assert_eq!(view["truncated"], false);
+        assert_eq!(view["node_count"], 2);
+
+        let nodes = view["nodes"].as_array().expect("nodes");
+        let mem = nodes
+            .iter()
+            .find(|n| n["id"] == mem_id)
+            .expect("memory node");
+        assert_eq!(mem["class"], "memory");
+        let proc = nodes
+            .iter()
+            .find(|n| n["id"] == proc_id)
+            .expect("process node");
+        assert_eq!(proc["class"], "logic");
+
+        let edges = view["edges"].as_array().expect("edges");
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0]["flow"], "memory");
+    }
+
+    #[test]
+    fn ui_view_truncates_when_over_limit() {
+        let mut g = IrGraph::new();
+        for i in 0..5 {
+            g.upsert_node(
+                NodeKind::Module,
+                &format!("m{i}"),
+                format!("mod{i}"),
+                BTreeMap::new(),
+                Provenance::system("t"),
+            );
+        }
+        let view = g.ui_view(2);
+        assert_eq!(view["truncated"], true);
+        assert_eq!(view["node_count"], 5);
+        assert_eq!(view["nodes"].as_array().unwrap().len(), 2);
+    }
 }
