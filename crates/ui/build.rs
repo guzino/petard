@@ -13,6 +13,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/petard.ico");
+    emit_build_info();
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -88,6 +89,40 @@ END
             "cargo:warning=Windows resource compiler not found; petard-ui.exe will lack embedded .ico"
         );
     }
+}
+
+/// `PETARD_GIT_SHA` (`unknown` outside a git checkout), `PETARD_BUILD_PROFILE`, `PETARD_TARGET`
+/// for the About page and diagnostics.
+fn emit_build_info() {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let sha = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    // Worktrees keep HEAD outside `.git/`, so ask git where HEAD and its branch ref live.
+    if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={head}");
+    }
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        if let Some(reference) = git(&["rev-parse", "--git-path", &branch]) {
+            println!("cargo:rerun-if-changed={reference}");
+        }
+    }
+    println!("cargo:rustc-env=PETARD_GIT_SHA={sha}");
+    println!(
+        "cargo:rustc-env=PETARD_BUILD_PROFILE={}",
+        env::var("PROFILE").unwrap_or_else(|_| "unknown".into())
+    );
+    println!(
+        "cargo:rustc-env=PETARD_TARGET={}",
+        env::var("TARGET").unwrap_or_else(|_| "unknown".into())
+    );
 }
 
 fn compile_with_rc(rc_path: &Path, res_path: &Path) -> bool {

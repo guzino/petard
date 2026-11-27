@@ -10,9 +10,8 @@ use crate::review::feed::{
     ReviewFeedState,
 };
 use crate::review::layout::{
-    build_ribbon_marks, build_split_rows, build_unified_rows, ChangeUnit, ExpandedGapState,
-    FoldKey, GapSpec, SplitRow, UnifiedRow, VirtualMetrics, CHANGE_RIBBON_WIDTH, CODE_LINE_HEIGHT,
-    SPLIT_LINE_HEIGHT,
+    build_ribbon_marks, build_split_rows, build_unified_rows, ChangeUnit, CodeMetrics,
+    ExpandedGapState, FoldKey, GapSpec, SplitRow, UnifiedRow, VirtualMetrics, CHANGE_RIBBON_WIDTH,
 };
 use crate::review::navigator::draw_change_ribbon;
 use crate::review::ReviewAction;
@@ -24,8 +23,6 @@ use eframe::egui::{
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-const MONO_SIZE: f32 = 12.0;
-const CHAR_WIDTH_EST: f32 = 7.25;
 const UNIFIED_GUTTER_W: f32 = 74.0; // old(32) + new(32) + bar(2) + sign(8)
 const SPLIT_GUTTER_W: f32 = 46.0; // line(34) + bar(2) + sign(10)
 
@@ -71,9 +68,20 @@ pub struct DiffRenderCache {
     pub rows_key: String,
     pub split_h_scroll: f32,
     pub last_viewport_frac: (f32, f32),
+    pub code: CodeMetrics,
 }
 
 impl DiffRenderCache {
+    /// Changing the size drops cached metrics so the next frame re-measures every row.
+    pub fn set_code_font_size(&mut self, size: f32) {
+        let code = CodeMetrics::new(size);
+        if code != self.code {
+            self.code = code;
+            self.rows_key.clear();
+            self.unified_metrics.cache_key.clear();
+        }
+    }
+
     fn ensure_rows(
         &mut self,
         view: &ProjectionViewDto,
@@ -88,7 +96,7 @@ impl DiffRenderCache {
             self.unified_rows = build_unified_rows(&view.files, expanded);
             self.split_rows = build_split_rows(&view.files, expanded);
             self.split_metrics =
-                VirtualMetrics::build_split(&view.files, &self.split_rows, key.clone());
+                VirtualMetrics::build_split(&view.files, &self.split_rows, self.code, key.clone());
             self.unified_metrics.cache_key.clear();
             self.rows_key = key;
         }
@@ -103,7 +111,7 @@ impl DiffRenderCache {
                 &view.files,
                 &self.unified_rows,
                 text_col_w,
-                CHAR_WIDTH_EST,
+                self.code,
                 self.rows_key.clone(),
             );
         }
@@ -112,7 +120,12 @@ impl DiffRenderCache {
 
 /// Builds a `LayoutJob` for a single diff line, slicing UTF-8 byte-range intraline `spans`
 /// safely and expanding tabs *within each slice* so byte offsets remain exact.
-pub fn build_code_layout_job(line: &DiffLineDto, t: &Tokens, wrap_width: f32) -> LayoutJob {
+pub fn build_code_layout_job(
+    line: &DiffLineDto,
+    t: &Tokens,
+    wrap_width: f32,
+    font_size: f32,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     if wrap_width.is_finite() && wrap_width > 0.0 {
         job.wrap.max_width = wrap_width;
@@ -120,7 +133,7 @@ pub fn build_code_layout_job(line: &DiffLineDto, t: &Tokens, wrap_width: f32) ->
         job.wrap.max_width = f32::INFINITY;
     }
 
-    let font = FontId::monospace(MONO_SIZE);
+    let font = FontId::monospace(font_size);
     let fg = match line.kind {
         DiffLineKind::Ctx => t.ink.gamma_multiply(0.82),
         DiffLineKind::Add | DiffLineKind::Del => t.ink,
@@ -314,7 +327,7 @@ fn draw_unified_diff(
                     paint_fold_gap(ui, t, row_rect, gap, *remaining, st, out);
                 }
                 UnifiedRow::CodeLine { line } => {
-                    paint_unified_code_line(ui, t, row_rect, line, text_col_w);
+                    paint_unified_code_line(ui, t, row_rect, line, text_col_w, cache.code);
                 }
             }
         }
@@ -336,7 +349,7 @@ fn draw_split_diff(
     let content_w = ui.available_width().max(240.0);
     let side_w = ((content_w - 1.0) * 0.5).floor();
     let code_col_w = (side_w - SPLIT_GUTTER_W - 8.0).max(40.0);
-    let max_code_w = (cache.split_metrics.max_line_chars as f32 * CHAR_WIDTH_EST) + 24.0;
+    let max_code_w = (cache.split_metrics.max_line_chars as f32 * cache.code.char_width()) + 24.0;
     let max_h_scroll = (max_code_w - code_col_w).max(0.0);
     cache.split_h_scroll = cache.split_h_scroll.clamp(0.0, max_h_scroll);
 
@@ -358,6 +371,8 @@ fn draw_split_diff(
     let total_h = cache.split_metrics.total_height().max(1.0);
     let metrics = &cache.split_metrics;
     let rows = &cache.split_rows;
+    let code = cache.code;
+    let split_h = code.split_line_height();
     let mut h_scroll = cache.split_h_scroll;
     let mut frac = (0.0_f32, 1.0_f32);
 
@@ -423,14 +438,13 @@ fn draw_split_diff(
                     paint_fold_gap(ui, t, row_rect, gap, *remaining, st, out);
                 }
                 SplitRow::Pair { left, right } => {
-                    let left_rect =
-                        Rect::from_min_size(row_rect.min, Vec2::new(side_w, SPLIT_LINE_HEIGHT));
+                    let left_rect = Rect::from_min_size(row_rect.min, Vec2::new(side_w, split_h));
                     let right_rect = Rect::from_min_size(
                         Pos2::new(row_rect.left() + side_w + 1.0, row_rect.top()),
-                        Vec2::new(side_w, SPLIT_LINE_HEIGHT),
+                        Vec2::new(side_w, split_h),
                     );
-                    paint_split_cell(ui, t, left_rect, left.as_ref(), true, h_scroll);
-                    paint_split_cell(ui, t, right_rect, right.as_ref(), false, h_scroll);
+                    paint_split_cell(ui, t, left_rect, left.as_ref(), true, h_scroll, code);
+                    paint_split_cell(ui, t, right_rect, right.as_ref(), false, h_scroll, code);
                 }
             }
         }
@@ -721,6 +735,7 @@ fn paint_unified_code_line(
     rect: Rect,
     line: &DiffLineDto,
     text_col_w: f32,
+    code: CodeMetrics,
 ) {
     let painter = ui.painter();
     match line.kind {
@@ -744,7 +759,7 @@ fn paint_unified_code_line(
     }
 
     let line_font = FontId::monospace(10.5);
-    let num_y = rect.top() + CODE_LINE_HEIGHT * 0.5;
+    let num_y = rect.top() + code.line_height() * 0.5;
     if let Some(old_n) = line.old_line {
         painter.text(
             Pos2::new(rect.left() + 32.0, num_y),
@@ -773,11 +788,11 @@ fn paint_unified_code_line(
         Pos2::new(rect.left() + 72.0, num_y),
         Align2::CENTER_CENTER,
         sign,
-        FontId::monospace(MONO_SIZE),
+        FontId::monospace(code.font_size),
         sign_color,
     );
 
-    let job = build_code_layout_job(line, t, text_col_w);
+    let job = build_code_layout_job(line, t, text_col_w, code.font_size);
     let galley = ui.fonts(|f| f.layout_job(job));
     let code_clip = Rect::from_min_max(
         Pos2::new(rect.left() + UNIFIED_GUTTER_W + 6.0, rect.top()),
@@ -797,6 +812,7 @@ fn paint_split_cell(
     line: Option<&DiffLineDto>,
     is_left: bool,
     h_scroll: f32,
+    code: CodeMetrics,
 ) {
     let painter = ui.painter();
     let Some(line) = line else {
@@ -863,7 +879,7 @@ fn paint_split_cell(
         Pos2::new(rect.left() + 42.0, rect.center().y),
         Align2::CENTER_CENTER,
         sign,
-        FontId::monospace(MONO_SIZE),
+        FontId::monospace(code.font_size),
         sign_color,
     );
 
@@ -871,7 +887,7 @@ fn paint_split_cell(
         Pos2::new(rect.left() + SPLIT_GUTTER_W + 4.0, rect.top()),
         Pos2::new(rect.right() - 2.0, rect.bottom()),
     );
-    let job = build_code_layout_job(line, t, f32::INFINITY);
+    let job = build_code_layout_job(line, t, f32::INFINITY, code.font_size);
     let galley = ui.fonts(|f| f.layout_job(job));
     painter.with_clip_rect(code_clip).galley(
         Pos2::new(code_clip.left() - h_scroll, rect.top() + 2.5),
@@ -1020,7 +1036,7 @@ mod tests {
             text: "    // sum α..ω bounds — inclusive".into(),
             spans: vec![[29, 38]],
         };
-        let job = build_code_layout_job(&line, &t, 400.0);
+        let job = build_code_layout_job(&line, &t, 400.0, 12.0);
         assert_eq!(job.text, "    // sum α..ω bounds — inclusive");
         assert_eq!(job.sections.len(), 2);
         assert_eq!(job.sections[0].format.background, Color32::TRANSPARENT);
@@ -1034,7 +1050,7 @@ mod tests {
             text: "\t$(CC) -O2 src/bugsum.c -o build/bugsum".into(),
             spans: vec![[7, 10], [33, 39]],
         };
-        let mk_job = build_code_layout_job(&mk, &t, 400.0);
+        let mk_job = build_code_layout_job(&mk, &t, 400.0, 12.0);
         assert_eq!(mk_job.text, "    $(CC) -O2 src/bugsum.c -o build/bugsum");
         assert_eq!(mk_job.sections.len(), 4);
         assert_eq!(&mk_job.text[mk_job.sections[1].byte_range.clone()], "-O2");

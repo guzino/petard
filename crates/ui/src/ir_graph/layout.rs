@@ -100,6 +100,9 @@ pub struct LaidGraph {
 pub struct LayoutOptions<'a> {
     pub expanded_groups: &'a HashSet<String>,
     pub show_past_processes: bool,
+    /// When false, `derived` edges (inferred `within` memory links) are neither routed nor
+    /// counted for lane ordering, which also hides their legend entry.
+    pub show_derived_edges: bool,
 }
 
 pub fn card_size(kind: &CardKind, class: &str, display: &DisplayInfo) -> Vec2 {
@@ -211,7 +214,10 @@ pub fn layout_graph(graph: &IrGraphDto, opts: &LayoutOptions<'_>) -> LaidGraph {
     // 3. Deterministic initial order + one left-to-right barycenter sweep for Lane A.
     let mut layout_adj: HashMap<&str, Vec<&str>> = HashMap::new();
     for e in &graph.edges {
-        if hidden_ids.contains(e.from.as_str()) || hidden_ids.contains(e.to.as_str()) {
+        if hidden_ids.contains(e.from.as_str())
+            || hidden_ids.contains(e.to.as_str())
+            || (e.derived && !opts.show_derived_edges)
+        {
             continue;
         }
         // maps_to, patches, covers, within count as child -> parent for layout ordering.
@@ -546,6 +552,9 @@ pub fn layout_graph(graph: &IrGraphDto, opts: &LayoutOptions<'_>) -> LaidGraph {
     let mut seen_collapsed: HashSet<(String, String, String)> = HashSet::new();
 
     for e in &graph.edges {
+        if e.derived && !opts.show_derived_edges {
+            continue;
+        }
         let (Some(src), Some(dst)) = (node_to_card.get(&e.from), node_to_card.get(&e.to)) else {
             continue;
         };
@@ -1352,6 +1361,7 @@ mod tests {
             &LayoutOptions {
                 expanded_groups: &expanded,
                 show_past_processes: false,
+                show_derived_edges: true,
             },
         );
         let bounds = graph_bounds(&laid).expect("non-empty bounds");
@@ -1376,6 +1386,7 @@ mod tests {
             &LayoutOptions {
                 expanded_groups: &expanded,
                 show_past_processes: false,
+                show_derived_edges: true,
             },
         );
         let mut by_row_y: BTreeMap<i32, usize> = BTreeMap::new();
@@ -1402,6 +1413,7 @@ mod tests {
             &LayoutOptions {
                 expanded_groups: &expanded,
                 show_past_processes: false,
+                show_derived_edges: true,
             },
         );
         assert_eq!(laid.focus_card_id.as_deref(), Some("process:40"));
@@ -1414,6 +1426,7 @@ mod tests {
             &LayoutOptions {
                 expanded_groups: &expanded,
                 show_past_processes: true,
+                show_derived_edges: true,
             },
         );
         assert_eq!(laid_with_past.hidden_past_processes, 2);
@@ -1451,6 +1464,7 @@ mod tests {
             &LayoutOptions {
                 expanded_groups: &empty,
                 show_past_processes: false,
+                show_derived_edges: true,
             },
         );
         assert_no_route_crosses_non_endpoint_card(&collapsed);
@@ -1460,6 +1474,7 @@ mod tests {
             &LayoutOptions {
                 expanded_groups: &empty,
                 show_past_processes: true,
+                show_derived_edges: true,
             },
         );
         assert_no_route_crosses_non_endpoint_card(&with_past);
@@ -1472,10 +1487,23 @@ mod tests {
             &LayoutOptions {
                 expanded_groups: &expanded_set,
                 show_past_processes: false,
+                show_derived_edges: true,
             },
         );
         assert_eq!(expanded.group_frames.len(), 2);
         assert_no_route_crosses_non_endpoint_card(&expanded);
+
+        let without_derived = layout_graph(
+            &graph,
+            &LayoutOptions {
+                expanded_groups: &empty,
+                show_past_processes: false,
+                show_derived_edges: false,
+            },
+        );
+        assert!(collapsed.routes.iter().any(|r| r.derived));
+        assert!(without_derived.routes.iter().all(|r| !r.derived));
+        assert_eq!(without_derived.cards.len(), collapsed.cards.len());
     }
 
     #[test]
@@ -1487,6 +1515,7 @@ mod tests {
             &LayoutOptions {
                 expanded_groups: &expanded,
                 show_past_processes: false,
+                show_derived_edges: true,
             },
         );
 

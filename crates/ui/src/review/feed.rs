@@ -13,15 +13,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const REVIEW_URL: &str = "http://127.0.0.1:7410/api/review";
-const REVIEW_CONTEXT_URL: &str = "http://127.0.0.1:7410/api/review/context";
-const REVIEW_PATCH_URL: &str = "http://127.0.0.1:7410/api/review/patch";
-const REVIEW_APPROVE_URL: &str = "http://127.0.0.1:7410/api/review/approve";
-const REVIEW_REJECT_URL: &str = "http://127.0.0.1:7410/api/review/reject";
-const REVIEW_EXPORT_URL: &str = "http://127.0.0.1:7410/api/review/export";
-const CONSTRAINTS_URL: &str = "http://127.0.0.1:7410/api/constraints";
-const SNAPSHOTS_URL: &str = "http://127.0.0.1:7410/api/snapshots";
-const SURFACE_BASE_URL: &str = "http://127.0.0.1:7410";
+use crate::endpoints::surface;
+
+const REVIEW_PATH: &str = "/api/review";
+const REVIEW_CONTEXT_PATH: &str = "/api/review/context";
+const REVIEW_PATCH_PATH: &str = "/api/review/patch";
+const REVIEW_APPROVE_PATH: &str = "/api/review/approve";
+const REVIEW_REJECT_PATH: &str = "/api/review/reject";
+const REVIEW_EXPORT_PATH: &str = "/api/review/export";
+const CONSTRAINTS_PATH: &str = "/api/constraints";
+const SNAPSHOTS_PATH: &str = "/api/snapshots";
 const POLL_FALLBACK_MS: u64 = 2000;
 const POLL_WAKE_MS: u64 = 150;
 
@@ -354,7 +355,7 @@ impl ReviewQuery {
             DiffScope::Delta => "delta",
             DiffScope::SinceRev => "since_rev",
         };
-        let mut url = format!("{REVIEW_URL}?scope={scope_str}");
+        let mut url = format!("{}?scope={scope_str}", surface(REVIEW_PATH));
         if let Some(rev) = self.rev {
             url.push_str(&format!("&rev={rev}"));
         }
@@ -529,7 +530,8 @@ pub fn fetch_context_lines_async(
         .name("petard-review-ctx".into())
         .spawn(move || {
             let url = format!(
-                "{REVIEW_CONTEXT_URL}?path={}&start={start}&end={end}&rev={rev}",
+                "{}?path={}&start={start}&end={end}&rev={rev}",
+                surface(REVIEW_CONTEXT_PATH),
                 percent_encode(&path)
             );
             let res = match ureq::get(&url).timeout(Duration::from_millis(1200)).call() {
@@ -560,9 +562,9 @@ pub fn fetch_raw_ir_patch_async(href: String, slot: Arc<Mutex<ReviewFeedState>>)
             let url = if href.starts_with("http://") || href.starts_with("https://") {
                 href
             } else if href.starts_with('/') {
-                format!("{SURFACE_BASE_URL}{href}")
+                surface(&href)
             } else {
-                format!("{SURFACE_BASE_URL}/{href}")
+                surface(&format!("/{href}"))
             };
             let res = match ureq::get(&url).timeout(Duration::from_millis(1200)).call() {
                 Ok(resp) => resp
@@ -637,7 +639,7 @@ pub fn post_approve_async(
                 "tree_hash": tree_hash,
                 "note": note,
             });
-            let outcome = match ureq::post(REVIEW_APPROVE_URL)
+            let outcome = match ureq::post(&surface(REVIEW_APPROVE_PATH))
                 .timeout(Duration::from_millis(2500))
                 .send_json(body)
             {
@@ -687,7 +689,7 @@ pub fn post_reject_async(
                 "hunk_ids": hunk_ids,
                 "constraint": constraint_val,
             });
-            let outcome = match ureq::post(REVIEW_REJECT_URL)
+            let outcome = match ureq::post(&surface(REVIEW_REJECT_PATH))
                 .timeout(Duration::from_millis(2500))
                 .send_json(body)
             {
@@ -717,7 +719,7 @@ pub fn post_add_constraint_async(
                 "kind": kind,
                 "text": text,
             });
-            let outcome = match ureq::post(CONSTRAINTS_URL)
+            let outcome = match ureq::post(&surface(CONSTRAINTS_PATH))
                 .timeout(Duration::from_millis(2000))
                 .send_json(body)
             {
@@ -742,7 +744,7 @@ pub fn delete_constraint_async(
     std::thread::Builder::new()
         .name("petard-review-constraint-del".into())
         .spawn(move || {
-            let url = format!("{CONSTRAINTS_URL}/{}", percent_encode(&id));
+            let url = format!("{}/{}", surface(CONSTRAINTS_PATH), percent_encode(&id));
             let outcome = match ureq::delete(&url)
                 .timeout(Duration::from_millis(2000))
                 .call()
@@ -767,7 +769,7 @@ pub fn post_create_snapshot_async(
         .name("petard-review-snap-add".into())
         .spawn(move || {
             let body = serde_json::json!({ "note": note });
-            let outcome = match ureq::post(SNAPSHOTS_URL)
+            let outcome = match ureq::post(&surface(SNAPSHOTS_PATH))
                 .timeout(Duration::from_millis(3000))
                 .send_json(body)
             {
@@ -792,7 +794,11 @@ pub fn post_restore_snapshot_async(
     std::thread::Builder::new()
         .name("petard-review-snap-restore".into())
         .spawn(move || {
-            let url = format!("{SNAPSHOTS_URL}/{}/restore", percent_encode(&id));
+            let url = format!(
+                "{}/{}/restore",
+                surface(SNAPSHOTS_PATH),
+                percent_encode(&id)
+            );
             let outcome = match ureq::post(&url).timeout(Duration::from_millis(4000)).call() {
                 Ok(_) => ReviewMutationOutcome::ToastOk(format!("Restored snapshot {id}")),
                 Err(ureq::Error::Status(409, _)) => ReviewMutationOutcome::ToastErr(
@@ -823,7 +829,10 @@ pub fn fetch_patch_async(
                 DiffScope::Delta => "delta",
                 DiffScope::SinceRev => "cumulative",
             };
-            let url = format!("{REVIEW_PATCH_URL}?scope={scope_str}&rev={revision}");
+            let url = format!(
+                "{}?scope={scope_str}&rev={revision}",
+                surface(REVIEW_PATCH_PATH)
+            );
             let outcome = match ureq::get(&url).timeout(Duration::from_millis(2500)).call() {
                 Ok(resp) => match resp.into_string() {
                     Ok(patch) => ReviewMutationOutcome::PatchReady { revision, patch },
@@ -855,7 +864,7 @@ pub fn post_export_async(
                 "revision": revision,
                 "mode": mode_owned,
             });
-            let outcome = match ureq::post(REVIEW_EXPORT_URL)
+            let outcome = match ureq::post(&surface(REVIEW_EXPORT_PATH))
                 .timeout(Duration::from_millis(4000))
                 .send_json(body)
             {
