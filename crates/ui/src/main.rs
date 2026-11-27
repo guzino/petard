@@ -487,7 +487,26 @@ fn draw_title_bar(
     let bar_rect = ui.max_rect();
     // Exclude window controls (3 x 46) + Settings gear button + spacing from titlebar drag rect.
     const CTRL_W: f32 = 46.0 * 3.0 + 44.0;
-    let mut drag_left = bar_rect.left();
+
+    // Register titlebar drag / double-click maximize FIRST so interactive titlebar buttons
+    // rendered afterward win pointer hit-testing over the background drag sensor.
+    let drag_rect = egui::Rect::from_min_max(
+        bar_rect.left_top(),
+        egui::pos2(bar_rect.right() - CTRL_W, bar_rect.bottom()),
+    );
+    let drag = ui.interact(
+        drag_rect,
+        ui.id().with("title_drag"),
+        Sense::click_and_drag(),
+    );
+    if drag.double_clicked() {
+        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    } else if drag.drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -498,7 +517,6 @@ fn draw_title_bar(
         );
 
         let toggle_resp = titlebar_sidebar_toggle_btn(ui, t, !collapsed);
-        drag_left = toggle_resp.rect.right() + 4.0;
         if toggle_resp.clicked() {
             *nav_collapsed = Some(!collapsed);
         }
@@ -582,25 +600,6 @@ fn draw_title_bar(
             ui.label(ping);
         });
     });
-
-    // Drag / double-click maximize on the header, excluding interactive left/right controls.
-    let drag_rect = egui::Rect::from_min_max(
-        egui::pos2(drag_left, bar_rect.top()),
-        egui::pos2(bar_rect.right() - CTRL_W, bar_rect.bottom()),
-    );
-    let drag = ui.interact(
-        drag_rect,
-        ui.id().with("title_drag"),
-        Sense::click_and_drag(),
-    );
-    if drag.double_clicked() {
-        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-    } else if drag.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::StartDrag);
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -720,7 +719,7 @@ fn titlebar_sidebar_toggle_btn(ui: &mut Ui, t: &Tokens, expanded: bool) -> egui:
             );
         }
         let color = if hovered { t.ink } else { NAV_ITEM_IDLE_INK };
-        icons::paint_sidebar_toggle(ui.painter(), rect.center(), expanded, color);
+        icons::panel_toggle(ui.painter(), rect.center(), true, expanded, color);
     }
     let tip = if expanded {
         "Collapse sidebar (Ctrl+B)"
