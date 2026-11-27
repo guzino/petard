@@ -1256,6 +1256,7 @@ fn draw_layout_page(
             ui.horizontal_wrapped(|ui| {
                 for (val, lbl) in [
                     (StartPage::IrGraph, "IR Graph"),
+                    (StartPage::Memory, "Memory"),
                     (StartPage::Agents, "Agents"),
                     (StartPage::Console, "Console"),
                 ] {

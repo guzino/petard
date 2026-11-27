@@ -288,7 +288,16 @@ pub fn draw_accountability_strip(
                     }
 
                     for op in &view.provenance.evidence_ops {
+                        let is_mem_op = crate::memory::feed::is_memory_evidence_tool(&op.tool);
                         let label = format!("{} {}", op.op_id, op.tool);
+                        let hover = if is_mem_op {
+                            format!(
+                                "{}\nClick to inspect in Memory (right-click: Show in Console)",
+                                op.summary
+                            )
+                        } else {
+                            format!("{}\nClick to jump to op in Console", op.summary)
+                        };
                         let resp = ui
                             .add(
                                 egui::Button::new(
@@ -299,17 +308,33 @@ pub fn draw_accountability_strip(
                                 .corner_radius(CornerRadius::same(4))
                                 .min_size(Vec2::new(24.0, 19.0)),
                             )
-                            .on_hover_text(format!(
-                                "{}\nClick to jump to op in Console",
-                                op.summary
-                            ));
+                            .on_hover_text(hover);
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
                         if resp.clicked() {
-                            actions.push(ReviewAction::JumpToConsoleOp {
-                                op_id: op.op_id.clone(),
-                                tool: op.tool.clone(),
+                            if is_mem_op {
+                                actions.push(ReviewAction::JumpToMemoryOp {
+                                    op_id: op.op_id.clone(),
+                                    tool: op.tool.clone(),
+                                    summary: op.summary.clone(),
+                                });
+                            } else {
+                                actions.push(ReviewAction::JumpToConsoleOp {
+                                    op_id: op.op_id.clone(),
+                                    tool: op.tool.clone(),
+                                });
+                            }
+                        }
+                        if is_mem_op {
+                            resp.context_menu(|ui| {
+                                if ui.button("Show in Console").clicked() {
+                                    actions.push(ReviewAction::JumpToConsoleOp {
+                                        op_id: op.op_id.clone(),
+                                        tool: op.tool.clone(),
+                                    });
+                                    ui.close_menu();
+                                }
                             });
                         }
                     }
@@ -603,5 +628,14 @@ mod tests {
         assert!(!snapshot_restore_allowed(true, true));
         assert!(!snapshot_restore_allowed(false, false));
         assert!(snapshot_restore_allowed(true, false));
+    }
+
+    #[test]
+    fn memory_evidence_ops_route_to_memory_while_non_memory_ops_stay_on_console() {
+        use crate::memory::feed::is_memory_evidence_tool;
+        assert!(is_memory_evidence_tool("read_memory"));
+        assert!(is_memory_evidence_tool("write_memory"));
+        assert!(!is_memory_evidence_tool("run_tests"));
+        assert!(!is_memory_evidence_tool("apply_patch"));
     }
 }
