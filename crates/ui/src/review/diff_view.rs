@@ -945,23 +945,22 @@ pub fn draw_ir_diff_tab(
     );
     ui.add_space(10.0);
 
-    let arrow = if *raw_open { "v" } else { ">" };
     let href = if summary.raw_patch_href.is_empty() {
         "/review/DIFF.ir.patch"
     } else {
         summary.raw_patch_href.as_str()
     };
-    if ui
-        .add(
-            egui::Button::new(
-                RichText::new(format!("{arrow} Raw DIFF.ir.patch ({href})"))
-                    .monospace()
-                    .size(11.5)
-                    .color(t.ink),
-            )
-            .frame(false),
-        )
-        .clicked()
+    if crate::icons::disclosure_button(
+        ui,
+        *raw_open,
+        RichText::new(format!("Raw DIFF.ir.patch ({href})"))
+            .monospace()
+            .size(11.5)
+            .color(t.ink),
+        t.muted,
+        t.ink,
+    )
+    .clicked()
     {
         *raw_open = !*raw_open;
         if *raw_open {

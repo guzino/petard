@@ -4,7 +4,10 @@
 //! Crisp geometric vector icons (egui Painter) for sidebar navigation and titlebar chrome,
 //! plus Material Symbols helpers used in Review and Console headers.
 
-use eframe::egui::{Color32, CornerRadius, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
+use eframe::egui::{
+    Color32, CornerRadius, CursorIcon, Painter, Pos2, Rect, Response, RichText, Sense, Shape,
+    Stroke, StrokeKind, Ui, Vec2, WidgetText,
+};
 use egui_material_icons::icons::{
     ICON_CHECK, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_GPP_BAD, ICON_GPP_MAYBE,
     ICON_INFO, ICON_KEYBOARD, ICON_LAN, ICON_OPEN_IN_FULL, ICON_PALETTE, ICON_SHIELD,
@@ -47,6 +50,143 @@ pub fn status_dot(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter().circle_filled(rect.center(), 3.5, color);
+    }
+}
+
+/// Direction for crisp geometric vector chevrons (`paint_chevron`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChevronDir {
+    Right,
+    Down,
+    Left,
+    #[allow(dead_code)]
+    Up,
+}
+
+/// Paints a crisp 3-point geometric vector chevron centered at `center`.
+pub fn paint_chevron(p: &Painter, center: Pos2, dir: ChevronDir, size: f32, color: Color32) {
+    let half_w = size * 0.27;
+    let half_h = size * 0.44;
+    let stroke = Stroke::new((size * 0.20).clamp(1.3, 1.75), color);
+    let pts = match dir {
+        ChevronDir::Right => vec![
+            center + Vec2::new(-half_w, -half_h),
+            center + Vec2::new(half_w, 0.0),
+            center + Vec2::new(-half_w, half_h),
+        ],
+        ChevronDir::Left => vec![
+            center + Vec2::new(half_w, -half_h),
+            center + Vec2::new(-half_w, 0.0),
+            center + Vec2::new(half_w, half_h),
+        ],
+        ChevronDir::Down => vec![
+            center + Vec2::new(-half_h, -half_w),
+            center + Vec2::new(0.0, half_w),
+            center + Vec2::new(half_h, -half_w),
+        ],
+        ChevronDir::Up => vec![
+            center + Vec2::new(-half_h, half_w),
+            center + Vec2::new(0.0, -half_w),
+            center + Vec2::new(half_h, half_w),
+        ],
+    };
+    p.add(Shape::line(pts, stroke));
+}
+
+/// Frameless disclosure toggle with a leading vector chevron and label in one hitbox.
+pub fn disclosure_button(
+    ui: &mut Ui,
+    open: bool,
+    label: impl Into<RichText>,
+    icon_color: Color32,
+    hover_color: Color32,
+) -> Response {
+    let widget_text: WidgetText = label.into().into();
+    let max_w = (ui.available_width() - 16.0).max(24.0);
+    let galley = widget_text.into_galley(
+        ui,
+        Some(eframe::egui::TextWrapMode::Extend),
+        max_w,
+        eframe::egui::TextStyle::Button,
+    );
+    let icon_slot = 13.0;
+    let size = Vec2::new(
+        (icon_slot + galley.size().x + 4.0).min(ui.available_width().max(icon_slot + 4.0)),
+        galley.size().y.max(18.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let dir = if open {
+            ChevronDir::Down
+        } else {
+            ChevronDir::Right
+        };
+        let fg = if hovered { hover_color } else { icon_color };
+        paint_chevron(
+            ui.painter(),
+            Pos2::new(rect.left() + 5.5, rect.center().y),
+            dir,
+            7.0,
+            fg,
+        );
+        let text_pos = Pos2::new(
+            rect.left() + icon_slot,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter()
+            .with_clip_rect(rect)
+            .galley(text_pos, galley, fg);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Framed square/compact icon button painting a centered vector chevron (e.g. Back/Forward).
+#[allow(clippy::too_many_arguments)]
+pub fn chevron_icon_button(
+    ui: &mut Ui,
+    dir: ChevronDir,
+    enabled: bool,
+    min_size: Vec2,
+    fill: Color32,
+    stroke_color: Color32,
+    icon_color: Color32,
+    disabled_color: Color32,
+) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(min_size, sense);
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && resp.hovered();
+        let bg = if hovered {
+            fill.gamma_multiply(1.18)
+        } else {
+            fill
+        };
+        let border = if !enabled {
+            stroke_color.gamma_multiply(0.55)
+        } else if hovered {
+            icon_color.gamma_multiply(0.45)
+        } else {
+            stroke_color
+        };
+        let fg = if enabled { icon_color } else { disabled_color };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(4),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        paint_chevron(ui.painter(), rect.center(), dir, 7.5, fg);
+    }
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
     }
 }
 
@@ -162,10 +302,7 @@ pub fn paint_nav_icon(p: &Painter, c: Pos2, id: NavId, color: Color32) {
                 ],
                 stroke,
             ));
-            p.line_segment(
-                [c + Vec2::new(0.6, 2.8), c + Vec2::new(5.4, 2.8)],
-                stroke,
-            );
+            p.line_segment([c + Vec2::new(0.6, 2.8), c + Vec2::new(5.4, 2.8)], stroke);
         }
     }
 }
@@ -356,5 +493,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn paint_chevron_draws_three_point_strokes_in_all_directions() {
+        use eframe::egui::{CentralPanel, Context, RawInput};
+        let ctx = Context::default();
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(64.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run(raw, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let p = ui.painter();
+                for (i, dir) in [
+                    ChevronDir::Right,
+                    ChevronDir::Down,
+                    ChevronDir::Left,
+                    ChevronDir::Up,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    paint_chevron(
+                        p,
+                        Pos2::new(16.0 + i as f32 * 10.0, 20.0),
+                        dir,
+                        7.0,
+                        Color32::WHITE,
+                    );
+                }
+            });
+        });
+        let strokes: Vec<_> = out
+            .shapes
+            .drain(..)
+            .filter_map(|cs| match cs.shape {
+                Shape::Path(path) if !path.closed && path.points.len() == 3 => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(strokes.len(), 4, "expected 4 three-point chevron paths");
+        // Right points right (middle x > endpoints x), Down points down (middle y > endpoints y),
+        // Left points left (middle x < endpoints x), Up points up (middle y < endpoints y).
+        assert!(strokes[0].points[1].x > strokes[0].points[0].x);
+        assert!(strokes[1].points[1].y > strokes[1].points[0].y);
+        assert!(strokes[2].points[1].x < strokes[2].points[0].x);
+        assert!(strokes[3].points[1].y < strokes[3].points[0].y);
     }
 }

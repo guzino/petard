@@ -91,7 +91,6 @@ fn section_header(
     col_rect: Rect,
     report: &mut MemoryLayoutReport,
 ) {
-    let arrow = if *open { "v" } else { ">" };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click());
     report.record("rail", col_rect, rect);
     let hovered = resp.hovered();
@@ -100,12 +99,25 @@ fn section_header(
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(4), t.bg_elevated);
         }
+        let fg = if hovered { t.ink } else { t.muted };
+        let dir = if *open {
+            crate::icons::ChevronDir::Down
+        } else {
+            crate::icons::ChevronDir::Right
+        };
+        crate::icons::paint_chevron(
+            ui.painter(),
+            Pos2::new(rect.left() + 6.5, rect.center().y),
+            dir,
+            6.8,
+            fg,
+        );
         ui.painter().text(
-            Pos2::new(rect.left() + 2.0, rect.center().y),
+            Pos2::new(rect.left() + 15.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            format!("{arrow} {title}"),
+            title,
             egui::FontId::proportional(11.0),
-            if hovered { t.ink } else { t.muted },
+            fg,
         );
         ui.painter().text(
             Pos2::new(rect.right() - 4.0, rect.center().y),
@@ -153,11 +165,11 @@ fn draw_regions_section(
             } else {
                 t.cyan
             };
-            let btn = egui::Button::new(
-                RichText::new(label)
-                    .size(10.0)
-                    .color(if active { accent } else { t.muted }),
-            )
+            let btn = egui::Button::new(RichText::new(label).size(10.0).color(if active {
+                accent
+            } else {
+                t.muted
+            }))
             .fill(if active {
                 accent.gamma_multiply(0.14)
             } else {
@@ -236,11 +248,8 @@ fn draw_regions_section(
             ui.allocate_exact_size(Vec2::new(strip_w, est_h), Sense::hover());
         report.record_graphic("rail", col_rect, strip_rect);
         if ui.is_rect_visible(strip_rect) {
-            ui.painter().rect_filled(
-                strip_rect,
-                CornerRadius::same(2),
-                t.bg_deep,
-            );
+            ui.painter()
+                .rect_filled(strip_rect, CornerRadius::same(2), t.bg_deep);
             let owned_groups: Vec<_> = filtered_groups.iter().map(|g| (*g).clone()).collect();
             for bar in log_scaled_strip_bars(&owned_groups, strip_rect.height()) {
                 let seg = Rect::from_min_max(
@@ -261,108 +270,126 @@ fn draw_regions_section(
                 ui.painter().rect_filled(seg, CornerRadius::same(1), fill);
             }
         }
-        strip_resp.on_hover_text("Log-scaled address space overview (cyan=read, amber=write, purple=bp, red=rwx)");
+        strip_resp.on_hover_text(
+            "Log-scaled address space overview (cyan=read, amber=write, purple=bp, red=rwx)",
+        );
 
         // Group list (explicit vertical column!)
-        ui.allocate_ui_with_layout(
-            Vec2::new(list_w, 0.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(list_w);
-                    ui.set_max_width(list_w);
-                    ui.spacing_mut().item_spacing.y = 2.0;
+        ui.allocate_ui_with_layout(Vec2::new(list_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(list_w);
+                ui.set_max_width(list_w);
+                ui.spacing_mut().item_spacing.y = 2.0;
 
-                    for group in &filtered_groups {
-                        let expanded = state.expanded_groups.contains(&group.key);
-                        let arrow = if expanded { "v" } else { ">" };
-                        let (row_rect, row_resp) =
-                            ui.allocate_exact_size(Vec2::new(list_w, 22.0), Sense::click());
-                        report.record("rail", col_rect, row_rect);
-                        let hovered = row_resp.hovered();
-                        if ui.is_rect_visible(row_rect) {
-                            if hovered {
-                                ui.painter().rect_filled(
-                                    row_rect,
-                                    CornerRadius::same(4),
-                                    t.bg_elevated,
-                                );
-                            }
-                            // Reserve badge width on right first (never wrap mid-word).
-                            let size_txt = format_bytes(group.total_size);
-                            let mut right_x = row_rect.right() - 4.0;
-                            let size_galley = ui.painter().layout_no_wrap(
-                                size_txt,
-                                egui::FontId::monospace(10.0),
-                                t.muted,
-                            );
-                            let size_w = size_galley.size().x;
-                            ui.painter().galley(
-                                Pos2::new(right_x - size_w, row_rect.center().y - size_galley.size().y * 0.5),
-                                size_galley,
-                                t.muted,
-                            );
-                            right_x -= size_w + 4.0;
-
-                            if group.rwx {
-                                right_x = paint_mini_tag(ui, row_rect.center().y, right_x, "rwx", t.danger);
-                            } else if group.write_count > 0 {
-                                right_x = paint_mini_tag(ui, row_rect.center().y, right_x, "W", t.amber);
-                            } else if group.read_count > 0 {
-                                right_x = paint_mini_tag(ui, row_rect.center().y, right_x, "R", t.cyan);
-                            } else if group.bp_count > 0 {
-                                right_x = paint_mini_tag(ui, row_rect.center().y, right_x, "bp", t.purple);
-                            }
-
-                            let band = Rect::from_min_max(
-                                Pos2::new(row_rect.left() + 4.0, row_rect.top()),
-                                Pos2::new(right_x.max(row_rect.left() + 28.0), row_rect.bottom()),
-                            );
-                            paint_single_line(
-                                ui,
-                                report,
-                                "group",
-                                band,
-                                &format!("{arrow} {}", group.key),
-                                egui::FontId::proportional(11.5),
-                                if group.rwx { t.danger } else { t.ink },
+                for group in &filtered_groups {
+                    let expanded = state.expanded_groups.contains(&group.key);
+                    let (row_rect, row_resp) =
+                        ui.allocate_exact_size(Vec2::new(list_w, 22.0), Sense::click());
+                    report.record("rail", col_rect, row_rect);
+                    let hovered = row_resp.hovered();
+                    if ui.is_rect_visible(row_rect) {
+                        if hovered {
+                            ui.painter().rect_filled(
+                                row_rect,
+                                CornerRadius::same(4),
+                                t.bg_elevated,
                             );
                         }
-                        let row_resp = row_resp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(format!(
-                                "{} ({} segment(s), {})",
-                                group.key,
-                                group.regions.len(),
-                                format_bytes(group.total_size)
-                            ));
-                        if row_resp.clicked() {
-                            if expanded {
-                                state.expanded_groups.remove(&group.key);
-                            } else {
-                                state.expanded_groups.insert(group.key.clone());
-                            }
-                            if let Some(first) = group.regions.first() {
-                                state.select_region(first);
-                            }
+                        // Reserve badge width on right first (never wrap mid-word).
+                        let size_txt = format_bytes(group.total_size);
+                        let mut right_x = row_rect.right() - 4.0;
+                        let size_galley = ui.painter().layout_no_wrap(
+                            size_txt,
+                            egui::FontId::monospace(10.0),
+                            t.muted,
+                        );
+                        let size_w = size_galley.size().x;
+                        ui.painter().galley(
+                            Pos2::new(
+                                right_x - size_w,
+                                row_rect.center().y - size_galley.size().y * 0.5,
+                            ),
+                            size_galley,
+                            t.muted,
+                        );
+                        right_x -= size_w + 4.0;
+
+                        if group.rwx {
+                            right_x =
+                                paint_mini_tag(ui, row_rect.center().y, right_x, "rwx", t.danger);
+                        } else if group.write_count > 0 {
+                            right_x =
+                                paint_mini_tag(ui, row_rect.center().y, right_x, "W", t.amber);
+                        } else if group.read_count > 0 {
+                            right_x = paint_mini_tag(ui, row_rect.center().y, right_x, "R", t.cyan);
+                        } else if group.bp_count > 0 {
+                            right_x =
+                                paint_mini_tag(ui, row_rect.center().y, right_x, "bp", t.purple);
                         }
 
+                        let chevron_color = if group.rwx {
+                            t.danger
+                        } else if hovered || expanded {
+                            t.ink
+                        } else {
+                            t.muted
+                        };
+                        let dir = if expanded {
+                            crate::icons::ChevronDir::Down
+                        } else {
+                            crate::icons::ChevronDir::Right
+                        };
+                        crate::icons::paint_chevron(
+                            ui.painter(),
+                            Pos2::new(row_rect.left() + 8.0, row_rect.center().y),
+                            dir,
+                            6.5,
+                            chevron_color,
+                        );
+
+                        let text_x = row_rect.left() + 16.0;
+                        let band = Rect::from_min_max(
+                            Pos2::new(text_x, row_rect.top()),
+                            Pos2::new(right_x.max(text_x + 12.0), row_rect.bottom()),
+                        );
+                        paint_single_line(
+                            ui,
+                            report,
+                            "group",
+                            band,
+                            &group.key,
+                            egui::FontId::proportional(11.5),
+                            if group.rwx { t.danger } else { t.ink },
+                        );
+                    }
+                    let row_resp = row_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(format!(
+                            "{} ({} segment(s), {})",
+                            group.key,
+                            group.regions.len(),
+                            format_bytes(group.total_size)
+                        ));
+                    if row_resp.clicked() {
                         if expanded {
-                            let active_filter = state.region_filter;
-                            for seg in group
-                                .regions
-                                .iter()
-                                .filter(|r| active_filter.matches(r))
-                            {
-                                draw_region_segment_row(
-                                    ui, t, seg, state, list_w, col_rect, report,
-                                );
-                            }
+                            state.expanded_groups.remove(&group.key);
+                        } else {
+                            state.expanded_groups.insert(group.key.clone());
+                        }
+                        if let Some(first) = group.regions.first() {
+                            state.select_region(first);
                         }
                     }
-                });
-            },
-        );
+
+                    if expanded {
+                        let active_filter = state.region_filter;
+                        for seg in group.regions.iter().filter(|r| active_filter.matches(r)) {
+                            draw_region_segment_row(ui, t, seg, state, list_w, col_rect, report);
+                        }
+                    }
+                }
+            });
+        });
     });
 }
 
@@ -427,7 +454,11 @@ fn draw_region_segment_row(
         format_addr_compact(seg.end),
         format_bytes(seg.size),
         seg.perms,
-        if seg.path.is_empty() { "<anon>" } else { &seg.path }
+        if seg.path.is_empty() {
+            "<anon>"
+        } else {
+            &seg.path
+        }
     );
     if resp
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -607,7 +638,11 @@ fn draw_op_row(
         }
 
         // Fixed-width tag badge on left (never wraps).
-        let tag_w = if op.kind == MemoryOpKind::Gate { 36.0 } else { 22.0 };
+        let tag_w = if op.kind == MemoryOpKind::Gate {
+            36.0
+        } else {
+            22.0
+        };
         let tag_rect = Rect::from_min_size(
             Pos2::new(rect.left() + 3.0, rect.center().y - 7.5),
             Vec2::new(tag_w, 15.0),

@@ -132,15 +132,19 @@ pub fn draw_provenance_header(
     });
 
     if !view.provenance.rationale.is_empty() {
-        let arrow = if state.rationale_open { "v" } else { ">" };
         let preview = if state.rationale_open {
-            format!("{arrow} Rationale")
+            "Rationale".to_string()
         } else {
-            format!("{arrow} {}", truncate_chars(&view.provenance.rationale, 74))
+            truncate_chars(&view.provenance.rationale, 74)
         };
-        if ui
-            .add(egui::Button::new(RichText::new(preview).size(11.0).color(t.muted)).frame(false))
-            .clicked()
+        if icons::disclosure_button(
+            ui,
+            state.rationale_open,
+            RichText::new(preview).size(11.0).color(t.muted),
+            t.muted,
+            t.ink,
+        )
+        .clicked()
         {
             state.rationale_open = !state.rationale_open;
         }
@@ -422,22 +426,17 @@ fn draw_tests_summary_toggle(
     };
 
     icons::status_dot(ui, dot);
-    let arrow = if view.tests.is_empty() {
-        ""
-    } else if state.tests_open {
-        " v"
-    } else {
-        " >"
-    };
-    let btn = ui.add(
-        egui::Button::new(
-            RichText::new(format!("{label}{arrow}"))
-                .size(11.0)
-                .color(color),
-        )
-        .frame(false),
-    );
-    if !view.tests.is_empty() && btn.clicked() {
+    if view.tests.is_empty() {
+        ui.label(RichText::new(label).size(11.0).color(color));
+    } else if icons::disclosure_button(
+        ui,
+        state.tests_open,
+        RichText::new(label).size(11.0).color(color),
+        color,
+        t.ink,
+    )
+    .clicked()
+    {
         state.tests_open = !state.tests_open;
     }
 }
