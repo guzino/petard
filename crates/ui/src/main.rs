@@ -113,7 +113,7 @@ impl eframe::App for PetardApp {
             .exact_height(52.0)
             .frame(Frame::NONE.fill(t.bg_deep).inner_margin(egui::Margin::symmetric(14, 8)))
             .show(ctx, |ui| {
-                draw_top_bar(ui, t, &snap, &self.logo);
+                draw_title_bar(ui, t, &snap, &self.logo);
             });
 
         egui::TopBottomPanel::bottom("footer")
@@ -179,13 +179,16 @@ impl eframe::App for PetardApp {
     }
 }
 
-fn draw_top_bar(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot, logo: &TextureHandle) {
+fn draw_title_bar(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot, logo: &TextureHandle) {
+    let bar_rect = ui.max_rect();
+    const CTRL_W: f32 = 46.0 * 3.0;
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.add(
             egui::Image::new(logo)
-                .fit_to_exact_size(Vec2::splat(28.0))
-                .corner_radius(CornerRadius::same(6)),
+                .max_height(28.0)
+                .maintain_aspect_ratio(true),
         );
         ui.label(
             RichText::new("Petard IDE")
@@ -226,6 +229,8 @@ fn draw_top_bar(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot, logo: &TextureHa
         framed_chip(ui, &sandbox_label, border, t.bg_elevated, t.ink, active.then_some(t.ok));
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            draw_window_controls(ui, t);
+
             let ping = if let Some(err) = &snap.error {
                 RichText::new(format!("host: {err}")).color(t.danger).size(12.0)
             } else if let Some(h) = &snap.host {
@@ -254,6 +259,128 @@ fn draw_top_bar(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot, logo: &TextureHa
             ui.label(ping);
         });
     });
+
+    // Drag / double-click maximize on the header, excluding the control cluster.
+    let drag_rect = egui::Rect::from_min_max(
+        bar_rect.left_top(),
+        egui::pos2(bar_rect.right() - CTRL_W, bar_rect.bottom()),
+    );
+    let drag = ui.interact(
+        drag_rect,
+        ui.id().with("title_drag"),
+        Sense::click_and_drag(),
+    );
+    if drag.double_clicked() {
+        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    } else if drag.drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WinBtn {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn draw_window_controls(ui: &mut Ui, t: &Tokens) {
+    // right_to_left: close first (far right), then max/restore, then minimize.
+    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+    if window_btn(ui, WinBtn::Close, t).clicked() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    let max_kind = if maximized {
+        WinBtn::Restore
+    } else {
+        WinBtn::Maximize
+    };
+    if window_btn(ui, max_kind, t).clicked() {
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+    if window_btn(ui, WinBtn::Minimize, t).clicked() {
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    }
+}
+
+fn window_btn(ui: &mut Ui, kind: WinBtn, t: &Tokens) -> egui::Response {
+    let size = Vec2::new(46.0, 32.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let hover = response.hovered();
+    let fill = match (kind, hover) {
+        (WinBtn::Close, true) => Color32::from_rgb(0xC4, 0x2B, 0x1C),
+        (_, true) => t.bg_elevated,
+        _ => Color32::TRANSPARENT,
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(4), fill);
+    let ink = if matches!(kind, WinBtn::Close) && hover {
+        Color32::WHITE
+    } else {
+        t.ink
+    };
+    let c = rect.center();
+    let p = ui.painter();
+    match kind {
+        WinBtn::Minimize => {
+            p.line_segment(
+                [c + Vec2::new(-5.0, 0.0), c + Vec2::new(5.0, 0.0)],
+                Stroke::new(1.5_f32, ink),
+            );
+        }
+        WinBtn::Maximize => {
+            let r = egui::Rect::from_center_size(c, Vec2::splat(10.0));
+            p.rect_stroke(
+                r,
+                CornerRadius::ZERO,
+                Stroke::new(1.5_f32, ink),
+                egui::StrokeKind::Outside,
+            );
+        }
+        WinBtn::Restore => {
+            let back = egui::Rect::from_min_size(c + Vec2::new(-2.0, -5.0), Vec2::splat(9.0));
+            let front = egui::Rect::from_min_size(c + Vec2::new(-5.0, -2.0), Vec2::splat(9.0));
+            p.rect_stroke(
+                back,
+                CornerRadius::ZERO,
+                Stroke::new(1.2_f32, ink),
+                egui::StrokeKind::Outside,
+            );
+            p.rect_filled(front, CornerRadius::ZERO, t.bg_deep);
+            p.rect_stroke(
+                front,
+                CornerRadius::ZERO,
+                Stroke::new(1.2_f32, ink),
+                egui::StrokeKind::Outside,
+            );
+        }
+        WinBtn::Close => {
+            let s = 5.0;
+            p.line_segment(
+                [c + Vec2::new(-s, -s), c + Vec2::new(s, s)],
+                Stroke::new(1.5_f32, ink),
+            );
+            p.line_segment(
+                [c + Vec2::new(s, -s), c + Vec2::new(-s, s)],
+                Stroke::new(1.5_f32, ink),
+            );
+        }
+    }
+    response.on_hover_text(match kind {
+        WinBtn::Minimize => "Minimize",
+        WinBtn::Maximize => "Maximize",
+        WinBtn::Restore => "Restore",
+        WinBtn::Close => "Close",
+    })
 }
 
 fn draw_nav(ui: &mut Ui, t: &Tokens, nav: &mut NavId) {
@@ -714,6 +841,7 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([960.0, 640.0])
             .with_title("Petard IDE")
+            .with_decorations(false)
             .with_icon(brand::window_icon()),
         ..Default::default()
     };
