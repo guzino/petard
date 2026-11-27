@@ -911,6 +911,12 @@ async fn model_turn_inner(
                 }
             }
             let args_for_note = args.clone();
+            let empty_inspect = InspectFreshness::default();
+            let inspect_ref = if is_scripted {
+                &empty_inspect
+            } else {
+                &inspect
+            };
             let (call_id, name, result, board_ok, board_err, args_summary, skipped) =
                 execute_one_tool(
                     control,
@@ -920,7 +926,7 @@ async fn model_turn_inner(
                     call_id,
                     name,
                     args,
-                    &inspect,
+                    inspect_ref,
                 )
                 .await?;
             if skipped {
@@ -973,14 +979,16 @@ async fn model_turn_inner(
             }
             update_debugger_from_tool(state, &name, &args_for_note, &result).await;
             let duration_ms = result.get("build_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-            emit_host_op(
-                &name,
-                &args_summary,
-                board_ok,
-                board_err.as_deref(),
-                duration_ms,
-            )
-            .await;
+            if provider::is_host_local_tool(&name) && !skipped {
+                emit_host_op(
+                    &name,
+                    &args_summary,
+                    board_ok,
+                    board_err.as_deref(),
+                    duration_ms,
+                )
+                .await;
+            }
             {
                 let mut st = state.lock().await;
                 st.push_board_op(&name, board_ok, duration_ms);
@@ -1259,7 +1267,9 @@ async fn model_turn_inner(
                         .await;
                 }
                 update_debugger_from_tool(state, &name, &args_for_note, &result).await;
-                emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), 0).await;
+                if provider::is_host_local_tool(&name) && !skipped {
+                    emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), 0).await;
+                }
                 {
                     let mut st = state.lock().await;
                     st.push_board_op(&name, board_ok, 0);
@@ -1701,14 +1711,16 @@ async fn host_local_exec_one(
     }
     update_debugger_from_tool(state, &name, &args, &result).await;
     let duration_ms = result.get("build_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-    emit_host_op(
-        &name,
-        &args_summary,
-        board_ok,
-        board_err.as_deref(),
-        duration_ms,
-    )
-    .await;
+    if provider::is_host_local_tool(&name) {
+        emit_host_op(
+            &name,
+            &args_summary,
+            board_ok,
+            board_err.as_deref(),
+            duration_ms,
+        )
+        .await;
+    }
     {
         let mut st = state.lock().await;
         st.push_board_op(&name, board_ok, duration_ms);
@@ -1976,7 +1988,7 @@ async fn execute_one_tool(
                 ) || (inspect.last_launch_binary.is_some() && bin.is_none())
             }
             "attach" => true,
-            "get_regs" | "maps" | "read_memory" | "runtime_info" => true,
+            "get_regs" | "maps" | "runtime_info" => true,
             _ => false,
         };
         if skip {
@@ -2262,6 +2274,8 @@ async fn finish_turn(
                         stats.ops
                     );
                 }
+            } else if let Some(placeholder) = crate::last_turn_placeholder(&mut st.chat) {
+                placeholder.text = format!("Turn complete ({} tool call(s)).", stats.ops);
             }
             tracing::info!(
                 ops = stats.ops,
@@ -2285,6 +2299,9 @@ async fn finish_turn(
             if cancel.load(Ordering::SeqCst) {
                 st.status = HostStatus::Idle;
                 st.last_error = None;
+                if let Some(placeholder) = crate::last_turn_placeholder(&mut st.chat) {
+                    placeholder.text = "Turn stopped.".into();
+                }
                 tracing::info!(kind, "turn cancelled");
             } else {
                 st.status = HostStatus::Error;

@@ -592,8 +592,12 @@ impl RunControl {
         let id = self.pauses;
         let args_text = args.map(|a| serde_json::to_string(a).unwrap_or_default());
         let summary = match (tool, args_text.as_deref()) {
-            (Some(t), Some(a)) => truncate(&format!("{t} {a}"), SUMMARY_MAX),
-            (Some(t), None) => t.to_string(),
+            (Some(_), Some(a)) => truncate(a, SUMMARY_MAX),
+            (Some(_), None) => match boundary {
+                Boundary::Post => "completed".to_string(),
+                Boundary::Pre => "pending".to_string(),
+                Boundary::RoundEnd => "round end".to_string(),
+            },
             (None, _) => "model replied without tool calls".to_string(),
         };
         self.pause = Some(Pause {
@@ -646,11 +650,17 @@ impl RunControl {
         json!({
             "turn_id": self.turn_id,
             "pause_id": p.id,
+            "boundary": p.boundary.as_str(),
             "decision": decision,
             "tool": p.tool,
             "summary": p.summary,
             "actor": "human",
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_for_test(&mut self, how: Action, _pause_id: u64) -> Value {
+        self.release(how)
     }
 
     /// Review approve while paused: let the turn go so it ends at its next round,

@@ -238,7 +238,29 @@ impl MemoryView {
         });
     }
 
+    /// Updates the software-breakpoint shadow for `pid`. When the shadow changes while
+    /// the target is stopped, bumps `write_seq` and emits `memory_epoch` outside locks
+    /// so UI caches refetch masked bytes without a manual refresh (D-M5).
     pub fn set_breakpoints(&self, pid: i32, shadow: BTreeMap<u64, u8>) {
+        self.update(|inner| {
+            let Some(t) = inner.targets.get_mut(&pid) else {
+                return Vec::new();
+            };
+            if t.bp_shadow == shadow {
+                return Vec::new();
+            }
+            t.bp_shadow = shadow;
+            if t.state == TargetState::Stopped {
+                t.write_seq = t.write_seq.saturating_add(1);
+                vec![Event::Epoch(epoch_event(t))]
+            } else {
+                Vec::new()
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_breakpoints(&self, pid: i32, shadow: BTreeMap<u64, u8>) {
         if let Some(t) = self.lock().targets.get_mut(&pid) {
             t.bp_shadow = shadow;
         }
@@ -288,13 +310,17 @@ impl MemoryView {
 }
 
 fn epoch_event(t: &TargetSnapshot) -> Value {
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "target_id": target_id(t.pid),
         "state": t.state,
         "epoch": t.epoch,
         "write_seq": t.write_seq,
         "stop_reason": t.stop_reason,
-    })
+    });
+    if let Some(code) = t.exit_code {
+        v["exit_code"] = serde_json::json!(code);
+    }
+    v
 }
 
 fn replace_regions(t: &mut TargetSnapshot, regions: Vec<MemRegion>) -> Vec<Event> {
@@ -434,5 +460,55 @@ mod tests {
         v.gone(3, "exited", None);
         v.set_breakpoints(3, BTreeMap::new());
         assert!(v.targets().is_empty());
+    }
+
+    #[test]
+    fn d_m5_set_breakpoints_while_stopped_bumps_write_seq_and_emits_epoch() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let v = MemoryView::default();
+        v.attach_bus(bus.clone());
+        v.launched(42, "memfixture", "launch", parse_maps_text(ONE), None);
+        // Drain launch events (memory_epoch + memory_regions_changed).
+        while rx.try_recv().is_ok() {}
+
+        let bp1: BTreeMap<u64, u8> = [(0x401263, 0x55)].into_iter().collect();
+        v.set_breakpoints(42, bp1.clone());
+        let snap = v.get(42).unwrap();
+        assert_eq!(snap.write_seq, 1);
+        let ev: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ev["type"], "memory_epoch");
+        assert_eq!(ev["target_id"], "pid:42");
+        assert_eq!(ev["write_seq"], 1);
+
+        // Identical shadow is a no-op (no spurious bump or event).
+        v.set_breakpoints(42, bp1);
+        assert_eq!(v.get(42).unwrap().write_seq, 1);
+        assert!(rx.try_recv().is_err());
+
+        // Clearing the breakpoint bumps write_seq again and emits memory_epoch.
+        v.set_breakpoints(42, BTreeMap::new());
+        assert_eq!(v.get(42).unwrap().write_seq, 2);
+        let ev2: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ev2["type"], "memory_epoch");
+        assert_eq!(ev2["write_seq"], 2);
+    }
+
+    #[test]
+    fn d_m13_gone_emits_memory_epoch_with_exit_code_immediately() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let v = MemoryView::default();
+        v.attach_bus(bus.clone());
+        v.launched(77, "memfixture", "launch", parse_maps_text(ONE), None);
+        while rx.try_recv().is_ok() {}
+
+        v.gone(77, "exited", Some(0));
+        let ev: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ev["type"], "memory_epoch");
+        assert_eq!(ev["target_id"], "pid:77");
+        assert_eq!(ev["state"], "exited");
+        assert_eq!(ev["exit_code"], 0);
+        assert_eq!(ev["stop_reason"], "exited");
     }
 }
