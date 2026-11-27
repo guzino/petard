@@ -5,8 +5,11 @@
 //! banners, IR-backed Address Space / Agent Activity / Guards rail, Regions table,
 //! placeholder hex canvas, Value & Provenance drawer, cross-tab deep links, and scoped shortcuts.
 
+pub mod api;
+pub mod cache;
 pub mod feed;
 pub mod layout;
+pub mod live;
 pub mod rail;
 
 use crate::icons;
