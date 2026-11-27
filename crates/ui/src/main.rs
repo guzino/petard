@@ -12,7 +12,10 @@ mod theme;
 
 use bus::{BusState, LogTone};
 use chat::ChatState;
-use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, TextureHandle, Ui, Vec2};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, TextureHandle, Ui,
+    Vec2,
+};
 use ir_graph::{IrFeedState, IrViewState};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
@@ -171,23 +174,32 @@ impl eframe::App for PetardApp {
                 draw_review_stub(ui, t, &self.ir_view);
             });
 
+        // Dock composer above the footer as its own panel so egui reserves height and
+        // the rounded frame cannot be clipped by the CentralPanel/footer boundary.
+        if self.nav == NavId::Agents {
+            egui::TopBottomPanel::bottom("agents_composer")
+                .exact_height(128.0)
+                .frame(
+                    Frame::NONE
+                        .fill(t.bg_deep)
+                        .inner_margin(egui::Margin {
+                            left: 12,
+                            right: 12,
+                            top: 8,
+                            bottom: 16,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    draw_agents_composer(ui, t, &chat, &mut self.chat_draft, Arc::clone(&self.chat));
+                });
+        }
+
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(t.bg_deep).inner_margin(egui::Margin::same(12)))
             .show(ctx, |ui| {
-                // Clamp page content to the panel so it cannot paint under the footer.
-                let pane_h = ui.available_height();
-                ui.set_min_height(pane_h);
-                ui.set_max_height(pane_h);
-                ui.set_clip_rect(ui.max_rect());
                 // Pages sit flush on --bg-deep (no nested panel card).
                 match self.nav {
-                    NavId::Agents => draw_agents_chat(
-                        ui,
-                        t,
-                        &chat,
-                        &mut self.chat_draft,
-                        Arc::clone(&self.chat),
-                    ),
+                    NavId::Agents => draw_agents_chat(ui, t, &chat, Arc::clone(&self.chat)),
                     NavId::IrGraph => ir_graph::draw_ir_panel(
                         ui,
                         t,
@@ -487,7 +499,6 @@ fn draw_agents_chat(
     ui: &mut Ui,
     t: &Tokens,
     chat: &ChatState,
-    draft: &mut String,
     chat_slot: Arc<Mutex<ChatState>>,
 ) {
     // Header
@@ -587,20 +598,15 @@ fn draw_agents_chat(
             });
     }
 
-    // Message log + composer share remaining height (composer budget includes frame margins).
+    // Message log fills the central page; composer is docked in its own bottom panel.
     ui.add_space(8.0);
-    let gap = 8.0_f32;
-    let composer_budget = 96.0_f32;
-    let log_h = (ui.available_height() - composer_budget - gap).max(60.0);
-
-    // Message log flush on page bg - bubbles remain the interactive containers.
+    let log_h = ui.available_height().max(1.0);
     ui.allocate_ui_with_layout(
         Vec2::new(ui.available_width(), log_h),
         Layout::top_down(Align::Min),
         |ui| {
             ui.set_min_height(log_h);
             ui.set_max_height(log_h);
-            ui.set_clip_rect(ui.max_rect());
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
@@ -631,10 +637,15 @@ fn draw_agents_chat(
                 });
         },
     );
+}
 
-    ui.add_space(gap);
-
-    // Composer: multiline, Enter sends, Shift+Enter newline
+fn draw_agents_composer(
+    ui: &mut Ui,
+    t: &Tokens,
+    chat: &ChatState,
+    draft: &mut String,
+    chat_slot: Arc<Mutex<ChatState>>,
+) {
     let can_send = chat.reachable && chat.has_chat_project() && !chat.turn_busy();
     let draft_id = ui.make_persistent_id("agents_chat_draft");
     let draft_focused = ui.memory(|m| m.has_focus(draft_id));
@@ -656,70 +667,71 @@ fn draw_agents_chat(
         });
     }
 
-    ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), composer_budget),
-        Layout::top_down(Align::Min),
-        |ui| {
-            ui.set_min_height(composer_budget);
-            ui.set_max_height(composer_budget);
-            Frame::NONE
-                .fill(t.bg_elevated)
-                .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.35)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    let inner_h = ui.available_height();
-                    ui.set_min_height(inner_h);
-                    ui.set_max_height(inner_h);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        let send_w = 88.0;
-                        let edit_w = (ui.available_width() - send_w - 12.0).max(120.0);
-                        let edit_h = (inner_h - 18.0).max(28.0);
-                        ui.vertical(|ui| {
-                            let edit = egui::TextEdit::multiline(draft)
-                                .id(draft_id)
-                                .desired_width(edit_w)
-                                .desired_rows(2)
-                                .hint_text("Message the host agent...")
-                                .font(egui::TextStyle::Body)
-                                .frame(false);
-                            ui.add_enabled_ui(can_send, |ui| {
-                                ui.set_min_height(edit_h);
-                                ui.set_max_height(edit_h);
-                                ui.add(edit);
-                            });
-                            ui.label(
-                                RichText::new("Enter to send / Shift+Enter for newline")
-                                    .color(t.muted)
-                                    .size(10.0),
-                            );
+    // Use less than available height so the panel's deep-bg margin below stays visible
+    // (that gap is what keeps the bottom stroke/rounding from looking cut off).
+    let h = (ui.available_height() - 2.0).max(72.0);
+    let w = ui.available_width();
+    ui.allocate_ui_with_layout(Vec2::new(w, h), Layout::top_down(Align::Min), |ui| {
+        ui.set_min_size(Vec2::new(w, h));
+        ui.set_max_size(Vec2::new(w, h));
+        Frame::NONE
+            .fill(t.bg_elevated)
+            .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.35)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                let inner_h = ui.available_height().max(36.0);
+                ui.set_max_height(inner_h);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let send_w = 88.0;
+                    let edit_w = (ui.available_width() - send_w - 12.0).max(120.0);
+                    let hint_h = 14.0_f32;
+                    let edit_h = (ui.available_height() - hint_h - 4.0).max(24.0);
+                    ui.vertical(|ui| {
+                        let edit = egui::TextEdit::multiline(draft)
+                            .id(draft_id)
+                            .desired_width(edit_w)
+                            .desired_rows(2)
+                            .hint_text("Message the host agent...")
+                            .font(egui::TextStyle::Body)
+                            .frame(false);
+                        ui.add_enabled_ui(can_send, |ui| {
+                            ui.set_min_height(edit_h);
+                            ui.set_max_height(edit_h);
+                            ui.add(edit);
                         });
+                        ui.label(
+                            RichText::new("Enter to send / Shift+Enter for newline")
+                                .color(t.muted)
+                                .size(10.0),
+                        );
+                    });
 
-                        ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                            ui.add_space((edit_h - 36.0).max(0.0) * 0.35);
-                            let send = egui::Button::new(
-                                RichText::new("Send").size(13.0).color(Color32::WHITE),
-                            )
-                            .fill(t.purple_deep)
-                            .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(send_w, 36.0));
-                            let send_clicked = ui
-                                .add_enabled(can_send && !draft.trim().is_empty(), send)
-                                .clicked();
-                            if (send_clicked || send_on_enter) && can_send {
-                                let text = draft.trim().to_string();
-                                if !text.is_empty() {
-                                    draft.clear();
-                                    chat::send_message(Arc::clone(&chat_slot), text);
-                                }
+                    ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                        ui.add_space((edit_h - 36.0).max(0.0) * 0.35);
+                        let send = egui::Button::new(
+                            RichText::new("Send").size(13.0).color(Color32::WHITE),
+                        )
+                        .fill(t.purple_deep)
+                        .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(send_w, 36.0));
+                        let send_clicked = ui
+                            .add_enabled(can_send && !draft.trim().is_empty(), send)
+                            .clicked();
+                        if (send_clicked || send_on_enter) && can_send {
+                            let text = draft.trim().to_string();
+                            if !text.is_empty() {
+                                draft.clear();
+                                chat::send_message(Arc::clone(&chat_slot), text);
                             }
-                        });
+                        }
                     });
                 });
-        },
-    );
+            });
+    });
 }
 
 fn chat_empty_hint(ui: &mut Ui, t: &Tokens, text: &str) {
