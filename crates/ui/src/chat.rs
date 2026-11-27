@@ -11,6 +11,9 @@ use std::time::Duration;
 const SURFACE: &str = "http://127.0.0.1:7410";
 const HOST: &str = "http://127.0.0.1:7420";
 
+/// Persistent egui widget ID for the Agents chat composer TextEdit (focused by bottom-bar Play when idle).
+pub const COMPOSER_DRAFT_ID: &str = "agents_chat_draft";
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ChatMessage {
     #[serde(default)]
@@ -72,8 +75,10 @@ impl ChatState {
     }
 
     pub fn turn_busy(&self) -> bool {
-        matches!(self.host_status.as_str(), "starting" | "running" | "stopping")
-            || self.busy
+        matches!(
+            self.host_status.as_str(),
+            "starting" | "running" | "pausing" | "paused" | "stopping"
+        ) || self.busy
             || self.sending
     }
 }

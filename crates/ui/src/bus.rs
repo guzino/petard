@@ -5,6 +5,8 @@
 //! Falls back to `GET /events/recent` when WS is down. Board strips are not rendered;
 //! events are filtered into short `[Agent]` / `[IR]` / `[Mem]` / `[OK]` lines.
 
+use crate::transport::{RunControlStore, RunSnapshot};
+use eframe::egui;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -106,15 +108,17 @@ pub fn spawn_bus_poller(
     slot: Arc<Mutex<BusState>>,
     host_up: Arc<Mutex<bool>>,
     review_dirty: Arc<AtomicBool>,
+    run_store: Arc<Mutex<RunControlStore>>,
+    egui_ctx: Option<egui::Context>,
 ) {
     std::thread::Builder::new()
         .name("petard-ws-bus".into())
         .spawn(move || {
             let mut seen: HashSet<String> = HashSet::new();
-            reconcile_http(&slot, &mut seen, &review_dirty);
+            reconcile_http(&slot, &mut seen, &review_dirty, &run_store, egui_ctx.as_ref());
             loop {
                 let up = host_up.lock().map(|g| *g).unwrap_or(false);
-                match run_session(&slot, &mut seen, &review_dirty) {
+                match run_session(&slot, &mut seen, &review_dirty, &run_store, egui_ctx.as_ref()) {
                     Ok(()) => {
                         set_disconnected(
                             &slot,
@@ -132,7 +136,13 @@ pub fn spawn_bus_poller(
                                 Some("Offline - start surface (:7410) for live console".into())
                             },
                         );
-                        reconcile_http(&slot, &mut seen, &review_dirty);
+                        reconcile_http(
+                            &slot,
+                            &mut seen,
+                            &review_dirty,
+                            &run_store,
+                            egui_ctx.as_ref(),
+                        );
                     }
                 }
                 std::thread::sleep(Duration::from_millis(900));
@@ -169,6 +179,8 @@ fn run_session(
     slot: &Arc<Mutex<BusState>>,
     seen: &mut HashSet<String>,
     review_dirty: &Arc<AtomicBool>,
+    run_store: &Arc<Mutex<RunControlStore>>,
+    egui_ctx: Option<&egui::Context>,
 ) -> Result<(), String> {
     let (mut ws, _) = connect(WS_URL).map_err(|e| format!("connect: {e}"))?;
     if let Ok(mut g) = slot.lock() {
@@ -200,7 +212,7 @@ fn run_session(
                 idle_ticks += 1;
                 if idle_ticks == 1 || idle_ticks.is_multiple_of(4) {
                     if let Some(v) = fetch_recent_json() {
-                        ingest_value(&v, slot, seen, true, review_dirty);
+                        ingest_value(&v, slot, seen, true, review_dirty, run_store, egui_ctx);
                     }
                 }
                 if ws
@@ -218,7 +230,7 @@ fn run_session(
             Message::Text(text) => {
                 if let Ok(v) = serde_json::from_str::<Value>(&text) {
                     let is_snap = v.get("type").and_then(|t| t.as_str()) == Some("snapshot");
-                    ingest_value(&v, slot, seen, is_snap, review_dirty);
+                    ingest_value(&v, slot, seen, is_snap, review_dirty, run_store, egui_ctx);
                 }
                 idle_ticks = 0;
             }
@@ -235,11 +247,13 @@ fn reconcile_http(
     slot: &Arc<Mutex<BusState>>,
     seen: &mut HashSet<String>,
     review_dirty: &Arc<AtomicBool>,
+    run_store: &Arc<Mutex<RunControlStore>>,
+    egui_ctx: Option<&egui::Context>,
 ) {
     let Some(v) = fetch_recent_json() else {
         return;
     };
-    ingest_value(&v, slot, seen, true, review_dirty);
+    ingest_value(&v, slot, seen, true, review_dirty, run_store, egui_ctx);
 }
 
 fn fetch_recent_json() -> Option<Value> {
@@ -257,19 +271,57 @@ fn is_review_ws_event(kind: &str) -> bool {
     )
 }
 
+fn apply_agent_state_value(
+    run_val: &Value,
+    run_store: &Arc<Mutex<RunControlStore>>,
+    egui_ctx: Option<&egui::Context>,
+) {
+    if run_val.is_null() {
+        return;
+    }
+    if let Ok(run) = serde_json::from_value::<RunSnapshot>(run_val.clone()) {
+        let updated = run_store
+            .lock()
+            .map(|mut g| g.apply_run_snapshot(run))
+            .unwrap_or(false);
+        if updated {
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
 fn ingest_value(
     v: &Value,
     slot: &Arc<Mutex<BusState>>,
     seen: &mut HashSet<String>,
     from_snapshot: bool,
     review_dirty: &Arc<AtomicBool>,
+    run_store: &Arc<Mutex<RunControlStore>>,
+    egui_ctx: Option<&egui::Context>,
 ) {
     let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
     if is_review_ws_event(kind) {
         review_dirty.store(true, Ordering::Release);
     }
     match kind {
+        "agent_state" => {
+            if let Some(run_val) = v.get("run") {
+                apply_agent_state_value(run_val, run_store, egui_ctx);
+            }
+            if let Ok(mut g) = slot.lock() {
+                g.connected = true;
+                g.last_error = None;
+                g.stub_note = None;
+                g.updated_at = Instant::now();
+            }
+        }
         "snapshot" => {
+            if let Some(agent_state) = v.get("agent_state") {
+                let run_val = agent_state.get("run").unwrap_or(agent_state);
+                apply_agent_state_value(run_val, run_store, egui_ctx);
+            }
             if let Ok(mut g) = slot.lock() {
                 g.connected = true;
                 g.snapshot_seen = true;
@@ -282,6 +334,11 @@ fn ingest_value(
                     if let Some(ev_kind) = ev.get("type").and_then(|t| t.as_str()) {
                         if is_review_ws_event(ev_kind) {
                             review_dirty.store(true, Ordering::Release);
+                        }
+                        if ev_kind == "agent_state" {
+                            if let Some(run_val) = ev.get("run") {
+                                apply_agent_state_value(run_val, run_store, egui_ctx);
+                            }
                         }
                     }
                     emit_event_line(ev, slot, seen);
@@ -304,6 +361,49 @@ fn ingest_value(
 }
 
 fn emit_event_line(v: &Value, slot: &Arc<Mutex<BusState>>, seen: &mut HashSet<String>) {
+    let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if kind == "run_gate" {
+        let turn_id = v.get("turn_id").and_then(|x| x.as_str()).unwrap_or("?");
+        let pause_id = v.get("pause_id").and_then(|x| x.as_u64()).unwrap_or(0);
+        let decision = v.get("decision").and_then(|x| x.as_str()).unwrap_or("?");
+        let dedup_key = format!("run_gate:{turn_id}:{pause_id}:{decision}");
+        if !seen.insert(dedup_key) {
+            return;
+        }
+        let tool = v.get("tool").and_then(|x| x.as_str()).unwrap_or("");
+        let summary = v.get("summary").and_then(|x| x.as_str()).unwrap_or("");
+        let msg = format!("Gate {decision} {tool} {summary}").trim().to_string();
+        let tone = match decision {
+            "approved" | "stepped" | "resumed" | "fast_forwarded" => LogTone::Ok,
+            "stopped" | "discarded" => LogTone::Danger,
+            _ => LogTone::Cyan,
+        };
+        if let Ok(mut g) = slot.lock() {
+            push_log(&mut g.logs, "[Gate]", &msg, tone);
+            g.updated_at = Instant::now();
+        }
+        return;
+    }
+    if kind == "target_interrupted" {
+        let ts_ms = v.get("ts_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+        let pid = v.get("pid").and_then(|x| x.as_i64()).unwrap_or(0);
+        let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("pause");
+        let dedup_key = format!("target_interrupted:{ts_ms}:{pid}:{reason}");
+        if !seen.insert(dedup_key) {
+            return;
+        }
+        if let Ok(mut g) = slot.lock() {
+            push_log(
+                &mut g.logs,
+                "[Agent]",
+                &format!("Target pid {pid} interrupted ({reason})"),
+                LogTone::Cyan,
+            );
+            g.updated_at = Instant::now();
+        }
+        return;
+    }
+
     let Ok(ev) = serde_json::from_value::<WireEvent>(v.clone()) else {
         return;
     };
@@ -543,15 +643,17 @@ fn unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::{HostRunView, RunState};
 
     #[test]
     fn review_ws_events_set_review_dirty_flag() {
         let slot = Arc::new(Mutex::new(BusState::default()));
+        let run_store = Arc::new(Mutex::new(RunControlStore::default()));
         let mut seen = HashSet::new();
         for ev_type in ["projection_updated", "review_decided", "constraint_changed"] {
             let dirty = Arc::new(AtomicBool::new(false));
             let val = serde_json::json!({ "type": ev_type, "revision": 3 });
-            ingest_value(&val, &slot, &mut seen, false, &dirty);
+            ingest_value(&val, &slot, &mut seen, false, &dirty, &run_store, None);
             assert!(
                 dirty.load(Ordering::Acquire),
                 "expected {ev_type} to mark review_dirty"
@@ -560,7 +662,50 @@ mod tests {
 
         let dirty = Arc::new(AtomicBool::new(false));
         let other = serde_json::json!({ "type": "press_timeline" });
-        ingest_value(&other, &slot, &mut seen, false, &dirty);
+        ingest_value(&other, &slot, &mut seen, false, &dirty, &run_store, None);
         assert!(!dirty.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn agent_state_ws_event_updates_run_store_with_seq_ordering() {
+        let slot = Arc::new(Mutex::new(BusState::default()));
+        let run_store = Arc::new(Mutex::new(RunControlStore::default()));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut seen = HashSet::new();
+
+        let ev_new = serde_json::json!({
+            "type": "agent_state",
+            "ts_ms": 1764256000000u64,
+            "run": {
+                "epoch": "s-1",
+                "seq": 12,
+                "state": "paused",
+                "mode": "mutation_gate",
+                "pause_id": 4,
+                "rounds": { "used": 3, "budget": 8, "nudge": 0, "host_local": 0, "final": false }
+            }
+        });
+        ingest_value(&ev_new, &slot, &mut seen, false, &dirty, &run_store, None);
+        assert!(matches!(
+            run_store.lock().unwrap().view,
+            HostRunView::Live(ref r) if r.seq == 12 && r.state == RunState::Paused
+        ));
+
+        // Older seq from WS snapshot must be dropped.
+        let snap_old = serde_json::json!({
+            "type": "snapshot",
+            "agent_state": {
+                "epoch": "s-1",
+                "seq": 10,
+                "state": "running",
+                "mode": "semantic_step"
+            },
+            "events": []
+        });
+        ingest_value(&snap_old, &slot, &mut seen, true, &dirty, &run_store, None);
+        assert!(matches!(
+            run_store.lock().unwrap().view,
+            HostRunView::Live(ref r) if r.seq == 12 && r.state == RunState::Paused
+        ));
     }
 }

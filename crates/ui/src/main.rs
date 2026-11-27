@@ -1,6 +1,8 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 //! Petard native shell: mockup chrome + host status + Console nav (WS logs) + Agents chat + IR graph.
 
 mod brand;
@@ -10,6 +12,7 @@ mod icons;
 mod ir_graph;
 mod review;
 mod theme;
+mod transport;
 
 use brand::BrandLogo;
 use bus::{BusState, LogTone};
@@ -26,6 +29,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::Tokens;
+use transport::{
+    BottomBarContext, BottomBarState, LatestSnapshotInfo, RunControlStore, TransportUiEffect,
+};
 
 /// OS-visible application name and eframe persistence ID.
 pub const APP_NAME: &str = "Petard";
@@ -137,6 +143,9 @@ struct PetardApp {
     review_feed: Arc<Mutex<ReviewFeedState>>,
     review_dirty: Arc<AtomicBool>,
     review_view: ReviewViewState,
+    run_store: Arc<Mutex<RunControlStore>>,
+    transport_ui: BottomBarState,
+    focus_chat_composer: bool,
     console_flash: Option<ConsoleFlash>,
     chat_draft: String,
     last_poll: Option<Instant>,
@@ -154,9 +163,22 @@ impl PetardApp {
         let ir_feed = Arc::new(Mutex::new(IrFeedState::default()));
         let review_feed = Arc::new(Mutex::new(ReviewFeedState::default()));
         let review_dirty = Arc::new(AtomicBool::new(false));
+        let run_store = Arc::new(Mutex::new(RunControlStore::default()));
         let host_up = Arc::new(Mutex::new(false));
-        spawn_status_poller(Arc::clone(&status), Arc::clone(&chat), Arc::clone(&host_up));
-        bus::spawn_bus_poller(Arc::clone(&bus), host_up, Arc::clone(&review_dirty));
+        spawn_status_poller(
+            Arc::clone(&status),
+            Arc::clone(&chat),
+            Arc::clone(&host_up),
+            Arc::clone(&run_store),
+            Some(cc.egui_ctx.clone()),
+        );
+        bus::spawn_bus_poller(
+            Arc::clone(&bus),
+            host_up,
+            Arc::clone(&review_dirty),
+            Arc::clone(&run_store),
+            Some(cc.egui_ctx.clone()),
+        );
         ir_graph::spawn_ir_poller(Arc::clone(&ir_feed));
         review::spawn_review_poller(Arc::clone(&review_feed), Arc::clone(&review_dirty));
         let mut review_view = ReviewViewState::default();
@@ -176,6 +198,9 @@ impl PetardApp {
             review_feed,
             review_dirty,
             review_view,
+            run_store,
+            transport_ui: BottomBarState::default(),
+            focus_chat_composer: false,
             console_flash: None,
             chat_draft: String::new(),
             last_poll: None,
@@ -229,12 +254,33 @@ impl eframe::App for PetardApp {
                 draw_title_bar(ui, t, &snap, logo_tex);
             });
 
-        egui::TopBottomPanel::bottom("footer")
-            .exact_height(56.0)
-            .frame(Frame::NONE.fill(t.bg_panel).inner_margin(egui::Margin::symmetric(12, 8)))
-            .show(ctx, |ui| {
-                draw_footer(ui, t, &snap);
-            });
+        let shortcut_effect = transport::handle_shortcuts(
+            ctx,
+            &mut self.transport_ui,
+            &self.run_store,
+            &self.review_dirty,
+        );
+        if shortcut_effect == TransportUiEffect::FocusComposer {
+            self.nav = NavId::Agents;
+            self.focus_chat_composer = true;
+        }
+
+        let bar_ctx = BottomBarContext {
+            latest_snapshot: extract_latest_snapshot(&self.review_feed),
+            live_target_labels: extract_live_target_labels(&ir_feed),
+        };
+        let (bar_effect, _bar_report) = transport::show_bottom_bar(
+            ctx,
+            t,
+            &mut self.transport_ui,
+            &self.run_store,
+            &self.review_dirty,
+            &bar_ctx,
+        );
+        if bar_effect == TransportUiEffect::FocusComposer {
+            self.nav = NavId::Agents;
+            self.focus_chat_composer = true;
+        }
 
         let collapsed = review::should_collapse_nav(
             self.nav_collapsed,
@@ -333,7 +379,15 @@ impl eframe::App for PetardApp {
                         }),
                 )
                 .show(ctx, |ui| {
-                    draw_agents_composer(ui, t, &chat, &mut self.chat_draft, Arc::clone(&self.chat));
+                    let focus_now = std::mem::take(&mut self.focus_chat_composer);
+                    draw_agents_composer(
+                        ui,
+                        t,
+                        &chat,
+                        &mut self.chat_draft,
+                        Arc::clone(&self.chat),
+                        focus_now,
+                    );
                 });
         }
 
@@ -874,9 +928,13 @@ fn draw_agents_composer(
     chat: &ChatState,
     draft: &mut String,
     chat_slot: Arc<Mutex<ChatState>>,
+    request_focus: bool,
 ) {
     let can_send = chat.reachable && chat.has_chat_project() && !chat.turn_busy();
-    let draft_id = ui.make_persistent_id("agents_chat_draft");
+    let draft_id = ui.make_persistent_id(chat::COMPOSER_DRAFT_ID);
+    if request_focus {
+        ui.memory_mut(|m| m.request_focus(draft_id));
+    }
     let draft_focused = ui.memory(|m| m.has_focus(draft_id));
     let mut send_on_enter = false;
     if draft_focused && can_send {
@@ -1175,64 +1233,54 @@ fn draw_console(
     );
 }
 
-fn draw_footer(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        for &(glyph, tip) in icons::TRANSPORT {
-            if ui
-                .add(
-                    egui::Button::new(icons::glyph(glyph, 16.0, t.ink))
-                        .fill(t.bg_elevated)
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::splat(32.0)),
-                )
-                .on_hover_text(tip)
-                .clicked()
-            {
-                // R1 wires semantic step / host stop.
+fn extract_latest_snapshot(review_feed: &Arc<Mutex<ReviewFeedState>>) -> Option<LatestSnapshotInfo> {
+    let guard = review_feed.lock().ok()?;
+    let snap = guard
+        .projection
+        .as_ref()?
+        .snapshots
+        .iter()
+        .max_by_key(|s| s.created_at_unix_ms)?;
+    let display_name = if snap.note.trim().is_empty() {
+        snap.id.clone()
+    } else {
+        snap.note.trim().to_string()
+    };
+    Some(LatestSnapshotInfo {
+        id: snap.id.clone(),
+        display_name,
+    })
+}
+
+fn extract_live_target_labels(ir_feed: &IrFeedState) -> Vec<String> {
+    let Some(graph) = ir_feed.graph.as_ref() else {
+        return Vec::new();
+    };
+    graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind == "process")
+        .map(|n| {
+            let pid = n
+                .props
+                .get("pid")
+                .and_then(|v| v.as_i64())
+                .map(|p| format!("pid {p}"))
+                .unwrap_or_else(|| n.id.clone());
+            let name = n
+                .props
+                .get("name")
+                .or_else(|| n.props.get("program"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(n.label.as_str());
+            if name.is_empty() || name == pid {
+                pid
+            } else {
+                format!("{pid} {name}")
             }
-        }
-
-        ui.add_space(8.0);
-        ui.label(RichText::new("Step Mode").color(t.muted).size(12.0));
-        ui.label(
-            RichText::new(" Semantic Step ")
-                .color(t.ink)
-                .size(12.0)
-                .background_color(t.bg_elevated),
-        );
-
-        let (agent_label, agent_color) = match &snap.host {
-            Some(h) if h.status == "running" => ("Agent Status: Running", t.ok),
-            Some(h) if !h.status.is_empty() => ("Agent Status: Idle", t.muted),
-            _ => ("Agent Status: Offline", t.danger),
-        };
-        ui.add_space(12.0);
-        icons::status_dot(ui, agent_color);
-        ui.label(RichText::new(agent_label).color(t.ink).size(12.0));
-        ui.label(RichText::new("Step: - / -").color(t.muted).size(12.0));
-
-        let bar_w = (ui.available_width() - 140.0).clamp(80.0, 420.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 8.0), Sense::hover());
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), t.bg_elevated);
-        let fill = rect.with_max_x(rect.left() + rect.width() * 0.08);
-        ui.painter()
-            .rect_filled(fill, CornerRadius::same(4), t.purple);
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let stop = egui::Button::new(
-                RichText::new(format!("{}  Stop Session", icons::STOP))
-                    .size(14.0)
-                    .color(t.ink),
-            )
-            .fill(t.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, t.danger))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(130.0, 34.0));
-            ui.add_enabled(false, stop).on_hover_text("R1: POST /api/host/stop");
-        });
-    });
+        })
+        .collect()
 }
 
 fn badge(ui: &mut Ui, text: &str, border: Color32, fill: Color32) {
@@ -1285,6 +1333,8 @@ fn spawn_status_poller(
     slot: Arc<Mutex<StatusSnapshot>>,
     chat: Arc<Mutex<ChatState>>,
     host_up: Arc<Mutex<bool>>,
+    run_store: Arc<Mutex<RunControlStore>>,
+    egui_ctx: Option<egui::Context>,
 ) {
     std::thread::Builder::new()
         .name("petard-status-ping".into())
@@ -1293,6 +1343,17 @@ fn spawn_status_poller(
             let up = next.error.is_none() && next.host.is_some();
             if let Ok(mut g) = host_up.lock() {
                 *g = up;
+            }
+            if let Ok(mut g) = run_store.lock() {
+                if let Some(value) = raw.as_ref() {
+                    g.apply_status_value(value);
+                } else {
+                    g.mark_offline(
+                        next.error
+                            .as_deref()
+                            .unwrap_or("unreachable (:7410 / :7420)"),
+                    );
+                }
             }
             if let Ok(mut g) = slot.lock() {
                 *g = next;
@@ -1303,6 +1364,9 @@ fn spawn_status_poller(
                 } else {
                     chat::mark_unreachable(&mut g);
                 }
+            }
+            if let Some(ctx) = egui_ctx.as_ref() {
+                ctx.request_repaint();
             }
             // Pull full transcript; status payload may omit older turns.
             chat::refresh_chat(&chat);
@@ -1487,6 +1551,17 @@ mod tests {
         assert_eq!(APP_NAME, "Petard");
         assert!(!APP_NAME.contains("IDE"));
         assert_eq!(LEGACY_APP_NAME, "Petard IDE");
+    }
+
+    #[test]
+    fn windows_subsystem_attribute_hides_console_outside_tests() {
+        let src = include_str!("main.rs");
+        assert!(
+            src.contains(
+                r#"#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]"#
+            ),
+            "main.rs must suppress the Windows console window in non-test builds"
+        );
     }
 
     #[test]
