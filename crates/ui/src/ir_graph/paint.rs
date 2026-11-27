@@ -1,24 +1,44 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! IR Graph painting, chrome, and selection popover contract (PR 0 preserves current look; PR C polishes).
+//! IR Graph painting: cards, edges, header/footer chrome, hover tooltip, and selection popover.
 
-use super::feed::IrFeedState;
-use super::layout::{LaidCard, LaidGraph, RouteGeometry};
+use super::feed::{prop_text, IrFeedState};
+use super::layout::{
+    CardKind, EdgeRoute, LaidCard, LaidGraph, RouteGeometry, HEADER_H, PRIMARY_H, ROW_H,
+};
 use super::{ChromeAction, Highlight, IrViewState, ViewTransform};
 use crate::icons;
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Painter, Pos2, Rect, RichText,
-    Shape, Stroke, Ui, Vec2,
+    self, text::LayoutJob, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Galley, Id,
+    Layout, Margin, Order, Painter, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke,
+    StrokeKind, TextFormat, Ui, Vec2,
 };
-use eframe::epaint::CubicBezierShape;
+use eframe::epaint::{text::TextWrapping, CubicBezierShape};
 use egui_material_icons::icons::{
-    ICON_ADD, ICON_FULLSCREEN, ICON_LOCK, ICON_LOCK_OPEN, ICON_REMOVE,
+    ICON_ADD, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_CONTENT_COPY, ICON_EXPAND_MORE, ICON_FULLSCREEN,
+    ICON_INFO, ICON_LOCK, ICON_LOCK_OPEN, ICON_REMOVE,
 };
+use std::sync::Arc;
+
+const CARD_FILL: Color32 = Color32::from_rgb(0x10, 0x13, 0x1C);
+const LOD_FULL_MIN_ZOOM: f32 = 0.55;
+const LOD_COMPACT_MIN_ZOOM: f32 = 0.35;
+const DIMMED_CARD_ALPHA: f32 = 0.28;
+const FADED_EDGE_ALPHA: f32 = 0.15;
+const PAST_PROCESS_ALPHA: f32 = 0.45;
+const ELLIPSIS: char = '\u{2026}';
+
+const POPOVER_WIDTH: f32 = 300.0;
+const POPOVER_MAX_HEIGHT: f32 = 360.0;
+const POPOVER_GAP: f32 = 12.0;
+const POPOVER_MARGIN: f32 = 8.0;
+const POPOVER_PADDING: f32 = 12.0;
+const POPOVER_HEADER_RESERVE: f32 = 52.0;
+const POPOVER_SCROLL_FALLBACK_HEIGHT: f32 = 220.0;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum PopoverAction {
     Close,
     SelectCard(String),
@@ -27,53 +47,65 @@ pub enum PopoverAction {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct PopoverResponse {
     pub rect: Rect,
     pub action: Option<PopoverAction>,
 }
 
-#[allow(dead_code)]
-pub fn place_popover(_anchor: Rect, _size: Vec2, _canvas: Rect) -> Option<Rect> {
-    None
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardDetail {
+    Full,
+    Compact,
+    Macro,
 }
 
-#[allow(dead_code)]
-pub fn draw_selection_popover(
-    _ctx: &egui::Context,
-    _t: &Tokens,
-    _g: &LaidGraph,
-    _card: &LaidCard,
-    _anchor: Rect,
-    _canvas: Rect,
-) -> Option<PopoverResponse> {
-    None
+fn card_detail(zoom: f32) -> CardDetail {
+    if zoom >= LOD_FULL_MIN_ZOOM {
+        CardDetail::Full
+    } else if zoom >= LOD_COMPACT_MIN_ZOOM {
+        CardDetail::Compact
+    } else {
+        CardDetail::Macro
+    }
 }
 
-#[allow(dead_code)]
-pub fn hover_tooltip(_ui: &mut Ui, _t: &Tokens, _card: &LaidCard) {}
-
-pub fn draw_header(
-    ui: &mut Ui,
-    t: &Tokens,
-    _g: &LaidGraph,
-    _showing_past: bool,
-) -> Option<ChromeAction> {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("SEMANTIC IR GRAPH")
-                .strong()
-                .color(t.ink)
-                .size(13.0),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new("Data Flow").color(t.purple).size(11.0));
-            ui.label(RichText::new("·").color(t.muted));
-            ui.label(RichText::new("Memory Flow").color(t.cyan).size(11.0));
-        });
-    });
-    None
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeEmphasis {
+    Normal,
+    Incident,
+    Faded,
 }
+
+/// Font size for `base` px at `zoom`, snapped to half pixels so smooth zoom
+/// does not rasterize a new glyph size every frame.
+fn scaled_font(base: f32, zoom: f32) -> f32 {
+    ((base * zoom * 2.0).round() / 2.0).max(1.0)
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()))
+}
+
+fn accent_for(t: &Tokens, class: &str) -> Color32 {
+    if class == "memory" {
+        t.cyan
+    } else {
+        t.purple
+    }
+}
+
+fn flow_color(t: &Tokens, flow: &str) -> Color32 {
+    accent_for(t, if flow == "memory" { "memory" } else { "logic" })
+}
+
+fn title_color(t: &Tokens, accent: Color32) -> Color32 {
+    mix(accent, t.ink, 0.35)
+}
+
+// ---------------------------------------------------------------------------
+// Graph canvas
+// ---------------------------------------------------------------------------
 
 pub fn paint_graph(
     painter: &Painter,
@@ -83,107 +115,667 @@ pub fn paint_graph(
     hl: &Highlight,
 ) {
     let canvas = painter.clip_rect();
-    for e in &g.routes {
-        let color = if e.flow == "memory" { t.cyan } else { t.purple };
-        match &e.geometry {
-            RouteGeometry::Bezier([p0, p1, p2, p3]) => {
-                let a_c = xf.to_screen(*p0);
-                let ctrl1 = xf.to_screen(*p1);
-                let ctrl2 = xf.to_screen(*p2);
-                let b_c = xf.to_screen(*p3);
-                painter.add(CubicBezierShape::from_points_stroke(
-                    [a_c, ctrl1, ctrl2, b_c],
-                    false,
-                    Color32::TRANSPARENT,
-                    Stroke::new(1.6_f32, color.gamma_multiply(0.85)),
-                ));
-                paint_arrow(painter, a_c, b_c, color);
-            }
-            RouteGeometry::Polyline(pts) if pts.len() >= 2 => {
-                let screen: Vec<Pos2> = pts.iter().map(|p| xf.to_screen(*p)).collect();
-                painter.add(Shape::line(
-                    screen.clone(),
-                    Stroke::new(1.6_f32, color.gamma_multiply(0.85)),
-                ));
-                let n = screen.len();
-                paint_arrow(painter, screen[n - 2], screen[n - 1], color);
-            }
-            RouteGeometry::Polyline(_) => {}
+    let zoom = xf.zoom;
+    let dimming = !hl.set.is_empty();
+
+    for frame in &g.group_frames {
+        paint_group_frame(
+            painter,
+            t,
+            &frame.key,
+            xf.rect_to_screen(frame.rect),
+            xf.rect_to_screen(frame.collapse_rect),
+            zoom,
+        );
+    }
+
+    let emphasis_of = |route: &EdgeRoute| {
+        if !dimming {
+            EdgeEmphasis::Normal
+        } else if is_incident(route, hl) {
+            EdgeEmphasis::Incident
+        } else {
+            EdgeEmphasis::Faded
+        }
+    };
+    for pass in [
+        EdgeEmphasis::Faded,
+        EdgeEmphasis::Normal,
+        EdgeEmphasis::Incident,
+    ] {
+        for route in g.routes.iter().filter(|r| emphasis_of(r) == pass) {
+            paint_route(painter, t, route, xf, pass);
         }
     }
 
+    let detail = card_detail(zoom);
     for card in &g.cards {
         let rect = xf.rect_to_screen(card.rect);
         if !canvas.intersects(rect) {
             continue;
         }
-        let is_mem = card.class == "memory";
-        let accent = if is_mem { t.cyan } else { t.purple };
+        let alpha = if dimming && !hl.set.contains(&card.id) {
+            DIMMED_CARD_ALPHA
+        } else {
+            1.0
+        };
         let selected = hl.focus.as_deref() == Some(card.id.as_str());
-        let fill = t.bg_panel;
-        painter.rect_filled(rect, CornerRadius::same(6), fill);
-        painter.rect_stroke(
+        let expand_rect = card.expand_rect.map(|r| xf.rect_to_screen(r));
+        paint_card(
+            painter,
+            t,
+            card,
             rect,
-            CornerRadius::same(6),
-            Stroke::new(if selected { 2.2_f32 } else { 1.2_f32 }, accent),
-            egui::StrokeKind::Outside,
-        );
-        let header =
-            Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + 18.0 * xf.zoom));
-        painter.rect_filled(
-            header,
-            CornerRadius {
-                nw: 6,
-                ne: 6,
-                sw: 0,
-                se: 0,
-            },
-            accent.gamma_multiply(0.22),
-        );
-        painter.text(
-            header.left_center() + Vec2::new(8.0 * xf.zoom, 0.0),
-            Align2::LEFT_CENTER,
-            format!(
-                "{} ({})",
-                short_kind(&card.display.title),
-                card.display.badge
-            ),
-            FontId::proportional((10.0 * xf.zoom).clamp(8.0, 13.0)),
-            accent,
-        );
-        let label = truncate(&card.display.primary, 28);
-        painter.text(
-            Pos2::new(rect.left() + 8.0 * xf.zoom, header.bottom() + 6.0 * xf.zoom),
-            Align2::LEFT_TOP,
-            label,
-            FontId::proportional((12.0 * xf.zoom).clamp(9.0, 15.0)),
-            t.ink,
-        );
-        let id_short = truncate(&card.id, 22);
-        painter.text(
-            Pos2::new(rect.left() + 8.0 * xf.zoom, rect.bottom() - 14.0 * xf.zoom),
-            Align2::LEFT_BOTTOM,
-            id_short,
-            FontId::monospace((10.0 * xf.zoom).clamp(8.0, 12.0)),
-            t.muted,
+            expand_rect,
+            zoom,
+            detail,
+            alpha,
+            selected,
         );
     }
 }
 
-fn paint_arrow(painter: &Painter, from: Pos2, tip: Pos2, color: Color32) {
-    let mut dir = tip - from;
-    if dir.length_sq() > 1e-6 {
-        dir = dir.normalized();
-    } else {
-        dir = Vec2::new(0.0, 1.0);
+fn is_incident(route: &EdgeRoute, hl: &Highlight) -> bool {
+    let both_highlighted = hl.set.contains(&route.from_card) && hl.set.contains(&route.to_card);
+    let touches_focus = hl
+        .focus
+        .as_deref()
+        .is_none_or(|f| route.from_card == f || route.to_card == f);
+    both_highlighted && touches_focus
+}
+
+fn paint_group_frame(
+    painter: &Painter,
+    t: &Tokens,
+    key: &str,
+    rect: Rect,
+    collapse: Rect,
+    zoom: f32,
+) {
+    if !painter.clip_rect().intersects(rect) {
+        return;
     }
-    let left = tip - dir * 8.0 + Vec2::new(-dir.y, dir.x) * 4.0;
-    let right = tip - dir * 8.0 - Vec2::new(-dir.y, dir.x) * 4.0;
+    let radius = CornerRadius::same((10.0 * zoom).clamp(4.0, 12.0) as u8);
+    painter.rect(
+        rect,
+        radius,
+        t.cyan.gamma_multiply(0.04),
+        Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.28)),
+        StrokeKind::Inside,
+    );
+    if card_detail(zoom) == CardDetail::Macro {
+        return;
+    }
+    let pad = 10.0 * zoom;
+    let label_w = (collapse.left() - rect.left() - 2.0 * pad).max(1.0);
+    let galley = elided(
+        painter,
+        key,
+        FontId::monospace(scaled_font(10.5, zoom)),
+        mix(t.cyan, t.ink, 0.35),
+        label_w,
+    );
+    painter.galley(
+        rect.min + Vec2::new(pad, 7.0 * zoom),
+        galley,
+        Color32::PLACEHOLDER,
+    );
+    paint_pill(
+        painter,
+        t.cyan,
+        collapse,
+        ICON_EXPAND_MORE,
+        FontId::proportional(scaled_font(12.0, zoom)),
+        1.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_card(
+    painter: &Painter,
+    t: &Tokens,
+    card: &LaidCard,
+    rect: Rect,
+    expand_rect: Option<Rect>,
+    zoom: f32,
+    detail: CardDetail,
+    alpha: f32,
+    selected: bool,
+) {
+    let alpha = if card.dimmed {
+        alpha * PAST_PROCESS_ALPHA
+    } else {
+        alpha
+    };
+    let accent = accent_for(t, &card.class);
+    let radius_px = (8.0 * zoom).clamp(3.0, 10.0);
+    let radius = CornerRadius::same(radius_px as u8);
+    let (outer_glow, inner_glow) = if selected { (0.18, 0.38) } else { (0.08, 0.18) };
+
+    painter.rect_stroke(
+        rect.expand(3.5 * zoom),
+        CornerRadius::same((radius_px + 3.0) as u8),
+        Stroke::new(3.0 * zoom, accent.gamma_multiply(outer_glow * alpha)),
+        StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        rect.expand(1.2 * zoom),
+        CornerRadius::same((radius_px + 1.0) as u8),
+        Stroke::new(1.5 * zoom, accent.gamma_multiply(inner_glow * alpha)),
+        StrokeKind::Outside,
+    );
+    painter.rect_filled(rect, radius, mix(t.bg_deep, CARD_FILL, alpha.max(0.6)));
+    let border = if selected {
+        Stroke::new(2.0_f32, accent.gamma_multiply(alpha))
+    } else {
+        Stroke::new(1.25_f32, accent.gamma_multiply(0.75 * alpha))
+    };
+    painter.rect_stroke(rect, radius, border, StrokeKind::Inside);
+
+    let clip = rect.shrink(2.0 * zoom).intersect(painter.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let content = painter.with_clip_rect(clip);
+    let ink = t.ink.gamma_multiply(alpha);
+    let muted = t.muted.gamma_multiply(alpha);
+    let title_ink = title_color(t, accent).gamma_multiply(alpha);
+    let pad = 10.0 * zoom;
+    let inner_w = (rect.width() - 2.0 * pad).max(1.0);
+    let display = &card.display;
+
+    if detail == CardDetail::Macro {
+        let galley = elided(
+            &content,
+            &display.title,
+            FontId::proportional(scaled_font(11.0, zoom).max(4.0)),
+            title_ink,
+            inner_w,
+        );
+        let pos = rect.center() - galley.size() * 0.5;
+        content.galley(pos, galley, Color32::PLACEHOLDER);
+        return;
+    }
+
+    let header_top = rect.top() + 8.0 * zoom;
+    let pill_font = FontId::proportional(scaled_font(9.5, zoom));
+    let badge_w = pill_size(&content, &display.badge, &pill_font, zoom).x;
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - pad - badge_w, header_top),
+        Vec2::new(badge_w, 14.0 * zoom),
+    );
+    paint_pill(
+        &content,
+        accent,
+        badge_rect,
+        &display.badge,
+        pill_font.clone(),
+        alpha,
+    );
+    let title = elided(
+        &content,
+        &display.title,
+        FontId::proportional(scaled_font(11.0, zoom)),
+        title_ink,
+        (inner_w - badge_w - 8.0 * zoom).max(1.0),
+    );
+    content.galley(
+        Pos2::new(
+            rect.left() + pad,
+            badge_rect.center().y - title.size().y * 0.5,
+        ),
+        title,
+        Color32::PLACEHOLDER,
+    );
+
+    let primary = smart_elided(
+        &content,
+        &display.primary,
+        FontId::monospace(scaled_font(12.0, zoom)),
+        ink,
+        inner_w,
+    );
+    content.galley(
+        Pos2::new(rect.left() + pad, rect.top() + HEADER_H * zoom),
+        primary,
+        Color32::PLACEHOLDER,
+    );
+
+    if detail == CardDetail::Compact {
+        return;
+    }
+
+    let corner_text = corner_chip_text(card);
+    let corner_rect = corner_text.as_ref().map(|text| {
+        let size = pill_size(&content, text, &pill_font, zoom);
+        let default = Rect::from_min_size(
+            Pos2::new(
+                rect.right() - pad - size.x,
+                rect.bottom() - 6.0 * zoom - size.y,
+            ),
+            size,
+        );
+        expand_rect
+            .filter(|_| matches!(card.kind, CardKind::MemoryGroup { .. }))
+            .unwrap_or(default)
+    });
+
+    let row_font = FontId::monospace(scaled_font(10.5, zoom));
+    let rows_top = rect.top() + (HEADER_H + PRIMARY_H) * zoom;
+    let row_count = display.rows.len().min(3);
+    for (i, (key, value)) in display.rows.iter().take(3).enumerate() {
+        let y = rows_top + i as f32 * ROW_H * zoom;
+        let mut max_w = inner_w;
+        if let Some(chip) = corner_rect {
+            if i + 1 == row_count && chip.top() < y + ROW_H * zoom {
+                max_w = (chip.left() - rect.left() - pad - 6.0 * zoom).max(1.0);
+            }
+        }
+        let galley = key_value_galley(&content, key, value, row_font.clone(), muted, ink, max_w);
+        content.galley(
+            Pos2::new(rect.left() + pad, y),
+            galley,
+            Color32::PLACEHOLDER,
+        );
+    }
+
+    if let (Some(text), Some(chip)) = (corner_text, corner_rect) {
+        paint_pill(&content, accent, chip, &text, pill_font, alpha);
+    }
+}
+
+/// Corner chip: expand/collapse affordance for memory groups, otherwise the display tag.
+fn corner_chip_text(card: &LaidCard) -> Option<String> {
+    match &card.kind {
+        CardKind::MemoryGroup {
+            member_ids,
+            expanded,
+            ..
+        } => {
+            let icon = if *expanded {
+                ICON_EXPAND_MORE
+            } else {
+                ICON_CHEVRON_RIGHT
+            };
+            Some(format!("{icon} {}", member_ids.len()))
+        }
+        CardKind::Node => card.display.tag.clone(),
+    }
+}
+
+fn pill_size(painter: &Painter, text: &str, font: &FontId, zoom: f32) -> Vec2 {
+    let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
+    Vec2::new(galley.size().x + 10.0 * zoom, 14.0 * zoom)
+}
+
+fn paint_pill(
+    painter: &Painter,
+    accent: Color32,
+    rect: Rect,
+    text: &str,
+    font: FontId,
+    alpha: f32,
+) {
+    painter.rect(
+        rect,
+        CornerRadius::same(3),
+        accent.gamma_multiply(0.12 * alpha),
+        Stroke::new(1.0_f32, accent.gamma_multiply(0.45 * alpha)),
+        StrokeKind::Inside,
+    );
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        font,
+        mix(accent, Color32::WHITE, 0.4).gamma_multiply(alpha),
+    );
+    painter.galley(
+        rect.center() - galley.size() * 0.5,
+        galley,
+        Color32::PLACEHOLDER,
+    );
+}
+
+fn key_value_galley(
+    painter: &Painter,
+    key: &str,
+    value: &str,
+    font: FontId,
+    key_color: Color32,
+    value_color: Color32,
+    max_width: f32,
+) -> Arc<Galley> {
+    let mut job = LayoutJob::default();
+    job.append(
+        &format!("{key}: "),
+        0.0,
+        TextFormat::simple(font.clone(), key_color),
+    );
+    job.append(value, 0.0, TextFormat::simple(font, value_color));
+    job.wrap = single_row_wrap(max_width);
+    painter.layout_job(job)
+}
+
+fn single_row_wrap(max_width: f32) -> TextWrapping {
+    TextWrapping {
+        max_width: max_width.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some(ELLIPSIS),
+    }
+}
+
+/// One-row galley elided at the end to fit `max_width`.
+fn elided(
+    painter: &Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> Arc<Galley> {
+    let mut job = LayoutJob::single_section(text.to_owned(), TextFormat::simple(font, color));
+    job.wrap = single_row_wrap(max_width);
+    painter.layout_job(job)
+}
+
+/// Hex values and paths keep both ends (`0x7a4a...cb70`); other text elides at the end.
+fn smart_elided(
+    painter: &Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> Arc<Galley> {
+    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    if full.size().x <= max_width {
+        return full;
+    }
+    if !(text.starts_with("0x") || text.contains('/')) {
+        return elided(painter, text, font, color, max_width);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    let mut best = painter.layout_no_wrap(ELLIPSIS.to_string(), font.clone(), color);
+    while lo < hi {
+        let keep = (lo + hi).div_ceil(2);
+        let galley = painter.layout_no_wrap(middle_cut(&chars, keep), font.clone(), color);
+        if galley.size().x <= max_width {
+            best = galley;
+            lo = keep;
+        } else {
+            hi = keep - 1;
+        }
+    }
+    best
+}
+
+/// Keep `keep` characters split between head and tail around an ellipsis.
+fn middle_cut(chars: &[char], keep: usize) -> String {
+    if keep >= chars.len() {
+        return chars.iter().collect();
+    }
+    let head = keep.div_ceil(2);
+    let tail = keep / 2;
+    let mut out: String = chars[..head].iter().collect();
+    out.push(ELLIPSIS);
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Edges
+// ---------------------------------------------------------------------------
+
+fn paint_route(
+    painter: &Painter,
+    t: &Tokens,
+    route: &EdgeRoute,
+    xf: &ViewTransform,
+    emphasis: EdgeEmphasis,
+) {
+    let zoom = xf.zoom;
+    let color = flow_color(t, &route.flow);
+    let arrow_len = (9.0 * zoom).clamp(4.0, 10.0);
+    let (alpha, width) = match emphasis {
+        EdgeEmphasis::Normal => (0.85, (1.6 * zoom).clamp(1.0, 2.4)),
+        EdgeEmphasis::Incident => (1.0, (2.2 * zoom).clamp(1.4, 3.0)),
+        EdgeEmphasis::Faded => (FADED_EDGE_ALPHA, (1.6 * zoom).clamp(1.0, 2.4)),
+    };
+
+    let (mut path, tip, dir) = match &route.geometry {
+        RouteGeometry::Bezier(points) => {
+            let [p0, p1, p2, p3] = points.map(|p| xf.to_screen(p));
+            let dir = end_tangent(&[p0, p1, p2, p3]);
+            let back = dir * arrow_len * 0.85;
+            let curve = CubicBezierShape::from_points_stroke(
+                [p0, p1, p2 - back, p3 - back],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::NONE,
+            );
+            (curve.flatten(Some(0.4)), p3, dir)
+        }
+        RouteGeometry::Polyline(points) if points.len() >= 2 => {
+            let screen: Vec<Pos2> = points.iter().map(|p| xf.to_screen(*p)).collect();
+            let tip = *screen.last().unwrap_or(&Pos2::ZERO);
+            let dir = end_tangent(&screen);
+            (rounded_polyline(&screen, 8.0 * zoom), tip, dir)
+        }
+        RouteGeometry::Polyline(_) => return,
+    };
+    if matches!(route.geometry, RouteGeometry::Polyline(_)) {
+        trim_end(&mut path, arrow_len * 0.85);
+    }
+    if path.len() < 2 {
+        return;
+    }
+
+    if emphasis == EdgeEmphasis::Incident {
+        painter.add(Shape::line(
+            path.clone(),
+            Stroke::new((4.0 * zoom).clamp(2.0, 6.0), color.gamma_multiply(0.14)),
+        ));
+    }
+    let stroke = Stroke::new(width, color.gamma_multiply(alpha));
+    if route.derived {
+        painter.extend(Shape::dashed_line(
+            &path,
+            stroke,
+            6.0 * zoom.max(0.5),
+            4.0 * zoom.max(0.5),
+        ));
+    } else {
+        painter.add(Shape::line(path, stroke));
+    }
+    paint_arrowhead(painter, tip, dir, arrow_len, color.gamma_multiply(alpha));
+}
+
+/// Unit direction of travel at the end of a path, from the last non-degenerate segment.
+fn end_tangent(points: &[Pos2]) -> Vec2 {
+    let Some(&tip) = points.last() else {
+        return Vec2::DOWN;
+    };
+    points
+        .iter()
+        .rev()
+        .skip(1)
+        .map(|p| tip - *p)
+        .find(|d| d.length_sq() > 1e-6)
+        .map(Vec2::normalized)
+        .unwrap_or(Vec2::DOWN)
+}
+
+fn paint_arrowhead(painter: &Painter, tip: Pos2, dir: Vec2, len: f32, color: Color32) {
+    let normal = Vec2::new(-dir.y, dir.x) * (len * 0.33);
+    let base = tip - dir * len;
     painter.add(Shape::convex_polygon(
-        vec![tip, left, right],
-        color.gamma_multiply(0.9),
+        vec![tip, base + normal, base - normal],
+        color,
         Stroke::NONE,
     ));
+}
+
+/// Replace interior corners with short quadratic arcs of up to `radius`.
+fn rounded_polyline(points: &[Pos2], radius: f32) -> Vec<Pos2> {
+    if points.len() < 3 || radius <= 0.0 {
+        return points.to_vec();
+    }
+    let mut out = vec![points[0]];
+    for w in points.windows(3) {
+        let (prev, corner, next) = (w[0], w[1], w[2]);
+        let (into, out_of) = (corner - prev, next - corner);
+        let (len_in, len_out) = (into.length(), out_of.length());
+        if len_in < 1e-3 || len_out < 1e-3 {
+            out.push(corner);
+            continue;
+        }
+        let cut = radius.min(len_in * 0.5).min(len_out * 0.5);
+        let start = corner - into / len_in * cut;
+        let end = corner + out_of / len_out * cut;
+        for step in 0..=4 {
+            let s = step as f32 / 4.0;
+            let a = start.lerp(corner, s);
+            let b = corner.lerp(end, s);
+            out.push(a.lerp(b, s));
+        }
+    }
+    out.push(points[points.len() - 1]);
+    out
+}
+
+/// Pull the final point back along the last segment so the stroke ends at the arrow base.
+fn trim_end(path: &mut [Pos2], amount: f32) {
+    let n = path.len();
+    if n < 2 {
+        return;
+    }
+    let seg = path[n - 1] - path[n - 2];
+    let len = seg.length();
+    if len > 1e-3 {
+        let cut = amount.min(len - 0.5).max(0.0);
+        path[n - 1] -= seg / len * cut;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header and footer chrome
+// ---------------------------------------------------------------------------
+
+pub fn draw_header(
+    ui: &mut Ui,
+    t: &Tokens,
+    g: &LaidGraph,
+    showing_past: bool,
+) -> Option<ChromeAction> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("SEMANTIC IR GRAPH")
+                .strong()
+                .size(13.0)
+                .color(title_color(t, t.purple))
+                .extra_letter_spacing(0.8),
+        );
+        ui.label(icons::glyph(ICON_INFO, 15.0, t.muted))
+            .on_hover_ui(|ui| graph_help(ui, t));
+
+        let past = g.hidden_past_processes;
+        if past > 0 {
+            let text = if showing_past {
+                format!("Hide {past} past")
+            } else if past == 1 {
+                "1 past process".to_string()
+            } else {
+                format!("{past} past processes")
+            };
+            let chip = egui::Button::new(RichText::new(text).size(11.0).color(t.ink))
+                .fill(t.purple.gamma_multiply(0.12))
+                .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.45)))
+                .corner_radius(10);
+            if ui
+                .add(chip)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                action = Some(ChromeAction::TogglePastProcesses);
+            }
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let has_derived = g.routes.iter().any(|r| r.derived);
+            paint_legend(ui, t, has_derived);
+        });
+    });
+    action
+}
+
+fn graph_help(ui: &mut Ui, t: &Tokens) {
+    ui.set_max_width(280.0);
+    ui.label(RichText::new("Semantic IR Graph").strong().color(t.ink));
+    ui.label(
+        RichText::new("Purple cards: logic (process, thread, module, breakpoint).").color(t.muted),
+    );
+    ui.label(RichText::new("Cyan cards: memory (regions, reads, writes).").color(t.muted));
+    ui.label(
+        RichText::new(
+            "Top lane flows left to right; memory regions sit below, grouped by backing file.",
+        )
+        .color(t.muted),
+    );
+    ui.add_space(4.0);
+    ui.label(RichText::new("Scroll: zoom  -  Drag: pan  -  Click: details").color(t.muted));
+    ui.label(
+        RichText::new("Double-click: focus  -  F: fit  -  0: 100%  -  L: lock  -  Esc: clear")
+            .color(t.muted),
+    );
+}
+
+fn paint_legend(ui: &mut Ui, t: &Tokens, has_derived: bool) {
+    let mut entries = vec![
+        (t.purple, "Data Flow", false),
+        (t.cyan, "Memory Flow", false),
+    ];
+    if has_derived {
+        entries.push((t.cyan, "Derived", true));
+    }
+    let font = FontId::proportional(11.5);
+    let row_h = 15.0;
+    let swatch_w = 20.0;
+    let gap = 8.0;
+    let galleys: Vec<_> = entries
+        .iter()
+        .map(|(_, label, _)| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), t.muted)
+        })
+        .collect();
+    let text_w = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max);
+    let size = Vec2::new(swatch_w + gap + text_w, row_h * entries.len() as f32);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    for (i, ((color, _, dashed), galley)) in entries.iter().zip(galleys).enumerate() {
+        let mid_y = rect.top() + row_h * (i as f32 + 0.5);
+        let line = [
+            Pos2::new(rect.left(), mid_y),
+            Pos2::new(rect.left() + swatch_w, mid_y),
+        ];
+        let stroke = Stroke::new(2.0_f32, *color);
+        if *dashed {
+            painter.extend(Shape::dashed_line(&line, stroke, 4.0, 3.0));
+        } else {
+            painter.line_segment(line, stroke);
+        }
+        let text_pos = Pos2::new(rect.left() + swatch_w + gap, mid_y - galley.size().y * 0.5);
+        painter.galley(text_pos, galley, Color32::PLACEHOLDER);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FooterSegment {
+    Lock,
+    ZoomOut,
+    ZoomIn,
+    Fit,
+    Reset100,
 }
 
 pub fn draw_footer(
@@ -196,139 +788,740 @@ pub fn draw_footer(
     let mut action = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        let (dot, status) = if feed.reachable {
-            let ago = feed.fetched_at.elapsed().as_secs();
-            let src = g.source.as_str().if_empty("live");
+        let (dot, status, details) = if feed.reachable {
+            let source = if g.source.is_empty() {
+                "live"
+            } else {
+                g.source.as_str()
+            };
             (
                 t.ok,
+                format!("Graph updated {}s ago", feed.fetched_at.elapsed().as_secs()),
                 format!(
-                    "Graph updated {ago}s ago · v{} · {src} · {}n/{}e{}{}",
-                    g.version,
-                    g.node_count,
-                    g.edge_count,
-                    if g.truncated { " · truncated" } else { "" },
-                    if view.locked { " · locked" } else { "" },
+                    "v{} - {source} - {} nodes / {} edges",
+                    g.version, g.node_count, g.edge_count
                 ),
             )
         } else {
-            (
-                t.danger,
-                feed.last_error
-                    .clone()
-                    .unwrap_or_else(|| "IR offline".into()),
-            )
+            let err = feed
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "IR offline".into());
+            (t.danger, "IR offline".to_string(), err)
         };
-        icons::status_dot(ui, dot);
-        ui.label(RichText::new(status).color(t.muted).size(11.0));
+        Frame::NONE
+            .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.7)))
+            .corner_radius(12)
+            .inner_margin(Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    icons::status_dot(ui, dot);
+                    ui.label(RichText::new(status).color(t.muted).size(11.0));
+                });
+            })
+            .response
+            .on_hover_text(details);
+        if g.truncated {
+            ui.label(RichText::new("truncated").color(t.amber).size(11.0));
+        }
+        if view.locked {
+            ui.label(RichText::new("locked").color(t.purple).size(11.0));
+        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(egui::Button::new(icons::glyph(ICON_FULLSCREEN, 14.0, t.muted)).frame(false))
-                .on_hover_text("Fit graph")
-                .clicked()
-            {
-                action = Some(ChromeAction::FitAll);
-            }
-            ui.label(
-                RichText::new(format!("{}%", (view.xf.zoom * 100.0).round() as i32))
-                    .color(t.muted)
-                    .size(11.0),
-            );
-            if ui
-                .add(egui::Button::new(icons::glyph(ICON_ADD, 14.0, t.muted)).frame(false))
-                .on_hover_text("Zoom in")
-                .clicked()
-            {
-                action = Some(ChromeAction::ZoomIn);
-            }
-            if ui
-                .add(egui::Button::new(icons::glyph(ICON_REMOVE, 14.0, t.muted)).frame(false))
-                .on_hover_text("Zoom out")
-                .clicked()
-            {
-                action = Some(ChromeAction::ZoomOut);
-            }
-            let lock_icon = if view.locked {
-                ICON_LOCK
-            } else {
-                ICON_LOCK_OPEN
-            };
-            if ui
-                .add(
-                    egui::Button::new(icons::glyph(
-                        lock_icon,
-                        14.0,
-                        if view.locked { t.purple } else { t.muted },
-                    ))
-                    .frame(false),
-                )
-                .on_hover_text(if view.locked {
-                    "Unlock layout"
-                } else {
-                    "Lock layout"
-                })
-                .clicked()
-            {
-                action = Some(ChromeAction::ToggleLock);
-            }
+            action = segmented_zoom_bar(ui, t, view);
         });
     });
+    action
+}
 
-    if let Some(sel) = view.selected.as_ref() {
-        if let Some(card) = g.cards.iter().find(|c| &c.id == sel) {
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(format!(
-                    "Selected · {} · {} · {}",
-                    card.display.title, card.class, card.display.primary
-                ))
-                .color(t.ink)
-                .size(11.0),
+fn segmented_zoom_bar(ui: &mut Ui, t: &Tokens, view: &IrViewState) -> Option<ChromeAction> {
+    let segments = [
+        (FooterSegment::Lock, 28.0),
+        (FooterSegment::ZoomOut, 28.0),
+        (FooterSegment::ZoomIn, 28.0),
+        (FooterSegment::Fit, 28.0),
+        (FooterSegment::Reset100, 48.0),
+    ];
+    let height = 28.0;
+    let width: f32 = segments.iter().map(|(_, w)| w).sum();
+    let (bar, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect(
+        bar,
+        CornerRadius::same(6),
+        t.bg_panel,
+        Stroke::new(1.0_f32, t.border),
+        StrokeKind::Inside,
+    );
+
+    let mut action = None;
+    let mut x = bar.left();
+    for (i, (segment, w)) in segments.iter().enumerate() {
+        let rect = Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new(*w, height));
+        let resp = ui
+            .interact(rect, ui.id().with(("ir_zoom_bar", i)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let corner = CornerRadius {
+            nw: if i == 0 { 5 } else { 0 },
+            sw: if i == 0 { 5 } else { 0 },
+            ne: if i + 1 == segments.len() { 5 } else { 0 },
+            se: if i + 1 == segments.len() { 5 } else { 0 },
+        };
+        let locked = matches!(segment, FooterSegment::Lock) && view.locked;
+        if locked {
+            painter.rect_filled(rect.shrink(1.0), corner, t.purple.gamma_multiply(0.14));
+        } else if resp.hovered() {
+            painter.rect_filled(rect.shrink(1.0), corner, t.bg_elevated);
+        }
+        let (label, font, color, tip, chrome) = match segment {
+            FooterSegment::Lock => (
+                if view.locked {
+                    ICON_LOCK
+                } else {
+                    ICON_LOCK_OPEN
+                }
+                .to_string(),
+                FontId::proportional(14.0),
+                if view.locked { t.purple } else { t.muted },
+                if view.locked {
+                    "Unlock layout (L)"
+                } else {
+                    "Lock layout (L)"
+                },
+                ChromeAction::ToggleLock,
+            ),
+            FooterSegment::ZoomOut => (
+                ICON_REMOVE.to_string(),
+                FontId::proportional(14.0),
+                t.muted,
+                "Zoom out (-)",
+                ChromeAction::ZoomOut,
+            ),
+            FooterSegment::ZoomIn => (
+                ICON_ADD.to_string(),
+                FontId::proportional(14.0),
+                t.muted,
+                "Zoom in (+)",
+                ChromeAction::ZoomIn,
+            ),
+            FooterSegment::Fit => (
+                ICON_FULLSCREEN.to_string(),
+                FontId::proportional(14.0),
+                t.muted,
+                "Fit graph to view (F)",
+                ChromeAction::FitAll,
+            ),
+            FooterSegment::Reset100 => (
+                format!("{}%", (view.xf.zoom * 100.0).round() as i32),
+                FontId::monospace(11.5),
+                t.ink,
+                "Reset to 100% (0)",
+                ChromeAction::Reset100,
+            ),
+        };
+        let galley = painter.layout_no_wrap(label, font, color);
+        painter.galley(
+            rect.center() - galley.size() * 0.5,
+            galley,
+            Color32::PLACEHOLDER,
+        );
+        if i + 1 < segments.len() {
+            painter.line_segment(
+                [
+                    Pos2::new(rect.right(), bar.top() + 1.0),
+                    Pos2::new(rect.right(), bar.bottom() - 1.0),
+                ],
+                Stroke::new(1.0_f32, t.border.gamma_multiply(0.7)),
             );
-            if !card.props.is_empty() {
-                let peek: Vec<String> = card
-                    .props
-                    .iter()
-                    .take(4)
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect();
-                ui.label(RichText::new(peek.join(" · ")).color(t.muted).size(10.0));
+        }
+        if resp.on_hover_text(tip).clicked() {
+            action = Some(chrome);
+        }
+        x += w;
+    }
+    action
+}
+
+// ---------------------------------------------------------------------------
+// Hover tooltip and selection popover
+// ---------------------------------------------------------------------------
+
+pub fn hover_tooltip(ui: &mut Ui, t: &Tokens, card: &LaidCard) {
+    let accent = accent_for(t, &card.class);
+    ui.set_max_width(260.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(&card.display.title)
+                .strong()
+                .size(12.0)
+                .color(title_color(t, accent)),
+        );
+        badge(ui, accent, &card.display.badge);
+    });
+    ui.label(
+        RichText::new(&card.display.primary)
+            .monospace()
+            .size(11.5)
+            .color(t.ink),
+    );
+    for (key, value) in card.props.iter().take(6) {
+        ui.label(
+            RichText::new(format!("{key}: {}", format_prop_value(key, value)))
+                .monospace()
+                .size(10.5)
+                .color(t.muted),
+        );
+    }
+    ui.label(
+        RichText::new(card_node_id(card))
+            .monospace()
+            .size(10.0)
+            .color(t.muted.gamma_multiply(0.8)),
+    );
+}
+
+/// Place a popover of `size` beside `anchor`: right, else left, else below, else above,
+/// then clamp inside `canvas` with a margin. `None` when the anchor is off-canvas.
+pub fn place_popover(anchor: Rect, size: Vec2, canvas: Rect) -> Option<Rect> {
+    if !anchor.intersects(canvas) {
+        return None;
+    }
+    let bounds = canvas.shrink(POPOVER_MARGIN);
+    if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return None;
+    }
+    let size = Vec2::new(size.x.min(bounds.width()), size.y.min(bounds.height()));
+    let fits_x = |x: f32| x >= bounds.left() && x + size.x <= bounds.right();
+    let fits_y = |y: f32| y >= bounds.top() && y + size.y <= bounds.bottom();
+
+    let right_x = anchor.right() + POPOVER_GAP;
+    let left_x = anchor.left() - POPOVER_GAP - size.x;
+    let below_y = anchor.bottom() + POPOVER_GAP;
+    let above_y = anchor.top() - POPOVER_GAP - size.y;
+    let preferred = if fits_x(right_x) {
+        Pos2::new(right_x, anchor.top())
+    } else if fits_x(left_x) {
+        Pos2::new(left_x, anchor.top())
+    } else if fits_y(below_y) {
+        Pos2::new(anchor.left(), below_y)
+    } else if fits_y(above_y) {
+        Pos2::new(anchor.left(), above_y)
+    } else {
+        Pos2::new(right_x, anchor.top())
+    };
+    let min = Pos2::new(
+        preferred.x.clamp(bounds.left(), bounds.right() - size.x),
+        preferred.y.clamp(bounds.top(), bounds.bottom() - size.y),
+    );
+    Some(Rect::from_min_size(min, size))
+}
+
+pub fn draw_selection_popover(
+    ctx: &egui::Context,
+    t: &Tokens,
+    g: &LaidGraph,
+    card: &LaidCard,
+    anchor: Rect,
+    canvas: Rect,
+) -> Option<PopoverResponse> {
+    let id = Id::new("ir_selection_popover");
+    let max_height = POPOVER_MAX_HEIGHT.min(canvas.height() - 2.0 * POPOVER_MARGIN);
+    let last_height = ctx
+        .memory(|m| m.area_rect(id))
+        .map_or(POPOVER_SCROLL_FALLBACK_HEIGHT, |r| r.height());
+    let rect = place_popover(
+        anchor,
+        Vec2::new(POPOVER_WIDTH, last_height.min(max_height)),
+        canvas,
+    )?;
+    let accent = accent_for(t, &card.class);
+    let scroll_height = (max_height - POPOVER_HEADER_RESERVE - 2.0 * POPOVER_PADDING).max(40.0);
+    let mut action = None;
+
+    let shown = egui::Area::new(id)
+        .order(Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(t.bg_elevated)
+                .stroke(Stroke::new(1.0_f32, accent))
+                .corner_radius(8)
+                .inner_margin(Margin::same(POPOVER_PADDING as i8))
+                .show(ui, |ui| {
+                    ui.set_width(POPOVER_WIDTH - 2.0 * POPOVER_PADDING - 2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&card.display.title)
+                                .strong()
+                                .size(12.5)
+                                .color(title_color(t, accent))
+                                .extra_letter_spacing(0.6),
+                        );
+                        badge(ui, accent, &card.display.badge);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let close = egui::Button::new(icons::glyph(ICON_CLOSE, 14.0, t.muted))
+                                .frame(false);
+                            if ui.add(close).on_hover_text("Close (Esc)").clicked() {
+                                action = Some(PopoverAction::Close);
+                            }
+                        });
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&card.display.primary)
+                                .monospace()
+                                .size(12.0)
+                                .color(t.ink),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ScrollArea::vertical()
+                        .max_height(scroll_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            if let Some(a) = popover_body(ui, t, g, card) {
+                                action = Some(a);
+                            }
+                        });
+                });
+        });
+
+    let rect = shown.response.rect;
+    ctx.layer_painter(shown.response.layer_id).rect_stroke(
+        rect.expand(1.5),
+        CornerRadius::same(10),
+        Stroke::new(3.0_f32, accent.gamma_multiply(0.22)),
+        StrokeKind::Outside,
+    );
+    Some(PopoverResponse { rect, action })
+}
+
+fn popover_body(ui: &mut Ui, t: &Tokens, g: &LaidGraph, card: &LaidCard) -> Option<PopoverAction> {
+    let mut action = None;
+
+    if let CardKind::MemoryGroup {
+        key, member_ids, ..
+    } = &card.kind
+    {
+        section_label(ui, t, &format!("SEGMENTS ({})", member_ids.len()));
+        for (i, segment) in group_segments(g, card, member_ids).iter().enumerate() {
+            let clicked = clickable_row(ui, t, ui.id().with(("ir_segment", i)), |ui| {
+                ui.label(
+                    RichText::new(&segment.range)
+                        .monospace()
+                        .size(10.5)
+                        .color(t.ink),
+                );
+                ui.label(
+                    RichText::new(&segment.perms)
+                        .monospace()
+                        .size(10.5)
+                        .color(t.cyan),
+                );
+                ui.label(
+                    RichText::new(&segment.size)
+                        .monospace()
+                        .size(10.5)
+                        .color(t.muted),
+                );
+            });
+            if clicked {
+                action = Some(PopoverAction::ExpandGroupAndSelect {
+                    group: key.clone(),
+                    segment_id: segment.id.clone(),
+                });
             }
+        }
+        ui.add_space(6.0);
+    }
+
+    section_label(ui, t, "PROPERTIES");
+    if card.props.is_empty() {
+        for (key, value) in &card.display.rows {
+            property_row(ui, t, key, value);
+        }
+    } else {
+        for (key, value) in &card.props {
+            property_row(ui, t, key, &format_prop_value(key, value));
+        }
+    }
+    ui.add_space(6.0);
+
+    section_label(ui, t, "ID");
+    let node_id = card_node_id(card);
+    ui.horizontal(|ui| {
+        let copy = egui::Button::new(icons::glyph(ICON_CONTENT_COPY, 13.0, t.muted)).frame(false);
+        if ui.add(copy).on_hover_text("Copy id").clicked() {
+            action = Some(PopoverAction::CopyId(node_id.clone()));
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(&node_id)
+                    .monospace()
+                    .size(10.5)
+                    .color(t.muted),
+            )
+            .wrap(),
+        );
+    });
+    ui.add_space(6.0);
+
+    let connections: Vec<(&EdgeRoute, bool)> = g
+        .routes
+        .iter()
+        .filter_map(|r| {
+            if r.from_card == card.id {
+                Some((r, true))
+            } else if r.to_card == card.id {
+                Some((r, false))
+            } else {
+                None
+            }
+        })
+        .collect();
+    section_label(ui, t, &format!("CONNECTIONS ({})", connections.len()));
+    for (i, (route, outgoing)) in connections.iter().enumerate() {
+        let other_id = if *outgoing {
+            &route.to_card
+        } else {
+            &route.from_card
+        };
+        let other_name = g
+            .cards
+            .iter()
+            .find(|c| &c.id == other_id)
+            .map(|c| format!("{} {}", c.display.title, c.display.primary))
+            .unwrap_or_else(|| other_id.clone());
+        let color = flow_color(t, &route.flow);
+        let clicked = clickable_row(ui, t, ui.id().with(("ir_connection", i)), |ui| {
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.0, color);
+            ui.label(
+                RichText::new(if *outgoing { "out" } else { "in" })
+                    .size(10.5)
+                    .color(t.muted),
+            );
+            ui.label(
+                RichText::new(&route.kind)
+                    .monospace()
+                    .size(10.5)
+                    .color(color),
+            );
+            ui.add(egui::Label::new(RichText::new(other_name).size(11.0).color(t.ink)).truncate());
+        });
+        if clicked {
+            action = Some(PopoverAction::SelectCard(other_id.clone()));
         }
     }
     action
 }
 
-fn short_kind(kind: &str) -> &str {
-    match kind {
-        "memory_region" => "MEMORY",
-        "basic_block" => "BLOCK",
-        "address_range" => "ADDR",
-        "intent" => "INTENT",
-        other => other,
-    }
+struct SegmentRow {
+    id: String,
+    range: String,
+    perms: String,
+    size: String,
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push_str("...");
-        out
-    }
-}
-
-trait StrExt {
-    fn if_empty<'a>(&'a self, fallback: &'a str) -> &'a str;
-}
-
-impl StrExt for str {
-    fn if_empty<'a>(&'a self, fallback: &'a str) -> &'a str {
-        if self.is_empty() {
-            fallback
-        } else {
-            self
+/// Segment rows for a collapsed memory group: `props.segments` when layout provides them,
+/// else member cards present in the graph, else bare ids.
+fn group_segments(g: &LaidGraph, card: &LaidCard, member_ids: &[String]) -> Vec<SegmentRow> {
+    let from_props = |v: &serde_json::Value| -> Option<SegmentRow> {
+        let start = v.get("start")?.as_u64()?;
+        let end = v.get("end")?.as_u64()?;
+        Some(SegmentRow {
+            id: v.get("id")?.as_str()?.to_string(),
+            range: format!("0x{start:x}-0x{end:x}"),
+            perms: v
+                .get("perms")
+                .and_then(|p| p.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            size: super::feed::format_bytes(end.saturating_sub(start)),
+        })
+    };
+    if let Some(list) = card.props.get("segments").and_then(|s| s.as_array()) {
+        let rows: Vec<SegmentRow> = list.iter().filter_map(from_props).collect();
+        if !rows.is_empty() {
+            return rows;
         }
+    }
+    member_ids
+        .iter()
+        .map(|id| {
+            g.cards
+                .iter()
+                .find(|c| &c.id == id || c.raw_node_id.as_deref() == Some(id.as_str()))
+                .and_then(|c| {
+                    let mut v = serde_json::to_value(&c.props).ok()?;
+                    v["id"] = serde_json::Value::String(id.clone());
+                    from_props(&v)
+                })
+                .unwrap_or_else(|| SegmentRow {
+                    id: id.clone(),
+                    range: id.trim_start_matches("memory_region:").to_string(),
+                    perms: String::new(),
+                    size: String::new(),
+                })
+        })
+        .collect()
+}
+
+fn card_node_id(card: &LaidCard) -> String {
+    card.raw_node_id.clone().unwrap_or_else(|| card.id.clone())
+}
+
+fn section_label(ui: &mut Ui, t: &Tokens, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .size(10.0)
+            .color(t.muted)
+            .extra_letter_spacing(0.6),
+    );
+}
+
+fn property_row(ui: &mut Ui, t: &Tokens, key: &str, value: &str) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(
+            RichText::new(format!("{key}:"))
+                .monospace()
+                .size(10.5)
+                .color(t.muted),
+        );
+        ui.add(egui::Label::new(RichText::new(value).monospace().size(10.5).color(t.ink)).wrap());
+    });
+}
+
+fn badge(ui: &mut Ui, accent: Color32, text: &str) {
+    let font = FontId::proportional(10.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 10.0, 15.0), Sense::hover());
+    paint_pill(ui.painter(), accent, rect, text, font, 1.0);
+}
+
+/// Full-width row that highlights on hover and reports a click.
+fn clickable_row(ui: &mut Ui, t: &Tokens, id: Id, add_contents: impl FnOnce(&mut Ui)) -> bool {
+    let background = ui.painter().add(Shape::Noop);
+    let inner = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        add_contents(ui);
+    });
+    let rect = Rect::from_min_max(
+        Pos2::new(ui.min_rect().left(), inner.response.rect.top()),
+        Pos2::new(ui.max_rect().right(), inner.response.rect.bottom()),
+    )
+    .expand2(Vec2::new(2.0, 1.0));
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().set(
+            background,
+            Shape::rect_filled(rect, CornerRadius::same(4), t.bg_panel),
+        );
+    }
+    resp.clicked()
+}
+
+fn format_prop_value(key: &str, value: &serde_json::Value) -> String {
+    let is_address = matches!(key, "addr" | "start" | "end" | "base");
+    match value.as_u64() {
+        Some(n) if is_address => format!("0x{n:x}"),
+        _ => prop_text(value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canvas() -> Rect {
+        Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(900.0, 600.0))
+    }
+
+    fn card_at(x: f32, y: f32) -> Rect {
+        Rect::from_min_size(Pos2::new(x, y), Vec2::new(200.0, 90.0))
+    }
+
+    fn popover_size() -> Vec2 {
+        Vec2::new(POPOVER_WIDTH, 240.0)
+    }
+
+    fn assert_inside_margin(r: Rect) {
+        let bounds = canvas().shrink(POPOVER_MARGIN);
+        assert!(bounds.contains_rect(r), "{r:?} not inside {bounds:?}");
+    }
+
+    #[test]
+    fn popover_prefers_right_of_card_with_aligned_top() {
+        let anchor = card_at(300.0, 200.0);
+        let r = place_popover(anchor, popover_size(), canvas()).expect("placed");
+        assert_eq!(r.left(), anchor.right() + POPOVER_GAP);
+        assert_eq!(r.top(), anchor.top());
+        assert_eq!(r.size(), popover_size());
+    }
+
+    #[test]
+    fn popover_flips_left_near_right_edge() {
+        let anchor = card_at(760.0, 200.0);
+        let r = place_popover(anchor, popover_size(), canvas()).expect("placed");
+        assert_eq!(r.right(), anchor.left() - POPOVER_GAP);
+        assert_eq!(r.top(), anchor.top());
+        assert_inside_margin(r);
+    }
+
+    #[test]
+    fn popover_goes_below_then_above_when_no_side_fits() {
+        let wide = Rect::from_min_size(Pos2::new(250.0, 80.0), Vec2::new(600.0, 90.0));
+        let r = place_popover(wide, popover_size(), canvas()).expect("placed");
+        assert_eq!(r.top(), wide.bottom() + POPOVER_GAP);
+        assert_inside_margin(r);
+
+        let low = Rect::from_min_size(Pos2::new(250.0, 520.0), Vec2::new(600.0, 90.0));
+        let r = place_popover(low, popover_size(), canvas()).expect("placed");
+        assert_eq!(r.bottom(), low.top() - POPOVER_GAP);
+        assert_inside_margin(r);
+    }
+
+    #[test]
+    fn popover_stays_inside_canvas_at_every_corner_and_edge() {
+        let c = canvas();
+        let anchors = [
+            card_at(c.left() - 120.0, c.top() - 60.0),
+            card_at(c.right() - 80.0, c.top() - 60.0),
+            card_at(c.left() - 120.0, c.bottom() - 30.0),
+            card_at(c.right() - 80.0, c.bottom() - 30.0),
+            card_at(c.left() + 4.0, c.center().y),
+            card_at(c.right() - 204.0, c.center().y),
+            card_at(c.center().x, c.top() + 2.0),
+            card_at(c.center().x, c.bottom() - 92.0),
+        ];
+        for anchor in anchors {
+            let r = place_popover(anchor, popover_size(), c).expect("placed");
+            assert_inside_margin(r);
+        }
+    }
+
+    #[test]
+    fn popover_shrinks_to_canvas_when_larger() {
+        let small = Rect::from_min_size(Pos2::ZERO, Vec2::new(250.0, 180.0));
+        let anchor = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(60.0, 40.0));
+        let r = place_popover(anchor, Vec2::new(POPOVER_WIDTH, 400.0), small).expect("placed");
+        assert!(small.shrink(POPOVER_MARGIN).contains_rect(r));
+        assert_eq!(r.size(), small.shrink(POPOVER_MARGIN).size());
+    }
+
+    #[test]
+    fn popover_hidden_when_anchor_off_canvas() {
+        let c = canvas();
+        assert!(place_popover(card_at(c.right() + 50.0, 200.0), popover_size(), c).is_none());
+        assert!(place_popover(card_at(c.left() - 400.0, 200.0), popover_size(), c).is_none());
+        assert!(place_popover(card_at(300.0, c.bottom() + 10.0), popover_size(), c).is_none());
+    }
+
+    #[test]
+    fn zoom_lod_thresholds() {
+        assert_eq!(card_detail(1.0), CardDetail::Full);
+        assert_eq!(card_detail(0.55), CardDetail::Full);
+        assert_eq!(card_detail(0.54), CardDetail::Compact);
+        assert_eq!(card_detail(0.35), CardDetail::Compact);
+        assert_eq!(card_detail(0.34), CardDetail::Macro);
+    }
+
+    #[test]
+    fn scaled_font_snaps_to_half_pixels() {
+        assert_eq!(scaled_font(12.0, 1.0), 12.0);
+        assert_eq!(scaled_font(12.0, 0.87), 10.5);
+        assert_eq!(scaled_font(10.0, 0.01), 1.0);
+    }
+
+    #[test]
+    fn middle_cut_keeps_both_ends() {
+        let chars: Vec<char> = "0x7a4a7390cb70".chars().collect();
+        assert_eq!(middle_cut(&chars, 8), "0x7a\u{2026}cb70");
+        assert_eq!(middle_cut(&chars, 99), "0x7a4a7390cb70");
+        assert_eq!(middle_cut(&chars, 0), "\u{2026}");
+    }
+
+    #[test]
+    fn end_tangent_uses_last_non_degenerate_segment() {
+        let pts = [
+            Pos2::new(0.0, 0.0),
+            Pos2::new(10.0, 0.0),
+            Pos2::new(10.0, 0.0),
+        ];
+        assert_eq!(end_tangent(&pts), Vec2::new(1.0, 0.0));
+        let bezier = [
+            Pos2::new(0.0, 0.0),
+            Pos2::new(0.0, 30.0),
+            Pos2::new(50.0, 40.0),
+            Pos2::new(50.0, 80.0),
+        ];
+        assert_eq!(end_tangent(&bezier), Vec2::new(0.0, 1.0));
+        assert_eq!(end_tangent(&[Pos2::ZERO]), Vec2::DOWN);
+    }
+
+    #[test]
+    fn rounded_polyline_keeps_endpoints_and_cuts_corners() {
+        let pts = [
+            Pos2::new(0.0, 0.0),
+            Pos2::new(0.0, 40.0),
+            Pos2::new(60.0, 40.0),
+        ];
+        let out = rounded_polyline(&pts, 8.0);
+        assert_eq!(out.first(), Some(&pts[0]));
+        assert_eq!(out.last(), Some(&pts[2]));
+        assert!(!out.contains(&pts[1]));
+        assert!(out.iter().all(|p| p.x >= 0.0 && p.y <= 40.0));
+        assert_eq!(rounded_polyline(&pts[..2], 8.0), pts[..2].to_vec());
+    }
+
+    #[test]
+    fn trim_end_stops_stroke_at_arrow_base() {
+        let mut path = vec![Pos2::new(0.0, 0.0), Pos2::new(0.0, 100.0)];
+        trim_end(&mut path, 9.0);
+        assert_eq!(path[1], Pos2::new(0.0, 91.0));
+        let mut short = vec![Pos2::new(0.0, 0.0), Pos2::new(0.0, 4.0)];
+        trim_end(&mut short, 9.0);
+        assert!(short[1].y > 0.0);
+    }
+
+    #[test]
+    fn address_props_render_as_hex() {
+        assert_eq!(
+            format_prop_value("addr", &serde_json::json!(4096)),
+            "0x1000"
+        );
+        assert_eq!(format_prop_value("len", &serde_json::json!(32)), "32");
+        assert_eq!(
+            format_prop_value("perms", &serde_json::json!("r-xp")),
+            "r-xp"
+        );
+    }
+
+    #[test]
+    fn incident_edges_require_focus_endpoint() {
+        let route = EdgeRoute {
+            id: "e".into(),
+            kind: "contains".into(),
+            from_card: "a".into(),
+            to_card: "b".into(),
+            flow: "data".into(),
+            derived: false,
+            geometry: RouteGeometry::Polyline(vec![Pos2::ZERO, Pos2::new(1.0, 1.0)]),
+        };
+        let hl = |focus: Option<&str>, set: &[&str]| Highlight {
+            focus: focus.map(str::to_string),
+            set: set.iter().map(|s| s.to_string()).collect(),
+        };
+        assert!(is_incident(&route, &hl(Some("a"), &["a", "b"])));
+        assert!(!is_incident(&route, &hl(Some("c"), &["a", "b", "c"])));
+        assert!(!is_incident(&route, &hl(Some("a"), &["a"])));
+        assert!(is_incident(&route, &hl(None, &["a", "b"])));
     }
 }

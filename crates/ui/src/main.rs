@@ -201,7 +201,7 @@ impl eframe::App for PetardApp {
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
-                draw_review_stub(ui, t, &self.ir_view);
+                draw_review_stub(ui, t);
             });
 
         // Dock composer above the footer as its own panel so egui reserves height and
@@ -1016,7 +1016,7 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
     );
 }
 
-fn draw_review_stub(ui: &mut Ui, t: &Tokens, ir_view: &IrViewState) {
+fn draw_review_stub(ui: &mut Ui, t: &Tokens) {
     ui.label(
         RichText::new("HUMAN REVIEW")
             .strong()
@@ -1039,41 +1039,11 @@ fn draw_review_stub(ui: &mut Ui, t: &Tokens, ir_view: &IrViewState) {
             );
         });
     ui.add_space(10.0);
-    if let Some(sel) = ir_view.selected_detail() {
-        ui.label(
-            RichText::new("IR selection (read-only)")
-                .color(t.purple)
-                .size(11.0),
-        );
-        ui.label(
-            RichText::new(format!("{} · {}", sel.kind, sel.class))
-                .color(t.ink)
-                .size(12.0),
-        );
-        ui.label(RichText::new(&sel.label).color(t.ink).size(12.0));
-        ui.label(
-            RichText::new(&sel.id)
-                .monospace()
-                .color(t.muted)
-                .size(11.0),
-        );
-        if !sel.props_peek.is_empty() {
-            ui.label(
-                RichText::new(&sel.props_peek)
-                    .color(t.muted)
-                    .size(10.0),
-            );
-        }
-        ui.add_space(8.0);
-    } else {
-        ui.label(
-            RichText::new(
-                "Select an IR node for details. Projection Approve/Reject wires in R2.",
-            )
+    ui.label(
+        RichText::new("Projection Approve/Reject wires in R2.")
             .color(t.muted)
             .size(12.0),
-        );
-    }
+    );
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         let reject = egui::Button::new(
