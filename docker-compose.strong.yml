@@ -4,11 +4,15 @@
 # Stronger Docker isolation overlay (Firecracker equivalent for Phase 3):
 #   docker compose -f docker-compose.yml -f docker-compose.strong.yml up --build
 #
-# Labels the IR sandbox_backend and shrinks tmpfs. MCP still on published 7400.
+# Labels the IR sandbox_backend and shrinks tmpfs. MCP 7400 and surface 7410 stay
+# published on 127.0.0.1 only (same entries as the base file, so the merge dedupes).
 
 services:
   control:
     image: petard-control:phase4
+    ports:
+      - "127.0.0.1:7400:7400"
+      - "127.0.0.1:7410:7410"
     environment:
       PETARD_SANDBOX: strong-docker
       RUST_LOG: petard_control=info

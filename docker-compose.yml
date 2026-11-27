@@ -5,8 +5,10 @@
 #   docker compose up --build
 # Stronger overlay: docker compose -f docker-compose.yml -f docker-compose.strong.yml up --build
 #
-# MCP TCP: localhost:7400
-# Surface HTTP + WS API for the Petard desktop app: http://localhost:7410/health
+# MCP TCP: 127.0.0.1:7400
+# Surface HTTP + WS API for the Petard desktop app: http://127.0.0.1:7410/health
+# Both are published on the host loopback only (no LAN exposure). Inside the
+# container they still listen on 0.0.0.0 so Docker port forwarding works.
 
 services:
   control:
@@ -16,8 +18,8 @@ services:
     image: petard-control:phase4
     container_name: petard-control
     ports:
-      - "7400:7400"
-      - "7410:7410"
+      - "127.0.0.1:7400:7400"
+      - "127.0.0.1:7410:7410"
     volumes:
       - ./workspace:/workspace
       - ./review:/review
@@ -47,7 +49,7 @@ services:
     security_opt:
       - seccomp=./seccomp/ptrace.json
       - no-new-privileges:true
-    # Isolated compose network. Host still reaches MCP via published 7400.
+    # Isolated compose network. Host still reaches MCP via loopback-published 7400.
     # Outbound internet is not required for Phase 0; tighten further later.
     networks:
       - petard_net
