@@ -1,0 +1,8 @@
+{
+  "epoch": 1,
+  "state": "stopped",
+  "stop_reason": "interrupted",
+  "target_id": "pid:40",
+  "type": "memory_epoch",
+  "write_seq": 0
+}

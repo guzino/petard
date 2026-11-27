@@ -238,6 +238,25 @@ impl EventBus {
         self.push_and_broadcast(v);
     }
 
+    /// `memory_epoch {target_id, state, epoch, write_seq, stop_reason}`. Broadcast only:
+    /// it fires on every resume and stop and would evict op evidence from the recent ring.
+    pub fn emit_memory_epoch(&self, fields: Value) {
+        self.broadcast_only("memory_epoch", fields);
+    }
+
+    /// `memory_regions_changed {target_id, epoch, hash, total, added, removed}`. Broadcast only.
+    pub fn emit_memory_regions_changed(&self, fields: Value) {
+        self.broadcast_only("memory_regions_changed", fields);
+    }
+
+    fn broadcast_only(&self, kind: &str, fields: Value) {
+        let mut v = json!({ "type": kind });
+        if let (Some(obj), Value::Object(extra)) = (v.as_object_mut(), fields) {
+            obj.extend(extra);
+        }
+        let _ = self.tx.send(v.to_string());
+    }
+
     pub fn emit_target_interrupted(&self, pid: Option<i32>, reason: &str, was_running: bool) {
         self.push_and_broadcast(json!({
             "type": "target_interrupted",

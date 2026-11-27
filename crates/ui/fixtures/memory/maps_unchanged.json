@@ -1,0 +1,14 @@
+{
+  "epoch": 0,
+  "fresh": true,
+  "hash": "f96d5d2361cfd2ab",
+  "pid": 40,
+  "regions_epoch": 0,
+  "sandbox_backend": "docker",
+  "schema": 1,
+  "state": "stopped",
+  "target_id": "pid:40",
+  "total": 15,
+  "unchanged": true,
+  "write_seq": 0
+}

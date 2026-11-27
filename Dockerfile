@@ -52,7 +52,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY targets/hello/hello.c .
-RUN gcc -O0 -g -fno-omit-frame-pointer -o hello hello.c
+COPY targets/memfixture/memfixture.c .
+RUN gcc -O0 -g -fno-omit-frame-pointer -o hello hello.c \
+    && gcc -O0 -g -fno-omit-frame-pointer -no-pie -o memfixture memfixture.c
 
 # --- runtime sandbox ---
 # Root stays read-only at compose time; compilers live in the image.
@@ -82,7 +84,9 @@ RUN apt-get update \
 COPY --from=build /usr/local/bin/petard-control /usr/local/bin/petard-control
 COPY --from=build /usr/local/bin/petard-host /usr/local/bin/petard-host
 COPY --from=hello-build /build/hello /usr/local/bin/hello
+COPY --from=hello-build /build/memfixture /usr/local/bin/memfixture
 COPY targets/hello/hello.c /opt/petard/hello.c
+COPY targets/memfixture/memfixture.c /opt/petard/memfixture.c
 COPY targets/bugsum/bugsum.c /opt/petard/bugsum.c
 COPY scripts/entrypoint.sh /usr/local/bin/petard-entrypoint.sh
 RUN chmod +x /usr/local/bin/petard-entrypoint.sh \

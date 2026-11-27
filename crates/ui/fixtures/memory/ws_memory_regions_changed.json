@@ -1,0 +1,9 @@
+{
+  "added": 1,
+  "epoch": 1,
+  "hash": "bca49159d8bfc192",
+  "removed": 0,
+  "target_id": "pid:40",
+  "total": 16,
+  "type": "memory_regions_changed"
+}

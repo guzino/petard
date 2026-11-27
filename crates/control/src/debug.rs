@@ -4,6 +4,7 @@
 //! Linux ptrace + /proc session for the target process.
 
 use crate::ir::IrGraph;
+use crate::memory::{self, MemoryView};
 use anyhow::{anyhow, bail, Context, Result};
 use nix::errno::Errno;
 use nix::sys::ptrace;
@@ -187,6 +188,7 @@ pub struct DebugSession {
     targets: std::collections::BTreeMap<i32, TargetSlot>,
     active_pid: Option<i32>,
     gate: Arc<InterruptGate>,
+    memory: Arc<MemoryView>,
     pub ir: IrGraph,
 }
 
@@ -196,12 +198,17 @@ impl DebugSession {
             targets: std::collections::BTreeMap::new(),
             active_pid: None,
             gate: Arc::new(InterruptGate::default()),
+            memory: Arc::new(MemoryView::default()),
             ir: IrGraph::new(),
         }
     }
 
     pub fn interrupt_gate(&self) -> Arc<InterruptGate> {
         Arc::clone(&self.gate)
+    }
+
+    pub fn memory_view(&self) -> Arc<MemoryView> {
+        Arc::clone(&self.memory)
     }
 
     fn active_slot(&self) -> Result<&TargetSlot> {
@@ -268,6 +275,9 @@ impl DebugSession {
             bail!("unknown target pid {pid}; call list_targets");
         }
         self.active_pid = Some(pid);
+        if let Ok(regions) = memory::read_regions(pid) {
+            self.memory.refresh_regions(pid, regions);
+        }
         let process_id = self.sync_ir_process("stopped");
         self.refresh_threads_ir(&process_id)?;
         Ok(serde_json::json!({
@@ -377,6 +387,7 @@ impl DebugSession {
             },
         );
         self.active_pid = Some(raw);
+        self.mem_launched(raw, "launch");
         let process_id = self.sync_ir_process("stopped");
         let maps = self.maps().map_err(|e| self.escalate_gone(e))?;
         self.sync_ir_maps(&maps, &process_id);
@@ -432,6 +443,7 @@ impl DebugSession {
             },
         );
         self.active_pid = Some(pid);
+        self.mem_launched(pid, "attach");
         let process_id = self.sync_ir_process("stopped");
         if let Ok(maps) = self.maps() {
             self.sync_ir_maps(&maps, &process_id);
@@ -492,6 +504,7 @@ impl DebugSession {
                     );
                 }
                 self.sync_ir_process("stopped");
+                self.mem_stopped(pid.as_raw(), "signal");
                 Ok(serde_json::json!({ "ok": true }))
             }
             Err(e) => {
@@ -506,7 +519,14 @@ impl DebugSession {
     }
 
     pub fn cont(&mut self) -> Result<serde_json::Value> {
-        self.require_live_pid()?;
+        let pid = self.require_live_pid()?.as_raw();
+        self.memory.resumed(pid);
+        let out = self.cont_inner();
+        self.mem_settle(pid, &out);
+        out
+    }
+
+    fn cont_inner(&mut self) -> Result<serde_json::Value> {
         // Classic soft-BP: step off the restored site before re-planting int3.
         self.step_past_pending_rearm()?;
         let pid = self.require_live_pid()?;
@@ -522,6 +542,14 @@ impl DebugSession {
     }
 
     pub fn step(&mut self) -> Result<serde_json::Value> {
+        let pid = self.require_live_pid()?.as_raw();
+        self.memory.resumed(pid);
+        let out = self.step_inner();
+        self.mem_settle(pid, &out);
+        out
+    }
+
+    fn step_inner(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
         let pending = self.active_slot().map(|s| s.pending_rearm).unwrap_or(None);
         if pending.is_some() {
@@ -574,6 +602,7 @@ impl DebugSession {
             bail!("data length must be 1..=1048576");
         }
         write_proc_mem(pid, addr, &data).map_err(|e| self.escalate_gone(e))?;
+        self.memory.wrote(pid.as_raw(), None);
         let process_id = self.ir.process_node_id();
         self.ir
             .record_memory_op(addr, data.len(), "write_memory", process_id.as_deref());
@@ -589,6 +618,8 @@ impl DebugSession {
     pub fn set_regs(&mut self, regs: &serde_json::Value) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
         set_user_regs(pid, regs).map_err(|e| self.escalate_gone(e))?;
+        let now = get_user_regs(pid).ok().map(|r| (pid.as_raw(), r));
+        self.memory.wrote(pid.as_raw(), now);
         Ok(serde_json::json!({ "ok": true }))
     }
 
@@ -740,8 +771,11 @@ impl DebugSession {
     }
 
     pub fn maps(&mut self) -> Result<Vec<MapEntry>> {
-        let pid = self.require_live_pid()?;
-        parse_maps(pid.as_raw()).map_err(|e| self.escalate_gone(e))
+        let pid = self.require_live_pid()?.as_raw();
+        let regions = memory::read_regions(pid).map_err(|e| self.escalate_gone(e))?;
+        let maps = regions.iter().map(MapEntry::from).collect();
+        self.memory.refresh_regions(pid, regions);
+        Ok(maps)
     }
 
     pub fn snapshot_ir(&self) -> serde_json::Value {
@@ -861,6 +895,7 @@ impl DebugSession {
             .unwrap_or_default();
         self.ir
             .set_process(pid, &binary, &args, state, "session_clear");
+        self.memory.gone(pid, state, None);
         self.gate.forget(pid);
         self.targets.remove(&pid);
         if self.active_pid == Some(pid) {
@@ -887,12 +922,17 @@ impl DebugSession {
         let process_id = self
             .ir
             .set_process(pid.as_raw(), &binary, &args, state, "process_gone");
-        if let WaitStatus::Exited(_, code) = status {
+        let exit_code = match status {
+            WaitStatus::Exited(_, code) => Some(*code),
+            _ => None,
+        };
+        if let Some(code) = exit_code {
             if let Some(node) = self.ir.nodes.get_mut(&process_id) {
                 node.props
                     .insert("exit_code".into(), serde_json::json!(code));
             }
         }
+        self.memory.gone(pid.as_raw(), state, exit_code);
         self.gate.forget(pid.as_raw());
         self.targets.remove(&pid.as_raw());
         if self.active_pid == Some(pid.as_raw()) {
@@ -935,6 +975,42 @@ impl DebugSession {
             .unwrap_or_default();
         self.ir
             .sync_breakpoints(bps.into_iter(), process_id.as_deref());
+        if let Ok(slot) = self.active_slot() {
+            let shadow = slot
+                .breakpoints
+                .values()
+                .filter_map(|b| Some((b.addr, b.original?)))
+                .collect();
+            self.memory.set_breakpoints(slot.pid.as_raw(), shadow);
+        }
+    }
+
+    fn mem_launched(&self, pid: i32, reason: &str) {
+        let program = self
+            .active_program()
+            .unwrap_or_else(|| format!("pid:{pid}"));
+        let regions = memory::read_regions(pid).unwrap_or_default();
+        let regs = get_user_regs(Pid::from_raw(pid)).ok().map(|r| (pid, r));
+        self.memory.launched(pid, &program, reason, regions, regs);
+    }
+
+    fn mem_stopped(&self, pid: i32, reason: &str) {
+        let regions = memory::read_regions(pid).ok();
+        let regs = get_user_regs(Pid::from_raw(pid)).ok().map(|r| (pid, r));
+        self.memory.stopped(pid, reason, regions, regs);
+    }
+
+    /// After a resume returns: record the stop, unless the target is already gone.
+    fn mem_settle(&self, pid: i32, out: &Result<serde_json::Value>) {
+        if !self.targets.contains_key(&pid) {
+            return;
+        }
+        let reason = out
+            .as_ref()
+            .ok()
+            .and_then(|v| v["stop_reason"]["kind"].as_str())
+            .unwrap_or("error");
+        self.mem_stopped(pid, reason);
     }
 
     fn sync_ir_maps(&mut self, maps: &[MapEntry], process_id: &str) {
@@ -1354,27 +1430,21 @@ fn wait_for_stop(pid: Pid) -> Result<WaitStatus> {
 }
 
 fn parse_maps(pid: i32) -> Result<Vec<MapEntry>> {
-    let text = fs::read_to_string(format!("/proc/{pid}/maps")).context("read maps")?;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let range = parts.next().unwrap_or("");
-        let perms = parts.next().unwrap_or("").to_string();
-        let _offset = parts.next();
-        let _dev = parts.next();
-        let _inode = parts.next();
-        let path = parts.collect::<Vec<_>>().join(" ");
-        let mut segs = range.split('-');
-        let start = u64::from_str_radix(segs.next().unwrap_or("0"), 16).unwrap_or(0);
-        let end = u64::from_str_radix(segs.next().unwrap_or("0"), 16).unwrap_or(0);
-        out.push(MapEntry {
-            start,
-            end,
-            perms,
-            path,
-        });
+    Ok(memory::read_regions(pid)?
+        .iter()
+        .map(MapEntry::from)
+        .collect())
+}
+
+impl From<&memory::MemRegion> for MapEntry {
+    fn from(r: &memory::MemRegion) -> Self {
+        Self {
+            start: r.start,
+            end: r.end,
+            perms: r.perms.clone(),
+            path: r.path.clone(),
+        }
     }
-    Ok(out)
 }
 
 fn read_proc_mem(pid: Pid, addr: u64, buf: &mut [u8]) -> Result<()> {
