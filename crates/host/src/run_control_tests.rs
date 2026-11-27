@@ -1759,12 +1759,14 @@ async fn d_m6_mcp_tools_never_emit_duplicate_host_op_and_multi_read_runs_all_rea
     }
 
     // Both read_memory calls must reach MCP (neither skipped as redundant inspect).
-    let calls = mcp_calls.lock().unwrap();
-    assert_eq!(calls.len(), 2, "expected both reads to hit MCP: {calls:?}");
-    assert_eq!(calls[0]["name"], "read_memory");
-    assert_eq!(calls[0]["arguments"]["addr"], "0x4040c0");
-    assert_eq!(calls[1]["name"], "read_memory");
-    assert_eq!(calls[1]["arguments"]["addr"], "0x404158");
+    {
+        let calls = mcp_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "expected both reads to hit MCP: {calls:?}");
+        assert_eq!(calls[0]["name"], "read_memory");
+        assert_eq!(calls[0]["arguments"]["addr"], "0x4040c0");
+        assert_eq!(calls[1]["name"], "read_memory");
+        assert_eq!(calls[1]["arguments"]["addr"], "0x404158");
+    }
 
     // MCP tools must NOT emit duplicate /events/host_op placeholders.
     assert!(
