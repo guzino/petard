@@ -3,12 +3,13 @@
 
 //! Petard IDE native shell (R0): mockup chrome + host status ping + WS ops console.
 
+mod brand;
 mod bus;
 mod icons;
 mod theme;
 
 use bus::{BusState, OpRow};
-use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, TextureHandle, Ui, Vec2};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -55,6 +56,7 @@ pub(crate) enum NavId {
 
 struct PetardApp {
     tokens: Tokens,
+    logo: TextureHandle,
     nav: NavId,
     status: Arc<Mutex<StatusSnapshot>>,
     bus: Arc<Mutex<BusState>>,
@@ -66,6 +68,7 @@ impl PetardApp {
         let tokens = Tokens::default();
         egui_material_icons::initialize(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &tokens);
+        let logo = brand::load_logo(&cc.egui_ctx);
         let status = Arc::new(Mutex::new(StatusSnapshot::default()));
         let bus = Arc::new(Mutex::new(BusState::default()));
         let host_up = Arc::new(Mutex::new(false));
@@ -73,6 +76,7 @@ impl PetardApp {
         bus::spawn_bus_poller(Arc::clone(&bus), host_up);
         Self {
             tokens,
+            logo,
             nav: NavId::IrGraph,
             status,
             bus,
@@ -109,7 +113,7 @@ impl eframe::App for PetardApp {
             .exact_height(52.0)
             .frame(Frame::NONE.fill(t.bg_deep).inner_margin(egui::Margin::symmetric(14, 8)))
             .show(ctx, |ui| {
-                draw_top_bar(ui, t, &snap);
+                draw_top_bar(ui, t, &snap, &self.logo);
             });
 
         egui::TopBottomPanel::bottom("footer")
@@ -175,10 +179,14 @@ impl eframe::App for PetardApp {
     }
 }
 
-fn draw_top_bar(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot) {
+fn draw_top_bar(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot, logo: &TextureHandle) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        ui.label(RichText::new("P").size(18.0).strong().color(t.purple));
+        ui.add(
+            egui::Image::new(logo)
+                .fit_to_exact_size(Vec2::splat(28.0))
+                .corner_radius(CornerRadius::same(6)),
+        );
         ui.label(
             RichText::new("Petard IDE")
                 .size(18.0)
@@ -705,7 +713,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([960.0, 640.0])
-            .with_title("Petard IDE"),
+            .with_title("Petard IDE")
+            .with_icon(brand::window_icon()),
         ..Default::default()
     };
     eframe::run_native(
