@@ -1,0 +1,2557 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Human Review projection: per-project baselines, live working tree, immutable revisions,
+//! the stale-approval guard, and export from frozen revision trees.
+//!
+//! Layout under `/review/projects/<project_id>/`:
+//! `state.json`, `baseline/` + `baseline.json`, `revs/rev-<N>/{rev.json, tree/, DIFF.patch}`.
+//! Approve / reject / export are driven only by the HTTP surface, never by MCP tools.
+
+use crate::diff_engine::{self, DiffFile, DiffLine, DiffStats, PatchPiece};
+use crate::ir::{IrGraph, NodeKind};
+use crate::snapshot::SnapshotMeta;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const TOUCH_DEBOUNCE: Duration = Duration::from_millis(400);
+const LIVE_CACHE_TTL: Duration = Duration::from_millis(1000);
+const MAX_CONTEXT_LINES: u32 = 2000;
+const MAX_EVIDENCE_OPS: usize = 8;
+const IGNORED_DIRS: [&str; 9] = [
+    ".git",
+    ".petard",
+    "target",
+    "build",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    ".mypy_cache",
+    ".pytest_cache",
+];
+const IGNORED_EXTS: [&str; 6] = ["o", "so", "a", "obj", "pyc", "d"];
+const EVIDENCE_TOOLS: [&str; 10] = [
+    "write_memory",
+    "set_regs",
+    "read_memory",
+    "set_breakpoint",
+    "evaluate",
+    "step",
+    "run_binary",
+    "exec_build",
+    "record_test",
+    "record_trace",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionStatus {
+    #[default]
+    Idle,
+    Evolving,
+    Proposed,
+    Approved,
+    NeedsRevision,
+    Exported,
+}
+
+impl ProjectionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProjectionStatus::Idle => "idle",
+            ProjectionStatus::Evolving => "evolving",
+            ProjectionStatus::Proposed => "proposed",
+            ProjectionStatus::Approved => "approved",
+            ProjectionStatus::NeedsRevision => "needs_revision",
+            ProjectionStatus::Exported => "exported",
+        }
+    }
+
+    fn is_live(self) -> bool {
+        matches!(self, ProjectionStatus::Idle | ProjectionStatus::Evolving)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffScope {
+    #[default]
+    Cumulative,
+    Delta,
+    SinceRev,
+}
+
+impl DiffScope {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "cumulative" | "" => Some(DiffScope::Cumulative),
+            "delta" => Some(DiffScope::Delta),
+            "since_rev" => Some(DiffScope::SinceRev),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationBadge {
+    Verified,
+    Failing,
+    Stale,
+    #[default]
+    Unverified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceFlow {
+    Logic,
+    Memory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceChip {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub flow: EvidenceFlow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpChip {
+    pub op_id: String,
+    pub tool: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionProvenance {
+    pub summary: String,
+    pub rationale: String,
+    pub verification: VerificationBadge,
+    pub verification_basis: String,
+    pub model_confidence: Option<String>,
+    pub ir_node_ids: Vec<EvidenceChip>,
+    pub evidence_ops: Vec<OpChip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct IrDiffSummary {
+    pub added_nodes: usize,
+    pub removed_nodes: usize,
+    pub changed_nodes: usize,
+    pub raw_patch_href: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestResultItem {
+    pub id: String,
+    pub name: String,
+    pub result: String,
+    pub source: String,
+    pub rev: u32,
+    pub tree_hash: String,
+    pub stale: bool,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstraintKind {
+    Contract,
+    Intent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstraintAuthor {
+    Human,
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConstraintItem {
+    pub id: String,
+    pub key: String,
+    pub kind: ConstraintKind,
+    pub text: String,
+    pub author: ConstraintAuthor,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionBrief {
+    pub rev: u32,
+    pub status: ProjectionStatus,
+    pub summary: String,
+    pub at_ms: u64,
+    pub additions: usize,
+    pub deletions: usize,
+    /// Human decision note (approve note or reject reason); kept out of the constraint list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectionView {
+    pub project_id: String,
+    pub revision: u32,
+    pub status: ProjectionStatus,
+    pub etag: String,
+    pub updated_at_unix_ms: u64,
+    pub ir_version: u32,
+    pub tree_hash: String,
+    pub working_tree_dirty: bool,
+    pub changed_since_proposed: Vec<String>,
+    pub scope: DiffScope,
+    pub base_rev: Option<u32>,
+    pub stats: DiffStats,
+    pub provenance: ProjectionProvenance,
+    pub files: Vec<DiffFile>,
+    pub ir_diff_summary: IrDiffSummary,
+    pub tests: Vec<TestResultItem>,
+    pub snapshots: Vec<SnapshotMeta>,
+    pub constraints: Vec<ConstraintItem>,
+    pub history: Vec<RevisionBrief>,
+}
+
+/// Optional agent-supplied `project` MCP args. None of them can move status past `proposed`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProposeArgs {
+    pub summary: Option<String>,
+    pub rationale: Option<String>,
+    pub confidence: Option<String>,
+    pub confidence_note: Option<String>,
+    #[serde(default)]
+    pub evidence_node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ViewQuery {
+    pub scope: DiffScope,
+    pub rev: Option<u32>,
+    pub base: Option<u32>,
+}
+
+#[derive(Debug)]
+pub struct ReviewError {
+    pub status: u16,
+    pub body: Value,
+}
+
+impl ReviewError {
+    fn new(status: u16, reason: &str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: json!({ "reason": reason, "error": message.into() }),
+        }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(400, "bad_request", message)
+    }
+
+    fn not_found(reason: &str, message: impl Into<String>) -> Self {
+        Self::new(404, reason, message)
+    }
+
+    fn conflict(body: Value) -> Self {
+        Self { status: 409, body }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self::new(500, "internal", message)
+    }
+}
+
+impl From<std::io::Error> for ReviewError {
+    fn from(e: std::io::Error) -> Self {
+        Self::internal(e.to_string())
+    }
+}
+
+impl From<anyhow::Error> for ReviewError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::internal(format!("{e:#}"))
+    }
+}
+
+impl From<serde_json::Error> for ReviewError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::internal(e.to_string())
+    }
+}
+
+pub type ReviewResult<T> = Result<T, ReviewError>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub hash: String,
+    pub size: u64,
+    #[serde(default)]
+    pub exec: bool,
+}
+
+pub type Manifest = BTreeMap<String, FileEntry>;
+
+pub fn tree_hash(manifest: &Manifest) -> String {
+    let mut buf = Vec::new();
+    for (path, entry) in manifest {
+        buf.extend_from_slice(path.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(entry.hash.as_bytes());
+        buf.push(if entry.exec { b'x' } else { b'-' });
+        buf.push(b'\n');
+    }
+    diff_engine::fnv_hex12(&buf)
+}
+
+fn changed_paths(a: &Manifest, b: &Manifest) -> Vec<String> {
+    let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    keys.into_iter()
+        .filter(|k| a.get(*k) != b.get(*k))
+        .cloned()
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionState {
+    project_id: String,
+    root: PathBuf,
+    git_head: Option<String>,
+    baseline_at_ms: u64,
+    #[serde(default)]
+    baseline_source: String,
+    #[serde(default)]
+    baseline_ir: BTreeMap<String, u64>,
+    status: ProjectionStatus,
+    latest_rev: u32,
+    #[serde(default)]
+    history: Vec<RevisionBrief>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RevisionRecord {
+    rev: u32,
+    tree_hash: String,
+    at_ms: u64,
+    manifest: Manifest,
+    summary: String,
+    #[serde(default)]
+    rationale: String,
+    #[serde(default)]
+    confidence: Option<String>,
+    #[serde(default)]
+    confidence_note: Option<String>,
+    #[serde(default)]
+    evidence_node_ids: Vec<String>,
+    #[serde(default)]
+    evidence_ops: Vec<OpChip>,
+    ir_version: u32,
+    #[serde(default)]
+    ir_nodes: BTreeMap<String, u64>,
+    stats: DiffStats,
+}
+
+struct Session {
+    state: SessionState,
+    dir: PathBuf,
+    baseline: Manifest,
+    baseline_hash: String,
+    revs: BTreeMap<u32, RevisionRecord>,
+}
+
+struct LiveTree {
+    manifest: Manifest,
+    tree_hash: String,
+    scanned_at: Instant,
+    changed_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeRef {
+    Baseline,
+    Rev(u32),
+    Live,
+}
+
+pub struct ReviewStore {
+    workspace: PathBuf,
+    review: PathBuf,
+    projects: PathBuf,
+    session: Option<Session>,
+    live: Option<LiveTree>,
+    dirty: bool,
+    touch_gen: u64,
+}
+
+impl ReviewStore {
+    /// Restores the last active session from `/review/projects/active.json` when present.
+    pub fn new(workspace: impl Into<PathBuf>, review: impl Into<PathBuf>) -> Self {
+        let review = review.into();
+        let projects = review.join("projects");
+        let mut store = Self {
+            workspace: workspace.into(),
+            review,
+            projects,
+            session: None,
+            live: None,
+            dirty: true,
+            touch_gen: 0,
+        };
+        let active = fs::read_to_string(store.projects.join("active.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| {
+                v.get("project_id")
+                    .and_then(|p| p.as_str())
+                    .map(str::to_string)
+            });
+        if let Some(id) = active {
+            match store.load_session(&id) {
+                Ok(s) => store.session = Some(s),
+                Err(e) => {
+                    tracing::warn!(project_id = %id, "review session not restored: {:?}", e.body)
+                }
+            }
+        }
+        store
+    }
+
+    pub fn project_root(&self) -> Option<&Path> {
+        self.session.as_ref().map(|s| s.state.root.as_path())
+    }
+
+    pub fn latest_rev(&self) -> u32 {
+        self.session
+            .as_ref()
+            .map(|s| s.state.latest_rev)
+            .unwrap_or(0)
+    }
+
+    pub fn touch_generation(&self) -> u64 {
+        self.touch_gen
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn load_session(&self, project_id: &str) -> ReviewResult<Session> {
+        let dir = self.projects.join(project_id);
+        let raw = fs::read_to_string(dir.join("state.json"))?;
+        let state: SessionState = serde_json::from_str(&raw)?;
+        let baseline: Manifest =
+            serde_json::from_str(&fs::read_to_string(dir.join("baseline.json"))?)?;
+        let mut revs = BTreeMap::new();
+        for n in 1..=state.latest_rev {
+            let path = dir.join("revs").join(format!("rev-{n}")).join("rev.json");
+            let rec: RevisionRecord = serde_json::from_str(&fs::read_to_string(path)?)?;
+            revs.insert(n, rec);
+        }
+        Ok(Session {
+            baseline_hash: tree_hash(&baseline),
+            state,
+            dir,
+            baseline,
+            revs,
+        })
+    }
+
+    /// `POST /api/review/session`: scope the projector to `root` and capture (or reuse) its baseline.
+    pub fn register_session(
+        &mut self,
+        project_id: &str,
+        root: &Path,
+        git_head: Option<&str>,
+        ir: &IrGraph,
+    ) -> ReviewResult<Value> {
+        let project_id = sanitize_project_id(project_id)?;
+        let root = self.validate_root(root)?;
+        let git_head = git_head.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(head) = git_head {
+            validate_git_rev(head)?;
+        }
+        let dir = self.projects.join(&project_id);
+        let existing = dir.join("state.json").is_file() && dir.join("baseline.json").is_file();
+        let session = if existing {
+            let mut s = self.load_session(&project_id)?;
+            s.state.root = root.clone();
+            if s.state.git_head.is_none() {
+                s.state.git_head = git_head.map(str::to_string);
+            }
+            s
+        } else {
+            fs::create_dir_all(&dir)?;
+            let (baseline, source) = capture_baseline(&dir, &root, git_head)?;
+            write_json(&dir.join("baseline.json"), &baseline)?;
+            Session {
+                baseline_hash: tree_hash(&baseline),
+                state: SessionState {
+                    project_id: project_id.clone(),
+                    root: root.clone(),
+                    git_head: git_head.map(str::to_string),
+                    baseline_at_ms: now_ms(),
+                    baseline_source: source,
+                    baseline_ir: ir_node_map(ir),
+                    status: ProjectionStatus::Idle,
+                    latest_rev: 0,
+                    history: Vec::new(),
+                },
+                dir,
+                baseline,
+                revs: BTreeMap::new(),
+            }
+        };
+        write_json(&session.dir.join("state.json"), &session.state)?;
+        write_json(
+            &self.projects.join("active.json"),
+            &json!({ "project_id": project_id }),
+        )?;
+        let summary = json!({
+            "ok": true,
+            "project_id": project_id,
+            "root": root.display().to_string(),
+            "captured": !existing,
+            "baseline_files": session.baseline.len(),
+            "baseline_source": session.state.baseline_source,
+            "baseline_tree_hash": session.baseline_hash,
+            "latest_rev": session.state.latest_rev,
+        });
+        self.session = Some(session);
+        self.live = None;
+        self.dirty = true;
+        self.refresh_live(true)?;
+        let mut summary = summary;
+        summary["status"] = json!(self.status().as_str());
+        Ok(summary)
+    }
+
+    fn validate_root(&self, root: &Path) -> ReviewResult<PathBuf> {
+        if !root.is_absolute() || root.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(ReviewError::bad_request(
+                "root must be an absolute path without '..'",
+            ));
+        }
+        if !root.starts_with(&self.workspace) {
+            return Err(ReviewError::bad_request(format!(
+                "root must be inside the workspace ({})",
+                self.workspace.display()
+            )));
+        }
+        if !root.is_dir() {
+            return Err(ReviewError::bad_request(format!(
+                "root is not a directory: {}",
+                root.display()
+            )));
+        }
+        Ok(root.to_path_buf())
+    }
+
+    fn status(&self) -> ProjectionStatus {
+        self.session
+            .as_ref()
+            .map(|s| s.state.status)
+            .unwrap_or_default()
+    }
+
+    /// `POST /api/review/touch`: mark the working tree dirty; returns the debounce generation.
+    pub fn touch(&mut self, path: &str, op_id: Option<&str>) -> ReviewResult<(Value, u64)> {
+        let Some(session) = self.session.as_mut() else {
+            return Err(ReviewError::conflict(json!({
+                "reason": "no_session",
+                "error": "POST /api/review/session first",
+            })));
+        };
+        if path.trim().is_empty() {
+            return Err(ReviewError::bad_request("path required"));
+        }
+        if session.state.status != ProjectionStatus::Evolving {
+            session.state.status = ProjectionStatus::Evolving;
+            write_json(&session.dir.join("state.json"), &session.state)?;
+        }
+        self.dirty = true;
+        self.touch_gen += 1;
+        Ok((
+            json!({
+                "ok": true,
+                "path": path,
+                "op_id": op_id,
+                "status": ProjectionStatus::Evolving.as_str(),
+                "debounce_ms": TOUCH_DEBOUNCE.as_millis() as u64,
+            }),
+            self.touch_gen,
+        ))
+    }
+
+    /// Rescan the live project tree (cached unless dirty, stale, or forced) and re-derive status.
+    pub fn refresh_live(&mut self, force: bool) -> ReviewResult<()> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        let fresh = self
+            .live
+            .as_ref()
+            .is_some_and(|l| l.scanned_at.elapsed() < LIVE_CACHE_TTL);
+        if !force && !self.dirty && fresh {
+            return Ok(());
+        }
+        let manifest = scan_tree(&session.state.root)?;
+        let hash = tree_hash(&manifest);
+        let changed_at_ms = match &self.live {
+            Some(prev) if prev.tree_hash == hash => prev.changed_at_ms,
+            _ => now_ms(),
+        };
+        let before = session.state.status;
+        let latest = session.revs.get(&session.state.latest_rev);
+        session.state.status = match latest {
+            None if hash == session.baseline_hash => ProjectionStatus::Idle,
+            None => ProjectionStatus::Evolving,
+            Some(rec) if rec.tree_hash != hash => ProjectionStatus::Evolving,
+            Some(rec)
+                if before == ProjectionStatus::Evolving || before == ProjectionStatus::Idle =>
+            {
+                history_status(&session.state.history, rec.rev)
+            }
+            Some(_) => before,
+        };
+        if session.state.status != before {
+            write_json(&session.dir.join("state.json"), &session.state)?;
+        }
+        self.live = Some(LiveTree {
+            manifest,
+            tree_hash: hash,
+            scanned_at: Instant::now(),
+            changed_at_ms,
+        });
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// `(rev, tree_hash)` stamp for MCP `record_test`.
+    pub fn test_stamp(&mut self) -> (u32, Option<String>) {
+        if self.session.is_none() || self.refresh_live(false).is_err() {
+            return (self.latest_rev(), None);
+        }
+        (
+            self.latest_rev(),
+            self.live.as_ref().map(|l| l.tree_hash.clone()),
+        )
+    }
+
+    /// MCP `project`: freeze the live tree as an immutable `proposed` revision.
+    pub fn propose(
+        &mut self,
+        ir: &IrGraph,
+        recent_events: &[Value],
+        args: &ProposeArgs,
+    ) -> ReviewResult<Value> {
+        if self.session.is_none() {
+            let workspace = self.workspace.clone();
+            fs::create_dir_all(&workspace)?;
+            self.register_session("workspace", &workspace, None, ir)?;
+        }
+        self.refresh_live(true)?;
+        let live = self.live.as_ref().expect("refreshed");
+        let session = self.session.as_mut().expect("session");
+        let latest = session.state.latest_rev;
+
+        if let Some(rec) = session.revs.get_mut(&latest) {
+            if rec.tree_hash == live.tree_hash && session.state.status == ProjectionStatus::Proposed
+            {
+                apply_propose_args(rec, args);
+                write_json(&rev_dir(&session.dir, latest).join("rev.json"), rec)?;
+                let rec = rec.clone();
+                if let Some(h) = session.state.history.iter_mut().find(|h| h.rev == latest) {
+                    h.summary = rec.summary.clone();
+                }
+                write_json(&session.dir.join("state.json"), &session.state)?;
+                return Ok(propose_summary(session, &rec, true));
+            }
+        }
+        if latest == 0 && live.tree_hash == session.baseline_hash {
+            return Ok(json!({
+                "project_id": session.state.project_id,
+                "revision": 0,
+                "status": ProjectionStatus::Idle.as_str(),
+                "reason": "no_source_changes",
+            }));
+        }
+
+        let n = latest + 1;
+        let dir = rev_dir(&session.dir, n);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        let tree = dir.join("tree");
+        fs::create_dir_all(&tree)?;
+        for path in changed_paths(&session.baseline, &live.manifest) {
+            if live.manifest.contains_key(&path) {
+                copy_rel(&session.state.root, &tree, &path)?;
+            }
+        }
+        let files = diff_trees(
+            session,
+            None,
+            TreeRef::Baseline,
+            TreeRef::Live,
+            &live.manifest,
+        );
+        let stats = DiffStats::of(&files);
+        let (patch, _) = patch_trees(session, TreeRef::Baseline, TreeRef::Live, &live.manifest);
+        fs::write(dir.join("DIFF.patch"), patch)?;
+        let since_ms = session
+            .revs
+            .get(&latest)
+            .map(|r| r.at_ms)
+            .unwrap_or(session.state.baseline_at_ms);
+        let mut rec = RevisionRecord {
+            rev: n,
+            tree_hash: live.tree_hash.clone(),
+            at_ms: now_ms(),
+            manifest: live.manifest.clone(),
+            summary: String::new(),
+            rationale: String::new(),
+            confidence: None,
+            confidence_note: None,
+            evidence_node_ids: Vec::new(),
+            evidence_ops: collect_evidence_ops(recent_events, since_ms),
+            ir_version: ir.version,
+            ir_nodes: ir_node_map(ir),
+            stats,
+        };
+        apply_propose_args(&mut rec, args);
+        write_json(&dir.join("rev.json"), &rec)?;
+        session.state.latest_rev = n;
+        session.state.status = ProjectionStatus::Proposed;
+        session.state.history.push(RevisionBrief {
+            rev: n,
+            status: ProjectionStatus::Proposed,
+            summary: rec.summary.clone(),
+            at_ms: rec.at_ms,
+            additions: stats.additions,
+            deletions: stats.deletions,
+            note: None,
+        });
+        write_json(&session.dir.join("state.json"), &session.state)?;
+        let out = propose_summary(session, &rec, false);
+        session.revs.insert(n, rec);
+        Ok(out)
+    }
+
+    /// `GET /api/review`.
+    pub fn view(
+        &mut self,
+        ir: &IrGraph,
+        snapshots: Vec<SnapshotMeta>,
+        q: ViewQuery,
+    ) -> ReviewResult<ProjectionView> {
+        if self.session.is_none() {
+            return Ok(empty_view(ir, snapshots, q.scope));
+        }
+        self.refresh_live(false)?;
+        let live = self.live.as_ref().expect("refreshed");
+        let session = self.session.as_ref().expect("session");
+        let latest = session.state.latest_rev;
+        let status_now = session.state.status;
+
+        let target = match q.rev {
+            Some(n) if session.revs.contains_key(&n) => TreeRef::Rev(n),
+            Some(n) => {
+                return Err(ReviewError::not_found(
+                    "no_revision",
+                    format!("revision {n} not found"),
+                ))
+            }
+            None if latest == 0 || status_now.is_live() => TreeRef::Live,
+            None => TreeRef::Rev(latest),
+        };
+        let base = match (q.scope, target) {
+            (DiffScope::Cumulative, _) => TreeRef::Baseline,
+            (DiffScope::Delta, TreeRef::Rev(n)) if n > 1 => TreeRef::Rev(n - 1),
+            (DiffScope::Delta, TreeRef::Live) if latest > 0 => TreeRef::Rev(latest),
+            (DiffScope::Delta, _) => TreeRef::Baseline,
+            (DiffScope::SinceRev, _) => {
+                let k = q.base.ok_or_else(|| {
+                    ReviewError::bad_request("scope=since_rev requires base=<rev>")
+                })?;
+                if !session.revs.contains_key(&k) {
+                    return Err(ReviewError::not_found(
+                        "no_revision",
+                        format!("base revision {k} not found"),
+                    ));
+                }
+                TreeRef::Rev(k)
+            }
+        };
+
+        let target_manifest = manifest_of(session, target, &live.manifest);
+        let files = diff_trees(session, Some(&live.manifest), base, target, target_manifest);
+        let stats = DiffStats::of(&files);
+        let (revision, tree_hash, record) = match target {
+            TreeRef::Rev(n) => {
+                let rec = &session.revs[&n];
+                (n, rec.tree_hash.clone(), Some(rec))
+            }
+            _ => (latest, live.tree_hash.clone(), None),
+        };
+        let status = match target {
+            TreeRef::Rev(n) if n == latest && !status_now.is_live() => status_now,
+            TreeRef::Rev(n) => history_status(&session.state.history, n),
+            _ => status_now,
+        };
+        let latest_rec = session.revs.get(&latest);
+        let working_tree_dirty = latest_rec.is_some_and(|r| r.tree_hash != live.tree_hash);
+        let changed_since_proposed = latest_rec
+            .map(|r| changed_paths(&r.manifest, &live.manifest))
+            .unwrap_or_default();
+
+        let tests = test_items(ir, &tree_hash);
+        let live_proof = has_live_proof(ir, session.state.baseline_at_ms);
+        let provenance = build_provenance(record, &files, &tests, live_proof, revision, ir);
+        let target_ir = record
+            .map(|r| r.ir_nodes.clone())
+            .unwrap_or_else(|| ir_node_map(ir));
+        let base_ir = match base {
+            TreeRef::Rev(k) => &session.revs[&k].ir_nodes,
+            _ => &session.state.baseline_ir,
+        };
+        let updated_at_unix_ms = record.map(|r| r.at_ms).unwrap_or(live.changed_at_ms);
+        Ok(ProjectionView {
+            project_id: session.state.project_id.clone(),
+            revision,
+            status,
+            etag: etag(revision, status, &tree_hash),
+            updated_at_unix_ms,
+            ir_version: ir.version,
+            tree_hash,
+            working_tree_dirty,
+            changed_since_proposed,
+            scope: q.scope,
+            base_rev: match base {
+                TreeRef::Rev(k) => Some(k),
+                _ => None,
+            },
+            stats,
+            provenance,
+            files,
+            ir_diff_summary: ir_diff_summary(base_ir, &target_ir),
+            tests,
+            snapshots,
+            constraints: constraint_items(ir),
+            history: session.state.history.clone(),
+        })
+    }
+
+    /// `POST /api/review/approve`: only the latest proposed revision whose frozen tree still
+    /// matches the working tree. Returns the host feedback payload.
+    pub fn approve(&mut self, revision: u32, note: Option<&str>) -> ReviewResult<Value> {
+        self.require_session()?;
+        self.refresh_live(true)?;
+        let live = self.live.as_ref().expect("refreshed");
+        let session = self.session.as_mut().expect("session");
+        let latest = session.state.latest_rev;
+        let stale = |changed: Vec<String>| {
+            ReviewError::conflict(
+                json!({ "reason": "stale", "current_rev": latest, "changed_files": changed }),
+            )
+        };
+        let Some(rec) = session.revs.get(&latest) else {
+            return Err(stale(Vec::new()));
+        };
+        if revision != latest || rec.tree_hash != live.tree_hash {
+            return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
+        }
+        let current = history_status(&session.state.history, latest);
+        if current != ProjectionStatus::Proposed {
+            return Err(not_proposed(latest, current));
+        }
+        let note = clean_note(note);
+        set_history(
+            &mut session.state.history,
+            latest,
+            ProjectionStatus::Approved,
+            note.clone(),
+        );
+        session.state.status = ProjectionStatus::Approved;
+        write_json(&session.dir.join("state.json"), &session.state)?;
+        Ok(json!({
+            "decision": "approve",
+            "revision": revision,
+            "note": note,
+            "hunk_ids": [],
+            "constraint_id": null,
+        }))
+    }
+
+    /// `POST /api/review/reject`: the note lands in `history`, not in the constraint list.
+    pub fn reject(
+        &mut self,
+        revision: u32,
+        reason: &str,
+        hunk_ids: &[String],
+        constraint_id: Option<&str>,
+    ) -> ReviewResult<Value> {
+        self.require_session()?;
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(ReviewError::bad_request("reason required"));
+        }
+        self.refresh_live(false)?;
+        let session = self.session.as_mut().expect("session");
+        let latest = session.state.latest_rev;
+        if latest == 0 || revision != latest {
+            return Err(ReviewError::conflict(json!({
+                "reason": "stale",
+                "current_rev": latest,
+                "changed_files": [],
+            })));
+        }
+        let current = history_status(&session.state.history, latest);
+        if current != ProjectionStatus::Proposed {
+            return Err(not_proposed(latest, current));
+        }
+        set_history(
+            &mut session.state.history,
+            latest,
+            ProjectionStatus::NeedsRevision,
+            Some(reason.to_string()),
+        );
+        if !session.state.status.is_live() {
+            session.state.status = ProjectionStatus::NeedsRevision;
+        }
+        write_json(&session.dir.join("state.json"), &session.state)?;
+        Ok(json!({
+            "decision": "reject",
+            "revision": revision,
+            "note": reason,
+            "hunk_ids": hunk_ids,
+            "constraint_id": constraint_id,
+        }))
+    }
+
+    /// `POST /api/review/export`: patch (all kinds) or local `petard/rev-<N>` branch (git
+    /// projects), always rendered from the frozen revision tree.
+    pub fn export(
+        &mut self,
+        revision: u32,
+        mode: &str,
+        constraints: &[ConstraintItem],
+    ) -> ReviewResult<Value> {
+        self.require_session()?;
+        if mode != "patch" && mode != "branch" {
+            return Err(ReviewError::bad_request("mode must be patch or branch"));
+        }
+        let session = self.session.as_mut().expect("session");
+        let Some(rec) = session.revs.get(&revision) else {
+            return Err(ReviewError::not_found(
+                "no_revision",
+                format!("revision {revision} not found"),
+            ));
+        };
+        let current = history_status(&session.state.history, revision);
+        if !matches!(
+            current,
+            ProjectionStatus::Approved | ProjectionStatus::Exported
+        ) {
+            return Err(ReviewError::conflict(json!({
+                "reason": "not_approved",
+                "revision": revision,
+                "status": current.as_str(),
+            })));
+        }
+        let (patch, skipped) = patch_trees(
+            session,
+            TreeRef::Baseline,
+            TreeRef::Rev(revision),
+            &rec.manifest,
+        );
+        let name = format!("ACCEPTED.rev-{revision}.patch");
+        fs::create_dir_all(&self.review)?;
+        let patch_path = self.review.join(&name);
+        fs::write(&patch_path, &patch)?;
+        let mut out = json!({
+            "ok": true,
+            "revision": revision,
+            "mode": mode,
+            "patch_path": patch_path.display().to_string(),
+            "patch_href": format!("/review/{name}"),
+            "patch_bytes": patch.len(),
+            "skipped_binary": skipped,
+        });
+        if mode == "branch" {
+            let Some(base) = session.state.git_head.clone() else {
+                return Err(ReviewError::new(
+                    400,
+                    "not_git_project",
+                    "branch export needs a git project (git_head)",
+                ));
+            };
+            if !session.state.root.join(".git").exists() {
+                return Err(ReviewError::new(
+                    400,
+                    "not_git_project",
+                    "project root has no .git",
+                ));
+            }
+            let (branch, commit) = commit_branch(session, rec, &base, constraints)?;
+            out["branch"] = json!(branch);
+            out["commit"] = json!(commit);
+            out["base"] = json!(base);
+        }
+        set_history(
+            &mut session.state.history,
+            revision,
+            ProjectionStatus::Exported,
+            None,
+        );
+        if revision == session.state.latest_rev
+            && session.state.status == ProjectionStatus::Approved
+        {
+            session.state.status = ProjectionStatus::Exported;
+        }
+        write_json(&session.dir.join("state.json"), &session.state)?;
+        Ok(out)
+    }
+
+    /// `GET /api/review/patch` from a frozen revision.
+    pub fn patch(&mut self, scope: DiffScope, rev: Option<u32>) -> ReviewResult<String> {
+        self.require_session()?;
+        let session = self.session.as_ref().expect("session");
+        let n = rev.unwrap_or(session.state.latest_rev);
+        let Some(rec) = session.revs.get(&n) else {
+            return Err(ReviewError::not_found(
+                "no_revision",
+                "no frozen revision to export yet",
+            ));
+        };
+        let base = match scope {
+            DiffScope::Cumulative => TreeRef::Baseline,
+            DiffScope::Delta if n > 1 => TreeRef::Rev(n - 1),
+            DiffScope::Delta => TreeRef::Baseline,
+            DiffScope::SinceRev => {
+                return Err(ReviewError::bad_request(
+                    "patch scope must be cumulative or delta",
+                ))
+            }
+        };
+        let (patch, _) = patch_trees(session, base, TreeRef::Rev(n), &rec.manifest);
+        Ok(patch)
+    }
+
+    /// `GET /api/review/context`: new-side lines from the frozen revision (or the live tree).
+    pub fn context(
+        &mut self,
+        path: &str,
+        start: u32,
+        end: u32,
+        rev: Option<u32>,
+    ) -> ReviewResult<Vec<DiffLine>> {
+        self.require_session()?;
+        let rel = clean_rel(path)
+            .ok_or_else(|| ReviewError::bad_request("path must be project-relative"))?;
+        if start == 0 || end < start {
+            return Err(ReviewError::bad_request("need 1 <= start <= end"));
+        }
+        let end = end.min(start.saturating_add(MAX_CONTEXT_LINES - 1));
+        self.refresh_live(false)?;
+        let live = self.live.as_ref().expect("refreshed");
+        let session = self.session.as_ref().expect("session");
+        let latest = session.state.latest_rev;
+        let target = match rev {
+            Some(n) if session.revs.contains_key(&n) => TreeRef::Rev(n),
+            Some(n) => {
+                return Err(ReviewError::not_found(
+                    "no_revision",
+                    format!("revision {n} not found"),
+                ))
+            }
+            None if latest == 0 || session.state.status.is_live() => TreeRef::Live,
+            None => TreeRef::Rev(latest),
+        };
+        let manifest = manifest_of(session, target, &live.manifest);
+        if !manifest.contains_key(&rel) {
+            return Err(ReviewError::not_found(
+                "no_file",
+                format!("{rel} not in tree"),
+            ));
+        }
+        let new = read_tree_file(session, target, &rel)
+            .ok_or_else(|| ReviewError::not_found("no_file", format!("{rel} unreadable")))?;
+        let old = session
+            .baseline
+            .contains_key(&rel)
+            .then(|| read_tree_file(session, TreeRef::Baseline, &rel))
+            .flatten();
+        Ok(diff_engine::context_lines(old.as_deref(), &new, start, end))
+    }
+
+    /// `(revision, status, etag, stats)` of the default view, for `projection_updated`.
+    pub fn projection_summary(
+        &mut self,
+        ir: &IrGraph,
+    ) -> Option<(u32, &'static str, String, DiffStats)> {
+        self.session.as_ref()?;
+        let v = self.view(ir, Vec::new(), ViewQuery::default()).ok()?;
+        Some((v.revision, v.status.as_str(), v.etag, v.stats))
+    }
+
+    fn require_session(&self) -> ReviewResult<()> {
+        if self.session.is_none() {
+            return Err(ReviewError::conflict(json!({
+                "reason": "no_session",
+                "error": "no active review session",
+            })));
+        }
+        Ok(())
+    }
+}
+
+fn not_proposed(current_rev: u32, status: ProjectionStatus) -> ReviewError {
+    ReviewError::conflict(json!({
+        "reason": "not_proposed",
+        "current_rev": current_rev,
+        "status": status.as_str(),
+    }))
+}
+
+fn clean_note(note: Option<&str>) -> Option<String> {
+    note.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn history_status(history: &[RevisionBrief], rev: u32) -> ProjectionStatus {
+    history
+        .iter()
+        .find(|h| h.rev == rev)
+        .map(|h| h.status)
+        .unwrap_or(ProjectionStatus::Proposed)
+}
+
+fn set_history(
+    history: &mut [RevisionBrief],
+    rev: u32,
+    status: ProjectionStatus,
+    note: Option<String>,
+) {
+    if let Some(h) = history.iter_mut().find(|h| h.rev == rev) {
+        h.status = status;
+        if note.is_some() {
+            h.note = note;
+        }
+    }
+}
+
+fn etag(rev: u32, status: ProjectionStatus, tree_hash: &str) -> String {
+    format!("{rev}:{}:{tree_hash}", status.as_str())
+}
+
+fn rev_dir(session_dir: &Path, n: u32) -> PathBuf {
+    session_dir.join("revs").join(format!("rev-{n}"))
+}
+
+fn apply_propose_args(rec: &mut RevisionRecord, args: &ProposeArgs) {
+    let clean = |s: &Option<String>| {
+        s.as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(s) = clean(&args.summary) {
+        rec.summary = s;
+    }
+    if rec.summary.is_empty() {
+        rec.summary = format!("{} files changed", rec.stats.files);
+    }
+    if let Some(r) = clean(&args.rationale) {
+        rec.rationale = r;
+    }
+    if let Some(c) = clean(&args.confidence) {
+        rec.confidence = Some(c);
+    }
+    if let Some(c) = clean(&args.confidence_note) {
+        rec.confidence_note = Some(c);
+    }
+    if !args.evidence_node_ids.is_empty() {
+        rec.evidence_node_ids = args.evidence_node_ids.clone();
+    }
+}
+
+fn propose_summary(session: &Session, rec: &RevisionRecord, reused: bool) -> Value {
+    json!({
+        "project_id": session.state.project_id,
+        "revision": rec.rev,
+        "status": session.state.status.as_str(),
+        "tree_hash": rec.tree_hash,
+        "etag": etag(rec.rev, session.state.status, &rec.tree_hash),
+        "stats": rec.stats,
+        "summary": rec.summary,
+        "reused": reused,
+    })
+}
+
+fn manifest_of<'a>(session: &'a Session, t: TreeRef, live: &'a Manifest) -> &'a Manifest {
+    match t {
+        TreeRef::Baseline => &session.baseline,
+        TreeRef::Rev(n) => &session.revs[&n].manifest,
+        TreeRef::Live => live,
+    }
+}
+
+fn read_tree_file(session: &Session, t: TreeRef, rel: &str) -> Option<Vec<u8>> {
+    match t {
+        TreeRef::Baseline => fs::read(session.dir.join("baseline").join(rel)).ok(),
+        TreeRef::Live => fs::read(session.state.root.join(rel)).ok(),
+        TreeRef::Rev(n) => {
+            let entry = session.revs.get(&n)?.manifest.get(rel)?;
+            if session.baseline.get(rel) == Some(entry) {
+                fs::read(session.dir.join("baseline").join(rel)).ok()
+            } else {
+                fs::read(rev_dir(&session.dir, n).join("tree").join(rel)).ok()
+            }
+        }
+    }
+}
+
+fn diff_trees(
+    session: &Session,
+    live: Option<&Manifest>,
+    base: TreeRef,
+    target: TreeRef,
+    target_manifest: &Manifest,
+) -> Vec<DiffFile> {
+    let empty = Manifest::new();
+    let base_manifest = manifest_of(session, base, live.unwrap_or(&empty));
+    let mut files = Vec::new();
+    for path in changed_paths(base_manifest, target_manifest) {
+        let old = base_manifest
+            .contains_key(&path)
+            .then(|| read_tree_file(session, base, &path))
+            .flatten();
+        let new = target_manifest
+            .contains_key(&path)
+            .then(|| read_tree_file(session, target, &path))
+            .flatten();
+        if let Some(f) = diff_engine::diff_file(&path, old.as_deref(), new.as_deref()) {
+            files.push(f);
+        }
+    }
+    files
+}
+
+/// Full `git apply` patch plus the paths skipped because they are binary.
+fn patch_trees(
+    session: &Session,
+    base: TreeRef,
+    target: TreeRef,
+    target_manifest: &Manifest,
+) -> (String, Vec<String>) {
+    let base_manifest = manifest_of(session, base, target_manifest);
+    let mut body = String::new();
+    let mut skipped = Vec::new();
+    for path in changed_paths(base_manifest, target_manifest) {
+        let old = base_manifest
+            .contains_key(&path)
+            .then(|| read_tree_file(session, base, &path))
+            .flatten();
+        let entry = target_manifest.get(&path);
+        let new = entry.and_then(|_| read_tree_file(session, target, &path));
+        let exec = entry.is_some_and(|e| e.exec);
+        match diff_engine::render_patch(&path, old.as_deref(), new.as_deref(), exec) {
+            PatchPiece::Text(t) => body.push_str(&t),
+            PatchPiece::Binary => skipped.push(path),
+            PatchPiece::Unchanged => {}
+        }
+    }
+    let mut out = String::new();
+    for path in &skipped {
+        out.push_str(&format!("# petard: binary file not included: {path}\n"));
+    }
+    out.push_str(&body);
+    (out, skipped)
+}
+
+fn git(root: &Path, index: Option<&Path>, args: &[&str]) -> anyhow::Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-c")
+        .arg("safe.directory=*")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Petard")
+        .env("GIT_AUTHOR_EMAIL", "petard@localhost")
+        .env("GIT_COMMITTER_NAME", "Petard")
+        .env("GIT_COMMITTER_EMAIL", "petard@localhost");
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
+    let out = cmd.output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Commit the frozen tree onto `base` as `petard/rev-<N>` via a private index, leaving the
+/// project's HEAD, index, and working tree untouched.
+fn commit_branch(
+    session: &Session,
+    rec: &RevisionRecord,
+    base: &str,
+    constraints: &[ConstraintItem],
+) -> ReviewResult<(String, String)> {
+    let root = &session.state.root;
+    let dir = rev_dir(&session.dir, rec.rev);
+    let index = dir.join("export.index");
+    let _ = fs::remove_file(&index);
+    git(root, Some(&index), &["read-tree", base])?;
+    for path in changed_paths(&session.baseline, &rec.manifest) {
+        match rec.manifest.get(&path) {
+            Some(entry) => {
+                let file = dir.join("tree").join(&path);
+                let file_s = file.to_string_lossy().to_string();
+                let blob = git(
+                    root,
+                    Some(&index),
+                    &["hash-object", "-w", "--no-filters", &file_s],
+                )?;
+                let mode = if entry.exec { "100755" } else { "100644" };
+                let info = format!("{mode},{blob},{path}");
+                git(
+                    root,
+                    Some(&index),
+                    &["update-index", "--add", "--cacheinfo", &info],
+                )?;
+            }
+            None => {
+                git(
+                    root,
+                    Some(&index),
+                    &["update-index", "--force-remove", "--", &path],
+                )?;
+            }
+        }
+    }
+    let tree = git(root, Some(&index), &["write-tree"])?;
+    let mut message = format!("petard: accept rev {}\n\n{}\n", rec.rev, rec.summary);
+    if !rec.rationale.is_empty() {
+        message.push_str(&format!("\n{}\n", rec.rationale));
+    }
+    message.push_str(&format!(
+        "\nPetard-Revision: {}\nPetard-Tree: {}\n",
+        rec.rev, rec.tree_hash
+    ));
+    for c in constraints.iter().filter(|c| c.active) {
+        let kind = match c.kind {
+            ConstraintKind::Contract => "contract",
+            ConstraintKind::Intent => "intent",
+        };
+        message.push_str(&format!("Petard-Constraint: [{kind}] {}\n", c.text));
+    }
+    let commit = git(
+        root,
+        Some(&index),
+        &["commit-tree", &tree, "-p", base, "-m", &message],
+    )?;
+    let branch = format!("petard/rev-{}", rec.rev);
+    git(
+        root,
+        None,
+        &["update-ref", &format!("refs/heads/{branch}"), &commit],
+    )?;
+    let _ = fs::remove_file(&index);
+    Ok((branch, commit))
+}
+
+fn capture_baseline(
+    dir: &Path,
+    root: &Path,
+    git_head: Option<&str>,
+) -> ReviewResult<(Manifest, String)> {
+    let base = dir.join("baseline");
+    if base.exists() {
+        fs::remove_dir_all(&base)?;
+    }
+    fs::create_dir_all(&base)?;
+    if let Some(head) = git_head.filter(|_| root.join(".git").exists()) {
+        match git_archive(root, head, &base) {
+            Ok(()) => return Ok((scan_tree(&base)?, "git".into())),
+            Err(e) => {
+                tracing::warn!("baseline from git {head} failed, copying working tree: {e:#}");
+                fs::remove_dir_all(&base)?;
+                fs::create_dir_all(&base)?;
+            }
+        }
+    }
+    let manifest = scan_tree(root)?;
+    for path in manifest.keys() {
+        copy_rel(root, &base, path)?;
+    }
+    Ok((manifest, "tree".into()))
+}
+
+fn git_archive(root: &Path, head: &str, dest: &Path) -> anyhow::Result<()> {
+    let out = Command::new("git")
+        .arg("-c")
+        .arg("safe.directory=*")
+        .arg("-C")
+        .arg(root)
+        .args(["archive", "--format=tar", head])
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git archive: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let mut tar = Command::new("tar")
+        .arg("-x")
+        .arg("-C")
+        .arg(dest)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = tar.stdin.take() {
+        stdin.write_all(&out.stdout)?;
+    }
+    let done = tar.wait_with_output()?;
+    if !done.status.success() {
+        anyhow::bail!("tar -x: {}", String::from_utf8_lossy(&done.stderr).trim());
+    }
+    Ok(())
+}
+
+/// Project tree manifest. Skips VCS/toolchain output dirs, object files, ELF binaries, symlinks.
+pub fn scan_tree(root: &Path) -> std::io::Result<Manifest> {
+    let mut out = Manifest::new();
+    if root.is_dir() {
+        scan_dir(root, "", &mut out)?;
+    }
+    Ok(out)
+}
+
+fn scan_dir(dir: &Path, prefix: &str, out: &mut Manifest) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let meta = entry.path().symlink_metadata()?;
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if meta.is_dir() {
+            if !IGNORED_DIRS.contains(&name.as_str()) {
+                scan_dir(&entry.path(), &rel, out)?;
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        if IGNORED_EXTS.contains(&ext) {
+            continue;
+        }
+        let bytes = fs::read(entry.path())?;
+        if bytes.starts_with(b"\x7fELF") {
+            continue;
+        }
+        out.insert(
+            rel,
+            FileEntry {
+                hash: diff_engine::fnv_hex16(&bytes),
+                size: bytes.len() as u64,
+                exec: is_exec(&meta),
+            },
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_exec(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_exec(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+fn copy_rel(src_root: &Path, dst_root: &Path, rel: &str) -> std::io::Result<()> {
+    let to = dst_root.join(rel);
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(src_root.join(rel), to)?;
+    Ok(())
+}
+
+fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> ReviewResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn sanitize_project_id(id: &str) -> ReviewResult<String> {
+    let id = id.trim();
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !ok {
+        return Err(ReviewError::bad_request(
+            "project_id must be 1..=64 of [A-Za-z0-9._-]",
+        ));
+    }
+    Ok(id.to_string())
+}
+
+fn validate_git_rev(rev: &str) -> ReviewResult<()> {
+    let ok = !rev.starts_with('-')
+        && rev.len() <= 128
+        && rev
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-' | '^' | '~'));
+    if !ok {
+        return Err(ReviewError::bad_request(
+            "git_head must be a plain revision",
+        ));
+    }
+    Ok(())
+}
+
+/// Project-relative path with `/` separators, or `None` if it escapes the root.
+pub fn clean_rel(path: &str) -> Option<String> {
+    if path.is_empty() || path.contains('\0') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for c in Path::new(path).components() {
+        match c {
+            Component::Normal(p) => parts.push(p.to_str()?.to_string()),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn ir_node_map(ir: &IrGraph) -> BTreeMap<String, u64> {
+    ir.nodes
+        .values()
+        .map(|n| (n.id.clone(), n.provenance.updated_at_unix_ms))
+        .collect()
+}
+
+fn ir_diff_summary(base: &BTreeMap<String, u64>, target: &BTreeMap<String, u64>) -> IrDiffSummary {
+    let added = target.keys().filter(|k| !base.contains_key(*k)).count();
+    let removed = base.keys().filter(|k| !target.contains_key(*k)).count();
+    let changed = target
+        .iter()
+        .filter(|(k, t)| base.get(*k).is_some_and(|b| b != *t))
+        .count();
+    IrDiffSummary {
+        added_nodes: added,
+        removed_nodes: removed,
+        changed_nodes: changed,
+        raw_patch_href: "/review/DIFF.ir.patch".into(),
+    }
+}
+
+fn kind_str(kind: NodeKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn prop_str(props: &BTreeMap<String, Value>, key: &str) -> Option<String> {
+    props.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+pub fn test_items(ir: &IrGraph, tree_hash: &str) -> Vec<TestResultItem> {
+    ir.nodes
+        .values()
+        .filter(|n| n.kind == NodeKind::Test)
+        .map(|n| {
+            let stamped = prop_str(&n.props, "tree_hash").unwrap_or_default();
+            TestResultItem {
+                id: n.id.clone(),
+                name: prop_str(&n.props, "name").unwrap_or_else(|| n.label.clone()),
+                result: prop_str(&n.props, "result").unwrap_or_default(),
+                source: prop_str(&n.props, "source").unwrap_or_default(),
+                rev: n.props.get("rev").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                stale: stamped != tree_hash,
+                tree_hash: stamped,
+                detail: prop_str(&n.props, "detail"),
+            }
+        })
+        .collect()
+}
+
+fn has_live_proof(ir: &IrGraph, since_ms: u64) -> bool {
+    ir.nodes
+        .values()
+        .any(|n| n.kind == NodeKind::Patch && n.provenance.updated_at_unix_ms >= since_ms)
+}
+
+fn is_pass(result: &str) -> bool {
+    matches!(
+        result.to_ascii_lowercase().as_str(),
+        "pass" | "passed" | "ok" | "success"
+    )
+}
+
+fn is_fail(result: &str) -> bool {
+    matches!(
+        result.to_ascii_lowercase().as_str(),
+        "fail" | "failed" | "error" | "failure"
+    )
+}
+
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("{n} {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
+/// Evidence-backed badge: failing > verified (live proof or passing current tests) > stale > unverified.
+pub fn verification(
+    tests: &[TestResultItem],
+    live_proof: bool,
+    rev: u32,
+) -> (VerificationBadge, String) {
+    let current: Vec<_> = tests.iter().filter(|t| !t.stale).collect();
+    let stale = tests.len() - current.len();
+    let failing = current.iter().filter(|t| is_fail(&t.result)).count();
+    let passing = current.iter().filter(|t| is_pass(&t.result)).count();
+    let stale_note = if stale > 0 {
+        format!(" ({} stale)", plural(stale, "older test"))
+    } else {
+        String::new()
+    };
+    if failing > 0 {
+        let basis = format!(
+            "{failing}/{} tests failing on rev {rev}{stale_note}",
+            current.len()
+        );
+        return (VerificationBadge::Failing, basis);
+    }
+    let mut parts = Vec::new();
+    if live_proof {
+        parts.push("Live proof".to_string());
+    }
+    if passing > 0 {
+        parts.push(format!(
+            "{passing}/{} tests passing on rev {rev}",
+            current.len()
+        ));
+    }
+    if !parts.is_empty() {
+        return (
+            VerificationBadge::Verified,
+            format!("{}{stale_note}", parts.join(" + ")),
+        );
+    }
+    if stale > 0 {
+        let latest = tests.iter().map(|t| t.rev).max().unwrap_or(0);
+        return (
+            VerificationBadge::Stale,
+            format!(
+                "{} ran on an older tree (latest on rev {latest})",
+                plural(stale, "test")
+            ),
+        );
+    }
+    (
+        VerificationBadge::Unverified,
+        "No tests or live proof recorded yet".into(),
+    )
+}
+
+fn build_provenance(
+    record: Option<&RevisionRecord>,
+    files: &[DiffFile],
+    tests: &[TestResultItem],
+    live_proof: bool,
+    rev: u32,
+    ir: &IrGraph,
+) -> ProjectionProvenance {
+    let (badge, basis) = verification(tests, live_proof, rev);
+    let fallback = format!("{} changed", plural(files.len(), "file"));
+    let Some(rec) = record else {
+        return ProjectionProvenance {
+            summary: fallback,
+            rationale: String::new(),
+            verification: badge,
+            verification_basis: basis,
+            model_confidence: None,
+            ir_node_ids: Vec::new(),
+            evidence_ops: Vec::new(),
+        };
+    };
+    let chips = rec
+        .evidence_node_ids
+        .iter()
+        .filter_map(|id| ir.nodes.get(id))
+        .map(|n| EvidenceChip {
+            id: n.id.clone(),
+            kind: kind_str(n.kind),
+            label: n.label.clone(),
+            flow: match n.kind {
+                NodeKind::MemoryRegion
+                | NodeKind::AddressRange
+                | NodeKind::Patch
+                | NodeKind::Variable => EvidenceFlow::Memory,
+                _ => EvidenceFlow::Logic,
+            },
+        })
+        .collect();
+    let model_confidence = match (&rec.confidence, &rec.confidence_note) {
+        (Some(c), Some(n)) => Some(format!("{c} - {n}")),
+        (Some(c), None) => Some(c.clone()),
+        (None, Some(n)) => Some(n.clone()),
+        (None, None) => None,
+    };
+    ProjectionProvenance {
+        summary: if rec.summary.is_empty() {
+            fallback
+        } else {
+            rec.summary.clone()
+        },
+        rationale: rec.rationale.clone(),
+        verification: badge,
+        verification_basis: basis,
+        model_confidence,
+        ir_node_ids: chips,
+        evidence_ops: rec.evidence_ops.clone(),
+    }
+}
+
+fn collect_evidence_ops(events: &[Value], since_ms: u64) -> Vec<OpChip> {
+    let mut summaries: BTreeMap<&str, &str> = BTreeMap::new();
+    for e in events {
+        if e.get("type").and_then(|t| t.as_str()) == Some("op_started") {
+            if let (Some(id), Some(s)) = (
+                e.get("op_id").and_then(|v| v.as_str()),
+                e.get("args_summary").and_then(|v| v.as_str()),
+            ) {
+                summaries.insert(id, s);
+            }
+        }
+    }
+    let mut chips: Vec<OpChip> = events
+        .iter()
+        .filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("op_ended"))
+        .filter(|e| {
+            let status = e.get("status").and_then(|s| s.as_str()).unwrap_or("");
+            let t1 = e.get("t1_unix_ms").and_then(|t| t.as_u64()).unwrap_or(0);
+            let tool = e.get("tool").and_then(|t| t.as_str()).unwrap_or("");
+            t1 >= since_ms
+                && !matches!(status, "failed" | "error")
+                && EVIDENCE_TOOLS.contains(&tool)
+        })
+        .filter_map(|e| {
+            let op_id = e.get("op_id")?.as_str()?;
+            let tool = e.get("tool")?.as_str()?;
+            let summary = summaries
+                .get(op_id)
+                .filter(|s| !s.is_empty() && **s != "-")
+                .map(|s| format!("{tool} {s}"))
+                .unwrap_or_else(|| tool.to_string());
+            Some(OpChip {
+                op_id: op_id.to_string(),
+                tool: tool.to_string(),
+                summary,
+            })
+        })
+        .collect();
+    let excess = chips.len().saturating_sub(MAX_EVIDENCE_OPS);
+    chips.drain(..excess);
+    chips
+}
+
+pub fn constraint_items(ir: &IrGraph) -> Vec<ConstraintItem> {
+    ir.constraint_nodes()
+        .into_iter()
+        .filter(|n| n.props.get("active").and_then(|v| v.as_bool()) != Some(false))
+        .map(|n| ConstraintItem {
+            id: n.id.clone(),
+            key: n
+                .id
+                .split_once(':')
+                .map(|(_, k)| k.to_string())
+                .unwrap_or_default(),
+            kind: if n.kind == NodeKind::IntentNote {
+                ConstraintKind::Intent
+            } else {
+                ConstraintKind::Contract
+            },
+            text: prop_str(&n.props, "text").unwrap_or_default(),
+            author: if n.provenance.author == "human" {
+                ConstraintAuthor::Human
+            } else {
+                ConstraintAuthor::Agent
+            },
+            active: true,
+        })
+        .collect()
+}
+
+pub fn constraints_hash(items: &[ConstraintItem]) -> String {
+    let mut buf = Vec::new();
+    for c in items {
+        buf.extend_from_slice(c.id.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(c.text.as_bytes());
+        buf.push(0);
+        buf.push(if c.kind == ConstraintKind::Intent {
+            b'i'
+        } else {
+            b'c'
+        });
+        buf.push(b'\n');
+    }
+    diff_engine::fnv_hex12(&buf)
+}
+
+/// Stable key for a human constraint created without one: text slug + 6-char content hash.
+pub fn constraint_key_for(text: &str) -> String {
+    let mut slug = String::new();
+    for c in text.chars() {
+        if slug.len() >= 24 {
+            break;
+        }
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    let hash = &diff_engine::fnv_hex12(text.as_bytes())[..6];
+    if slug.is_empty() {
+        format!("h-{hash}")
+    } else {
+        format!("{slug}-{hash}")
+    }
+}
+
+fn empty_view(ir: &IrGraph, snapshots: Vec<SnapshotMeta>, scope: DiffScope) -> ProjectionView {
+    let (badge, basis) = verification(&[], false, 0);
+    ProjectionView {
+        project_id: String::new(),
+        revision: 0,
+        status: ProjectionStatus::Idle,
+        etag: etag(0, ProjectionStatus::Idle, ""),
+        updated_at_unix_ms: 0,
+        ir_version: ir.version,
+        tree_hash: String::new(),
+        working_tree_dirty: false,
+        changed_since_proposed: Vec::new(),
+        scope,
+        base_rev: None,
+        stats: DiffStats::default(),
+        provenance: ProjectionProvenance {
+            summary: "No projection yet".into(),
+            rationale: String::new(),
+            verification: badge,
+            verification_basis: basis,
+            model_confidence: None,
+            ir_node_ids: Vec::new(),
+            evidence_ops: Vec::new(),
+        },
+        files: Vec::new(),
+        ir_diff_summary: IrDiffSummary {
+            raw_patch_href: "/review/DIFF.ir.patch".into(),
+            ..IrDiffSummary::default()
+        },
+        tests: Vec::new(),
+        snapshots,
+        constraints: constraint_items(ir),
+        history: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    pub fn scratch(name: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("petard-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    pub fn git_available() -> bool {
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    /// Scratch dir when `git` is installed; tests that need it skip otherwise.
+    pub fn git_scratch(name: &str) -> Option<PathBuf> {
+        if !git_available() {
+            eprintln!("git not installed; skipping {name}");
+            return None;
+        }
+        Some(scratch(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{git_scratch, scratch};
+    use super::*;
+    use crate::ir::{ConstraintSource, TestStamp};
+
+    const FIXTURE_REV3: &str = include_str!("../../../fixtures/review/projection-rev3.json");
+    const FIXTURE_DELTA: &str = include_str!("../../../fixtures/review/projection-rev3-delta.json");
+
+    struct Env {
+        workspace: PathBuf,
+        review: PathBuf,
+        root: PathBuf,
+    }
+
+    impl Env {
+        fn new(name: &str) -> Self {
+            let base = scratch(name);
+            let workspace = base.join("workspace");
+            let root = workspace.join("projects").join("p1");
+            fs::create_dir_all(root.join("src")).unwrap();
+            Self {
+                review: base.join("review"),
+                workspace,
+                root,
+            }
+        }
+
+        fn write(&self, rel: &str, text: &str) {
+            let p = self.root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        }
+
+        fn store(&self) -> ReviewStore {
+            ReviewStore::new(&self.workspace, &self.review)
+        }
+    }
+
+    fn c_source(bound: &str) -> String {
+        let mut s = String::from(
+            "#include <stdio.h>\n\nint sum_array(const int *a, int n) {\n    int total = 0;\n",
+        );
+        s.push_str(&format!(
+            "    for (int i = 0; i {bound} n; i++) {{\n        total += a[i];\n    }}\n"
+        ));
+        s.push_str("    return total;\n}\n");
+        s
+    }
+
+    fn args(summary: &str) -> ProposeArgs {
+        ProposeArgs {
+            summary: Some(summary.into()),
+            ..ProposeArgs::default()
+        }
+    }
+
+    fn reason(e: &ReviewError) -> &str {
+        e.body.get("reason").and_then(|r| r.as_str()).unwrap_or("")
+    }
+
+    #[test]
+    fn fixtures_round_trip_through_projection_view() {
+        for raw in [FIXTURE_REV3, FIXTURE_DELTA] {
+            let original: Value = serde_json::from_str(raw).unwrap();
+            let view: ProjectionView = serde_json::from_str(raw).expect("fixture parses");
+            assert_eq!(serde_json::to_value(&view).unwrap(), original);
+        }
+        let view: ProjectionView = serde_json::from_str(FIXTURE_REV3).unwrap();
+        assert_eq!(view.status, ProjectionStatus::Proposed);
+        assert_eq!(view.etag, etag(view.revision, view.status, &view.tree_hash));
+        assert!(view.files.iter().any(|f| f.too_large) && view.files.iter().any(|f| f.is_binary));
+        for f in &view.files {
+            for h in &f.hunks {
+                for l in &h.lines {
+                    for [a, b] in &l.spans {
+                        assert!(
+                            a < b && l.text.is_char_boundary(*a) && l.text.is_char_boundary(*b)
+                        );
+                    }
+                }
+            }
+        }
+        let delta: ProjectionView = serde_json::from_str(FIXTURE_DELTA).unwrap();
+        assert_eq!((delta.scope, delta.base_rev), (DiffScope::Delta, Some(2)));
+    }
+
+    #[test]
+    fn session_scan_ignores_build_outputs() {
+        let env = Env::new("review-ignore");
+        env.write("src/a.c", "int a;\n");
+        env.write("build/out.txt", "x");
+        env.write("target/debug/x", "x");
+        env.write(".petard/obj/a.o", "x");
+        env.write("src/a.o", "x");
+        fs::write(env.root.join("bugsum"), b"\x7fELF\x02\x01\x01rest").unwrap();
+        let m = scan_tree(&env.root).unwrap();
+        assert_eq!(m.keys().collect::<Vec<_>>(), vec!["src/a.c"]);
+    }
+
+    #[test]
+    fn register_session_validates_inputs_and_restores() {
+        let env = Env::new("review-session");
+        env.write("src/a.c", "int a;\n");
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        assert_eq!(
+            store
+                .register_session("../x", &env.root, None, &ir)
+                .unwrap_err()
+                .status,
+            400
+        );
+        let outside = env.workspace.parent().unwrap().join("elsewhere");
+        fs::create_dir_all(&outside).unwrap();
+        assert_eq!(
+            store
+                .register_session("p1", &outside, None, &ir)
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(
+            store
+                .register_session("p1", &env.root, Some("--upload-pack=x"), &ir)
+                .unwrap_err()
+                .status,
+            400
+        );
+        let out = store.register_session("p1", &env.root, None, &ir).unwrap();
+        assert_eq!(out["captured"], true);
+        assert_eq!(out["status"], "idle");
+        assert_eq!(out["baseline_files"], 1);
+        assert!(env.review.join("projects/p1/baseline/src/a.c").is_file());
+
+        env.write("src/a.c", "int a = 1;\n");
+        store.propose(&ir, &[], &args("init a")).unwrap();
+        let mut reloaded = env.store();
+        assert_eq!(reloaded.latest_rev(), 1);
+        let again = reloaded
+            .register_session("p1", &env.root, None, &ir)
+            .unwrap();
+        assert_eq!(again["captured"], false);
+        let view = reloaded.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(
+            (view.revision, view.status),
+            (1, ProjectionStatus::Proposed)
+        );
+        assert_eq!(view.files[0].hunks[0].lines[0].text, "int a;");
+    }
+
+    #[test]
+    fn touch_requires_session_and_marks_evolving() {
+        let env = Env::new("review-touch");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        assert_eq!(
+            reason(&store.touch("src/a.c", None).unwrap_err()),
+            "no_session"
+        );
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        let empty = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(
+            (empty.status, empty.revision, empty.files.len()),
+            (ProjectionStatus::Idle, 0, 0)
+        );
+        let idle = store.propose(&ir, &[], &ProposeArgs::default()).unwrap();
+        assert_eq!(idle["reason"], "no_source_changes");
+
+        env.write("src/a.c", &c_source("<"));
+        let (_, gen) = store.touch("src/a.c", Some("op-0007")).unwrap();
+        assert_eq!(gen, store.touch_generation());
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(
+            (view.status, view.revision),
+            (ProjectionStatus::Evolving, 0)
+        );
+        assert_eq!(view.files.len(), 1);
+        let hunk = &view.files[0].hunks[0];
+        assert_eq!(
+            hunk.symbol.as_deref(),
+            Some("int sum_array(const int *a, int n)")
+        );
+        let del = hunk
+            .lines
+            .iter()
+            .find(|l| l.kind == crate::diff_engine::DiffLineKind::Del)
+            .unwrap();
+        assert_eq!(del.spans, vec![[22, 24]]);
+    }
+
+    #[test]
+    fn approve_guard_rejects_stale_and_superseded_revisions() {
+        let env = Env::new("review-guard");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+
+        env.write("src/a.c", &c_source("<"));
+        let r1 = store.propose(&ir, &[], &args("fix bound")).unwrap();
+        assert_eq!(
+            (r1["revision"].as_u64(), r1["status"].as_str()),
+            (Some(1), Some("proposed"))
+        );
+        let again = store.propose(&ir, &[], &args("fix loop bound")).unwrap();
+        assert_eq!(
+            (again["revision"].as_u64(), again["reused"].as_bool()),
+            (Some(1), Some(true))
+        );
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(view.etag, format!("1:proposed:{}", view.tree_hash));
+        assert_eq!(view.provenance.summary, "fix loop bound");
+
+        env.write("src/a.c", &c_source("!="));
+        let err = store.approve(1, None).unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(
+            err.body,
+            json!({ "reason": "stale", "current_rev": 1, "changed_files": ["src/a.c"] })
+        );
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(view.status, ProjectionStatus::Evolving);
+        assert!(view.working_tree_dirty);
+        assert_eq!(view.changed_since_proposed, vec!["src/a.c".to_string()]);
+
+        env.write("src/a.c", &c_source("<"));
+        env.write("src/guard.c", "int guard(void) { return 0; }\n");
+        store.propose(&ir, &[], &args("add guard")).unwrap();
+        let old = store.approve(1, None).unwrap_err();
+        assert_eq!(
+            (old.status, old.body["current_rev"].as_u64()),
+            (409, Some(2))
+        );
+        let ok = store.approve(2, Some("looks right")).unwrap();
+        assert_eq!(ok["decision"], "approve");
+        assert_eq!(reason(&store.approve(2, None).unwrap_err()), "not_proposed");
+
+        let delta = store
+            .view(
+                &ir,
+                vec![],
+                ViewQuery {
+                    scope: DiffScope::Delta,
+                    ..ViewQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (delta.status, delta.base_rev),
+            (ProjectionStatus::Approved, Some(1))
+        );
+        assert_eq!(
+            delta
+                .files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src/guard.c"]
+        );
+        let history: Vec<_> = delta.history.iter().map(|h| (h.rev, h.status)).collect();
+        assert_eq!(
+            history,
+            vec![
+                (1, ProjectionStatus::Proposed),
+                (2, ProjectionStatus::Approved)
+            ]
+        );
+        assert_eq!(delta.history[1].note.as_deref(), Some("looks right"));
+        let since = store
+            .view(
+                &ir,
+                vec![],
+                ViewQuery {
+                    scope: DiffScope::SinceRev,
+                    rev: Some(2),
+                    base: Some(1),
+                },
+            )
+            .unwrap();
+        assert_eq!(since.files.len(), 1);
+        assert_eq!(
+            store
+                .view(
+                    &ir,
+                    vec![],
+                    ViewQuery {
+                        rev: Some(9),
+                        ..ViewQuery::default()
+                    }
+                )
+                .unwrap_err()
+                .status,
+            404
+        );
+    }
+
+    #[test]
+    fn reject_records_note_and_reopens_on_next_write() {
+        let env = Env::new("review-reject");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        store.propose(&ir, &[], &args("fix")).unwrap();
+        assert_eq!(store.reject(1, "  ", &[], None).unwrap_err().status, 400);
+        assert_eq!(
+            reason(&store.reject(3, "nope", &[], None).unwrap_err()),
+            "stale"
+        );
+        let fb = store
+            .reject(
+                1,
+                "Add NULL guard",
+                &["13a2674d9b2e".into()],
+                Some("contract:null-guard"),
+            )
+            .unwrap();
+        assert_eq!(fb["constraint_id"], "contract:null-guard");
+        assert_eq!(fb["hunk_ids"], json!(["13a2674d9b2e"]));
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(view.status, ProjectionStatus::NeedsRevision);
+        assert_eq!(view.history[0].note.as_deref(), Some("Add NULL guard"));
+        assert_eq!(reason(&store.approve(1, None).unwrap_err()), "not_proposed");
+
+        env.write("src/a.c", &c_source("!="));
+        store.touch("src/a.c", None).unwrap();
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(view.status, ProjectionStatus::Evolving);
+        assert_eq!(view.history[0].status, ProjectionStatus::NeedsRevision);
+    }
+
+    #[test]
+    fn export_patch_applies_to_baseline_from_frozen_tree() {
+        let Some(base) = git_scratch("review-export-patch") else {
+            return;
+        };
+        let env = Env {
+            workspace: base.join("workspace"),
+            review: base.join("review"),
+            root: base.join("workspace/projects/p1"),
+        };
+        env.write("src/a.c", &c_source("<="));
+        env.write("README.md", "old readme\n");
+        env.write("assets/blob.bin", "\0\x01");
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        env.write("tests/t.c", "int t(void) { return 0; }\n");
+        fs::remove_file(env.root.join("README.md")).unwrap();
+        env.write("assets/blob.bin", "\0\x02");
+        store.propose(&ir, &[], &args("fix")).unwrap();
+        assert_eq!(
+            reason(&store.export(1, "patch", &[]).unwrap_err()),
+            "not_approved"
+        );
+        store.approve(1, None).unwrap();
+        let frozen_a = fs::read_to_string(env.root.join("src/a.c")).unwrap();
+        env.write("src/a.c", "later edit\n");
+
+        let out = store.export(1, "patch", &[]).unwrap();
+        assert_eq!(out["skipped_binary"], json!(["assets/blob.bin"]));
+        assert_eq!(out["patch_href"], "/review/ACCEPTED.rev-1.patch");
+        assert!(store.export(1, "zip", &[]).is_err());
+        assert_eq!(
+            store.export(1, "branch", &[]).unwrap_err().body["reason"],
+            "not_git_project"
+        );
+
+        let check = scratch("review-export-apply");
+        for rel in ["src/a.c", "README.md"] {
+            copy_rel(&env.review.join("projects/p1/baseline"), &check, rel).unwrap();
+        }
+        let patch_path = env.review.join("ACCEPTED.rev-1.patch");
+        for git_args in [vec!["apply", "--check"], vec!["apply"]] {
+            let out = Command::new("git")
+                .args(&git_args)
+                .arg(&patch_path)
+                .current_dir(&check)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert_eq!(fs::read_to_string(check.join("src/a.c")).unwrap(), frozen_a);
+        assert!(check.join("tests/t.c").is_file() && !check.join("README.md").exists());
+        let http_patch = store.patch(DiffScope::Cumulative, Some(1)).unwrap();
+        assert_eq!(http_patch, fs::read_to_string(&patch_path).unwrap());
+        let view = store
+            .view(
+                &ir,
+                vec![],
+                ViewQuery {
+                    rev: Some(1),
+                    ..ViewQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(view.status, ProjectionStatus::Exported);
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        git(dir, None, args).unwrap()
+    }
+
+    #[test]
+    fn export_branch_commits_frozen_tree_without_touching_head() {
+        let Some(base) = git_scratch("review-export-branch") else {
+            return;
+        };
+        let env = Env {
+            workspace: base.join("workspace"),
+            review: base.join("review"),
+            root: base.join("workspace/projects/gh"),
+        };
+        env.write("src/a.c", &c_source("<="));
+        env.write("old.txt", "remove me\n");
+        run_git(&env.root, &["init", "-q"]);
+        run_git(&env.root, &["add", "-A"]);
+        run_git(&env.root, &["commit", "-q", "-m", "init"]);
+        let head = run_git(&env.root, &["rev-parse", "HEAD"]);
+        let mut ir = IrGraph::new();
+        ir.apply_constraint(
+            "api",
+            "contract",
+            "Keep sum_array signature",
+            None,
+            None,
+            ConstraintSource::Human,
+        )
+        .unwrap();
+        let mut store = env.store();
+        let reg = store
+            .register_session("gh", &env.root, Some(&head), &ir)
+            .unwrap();
+        assert_eq!(reg["baseline_source"], "git");
+
+        env.write("src/a.c", &c_source("<"));
+        env.write("src/new.c", "int n;\n");
+        fs::remove_file(env.root.join("old.txt")).unwrap();
+        store.propose(&ir, &[], &args("fix bound")).unwrap();
+        store.approve(1, None).unwrap();
+        let frozen = fs::read_to_string(env.root.join("src/a.c")).unwrap();
+        env.write("src/a.c", "post-approval scribble\n");
+
+        let out = store.export(1, "branch", &constraint_items(&ir)).unwrap();
+        assert_eq!(out["branch"], "petard/rev-1");
+        let commit = out["commit"].as_str().unwrap();
+        assert_eq!(run_git(&env.root, &["rev-parse", "petard/rev-1"]), commit);
+        assert_eq!(run_git(&env.root, &["rev-parse", "petard/rev-1^"]), head);
+        assert_eq!(
+            format!(
+                "{}\n",
+                run_git(&env.root, &["show", "petard/rev-1:src/a.c"])
+            ),
+            frozen
+        );
+        let tree = run_git(&env.root, &["ls-tree", "-r", "--name-only", "petard/rev-1"]);
+        assert_eq!(
+            tree.lines().collect::<Vec<_>>(),
+            vec!["src/a.c", "src/new.c"]
+        );
+        let msg = run_git(&env.root, &["log", "-1", "--format=%B", "petard/rev-1"]);
+        assert!(
+            msg.contains("Petard-Revision: 1")
+                && msg.contains("[contract] Keep sum_array signature")
+        );
+        assert_eq!(run_git(&env.root, &["rev-parse", "HEAD"]), head);
+        let status = run_git(&env.root, &["status", "--porcelain"]);
+        assert!(
+            status.contains("src/a.c") && status.contains("old.txt"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn tests_are_stamped_and_drive_verification() {
+        let env = Env::new("review-tests");
+        env.write("src/a.c", &c_source("<="));
+        let mut ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        store.propose(&ir, &[], &args("fix")).unwrap();
+        let (rev, tree_hash) = store.test_stamp();
+        let stamp = TestStamp {
+            source: Some("golden".into()),
+            rev,
+            tree_hash,
+        };
+        ir.record_test("golden", "golden_sum", "pass", None, None, &stamp)
+            .unwrap();
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(view.tests.len(), 1);
+        let t = &view.tests[0];
+        assert_eq!((t.rev, t.source.as_str(), t.stale), (1, "golden", false));
+        assert_eq!(t.tree_hash, view.tree_hash);
+        assert_eq!(view.provenance.verification, VerificationBadge::Verified);
+        assert_eq!(
+            view.provenance.verification_basis,
+            "1/1 tests passing on rev 1"
+        );
+
+        env.write("src/a.c", &c_source("!="));
+        store.touch("src/a.c", None).unwrap();
+        let live = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert!(live.tests[0].stale);
+        assert_eq!(live.provenance.verification, VerificationBadge::Stale);
+
+        let (rev, tree_hash) = store.test_stamp();
+        let stamp = TestStamp {
+            source: Some("run_binary".into()),
+            rev,
+            tree_hash,
+        };
+        ir.record_test("run", "run sum", "fail", None, Some("exit 1"), &stamp)
+            .unwrap();
+        let failing = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(failing.provenance.verification, VerificationBadge::Failing);
+        assert!(failing
+            .provenance
+            .verification_basis
+            .starts_with("1/1 tests failing"));
+    }
+
+    #[test]
+    fn verification_rule_orders_badges() {
+        let t = |result: &str, stale: bool| TestResultItem {
+            id: "t".into(),
+            name: "t".into(),
+            result: result.into(),
+            source: "golden".into(),
+            rev: 2,
+            tree_hash: "x".into(),
+            stale,
+            detail: None,
+        };
+        assert_eq!(verification(&[], false, 0).0, VerificationBadge::Unverified);
+        assert_eq!(verification(&[], true, 1).1, "Live proof");
+        assert_eq!(
+            verification(&[t("pass", true)], false, 3).0,
+            VerificationBadge::Stale
+        );
+        let (badge, basis) = verification(&[t("pass", false), t("pass", true)], true, 3);
+        assert_eq!(badge, VerificationBadge::Verified);
+        assert_eq!(
+            basis,
+            "Live proof + 1/1 tests passing on rev 3 (1 older test stale)"
+        );
+        assert_eq!(
+            verification(&[t("fail", false)], true, 3).0,
+            VerificationBadge::Failing
+        );
+    }
+
+    #[test]
+    fn context_reads_frozen_revision_lines() {
+        let env = Env::new("review-context");
+        let lines: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        env.write("notes.txt", &lines);
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("notes.txt", &format!("intro\n{lines}"));
+        store.propose(&ir, &[], &args("intro")).unwrap();
+        env.write("notes.txt", "rewritten\n");
+        let got = store.context("notes.txt", 2, 4, Some(1)).unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(
+            (got[0].old_line, got[0].new_line, got[0].text.as_str()),
+            (Some(1), Some(2), "line 1")
+        );
+        assert_eq!(
+            store
+                .context("../etc/passwd", 1, 2, None)
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(
+            store
+                .context("missing.txt", 1, 2, Some(1))
+                .unwrap_err()
+                .status,
+            404
+        );
+    }
+
+    #[test]
+    fn evidence_ops_and_chips_come_from_board_and_ir() {
+        let events = vec![
+            json!({ "type": "op_started", "op_id": "op-0001", "tool": "write_memory", "args_summary": "addr=0x10" }),
+            json!({ "type": "op_ended", "op_id": "op-0001", "tool": "write_memory", "status": "done", "t1_unix_ms": 50 }),
+            json!({ "type": "op_ended", "op_id": "op-0002", "tool": "maps", "status": "done", "t1_unix_ms": 60 }),
+            json!({ "type": "op_ended", "op_id": "op-0003", "tool": "run_binary", "status": "failed", "t1_unix_ms": 70 }),
+            json!({ "type": "op_ended", "op_id": "op-0000", "tool": "run_binary", "status": "done", "t1_unix_ms": 5 }),
+        ];
+        let chips = collect_evidence_ops(&events, 10);
+        assert_eq!(
+            chips,
+            vec![OpChip {
+                op_id: "op-0001".into(),
+                tool: "write_memory".into(),
+                summary: "write_memory addr=0x10".into()
+            }]
+        );
+        assert_eq!(
+            constraint_key_for("Keep sum_array pure!").len(),
+            "keep-sum-array-pure".len() + 7
+        );
+        assert!(constraint_key_for("!!!").starts_with("h-"));
+    }
+}

@@ -4,11 +4,13 @@
 //! petard control process — MCP + ptrace + IR + live agent surface.
 
 mod debug;
+mod diff_engine;
 mod eval;
 mod events;
 mod ir;
 mod mcp;
 mod project;
+mod review;
 mod snapshot;
 mod surface;
 

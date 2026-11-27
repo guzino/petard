@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotMeta {
     pub id: String,
     pub created_at_unix_ms: u64,
@@ -24,6 +24,9 @@ pub struct SnapshotMeta {
     pub edge_count: usize,
     /// Live debuggee is never restored from a snapshot in Phase 2.
     pub restores_live_process: bool,
+    /// Latest review revision when the snapshot was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u32>,
 }
 
 pub struct SnapshotStore {
@@ -44,6 +47,7 @@ impl SnapshotStore {
         ir: &mut IrGraph,
         id: Option<&str>,
         note: &str,
+        revision: Option<u32>,
     ) -> Result<Value> {
         fs::create_dir_all(&self.root).context("create snapshots dir")?;
         let id = match id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -73,12 +77,10 @@ impl SnapshotStore {
             node_count: ir.nodes.len(),
             edge_count: ir.edges.len(),
             restores_live_process: false,
+            revision,
         };
-        fs::write(
-            dir.join("meta.json"),
-            serde_json::to_string_pretty(&meta)?,
-        )
-        .context("write meta.json")?;
+        fs::write(dir.join("meta.json"), serde_json::to_string_pretty(&meta)?)
+            .context("write meta.json")?;
 
         // Record Snapshot evidence node in the live IR.
         let mut props = BTreeMap::new();
@@ -104,7 +106,9 @@ impl SnapshotStore {
         }
 
         // Refresh ir.json after recording the Snapshot node.
-        let ir_json = ir.canonical_json().context("serialize IR after snapshot node")?;
+        let ir_json = ir
+            .canonical_json()
+            .context("serialize IR after snapshot node")?;
         fs::write(dir.join("ir.json"), ir_json)?;
 
         Ok(json!({
@@ -146,6 +150,31 @@ impl SnapshotStore {
         }))
     }
 
+    /// Snapshots with readable metadata, oldest first.
+    pub fn list_meta(&self) -> Result<Vec<SnapshotMeta>> {
+        let mut metas = Vec::new();
+        if !self.root.exists() {
+            return Ok(metas);
+        }
+        for entry in fs::read_dir(&self.root)
+            .context("read snapshots")?
+            .flatten()
+        {
+            let Ok(raw) = fs::read_to_string(entry.path().join("meta.json")) else {
+                continue;
+            };
+            if let Ok(meta) = serde_json::from_str::<SnapshotMeta>(&raw) {
+                metas.push(meta);
+            }
+        }
+        metas.sort_by(|a, b| (a.created_at_unix_ms, &a.id).cmp(&(b.created_at_unix_ms, &b.id)));
+        Ok(metas)
+    }
+
+    pub fn exists(&self, id: &str) -> bool {
+        sanitize_id(id.trim()).is_ok_and(|id| self.root.join(id).join("ir.json").is_file())
+    }
+
     /// Replace session IR with the snapshot graph. Does not revive a debuggee.
     pub fn restore(&self, ir: &mut IrGraph, id: &str) -> Result<Value> {
         let id = sanitize_id(id.trim())?;
@@ -165,7 +194,8 @@ impl SnapshotStore {
         for node in ir.nodes.values_mut() {
             if matches!(node.kind, NodeKind::Process) {
                 node.props.insert("live".into(), json!(false));
-                node.props.insert("state".into(), json!("snapshot_restored"));
+                node.props
+                    .insert("state".into(), json!("snapshot_restored"));
                 node.provenance.touch();
             }
         }
@@ -196,6 +226,31 @@ impl SnapshotStore {
             "note": "IR and metadata restored; call launch/attach for a live debuggee",
         }))
     }
+
+    /// Mirror the snapshot's copy of `target_root` back onto disk. Paths skipped at
+    /// capture time (dotfiles, `.git`, `target`) are left alone on both sides.
+    pub fn restore_workspace(&self, id: &str, target_root: &Path) -> Result<Value> {
+        let id = sanitize_id(id.trim())?;
+        let dir = self.root.join(&id);
+        if !dir.join("ir.json").exists() {
+            bail!("snapshot not found: {id}");
+        }
+        let rel = target_root
+            .strip_prefix(&self.workspace)
+            .context("project root is outside the workspace")?;
+        let src = dir.join("workspace").join(rel);
+        if !src.is_dir() {
+            bail!("snapshot {id} has no copy of {}", target_root.display());
+        }
+        let mut stats = MirrorStats::default();
+        mirror_dir(&src, target_root, &mut stats)?;
+        Ok(json!({
+            "id": id,
+            "root": target_root.display().to_string(),
+            "files_written": stats.written,
+            "paths_removed": stats.removed,
+        }))
+    }
 }
 
 fn sanitize_id(id: &str) -> Result<String> {
@@ -211,6 +266,10 @@ fn sanitize_id(id: &str) -> Result<String> {
     Ok(id.to_string())
 }
 
+fn skipped(name: &str) -> bool {
+    name == ".git" || name == "target" || (name.starts_with('.') && name != ".gitkeep")
+}
+
 fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     if !src.exists() {
@@ -219,14 +278,8 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == ".git"
-            || name_str == "target"
-            || (name_str.starts_with('.') && name_str != ".gitkeep")
-        {
-            if name_str != ".gitkeep" {
-                continue;
-            }
+        if skipped(&name.to_string_lossy()) {
+            continue;
         }
         let from = entry.path();
         let to = dst.join(&name);
@@ -240,9 +293,131 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct MirrorStats {
+    written: usize,
+    removed: usize,
+}
+
+fn mirror_dir(src: &Path, dst: &Path, stats: &mut MirrorStats) -> Result<()> {
+    if dst.is_file() || dst.is_symlink() {
+        fs::remove_file(dst)?;
+        stats.removed += 1;
+    }
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(dst)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if skipped(&name.to_string_lossy()) || src.join(&name).exists() {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() && !path.is_symlink() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+        stats.removed += 1;
+    }
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            mirror_dir(&from, &to, stats)?;
+            continue;
+        }
+        if to.is_dir() && !to.is_symlink() {
+            fs::remove_dir_all(&to)?;
+            stats.removed += 1;
+        }
+        if fs::read(&to).ok() != Some(fs::read(&from)?) {
+            fs::copy(&from, &to)?;
+            stats.written += 1;
+        }
+    }
+    Ok(())
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("petard-snap-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn restore_workspace_mirrors_project_files() {
+        let base = scratch("mirror");
+        let workspace = base.join("workspace");
+        let project = workspace.join("p1");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("src/a.c"), "int a;\n").unwrap();
+        fs::write(project.join("keep.txt"), "keep\n").unwrap();
+        fs::write(project.join(".env"), "SECRET=1\n").unwrap();
+
+        let store = SnapshotStore::new(base.join("review"), &workspace);
+        let mut ir = IrGraph::default();
+        store
+            .create(&mut ir, Some("s1"), "before edits", Some(2))
+            .unwrap();
+        let metas = store.list_meta().unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].revision, Some(2));
+        assert!(store.exists("s1"));
+        assert!(!store.exists("s2"));
+        assert!(!store.exists("../s1"));
+
+        fs::write(project.join("src/a.c"), "int a = 1;\n").unwrap();
+        fs::write(project.join("src/new.c"), "int b;\n").unwrap();
+        fs::remove_file(project.join("keep.txt")).unwrap();
+        fs::create_dir_all(project.join("junk")).unwrap();
+        fs::write(project.join("junk/x"), "x").unwrap();
+        fs::write(project.join(".env"), "SECRET=2\n").unwrap();
+
+        let out = store.restore_workspace("s1", &project).unwrap();
+        assert_eq!(
+            fs::read_to_string(project.join("src/a.c")).unwrap(),
+            "int a;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("keep.txt")).unwrap(),
+            "keep\n"
+        );
+        assert!(!project.join("src/new.c").exists());
+        assert!(!project.join("junk").exists());
+        assert_eq!(
+            fs::read_to_string(project.join(".env")).unwrap(),
+            "SECRET=2\n"
+        );
+        assert_eq!(out["files_written"], 2);
+        assert_eq!(out["paths_removed"], 2);
+
+        assert!(store.restore_workspace("missing", &project).is_err());
+        assert!(store.restore_workspace("s1", &base).is_err());
+    }
+
+    #[test]
+    fn meta_without_revision_still_parses() {
+        let raw = r#"{"id":"old","created_at_unix_ms":1,"note":"","ir_version":1,"ir_phase":2,
+            "active_process_id":null,"node_count":0,"edge_count":0,"restores_live_process":false}"#;
+        let meta: SnapshotMeta = serde_json::from_str(raw).unwrap();
+        assert_eq!(meta.revision, None);
+        assert!(!serde_json::to_value(&meta)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("revision"));
+    }
 }
