@@ -7,7 +7,7 @@ Petard is moving the human surface from the HTML board/shell toward a **native e
 | Release | Ships |
 |---------|--------|
 | **R0** (this work) | Window chrome: brand, sidebar, IR/console/review stubs, footer; status ping to `/api/host/status`; material icons (no tofu) |
-| R1 (partial) | Debugger Console op strips from surface `ws://127.0.0.1:7410/ws` (board parity: tool/route/dur/press/status); stub rows when host up / WS down |
+| R1 (partial) | Debugger Console airport-board op strips from `ws://127.0.0.1:7410/ws` (+ HTTP `/events/recent` seed); full-width tool/route/dur/press/status; mockup log lines kept; stub rows / clear idle when empty |
 | R1 (rest) | Ops timeline scrub + stop/step wiring |
 | R2 | Human review drawer with project diff; Approve/Reject (needs API) |
 | R3 | Semantic IR graph from `/review/ir.json` |

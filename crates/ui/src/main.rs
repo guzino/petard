@@ -8,7 +8,7 @@ mod bus;
 mod icons;
 mod theme;
 
-use bus::{BusState, OpRow};
+use bus::{BusState, LogTone, OpRow};
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, TextureHandle, Ui, Vec2};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
@@ -95,14 +95,14 @@ impl PetardApp {
 
 impl eframe::App for PetardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Soft refresh while waiting on background poller.
+        // Keep console clocks / bus rows live without busy-looping.
         if self
             .last_poll
-            .map(|t| t.elapsed() > Duration::from_secs(1))
+            .map(|t| t.elapsed() > Duration::from_millis(400))
             .unwrap_or(true)
         {
             self.last_poll = Some(Instant::now());
-            ctx.request_repaint_after(Duration::from_millis(500));
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         let snap = self.snapshot();
@@ -486,6 +486,8 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let right = if bus.connected {
                 format!("WS :7410 · {} ops", bus.ops.len())
+            } else if let Some(err) = &bus.last_error {
+                format!("WS error: {err}")
             } else if let Some(note) = &bus.stub_note {
                 note.clone()
             } else {
@@ -495,74 +497,221 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
         });
     });
     ui.add_space(6.0);
+
+    let avail_h = ui.available_height();
+    let log_h = (avail_h * 0.28).clamp(56.0, 110.0);
+    let board_h = (avail_h - log_h - 6.0).max(80.0);
+
+    // Airport-board op strips - full width, fills panel.
     Frame::NONE
         .fill(t.bg_deep)
+        .stroke(Stroke::new(1.0_f32, t.border))
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(8))
+        .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
-            ui.set_min_height(ui.available_height());
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if bus.ops.is_empty() {
-                    ui.label(
-                        RichText::new("No op strips yet — waiting for surface WS snapshot.")
-                            .color(t.muted)
-                            .size(12.0),
-                    );
-                    return;
-                }
-                // Column header (board-like)
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    header_cell(ui, t, "op", 72.0);
-                    header_cell(ui, t, "tool", 110.0);
-                    header_cell(ui, t, "route", 220.0);
-                    header_cell(ui, t, "dur", 72.0);
-                    header_cell(ui, t, "press", 72.0);
-                    header_cell(ui, t, "status", 90.0);
+            ui.set_min_height(board_h);
+            ui.set_max_height(board_h);
+            ui.set_min_width(ui.available_width());
+
+            let cols = board_cols(ui.available_width());
+            draw_board_header(ui, t, &cols);
+
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .id_salt("debugger_ops_board")
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let real: Vec<&OpRow> = bus
+                        .ops
+                        .iter()
+                        .filter(|r| !r.op_id.starts_with("stub-"))
+                        .collect();
+                    if real.is_empty() && bus.ops.is_empty() {
+                        draw_board_empty(ui, t, bus);
+                    } else if real.is_empty() {
+                        for row in &bus.ops {
+                            draw_op_strip(ui, t, row, &cols);
+                        }
+                    } else {
+                        for row in real {
+                            draw_op_strip(ui, t, row, &cols);
+                        }
+                    }
                 });
-                ui.add_space(4.0);
-                for row in &bus.ops {
-                    draw_op_strip(ui, t, row);
-                }
+        });
+
+    ui.add_space(6.0);
+
+    // Mockup-style log lines under the board.
+    Frame::NONE
+        .fill(t.bg_deep)
+        .stroke(Stroke::new(1.0_f32, t.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_min_height(log_h);
+            ui.set_max_height(log_h);
+            ui.set_min_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .id_salt("debugger_log_lines")
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for line in &bus.logs {
+                        let color = match line.tone {
+                            LogTone::Ink => t.ink,
+                            LogTone::Muted => t.muted,
+                            LogTone::Ok => t.ok,
+                            LogTone::Danger => t.danger,
+                            LogTone::Cyan => t.cyan,
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&line.ts)
+                                    .color(t.muted)
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                            ui.label(
+                                RichText::new(&line.tag)
+                                    .color(t.cyan)
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                            ui.label(
+                                RichText::new(&line.message)
+                                    .color(color)
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                        });
+                    }
+                });
+        });
+}
+
+struct BoardCols {
+    op: f32,
+    tool: f32,
+    route: f32,
+    dur: f32,
+    press: f32,
+    status: f32,
+}
+
+fn board_cols(total: f32) -> BoardCols {
+    // Mirror HTML board: 7rem 8rem minmax(0,1fr) 6.5rem 7rem 6rem.
+    let fixed = 72.0 + 96.0 + 78.0 + 84.0 + 72.0;
+    let gap = 10.0 * 5.0;
+    let route = (total - fixed - gap - 16.0).max(120.0);
+    BoardCols {
+        op: 72.0,
+        tool: 96.0,
+        route,
+        dur: 78.0,
+        press: 84.0,
+        status: 72.0,
+    }
+}
+
+fn draw_board_header(ui: &mut Ui, t: &Tokens, cols: &BoardCols) {
+    let w = ui.available_width();
+    Frame::NONE
+        .fill(Color32::from_black_alpha(56))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(w);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                header_cell(ui, t, "op", cols.op);
+                header_cell(ui, t, "tool", cols.tool);
+                header_cell(ui, t, "route", cols.route);
+                header_cell(ui, t, "dur", cols.dur);
+                header_cell(ui, t, "press", cols.press);
+                header_cell(ui, t, "status", cols.status);
             });
         });
+    ui.painter().hline(
+        ui.max_rect().x_range(),
+        ui.cursor().top(),
+        Stroke::new(1.0_f32, t.border),
+    );
+}
+
+fn draw_board_empty(ui: &mut Ui, t: &Tokens, bus: &BusState) {
+    let msg = if bus.connected && bus.snapshot_seen {
+        "No ops on surface yet - board is live and idle."
+    } else if bus.connected {
+        "WS connected - waiting for first snapshot..."
+    } else if let Some(err) = &bus.last_error {
+        err.as_str()
+    } else {
+        "Offline - start surface (:7410) for live op strips."
+    };
+    ui.add_space(18.0);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(msg).color(t.muted).size(12.0));
+    });
 }
 
 fn header_cell(ui: &mut Ui, t: &Tokens, label: &str, width: f32) {
     ui.add_sized(
         Vec2::new(width, 14.0),
-        egui::Label::new(RichText::new(label).color(t.muted).size(10.0).strong()),
+        egui::Label::new(
+            RichText::new(label)
+                .color(t.muted)
+                .size(10.0)
+                .strong()
+                .extra_letter_spacing(1.2),
+        ),
     );
 }
 
-fn draw_op_strip(ui: &mut Ui, t: &Tokens, row: &OpRow) {
+fn draw_op_strip(ui: &mut Ui, t: &Tokens, row: &OpRow, cols: &BoardCols) {
+    let w = ui.available_width();
     let bg = if row.status == "in-flight" {
-        t.purple.gamma_multiply(0.12)
+        t.amber.gamma_multiply(0.12)
     } else {
         Color32::TRANSPARENT
     };
     Frame::NONE
         .fill(bg)
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(6, 4))
+        .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            ui.set_min_width(w);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 strip_cell(
                     ui,
-                    RichText::new(&row.op_id).monospace().size(11.0).color(t.muted),
-                    72.0,
+                    RichText::new(&row.op_id)
+                        .monospace()
+                        .size(12.0)
+                        .color(t.amber),
+                    cols.op,
                 );
-                let tool = if let Some(pid) = row.target_pid {
-                    format!("{}  pid {pid}", row.tool)
-                } else {
-                    row.tool.clone()
-                };
-                strip_cell(
-                    ui,
-                    RichText::new(tool).monospace().size(11.0).color(t.cyan),
-                    110.0,
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(cols.tool, 28.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.label(
+                            RichText::new(&row.tool)
+                                .monospace()
+                                .size(12.0)
+                                .color(t.ink),
+                        );
+                        if let Some(pid) = row.target_pid {
+                            ui.label(
+                                RichText::new(format!("pid {pid}"))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(t.muted),
+                            );
+                        }
+                    },
                 );
+
                 let route = if row.args_summary.is_empty() {
                     "-"
                 } else {
@@ -570,38 +719,50 @@ fn draw_op_strip(ui: &mut Ui, t: &Tokens, row: &OpRow) {
                 };
                 strip_cell(
                     ui,
-                    RichText::new(route).monospace().size(11.0).color(t.ink),
-                    220.0,
+                    RichText::new(route)
+                        .monospace()
+                        .size(11.0)
+                        .color(t.muted),
+                    cols.route,
                 );
                 strip_cell(
                     ui,
                     RichText::new(bus::fmt_ms(bus::elapsed_or_duration(row)))
                         .monospace()
-                        .size(11.0)
-                        .color(t.muted),
-                    72.0,
+                        .size(12.0)
+                        .color(t.amber),
+                    cols.dur,
                 );
+
                 let press = row.press.as_deref().unwrap_or("-");
-                let press_color = match press {
-                    "pressed" => t.purple,
-                    "released" => t.ok,
-                    _ => t.muted,
-                };
-                strip_cell(
-                    ui,
-                    RichText::new(press).monospace().size(11.0).color(press_color),
-                    72.0,
+                ui.allocate_ui_with_layout(
+                    Vec2::new(cols.press, 22.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| match press {
+                        "pressed" => {
+                            press_chip(ui, "PRESSED", t.amber, Color32::from_rgb(0x0A, 0x10, 0x17))
+                        }
+                        "released" => {
+                            press_chip(ui, "RELEASED", t.cyan, Color32::from_rgb(0x04, 0x15, 0x12))
+                        }
+                        _ => {
+                            ui.label(RichText::new("-").monospace().size(11.0).color(t.muted));
+                        }
+                    },
                 );
+
                 let status_color = match row.status.as_str() {
-                    "in-flight" | "live" => t.ok,
+                    "in-flight" | "live" => t.amber,
+                    "done" => t.ok,
                     "error" | "failed" => t.danger,
+                    "stopped" | "signaled" => t.amber,
                     "pending" => t.muted,
                     _ => t.ink,
                 };
                 let status_label = if let Some(stop) = &row.stop_kind {
-                    format!("{} · {stop}", row.status)
+                    format!("{} · {stop}", row.status.to_uppercase())
                 } else {
-                    row.status.clone()
+                    row.status.to_uppercase()
                 };
                 strip_cell(
                     ui,
@@ -609,14 +770,36 @@ fn draw_op_strip(ui: &mut Ui, t: &Tokens, row: &OpRow) {
                         .monospace()
                         .size(11.0)
                         .color(status_color),
-                    90.0,
+                    cols.status,
                 );
             });
+        });
+    ui.painter().hline(
+        ui.max_rect().x_range(),
+        ui.cursor().top(),
+        Stroke::new(1.0_f32, t.border.gamma_multiply(0.85)),
+    );
+}
+
+fn press_chip(ui: &mut Ui, label: &str, fill: Color32, ink: Color32) {
+    Frame::NONE
+        .fill(fill)
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(label)
+                    .monospace()
+                    .size(10.0)
+                    .strong()
+                    .color(ink)
+                    .extra_letter_spacing(0.8),
+            );
         });
 }
 
 fn strip_cell(ui: &mut Ui, text: RichText, width: f32) {
-    ui.add_sized(Vec2::new(width, 16.0), egui::Label::new(text).truncate());
+    ui.add_sized(Vec2::new(width, 18.0), egui::Label::new(text).truncate());
 }
 
 fn draw_review_stub(ui: &mut Ui, t: &Tokens) {
