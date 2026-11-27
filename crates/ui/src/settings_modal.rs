@@ -1,0 +1,1628 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Centered flat dark-neon Settings modal (`egui::Modal`) with six categories:
+//! Connection, Run, Display, Layout, Shortcuts, and About.
+//!
+//! Every setting carries an honest source tag (`Local`, `Host`, or `Read-only`).
+//! Local settings apply live and debounce-save to `settings.json` (and flush on close);
+//! network-affecting URL edits are staged until explicit `Test` / `Apply and reconnect`.
+
+use crate::bus::BusState;
+use crate::endpoints;
+use crate::icons;
+use crate::ir_graph::IrFeedState;
+use crate::settings::{
+    self, ConnectionSettings, DisplaySettings, LayoutSettings, RunSettings, SettingsStore,
+    StartPage, StopBehavior, UiSettings, CODE_FONT_MAX, CODE_FONT_MIN, UI_SCALE_MAX, UI_SCALE_MIN,
+};
+use crate::shortcuts::{ShortcutScope, SHORTCUTS};
+use crate::theme::Tokens;
+use crate::transport::{self, RunControlStore, StepMode};
+use crate::{StatusSnapshot, APP_NAME};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Modal, RichText,
+    ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
+};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsCategory {
+    Connection,
+    Run,
+    Display,
+    Layout,
+    Shortcuts,
+    About,
+}
+
+impl SettingsCategory {
+    const ALL: &'static [(SettingsCategory, &'static str, &'static str)] = &[
+        (SettingsCategory::Connection, icons::LAN, "Connection"),
+        (SettingsCategory::Run, icons::TUNE, "Run"),
+        (SettingsCategory::Display, icons::PALETTE, "Display"),
+        (SettingsCategory::Layout, icons::VIEW_SIDEBAR, "Layout"),
+        (SettingsCategory::Shortcuts, icons::KEYBOARD, "Shortcuts"),
+        (SettingsCategory::About, icons::INFO, "About"),
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceTag {
+    Local,
+    Host,
+    ReadOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestOutcome {
+    Ok(String),
+    Err(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum HostOpState {
+    #[default]
+    Idle,
+    Applying,
+    Applied,
+    Error(String),
+}
+
+/// Testable state machine for the Host `Step mode` row: posts once per change with a fresh
+/// `request_id`, shows `Applying...` / `Applied` / error, and reverts to the host's value on 4xx.
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct HostModeController {
+    pub displayed_mode: StepMode,
+    pub op: HostOpState,
+    pub last_request_id: Option<String>,
+}
+
+#[allow(dead_code)]
+impl HostModeController {
+    pub fn sync_from_host(&mut self, host_mode: StepMode) {
+        if self.op != HostOpState::Applying {
+            self.displayed_mode = host_mode;
+        }
+    }
+
+    /// Dispatches a mode change using `poster(payload) -> Result<(status_code, body), String>`.
+    /// Returns `true` if a request was sent; no-ops if `next == self.displayed_mode`.
+    pub fn select_mode_with<F>(
+        &mut self,
+        next: StepMode,
+        host_fallback: StepMode,
+        request_id: String,
+        mut poster: F,
+    ) -> bool
+    where
+        F: FnMut(Value) -> Result<(u16, Value), String>,
+    {
+        if next == self.displayed_mode && self.op != HostOpState::Applying {
+            return false;
+        }
+        self.displayed_mode = next;
+        self.op = HostOpState::Applying;
+        self.last_request_id = Some(request_id.clone());
+
+        let body = json!({
+            "mode": next.wire_name(),
+            "request_id": request_id,
+        });
+        match poster(body) {
+            Ok((code, _val)) if (200..300).contains(&code) => {
+                self.op = HostOpState::Applied;
+            }
+            Ok((code, val)) => {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("request rejected");
+                self.displayed_mode = host_fallback;
+                self.op = HostOpState::Error(format!("HTTP {code}: {err}"));
+            }
+            Err(e) => {
+                self.displayed_mode = host_fallback;
+                self.op = HostOpState::Error(e);
+            }
+        }
+        true
+    }
+}
+
+pub struct SettingsModalState {
+    pub open: bool,
+    pub category: SettingsCategory,
+    pub staged_surface_url: String,
+    pub staged_host_url: String,
+    pub test_in_flight: Arc<AtomicBool>,
+    pub test_result: Arc<Mutex<Option<TestOutcome>>>,
+    pub mode_op: Arc<Mutex<HostOpState>>,
+    pub default_mode_op: Arc<Mutex<HostOpState>>,
+    pub confirm_reset_all: bool,
+    pub copied_notice_until: Option<Instant>,
+}
+
+impl Default for SettingsModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            category: SettingsCategory::Connection,
+            staged_surface_url: endpoints::DEFAULT_SURFACE.into(),
+            staged_host_url: endpoints::DEFAULT_HOST.into(),
+            test_in_flight: Arc::new(AtomicBool::new(false)),
+            test_result: Arc::new(Mutex::new(None)),
+            mode_op: Arc::new(Mutex::new(HostOpState::Idle)),
+            default_mode_op: Arc::new(Mutex::new(HostOpState::Idle)),
+            confirm_reset_all: false,
+            copied_notice_until: None,
+        }
+    }
+}
+
+impl SettingsModalState {
+    pub fn open_to(&mut self, category: SettingsCategory, current: &UiSettings) {
+        self.category = category;
+        self.open_preserving_category(current);
+    }
+
+    pub fn open_preserving_category(&mut self, current: &UiSettings) {
+        if !self.open {
+            self.staged_surface_url = current.connection.surface_url.clone();
+            self.staged_host_url = current.connection.host_url.clone();
+            if let Ok(mut g) = self.test_result.lock() {
+                *g = None;
+            }
+            self.confirm_reset_all = false;
+        }
+        self.open = true;
+    }
+
+    pub fn close(&mut self, store: &mut SettingsStore) {
+        if self.open {
+            self.open = false;
+            self.confirm_reset_all = false;
+            store.flush();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SettingsModalEffect {
+    pub settings_changed: bool,
+    pub sidebar_changed: Option<Option<bool>>,
+    pub show_past_processes_changed: Option<bool>,
+    pub toast: Option<String>,
+}
+
+pub struct ModalContext<'a> {
+    pub t: &'a Tokens,
+    pub snap: &'a StatusSnapshot,
+    pub ir_feed: &'a IrFeedState,
+    pub bus: &'a BusState,
+    pub run_store: &'a Arc<Mutex<RunControlStore>>,
+    pub store: &'a mut SettingsStore,
+}
+
+/// Builds the plain-text diagnostics JSON copied by About > Copy diagnostics and the titlebar
+/// context menu. Never includes tokens or chat transcripts.
+pub fn build_diagnostics_json(
+    snap: &StatusSnapshot,
+    ir_feed: &IrFeedState,
+    bus: &BusState,
+    settings: &UiSettings,
+) -> Value {
+    let backend = ir_feed
+        .graph
+        .as_ref()
+        .map(|g| g.sandbox_backend.as_str())
+        .filter(|b| !b.is_empty())
+        .or(snap.health_sandbox_backend.as_deref());
+    let host_version = snap
+        .host
+        .as_ref()
+        .map(|h| h.version.as_str())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("unknown (stack predates version field)");
+    let control_version = snap
+        .health_version
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .unwrap_or("unknown (stack predates version field)");
+    json!({
+        "app": APP_NAME,
+        "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": env!("PETARD_GIT_SHA"),
+        "build_profile": env!("PETARD_BUILD_PROFILE"),
+        "target": env!("PETARD_TARGET"),
+        "source": snap.source,
+        "surface": endpoints::current().surface_base(),
+        "surface_latency_ms": snap.surface_latency_ms,
+        "health_host_guard": snap.health_host_guard,
+        "control_version": control_version,
+        "host_version": host_version,
+        "host_session_id": snap.host.as_ref().map(|h| h.session_id.as_str()),
+        "host_provider": snap.host.as_ref().map(|h| h.provider.as_str()),
+        "host_model": snap.host.as_ref().map(|h| h.model.as_str()),
+        "ws_connected": bus.connected,
+        "sandbox_backend": backend,
+        "settings": settings,
+    })
+}
+
+/// Renders the centered Settings `egui::Modal` when `state.open` is true.
+pub fn show_modal(
+    ctx: &egui::Context,
+    state: &mut SettingsModalState,
+    mctx: &mut ModalContext<'_>,
+) -> SettingsModalEffect {
+    let mut effect = SettingsModalEffect::default();
+    if !state.open {
+        return effect;
+    }
+
+    let screen = ctx.screen_rect();
+    let modal_w = (screen.width() - 64.0).clamp(360.0, 760.0);
+    let modal_h = (screen.height() - 96.0).clamp(320.0, 560.0);
+    let compact_rail = modal_w < 640.0;
+    let rail_w = if compact_rail { 48.0 } else { 176.0 };
+
+    let t = mctx.t;
+    let modal_frame = Frame::NONE
+        .fill(t.bg_chrome)
+        .stroke(Stroke::new(1.0_f32, t.border))
+        .corner_radius(CornerRadius::same(10))
+        .shadow(Shadow::NONE)
+        .inner_margin(Margin::ZERO);
+
+    let mut close_requested = false;
+    let modal_resp = Modal::new(Id::new("settings_modal"))
+        .backdrop_color(Color32::from_black_alpha(140))
+        .frame(modal_frame)
+        .show(ctx, |ui| {
+            ui.set_min_size(Vec2::new(modal_w, modal_h));
+            ui.set_max_size(Vec2::new(modal_w, modal_h));
+
+            // 1. Header row (44 pt) with Settings title + close X.
+            let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(modal_w, 44.0), Sense::hover());
+            let cy = hdr_rect.center().y;
+            ui.painter().text(
+                egui::pos2(hdr_rect.left() + 18.0, cy),
+                egui::Align2::LEFT_CENTER,
+                "Settings",
+                egui::FontId::proportional(15.0),
+                t.ink,
+            );
+            // Subtle bold pass for 15 pt strong title.
+            ui.painter().text(
+                egui::pos2(hdr_rect.left() + 18.4, cy),
+                egui::Align2::LEFT_CENTER,
+                "Settings",
+                egui::FontId::proportional(15.0),
+                t.ink,
+            );
+
+            let close_rect = egui::Rect::from_center_size(
+                egui::pos2(hdr_rect.right() - 22.0, cy),
+                Vec2::splat(28.0),
+            );
+            let close_resp = ui
+                .interact(close_rect, Id::new("settings_modal_close"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Close (Esc)");
+            if close_resp.hovered() {
+                ui.painter()
+                    .rect_filled(close_rect, CornerRadius::same(6), t.caption_hover);
+            }
+            let x_col = if close_resp.hovered() { t.ink } else { t.muted };
+            let xc = close_rect.center();
+            let xs = 4.8;
+            ui.painter().line_segment(
+                [xc + Vec2::new(-xs, -xs), xc + Vec2::new(xs, xs)],
+                Stroke::new(1.4_f32, x_col),
+            );
+            ui.painter().line_segment(
+                [xc + Vec2::new(xs, -xs), xc + Vec2::new(-xs, xs)],
+                Stroke::new(1.4_f32, x_col),
+            );
+            if close_resp.clicked() {
+                close_requested = true;
+            }
+
+            // 1 px bottom hairline under header.
+            ui.painter().line_segment(
+                [
+                    egui::pos2(hdr_rect.left(), hdr_rect.bottom() - 0.5),
+                    egui::pos2(hdr_rect.right(), hdr_rect.bottom() - 0.5),
+                ],
+                Stroke::new(1.0_f32, t.border),
+            );
+
+            // 2. Body: left category rail + right scrollable content.
+            let body_h = (modal_h - 44.0).max(200.0);
+            let content_w = (modal_w - rail_w - 1.0).max(200.0);
+
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                // Category rail (`#0B0D11` fill).
+                Frame::NONE
+                    .fill(t.bg_deep)
+                    .inner_margin(Margin::symmetric(8, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(rail_w - 16.0, body_h - 20.0));
+                        ui.set_max_size(Vec2::new(rail_w - 16.0, body_h - 20.0));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let item_w = ui.available_width();
+                            for &(cat, icon, label) in SettingsCategory::ALL {
+                                let selected = state.category == cat;
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::new(item_w, 34.0), Sense::click());
+                                let hovered = resp.hovered();
+                                if ui.is_rect_visible(rect) {
+                                    let fill = if selected {
+                                        t.purple.gamma_multiply(0.18)
+                                    } else if hovered {
+                                        t.bg_elevated
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let stroke = if selected {
+                                        Stroke::new(1.0_f32, t.purple)
+                                    } else {
+                                        Stroke::NONE
+                                    };
+                                    ui.painter().rect(
+                                        rect,
+                                        CornerRadius::same(7),
+                                        fill,
+                                        stroke,
+                                        StrokeKind::Inside,
+                                    );
+                                    let col = if selected || hovered {
+                                        t.ink
+                                    } else {
+                                        t.muted
+                                    };
+                                    let icon_col = if selected { t.purple } else { col };
+                                    if compact_rail {
+                                        ui.painter().text(
+                                            rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            icon,
+                                            egui::FontId::proportional(17.0),
+                                            icon_col,
+                                        );
+                                    } else {
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 18.0, rect.center().y),
+                                            egui::Align2::CENTER_CENTER,
+                                            icon,
+                                            egui::FontId::proportional(16.0),
+                                            icon_col,
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 36.0, rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            label,
+                                            egui::FontId::proportional(13.0),
+                                            col,
+                                        );
+                                    }
+                                }
+                                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    state.category = cat;
+                                }
+                                if compact_rail {
+                                    resp.on_hover_text(label);
+                                }
+                            }
+                        });
+                    });
+
+                // Vertical 1 px divider between rail and content.
+                let (div_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, body_h), Sense::hover());
+                ui.painter().rect_filled(div_rect, CornerRadius::ZERO, t.border);
+
+                // Scrollable content area.
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(20, 14))
+                    .show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(content_w - 40.0, body_h - 28.0));
+                        ui.set_max_size(Vec2::new(content_w - 40.0, body_h - 28.0));
+                        ScrollArea::vertical()
+                            .id_salt("settings_content_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 12.0;
+                                match state.category {
+                                    SettingsCategory::Connection => {
+                                        draw_connection_page(ui, state, mctx, &mut effect);
+                                    }
+                                    SettingsCategory::Run => {
+                                        draw_run_page(ui, state, mctx, &mut effect);
+                                    }
+                                    SettingsCategory::Display => {
+                                        draw_display_page(ui, mctx, &mut effect);
+                                    }
+                                    SettingsCategory::Layout => {
+                                        draw_layout_page(ui, mctx, &mut effect);
+                                    }
+                                    SettingsCategory::Shortcuts => {
+                                        draw_shortcuts_page(ui, mctx.t);
+                                    }
+                                    SettingsCategory::About => {
+                                        draw_about_page(ui, state, mctx, &mut effect);
+                                    }
+                                }
+                            });
+                    });
+            });
+        });
+
+    if close_requested || modal_resp.should_close() {
+        state.close(mctx.store);
+    }
+
+    effect
+}
+
+fn source_tag(ui: &mut Ui, t: &Tokens, tag: SourceTag) {
+    match tag {
+        SourceTag::Local => {
+            Frame::NONE
+                .stroke(Stroke::new(1.0_f32, t.border))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(5, 1))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Local").size(10.5).color(t.muted));
+                });
+        }
+        SourceTag::Host => {
+            ui.label(RichText::new("Host").size(10.5).color(t.cyan));
+        }
+        SourceTag::ReadOnly => {
+            ui.label(RichText::new("Read-only").size(10.5).italics().color(t.muted));
+        }
+    }
+}
+
+fn setting_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    label: &str,
+    tag: SourceTag,
+    description: &str,
+    control: impl FnOnce(&mut Ui),
+) {
+    let total_w = ui.available_width();
+    let control_w = 240.0_f32.min(total_w * 0.48);
+    let text_w = (total_w - control_w - 16.0).max(120.0);
+
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(text_w, 0.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_max_width(text_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(label).size(13.0).color(t.ink));
+                    source_tag(ui, t, tag);
+                });
+                if !description.is_empty() {
+                    ui.label(RichText::new(description).size(12.0).color(t.muted));
+                }
+            },
+        );
+        ui.add_space(12.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(control_w, 0.0),
+            Layout::top_down(Align::Max),
+            |ui| {
+                ui.set_min_width(control_w);
+                control(ui);
+            },
+        );
+    });
+    ui.add_space(2.0);
+    let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 1.0), Sense::hover());
+    ui.painter().rect_filled(
+        sep_rect,
+        CornerRadius::ZERO,
+        t.border.gamma_multiply(0.4),
+    );
+}
+
+fn draw_connection_page(
+    ui: &mut Ui,
+    state: &mut SettingsModalState,
+    mctx: &mut ModalContext<'_>,
+    effect: &mut SettingsModalEffect,
+) {
+    let t = mctx.t;
+    let prefs = mctx.store.get();
+
+    // Surface URL (staged + Test + Apply and reconnect).
+    let validation = endpoints::validate(&state.staged_surface_url);
+    setting_row(
+        ui,
+        t,
+        "Surface URL",
+        SourceTag::Local,
+        "Control surface HTTP/WS base. Staged until you click Apply and reconnect.",
+        |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.staged_surface_url)
+                    .desired_width(232.0)
+                    .hint_text(endpoints::DEFAULT_SURFACE),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let testing = state.test_in_flight.load(Ordering::Acquire);
+                let valid_ok = validation.is_ok();
+                if ui
+                    .add_enabled(valid_ok && !testing, egui::Button::new("Test"))
+                    .clicked()
+                {
+                    if let Ok(v) = &validation {
+                        spawn_test_surface(
+                            v.base.clone(),
+                            Arc::clone(&state.test_in_flight),
+                            Arc::clone(&state.test_result),
+                            ui.ctx().clone(),
+                        );
+                    }
+                }
+                let changed = validation
+                    .as_ref()
+                    .map(|v| v.base != prefs.connection.surface_url)
+                    .unwrap_or(false);
+                if ui
+                    .add_enabled(valid_ok && changed, egui::Button::new("Apply and reconnect"))
+                    .clicked()
+                {
+                    if let Ok(v) = &validation {
+                        let next_url = v.base.clone();
+                        mctx.store.update(|s| s.connection.surface_url = next_url);
+                        mctx.store.flush();
+                        endpoints::configure(mctx.store.get().connection.endpoints());
+                        endpoints::bump();
+                        effect.settings_changed = true;
+                    }
+                }
+            });
+            match &validation {
+                Err(msg) => {
+                    ui.label(RichText::new(msg).size(11.5).color(t.danger));
+                }
+                Ok(v) if !v.loopback => {
+                    ui.label(
+                        RichText::new(
+                            "The control surface has no authentication outside host-token routes. Only connect to machines you trust.",
+                        )
+                        .size(11.5)
+                        .color(t.amber),
+                    );
+                }
+                Ok(_) => {}
+            }
+            if state.test_in_flight.load(Ordering::Acquire) {
+                ui.label(RichText::new("Testing /health...").size(11.5).color(t.muted));
+            } else if let Ok(g) = state.test_result.lock() {
+                match g.as_ref() {
+                    Some(TestOutcome::Ok(msg)) => {
+                        ui.label(RichText::new(msg).size(11.5).color(t.ok));
+                    }
+                    Some(TestOutcome::Err(msg)) => {
+                        ui.label(RichText::new(msg).size(11.5).color(t.danger));
+                    }
+                    None => {}
+                }
+            }
+        },
+    );
+
+    // Direct host fallback toggle + host URL when enabled.
+    let mut fallback = prefs.connection.direct_host_fallback;
+    setting_row(
+        ui,
+        t,
+        "Direct host fallback",
+        SourceTag::Local,
+        "Off by default. When enabled, falls back to direct petard-host HTTP if the surface is unreachable.",
+        |ui| {
+            if ui.checkbox(&mut fallback, "Enable :7420 fallback").changed() {
+                mctx.store
+                    .update(|s| s.connection.direct_host_fallback = fallback);
+                endpoints::configure(mctx.store.get().connection.endpoints());
+                effect.settings_changed = true;
+            }
+            if fallback {
+                ui.add_space(4.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.staged_host_url)
+                        .desired_width(232.0)
+                        .hint_text(endpoints::DEFAULT_HOST),
+                );
+                if resp.lost_focus() {
+                    if let Ok(v) = endpoints::validate(&state.staged_host_url) {
+                        mctx.store.update(|s| s.connection.host_url = v.base);
+                        endpoints::configure(mctx.store.get().connection.endpoints());
+                        effect.settings_changed = true;
+                    }
+                }
+            }
+        },
+    );
+
+    // Reconnect now.
+    setting_row(
+        ui,
+        t,
+        "Reconnect now",
+        SourceTag::Local,
+        "Drops the WebSocket and re-polls /health and /api/host/status immediately.",
+        |ui| {
+            if ui.button("Reconnect").clicked() {
+                endpoints::bump();
+                effect.toast = Some("Reconnecting to control surface...".into());
+            }
+        },
+    );
+
+    // Read-only live status block.
+    let snap = mctx.snap;
+    let host = snap.host.as_ref();
+    let health_guard = snap.health_host_guard.as_deref().unwrap_or("unknown");
+    let run_guard = host
+        .and_then(|h| h.run.as_ref())
+        .and_then(|r| r.guard.as_deref());
+    let mismatch = run_guard.is_some_and(|rg| !rg.eq_ignore_ascii_case(health_guard));
+    let backend = mctx
+        .ir_feed
+        .graph
+        .as_ref()
+        .map(|g| g.sandbox_backend.as_str())
+        .filter(|s| !s.is_empty())
+        .or(snap.health_sandbox_backend.as_deref())
+        .unwrap_or("unknown");
+    let latency = snap
+        .surface_latency_ms
+        .map(|ms| format!("{ms} ms"))
+        .unwrap_or_else(|| "-".into());
+    let ws = if mctx.bus.connected {
+        "connected"
+    } else {
+        "reconnecting"
+    };
+    let session = host
+        .map(|h| h.session_id.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-");
+    let control_mcp = host
+        .map(|h| h.control.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-");
+    let live_targets = host
+        .and_then(|h| h.run.as_ref())
+        .map(|r| r.live_targets)
+        .unwrap_or(0);
+
+    setting_row(
+        ui,
+        t,
+        "Live status",
+        SourceTag::ReadOnly,
+        "Host guard is set at stack start by PETARD_HOST_TOKEN and protects Pause/Stop/Reset routes.",
+        |ui| {
+            ui.label(
+                RichText::new(format!("Surface: {} ({latency})", endpoints::current().surface_base()))
+                    .size(11.5)
+                    .color(t.ink),
+            );
+            ui.label(
+                RichText::new(format!("WS: {ws} | Session: {session}"))
+                    .size(11.5)
+                    .color(t.muted),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Host guard: {health_guard} | Backend: {backend} | Targets: {live_targets}"
+                ))
+                .size(11.5)
+                .color(if mismatch { t.amber } else { t.cyan }),
+            );
+            if mismatch {
+                ui.label(
+                    RichText::new(format!(
+                        "Guard mismatch: /health={health_guard}, run.guard={}",
+                        run_guard.unwrap_or("?")
+                    ))
+                    .size(11.0)
+                    .color(t.amber),
+                );
+            }
+            ui.label(
+                RichText::new(format!("Control MCP: {control_mcp}"))
+                    .size(11.0)
+                    .color(t.muted),
+            );
+        },
+    );
+
+    if ui.button("Reset section to defaults").clicked() {
+        let def = ConnectionSettings::default();
+        state.staged_surface_url = def.surface_url.clone();
+        state.staged_host_url = def.host_url.clone();
+        mctx.store.update(|s| s.connection = def);
+        endpoints::configure(mctx.store.get().connection.endpoints());
+        effect.settings_changed = true;
+    }
+}
+
+fn spawn_test_surface(
+    base: String,
+    in_flight: Arc<AtomicBool>,
+    out: Arc<Mutex<Option<TestOutcome>>>,
+    ctx: egui::Context,
+) {
+    if in_flight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("petard-settings-test".into())
+        .spawn(move || {
+            let url = format!("{base}/health");
+            let started = Instant::now();
+            let result = match ureq::get(&url).timeout(Duration::from_millis(1500)).call() {
+                Ok(resp) => {
+                    let ms = started.elapsed().as_millis();
+                    match resp.into_json::<Value>() {
+                        Ok(v) => {
+                            let guard = v
+                                .get("host_guard")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown");
+                            TestOutcome::Ok(format!("ok - host_guard {guard} - {ms} ms"))
+                        }
+                        Err(e) => TestOutcome::Err(format!("bad /health JSON: {e}")),
+                    }
+                }
+                Err(e) => TestOutcome::Err(format!("unreachable: {e}")),
+            };
+            if let Ok(mut g) = out.lock() {
+                *g = Some(result);
+            }
+            in_flight.store(false, Ordering::Release);
+            ctx.request_repaint();
+        })
+        .ok();
+}
+
+fn draw_run_page(
+    ui: &mut Ui,
+    state: &mut SettingsModalState,
+    mctx: &mut ModalContext<'_>,
+    effect: &mut SettingsModalEffect,
+) {
+    let t = mctx.t;
+    let prefs = mctx.store.get();
+    let host = mctx.snap.host.as_ref();
+    let has_project = host.and_then(|h| h.project.as_ref()).is_some();
+
+    // Active project step mode (Host).
+    let active_mode = mctx
+        .run_store
+        .lock()
+        .ok()
+        .and_then(|g| match &g.view {
+            transport::HostRunView::Live(s) => Some(s.mode),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mode_op = state
+        .mode_op
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    setting_row(
+        ui,
+        t,
+        "Step mode (active project)",
+        SourceTag::Host,
+        "Live host run mode for the active project (same control as the bottom bar).",
+        |ui| {
+            if !has_project {
+                ui.label(RichText::new("No project").size(12.0).color(t.muted));
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    for mode in [StepMode::SemanticStep, StepMode::ToolStep, StepMode::MutationGate]
+                    {
+                        let selected = active_mode == mode;
+                        if ui
+                            .selectable_label(selected, mode.label())
+                            .clicked()
+                            && !selected
+                        {
+                            let store = Arc::clone(mctx.run_store);
+                            let op_slot = Arc::clone(&state.mode_op);
+                            let ctx = ui.ctx().clone();
+                            if let Ok(mut g) = op_slot.lock() {
+                                *g = HostOpState::Applying;
+                            }
+                            transport::dispatch_mode_async(store, mode, ctx.clone());
+                            // Reflect applied state on next status update.
+                            if let Ok(mut g) = op_slot.lock() {
+                                *g = HostOpState::Applied;
+                            };
+                        }
+                    }
+                });
+                draw_host_op_status(ui, t, &mode_op);
+            }
+        },
+    );
+
+    // Default step mode for new projects (Host + Local).
+    let default_mode_op = state
+        .default_mode_op
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    setting_row(
+        ui,
+        t,
+        "Default step mode (new projects)",
+        SourceTag::Host,
+        "Saved locally and applied to host via scope=default for every newly created project.",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for mode in [StepMode::SemanticStep, StepMode::ToolStep, StepMode::MutationGate] {
+                    let selected = prefs.run.default_step_mode == mode;
+                    if ui.selectable_label(selected, mode.label()).clicked() && !selected {
+                        mctx.store.update(|s| s.run.default_step_mode = mode);
+                        effect.settings_changed = true;
+                        let store = Arc::clone(mctx.run_store);
+                        let op_slot = Arc::clone(&state.default_mode_op);
+                        let ctx = ui.ctx().clone();
+                        if let Ok(mut g) = op_slot.lock() {
+                            *g = HostOpState::Applying;
+                        }
+                        std::thread::Builder::new()
+                            .name("petard-default-mode".into())
+                            .spawn(move || {
+                                let res = transport::apply_default_mode_blocking(&store, mode);
+                                if let Ok(mut g) = op_slot.lock() {
+                                    *g = match res {
+                                        Ok(()) => HostOpState::Applied,
+                                        Err(e) => HostOpState::Error(e),
+                                    };
+                                }
+                                ctx.request_repaint();
+                            })
+                            .ok();
+                    }
+                }
+            });
+            draw_host_op_status(ui, t, &default_mode_op);
+        },
+    );
+
+    // Stop behavior (Local).
+    setting_row(
+        ui,
+        t,
+        "When stopping with a live target",
+        SourceTag::Local,
+        "Ask opens the Keep / Kill popover; Keep frozen or Kill dispatches directly.",
+        |ui| {
+            ui.horizontal(|ui| {
+                for (val, lbl) in [
+                    (StopBehavior::Ask, "Ask"),
+                    (StopBehavior::KeepFrozen, "Keep frozen"),
+                    (StopBehavior::Kill, "Kill"),
+                ] {
+                    if ui
+                        .selectable_label(prefs.run.stop_behavior == val, lbl)
+                        .clicked()
+                    {
+                        mctx.store.update(|s| s.run.stop_behavior = val);
+                        effect.settings_changed = true;
+                    }
+                }
+            });
+        },
+    );
+
+    // Read-only round budget.
+    let budget = mctx
+        .run_store
+        .lock()
+        .ok()
+        .and_then(|g| match &g.view {
+            transport::HostRunView::Live(s) => Some(s.rounds.budget),
+            _ => None,
+        })
+        .unwrap_or(8);
+    setting_row(
+        ui,
+        t,
+        "Round budget",
+        SourceTag::ReadOnly,
+        "Set by PETARD_MODEL_MAX_ROUNDS in .env; restart the stack to change.",
+        |ui| {
+            ui.label(
+                RichText::new(format!("{budget} rounds per turn"))
+                    .size(12.0)
+                    .color(t.ink),
+            );
+        },
+    );
+
+    // Read-only model / provider.
+    let model_line = if let Some(h) = host {
+        let ready = if h.provider_ready { "ready" } else { "not ready" };
+        format!(
+            "{} - {} (fast: {}) - {ready}",
+            non_empty(&h.provider, "-"),
+            non_empty(&h.model, "-"),
+            non_empty(&h.fast_model, "-"),
+        )
+    } else {
+        "Offline".into()
+    };
+    setting_row(
+        ui,
+        t,
+        "Model",
+        SourceTag::ReadOnly,
+        "Configured via .env / compose; keys and provider credentials never touch UI files.",
+        |ui| {
+            ui.label(RichText::new(model_line).size(12.0).color(t.ink));
+        },
+    );
+
+    if ui.button("Reset section to defaults").clicked() {
+        mctx.store.update(|s| s.run = RunSettings::default());
+        effect.settings_changed = true;
+    }
+}
+
+fn draw_host_op_status(ui: &mut Ui, t: &Tokens, op: &HostOpState) {
+    match op {
+        HostOpState::Idle => {}
+        HostOpState::Applying => {
+            ui.label(RichText::new("Applying...").size(11.0).color(t.muted));
+        }
+        HostOpState::Applied => {
+            ui.label(RichText::new("Applied").size(11.0).color(t.ok));
+        }
+        HostOpState::Error(msg) => {
+            ui.label(RichText::new(msg).size(11.0).color(t.danger));
+        }
+    }
+}
+
+fn draw_display_page(
+    ui: &mut Ui,
+    mctx: &mut ModalContext<'_>,
+    effect: &mut SettingsModalEffect,
+) {
+    let t = mctx.t;
+    let prefs = mctx.store.get();
+
+    // UI scale slider (80-150%, step 10, + Reset).
+    let mut pct = (prefs.display.ui_scale * 100.0).round() as i32;
+    setting_row(
+        ui,
+        t,
+        "UI scale",
+        SourceTag::Local,
+        "Live zoom factor synced with Ctrl+= / Ctrl+- / Ctrl+0.",
+        |ui| {
+            ui.horizontal(|ui| {
+                let min_p = (UI_SCALE_MIN * 100.0).round() as i32;
+                let max_p = (UI_SCALE_MAX * 100.0).round() as i32;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut pct, min_p..=max_p)
+                            .step_by(10.0)
+                            .suffix("%"),
+                    )
+                    .changed()
+                {
+                    let scale = settings::clamp_ui_scale(pct as f32 / 100.0);
+                    mctx.store.update(|s| s.display.ui_scale = scale);
+                    effect.settings_changed = true;
+                }
+                if ui.button("Reset").clicked() {
+                    mctx.store.update(|s| s.display.ui_scale = 1.0);
+                    effect.settings_changed = true;
+                }
+            });
+        },
+    );
+
+    // Code font size stepper (11..=16).
+    let mut font_sz = prefs.display.code_font_size.round() as i32;
+    setting_row(
+        ui,
+        t,
+        "Code / diff font size",
+        SourceTag::Local,
+        "Monospace font size in the Review diff pane (11-16 pt).",
+        |ui| {
+            ui.horizontal(|ui| {
+                let min_f = CODE_FONT_MIN as i32;
+                let max_f = CODE_FONT_MAX as i32;
+                if ui.add_enabled(font_sz > min_f, egui::Button::new("-")).clicked() {
+                    font_sz -= 1;
+                    mctx.store
+                        .update(|s| s.display.code_font_size = font_sz as f32);
+                    effect.settings_changed = true;
+                }
+                ui.label(RichText::new(format!("{font_sz} pt")).size(12.5).color(t.ink));
+                if ui.add_enabled(font_sz < max_f, egui::Button::new("+")).clicked() {
+                    font_sz += 1;
+                    mctx.store
+                        .update(|s| s.display.code_font_size = font_sz as f32);
+                    effect.settings_changed = true;
+                }
+            });
+        },
+    );
+
+    let mut derived = prefs.display.show_derived_edges;
+    setting_row(
+        ui,
+        t,
+        "IR graph: show derived memory edges",
+        SourceTag::Local,
+        "Shows dashed derived containment edges between addresses and memory regions.",
+        |ui| {
+            if ui.checkbox(&mut derived, "Enabled").changed() {
+                mctx.store
+                    .update(|s| s.display.show_derived_edges = derived);
+                effect.settings_changed = true;
+            }
+        },
+    );
+
+    let mut auto_fit = prefs.display.auto_fit;
+    setting_row(
+        ui,
+        t,
+        "IR graph: auto-fit when cards change",
+        SourceTag::Local,
+        "Automatically refits the IR graph viewport when the node set changes.",
+        |ui| {
+            if ui.checkbox(&mut auto_fit, "Enabled").changed() {
+                mctx.store.update(|s| s.display.auto_fit = auto_fit);
+                effect.settings_changed = true;
+            }
+        },
+    );
+
+    let mut past = prefs.display.show_past_processes;
+    setting_row(
+        ui,
+        t,
+        "IR graph: show past processes by default",
+        SourceTag::Local,
+        "Initial visibility for exited/reset processes in the IR graph.",
+        |ui| {
+            if ui.checkbox(&mut past, "Enabled").changed() {
+                mctx.store
+                    .update(|s| s.display.show_past_processes = past);
+                effect.settings_changed = true;
+                effect.show_past_processes_changed = Some(past);
+            }
+        },
+    );
+
+    if ui.button("Reset section to defaults").clicked() {
+        let def = DisplaySettings::default();
+        let past_def = def.show_past_processes;
+        mctx.store.update(|s| s.display = def);
+        effect.settings_changed = true;
+        effect.show_past_processes_changed = Some(past_def);
+    }
+}
+
+fn draw_layout_page(
+    ui: &mut Ui,
+    mctx: &mut ModalContext<'_>,
+    effect: &mut SettingsModalEffect,
+) {
+    let t = mctx.t;
+    let prefs = mctx.store.get();
+
+    setting_row(
+        ui,
+        t,
+        "Sidebar",
+        SourceTag::Local,
+        "Synced with the titlebar panel-left toggle and Ctrl+B.",
+        |ui| {
+            ui.horizontal(|ui| {
+                for (val, lbl) in [
+                    (None, "Auto"),
+                    (Some(false), "Expanded"),
+                    (Some(true), "Collapsed"),
+                ] {
+                    if ui
+                        .selectable_label(prefs.layout.sidebar_collapsed == val, lbl)
+                        .clicked()
+                    {
+                        mctx.store.update(|s| s.layout.sidebar_collapsed = val);
+                        effect.settings_changed = true;
+                        effect.sidebar_changed = Some(val);
+                    }
+                }
+            });
+        },
+    );
+
+    setting_row(
+        ui,
+        t,
+        "Start page",
+        SourceTag::Local,
+        "Initial navigation page on launch (PETARD_UI_NAV still overrides).",
+        |ui| {
+            ui.horizontal(|ui| {
+                for (val, lbl) in [
+                    (StartPage::IrGraph, "IR Graph"),
+                    (StartPage::Agents, "Agents"),
+                    (StartPage::Console, "Console"),
+                ] {
+                    if ui
+                        .selectable_label(prefs.layout.start_page == val, lbl)
+                        .clicked()
+                    {
+                        mctx.store.update(|s| s.layout.start_page = val);
+                        effect.settings_changed = true;
+                    }
+                }
+            });
+        },
+    );
+
+    let mut remember_review = prefs.layout.remember_review_layout;
+    setting_row(
+        ui,
+        t,
+        "Remember Review pane mode and width",
+        SourceTag::Local,
+        "Persists Review pane docked/expanded mode and width across relaunches.",
+        |ui| {
+            if ui.checkbox(&mut remember_review, "Enabled").changed() {
+                mctx.store
+                    .update(|s| s.layout.remember_review_layout = remember_review);
+                effect.settings_changed = true;
+            }
+        },
+    );
+
+    let mut restore_win = prefs.layout.restore_window_geometry;
+    setting_row(
+        ui,
+        t,
+        "Restore window size and position",
+        SourceTag::Local,
+        "Applies on next launch. PETARD_UI_FRESH_WINDOW=1 always opens 1280x800 centered.",
+        |ui| {
+            if ui.checkbox(&mut restore_win, "Enabled").changed() {
+                mctx.store
+                    .update(|s| s.layout.restore_window_geometry = restore_win);
+                effect.settings_changed = true;
+            }
+        },
+    );
+
+    if ui.button("Reset section to defaults").clicked() {
+        let def = LayoutSettings::default();
+        let sb_def = def.sidebar_collapsed;
+        mctx.store.update(|s| s.layout = def);
+        effect.settings_changed = true;
+        effect.sidebar_changed = Some(sb_def);
+    }
+}
+
+fn draw_shortcuts_page(ui: &mut Ui, t: &Tokens) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Keyboard shortcuts").size(13.5).color(t.ink));
+        source_tag(ui, t, SourceTag::ReadOnly);
+    });
+    ui.label(
+        RichText::new(
+            "Reference generated from Petard's single shortcut registry. By design, there is no single-key Approve shortcut in Review.",
+        )
+        .size(12.0)
+        .color(t.muted),
+    );
+    ui.add_space(4.0);
+
+    for &scope in ShortcutScope::ALL {
+        ui.label(
+            RichText::new(scope.title())
+                .size(12.5)
+                .strong()
+                .color(t.purple),
+        );
+        for entry in SHORTCUTS.iter().filter(|e| e.scope == scope) {
+            ui.horizontal(|ui| {
+                Frame::NONE
+                    .fill(t.bg_deep)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(entry.chord)
+                                .monospace()
+                                .size(11.5)
+                                .color(t.ink),
+                        );
+                    });
+                ui.add_space(6.0);
+                ui.label(RichText::new(entry.action).size(12.0).color(t.muted));
+            });
+        }
+        ui.add_space(6.0);
+    }
+}
+
+fn draw_about_page(
+    ui: &mut Ui,
+    state: &mut SettingsModalState,
+    mctx: &mut ModalContext<'_>,
+    effect: &mut SettingsModalEffect,
+) {
+    let t = mctx.t;
+    let snap = mctx.snap;
+    let host = snap.host.as_ref();
+
+    setting_row(
+        ui,
+        t,
+        "Petard UI",
+        SourceTag::ReadOnly,
+        "Compiled binary version, git SHA, build profile, and target triple.",
+        |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{APP_NAME} {} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("PETARD_GIT_SHA")
+                ))
+                .size(12.0)
+                .color(t.ink),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{} | {}",
+                    env!("PETARD_BUILD_PROFILE"),
+                    env!("PETARD_TARGET")
+                ))
+                .size(11.0)
+                .color(t.muted),
+            );
+        },
+    );
+
+    let host_ver = host
+        .map(|h| h.version.as_str())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("unknown (stack predates version field)");
+    let ctrl_ver = snap
+        .health_version
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .unwrap_or("unknown (stack predates version field)");
+    setting_row(
+        ui,
+        t,
+        "Host & control versions",
+        SourceTag::ReadOnly,
+        "Reported by /api/host/status and /health.",
+        |ui| {
+            ui.label(RichText::new(format!("Host: {host_ver}")).size(11.5).color(t.ink));
+            ui.label(
+                RichText::new(format!("Control: {ctrl_ver}"))
+                    .size(11.5)
+                    .color(t.muted),
+            );
+        },
+    );
+
+    let settings_path_owned = mctx.store.path().map(Path::to_path_buf);
+    setting_row(
+        ui,
+        t,
+        "Settings file",
+        SourceTag::Local,
+        "Versioned local preferences file (never stores tokens or secrets).",
+        |ui| {
+            let path_display = settings_path_owned
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(in-memory only)".into());
+            ui.label(
+                RichText::new(path_display)
+                    .monospace()
+                    .size(11.0)
+                    .color(t.muted),
+            );
+            if let Some(path) = settings_path_owned.as_deref() {
+                if ui.button("Open folder").clicked() {
+                    open_settings_folder(path);
+                }
+            }
+        },
+    );
+
+    setting_row(
+        ui,
+        t,
+        "Diagnostics",
+        SourceTag::ReadOnly,
+        "Copies plain-text JSON with UI/host/control versions, guard state, and local settings (no tokens).",
+        |ui| {
+            if ui.button("Copy diagnostics").clicked() {
+                let diag =
+                    build_diagnostics_json(snap, mctx.ir_feed, mctx.bus, &mctx.store.get());
+                ui.ctx().copy_text(
+                    serde_json::to_string_pretty(&diag).unwrap_or_else(|_| diag.to_string()),
+                );
+                state.copied_notice_until = Some(Instant::now() + Duration::from_secs(2));
+            }
+            if let Some(until) = state.copied_notice_until {
+                if Instant::now() < until {
+                    ui.label(RichText::new("Copied to clipboard").size(11.0).color(t.ok));
+                    ui.ctx().request_repaint_after(Duration::from_millis(200));
+                } else {
+                    state.copied_notice_until = None;
+                }
+            }
+        },
+    );
+
+    setting_row(
+        ui,
+        t,
+        "Reset all settings",
+        SourceTag::Local,
+        "Deletes settings.json and restores all local settings to defaults.",
+        |ui| {
+            if !state.confirm_reset_all {
+                if ui.button("Reset all settings").clicked() {
+                    state.confirm_reset_all = true;
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Confirm reset").color(t.danger))
+                        .clicked()
+                    {
+                        mctx.store.reset_all();
+                        let def = mctx.store.get();
+                        state.staged_surface_url = def.connection.surface_url.clone();
+                        state.staged_host_url = def.connection.host_url.clone();
+                        state.confirm_reset_all = false;
+                        endpoints::configure(def.connection.endpoints());
+                        effect.settings_changed = true;
+                        effect.sidebar_changed = Some(def.layout.sidebar_collapsed);
+                        effect.show_past_processes_changed = Some(def.display.show_past_processes);
+                        effect.toast = Some("All local settings reset to defaults.".into());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        state.confirm_reset_all = false;
+                    }
+                });
+            }
+        },
+    );
+}
+
+fn non_empty<'a>(s: &'a str, fallback: &'a str) -> &'a str {
+    if s.trim().is_empty() {
+        fallback
+    } else {
+        s
+    }
+}
+
+fn open_settings_folder(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        if path.exists() {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
+        } else if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+    #[test]
+    fn host_mode_controller_posts_once_per_change_and_reverts_on_4xx() {
+        let mut ctrl = HostModeController {
+            displayed_mode: StepMode::SemanticStep,
+            ..Default::default()
+        };
+        let mut calls: Vec<Value> = Vec::new();
+
+        // Selecting the already-active mode posts nothing.
+        let sent_same = ctrl.select_mode_with(
+            StepMode::SemanticStep,
+            StepMode::SemanticStep,
+            "req-0".into(),
+            |body| {
+                calls.push(body);
+                Ok((200, json!({"ok": true})))
+            },
+        );
+        assert!(!sent_same);
+        assert!(calls.is_empty());
+
+        // Selecting a new mode posts once with fresh request_id.
+        let sent_ok = ctrl.select_mode_with(
+            StepMode::MutationGate,
+            StepMode::SemanticStep,
+            "req-1".into(),
+            |body| {
+                calls.push(body);
+                Ok((200, json!({"ok": true})))
+            },
+        );
+        assert!(sent_ok);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["mode"], "mutation_gate");
+        assert_eq!(calls[0]["request_id"], "req-1");
+        assert_eq!(ctrl.displayed_mode, StepMode::MutationGate);
+        assert_eq!(ctrl.op, HostOpState::Applied);
+
+        // On 4xx, controller reverts to host's value and records the error.
+        let sent_err = ctrl.select_mode_with(
+            StepMode::ToolStep,
+            StepMode::MutationGate,
+            "req-2".into(),
+            |body| {
+                calls.push(body);
+                Ok((409, json!({"error": "run busy"})))
+            },
+        );
+        assert!(sent_err);
+        assert_eq!(calls.len(), 2);
+        assert_ne!(calls[0]["request_id"], calls[1]["request_id"]);
+        assert_eq!(ctrl.displayed_mode, StepMode::MutationGate);
+        assert_eq!(
+            ctrl.op,
+            HostOpState::Error("HTTP 409: run busy".into())
+        );
+    }
+
+    #[test]
+    fn backdrop_click_closes_modal_but_interior_click_keeps_it_open() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let snap = StatusSnapshot::default();
+        let ir = IrFeedState::default();
+        let bus = BusState::default();
+        let run_store = Arc::new(Mutex::new(RunControlStore::default()));
+        let (mut store, _) = SettingsStore::open(None);
+        let mut state = SettingsModalState::default();
+        state.open_to(SettingsCategory::Connection, &store.get());
+
+        let run_frame = |events: Vec<Event>, state: &mut SettingsModalState, store: &mut SettingsStore| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let mut mctx = ModalContext {
+                    t: &t,
+                    snap: &snap,
+                    ir_feed: &ir,
+                    bus: &bus,
+                    run_store: &run_store,
+                    store,
+                };
+                let _ = show_modal(ctx, state, &mut mctx);
+            });
+        };
+
+        // Warmup frame so egui records modal bounds.
+        run_frame(vec![], &mut state, &mut store);
+        assert!(state.open);
+
+        // Click inside centered modal (640, 400) -> stays open.
+        let inside = Pos2::new(640.0, 400.0);
+        run_frame(
+            vec![
+                Event::PointerMoved(inside),
+                Event::PointerButton {
+                    pos: inside,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut state,
+            &mut store,
+        );
+        run_frame(
+            vec![Event::PointerButton {
+                pos: inside,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            &mut state,
+            &mut store,
+        );
+        assert!(state.open, "click inside modal must not close it");
+
+        // Click outside modal on backdrop (10, 10) -> closes modal.
+        let outside = Pos2::new(10.0, 10.0);
+        run_frame(
+            vec![
+                Event::PointerMoved(outside),
+                Event::PointerButton {
+                    pos: outside,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut state,
+            &mut store,
+        );
+        run_frame(
+            vec![Event::PointerButton {
+                pos: outside,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            &mut state,
+            &mut store,
+        );
+        assert!(!state.open, "backdrop click must close modal");
+    }
+
+    #[test]
+    fn diagnostics_json_never_contains_token_keys() {
+        let diag = build_diagnostics_json(
+            &StatusSnapshot::default(),
+            &IrFeedState::default(),
+            &BusState::default(),
+            &UiSettings::default(),
+        );
+        let serialized = serde_json::to_string(&diag).unwrap().to_ascii_lowercase();
+        assert!(!serialized.contains("\"token\""));
+        assert!(!serialized.contains("host_token"));
+    }
+}

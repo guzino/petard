@@ -1108,6 +1108,9 @@ pub fn handle_shortcuts(
     store: &Arc<Mutex<RunControlStore>>,
     review_dirty: &Arc<AtomicBool>,
 ) -> TransportUiEffect {
+    if crate::shortcuts::is_modal_open(ctx) {
+        return TransportUiEffect::None;
+    }
     let wants_kb = ctx.wants_keyboard_input();
     let has_overlay = bar.open_overlay.is_some();
     let inp = ctx.input(|i| TransportShortcutInput {

@@ -254,8 +254,8 @@ pub fn draw_ir_panel(
         apply_chrome_action(view, action, canvas_rect);
     }
 
-    // Keyboard shortcuts (section 2.5): only when no text field holds focus.
-    if !ui.ctx().wants_keyboard_input() {
+    // Keyboard shortcuts (section 2.5): only when no text field holds focus and no modal is open.
+    if !ui.ctx().wants_keyboard_input() && !crate::shortcuts::is_modal_open(ui.ctx()) {
         handle_keyboard_shortcuts(ui, view, canvas_rect);
     }
 
