@@ -214,7 +214,7 @@ pub struct ErrorDto {
     pub current_epoch: Option<u64>,
 }
 
-/// One memory WS event (`memory_epoch` or `memory_regions_changed`).
+/// One memory WS event (`memory_epoch`, `memory_regions_changed`, or `memory_op`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct MemoryWsEvent {
     #[serde(rename = "type")]
@@ -237,7 +237,10 @@ pub struct MemoryWsEvent {
 impl MemoryWsEvent {
     pub fn parse(v: &Value) -> Option<Self> {
         let kind = v.get("type")?.as_str()?;
-        if kind != "memory_epoch" && kind != "memory_regions_changed" {
+        if !matches!(
+            kind,
+            "memory_epoch" | "memory_regions_changed" | "memory_op"
+        ) {
             return None;
         }
         serde_json::from_value(v.clone()).ok()
@@ -512,7 +515,9 @@ pub(crate) mod tests {
             }
             let raw = fixture(&name);
             let v: Value = serde_json::from_str(&raw).unwrap();
-            if !name.starts_with("ws_") {
+            // M1.3 op-ledger shapes are not memory endpoint envelopes.
+            let ledger = matches!(name.as_str(), "ops.json" | "constraint_memory.json");
+            if !name.starts_with("ws_") && !ledger {
                 assert_eq!(v["schema"], SCHEMA, "{name} schema");
                 assert!(v["sandbox_backend"].is_string(), "{name} sandbox_backend");
             }
@@ -527,9 +532,11 @@ pub(crate) mod tests {
                 }
                 "read_batch.json" => serde_json::from_str::<ReadBatchDto>(&raw).is_ok(),
                 "eval.json" => serde_json::from_str::<EvalDto>(&raw).is_ok(),
-                "ws_memory_epoch.json" | "ws_memory_regions_changed.json" => {
+                "ws_memory_epoch.json" | "ws_memory_regions_changed.json" | "ws_memory_op.json" => {
                     MemoryWsEvent::parse(&v).is_some()
                 }
+                "ops.json" => v["ops"].is_array(),
+                "constraint_memory.json" => v["memory"]["target_id"].is_string(),
                 n if n.contains("_409") || n.contains("_404") || n.contains("_400") => {
                     serde_json::from_str::<ErrorDto>(&raw).is_ok()
                 }

@@ -107,6 +107,11 @@ impl LiveShared {
                         t.stop_reason = ev.stop_reason.clone();
                     }
                 }
+                "memory_op" => {
+                    if let Some(w) = ev.write_seq {
+                        t.write_seq = t.write_seq.max(w);
+                    }
+                }
                 _ => {
                     if let Some(h) = ev.hash.as_ref() {
                         t.regions_hash = h.clone();
@@ -717,6 +722,26 @@ pub(crate) mod tests {
             &serde_json::json!({"type":"memory_epoch","target_id":"pid:1","epoch":2})
         ));
         assert!(!push_ws_event(&serde_json::json!({"type":"op_started"})));
+        assert!(push_ws_event(
+            &serde_json::json!({"type":"memory_op","target_id":"pid:1","write_seq":3})
+        ));
+    }
+
+    #[test]
+    fn ws_memory_op_write_advances_write_seq_and_never_rewinds() {
+        let api = Arc::new(MockApi::default());
+        api.reply("/api/memory/targets", 200, &fixture("targets.json"));
+        let feed = inline_feed(Arc::clone(&api));
+        feed.tick(None);
+        let raw: serde_json::Value = serde_json::from_str(&fixture("ws_memory_op.json")).unwrap();
+        let mut ev = MemoryWsEvent::parse(&raw).unwrap();
+        ev.write_seq = Some(7);
+        feed.apply_ws_event(&ev);
+        let seq = || feed.with(|s| s.target("pid:40").unwrap().write_seq);
+        assert_eq!(seq(), 7);
+        ev.write_seq = Some(2);
+        feed.apply_ws_event(&ev);
+        assert_eq!(seq(), 7);
     }
 
     #[test]
