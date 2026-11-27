@@ -665,30 +665,38 @@ fn draw_agents_chat(
 
     Frame::NONE
         .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.7)))
+        .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.35)))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(10, 8))
+        .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_min_height(composer_h - 4.0);
             ui.set_max_height(composer_h - 4.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let send_w = 84.0;
-                let edit_w = (ui.available_width() - send_w - 10.0).max(120.0);
-                let edit = egui::TextEdit::multiline(draft)
-                    .id(draft_id)
-                    .desired_width(edit_w)
-                    .desired_rows(3)
-                    .hint_text("Message the host agent... (Enter to send, Shift+Enter for newline)")
-                    .font(egui::TextStyle::Body)
-                    .frame(false);
-                ui.add_enabled_ui(can_send, |ui| {
-                    ui.set_min_height(composer_h - 20.0);
-                    ui.add(edit);
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let send_w = 88.0;
+                let edit_w = (ui.available_width() - send_w - 12.0).max(120.0);
+                let edit_h = composer_h - 28.0;
+                ui.vertical(|ui| {
+                    let edit = egui::TextEdit::multiline(draft)
+                        .id(draft_id)
+                        .desired_width(edit_w)
+                        .desired_rows(3)
+                        .hint_text("Message the host agent...")
+                        .font(egui::TextStyle::Body)
+                        .frame(false);
+                    ui.add_enabled_ui(can_send, |ui| {
+                        ui.set_min_height(edit_h - 16.0);
+                        ui.add(edit);
+                    });
+                    ui.label(
+                        RichText::new("Enter to send / Shift+Enter for newline")
+                            .color(t.muted)
+                            .size(10.0),
+                    );
                 });
 
                 ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                    ui.add_space(4.0);
+                    ui.add_space((edit_h - 36.0).max(0.0) * 0.35);
                     let send = egui::Button::new(
                         RichText::new("Send").size(13.0).color(Color32::WHITE),
                     )
@@ -719,56 +727,64 @@ fn chat_empty_hint(ui: &mut Ui, t: &Tokens, text: &str) {
 }
 
 fn chat_bubble(ui: &mut Ui, t: &Tokens, role: &str, text: &str) {
-    let (who, accent, fill, align_right) = match role {
+    let (who, accent, fill, align_right, width_frac) = match role {
         "user" => (
             "You",
             t.cyan,
-            Color32::from_rgba_unmultiplied(0x2E, 0xE6, 0xD6, 28),
+            Color32::from_rgba_unmultiplied(0x2E, 0xE6, 0xD6, 42),
             true,
+            0.62,
         ),
         "system" => (
             "System",
             t.muted,
-            t.bg_elevated,
+            Color32::from_rgb(0x16, 0x1A, 0x24),
             false,
+            0.88,
         ),
         _ => (
             "Agent",
             t.purple,
-            Color32::from_rgba_unmultiplied(0x7C, 0x5C, 0xFF, 32),
+            Color32::from_rgba_unmultiplied(0x7C, 0x5C, 0xFF, 48),
             false,
+            0.62,
         ),
     };
 
-    let max_w = (ui.available_width() * 0.82).max(180.0);
-    let bubble = |ui: &mut Ui| {
-        Frame::NONE
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.45)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_max_width(max_w);
-                ui.label(
-                    RichText::new(who)
-                        .color(accent)
-                        .strong()
-                        .size(11.0),
-                );
-                ui.add_space(2.0);
-                ui.label(RichText::new(text).color(t.ink).size(13.0));
-            });
-    };
-
-    if align_right {
-        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-            bubble(ui);
-        });
-    } else {
-        ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
-            bubble(ui);
-        });
-    }
+    let max_w = (ui.available_width() * width_frac).max(200.0);
+    ui.horizontal(|ui| {
+        let avail = ui.available_width();
+        let bubble_w = max_w.min(avail);
+        if align_right {
+            ui.add_space((avail - bubble_w).max(0.0));
+        }
+        ui.allocate_ui_with_layout(
+            Vec2::new(bubble_w, 0.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                Frame::NONE
+                    .fill(fill)
+                    .stroke(Stroke::new(1.25_f32, accent.gamma_multiply(0.65)))
+                    .corner_radius(CornerRadius {
+                        nw: if align_right { 12 } else { 4 },
+                        ne: if align_right { 4 } else { 12 },
+                        sw: 12,
+                        se: 12,
+                    })
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_max_width(bubble_w - 8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            icons::status_dot(ui, accent);
+                            ui.label(RichText::new(who).color(accent).strong().size(11.0));
+                        });
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(text).color(t.ink).size(13.0));
+                    });
+            },
+        );
+    });
 }
 
 fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
@@ -1074,6 +1090,8 @@ fn spawn_status_poller(
                     chat::mark_unreachable(&mut g);
                 }
             }
+            // Pull full transcript; status payload may omit older turns.
+            chat::refresh_chat(&chat);
             std::thread::sleep(Duration::from_secs(2));
         })
         .ok();

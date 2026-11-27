@@ -142,7 +142,10 @@ pub fn apply_status_json(state: &mut ChatState, value: serde_json::Value) {
                 state.provider_ready = body.provider_ready;
                 state.last_error = body.last_error;
                 state.project = body.project;
-                state.messages = body.chat;
+                // Status chat can lag /api/chat; only adopt when it grows or matches.
+                if body.chat.len() >= state.messages.len() {
+                    state.messages = body.chat;
+                }
             }
         }
         Err(e) => {
