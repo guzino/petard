@@ -14,7 +14,7 @@ Petard is moving the human surface from the HTML board/shell toward a **native e
 
 HTML `/board` remains until parity (dual-run).
 
-**Windows toolchain:** rustup from `static.rust-lang.org` + VS 2022 Build Tools (Microsoft) only. No unsigned MinGW. If Smart App Control blocks `build_script_build.exe` (os error 4551), set SAC to Off/Evaluation or verify with `scripts/docker-build-ui.sh` (official `rust` image).
+**Windows toolchain:** rustup from `static.rust-lang.org` + VS 2022 Build Tools (Microsoft) only. No unsigned MinGW. MAS-1: Smart App Control Off - native `cargo build -p petard-ui` + smoke window OK. If SAC is On, expect os error 4551 on build scripts; use `scripts/docker-build-ui.sh` or turn SAC Off/Evaluation.
 
 Full plan (Project store): `docs/rust-ui-migration-plan.md` in the Agent-Native IDE project context. Target mockup: `docs/petard-ide-target.jpg` / `media/design/petard-ide-target.jpg` there.
 
