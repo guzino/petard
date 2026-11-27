@@ -1,9 +1,22 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Design tokens from the Petard IDE mockup (dark + purple/cyan).
+//! Design tokens for Petard (flat dark + purple/cyan neon chrome).
 
-use eframe::egui::{self, Color32, Visuals};
+use eframe::egui::{self, style::ScrollStyle, Color32, Visuals};
+
+/// Shared dark-neon scrollbar tokens applied both to egui `ScrollArea`s (`style.spacing.scroll`)
+/// and to custom-painted scrollbars (e.g. Split diff synced horizontal bar).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarTokens {
+    pub track: Color32,
+    pub handle_idle: Color32,
+    pub handle_hover: Color32,
+    pub handle_active: Color32,
+    pub bar_width: f32,
+    pub floating_width: f32,
+    pub handle_min_length: f32,
+}
 
 #[derive(Clone, Copy)]
 pub struct Tokens {
@@ -18,26 +31,39 @@ pub struct Tokens {
     pub muted: Color32,
     pub ok: Color32,
     pub danger: Color32,
-    /// Accent reserved for step / press chrome (mockup amber).
+    /// Accent reserved for step / press chrome (amber).
     #[allow(dead_code)]
     pub amber: Color32,
+    pub scrollbar: ScrollbarTokens,
 }
 
 impl Default for Tokens {
     fn default() -> Self {
+        let bg_panel = Color32::from_rgb(0x12, 0x15, 0x1C);
+        let border = Color32::from_rgb(0x2A, 0x31, 0x40);
+        let purple_deep = Color32::from_rgb(0x5B, 0x3F, 0xD9);
         Self {
             bg_deep: Color32::from_rgb(0x0B, 0x0D, 0x11),
-            bg_panel: Color32::from_rgb(0x12, 0x15, 0x1C),
+            bg_panel,
             bg_elevated: Color32::from_rgb(0x1A, 0x1E, 0x28),
-            border: Color32::from_rgb(0x2A, 0x31, 0x40),
+            border,
             purple: Color32::from_rgb(0x7C, 0x5C, 0xFF),
-            purple_deep: Color32::from_rgb(0x5B, 0x3F, 0xD9),
+            purple_deep,
             cyan: Color32::from_rgb(0x2E, 0xE6, 0xD6),
             ink: Color32::from_rgb(0xE8, 0xEC, 0xF4),
             muted: Color32::from_rgb(0x8B, 0x95, 0xA8),
             ok: Color32::from_rgb(0x3D, 0xDC, 0x97),
             danger: Color32::from_rgb(0xE8, 0x5D, 0x5D),
             amber: Color32::from_rgb(0xF0, 0xB4, 0x29),
+            scrollbar: ScrollbarTokens {
+                track: bg_panel,
+                handle_idle: border,
+                handle_hover: Color32::from_rgb(0x52, 0x40, 0x9C),
+                handle_active: purple_deep,
+                bar_width: 6.0,
+                floating_width: 4.0,
+                handle_min_length: 24.0,
+            },
         }
     }
 }
@@ -48,17 +74,74 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
     visuals.panel_fill = t.bg_panel;
     visuals.override_text_color = Some(t.ink);
     visuals.widgets.noninteractive.bg_fill = t.bg_elevated;
-    visuals.widgets.inactive.bg_fill = t.bg_elevated;
-    visuals.widgets.hovered.bg_fill = t.bg_elevated;
-    visuals.widgets.active.bg_fill = t.purple_deep;
+    // With `scroll.foreground_color = false`, egui 0.31 paints every ScrollArea handle from
+    // `widgets.{inactive,hovered,active}.bg_fill` and track from `extreme_bg_color`.
+    visuals.widgets.inactive.bg_fill = t.scrollbar.handle_idle;
+    visuals.widgets.hovered.bg_fill = t.scrollbar.handle_hover;
+    visuals.widgets.active.bg_fill = t.scrollbar.handle_active;
     visuals.selection.bg_fill = t.purple.gamma_multiply(0.45);
     visuals.hyperlink_color = t.cyan;
-    visuals.extreme_bg_color = t.bg_deep;
+    visuals.extreme_bg_color = t.scrollbar.track;
     visuals.faint_bg_color = t.bg_elevated;
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.window_margin = egui::Margin::same(0);
+    style.spacing.scroll = ScrollStyle {
+        floating: true,
+        bar_width: t.scrollbar.bar_width,
+        handle_min_length: t.scrollbar.handle_min_length,
+        bar_inner_margin: 2.0,
+        bar_outer_margin: 2.0,
+        floating_width: t.scrollbar.floating_width,
+        floating_allocated_width: 0.0,
+        foreground_color: false,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.45,
+        interact_background_opacity: 0.80,
+        dormant_handle_opacity: 0.65,
+        active_handle_opacity: 0.90,
+        interact_handle_opacity: 1.0,
+    };
     ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrollbar_theme_tokens_override_egui_light_grey_defaults() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        apply(&ctx, &t);
+
+        let style = ctx.style();
+        assert!(
+            !style.spacing.scroll.foreground_color,
+            "ScrollArea handles must use themed bg_fill instead of default light-grey fg_stroke"
+        );
+        assert!((style.spacing.scroll.bar_width - t.scrollbar.bar_width).abs() < 1e-4);
+        assert!(
+            (style.spacing.scroll.handle_min_length - t.scrollbar.handle_min_length).abs() < 1e-4
+        );
+        assert_eq!(
+            style.visuals.widgets.inactive.bg_fill,
+            t.scrollbar.handle_idle
+        );
+        assert_eq!(
+            style.visuals.widgets.hovered.bg_fill,
+            t.scrollbar.handle_hover
+        );
+        assert_eq!(
+            style.visuals.widgets.active.bg_fill,
+            t.scrollbar.handle_active
+        );
+        assert_eq!(style.visuals.extreme_bg_color, t.scrollbar.track);
+        // Ensure the idle handle is dark slate, never egui's default (180,180,180) light grey.
+        assert!(t.scrollbar.handle_idle.r() < 80);
+        assert!(t.scrollbar.handle_idle.g() < 80);
+        assert!(t.scrollbar.handle_idle.b() < 90);
+    }
 }
