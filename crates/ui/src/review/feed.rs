@@ -15,6 +15,12 @@ use std::time::{Duration, Instant};
 
 const REVIEW_URL: &str = "http://127.0.0.1:7410/api/review";
 const REVIEW_CONTEXT_URL: &str = "http://127.0.0.1:7410/api/review/context";
+const REVIEW_PATCH_URL: &str = "http://127.0.0.1:7410/api/review/patch";
+const REVIEW_APPROVE_URL: &str = "http://127.0.0.1:7410/api/review/approve";
+const REVIEW_REJECT_URL: &str = "http://127.0.0.1:7410/api/review/reject";
+const REVIEW_EXPORT_URL: &str = "http://127.0.0.1:7410/api/review/export";
+const CONSTRAINTS_URL: &str = "http://127.0.0.1:7410/api/constraints";
+const SNAPSHOTS_URL: &str = "http://127.0.0.1:7410/api/snapshots";
 const SURFACE_BASE_URL: &str = "http://127.0.0.1:7410";
 const POLL_FALLBACK_MS: u64 = 2000;
 const POLL_WAKE_MS: u64 = 150;
@@ -592,6 +598,299 @@ pub fn percent_encode(input: &str) -> String {
         }
     }
     out
+}
+
+/// Async result delivered back to `ReviewViewState` after a human-only HTTP mutation completes.
+#[derive(Debug, Clone)]
+pub enum ReviewMutationOutcome {
+    ToastOk(String),
+    ToastErr(String),
+    StaleApprove(StaleApproveErrorDto),
+    PatchReady { revision: u32, patch: String },
+}
+
+fn push_outcome(
+    inbox: &Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+    dirty: Option<&Arc<AtomicBool>>,
+    outcome: ReviewMutationOutcome,
+) {
+    if let Some(flag) = dirty {
+        flag.store(true, Ordering::Release);
+    }
+    if let Ok(mut q) = inbox.lock() {
+        q.push(outcome);
+    }
+}
+
+pub fn post_approve_async(
+    revision: u32,
+    tree_hash: String,
+    note: Option<String>,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-approve".into())
+        .spawn(move || {
+            let body = serde_json::json!({
+                "revision": revision,
+                "tree_hash": tree_hash,
+                "note": note,
+            });
+            let outcome = match ureq::post(REVIEW_APPROVE_URL)
+                .timeout(Duration::from_millis(2500))
+                .send_json(body)
+            {
+                Ok(_) => ReviewMutationOutcome::ToastOk(format!("Approved rev {revision}")),
+                Err(ureq::Error::Status(409, resp)) => {
+                    let parsed = resp
+                        .into_json::<StaleApproveErrorDto>()
+                        .unwrap_or_else(|_| StaleApproveErrorDto {
+                            reason: "stale".into(),
+                            current_rev: revision,
+                            changed_files: Vec::new(),
+                        });
+                    ReviewMutationOutcome::StaleApprove(parsed)
+                }
+                Err(ureq::Error::Status(code, _)) => {
+                    ReviewMutationOutcome::ToastErr(format!("Approve failed (HTTP {code})"))
+                }
+                Err(_) => {
+                    ReviewMutationOutcome::ToastErr("Approve failed (surface offline)".into())
+                }
+            };
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
+pub fn post_reject_async(
+    revision: u32,
+    reason: String,
+    hunk_ids: Vec<String>,
+    constraint: Option<(ConstraintKind, String)>,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-reject".into())
+        .spawn(move || {
+            let constraint_val = constraint.map(|(kind, text)| {
+                serde_json::json!({
+                    "kind": kind,
+                    "text": text,
+                })
+            });
+            let body = serde_json::json!({
+                "revision": revision,
+                "reason": reason,
+                "hunk_ids": hunk_ids,
+                "constraint": constraint_val,
+            });
+            let outcome = match ureq::post(REVIEW_REJECT_URL)
+                .timeout(Duration::from_millis(2500))
+                .send_json(body)
+            {
+                Ok(_) => ReviewMutationOutcome::ToastOk(format!(
+                    "Rejected rev {revision} - feedback sent to agent"
+                )),
+                Err(ureq::Error::Status(code, _)) => {
+                    ReviewMutationOutcome::ToastErr(format!("Reject failed (HTTP {code})"))
+                }
+                Err(_) => ReviewMutationOutcome::ToastErr("Reject failed (surface offline)".into()),
+            };
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
+pub fn post_add_constraint_async(
+    kind: ConstraintKind,
+    text: String,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-constraint-add".into())
+        .spawn(move || {
+            let body = serde_json::json!({
+                "kind": kind,
+                "text": text,
+            });
+            let outcome = match ureq::post(CONSTRAINTS_URL)
+                .timeout(Duration::from_millis(2000))
+                .send_json(body)
+            {
+                Ok(_) => ReviewMutationOutcome::ToastOk("Constraint applied to IR & agent".into()),
+                Err(ureq::Error::Status(code, _)) => {
+                    ReviewMutationOutcome::ToastErr(format!("Add constraint failed (HTTP {code})"))
+                }
+                Err(_) => ReviewMutationOutcome::ToastErr(
+                    "Add constraint failed (surface offline)".into(),
+                ),
+            };
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
+pub fn delete_constraint_async(
+    id: String,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-constraint-del".into())
+        .spawn(move || {
+            let url = format!("{CONSTRAINTS_URL}/{}", percent_encode(&id));
+            let outcome = match ureq::delete(&url)
+                .timeout(Duration::from_millis(2000))
+                .call()
+            {
+                Ok(_) => ReviewMutationOutcome::ToastOk(format!("Retired constraint {id}")),
+                Err(ureq::Error::Status(code, _)) => {
+                    ReviewMutationOutcome::ToastErr(format!("Retire failed (HTTP {code})"))
+                }
+                Err(_) => ReviewMutationOutcome::ToastErr("Retire failed (surface offline)".into()),
+            };
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
+pub fn post_create_snapshot_async(
+    note: String,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-snap-add".into())
+        .spawn(move || {
+            let body = serde_json::json!({ "note": note });
+            let outcome = match ureq::post(SNAPSHOTS_URL)
+                .timeout(Duration::from_millis(3000))
+                .send_json(body)
+            {
+                Ok(_) => ReviewMutationOutcome::ToastOk("Snapshot created".into()),
+                Err(ureq::Error::Status(code, _)) => {
+                    ReviewMutationOutcome::ToastErr(format!("Snapshot failed (HTTP {code})"))
+                }
+                Err(_) => {
+                    ReviewMutationOutcome::ToastErr("Snapshot failed (surface offline)".into())
+                }
+            };
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
+pub fn post_restore_snapshot_async(
+    id: String,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-snap-restore".into())
+        .spawn(move || {
+            let url = format!("{SNAPSHOTS_URL}/{}/restore", percent_encode(&id));
+            let outcome = match ureq::post(&url).timeout(Duration::from_millis(4000)).call() {
+                Ok(_) => ReviewMutationOutcome::ToastOk(format!("Restored snapshot {id}")),
+                Err(ureq::Error::Status(409, _)) => ReviewMutationOutcome::ToastErr(
+                    "Cannot restore snapshot while live target is attached (409)".into(),
+                ),
+                Err(ureq::Error::Status(code, _)) => {
+                    ReviewMutationOutcome::ToastErr(format!("Restore failed (HTTP {code})"))
+                }
+                Err(_) => {
+                    ReviewMutationOutcome::ToastErr("Restore failed (surface offline)".into())
+                }
+            };
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
+pub fn fetch_patch_async(
+    revision: u32,
+    scope: DiffScope,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-patch".into())
+        .spawn(move || {
+            let scope_str = match scope {
+                DiffScope::Cumulative => "cumulative",
+                DiffScope::Delta => "delta",
+                DiffScope::SinceRev => "cumulative",
+            };
+            let url = format!("{REVIEW_PATCH_URL}?scope={scope_str}&rev={revision}");
+            let outcome = match ureq::get(&url).timeout(Duration::from_millis(2500)).call() {
+                Ok(resp) => match resp.into_string() {
+                    Ok(patch) => ReviewMutationOutcome::PatchReady { revision, patch },
+                    Err(e) => ReviewMutationOutcome::ToastErr(format!("Read patch failed: {e}")),
+                },
+                Err(ureq::Error::Status(code, _)) => {
+                    ReviewMutationOutcome::ToastErr(format!("Fetch patch failed (HTTP {code})"))
+                }
+                Err(_) => {
+                    ReviewMutationOutcome::ToastErr("Fetch patch failed (surface offline)".into())
+                }
+            };
+            push_outcome(&inbox, None, outcome);
+        })
+        .ok();
+}
+
+pub fn post_export_async(
+    revision: u32,
+    mode: &str,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    let mode_owned = mode.to_string();
+    std::thread::Builder::new()
+        .name("petard-review-export".into())
+        .spawn(move || {
+            let body = serde_json::json!({
+                "revision": revision,
+                "mode": mode_owned,
+            });
+            let outcome = match ureq::post(REVIEW_EXPORT_URL)
+                .timeout(Duration::from_millis(4000))
+                .send_json(body)
+            {
+                Ok(resp) => {
+                    let info = resp.into_json::<serde_json::Value>().ok();
+                    let msg = if mode_owned == "branch" {
+                        let branch = info
+                            .as_ref()
+                            .and_then(|v| v.get("branch").and_then(|b| b.as_str()))
+                            .unwrap_or("petard/rev");
+                        format!("Committed local branch {branch}")
+                    } else {
+                        let path = info
+                            .as_ref()
+                            .and_then(|v| v.get("patch_path").and_then(|p| p.as_str()))
+                            .unwrap_or("/review/ACCEPTED.patch");
+                        format!("Exported patch to {path}")
+                    };
+                    ReviewMutationOutcome::ToastOk(msg)
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let detail = resp.into_string().unwrap_or_default();
+                    if detail.is_empty() {
+                        ReviewMutationOutcome::ToastErr(format!("Export failed (HTTP {code})"))
+                    } else {
+                        ReviewMutationOutcome::ToastErr(format!(
+                            "Export failed (HTTP {code}): {detail}"
+                        ))
+                    }
+                }
+                Err(_) => ReviewMutationOutcome::ToastErr("Export failed (surface offline)".into()),
+            };
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
 }
 
 /// Deterministic 12-char lowercase hex content hash over `path` + every hunk line's kind and

@@ -18,7 +18,7 @@ use eframe::egui::{
     Vec2,
 };
 use ir_graph::{IrFeedState, IrViewState};
-use review::{ReviewFeedState, ReviewViewState};
+use review::{ReviewAction, ReviewFeedState, ReviewViewState};
 use serde::Deserialize;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -74,6 +74,47 @@ fn is_nav_collapsed(pref: Option<bool>, window_width: f32) -> bool {
     pref.unwrap_or(window_width < NAV_AUTO_COLLAPSE_WIDTH)
 }
 
+const CONSOLE_FLASH_SECS: f32 = 1.2;
+
+#[derive(Debug, Clone)]
+struct ConsoleFlash {
+    op_id: String,
+    tool: String,
+    started_at: Instant,
+    scrolled: bool,
+}
+
+impl ConsoleFlash {
+    fn new(op_id: String, tool: String) -> Self {
+        Self {
+            op_id,
+            tool,
+            started_at: Instant::now(),
+            scrolled: false,
+        }
+    }
+
+    fn matches(&self, line: &bus::LogLine) -> bool {
+        if !self.op_id.is_empty() && line.message.contains(&self.op_id) {
+            return true;
+        }
+        !self.tool.is_empty()
+            && line
+                .message
+                .to_ascii_lowercase()
+                .contains(&self.tool.to_ascii_lowercase())
+    }
+
+    fn intensity(&self) -> f32 {
+        let elapsed = self.started_at.elapsed().as_secs_f32();
+        if elapsed >= CONSOLE_FLASH_SECS {
+            0.0
+        } else {
+            1.0 - (elapsed / CONSOLE_FLASH_SECS)
+        }
+    }
+}
+
 struct PetardApp {
     tokens: Tokens,
     logo: TextureHandle,
@@ -87,7 +128,9 @@ struct PetardApp {
     ir_feed: Arc<Mutex<IrFeedState>>,
     ir_view: IrViewState,
     review_feed: Arc<Mutex<ReviewFeedState>>,
+    review_dirty: Arc<AtomicBool>,
     review_view: ReviewViewState,
+    console_flash: Option<ConsoleFlash>,
     chat_draft: String,
     last_poll: Option<Instant>,
 }
@@ -108,7 +151,7 @@ impl PetardApp {
         spawn_status_poller(Arc::clone(&status), Arc::clone(&chat), Arc::clone(&host_up));
         bus::spawn_bus_poller(Arc::clone(&bus), host_up, Arc::clone(&review_dirty));
         ir_graph::spawn_ir_poller(Arc::clone(&ir_feed));
-        review::spawn_review_poller(Arc::clone(&review_feed), review_dirty);
+        review::spawn_review_poller(Arc::clone(&review_feed), Arc::clone(&review_dirty));
         let mut review_view = ReviewViewState::default();
         if let Some(storage) = cc.storage {
             review_view.load_from_storage(storage);
@@ -124,7 +167,9 @@ impl PetardApp {
             ir_feed,
             ir_view: IrViewState::default(),
             review_feed,
+            review_dirty,
             review_view,
+            console_flash: None,
             chat_draft: String::new(),
             last_poll: None,
         }
@@ -214,13 +259,55 @@ impl eframe::App for PetardApp {
             Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
         );
 
-        let _review_actions = review::show_review_panel(
+        let live_target_attached = ir_feed
+            .graph
+            .as_ref()
+            .and_then(|g| g.active_process_id.as_ref())
+            .is_some();
+
+        let review_actions = review::show_review_panel(
             ctx,
             t,
             nav_width,
+            live_target_attached,
             &mut self.review_view,
             &self.review_feed,
         );
+        if !review_actions.is_empty() {
+            let (tree_hash, scope) = self
+                .review_feed
+                .lock()
+                .map(|g| {
+                    (
+                        g.projection
+                            .as_ref()
+                            .map(|p| p.tree_hash.clone())
+                            .unwrap_or_default(),
+                        g.query.scope,
+                    )
+                })
+                .unwrap_or_default();
+            for act in review_actions {
+                match act {
+                    ReviewAction::JumpToIrNode(id) => {
+                        self.nav = NavId::IrGraph;
+                        ir_graph::reveal_node(&mut self.ir_view, &id);
+                    }
+                    ReviewAction::JumpToConsoleOp { op_id, tool } => {
+                        self.nav = NavId::Console;
+                        self.console_flash = Some(ConsoleFlash::new(op_id, tool));
+                    }
+                    other => {
+                        self.review_view.dispatch_http_action(
+                            other,
+                            tree_hash.clone(),
+                            scope,
+                            &self.review_dirty,
+                        );
+                    }
+                }
+            }
+        }
 
         // Dock composer above the footer as its own panel so egui reserves height and
         // the rounded frame cannot be clipped by the CentralPanel/footer boundary.
@@ -255,7 +342,7 @@ impl eframe::App for PetardApp {
                         &ir_feed,
                         &mut self.ir_view,
                     ),
-                    NavId::Console => draw_console(ui, t, &bus),
+                    NavId::Console => draw_console(ui, t, &bus, &mut self.console_flash),
                     other => draw_nav_stub(ui, t, other),
                 }
             });
@@ -942,7 +1029,19 @@ fn chat_bubble(ui: &mut Ui, t: &Tokens, role: &str, text: &str) {
     });
 }
 
-fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
+fn draw_console(
+    ui: &mut Ui,
+    t: &Tokens,
+    bus: &BusState,
+    console_flash: &mut Option<ConsoleFlash>,
+) {
+    let flash_intensity = console_flash.as_ref().map(|f| f.intensity()).unwrap_or(0.0);
+    if flash_intensity <= 0.0 {
+        *console_flash = None;
+    } else {
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("DEBUGGER CONSOLE")
@@ -959,6 +1058,15 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
         };
         icons::status_dot(ui, dot);
         ui.label(RichText::new(label).color(label_color).size(12.0));
+        if let Some(flash) = console_flash.as_ref() {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!("Evidence: {} {}", flash.op_id, flash.tool))
+                    .monospace()
+                    .size(11.0)
+                    .color(t.cyan),
+            );
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(icons::glyph(icons::EXPAND, 16.0, t.muted));
             ui.add_space(6.0);
@@ -971,6 +1079,10 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
     });
     ui.add_space(6.0);
 
+    let matched_idx = console_flash
+        .as_ref()
+        .and_then(|f| bus.logs.iter().rposition(|l| f.matches(l)));
+
     // Log flush on page bg - height is exact remaining so it cannot underlap footer.
     let log_h = ui.available_height().max(1.0);
     ui.allocate_ui_with_layout(
@@ -982,7 +1094,7 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
             ui.set_clip_rect(ui.max_rect());
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .stick_to_bottom(true)
+                .stick_to_bottom(matched_idx.is_none())
                 .id_salt("debugger_log_lines")
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -994,7 +1106,8 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
                                 .size(12.0),
                         );
                     }
-                    for line in &bus.logs {
+                    for (idx, line) in bus.logs.iter().enumerate() {
+                        let is_flash = matched_idx == Some(idx) && flash_intensity > 0.0;
                         let tag_color = if line.tag == "[OK]" {
                             t.ok
                         } else {
@@ -1007,27 +1120,53 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
                             LogTone::Danger => t.danger,
                             LogTone::Cyan => t.cyan,
                         };
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(
-                                RichText::new(&line.ts)
-                                    .color(t.muted)
-                                    .monospace()
-                                    .size(12.0),
+                        let row_resp = Frame::NONE
+                            .fill(if is_flash {
+                                t.cyan.gamma_multiply(flash_intensity * 0.28)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .inner_margin(egui::Margin::symmetric(4, 1))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(
+                                        RichText::new(&line.ts)
+                                            .color(t.muted)
+                                            .monospace()
+                                            .size(12.0),
+                                    );
+                                    ui.label(
+                                        RichText::new(&line.tag)
+                                            .color(tag_color)
+                                            .monospace()
+                                            .size(12.0),
+                                    );
+                                    ui.label(
+                                        RichText::new(&line.message)
+                                            .color(msg_color)
+                                            .monospace()
+                                            .size(12.0),
+                                    );
+                                });
+                            })
+                            .response;
+                        if is_flash {
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    row_resp.rect.min,
+                                    Vec2::new(2.0, row_resp.rect.height()),
+                                ),
+                                0.0,
+                                t.cyan.gamma_multiply(flash_intensity),
                             );
-                            ui.label(
-                                RichText::new(&line.tag)
-                                    .color(tag_color)
-                                    .monospace()
-                                    .size(12.0),
-                            );
-                            ui.label(
-                                RichText::new(&line.message)
-                                    .color(msg_color)
-                                    .monospace()
-                                    .size(12.0),
-                            );
-                        });
+                            if let Some(flash) = console_flash.as_mut() {
+                                if !flash.scrolled {
+                                    row_resp.scroll_to_me(Some(Align::Center));
+                                    flash.scrolled = true;
+                                }
+                            }
+                        }
                     }
                 });
         },

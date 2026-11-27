@@ -23,6 +23,9 @@ use std::collections::{BTreeSet, HashSet};
 const ZOOM_MIN: f32 = 0.25;
 const ZOOM_MAX: f32 = 2.5;
 const TOOLBAR_ZOOM_STEP: f32 = 1.15;
+/// Deep-link `reveal_node` keeps the user's current zoom when `>= 0.55`, otherwise resets to
+/// `100%` (`1.0`) and centers the target card.
+pub const REVEAL_KEEP_ZOOM_THRESHOLD: f32 = 0.55;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ViewTransform {
@@ -97,6 +100,8 @@ pub struct IrViewState {
     layout_dirty: bool,
     last_card_ids: BTreeSet<String>,
     pending_fit: PendingFit,
+    pending_reveal: Option<String>,
+    last_canvas_rect: Option<Rect>,
     primary_drag_started_on_card: bool,
 }
 
@@ -114,6 +119,8 @@ impl Default for IrViewState {
             layout_dirty: true,
             last_card_ids: BTreeSet::new(),
             pending_fit: PendingFit::Initial,
+            pending_reveal: None,
+            last_canvas_rect: None,
             primary_drag_started_on_card: false,
         }
     }
@@ -250,13 +257,16 @@ pub fn draw_ir_panel(
             t.muted,
         );
     } else {
+        view.last_canvas_rect = Some(canvas_rect);
         apply_pending_fit(view, canvas_rect);
+        apply_pending_reveal(view, feed, canvas_rect);
         handle_canvas_input(ui, view, &canvas_resp, canvas_rect);
 
         // If clicks toggled expand/collapse or past processes, re-sync before painting.
         if view.layout_dirty {
             sync_layout(view, feed);
             apply_pending_fit(view, canvas_rect);
+            apply_pending_reveal(view, feed, canvas_rect);
         }
 
         let focus = view.hovered.clone().or_else(|| view.selected.clone());
@@ -387,6 +397,68 @@ fn apply_popover_action(
             select_and_reveal(view, &segment_id, canvas_rect);
         }
         PopoverAction::CopyId(id) => ctx.copy_text(id),
+    }
+}
+
+/// Deep-link entry point from Human Review evidence chips: schedules (and immediately applies if
+/// a canvas rect is already known) revealing `id` in the IR Graph, preserving zoom if `>= 0.55`
+/// or centering at `100%` otherwise, and opening its selection popover.
+pub fn reveal_node(view: &mut IrViewState, id: &str) {
+    view.pending_reveal = Some(id.to_string());
+    if let Some(rect) = view.last_canvas_rect {
+        if reveal_node_in_rect(view, id, rect) {
+            view.pending_reveal = None;
+        }
+    }
+}
+
+/// Reveals `id` within `canvas_rect` using the converged zoom policy (`>= 0.55` kept, `< 0.55`
+/// resets to `1.0` and centers), setting `view.selected` so the selection popover opens.
+/// Returns `true` if `id` was resolved onto a laid card.
+pub fn reveal_node_in_rect(view: &mut IrViewState, id: &str, canvas_rect: Rect) -> bool {
+    let Some(card) = view.layout.cards.iter().find(|c| c.id == id).cloned() else {
+        // If `id` belongs to a collapsed memory group, expand that group for the next layout pass.
+        if let Some(group_key) = view.layout.cards.iter().find_map(|c| match &c.kind {
+            CardKind::MemoryGroup {
+                key,
+                member_ids,
+                expanded: false,
+            } if member_ids.iter().any(|m| m == id) => Some(key.clone()),
+            _ => None,
+        }) {
+            view.expanded_groups.insert(group_key);
+            view.layout_dirty = true;
+        }
+        return false;
+    };
+
+    if view.xf.zoom < REVEAL_KEEP_ZOOM_THRESHOLD {
+        view.xf.zoom = 1.0;
+        view.xf.pan = canvas_rect.center().to_vec2() - card.rect.center().to_vec2();
+        view.selected = Some(card.id);
+    } else {
+        select_and_reveal(view, &card.id, canvas_rect);
+    }
+    true
+}
+
+fn apply_pending_reveal(view: &mut IrViewState, feed: &IrFeedState, canvas_rect: Rect) {
+    let Some(id) = view.pending_reveal.clone() else {
+        return;
+    };
+    if reveal_node_in_rect(view, &id, canvas_rect) {
+        view.pending_reveal = None;
+        return;
+    }
+    // Expanding a collapsed memory group marks `layout_dirty`; re-sync once and reveal immediately.
+    if view.layout_dirty {
+        sync_layout(view, feed);
+        if reveal_node_in_rect(view, &id, canvas_rect) {
+            view.pending_reveal = None;
+        }
+    } else {
+        // Node not present in current graph snapshot; drop stale request.
+        view.pending_reveal = None;
     }
 }
 
@@ -782,5 +854,63 @@ mod tests {
         let nb = layout::neighbors(&laid, "process:1");
         assert!(nb.contains("process:1"));
         assert!(nb.contains("mem_0"));
+    }
+
+    #[test]
+    fn reveal_node_keeps_zoom_at_or_above_055_and_resets_to_100_below() {
+        let feed = live_feed();
+        let mut view = IrViewState::default();
+        sync_layout(&mut view, &feed);
+        let target = view.layout.cards[0].clone();
+
+        // Case 1: zoom >= 0.55 is preserved while panning/selecting the target card.
+        view.xf = ViewTransform {
+            zoom: 0.72,
+            pan: Vec2::new(-5000.0, -5000.0),
+        };
+        assert!(reveal_node_in_rect(&mut view, &target.id, canvas()));
+        assert!((view.xf.zoom - 0.72).abs() < 1e-4);
+        assert_eq!(view.selected.as_deref(), Some(target.id.as_str()));
+        assert!(canvas().contains_rect(view.xf.rect_to_screen(target.rect)));
+
+        // Case 2: zoom < 0.55 resets to 100% (1.0) and centers the card in canvas.
+        view.xf = ViewTransform {
+            zoom: 0.40,
+            pan: Vec2::ZERO,
+        };
+        view.selected = None;
+        assert!(reveal_node_in_rect(&mut view, &target.id, canvas()));
+        assert!((view.xf.zoom - 1.0).abs() < 1e-4);
+        assert_eq!(view.selected.as_deref(), Some(target.id.as_str()));
+        let screen_center = view.xf.rect_to_screen(target.rect).center();
+        assert!((screen_center.x - canvas().center().x).abs() < 1.0);
+        assert!((screen_center.y - canvas().center().y).abs() < 1.0);
+    }
+
+    #[test]
+    fn reveal_node_expands_collapsed_memory_group_segment() {
+        let feed = live_feed();
+        let mut view = IrViewState::default();
+        sync_layout(&mut view, &feed);
+        let (group, seg_id) = view
+            .layout
+            .cards
+            .iter()
+            .find_map(|c| match &c.kind {
+                CardKind::MemoryGroup {
+                    key, member_ids, ..
+                } => Some((key.clone(), member_ids[0].clone())),
+                CardKind::Node => None,
+            })
+            .expect("fixture has a collapsed memory group");
+
+        view.xf.zoom = 0.45;
+        reveal_node(&mut view, &seg_id);
+        apply_pending_reveal(&mut view, &feed, canvas());
+
+        assert!(view.expanded_groups.contains(&group));
+        assert_eq!(view.selected.as_deref(), Some(seg_id.as_str()));
+        assert!((view.xf.zoom - 1.0).abs() < 1e-4);
+        assert!(view.pending_reveal.is_none());
     }
 }

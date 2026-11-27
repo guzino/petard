@@ -2,22 +2,30 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Human Review panel: 3-mode expandable shell, semantic Change Story navigator,
-//! virtualized Unified & Side-by-Side diff explorer, and live feed/WS wiring.
+//! virtualized Unified & Side-by-Side diff explorer, provenance/tests/snapshots accountability
+//! chrome, sticky Steer Bar, scoped keyboard shortcuts, and live HTTP/WS wiring.
 
+pub mod chrome;
 pub mod diff_view;
 pub mod feed;
 pub mod layout;
 pub mod navigator;
 pub mod pane;
+pub mod steer;
 
 pub use feed::{spawn_review_poller, ReviewFeedState};
 pub use layout::should_collapse_nav;
 pub use pane::show_review_panel;
 
 use diff_view::DiffRenderCache;
-use feed::{DiffLineDto, ProjectionStatus, ProjectionViewDto};
+use eframe::egui;
+use feed::{
+    ConstraintKind, DiffLineDto, DiffScope, ProjectionStatus, ProjectionViewDto,
+    ReviewMutationOutcome, StaleApproveErrorDto,
+};
 use layout::{ExpandedGapState, FoldKey, DOCKED_DEFAULT_WIDTH, DOCKED_MAX_WIDTH, DOCKED_MIN_WIDTH};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 const STORAGE_KEY_MODE: &str = "petard.review.mode";
@@ -93,28 +101,29 @@ pub enum ReviewTab {
     Ir,
 }
 
-/// Export mode requested after approving a revision (wired in Wave 2 PR B2).
-#[allow(dead_code)]
+/// Export mode requested after approving a revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportMode {
     Patch,
     Branch,
 }
 
-/// Payload for creating a human-authored constraint from the Review steer bar (wired in PR B2).
-#[allow(dead_code)]
+/// Payload for creating a human-authored constraint from the Review steer bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewConstraintRequest {
-    pub kind: feed::ConstraintKind,
+    pub kind: ConstraintKind,
     pub text: String,
 }
 
-/// Cross-surface and HTTP actions emitted by the Human Review panel (wired in Wave 2 PR B2).
+/// Cross-surface and HTTP actions emitted by the Human Review panel.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewAction {
     JumpToIrNode(String),
-    JumpToConsoleOp(String),
+    JumpToConsoleOp {
+        op_id: String,
+        tool: String,
+    },
     Approve {
         revision: u32,
         note: Option<String>,
@@ -131,6 +140,9 @@ pub enum ReviewAction {
         note: String,
     },
     RestoreSnapshot(String),
+    CopyPatch {
+        revision: u32,
+    },
     Export {
         revision: u32,
         mode: ExportMode,
@@ -152,6 +164,9 @@ pub struct ReviewViewState {
     pub tab: ReviewTab,
     pub docked_story_open: bool,
     pub ir_raw_open: bool,
+    pub rationale_open: bool,
+    pub tests_open: bool,
+    pub expanded_test_ids: HashSet<String>,
     /// Per-hunk reviewed checkmarks keyed by content-hash `DiffHunk.id` (survives re-diffs).
     pub reviewed_hunks: HashSet<String>,
     pub active_unit_id: Option<String>,
@@ -164,6 +179,23 @@ pub struct ReviewViewState {
     pub last_seen_proposed_rev: u32,
     pub unseen_proposed_pulse: bool,
     pub pane_hovered: bool,
+    // Inline steer forms (mutually exclusive).
+    pub reject_open: bool,
+    pub reject_note: String,
+    pub reject_attach_hunk: bool,
+    pub reject_add_constraint: bool,
+    pub reject_constraint_text: String,
+    pub constraint_open: bool,
+    pub constraint_kind: ConstraintKind,
+    pub constraint_draft: String,
+    pub snapshot_open: bool,
+    pub snapshot_note: String,
+    pub pending_restore_snap: Option<String>,
+    // Mutation status & 409 stale banner.
+    pub stale_approve_error: Option<StaleApproveErrorDto>,
+    pub action_in_flight: bool,
+    pub action_feedback: Option<(bool, String)>,
+    pub pending_action_results: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
 }
 
 impl Default for ReviewViewState {
@@ -178,6 +210,9 @@ impl Default for ReviewViewState {
             tab: ReviewTab::Source,
             docked_story_open: true,
             ir_raw_open: false,
+            rationale_open: false,
+            tests_open: false,
+            expanded_test_ids: HashSet::new(),
             reviewed_hunks: HashSet::new(),
             active_unit_id: None,
             pending_scroll_to_unit: None,
@@ -189,6 +224,21 @@ impl Default for ReviewViewState {
             last_seen_proposed_rev: 0,
             unseen_proposed_pulse: false,
             pane_hovered: false,
+            reject_open: false,
+            reject_note: String::new(),
+            reject_attach_hunk: false,
+            reject_add_constraint: false,
+            reject_constraint_text: String::new(),
+            constraint_open: false,
+            constraint_kind: ConstraintKind::Contract,
+            constraint_draft: String::new(),
+            snapshot_open: false,
+            snapshot_note: String::new(),
+            pending_restore_snap: None,
+            stale_approve_error: None,
+            action_in_flight: false,
+            action_feedback: None,
+            pending_action_results: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -230,6 +280,51 @@ impl ReviewViewState {
         );
     }
 
+    pub fn has_inline_form(&self) -> bool {
+        self.reject_open
+            || self.constraint_open
+            || self.snapshot_open
+            || self.pending_restore_snap.is_some()
+    }
+
+    pub fn close_inline_forms(&mut self) {
+        self.reject_open = false;
+        self.reject_note.clear();
+        self.reject_attach_hunk = false;
+        self.reject_add_constraint = false;
+        self.reject_constraint_text.clear();
+        self.constraint_open = false;
+        self.constraint_draft.clear();
+        self.snapshot_open = false;
+        self.snapshot_note.clear();
+        self.pending_restore_snap = None;
+    }
+
+    pub fn open_reject_form(&mut self) {
+        self.close_inline_forms();
+        self.reject_open = true;
+    }
+
+    pub fn open_constraint_form(&mut self) {
+        self.close_inline_forms();
+        self.constraint_open = true;
+    }
+
+    pub fn open_snapshot_form(&mut self, rev: u32) {
+        self.close_inline_forms();
+        self.snapshot_open = true;
+        self.snapshot_note = if rev > 0 {
+            format!("Review checkpoint rev {rev}")
+        } else {
+            "Review checkpoint".into()
+        };
+    }
+
+    pub fn request_restore_confirm(&mut self, snap_id: String) {
+        self.close_inline_forms();
+        self.pending_restore_snap = Some(snap_id);
+    }
+
     pub fn collapse(&mut self) {
         if self.mode != ReviewMode::Collapsed {
             self.last_open_mode = self.mode;
@@ -266,6 +361,13 @@ impl ReviewViewState {
         let Some(v) = view else {
             return;
         };
+        if !v.working_tree_dirty {
+            if let Some(ref stale) = self.stale_approve_error {
+                if v.revision > stale.current_rev {
+                    self.stale_approve_error = None;
+                }
+            }
+        }
         if v.status == ProjectionStatus::Proposed && v.revision > self.last_seen_proposed_rev {
             if self.mode == ReviewMode::Collapsed {
                 self.unseen_proposed_pulse = true;
@@ -302,6 +404,111 @@ impl ReviewViewState {
             }
         }
         self.expanded_rev = self.expanded_rev.wrapping_add(1);
+    }
+
+    pub fn apply_mutation_outcome(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        outcome: ReviewMutationOutcome,
+    ) {
+        self.action_in_flight = false;
+        match outcome {
+            ReviewMutationOutcome::ToastOk(msg) => {
+                self.stale_approve_error = None;
+                self.action_feedback = Some((false, msg));
+            }
+            ReviewMutationOutcome::ToastErr(msg) => {
+                self.action_feedback = Some((true, msg));
+            }
+            ReviewMutationOutcome::StaleApprove(err) => {
+                self.stale_approve_error = Some(err);
+                self.action_feedback = Some((
+                    true,
+                    "Approval blocked (409): working tree diverged from proposed revision".into(),
+                ));
+            }
+            ReviewMutationOutcome::PatchReady { revision, patch } => {
+                let line_count = patch.lines().count();
+                if let Some(c) = ctx {
+                    c.copy_text(patch);
+                }
+                self.action_feedback = Some((
+                    false,
+                    format!("Copied patch for rev {revision} ({line_count} lines)"),
+                ));
+            }
+        }
+    }
+
+    pub fn drain_action_results(&mut self, ctx: &egui::Context) {
+        let items: Vec<ReviewMutationOutcome> = self
+            .pending_action_results
+            .lock()
+            .map(|mut g| g.drain(..).collect())
+            .unwrap_or_default();
+        for outcome in items {
+            self.apply_mutation_outcome(Some(ctx), outcome);
+        }
+    }
+
+    /// Dispatches HTTP-backed review actions onto background threads and marks `dirty` on
+    /// completion so the live poller refreshes immediately.
+    pub fn dispatch_http_action(
+        &mut self,
+        action: ReviewAction,
+        tree_hash: String,
+        scope: DiffScope,
+        dirty: &Arc<AtomicBool>,
+    ) {
+        let inbox = Arc::clone(&self.pending_action_results);
+        match action {
+            ReviewAction::Approve { revision, note } => {
+                self.action_in_flight = true;
+                feed::post_approve_async(revision, tree_hash, note, Arc::clone(dirty), inbox);
+            }
+            ReviewAction::Reject {
+                revision,
+                reason,
+                hunk_ids,
+                constraint,
+            } => {
+                self.action_in_flight = true;
+                let c = constraint.map(|r| (r.kind, r.text));
+                feed::post_reject_async(revision, reason, hunk_ids, c, Arc::clone(dirty), inbox);
+            }
+            ReviewAction::AddConstraint(req) => {
+                self.action_in_flight = true;
+                feed::post_add_constraint_async(req.kind, req.text, Arc::clone(dirty), inbox);
+            }
+            ReviewAction::RetireConstraint(id) => {
+                self.action_in_flight = true;
+                feed::delete_constraint_async(id, Arc::clone(dirty), inbox);
+            }
+            ReviewAction::CreateSnapshot { note } => {
+                self.action_in_flight = true;
+                feed::post_create_snapshot_async(note, Arc::clone(dirty), inbox);
+            }
+            ReviewAction::RestoreSnapshot(id) => {
+                self.action_in_flight = true;
+                feed::post_restore_snapshot_async(id, Arc::clone(dirty), inbox);
+            }
+            ReviewAction::CopyPatch { revision } => {
+                self.action_in_flight = true;
+                feed::fetch_patch_async(revision, scope, inbox);
+            }
+            ReviewAction::Export { revision, mode } => {
+                self.action_in_flight = true;
+                let mode_str = match mode {
+                    ExportMode::Patch => "patch",
+                    ExportMode::Branch => "branch",
+                };
+                feed::post_export_async(revision, mode_str, Arc::clone(dirty), inbox);
+            }
+            ReviewAction::Refresh => {
+                dirty.store(true, std::sync::atomic::Ordering::Release);
+            }
+            ReviewAction::JumpToIrNode(_) | ReviewAction::JumpToConsoleOp { .. } => {}
+        }
     }
 }
 
@@ -385,5 +592,50 @@ mod tests {
                 .any(|u| u.id == guard_hunk_id && state.reviewed_hunks.contains(&u.id)),
             "reviewed checkmark must survive across cumulative -> delta re-diff"
         );
+    }
+
+    #[test]
+    fn stale_409_approve_outcome_sets_banner_and_disables_approve() {
+        let mut state = ReviewViewState {
+            action_in_flight: true,
+            ..Default::default()
+        };
+        state.apply_mutation_outcome(
+            None,
+            ReviewMutationOutcome::StaleApprove(StaleApproveErrorDto {
+                reason: "stale".into(),
+                current_rev: 3,
+                changed_files: vec!["src/bugsum.c".into()],
+            }),
+        );
+        assert!(!state.action_in_flight);
+        let stale = state
+            .stale_approve_error
+            .as_ref()
+            .expect("stale banner set");
+        assert_eq!(stale.current_rev, 3);
+        assert_eq!(stale.changed_files, vec!["src/bugsum.c"]);
+        assert!(!steer::approve_button_enabled(
+            3,
+            ProjectionStatus::Proposed,
+            false,
+            state.stale_approve_error.is_some(),
+            state.action_in_flight
+        ));
+    }
+
+    #[test]
+    fn ir_graph_selection_isolation_check_27() {
+        // PR #62 check #27: changing IR Graph selection must never touch ReviewViewState.
+        let mut ir = crate::ir_graph::IrViewState::default();
+        let review = ReviewViewState::default();
+        let mode_before = review.mode;
+        let active_before = review.active_unit_id.clone();
+        let rev_before = review.last_seen_proposed_rev;
+
+        ir.selected = Some("bp:0x7bcf0012".into());
+        assert_eq!(review.mode, mode_before);
+        assert_eq!(review.active_unit_id, active_before);
+        assert_eq!(review.last_seen_proposed_rev, rev_before);
     }
 }

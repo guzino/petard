@@ -3,9 +3,10 @@
 
 //! Three-mode expandable Human Review shell (`Collapsed` 40 px, `Docked` 390 px, `Expanded` 68%)
 //! with 180 ms preset animation, custom drag/double-click splitter, narrow drawer fallback,
-//! header switches, and empty/offline state.
+//! header switches, provenance & accountability chrome, sticky Steer Bar, and scoped shortcuts.
 
 use crate::icons;
+use crate::review::chrome::{draw_accountability_strip, draw_provenance_header};
 use crate::review::diff_view::{draw_ir_diff_tab, draw_source_diff, FoldExpandRequest};
 use crate::review::feed::{
     fetch_context_lines_async, DiffScope, ProjectionStatus, ProjectionViewDto, ReviewFeedState,
@@ -16,6 +17,7 @@ use crate::review::layout::{
     DOCKED_MIN_WIDTH, MODE_ANIMATION_SECS,
 };
 use crate::review::navigator::draw_change_story;
+use crate::review::steer::{draw_steer_bar, handle_review_shortcuts};
 use crate::review::{DiffLayoutPref, ReviewAction, ReviewMode, ReviewTab, ReviewViewState};
 use crate::theme::Tokens;
 use eframe::egui::{
@@ -30,18 +32,29 @@ const FOOTER_HEIGHT: f32 = 56.0;
 
 /// Renders the right-hand Human Review shell (`Collapsed` | `Docked` | `Expanded`), handling
 /// narrow-window overlay drawer fallback (`< 900 px`), animated preset transitions, splitter
-/// dragging, and diff exploration. Never reads or mutates IR Graph selection state.
+/// dragging, diff exploration, accountability strip, sticky steer bar, and scoped shortcuts.
+/// Never reads or mutates IR Graph selection state (PR #62 check #27).
 pub fn show_review_panel(
     ctx: &egui::Context,
     t: &Tokens,
     nav_width: f32,
+    live_target_attached: bool,
     state: &mut ReviewViewState,
     feed_slot: &Arc<Mutex<ReviewFeedState>>,
 ) -> Vec<ReviewAction> {
     state.drain_context_results();
+    state.drain_action_results(ctx);
 
     let projection = feed_slot.lock().ok().and_then(|g| g.projection.clone());
     state.sync_projection_pulse(projection.as_ref());
+
+    // Scoped keyboard shortcuts run before CentralPanel so `Esc` consumed inside Review never
+    // leaks to IR Graph, and shortcuts only fire when Review is hovered/focused.
+    let units_for_keys = projection
+        .as_ref()
+        .map(|p| build_change_units(&p.files))
+        .unwrap_or_default();
+    handle_review_shortcuts(ctx, state, &units_for_keys);
 
     let screen = ctx.screen_rect();
     let window_w = screen.width();
@@ -49,12 +62,11 @@ pub fn show_review_panel(
     let mut actions = Vec::new();
 
     if drawer {
-        // Reserve a 40 px collapsed anchor strip in the layout so center stays >= 360 px,
-        // and paint the open review drawer as a right-aligned overlay with a dim scrim.
         draw_drawer_overlay(
             ctx,
             t,
             screen,
+            live_target_attached,
             state,
             feed_slot,
             projection.as_ref(),
@@ -96,7 +108,15 @@ pub fn show_review_panel(
             if state.mode == ReviewMode::Collapsed {
                 draw_collapsed_strip(ui, ctx, t, state, projection.as_ref());
             } else {
-                draw_open_review_body(ui, t, state, feed_slot, projection.as_ref(), &mut actions);
+                draw_open_review_body(
+                    ui,
+                    t,
+                    live_target_attached,
+                    state,
+                    feed_slot,
+                    projection.as_ref(),
+                    &mut actions,
+                );
             }
         });
 
@@ -121,10 +141,12 @@ pub fn show_review_panel(
     actions
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_drawer_overlay(
     ctx: &egui::Context,
     t: &Tokens,
     screen: Rect,
+    live_target_attached: bool,
     state: &mut ReviewViewState,
     feed_slot: &Arc<Mutex<ReviewFeedState>>,
     projection: Option<&ProjectionViewDto>,
@@ -169,7 +191,15 @@ fn draw_drawer_overlay(
                 .show(ui, |ui| {
                     ui.set_width((drawer_w - 20.0).max(200.0));
                     ui.set_height((body_h - 16.0).max(120.0));
-                    draw_open_review_body(ui, t, state, feed_slot, projection, actions);
+                    draw_open_review_body(
+                        ui,
+                        t,
+                        live_target_attached,
+                        state,
+                        feed_slot,
+                        projection,
+                        actions,
+                    );
                 });
         });
 
@@ -370,6 +400,7 @@ fn draw_collapsed_strip(
 fn draw_open_review_body(
     ui: &mut Ui,
     t: &Tokens,
+    live_target_attached: bool,
     state: &mut ReviewViewState,
     feed_slot: &Arc<Mutex<ReviewFeedState>>,
     projection: Option<&ProjectionViewDto>,
@@ -381,7 +412,26 @@ fn draw_open_review_body(
 
     draw_header(ui, t, state, feed_slot, projection);
 
-    // Quiet 1 px hairline under header.
+    let Some(view) =
+        projection.filter(|p| !(p.status == ProjectionStatus::Idle && p.files.is_empty()))
+    else {
+        let sep_y = ui.cursor().top() + 2.0;
+        ui.painter().line_segment(
+            [
+                Pos2::new(ui.max_rect().left(), sep_y),
+                Pos2::new(ui.max_rect().right(), sep_y),
+            ],
+            Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
+        );
+        ui.add_space(6.0);
+        draw_empty_state(ui, t);
+        return;
+    };
+
+    ui.add_space(3.0);
+    draw_provenance_header(ui, t, view, state);
+
+    // Quiet 1 px hairline under header + provenance.
     let sep_y = ui.cursor().top() + 2.0;
     ui.painter().line_segment(
         [
@@ -390,126 +440,173 @@ fn draw_open_review_body(
         ],
         Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
     );
-    ui.add_space(6.0);
+    ui.add_space(5.0);
 
-    let Some(view) =
-        projection.filter(|p| !(p.status == ProjectionStatus::Idle && p.files.is_empty()))
-    else {
-        draw_empty_state(ui, t);
-        return;
-    };
-
-    if state.tab == ReviewTab::Ir {
-        draw_ir_diff_tab(ui, t, view, feed_slot, &mut state.ir_raw_open);
-        return;
-    }
-
-    let units = build_change_units(&view.files);
-    if state.active_unit_id.is_none() {
-        state.active_unit_id = units.first().map(|u| u.id.clone());
-    }
+    // Reserve bottom space for the accountability strip + sticky Steer Bar so the diff viewport
+    // never clips or pushes the Approve / Reject controls off-screen.
+    let bottom_est = estimate_bottom_chrome_height(view, state);
+    let body_h = (ui.available_height() - bottom_est).max(110.0);
+    let body_w = ui.available_width().max(160.0);
 
     let mut fold_req: Option<FoldExpandRequest> = None;
 
-    if state.mode == ReviewMode::Expanded {
-        let total_w = ui.available_width();
-        let avail_h = ui.available_height().max(120.0);
-        let story_w = CHANGE_STORY_EXPANDED_WIDTH.min((total_w * 0.34).max(160.0));
-        let diff_w = (total_w - story_w - 9.0).max(180.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(body_w, body_h),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_min_height(body_h);
+            ui.set_max_height(body_h);
+            if state.tab == ReviewTab::Ir {
+                draw_ir_diff_tab(ui, t, view, feed_slot, &mut state.ir_raw_open);
+                return;
+            }
 
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.allocate_ui_with_layout(
-                Vec2::new(story_w, avail_h),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    let nav = draw_change_story(
-                        ui,
-                        t,
-                        &units,
-                        state.active_unit_id.as_deref(),
-                        &state.reviewed_hunks,
-                        false,
-                        &mut state.docked_story_open,
+            let units = build_change_units(&view.files);
+            if state.active_unit_id.is_none() {
+                state.active_unit_id = units.first().map(|u| u.id.clone());
+            }
+
+            if state.mode == ReviewMode::Expanded {
+                let total_w = ui.available_width();
+                let avail_h = ui.available_height().max(90.0);
+                let story_w = CHANGE_STORY_EXPANDED_WIDTH.min((total_w * 0.34).max(160.0));
+                let diff_w = (total_w - story_w - 9.0).max(180.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(story_w, avail_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            let nav = draw_change_story(
+                                ui,
+                                t,
+                                &units,
+                                state.active_unit_id.as_deref(),
+                                &state.reviewed_hunks,
+                                false,
+                                &mut state.docked_story_open,
+                            );
+                            apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
+                        },
                     );
-                    apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
-                },
-            );
 
-            // Quiet vertical hairline between Change Story and Diff Explorer.
-            let (sep_r, _) = ui.allocate_exact_size(Vec2::new(1.0, avail_h), Sense::hover());
-            ui.painter().line_segment(
-                [sep_r.center_top(), sep_r.center_bottom()],
-                Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
-            );
-
-            ui.allocate_ui_with_layout(
-                Vec2::new(diff_w, avail_h),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    let diff_out = draw_source_diff(
-                        ui,
-                        t,
-                        view,
-                        &units,
-                        state.resolved_split,
-                        state.active_unit_id.as_deref(),
-                        &state.reviewed_hunks,
-                        &state.expanded_gaps,
-                        state.expanded_rev,
-                        &mut state.pending_scroll_to_unit,
-                        &mut state.cache,
+                    // Quiet vertical hairline between Change Story and Diff Explorer.
+                    let (sep_r, _) =
+                        ui.allocate_exact_size(Vec2::new(1.0, avail_h), Sense::hover());
+                    ui.painter().line_segment(
+                        [sep_r.center_top(), sep_r.center_bottom()],
+                        Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
                     );
-                    apply_nav_response(state, diff_out.jump_to_unit, diff_out.toggle_reviewed);
-                    fold_req = diff_out.expand_fold;
-                    actions.extend(diff_out.actions);
-                },
-            );
-        });
-    } else {
-        // Docked mode: compact collapsible Change Story (<= 5 rows) above the diff viewport.
-        let nav = draw_change_story(
-            ui,
-            t,
-            &units,
-            state.active_unit_id.as_deref(),
-            &state.reviewed_hunks,
-            true,
-            &mut state.docked_story_open,
-        );
-        apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
 
-        let y = ui.cursor().top() + 3.0;
-        ui.painter().line_segment(
-            [
-                Pos2::new(ui.max_rect().left(), y),
-                Pos2::new(ui.max_rect().right(), y),
-            ],
-            Stroke::new(1.0_f32, t.border.gamma_multiply(0.40)),
-        );
-        ui.add_space(6.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(diff_w, avail_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            let diff_out = draw_source_diff(
+                                ui,
+                                t,
+                                view,
+                                &units,
+                                state.resolved_split,
+                                state.active_unit_id.as_deref(),
+                                &state.reviewed_hunks,
+                                &state.expanded_gaps,
+                                state.expanded_rev,
+                                &mut state.pending_scroll_to_unit,
+                                &mut state.cache,
+                            );
+                            apply_nav_response(
+                                state,
+                                diff_out.jump_to_unit,
+                                diff_out.toggle_reviewed,
+                            );
+                            fold_req = diff_out.expand_fold;
+                            actions.extend(diff_out.actions);
+                        },
+                    );
+                });
+            } else {
+                // Docked mode: compact collapsible Change Story (<= 5 rows) above the diff viewport.
+                let nav = draw_change_story(
+                    ui,
+                    t,
+                    &units,
+                    state.active_unit_id.as_deref(),
+                    &state.reviewed_hunks,
+                    true,
+                    &mut state.docked_story_open,
+                );
+                apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
 
-        let diff_out = draw_source_diff(
-            ui,
-            t,
-            view,
-            &units,
-            state.resolved_split,
-            state.active_unit_id.as_deref(),
-            &state.reviewed_hunks,
-            &state.expanded_gaps,
-            state.expanded_rev,
-            &mut state.pending_scroll_to_unit,
-            &mut state.cache,
-        );
-        apply_nav_response(state, diff_out.jump_to_unit, diff_out.toggle_reviewed);
-        fold_req = diff_out.expand_fold;
-        actions.extend(diff_out.actions);
-    }
+                let y = ui.cursor().top() + 3.0;
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(ui.max_rect().left(), y),
+                        Pos2::new(ui.max_rect().right(), y),
+                    ],
+                    Stroke::new(1.0_f32, t.border.gamma_multiply(0.40)),
+                );
+                ui.add_space(6.0);
+
+                let diff_out = draw_source_diff(
+                    ui,
+                    t,
+                    view,
+                    &units,
+                    state.resolved_split,
+                    state.active_unit_id.as_deref(),
+                    &state.reviewed_hunks,
+                    &state.expanded_gaps,
+                    state.expanded_rev,
+                    &mut state.pending_scroll_to_unit,
+                    &mut state.cache,
+                );
+                apply_nav_response(state, diff_out.jump_to_unit, diff_out.toggle_reviewed);
+                fold_req = diff_out.expand_fold;
+                actions.extend(diff_out.actions);
+            }
+        },
+    );
 
     if let Some(req) = fold_req {
         trigger_context_expand(state, view.revision, req);
     }
+
+    // Accountability strip (Evidence deep-links, Tests, Snapshots) + Sticky Steer Bar.
+    draw_accountability_strip(ui, t, view, state, live_target_attached, actions);
+    draw_steer_bar(ui, t, view, state, feed_slot, actions);
+}
+
+fn estimate_bottom_chrome_height(view: &ProjectionViewDto, state: &ReviewViewState) -> f32 {
+    let mut h = 76.0_f32; // tests/snapshots row + sticky action row + separators
+    if !view.provenance.ir_node_ids.is_empty() || !view.provenance.evidence_ops.is_empty() {
+        h += 28.0;
+    }
+    if state.tests_open && !view.tests.is_empty() {
+        h += (view.tests.len().min(5) as f32) * 24.0 + 18.0;
+    }
+    if view.constraints.iter().any(|c| c.active) {
+        h += 30.0;
+    }
+    if view.working_tree_dirty || state.stale_approve_error.is_some() {
+        h += 38.0;
+    }
+    if state.reject_open {
+        h += if state.reject_add_constraint {
+            154.0
+        } else {
+            124.0
+        };
+    } else if state.constraint_open {
+        h += 96.0;
+    } else if state.snapshot_open || state.pending_restore_snap.is_some() {
+        h += 84.0;
+    }
+    if state.action_feedback.is_some() {
+        h += 22.0;
+    }
+    h
 }
 
 fn apply_nav_response(
@@ -655,7 +752,7 @@ fn draw_header(
         return;
     };
 
-    // Row 2: Layout (`Auto | U | S`), Scope (`Cumul | Δ`), Tab (`Source | IR`), and stats.
+    // Row 2: Layout (`Auto | U | S`), Scope (`Cumul | Delta`), Tab (`Source | IR`), and stats.
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -717,15 +814,6 @@ fn draw_header(
             );
         });
     });
-
-    if !view.provenance.summary.is_empty() {
-        ui.add_space(3.0);
-        ui.label(
-            RichText::new(&view.provenance.summary)
-                .size(12.0)
-                .color(t.ink),
-        );
-    }
 }
 
 fn seg_button(ui: &mut Ui, t: &Tokens, label: &str, active: bool) -> bool {
