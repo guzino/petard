@@ -1,28 +1,39 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Petard flame brand mark: window icon + header texture.
+//! Petard flame brand mark (SVG): window icon + header texture.
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
-use image::imageops::FilterType;
+use resvg::tiny_skia;
+use resvg::usvg::{self, Tree};
 
-const LOGO_JPEG: &[u8] = include_bytes!("../assets/petard-logo-flame.jpg");
+const LOGO_SVG: &[u8] = include_bytes!("../assets/petard-logo-flame.svg");
 
-/// Decode the shipped flame JPEG into RGBA (optionally downscaled).
-fn decode_rgba(max_side: u32) -> (Vec<u8>, u32, u32) {
-    let img = image::load_from_memory(LOGO_JPEG)
-        .expect("petard-logo-flame.jpg must decode")
-        .to_rgba8();
-    let (w, h) = img.dimensions();
-    if w <= max_side && h <= max_side {
-        return (img.into_raw(), w, h);
-    }
-    let scaled = image::imageops::resize(&img, max_side, max_side, FilterType::Lanczos3);
-    let (sw, sh) = scaled.dimensions();
-    (scaled.into_raw(), sw, sh)
+fn tree() -> Tree {
+    Tree::from_data(LOGO_SVG, &usvg::Options::default())
+        .expect("petard-logo-flame.svg must parse")
 }
 
-/// OS / taskbar window icon (downscaled for IconData).
+/// Rasterize the shipped SVG into RGBA, fitting inside `max_side` (aspect kept).
+fn decode_rgba(max_side: u32) -> (Vec<u8>, u32, u32) {
+    let tree = tree();
+    let size = tree.size();
+    let (src_w, src_h) = (size.width(), size.height());
+    let scale = (max_side as f32 / src_w).min(max_side as f32 / src_h);
+    let width = (src_w * scale).round().max(1.0) as u32;
+    let height = (src_h * scale).round().max(1.0) as u32;
+
+    let mut pixmap =
+        tiny_skia::Pixmap::new(width, height).expect("pixmap for brand mark");
+    let transform = tiny_skia::Transform::from_scale(
+        width as f32 / src_w,
+        height as f32 / src_h,
+    );
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    (pixmap.take(), width, height)
+}
+
+/// OS / taskbar window icon.
 pub fn window_icon() -> egui::IconData {
     let (rgba, width, height) = decode_rgba(256);
     egui::IconData {
