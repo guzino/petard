@@ -18,7 +18,9 @@ use eframe::egui::{
     Vec2,
 };
 use ir_graph::{IrFeedState, IrViewState};
+use review::{ReviewFeedState, ReviewViewState};
 use serde::Deserialize;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::Tokens;
@@ -67,6 +69,7 @@ const NAV_WIDTH_EXPANDED: f32 = 160.0;
 const NAV_WIDTH_COLLAPSED: f32 = 60.0;
 const NAV_AUTO_COLLAPSE_WIDTH: f32 = 1020.0;
 
+#[allow(dead_code)]
 fn is_nav_collapsed(pref: Option<bool>, window_width: f32) -> bool {
     pref.unwrap_or(window_width < NAV_AUTO_COLLAPSE_WIDTH)
 }
@@ -75,13 +78,16 @@ struct PetardApp {
     tokens: Tokens,
     logo: TextureHandle,
     nav: NavId,
-    /// `None` means responsive auto-collapse below `NAV_AUTO_COLLAPSE_WIDTH`.
+    /// `None` means responsive auto-collapse below `NAV_AUTO_COLLAPSE_WIDTH` (or 1400 px when
+    /// Review is Expanded).
     nav_collapsed: Option<bool>,
     status: Arc<Mutex<StatusSnapshot>>,
     bus: Arc<Mutex<BusState>>,
     chat: Arc<Mutex<ChatState>>,
     ir_feed: Arc<Mutex<IrFeedState>>,
     ir_view: IrViewState,
+    review_feed: Arc<Mutex<ReviewFeedState>>,
+    review_view: ReviewViewState,
     chat_draft: String,
     last_poll: Option<Instant>,
 }
@@ -96,10 +102,17 @@ impl PetardApp {
         let bus = Arc::new(Mutex::new(BusState::default()));
         let chat = Arc::new(Mutex::new(ChatState::default()));
         let ir_feed = Arc::new(Mutex::new(IrFeedState::default()));
+        let review_feed = Arc::new(Mutex::new(ReviewFeedState::default()));
+        let review_dirty = Arc::new(AtomicBool::new(false));
         let host_up = Arc::new(Mutex::new(false));
         spawn_status_poller(Arc::clone(&status), Arc::clone(&chat), Arc::clone(&host_up));
-        bus::spawn_bus_poller(Arc::clone(&bus), host_up);
+        bus::spawn_bus_poller(Arc::clone(&bus), host_up, Arc::clone(&review_dirty));
         ir_graph::spawn_ir_poller(Arc::clone(&ir_feed));
+        review::spawn_review_poller(Arc::clone(&review_feed), review_dirty);
+        let mut review_view = ReviewViewState::default();
+        if let Some(storage) = cc.storage {
+            review_view.load_from_storage(storage);
+        }
         Self {
             tokens,
             logo,
@@ -110,6 +123,8 @@ impl PetardApp {
             chat,
             ir_feed,
             ir_view: IrViewState::default(),
+            review_feed,
+            review_view,
             chat_draft: String::new(),
             last_poll: None,
         }
@@ -133,6 +148,10 @@ impl PetardApp {
 }
 
 impl eframe::App for PetardApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.review_view.save_to_storage(storage);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Keep console log lines live without busy-looping.
         if self
@@ -164,7 +183,11 @@ impl eframe::App for PetardApp {
                 draw_footer(ui, t, &snap);
             });
 
-        let collapsed = is_nav_collapsed(self.nav_collapsed, ctx.screen_rect().width());
+        let collapsed = review::should_collapse_nav(
+            self.nav_collapsed,
+            ctx.screen_rect().width(),
+            self.review_view.mode,
+        );
         let nav_width = if collapsed {
             NAV_WIDTH_COLLAPSED
         } else {
@@ -191,19 +214,13 @@ impl eframe::App for PetardApp {
             Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
         );
 
-        egui::SidePanel::right("review")
-            .default_width(320.0)
-            .width_range(260.0..=420.0)
-            .frame(
-                Frame::NONE
-                    .fill(t.bg_deep)
-                    // Quiet separator only - no card stroke/rounding on the page.
-                    .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)))
-                    .inner_margin(egui::Margin::same(12)),
-            )
-            .show(ctx, |ui| {
-                review::draw_review_stub(ui, t);
-            });
+        let _review_actions = review::show_review_panel(
+            ctx,
+            t,
+            nav_width,
+            &mut self.review_view,
+            &self.review_feed,
+        );
 
         // Dock composer above the footer as its own panel so egui reserves height and
         // the rounded frame cannot be clipped by the CentralPanel/footer boundary.
@@ -1211,7 +1228,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([960.0, 640.0])
+            .with_min_inner_size([760.0, 600.0])
             .with_title("Petard IDE")
             .with_decorations(false)
             .with_icon(brand::window_icon()),

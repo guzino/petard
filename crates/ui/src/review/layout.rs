@@ -1,0 +1,969 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure geometry, hysteresis, virtualization, side-by-side alignment, context-gap math,
+//! and semantic Change Story ordering for the Human Review pane.
+
+use crate::review::feed::{DiffFileDto, DiffLineDto, DiffLineKind, FileChangeKind};
+use crate::review::{DiffLayoutPref, ReviewMode};
+use std::collections::HashMap;
+use std::ops::Range;
+
+pub const COLLAPSED_WIDTH: f32 = 40.0;
+pub const DOCKED_DEFAULT_WIDTH: f32 = 390.0;
+pub const DOCKED_MIN_WIDTH: f32 = 320.0;
+pub const DOCKED_MAX_WIDTH: f32 = 620.0;
+pub const EXPANDED_DEFAULT_FRAC: f32 = 0.68;
+pub const CENTER_MIN_WIDTH: f32 = 360.0;
+pub const NAV_BASE_AUTO_COLLAPSE_WIDTH: f32 = 1020.0;
+pub const NAV_EXPANDED_AUTO_COLLAPSE_WIDTH: f32 = 1400.0;
+pub const DRAWER_WINDOW_THRESHOLD: f32 = 900.0;
+pub const HYSTERESIS_SPLIT_ENTER: f32 = 660.0;
+pub const HYSTERESIS_UNIFIED_ENTER: f32 = 560.0;
+pub const MODE_ANIMATION_SECS: f32 = 0.18;
+pub const CHANGE_STORY_EXPANDED_WIDTH: f32 = 220.0;
+pub const CHANGE_STORY_DOCKED_MAX_ROWS: usize = 5;
+pub const CHANGE_RIBBON_WIDTH: f32 = 6.0;
+pub const CONTEXT_EXPAND_STEP: u32 = 20;
+
+pub const FILE_BANNER_HEIGHT: f32 = 26.0;
+pub const HUNK_HEADER_HEIGHT: f32 = 28.0;
+pub const FOLD_GAP_HEIGHT: f32 = 24.0;
+pub const CODE_LINE_HEIGHT: f32 = 19.0;
+pub const SPLIT_LINE_HEIGHT: f32 = 20.0;
+
+/// Returns whether the left navigation rail should collapse to `60 px`.
+/// Manual user preference (`Some(v)`) always wins over responsive rules.
+pub fn should_collapse_nav(manual_pref: Option<bool>, window_w: f32, mode: ReviewMode) -> bool {
+    manual_pref.unwrap_or_else(|| {
+        window_w < NAV_BASE_AUTO_COLLAPSE_WIDTH
+            || (mode == ReviewMode::Expanded && window_w < NAV_EXPANDED_AUTO_COLLAPSE_WIDTH)
+    })
+}
+
+/// Below `900 px` window width, open Review modes render as an overlay drawer with scrim so the
+/// center page is never squeezed below `CENTER_MIN_WIDTH`.
+pub fn is_drawer_mode(window_w: f32, mode: ReviewMode) -> bool {
+    window_w < DRAWER_WINDOW_THRESHOLD && mode != ReviewMode::Collapsed
+}
+
+/// Maximum docked/expanded side-panel width that still leaves `>= 360 px` for the center column.
+pub fn max_side_panel_width(window_w: f32, nav_w: f32) -> f32 {
+    (window_w - nav_w - CENTER_MIN_WIDTH).max(COLLAPSED_WIDTH)
+}
+
+/// Computes the target Review panel width for the active mode, respecting drag bounds and the
+/// `>= 360 px` center floor.
+pub fn target_panel_width(
+    mode: ReviewMode,
+    docked_width: f32,
+    expanded_width: Option<f32>,
+    window_w: f32,
+    nav_w: f32,
+) -> f32 {
+    match mode {
+        ReviewMode::Collapsed => COLLAPSED_WIDTH,
+        ReviewMode::Docked => {
+            if is_drawer_mode(window_w, mode) {
+                let max_drawer = (window_w - 48.0).max(DOCKED_MIN_WIDTH);
+                docked_width.clamp(DOCKED_MIN_WIDTH, DOCKED_MAX_WIDTH.min(max_drawer))
+            } else {
+                let cap = max_side_panel_width(window_w, nav_w);
+                let upper = DOCKED_MAX_WIDTH.min(cap);
+                let lower = DOCKED_MIN_WIDTH.min(upper);
+                docked_width.clamp(lower, upper)
+            }
+        }
+        ReviewMode::Expanded => {
+            if is_drawer_mode(window_w, mode) {
+                (window_w - 48.0).max(DOCKED_MIN_WIDTH)
+            } else {
+                let cap = max_side_panel_width(window_w, nav_w);
+                let desired = expanded_width.unwrap_or(window_w * EXPANDED_DEFAULT_FRAC);
+                let lower = DOCKED_MIN_WIDTH.min(cap);
+                desired.clamp(lower, cap)
+            }
+        }
+    }
+}
+
+/// Resolves whether the diff pane should render side-by-side (`true`) or unified (`false`).
+/// In `Auto` mode, hysteresis avoids flicker between `560 px` and `660 px`.
+pub fn resolve_diff_layout(pref: DiffLayoutPref, diff_pane_w: f32, currently_split: bool) -> bool {
+    match pref {
+        DiffLayoutPref::Unified => false,
+        DiffLayoutPref::Split => true,
+        DiffLayoutPref::Auto => {
+            if currently_split {
+                diff_pane_w >= HYSTERESIS_UNIFIED_ENTER
+            } else {
+                diff_pane_w >= HYSTERESIS_SPLIT_ENTER
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileCategory {
+    Source = 0,
+    Tests = 1,
+    Config = 2,
+}
+
+pub fn classify_file_category(path: &str) -> FileCategory {
+    let lower = path.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    if lower.starts_with("tests/")
+        || lower.starts_with("test/")
+        || lower.contains("/tests/")
+        || lower.contains("/test/")
+        || basename.starts_with("test_")
+        || basename.contains("_test.")
+        || basename.contains(".test.")
+        || basename.contains(".spec.")
+    {
+        return FileCategory::Tests;
+    }
+    if matches!(
+        basename,
+        "makefile"
+            | "dockerfile"
+            | "cargo.toml"
+            | "cargo.lock"
+            | "package.json"
+            | "cmakelists.txt"
+            | ".gitignore"
+    ) || lower.ends_with(".toml")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".json")
+        || lower.ends_with(".md")
+        || lower.ends_with(".mk")
+        || lower.ends_with(".ini")
+        || lower.ends_with(".cfg")
+    {
+        return FileCategory::Config;
+    }
+    FileCategory::Source
+}
+
+/// Compact symbol identifier extracted from a hunk's enclosing `func_header` for Change Story.
+pub fn compact_symbol_label(symbol: Option<&str>, basename: &str) -> String {
+    let Some(raw) = symbol.map(str::trim).filter(|s| !s.is_empty()) else {
+        return basename.to_string();
+    };
+    // Prefer identifier immediately preceding `(` when present (e.g. `int sum_array(...)` -> `sum_array`).
+    if let Some(paren) = raw.find('(') {
+        let head = raw[..paren].trim();
+        if let Some(ident) = head
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+            .rfind(|s| !s.is_empty())
+        {
+            return ident.to_string();
+        }
+    }
+    raw.trim_end_matches(['{', ':']).trim().to_string()
+}
+
+pub fn path_basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Semantic change unit shown in the flat Change Story navigator (no file tree).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeUnit {
+    pub id: String,
+    pub file_idx: usize,
+    pub hunk_idx: Option<usize>,
+    pub file_path: String,
+    pub basename: String,
+    pub symbol: String,
+    pub change_kind: FileChangeKind,
+    pub category: FileCategory,
+    pub additions: usize,
+    pub deletions: usize,
+    pub is_binary: bool,
+    pub too_large: bool,
+}
+
+/// Flattens `files` into semantic change units ordered Source -> Tests -> Config.
+pub fn build_change_units(files: &[DiffFileDto]) -> Vec<ChangeUnit> {
+    let mut indexed: Vec<(FileCategory, usize, ChangeUnit)> = Vec::new();
+    let mut seq = 0usize;
+    for (file_idx, file) in files.iter().enumerate() {
+        let category = classify_file_category(&file.path);
+        let basename = path_basename(&file.path).to_string();
+        if file.hunks.is_empty() {
+            indexed.push((
+                category,
+                seq,
+                ChangeUnit {
+                    id: format!("file:{}", file.path),
+                    file_idx,
+                    hunk_idx: None,
+                    file_path: file.path.clone(),
+                    basename: basename.clone(),
+                    symbol: basename,
+                    change_kind: file.change_kind,
+                    category,
+                    additions: file.additions,
+                    deletions: file.deletions,
+                    is_binary: file.is_binary,
+                    too_large: file.too_large,
+                },
+            ));
+            seq += 1;
+        } else {
+            for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+                let adds = hunk
+                    .lines
+                    .iter()
+                    .filter(|l| l.kind == DiffLineKind::Add)
+                    .count();
+                let dels = hunk
+                    .lines
+                    .iter()
+                    .filter(|l| l.kind == DiffLineKind::Del)
+                    .count();
+                indexed.push((
+                    category,
+                    seq,
+                    ChangeUnit {
+                        id: hunk.id.clone(),
+                        file_idx,
+                        hunk_idx: Some(hunk_idx),
+                        file_path: file.path.clone(),
+                        basename: basename.clone(),
+                        symbol: compact_symbol_label(hunk.symbol.as_deref(), &basename),
+                        change_kind: file.change_kind,
+                        category,
+                        additions: adds,
+                        deletions: dels,
+                        is_binary: false,
+                        too_large: false,
+                    },
+                ));
+                seq += 1;
+            }
+        }
+    }
+    indexed.sort_by_key(|(cat, ord, _)| (*cat, *ord));
+    indexed.into_iter().map(|(_, _, u)| u).collect()
+}
+
+/// Identifies a foldable unchanged context gap in a file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FoldKey {
+    pub path: String,
+    /// `0` = before hunk 0, `k` = between hunk `k-1` and `k`, `hunks.len()` = after last hunk.
+    pub gap_idx: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GapSpec {
+    pub key: FoldKey,
+    pub file_idx: usize,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub total_hidden: u32,
+}
+
+impl GapSpec {
+    pub fn remaining(&self, loaded_count: usize) -> u32 {
+        self.total_hidden.saturating_sub(loaded_count as u32)
+    }
+
+    /// Computes the next inclusive 1-based `(start, end)` line range to fetch from
+    /// `/api/review/context`, expanding by `CONTEXT_EXPAND_STEP` (20) lines on normal click or
+    /// the entire remaining gap on Shift+click.
+    pub fn next_fetch_range(&self, already_loaded: usize, expand_all: bool) -> Option<(u32, u32)> {
+        let rem = self.remaining(already_loaded);
+        if rem == 0 {
+            return None;
+        }
+        let take = if expand_all {
+            rem
+        } else {
+            rem.min(CONTEXT_EXPAND_STEP)
+        };
+        let fetch_start = self.start_line.saturating_add(already_loaded as u32);
+        let fetch_end = fetch_start.saturating_add(take).saturating_sub(1);
+        Some((fetch_start, fetch_end.min(self.end_line)))
+    }
+}
+
+pub fn gap_before_hunk(file: &DiffFileDto, file_idx: usize, hunk_idx: usize) -> Option<GapSpec> {
+    let hunk = file.hunks.get(hunk_idx)?;
+    if hunk.hidden_before == 0 {
+        return None;
+    }
+    let (start_line, end_line) = if hunk_idx == 0 {
+        let end = hunk.new_start.saturating_sub(1).max(1);
+        let start = hunk.new_start.saturating_sub(hunk.hidden_before).max(1);
+        (start, end.max(start))
+    } else {
+        let prev = &file.hunks[hunk_idx - 1];
+        let start = prev.new_start.saturating_add(prev.new_lines).max(1);
+        let end = start
+            .saturating_add(hunk.hidden_before)
+            .saturating_sub(1)
+            .max(start);
+        (start, end)
+    };
+    Some(GapSpec {
+        key: FoldKey {
+            path: file.path.clone(),
+            gap_idx: hunk_idx,
+        },
+        file_idx,
+        start_line,
+        end_line,
+        total_hidden: hunk.hidden_before,
+    })
+}
+
+pub fn gap_after_last_hunk(file: &DiffFileDto, file_idx: usize) -> Option<GapSpec> {
+    let last = file.hunks.last()?;
+    if last.hidden_after == 0 {
+        return None;
+    }
+    let start = last.new_start.saturating_add(last.new_lines).max(1);
+    let end = start
+        .saturating_add(last.hidden_after)
+        .saturating_sub(1)
+        .max(start);
+    Some(GapSpec {
+        key: FoldKey {
+            path: file.path.clone(),
+            gap_idx: file.hunks.len(),
+        },
+        file_idx,
+        start_line: start,
+        end_line: end,
+        total_hidden: last.hidden_after,
+    })
+}
+
+/// Pairs deletions and additions inside a hunk for side-by-side alignment.
+/// Contiguous `Del` followed by `Add` blocks are zipped row-by-row with `None` padding on the
+/// shorter side so the UI can paint aligned hatched filler rows.
+pub fn pair_hunk_lines(lines: &[DiffLineDto]) -> Vec<(Option<DiffLineDto>, Option<DiffLineDto>)> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        match lines[i].kind {
+            DiffLineKind::Ctx => {
+                out.push((Some(lines[i].clone()), Some(lines[i].clone())));
+                i += 1;
+            }
+            DiffLineKind::Del => {
+                let del_start = i;
+                while i < lines.len() && lines[i].kind == DiffLineKind::Del {
+                    i += 1;
+                }
+                let del_end = i;
+                let add_start = i;
+                while i < lines.len() && lines[i].kind == DiffLineKind::Add {
+                    i += 1;
+                }
+                let add_end = i;
+                let dels = &lines[del_start..del_end];
+                let adds = &lines[add_start..add_end];
+                let count = dels.len().max(adds.len());
+                for k in 0..count {
+                    out.push((dels.get(k).cloned(), adds.get(k).cloned()));
+                }
+            }
+            DiffLineKind::Add => {
+                out.push((None, Some(lines[i].clone())));
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Flattened row for virtualized Unified rendering.
+#[derive(Debug, Clone)]
+pub enum UnifiedRow {
+    FileBanner { file_idx: usize },
+    HunkHeader { file_idx: usize, hunk_idx: usize },
+    FoldGap { gap: GapSpec, remaining: u32 },
+    CodeLine { line: DiffLineDto },
+}
+
+/// Flattened row for virtualized Side-by-Side rendering.
+#[derive(Debug, Clone)]
+pub enum SplitRow {
+    FileBanner {
+        file_idx: usize,
+    },
+    HunkHeader {
+        file_idx: usize,
+        hunk_idx: usize,
+    },
+    FoldGap {
+        gap: GapSpec,
+        remaining: u32,
+    },
+    Pair {
+        left: Option<DiffLineDto>,
+        right: Option<DiffLineDto>,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExpandedGapState {
+    pub lines: Vec<DiffLineDto>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// Builds flattened Unified rows in semantic Change Story file order (Source -> Tests -> Config),
+/// interleaving any expanded `/api/review/context` lines and remaining fold gap separators.
+pub fn build_unified_rows(
+    files: &[DiffFileDto],
+    expanded: &HashMap<FoldKey, ExpandedGapState>,
+) -> Vec<UnifiedRow> {
+    let file_order = sorted_file_indices(files);
+    let mut rows = Vec::new();
+    for file_idx in file_order {
+        let file = &files[file_idx];
+        if file.hunks.is_empty() {
+            rows.push(UnifiedRow::FileBanner { file_idx });
+            continue;
+        }
+        for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+            if let Some(gap) = gap_before_hunk(file, file_idx, hunk_idx) {
+                push_unified_gap(&mut rows, gap, expanded);
+            }
+            rows.push(UnifiedRow::HunkHeader { file_idx, hunk_idx });
+            for line in &hunk.lines {
+                rows.push(UnifiedRow::CodeLine { line: line.clone() });
+            }
+        }
+        if let Some(gap) = gap_after_last_hunk(file, file_idx) {
+            push_unified_gap(&mut rows, gap, expanded);
+        }
+    }
+    rows
+}
+
+fn push_unified_gap(
+    rows: &mut Vec<UnifiedRow>,
+    gap: GapSpec,
+    expanded: &HashMap<FoldKey, ExpandedGapState>,
+) {
+    let loaded = expanded
+        .get(&gap.key)
+        .map(|s| s.lines.as_slice())
+        .unwrap_or(&[]);
+    for line in loaded {
+        rows.push(UnifiedRow::CodeLine { line: line.clone() });
+    }
+    let rem = gap.remaining(loaded.len());
+    if rem > 0 {
+        rows.push(UnifiedRow::FoldGap {
+            gap,
+            remaining: rem,
+        });
+    }
+}
+
+/// Builds flattened Side-by-Side rows in semantic Change Story file order.
+pub fn build_split_rows(
+    files: &[DiffFileDto],
+    expanded: &HashMap<FoldKey, ExpandedGapState>,
+) -> Vec<SplitRow> {
+    let file_order = sorted_file_indices(files);
+    let mut rows = Vec::new();
+    for file_idx in file_order {
+        let file = &files[file_idx];
+        if file.hunks.is_empty() {
+            rows.push(SplitRow::FileBanner { file_idx });
+            continue;
+        }
+        for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+            if let Some(gap) = gap_before_hunk(file, file_idx, hunk_idx) {
+                push_split_gap(&mut rows, gap, expanded);
+            }
+            rows.push(SplitRow::HunkHeader { file_idx, hunk_idx });
+            for (left, right) in pair_hunk_lines(&hunk.lines) {
+                rows.push(SplitRow::Pair { left, right });
+            }
+        }
+        if let Some(gap) = gap_after_last_hunk(file, file_idx) {
+            push_split_gap(&mut rows, gap, expanded);
+        }
+    }
+    rows
+}
+
+fn push_split_gap(
+    rows: &mut Vec<SplitRow>,
+    gap: GapSpec,
+    expanded: &HashMap<FoldKey, ExpandedGapState>,
+) {
+    let loaded = expanded
+        .get(&gap.key)
+        .map(|s| s.lines.as_slice())
+        .unwrap_or(&[]);
+    for line in loaded {
+        rows.push(SplitRow::Pair {
+            left: Some(line.clone()),
+            right: Some(line.clone()),
+        });
+    }
+    let rem = gap.remaining(loaded.len());
+    if rem > 0 {
+        rows.push(SplitRow::FoldGap {
+            gap,
+            remaining: rem,
+        });
+    }
+}
+
+pub fn sorted_file_indices(files: &[DiffFileDto]) -> Vec<usize> {
+    let mut order: Vec<(FileCategory, usize)> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (classify_file_category(&f.path), i))
+        .collect();
+    order.sort_by_key(|&(cat, idx)| (cat, idx));
+    order.into_iter().map(|(_, idx)| idx).collect()
+}
+
+/// Estimates wrapped visual line count for a monospace code line given available text width.
+pub fn estimate_wrapped_lines(text: &str, text_col_width: f32, char_width: f32) -> usize {
+    let cols = (text_col_width / char_width.max(4.0)).floor().max(12.0) as usize;
+    let display_chars: usize = text.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
+    if display_chars == 0 {
+        1
+    } else {
+        display_chars.div_ceil(cols)
+    }
+}
+
+/// Prefix-sum vertical layout index enabling \(O(\log N)\) viewport slicing on large diffs.
+#[derive(Debug, Clone, Default)]
+pub struct VirtualMetrics {
+    pub width_bucket: i32,
+    pub cache_key: String,
+    pub row_heights: Vec<f32>,
+    /// `prefix_sums.len() == row_heights.len() + 1`, with `prefix_sums[0] == 0.0`.
+    pub prefix_sums: Vec<f32>,
+    pub anchor_y: HashMap<String, f32>,
+    pub max_line_chars: usize,
+}
+
+impl VirtualMetrics {
+    pub fn total_height(&self) -> f32 {
+        self.prefix_sums.last().copied().unwrap_or(0.0)
+    }
+
+    pub fn row_top(&self, idx: usize) -> f32 {
+        self.prefix_sums.get(idx).copied().unwrap_or(0.0)
+    }
+
+    pub fn row_height(&self, idx: usize) -> f32 {
+        self.row_heights
+            .get(idx)
+            .copied()
+            .unwrap_or(CODE_LINE_HEIGHT)
+    }
+
+    /// Returns the half-open row index range intersecting `[min_y, max_y]`, plus `overscan` rows.
+    pub fn visible_range(&self, min_y: f32, max_y: f32, overscan: usize) -> Range<usize> {
+        let n = self.row_heights.len();
+        if n == 0 || max_y <= 0.0 {
+            return 0..0;
+        }
+        // First row whose bottom (`prefix_sums[i + 1]`) exceeds `min_y`.
+        let first = self.prefix_sums[1..].partition_point(|&bottom| bottom <= min_y);
+        // First row whose top (`prefix_sums[i]`) is at or past `max_y`.
+        let end = self.prefix_sums[..n].partition_point(|&top| top < max_y);
+        let start = first.saturating_sub(overscan);
+        let stop = (end + overscan).min(n);
+        start..stop
+    }
+
+    pub fn build_unified(
+        files: &[DiffFileDto],
+        rows: &[UnifiedRow],
+        text_col_width: f32,
+        char_width: f32,
+        cache_key: String,
+    ) -> Self {
+        let width_bucket = (text_col_width / 4.0).round() as i32;
+        let mut row_heights = Vec::with_capacity(rows.len());
+        let mut prefix_sums = Vec::with_capacity(rows.len() + 1);
+        let mut anchor_y = HashMap::new();
+        let mut y = 0.0_f32;
+        prefix_sums.push(0.0);
+
+        for row in rows {
+            let h = match row {
+                UnifiedRow::FileBanner { file_idx } => {
+                    if let Some(f) = files.get(*file_idx) {
+                        anchor_y.entry(format!("file:{}", f.path)).or_insert(y);
+                    }
+                    FILE_BANNER_HEIGHT
+                }
+                UnifiedRow::HunkHeader { file_idx, hunk_idx } => {
+                    if let Some(hunk) = files.get(*file_idx).and_then(|f| f.hunks.get(*hunk_idx)) {
+                        anchor_y.insert(hunk.id.clone(), y);
+                    }
+                    HUNK_HEADER_HEIGHT
+                }
+                UnifiedRow::FoldGap { .. } => FOLD_GAP_HEIGHT,
+                UnifiedRow::CodeLine { line } => {
+                    let wrapped = estimate_wrapped_lines(&line.text, text_col_width, char_width);
+                    (wrapped as f32) * CODE_LINE_HEIGHT
+                }
+            };
+            row_heights.push(h);
+            y += h;
+            prefix_sums.push(y);
+        }
+
+        Self {
+            width_bucket,
+            cache_key,
+            row_heights,
+            prefix_sums,
+            anchor_y,
+            max_line_chars: 0,
+        }
+    }
+
+    pub fn build_split(files: &[DiffFileDto], rows: &[SplitRow], cache_key: String) -> Self {
+        let mut row_heights = Vec::with_capacity(rows.len());
+        let mut prefix_sums = Vec::with_capacity(rows.len() + 1);
+        let mut anchor_y = HashMap::new();
+        let mut max_line_chars = 0usize;
+        let mut y = 0.0_f32;
+        prefix_sums.push(0.0);
+
+        for row in rows {
+            let h = match row {
+                SplitRow::FileBanner { file_idx } => {
+                    if let Some(f) = files.get(*file_idx) {
+                        anchor_y.entry(format!("file:{}", f.path)).or_insert(y);
+                    }
+                    FILE_BANNER_HEIGHT
+                }
+                SplitRow::HunkHeader { file_idx, hunk_idx } => {
+                    if let Some(hunk) = files.get(*file_idx).and_then(|f| f.hunks.get(*hunk_idx)) {
+                        anchor_y.insert(hunk.id.clone(), y);
+                    }
+                    HUNK_HEADER_HEIGHT
+                }
+                SplitRow::FoldGap { .. } => FOLD_GAP_HEIGHT,
+                SplitRow::Pair { left, right } => {
+                    for side in [left, right].into_iter().flatten() {
+                        let chars: usize = side
+                            .text
+                            .chars()
+                            .map(|c| if c == '\t' { 4 } else { 1 })
+                            .sum();
+                        max_line_chars = max_line_chars.max(chars);
+                    }
+                    SPLIT_LINE_HEIGHT
+                }
+            };
+            row_heights.push(h);
+            y += h;
+            prefix_sums.push(y);
+        }
+
+        Self {
+            width_bucket: 0,
+            cache_key,
+            row_heights,
+            prefix_sums,
+            anchor_y,
+            max_line_chars,
+        }
+    }
+}
+
+/// Entry for painting a mark on the `6 px` right-edge Change Ribbon minimap.
+#[derive(Debug, Clone)]
+pub struct RibbonMark {
+    pub unit_id: String,
+    pub y_frac: f32,
+    pub h_frac: f32,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+/// Computes proportional vertical marks for the `6 px` Change Ribbon.
+pub fn build_ribbon_marks(units: &[ChangeUnit], metrics: &VirtualMetrics) -> Vec<RibbonMark> {
+    let total = metrics.total_height().max(1.0);
+    let mut marks = Vec::with_capacity(units.len());
+    for (idx, u) in units.iter().enumerate() {
+        let y = metrics.anchor_y.get(&u.id).copied().unwrap_or(0.0);
+        let next_y = units
+            .get(idx + 1)
+            .and_then(|n| metrics.anchor_y.get(&n.id).copied())
+            .unwrap_or(total);
+        let span = (next_y - y).max(CODE_LINE_HEIGHT);
+        marks.push(RibbonMark {
+            unit_id: u.id.clone(),
+            y_frac: (y / total).clamp(0.0, 1.0),
+            h_frac: (span / total).clamp(0.015, 1.0),
+            additions: u.additions,
+            deletions: u.deletions,
+        });
+    }
+    marks
+}
+
+/// Helper to build a synthetic `n`-line diff file for virtualization stress tests.
+#[cfg(test)]
+fn synthetic_large_file(line_count: usize) -> DiffFileDto {
+    use crate::review::feed::DiffHunkDto;
+    let mut lines = Vec::with_capacity(line_count);
+    for i in 0..line_count {
+        let kind = match i % 5 {
+            0 => DiffLineKind::Add,
+            1 => DiffLineKind::Del,
+            _ => DiffLineKind::Ctx,
+        };
+        lines.push(DiffLineDto {
+            kind,
+            old_line: (kind != DiffLineKind::Add).then_some((i + 1) as u32),
+            new_line: (kind != DiffLineKind::Del).then_some((i + 1) as u32),
+            text: format!("    int value_{i} = compute_step(state, {i}); // row {i}"),
+            spans: Vec::new(),
+        });
+    }
+    DiffFileDto {
+        path: "src/large.c".into(),
+        old_path: None,
+        change_kind: FileChangeKind::Modified,
+        language: "c".into(),
+        additions: line_count / 5,
+        deletions: line_count / 5,
+        is_binary: false,
+        too_large: false,
+        hunks: vec![DiffHunkDto {
+            id: "deadbeef0001".into(),
+            header: format!("@@ -1,{line_count} +1,{line_count} @@"),
+            symbol: Some("void big_fn(void)".into()),
+            old_start: 1,
+            old_lines: line_count as u32,
+            new_start: 1,
+            new_lines: line_count as u32,
+            hidden_before: 0,
+            hidden_after: 0,
+            lines,
+            ir_node_ids: Vec::new(),
+        }],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review::feed::ProjectionViewDto;
+
+    const REV3_JSON: &str = include_str!("../../../../fixtures/review/projection-rev3.json");
+
+    #[test]
+    fn auto_layout_hysteresis_prevents_boundary_oscillation() {
+        // Starting in Unified: stays Unified up to 659, enters Split at 660.
+        assert!(!resolve_diff_layout(DiffLayoutPref::Auto, 559.0, false));
+        assert!(!resolve_diff_layout(DiffLayoutPref::Auto, 600.0, false));
+        assert!(!resolve_diff_layout(DiffLayoutPref::Auto, 659.9, false));
+        assert!(resolve_diff_layout(DiffLayoutPref::Auto, 660.0, false));
+
+        // Starting in Split: stays Split down to 560, drops to Unified below 560.
+        assert!(resolve_diff_layout(DiffLayoutPref::Auto, 660.0, true));
+        assert!(resolve_diff_layout(DiffLayoutPref::Auto, 600.0, true));
+        assert!(resolve_diff_layout(DiffLayoutPref::Auto, 560.0, true));
+        assert!(!resolve_diff_layout(DiffLayoutPref::Auto, 559.9, true));
+
+        // Manual overrides ignore width.
+        assert!(!resolve_diff_layout(DiffLayoutPref::Unified, 1200.0, true));
+        assert!(resolve_diff_layout(DiffLayoutPref::Split, 320.0, false));
+    }
+
+    #[test]
+    fn viewport_width_always_preserves_360px_center_floor() {
+        for window_w in [920.0_f32, 1024.0, 1280.0, 1440.0, 1920.0] {
+            for nav_w in [60.0_f32, 160.0] {
+                let expanded =
+                    target_panel_width(ReviewMode::Expanded, 390.0, Some(2000.0), window_w, nav_w);
+                let center_w = window_w - nav_w - expanded;
+                assert!(
+                    center_w >= CENTER_MIN_WIDTH - 0.01,
+                    "expanded violated center floor at win={window_w}, nav={nav_w}: center={center_w}"
+                );
+
+                let docked = target_panel_width(ReviewMode::Docked, 620.0, None, window_w, nav_w);
+                let docked_center = window_w - nav_w - docked;
+                assert!(
+                    docked_center >= CENTER_MIN_WIDTH - 0.01,
+                    "docked violated center floor at win={window_w}, nav={nav_w}: center={docked_center}"
+                );
+            }
+        }
+        assert_eq!(
+            target_panel_width(ReviewMode::Collapsed, 390.0, None, 1280.0, 160.0),
+            COLLAPSED_WIDTH
+        );
+    }
+
+    #[test]
+    fn expanded_auto_collapses_nav_below_1400_respecting_manual_pref() {
+        assert!(should_collapse_nav(None, 1399.0, ReviewMode::Expanded));
+        assert!(!should_collapse_nav(None, 1400.0, ReviewMode::Expanded));
+        assert!(!should_collapse_nav(None, 1280.0, ReviewMode::Docked));
+        assert!(should_collapse_nav(None, 1019.0, ReviewMode::Docked));
+        // Manual override always wins.
+        assert!(!should_collapse_nav(
+            Some(false),
+            1280.0,
+            ReviewMode::Expanded
+        ));
+        assert!(should_collapse_nav(Some(true), 1600.0, ReviewMode::Docked));
+        // Narrow drawer threshold.
+        assert!(is_drawer_mode(899.0, ReviewMode::Docked));
+        assert!(!is_drawer_mode(900.0, ReviewMode::Docked));
+        assert!(!is_drawer_mode(800.0, ReviewMode::Collapsed));
+    }
+
+    #[test]
+    fn split_pairing_aligns_del_add_blocks_with_none_fillers() {
+        let lines = vec![
+            DiffLineDto {
+                kind: DiffLineKind::Ctx,
+                old_line: Some(1),
+                new_line: Some(1),
+                text: "ctx".into(),
+                spans: vec![],
+            },
+            DiffLineDto {
+                kind: DiffLineKind::Del,
+                old_line: Some(2),
+                new_line: None,
+                text: "old1".into(),
+                spans: vec![],
+            },
+            DiffLineDto {
+                kind: DiffLineKind::Add,
+                old_line: None,
+                new_line: Some(2),
+                text: "new1".into(),
+                spans: vec![],
+            },
+            DiffLineDto {
+                kind: DiffLineKind::Add,
+                old_line: None,
+                new_line: Some(3),
+                text: "new2".into(),
+                spans: vec![],
+            },
+            DiffLineDto {
+                kind: DiffLineKind::Add,
+                old_line: None,
+                new_line: Some(4),
+                text: "new3".into(),
+                spans: vec![],
+            },
+            DiffLineDto {
+                kind: DiffLineKind::Ctx,
+                old_line: Some(3),
+                new_line: Some(5),
+                text: "tail".into(),
+                spans: vec![],
+            },
+        ];
+
+        let paired = pair_hunk_lines(&lines);
+        assert_eq!(paired.len(), 5);
+        assert!(paired[0].0.is_some() && paired[0].1.is_some()); // ctx
+        assert_eq!(paired[1].0.as_ref().unwrap().text, "old1");
+        assert_eq!(paired[1].1.as_ref().unwrap().text, "new1");
+        assert!(paired[2].0.is_none()); // filler on left
+        assert_eq!(paired[2].1.as_ref().unwrap().text, "new2");
+        assert!(paired[3].0.is_none()); // filler on left
+        assert_eq!(paired[3].1.as_ref().unwrap().text, "new3");
+        assert_eq!(paired[4].0.as_ref().unwrap().text, "tail");
+        assert_eq!(paired[4].1.as_ref().unwrap().text, "tail");
+    }
+
+    #[test]
+    fn context_gap_steps_by_20_and_supports_expand_all() {
+        let gap = GapSpec {
+            key: FoldKey {
+                path: "src/bugsum.c".into(),
+                gap_idx: 1,
+            },
+            file_idx: 0,
+            start_line: 18,
+            end_line: 62,
+            total_hidden: 45,
+        };
+        assert_eq!(gap.next_fetch_range(0, false), Some((18, 37)));
+        assert_eq!(gap.next_fetch_range(20, false), Some((38, 57)));
+        assert_eq!(gap.next_fetch_range(40, false), Some((58, 62)));
+        assert_eq!(gap.next_fetch_range(45, false), None);
+        // Shift+click expands entire remaining range at once.
+        assert_eq!(gap.next_fetch_range(0, true), Some((18, 62)));
+        assert_eq!(gap.next_fetch_range(20, true), Some((38, 62)));
+    }
+
+    #[test]
+    fn virtualization_prefix_sums_slice_5000_line_diff_accurately() {
+        let files = vec![synthetic_large_file(5000)];
+        let expanded = HashMap::new();
+        let rows = build_unified_rows(&files, &expanded);
+        assert_eq!(rows.len(), 5001); // 1 hunk header + 5000 lines
+
+        let metrics = VirtualMetrics::build_unified(&files, &rows, 420.0, 7.2, "stress".into());
+        assert_eq!(metrics.prefix_sums.len(), rows.len() + 1);
+        assert!(metrics.total_height() > 5000.0 * CODE_LINE_HEIGHT - 1.0);
+
+        // A 600 px viewport midway down the 5,000-line file renders only ~35 rows + overscan.
+        let mid_y = metrics.total_height() * 0.5;
+        let vis = metrics.visible_range(mid_y, mid_y + 600.0, 2);
+        assert!(
+            vis.len() < 45,
+            "expected virtualized slice, got {}",
+            vis.len()
+        );
+        assert!(metrics.row_top(vis.start) <= mid_y);
+        assert!(metrics.row_top(vis.end) >= mid_y + 600.0);
+    }
+
+    #[test]
+    fn change_units_sort_source_tests_config_from_rev3_fixture() {
+        let view: ProjectionViewDto =
+            serde_json::from_str(REV3_JSON).expect("parse projection-rev3.json");
+        let units = build_change_units(&view.files);
+        assert_eq!(units.len(), 6); // 2 bugsum hunks + 1 binary + 1 too_large + 1 test + 1 Makefile
+
+        // Source units first, then Tests, then Config.
+        let categories: Vec<FileCategory> = units.iter().map(|u| u.category).collect();
+        let mut sorted = categories.clone();
+        sorted.sort();
+        assert_eq!(categories, sorted);
+        assert_eq!(units[0].symbol, "sum_array");
+        assert_eq!(units[0].basename, "bugsum.c");
+        assert_eq!(units[1].symbol, "guard_null");
+        assert_eq!(units[4].category, FileCategory::Tests);
+        assert_eq!(units[4].symbol, "test_golden_sum");
+        assert_eq!(units[5].category, FileCategory::Config);
+        assert_eq!(units[5].basename, "Makefile");
+
+        // Ribbon marks map every unit into [0.0, 1.0].
+        let expanded = HashMap::new();
+        let rows = build_unified_rows(&view.files, &expanded);
+        let metrics = VirtualMetrics::build_unified(&view.files, &rows, 360.0, 7.2, "rev3".into());
+        let marks = build_ribbon_marks(&units, &metrics);
+        assert_eq!(marks.len(), units.len());
+        assert!(marks.iter().all(|m| (0.0..=1.0).contains(&m.y_frac)));
+    }
+}

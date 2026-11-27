@@ -9,7 +9,15 @@
 #![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const REVIEW_URL: &str = "http://127.0.0.1:7410/api/review";
+const REVIEW_CONTEXT_URL: &str = "http://127.0.0.1:7410/api/review/context";
+const SURFACE_BASE_URL: &str = "http://127.0.0.1:7410";
+const POLL_FALLBACK_MS: u64 = 2000;
+const POLL_WAKE_MS: u64 = 150;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -326,6 +334,35 @@ pub struct StaleApproveErrorDto {
     pub changed_files: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReviewQuery {
+    pub scope: DiffScope,
+    pub rev: Option<u32>,
+    pub base: Option<u32>,
+}
+
+impl ReviewQuery {
+    pub fn build_url(&self, etag: Option<&str>) -> String {
+        let scope_str = match self.scope {
+            DiffScope::Cumulative => "cumulative",
+            DiffScope::Delta => "delta",
+            DiffScope::SinceRev => "since_rev",
+        };
+        let mut url = format!("{REVIEW_URL}?scope={scope_str}");
+        if let Some(rev) = self.rev {
+            url.push_str(&format!("&rev={rev}"));
+        }
+        if let Some(base) = self.base {
+            url.push_str(&format!("&base={base}"));
+        }
+        if let Some(tag) = etag.filter(|s| !s.is_empty()) {
+            url.push_str("&etag=");
+            url.push_str(&percent_encode(tag));
+        }
+        url
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ReviewFeedState {
     pub projection: Option<ProjectionViewDto>,
@@ -333,6 +370,11 @@ pub struct ReviewFeedState {
     pub last_error: Option<String>,
     pub fetched_at: Instant,
     pub etag_seen: String,
+    pub query: ReviewQuery,
+    pub query_dirty: bool,
+    pub ir_raw_patch: Option<String>,
+    pub ir_raw_patch_loading: bool,
+    pub ir_raw_patch_error: Option<String>,
 }
 
 impl Default for ReviewFeedState {
@@ -343,8 +385,213 @@ impl Default for ReviewFeedState {
             last_error: Some("not polled yet".into()),
             fetched_at: Instant::now(),
             etag_seen: String::new(),
+            query: ReviewQuery::default(),
+            query_dirty: false,
+            ir_raw_patch: None,
+            ir_raw_patch_loading: false,
+            ir_raw_patch_error: None,
         }
     }
+}
+
+/// Optional fixture preload via `PETARD_UI_REVIEW_FIXTURE` (`cumulative` | `delta` | path) for
+/// deterministic offline UI testing. Returns `None` in normal live mode.
+fn fixture_override_from_env() -> Option<ProjectionViewDto> {
+    let val = std::env::var("PETARD_UI_REVIEW_FIXTURE").ok()?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "cumulative" | "rev3" => serde_json::from_str(include_str!(
+            "../../../../fixtures/review/projection-rev3.json"
+        ))
+        .ok(),
+        "delta" | "rev3-delta" => serde_json::from_str(include_str!(
+            "../../../../fixtures/review/projection-rev3-delta.json"
+        ))
+        .ok(),
+        _ => std::fs::read_to_string(trimmed)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok()),
+    }
+}
+
+/// Background poller driven by WS `review_dirty` invalidation plus a 2 s ETag fallback poll.
+pub fn spawn_review_poller(slot: Arc<Mutex<ReviewFeedState>>, dirty: Arc<AtomicBool>) {
+    if let Some(fixture) = fixture_override_from_env() {
+        if let Ok(mut g) = slot.lock() {
+            g.etag_seen = fixture.etag.clone();
+            g.projection = Some(fixture);
+            g.reachable = true;
+            g.last_error = None;
+            g.fetched_at = Instant::now();
+        }
+        return;
+    }
+
+    std::thread::Builder::new()
+        .name("petard-review-poll".into())
+        .spawn(move || {
+            let mut last_poll = Instant::now()
+                .checked_sub(Duration::from_millis(POLL_FALLBACK_MS))
+                .unwrap_or_else(Instant::now);
+            loop {
+                let ws_dirty = dirty.swap(false, Ordering::AcqRel);
+                let (query, query_dirty, etag_seen) = slot
+                    .lock()
+                    .map(|mut g| {
+                        let qd = g.query_dirty;
+                        g.query_dirty = false;
+                        (g.query, qd, g.etag_seen.clone())
+                    })
+                    .unwrap_or_default();
+
+                let due = ws_dirty
+                    || query_dirty
+                    || last_poll.elapsed() >= Duration::from_millis(POLL_FALLBACK_MS);
+
+                if due {
+                    last_poll = Instant::now();
+                    // Omit ETag when query parameters changed so we never accept a stale 304.
+                    let send_etag = (!query_dirty && !ws_dirty).then_some(etag_seen.as_str());
+                    let url = query.build_url(send_etag);
+                    match fetch_review_url(&url) {
+                        FetchOutcome::Updated(view) => {
+                            if let Ok(mut g) = slot.lock() {
+                                g.etag_seen = view.etag.clone();
+                                g.projection = Some(*view);
+                                g.reachable = true;
+                                g.last_error = None;
+                                g.fetched_at = Instant::now();
+                            }
+                        }
+                        FetchOutcome::NotModified => {
+                            if let Ok(mut g) = slot.lock() {
+                                g.reachable = true;
+                                g.last_error = None;
+                                g.fetched_at = Instant::now();
+                            }
+                        }
+                        FetchOutcome::Error(err) => {
+                            if let Ok(mut g) = slot.lock() {
+                                g.reachable = false;
+                                g.last_error = Some(err);
+                                g.fetched_at = Instant::now();
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(POLL_WAKE_MS));
+            }
+        })
+        .ok();
+}
+
+enum FetchOutcome {
+    Updated(Box<ProjectionViewDto>),
+    NotModified,
+    Error(String),
+}
+
+fn fetch_review_url(url: &str) -> FetchOutcome {
+    match ureq::get(url).timeout(Duration::from_millis(1200)).call() {
+        Ok(resp) => {
+            if resp.status() == 304 {
+                return FetchOutcome::NotModified;
+            }
+            match resp.into_json::<ProjectionViewDto>() {
+                Ok(view) => FetchOutcome::Updated(Box::new(view)),
+                Err(e) => FetchOutcome::Error(format!("bad review json: {e}")),
+            }
+        }
+        Err(ureq::Error::Status(304, _)) => FetchOutcome::NotModified,
+        Err(ureq::Error::Status(code, _)) => FetchOutcome::Error(format!("HTTP {code}")),
+        Err(e) => FetchOutcome::Error(format!("{e}")),
+    }
+}
+
+/// Fetches folded context lines on demand from `GET /api/review/context`.
+pub fn fetch_context_lines_async(
+    path: String,
+    start: u32,
+    end: u32,
+    rev: u32,
+    on_done: impl FnOnce(Result<Vec<DiffLineDto>, String>) + Send + 'static,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-ctx".into())
+        .spawn(move || {
+            let url = format!(
+                "{REVIEW_CONTEXT_URL}?path={}&start={start}&end={end}&rev={rev}",
+                percent_encode(&path)
+            );
+            let res = match ureq::get(&url).timeout(Duration::from_millis(1200)).call() {
+                Ok(resp) => resp
+                    .into_json::<ContextLinesResponseDto>()
+                    .map(|r| r.lines)
+                    .map_err(|e| format!("bad context json: {e}")),
+                Err(ureq::Error::Status(code, _)) => Err(format!("context HTTP {code}")),
+                Err(_) => Err("context unavailable (offline)".into()),
+            };
+            on_done(res);
+        })
+        .ok();
+}
+
+/// Fetches raw `/review/DIFF.ir.patch` text on demand when the user opens the IR patch disclosure.
+pub fn fetch_raw_ir_patch_async(href: String, slot: Arc<Mutex<ReviewFeedState>>) {
+    if let Ok(mut g) = slot.lock() {
+        if g.ir_raw_patch_loading {
+            return;
+        }
+        g.ir_raw_patch_loading = true;
+        g.ir_raw_patch_error = None;
+    }
+    std::thread::Builder::new()
+        .name("petard-review-ir-patch".into())
+        .spawn(move || {
+            let url = if href.starts_with("http://") || href.starts_with("https://") {
+                href
+            } else if href.starts_with('/') {
+                format!("{SURFACE_BASE_URL}{href}")
+            } else {
+                format!("{SURFACE_BASE_URL}/{href}")
+            };
+            let res = match ureq::get(&url).timeout(Duration::from_millis(1200)).call() {
+                Ok(resp) => resp
+                    .into_string()
+                    .map_err(|e| format!("read patch failed: {e}")),
+                Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
+                Err(_) => Err("raw IR patch unavailable (offline)".into()),
+            };
+            if let Ok(mut g) = slot.lock() {
+                g.ir_raw_patch_loading = false;
+                match res {
+                    Ok(text) => {
+                        g.ir_raw_patch = Some(text);
+                        g.ir_raw_patch_error = None;
+                    }
+                    Err(err) => {
+                        g.ir_raw_patch_error = Some(err);
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+pub fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Deterministic 12-char lowercase hex content hash over `path` + every hunk line's kind and
@@ -527,5 +774,19 @@ mod tests {
             cumul_bugsum.hunks.iter().any(|h| &h.id == shared_id),
             "delta hunk id {shared_id} must match cumulative hunk id for checkmark stability"
         );
+    }
+
+    #[test]
+    fn review_query_url_encodes_scope_rev_and_etag() {
+        let q = ReviewQuery {
+            scope: DiffScope::Delta,
+            rev: Some(3),
+            base: Some(2),
+        };
+        let url = q.build_url(Some("3:proposed:a94f1c2e7b08"));
+        assert!(url.contains("scope=delta"));
+        assert!(url.contains("&rev=3"));
+        assert!(url.contains("&base=2"));
+        assert!(url.contains("&etag=3%3Aproposed%3Aa94f1c2e7b08"));
     }
 }
