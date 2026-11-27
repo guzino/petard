@@ -775,7 +775,7 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
     .await?
 }
 
-fn sync_board_target(app: &AppState) {
+pub(crate) fn sync_board_target(app: &AppState) {
     match app.session.active_pid() {
         Some(pid) => {
             let program = app
@@ -835,6 +835,51 @@ mod tests {
         assert!(
             !props.contains_key("status"),
             "the agent cannot set review status"
+        );
+    }
+
+    #[test]
+    fn run_control_is_not_an_mcp_tool() {
+        let schemas = tool_schemas();
+        let names: Vec<&str> = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for forbidden in [
+            "pause",
+            "resume",
+            "gate",
+            "interrupt",
+            "run_control",
+            "step_mode",
+        ] {
+            assert!(
+                !names.iter().any(|n| n.contains(forbidden)),
+                "{forbidden} must stay human-only HTTP, found in {names:?}"
+            );
+        }
+    }
+
+    /// `tools/list` must stay byte-identical: run control adds no agent-visible surface.
+    /// Regenerate deliberately with `PETARD_BLESS=1 cargo test -p petard-control`.
+    #[test]
+    fn tools_list_matches_snapshot() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/mcp-tools-list.json");
+        let current =
+            serde_json::to_string_pretty(&json!({ "tools": tool_schemas() })).unwrap() + "\n";
+        if std::env::var_os("PETARD_BLESS").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &current).unwrap();
+        }
+        let expected = std::fs::read_to_string(&path)
+            .expect("tools/list snapshot fixture")
+            .replace("\r\n", "\n");
+        assert!(
+            current == expected,
+            "tools/list changed; MCP tools are agent-visible, so update the snapshot only on purpose"
         );
     }
 

@@ -5,6 +5,7 @@
 //! constraints, snapshots, host proxy, review artifacts, and the live op feed.
 
 use crate::events::EventBus;
+use crate::host_routes::{HostRoutes, TOKEN_HEADER};
 use crate::ir::ConstraintSource;
 use crate::mcp::AppState;
 use crate::review::{self, DiffScope, ReviewError, ViewQuery};
@@ -36,16 +37,28 @@ pub async fn serve_surface(
     bus: Arc<EventBus>,
     review: PathBuf,
     state: Arc<Mutex<AppState>>,
+    host: Arc<HostRoutes>,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind).await.context("bind surface HTTP")?;
-    tracing::info!(%bind, "petard live surface listening (HTTP + WS)");
+    tracing::info!(%bind, host_guard = host.guard_label(), "petard live surface listening (HTTP + WS)");
+    serve_listener(listener, bus, review, state, host).await
+}
+
+async fn serve_listener(
+    listener: TcpListener,
+    bus: Arc<EventBus>,
+    review: PathBuf,
+    state: Arc<Mutex<AppState>>,
+    host: Arc<HostRoutes>,
+) -> Result<()> {
     loop {
         let (stream, peer) = listener.accept().await?;
         let bus = Arc::clone(&bus);
         let review = review.clone();
         let state = Arc::clone(&state);
+        let host = Arc::clone(&host);
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(stream, bus, review, state).await {
+            if let Err(e) = handle_conn(stream, bus, review, state, host).await {
                 tracing::debug!(%peer, "surface client ended: {e:#}");
             }
         });
@@ -87,6 +100,7 @@ async fn handle_conn(
     bus: Arc<EventBus>,
     review: PathBuf,
     state: Arc<Mutex<AppState>>,
+    host: Arc<HostRoutes>,
 ) -> Result<()> {
     // Full request (headers + body) so POST /api/project is not truncated mid-body.
     let raw = read_http_message(&mut stream, 4 * 1024 * 1024).await?;
@@ -107,8 +121,23 @@ async fn handle_conn(
     }
 
     if path == "/health" {
-        write_http(&mut stream, 200, "application/json", b"{\"ok\":true}").await?;
+        let body = json!({ "ok": true, "host_guard": host.guard_label() }).to_string();
+        write_http(&mut stream, 200, "application/json", body.as_bytes()).await?;
         return Ok(());
+    }
+    if HostRoutes::is_host_route(method_of(&req), path) {
+        let token = header_value(&req, TOKEN_HEADER);
+        let reply = host
+            .handle(path, token.as_deref(), &body_of(&raw), &bus, &state)
+            .await;
+        let body = reply.body.map(|b| b.to_string()).unwrap_or_default();
+        return write_http(
+            &mut stream,
+            reply.status,
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await;
     }
     if let Some(rest) = path.strip_prefix("/api/host") {
         let sub = if rest.is_empty() { "/status" } else { rest };
@@ -1065,8 +1094,10 @@ async fn write_http(
 ) -> Result<()> {
     let reason = match status {
         200 => "OK",
+        204 => "No Content",
         304 => "Not Modified",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         409 => "Conflict",
         500 => "Internal Server Error",
@@ -1261,6 +1292,148 @@ mod tests {
             Some("\"1:proposed:abc\"")
         );
         assert_eq!(header_value(req, "etag"), None);
+    }
+
+    async fn http(
+        addr: &str,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: &[u8],
+    ) -> (u16, Value) {
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let auth = token
+            .map(|t| format!("X-Petard-Host-Token: {t}\r\n"))
+            .unwrap_or_default();
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        sock.write_all(head.as_bytes()).await.unwrap();
+        sock.write_all(body).await.unwrap();
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let value = serde_json::from_slice(&body_of(&raw)).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runaway_continue_keeps_surface_live_and_is_interrupted_over_http() {
+        use std::time::Instant;
+        let base = scratch("surface-runaway");
+        let state = Arc::new(Mutex::new(AppState::new(
+            base.join("workspace"),
+            base.join("review"),
+        )));
+        let (bus, gate) = {
+            let app = state.lock().await;
+            (Arc::new(app.events.clone()), app.session.interrupt_gate())
+        };
+        let host = Arc::new(HostRoutes::new(Arc::clone(&gate), Some("tok".into())));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(serve_listener(
+            listener,
+            Arc::clone(&bus),
+            base.join("review"),
+            Arc::clone(&state),
+            host,
+        ));
+
+        // Same shape as MCP `continue`: the AppState lock is held across waitpid.
+        // The owner thread is the tracer and must outlive the reset (EXITKILL).
+        let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel::<()>();
+        let owner_state = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let mut app = owner_state.blocking_lock();
+            let args = ["-c".to_string(), "while :; do :; done".to_string()];
+            let pid = app
+                .session
+                .launch("/bin/sh", &args, &std::collections::HashMap::new())
+                .unwrap()["pid"]
+                .as_i64()
+                .unwrap() as i32;
+            pid_tx.send(pid).unwrap();
+            let out = app.session.cont().map_err(|e| e.to_string());
+            drop(app);
+            let _ = done_tx.send(out);
+            let _ = finish_rx.recv_timeout(Duration::from_secs(10));
+        });
+        let pid = pid_rx.await.unwrap();
+        let t = Instant::now();
+        while gate.running_pid() != Some(pid) {
+            assert!(t.elapsed() < Duration::from_secs(2), "cont never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        for path in ["/health", "/events/recent"] {
+            let t = Instant::now();
+            let (status, body) = http(&addr, "GET", path, None, b"").await;
+            let took = t.elapsed();
+            eprintln!("{path} during runaway continue: {took:?}");
+            assert_eq!(status, 200, "{path}");
+            assert!(took < Duration::from_millis(100), "{path} took {took:?}");
+            if path == "/health" {
+                assert_eq!(body["host_guard"], "on");
+            }
+        }
+
+        let pause = br#"{"reason":"pause"}"#;
+        let (status, body) = http(&addr, "POST", "/api/debug/interrupt", None, pause).await;
+        assert_eq!((status, body), (401, json!({ "error": "host_token" })));
+        let (status, _) = http(&addr, "POST", "/api/debug/interrupt", Some("nope"), pause).await;
+        assert_eq!(status, 401);
+
+        let t0 = Instant::now();
+        let (status, body) = http(&addr, "POST", "/api/debug/interrupt", Some("tok"), pause).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, json!({ "ok": true, "pid": pid, "was_running": true }));
+        let stopped = tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("continue returned")
+            .unwrap()
+            .expect("continue ok");
+        let latency = t0.elapsed();
+        eprintln!("HTTP interrupt to continue returning: {latency:?}");
+        assert!(latency < Duration::from_millis(300), "took {latency:?}");
+        assert_eq!(stopped["stop_reason"]["kind"], "interrupted");
+
+        let (status, body) = http(
+            &addr,
+            "POST",
+            "/api/debug/reset",
+            Some("tok"),
+            br#"{"reason":"stop"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body, json!({ "ok": true, "killed": [pid] }));
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "target killed and reaped"
+        );
+
+        let (_, recent) = http(&addr, "GET", "/events/recent", None, b"").await;
+        let events = recent["events"].as_array().unwrap();
+        assert!(events.iter().any(|e| e["type"] == "target_interrupted"
+            && e["pid"] == pid
+            && e["reason"] == "pause"));
+        let last_roster = events
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "targets_changed")
+            .expect("targets_changed after reset");
+        assert_eq!(last_roster["targets"], json!([]));
+        let _ = finish_tx.send(());
     }
 
     async fn call(

@@ -7,6 +7,7 @@ mod debug;
 mod diff_engine;
 mod eval;
 mod events;
+mod host_routes;
 mod ir;
 mod mcp;
 mod project;
@@ -97,6 +98,9 @@ async fn main() -> Result<()> {
     let mut app = AppState::new(cli.workspace.clone(), cli.review.clone());
     app.session.ir.set_sandbox_backend(&backend);
     let bus = Arc::new(app.events.clone());
+    let host_routes = Arc::new(host_routes::HostRoutes::from_env(
+        app.session.interrupt_gate(),
+    ));
     let state = Arc::new(Mutex::new(app));
     tracing::info!(
         workspace = %cli.workspace.display(),
@@ -112,7 +116,14 @@ async fn main() -> Result<()> {
     let surface_state = Arc::clone(&state);
     tokio::spawn(async move {
         if let Err(e) =
-            surface::serve_surface(&surface_bind, surface_bus, surface_review, surface_state).await
+            surface::serve_surface(
+                &surface_bind,
+                surface_bus,
+                surface_review,
+                surface_state,
+                host_routes,
+            )
+            .await
         {
             tracing::error!("surface server stopped: {e:#}");
         }
