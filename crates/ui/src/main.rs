@@ -83,8 +83,12 @@ const NAV_WIDTH_COLLAPSED: f32 = 64.0;
 const NAV_AUTO_COLLAPSE_WIDTH: f32 = 1020.0;
 
 const NAV_RAIL_BG: Color32 = Color32::from_rgb(0x0E, 0x11, 0x17);
-const NAV_ITEM_SELECTED_FILL: Color32 = Color32::from_rgb(0x18, 0x15, 0x2E);
-const NAV_ITEM_SELECTED_BORDER: Color32 = Color32::from_rgb(0x6D, 0x52, 0xC8);
+// Left-to-right gradient stops sampled from `media/menu-design.png` (selected IR Graph pill):
+// brighter purple-violet on the left fading smoothly to dimmer dark slate-indigo on the right.
+const NAV_ITEM_SELECTED_FILL_LEFT: Color32 = Color32::from_rgb(0x23, 0x1E, 0x4A);
+const NAV_ITEM_SELECTED_FILL_RIGHT: Color32 = Color32::from_rgb(0x17, 0x16, 0x30);
+const NAV_ITEM_SELECTED_BORDER_LEFT: Color32 = Color32::from_rgb(0x5A, 0x44, 0x9C);
+const NAV_ITEM_SELECTED_BORDER_RIGHT: Color32 = Color32::from_rgb(0x24, 0x23, 0x40);
 const NAV_ITEM_SELECTED_ICON: Color32 = Color32::from_rgb(0x8E, 0x6B, 0xFF);
 const NAV_ITEM_SELECTED_TEXT: Color32 = Color32::from_rgb(0xF2, 0xF5, 0xFA);
 const NAV_ITEM_HOVER_FILL: Color32 = Color32::from_rgb(0x14, 0x18, 0x22);
@@ -257,12 +261,27 @@ impl eframe::App for PetardApp {
         let ir_feed = self.ir_snapshot();
         let t = &self.tokens;
 
+        let collapsed = review::should_collapse_nav(
+            self.nav_collapsed,
+            ctx.screen_rect().width(),
+            self.review_view.mode,
+        );
+        handle_sidebar_shortcut(ctx, collapsed, &mut self.nav_collapsed);
+
         egui::TopBottomPanel::top("top_bar")
             .exact_height(52.0)
             .frame(Frame::NONE.fill(t.bg_deep).inner_margin(egui::Margin::symmetric(14, 8)))
             .show(ctx, |ui| {
                 let logo_tex = self.logo.texture(ctx);
-                draw_title_bar(ui, t, &snap, logo_tex, &mut self.settings_notice_until);
+                draw_title_bar(
+                    ui,
+                    t,
+                    &snap,
+                    logo_tex,
+                    collapsed,
+                    &mut self.nav_collapsed,
+                    &mut self.settings_notice_until,
+                );
             });
 
         let shortcut_effect = transport::handle_shortcuts(
@@ -312,7 +331,7 @@ impl eframe::App for PetardApp {
                     .inner_margin(egui::Margin::symmetric(10, 12)),
             )
             .show(ctx, |ui| {
-                draw_nav(ui, t, &mut self.nav, collapsed, &mut self.nav_collapsed);
+                draw_nav(ui, t, &mut self.nav, collapsed);
             });
         // Quiet 1 px right border separating the rail from the page canvas.
         let nav_rect = nav_resp.response.rect;
@@ -436,16 +455,39 @@ fn start_nav_from_env() -> NavId {
     }
 }
 
+fn handle_sidebar_shortcut(
+    ctx: &egui::Context,
+    collapsed: bool,
+    nav_collapsed: &mut Option<bool>,
+) -> bool {
+    if ctx.wants_keyboard_input() {
+        return false;
+    }
+    let toggled = ctx.input_mut(|i| {
+        i.modifiers.command
+            && !i.modifiers.alt
+            && !i.modifiers.shift
+            && i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)
+    });
+    if toggled {
+        *nav_collapsed = Some(!collapsed);
+    }
+    toggled
+}
+
 fn draw_title_bar(
     ui: &mut Ui,
     t: &Tokens,
     snap: &StatusSnapshot,
     logo: &TextureHandle,
+    collapsed: bool,
+    nav_collapsed: &mut Option<bool>,
     settings_notice_until: &mut Option<Instant>,
 ) {
     let bar_rect = ui.max_rect();
     // Exclude window controls (3 x 46) + Settings gear button + spacing from titlebar drag rect.
     const CTRL_W: f32 = 46.0 * 3.0 + 44.0;
+    let mut drag_left = bar_rect.left();
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -455,7 +497,13 @@ fn draw_title_bar(
                 .maintain_aspect_ratio(true),
         );
 
-        ui.add_space(12.0);
+        let toggle_resp = titlebar_sidebar_toggle_btn(ui, t, !collapsed);
+        drag_left = toggle_resp.rect.right() + 4.0;
+        if toggle_resp.clicked() {
+            *nav_collapsed = Some(!collapsed);
+        }
+
+        ui.add_space(6.0);
 
         let session = snap
             .host
@@ -535,9 +583,9 @@ fn draw_title_bar(
         });
     });
 
-    // Drag / double-click maximize on the header, excluding the control cluster.
+    // Drag / double-click maximize on the header, excluding interactive left/right controls.
     let drag_rect = egui::Rect::from_min_max(
-        bar_rect.left_top(),
+        egui::pos2(drag_left, bar_rect.top()),
         egui::pos2(bar_rect.right() - CTRL_W, bar_rect.bottom()),
     );
     let drag = ui.interact(
@@ -658,6 +706,32 @@ fn window_btn(ui: &mut Ui, kind: WinBtn, t: &Tokens) -> egui::Response {
     })
 }
 
+fn titlebar_sidebar_toggle_btn(ui: &mut Ui, t: &Tokens, expanded: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let hovered = response.hovered();
+    if ui.is_rect_visible(rect) {
+        if hovered {
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(7),
+                NAV_ITEM_HOVER_FILL,
+                Stroke::new(1.0_f32, NAV_ITEM_HOVER_BORDER),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let color = if hovered { t.ink } else { NAV_ITEM_IDLE_INK };
+        icons::paint_sidebar_toggle(ui.painter(), rect.center(), expanded, color);
+    }
+    let tip = if expanded {
+        "Collapse sidebar (Ctrl+B)"
+    } else {
+        "Expand sidebar (Ctrl+B)"
+    };
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+}
+
 fn titlebar_settings_btn(ui: &mut Ui, t: &Tokens, active: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
     let hovered = response.hovered();
@@ -678,13 +752,7 @@ fn titlebar_settings_btn(ui: &mut Ui, t: &Tokens, active: bool) -> egui::Respons
         .on_hover_text("Settings (stub)")
 }
 
-fn draw_nav(
-    ui: &mut Ui,
-    t: &Tokens,
-    nav: &mut NavId,
-    collapsed: bool,
-    nav_collapsed: &mut Option<bool>,
-) {
+fn draw_nav(ui: &mut Ui, t: &Tokens, nav: &mut NavId, collapsed: bool) {
     let item_w = ui.available_width();
     let item_h = 48.0_f32;
 
@@ -696,27 +764,26 @@ fn draw_nav(
                 ui.allocate_exact_size(Vec2::new(item_w, item_h), Sense::click());
             let hovered = response.hovered();
             if ui.is_rect_visible(rect) {
-                let fill = if selected {
-                    NAV_ITEM_SELECTED_FILL
+                if selected {
+                    paint_gradient_rounded_pill(
+                        ui.painter(),
+                        rect,
+                        10.0,
+                        1.15,
+                        NAV_ITEM_SELECTED_FILL_LEFT,
+                        NAV_ITEM_SELECTED_FILL_RIGHT,
+                        NAV_ITEM_SELECTED_BORDER_LEFT,
+                        NAV_ITEM_SELECTED_BORDER_RIGHT,
+                    );
                 } else if hovered {
-                    NAV_ITEM_HOVER_FILL
-                } else {
-                    Color32::TRANSPARENT
-                };
-                let stroke = if selected {
-                    Stroke::new(1.0_f32, NAV_ITEM_SELECTED_BORDER)
-                } else if hovered {
-                    Stroke::new(1.0_f32, NAV_ITEM_HOVER_BORDER)
-                } else {
-                    Stroke::NONE
-                };
-                ui.painter().rect(
-                    rect,
-                    CornerRadius::same(10),
-                    fill,
-                    stroke,
-                    egui::StrokeKind::Inside,
-                );
+                    ui.painter().rect(
+                        rect,
+                        CornerRadius::same(10),
+                        NAV_ITEM_HOVER_FILL,
+                        Stroke::new(1.0_f32, NAV_ITEM_HOVER_BORDER),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 let icon_color = if selected {
                     NAV_ITEM_SELECTED_ICON
                 } else if hovered {
@@ -753,57 +820,173 @@ fn draw_nav(
                 response.on_hover_text(label);
             }
         }
-
-        let toggle_icon = if collapsed {
-            icons::CHEVRON_RIGHT
-        } else {
-            icons::CHEVRON_LEFT
-        };
-        let toggle_tip = if collapsed {
-            "Expand navigation"
-        } else {
-            "Collapse navigation"
-        };
-
-        if collapsed {
-            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                ui.add_space(4.0);
-                if nav_icon_button(ui, t, toggle_icon, toggle_tip).clicked() {
-                    *nav_collapsed = Some(!collapsed);
-                }
-            });
-        } else {
-            ui.with_layout(Layout::bottom_up(Align::Max), |ui| {
-                ui.add_space(4.0);
-                if nav_icon_button(ui, t, toggle_icon, toggle_tip).clicked() {
-                    *nav_collapsed = Some(!collapsed);
-                }
-            });
-        }
     });
 }
 
-fn nav_icon_button(ui: &mut Ui, t: &Tokens, icon: &str, tip: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-    let hovered = response.hovered();
-    if ui.is_rect_visible(rect) {
-        let fill = if hovered {
-            t.bg_elevated
-        } else {
-            Color32::TRANSPARENT
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            icon,
-            egui::FontId::proportional(18.0),
-            if hovered { t.ink } else { t.muted },
-        );
+fn lerp_rgb(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |u: u8, v: u8| -> u8 { (u as f32 + (v as f32 - u as f32) * t).round() as u8 };
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+fn rounded_rect_ring(rect: egui::Rect, radius: f32, corner_steps: usize) -> Vec<egui::Pos2> {
+    let r = radius.clamp(0.0, (rect.width().min(rect.height())) * 0.5);
+    let mut pts = Vec::with_capacity(corner_steps * 4);
+    let corners = [
+        (
+            egui::pos2(rect.right() - r, rect.top() + r),
+            -std::f32::consts::FRAC_PI_2,
+            0.0_f32,
+        ),
+        (
+            egui::pos2(rect.right() - r, rect.bottom() - r),
+            0.0_f32,
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (
+            egui::pos2(rect.left() + r, rect.bottom() - r),
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+        (
+            egui::pos2(rect.left() + r, rect.top() + r),
+            std::f32::consts::PI,
+            std::f32::consts::PI + std::f32::consts::FRAC_PI_2,
+        ),
+    ];
+    for (center, start_a, end_a) in corners {
+        for i in 0..corner_steps {
+            let frac = i as f32 / (corner_steps - 1).max(1) as f32;
+            let a = start_a + (end_a - start_a) * frac;
+            pts.push(egui::pos2(center.x + r * a.cos(), center.y + r * a.sin()));
+        }
     }
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip)
+    pts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gradient_rounded_pill_mesh(
+    rect: egui::Rect,
+    radius: f32,
+    stroke_w: f32,
+    fill_left: Color32,
+    fill_right: Color32,
+    border_left: Color32,
+    border_right: Color32,
+) -> egui::epaint::Mesh {
+    use egui::epaint::{Mesh, Vertex, WHITE_UV};
+
+    const CORNER_STEPS: usize = 12;
+    const AA_FRINGE: f32 = 0.75;
+
+    let mut mesh = Mesh::default();
+    let w = rect.width().max(1.0);
+    let t_of = |x: f32| ((x - rect.left()) / w).clamp(0.0, 1.0);
+    let add_v = |mesh: &mut Mesh, pos: egui::Pos2, color: Color32| -> u32 {
+        let idx = mesh.vertices.len() as u32;
+        mesh.vertices.push(Vertex {
+            pos,
+            uv: WHITE_UV,
+            color,
+        });
+        idx
+    };
+
+    let outer_pts = rounded_rect_ring(rect, radius, CORNER_STEPS);
+    let inner_rect = rect.shrink(stroke_w);
+    let inner_r = (radius - stroke_w).max(0.0);
+    let inner_pts = rounded_rect_ring(inner_rect, inner_r, CORNER_STEPS);
+    let aa_outer_pts = rounded_rect_ring(rect.expand(AA_FRINGE), radius + AA_FRINGE, CORNER_STEPS);
+    let aa_inner_pts = rounded_rect_ring(
+        inner_rect.shrink(AA_FRINGE * 0.7),
+        (inner_r - AA_FRINGE * 0.7).max(0.0),
+        CORNER_STEPS,
+    );
+    let n = outer_pts.len();
+
+    // 1. Interior fill (exact horizontal linear gradient via center triangle fan).
+    let center = rect.center();
+    let c_idx = add_v(&mut mesh, center, lerp_rgb(fill_left, fill_right, t_of(center.x)));
+    let fill_ring_base = mesh.vertices.len() as u32;
+    for &p in &inner_pts {
+        add_v(&mut mesh, p, lerp_rgb(fill_left, fill_right, t_of(p.x)));
+    }
+    for i in 0..n {
+        let next = (i + 1) % n;
+        mesh.indices.extend_from_slice(&[
+            c_idx,
+            fill_ring_base + i as u32,
+            fill_ring_base + next as u32,
+        ]);
+    }
+
+    // Helper to append a closed quad strip between two rings of length `n`.
+    let push_strip = |mesh: &mut Mesh, base_a: u32, base_b: u32| {
+        for i in 0..n {
+            let next = (i + 1) % n;
+            let a0 = base_a + i as u32;
+            let a1 = base_a + next as u32;
+            let b0 = base_b + i as u32;
+            let b1 = base_b + next as u32;
+            mesh.indices.extend_from_slice(&[a0, b0, b1, a0, b1, a1]);
+        }
+    };
+
+    // 2. Crisp rounded border ring with left-to-right horizontal gradient.
+    let border_outer_base = mesh.vertices.len() as u32;
+    for &p in &outer_pts {
+        add_v(&mut mesh, p, lerp_rgb(border_left, border_right, t_of(p.x)));
+    }
+    let border_inner_base = mesh.vertices.len() as u32;
+    for &p in &inner_pts {
+        add_v(&mut mesh, p, lerp_rgb(border_left, border_right, t_of(p.x)));
+    }
+    push_strip(&mut mesh, border_outer_base, border_inner_base);
+
+    // 3. Outer & inner anti-aliasing feather strips for smooth rounded corners.
+    let aa_outer_base = mesh.vertices.len() as u32;
+    for &p in &aa_outer_pts {
+        let c = lerp_rgb(border_left, border_right, t_of(p.x));
+        add_v(&mut mesh, p, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 0));
+    }
+    push_strip(&mut mesh, aa_outer_base, border_outer_base);
+
+    let aa_inner_base = mesh.vertices.len() as u32;
+    for &p in &aa_inner_pts {
+        let c = lerp_rgb(border_left, border_right, t_of(p.x));
+        add_v(&mut mesh, p, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 0));
+    }
+    push_strip(&mut mesh, border_inner_base, aa_inner_base);
+
+    mesh
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_gradient_rounded_pill(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: f32,
+    stroke_w: f32,
+    fill_left: Color32,
+    fill_right: Color32,
+    border_left: Color32,
+    border_right: Color32,
+) {
+    let mesh = build_gradient_rounded_pill_mesh(
+        rect,
+        radius,
+        stroke_w,
+        fill_left,
+        fill_right,
+        border_left,
+        border_right,
+    );
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn draw_nav_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
@@ -1620,7 +1803,6 @@ mod tests {
 
         for (collapsed, w) in [(false, NAV_WIDTH_EXPANDED), (true, NAV_WIDTH_COLLAPSED)] {
             let mut nav = NavId::IrGraph;
-            let mut pref = Some(collapsed);
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1638,11 +1820,104 @@ mod tests {
                             .inner_margin(egui::Margin::symmetric(10, 12)),
                     )
                     .show(ctx, |ui| {
-                        draw_nav(ui, &t, &mut nav, collapsed, &mut pref);
+                        draw_nav(ui, &t, &mut nav, collapsed);
                     });
             });
             assert!(!out.shapes.is_empty());
         }
+    }
+
+    #[test]
+    fn ctrl_b_toggles_sidebar_and_is_suppressed_while_typing() {
+        let ctx = egui::Context::default();
+        let mut pref: Option<bool> = None;
+
+        let ctrl_b_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1280.0, 800.0),
+            )),
+            modifiers: egui::Modifiers::COMMAND,
+            events: vec![egui::Event::Key {
+                key: egui::Key::B,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+
+        // Outside any text input: Ctrl+B collapses the expanded sidebar.
+        let mut fired = false;
+        let _ = ctx.run(ctrl_b_input(), |ctx| {
+            fired = handle_sidebar_shortcut(ctx, false, &mut pref);
+        });
+        assert!(fired);
+        assert_eq!(pref, Some(true));
+
+        // While a TextEdit has keyboard focus: Ctrl+B must be suppressed.
+        let mut draft = String::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = ui.text_edit_singleline(&mut draft);
+                    resp.request_focus();
+                });
+            },
+        );
+        let mut fired_while_typing = true;
+        let _ = ctx.run(ctrl_b_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui.text_edit_singleline(&mut draft);
+            });
+            fired_while_typing = handle_sidebar_shortcut(ctx, true, &mut pref);
+        });
+        assert!(!fired_while_typing);
+        assert_eq!(pref, Some(true));
+    }
+
+    #[test]
+    fn selected_nav_pill_mesh_interpolates_left_to_right_gradient() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 12.0), Vec2::new(160.0, 48.0));
+        let mesh = build_gradient_rounded_pill_mesh(
+            rect,
+            10.0,
+            1.15,
+            NAV_ITEM_SELECTED_FILL_LEFT,
+            NAV_ITEM_SELECTED_FILL_RIGHT,
+            NAV_ITEM_SELECTED_BORDER_LEFT,
+            NAV_ITEM_SELECTED_BORDER_RIGHT,
+        );
+        assert!(!mesh.vertices.is_empty());
+        assert!(!mesh.indices.is_empty());
+        assert_eq!(mesh.indices.len() % 3, 0);
+
+        // Opaque border vertices on the far left must be brighter purple than far right.
+        let left_border = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.color.a() == 255 && (v.pos.x - rect.left()).abs() < 0.2)
+            .map(|v| v.color)
+            .next()
+            .expect("left border vertex");
+        let right_border = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.color.a() == 255 && (v.pos.x - rect.right()).abs() < 0.2)
+            .map(|v| v.color)
+            .next()
+            .expect("right border vertex");
+        assert_eq!(left_border, NAV_ITEM_SELECTED_BORDER_LEFT);
+        assert_eq!(right_border, NAV_ITEM_SELECTED_BORDER_RIGHT);
+        assert!(left_border.b() > right_border.b());
     }
 
     #[test]
