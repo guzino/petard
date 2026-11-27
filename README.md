@@ -6,6 +6,10 @@ An AI agent works inside an isolated Linux sandbox. It builds the program, runs 
 
 Product name: **Petard**. Private repo: `guzino/petard`.
 
+### Who Petard Is Built For
+
+Petard is designed specifically for engineers working on systems/low-level software, security-sensitive and memory-unsafe code, state-dependent or concurrency bugs, binary/reverse-engineering tasks, and regulated high-accountability codebases. Rather than acting as a file-centric editor, Petard pairs isolated live-process debugging with evidenced, human-reviewed projected diffs. See [docs/use-cases.md](docs/use-cases.md) for target domains, market fit, and product direction.
+
 ---
 
 ## Architecture
@@ -158,6 +162,7 @@ python examples/smoke_toolchain_c.py
 
 ## Docs
 
+- Use cases, market fit, and product direction: [docs/use-cases.md](docs/use-cases.md)
 - MCP tools: [docs/tools.md](docs/tools.md)
 - Surface and host HTTP, review API: [docs/host-surface-api.md](docs/host-surface-api.md)
 - Sandbox toolchains: [docs/sandbox-toolchains.md](docs/sandbox-toolchains.md)
