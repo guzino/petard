@@ -147,8 +147,13 @@ async fn handle_conn(
         return Ok(());
     }
     if crate::memory::is_memory_api(path) {
-        let (status, body) =
-            crate::memory::handle(&memory, method_of(&req), path, &parse_query(query));
+        let (status, body) = crate::memory::handle_with_body(
+            &memory,
+            method_of(&req),
+            path,
+            &parse_query(query),
+            &body_of(&raw),
+        );
         return write_http(
             &mut stream,
             status,

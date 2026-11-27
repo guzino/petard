@@ -39,6 +39,9 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | GET | `/api/memory/targets` | — | Memory tab: target roster with state, `epoch`, `write_seq`; never waits on the debugger |
 | GET | `/api/memory/maps` | — | Memory tab: full `/proc/<pid>/maps` regions, paged and filtered, with `hash` |
 | GET | `/api/memory/regs` | — | Memory tab: registers captured at the current stop (`409` while running) |
+| GET | `/api/memory/read` | — | Memory tab: up to 64 KiB of bytes, breakpoints masked, unreadable pages as `holes` (`409` while running unless `live=1`) |
+| POST | `/api/memory/read_batch` | — | Memory tab: up to 64 ranges / 256 KiB in one consistent read |
+| POST | `/api/memory/eval` | — | Memory tab: evaluate registers, arithmetic, and dereferences at the current stop |
 | GET | `/api/review` | — | Projected source/IR review (`ProjectionView`, supports `scope`, `rev`, `base`, `etag` -> `304`) |
 | GET | `/api/review/context` | — | Expand folded context lines from frozen revision (or live tree when `evolving`) |
 | GET | `/api/review/patch` | — | Clean `text/plain` `git apply`-compatible patch (`a/<path>`, `b/<path>`) |
@@ -484,7 +487,7 @@ Conventions:
 - Every route except `targets` requires `target=pid:<N>` (an opaque target id). Requests never change the agent's active target.
 - `state` is `stopped`, `running`, `exited` or `detached`. `epoch` increments on every resume (`continue`, `step`). `write_seq` increments on every `write_memory` or `set_regs`. Clients key caches on `(target_id, epoch, write_seq)`.
 - Exited and detached targets keep their last region map for post-mortem browsing (the 8 most recent).
-- Errors: `400 {"error": "target_required|bad_target|bad_cursor|bad_limit|bad_tid"}`, `404 {"error": "unknown_target"}`, `405 {"error": "method_not_allowed"}`.
+- Errors: `400 {"error": "target_required|bad_target|bad_cursor|bad_limit|bad_tid|addr_required|bad_addr|len_required|bad_len|bad_range|bad_epoch|bad_body|bad_ranges|batch_too_large|eval_failed"}`, `404 {"error": "unknown_target"}` (or `not_found` for an unknown path), `405 {"error": "method_not_allowed"}`.
 
 Contract fixtures for every body and event below live in `crates/ui/fixtures/memory/`; a control test fails when output drifts from them.
 
@@ -512,6 +515,37 @@ Registers of the thread that reported the current stop (`tid` defaults to the pi
 
 - `409 {"reason": "running|exited|detached", "target_id": ..., "epoch": N}` when the target is not stopped.
 - `404 {"reason": "tid_not_captured"}` for another thread (per-thread capture comes later).
+
+### `GET /api/memory/read?target=pid:N&addr=&len=&epoch=&live=`
+
+Reads `[addr, addr + len)` with `process_vm_readv`, falling back to `/proc/<pid>/mem` per page. Neither is a ptrace request, so the read needs neither the tracer thread nor the session lock.
+
+- `addr` is decimal or `0x` hex; `len` is 1..65536 and `addr + len` must not overflow.
+- `epoch` (optional): `409 {"reason": "epoch_mismatch", "requested_epoch": E, "current_epoch": N}` when the target has resumed since the client's snapshot.
+- Stopped only by default: `409 {"reason": "running|exited|detached", "current_epoch": N}`. `live=1` (Peek live) reads a running target and returns `consistency: "torn"`, `torn: true`, `fresh: false`; bytes may change mid-read.
+- A stopped read is re-validated after the bytes are copied: if the target resumed or was written (`epoch` or `write_seq` moved) meanwhile, the reply is the `409` above instead of possibly stale bytes.
+- Software breakpoints read back as the original byte. Every masked site is listed in `masked_breakpoints: [{addr, addr_hex, original}]`; a site whose original is already restored is not listed.
+- Pages that cannot be read do not fail the request. They come back as zero bytes and as `holes: [{addr, addr_hex, len, reason}]`, where `reason` is `eperm` (mapping without `r`), `eio` (mapped but the read failed), or `unmapped`. Adjacent holes with the same reason are merged.
+
+`200 {"schema": 1, "sandbox_backend": "docker", "target_id": "pid:40", "pid": 40, "state": "stopped", "epoch": 0, "write_seq": 0, "consistency": "stopped", "fresh": true, "torn": false, "addr": 4198800, "addr_hex": "0x401190", "len": 16, "bytes_hex": "9091...9f", "holes": [], "masked_breakpoints": [{"addr": 4198806, "addr_hex": "0x401196", "original": 85}]}`
+
+Bytes are lowercase hex (`bytes_hex`), matching MCP `read_memory`'s `data_hex`.
+
+### `POST /api/memory/read_batch`
+
+Body: `{"target": "pid:40", "epoch": 0, "live": false, "ranges": [{"addr": "0x404040", "len": 8}, {"addr": 4210688, "len": 32}]}`. `addr` is a number or a hex/decimal string. 1..64 ranges, each 1..65536 bytes, 256 KiB total. Same state, epoch, `live`, re-validation, masking and hole rules as `/read`, checked once for the whole batch.
+
+`200 {..., "consistency": "stopped", "total_len": 40, "results": [{"addr", "addr_hex", "len", "bytes_hex", "holes", "masked_breakpoints"}, ...]}`
+
+### `POST /api/memory/eval`
+
+Body: `{"target": "pid:40", "expr": "*(u64)*(u64)*(u64)0x4040a8", "epoch": 0}`. Evaluated against the registers captured at the current stop and lock-free reads; stopped only (`409` like `/read`, no live mode), `409 {"reason": "no_regs"}` when the stop captured no registers.
+
+Grammar (C precedence, wrapping 64-bit arithmetic, little-endian loads): registers `$rip` or `rip` (case-insensitive), integers `42` or `0x401000`, `+`, `-`, `*`, unary `-`, parentheses, `*expr` (loads a u64), and `*(u8|u16|u32|u64|ptr)expr` or `*(u32*)expr` to pick the width. A dereference binds tighter than `+`: `*(u64)$rbp-8` subtracts after the load; write `*(u64)($rbp-8)` to load from `rbp - 8`. At most 256 bytes and 16 dereferences per expression. A load that touches any hole fails the evaluation.
+
+`200 {..., "result": {"expr": "...", "kind": "deref_u64", "addr": 4210856, "addr_hex": "0x4040a8", "value": ..., "value_hex": "0x...", "derefs": 3}}`. `kind` is `atom` for a single register or integer, `deref_uN` when the whole expression is one load (with that load's `addr`), and `expr` otherwise. Parse and read errors: `400 {"error": "eval_failed", "detail": "...", "expr": "..."}`.
+
+MCP `read_memory` applies the same breakpoint masking and adds `holes` and `masked_breakpoints` next to `data_hex`; it still fails when no byte of the range is readable.
 
 ### Memory WebSocket events
 

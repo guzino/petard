@@ -1,0 +1,21 @@
+{
+  "consistency": "stopped",
+  "epoch": 0,
+  "fresh": true,
+  "pid": 40,
+  "result": {
+    "addr": 4198758,
+    "addr_hex": "0x401166",
+    "derefs": 1,
+    "expr": "*(u32)($rip + 0x10)",
+    "kind": "deref_u32",
+    "value": 1768449894,
+    "value_hex": "0x69686766"
+  },
+  "sandbox_backend": "docker",
+  "schema": 1,
+  "state": "stopped",
+  "target_id": "pid:40",
+  "torn": false,
+  "write_seq": 0
+}

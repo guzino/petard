@@ -1,0 +1,7 @@
+{
+  "detail": "unreadable (eperm) at 0x7f2b8a5f2000",
+  "error": "eval_failed",
+  "expr": "*0x7f2b8a5f2000",
+  "sandbox_backend": "docker",
+  "schema": 1
+}

@@ -1,0 +1,31 @@
+{
+  "addr": 139824981811192,
+  "addr_hex": "0x7f2b8a5f1ff8",
+  "bytes_hex": "<8208 bytes elided>",
+  "consistency": "stopped",
+  "epoch": 0,
+  "fresh": true,
+  "holes": [
+    {
+      "addr": 139824981811200,
+      "addr_hex": "0x7f2b8a5f2000",
+      "len": 4096,
+      "reason": "eperm"
+    },
+    {
+      "addr": 139824981819392,
+      "addr_hex": "0x7f2b8a5f4000",
+      "len": 8,
+      "reason": "unmapped"
+    }
+  ],
+  "len": 8208,
+  "masked_breakpoints": [],
+  "pid": 40,
+  "sandbox_backend": "docker",
+  "schema": 1,
+  "state": "stopped",
+  "target_id": "pid:40",
+  "torn": false,
+  "write_seq": 0
+}

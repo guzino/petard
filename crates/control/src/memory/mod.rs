@@ -7,6 +7,8 @@
 //! Route handlers read only the registry and never take the `AppState` lock,
 //! which an MCP `continue` holds while the debuggee runs.
 
+pub mod reads;
+pub mod source;
 pub mod view;
 
 pub use view::{MemoryView, TargetSnapshot, TargetState};
@@ -149,21 +151,66 @@ pub fn is_memory_api(path: &str) -> bool {
     path == "/api/memory" || path.starts_with("/api/memory/")
 }
 
-/// Serves one `/api/memory/*` request from the registry alone.
-pub fn handle(
+#[cfg(test)]
+fn handle(
     view: &MemoryView,
     method: &str,
     path: &str,
     params: &BTreeMap<String, String>,
 ) -> (u16, Value) {
-    if method != "GET" {
-        return error(view, 405, json!({ "error": "method_not_allowed" }));
-    }
-    match path {
-        "/api/memory/targets" => (200, targets_body(view)),
-        "/api/memory/maps" => with_target(view, params, |t| maps_body(view, &t, params)),
-        "/api/memory/regs" => with_target(view, params, |t| regs_body(view, &t, params)),
-        _ => error(view, 404, json!({ "error": "not_found" })),
+    handle_with_body(view, method, path, params, &[])
+}
+
+/// Serves one `/api/memory/*` request from the registry and lock-free reads alone.
+pub fn handle_with_body(
+    view: &MemoryView,
+    method: &str,
+    path: &str,
+    params: &BTreeMap<String, String>,
+    body: &[u8],
+) -> (u16, Value) {
+    handle_with_source(
+        view,
+        method,
+        path,
+        params,
+        body,
+        source::ProcPtraceSource::read,
+    )
+}
+
+pub(crate) fn handle_with_source(
+    view: &MemoryView,
+    method: &str,
+    path: &str,
+    params: &BTreeMap<String, String>,
+    body: &[u8],
+    src: reads::Source,
+) -> (u16, Value) {
+    let (status, out) = match (method, path) {
+        ("GET", "/api/memory/targets") => (200, targets_body(view)),
+        ("GET", "/api/memory/maps") => with_target(view, params, |t| maps_body(view, &t, params)),
+        ("GET", "/api/memory/regs") => with_target(view, params, |t| regs_body(view, &t, params)),
+        ("GET", "/api/memory/read") => {
+            with_target(view, params, |t| reads::read_body(view, src, &t, params))
+        }
+        ("POST", "/api/memory/read_batch") => reads::read_batch(view, src, body),
+        ("POST", "/api/memory/eval") => reads::eval(view, src, body),
+        (
+            _,
+            "/api/memory/targets"
+            | "/api/memory/maps"
+            | "/api/memory/regs"
+            | "/api/memory/read"
+            | "/api/memory/read_batch"
+            | "/api/memory/eval",
+        ) => (405, json!({ "error": "method_not_allowed" })),
+        _ => (404, json!({ "error": "not_found" })),
+    };
+    if status == 200 {
+        (status, out)
+    } else {
+        error(view, status, out)
     }
 }
 
@@ -553,7 +600,55 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsysca
                 405,
                 "method_not_allowed",
             ),
-            ("GET", "/api/memory/read", q(&[]), 404, "not_found"),
+            ("GET", "/api/memory/nope", q(&[]), 404, "not_found"),
+            (
+                "POST",
+                "/api/memory/read",
+                q(&[]),
+                405,
+                "method_not_allowed",
+            ),
+            ("GET", "/api/memory/eval", q(&[]), 405, "method_not_allowed"),
+            ("GET", "/api/memory/read", q(&[]), 400, "target_required"),
+            (
+                "GET",
+                "/api/memory/read",
+                q(&[("target", "pid:40"), ("addr", "0x1000")]),
+                400,
+                "len_required",
+            ),
+            (
+                "GET",
+                "/api/memory/read",
+                q(&[("target", "pid:40"), ("addr", "zz"), ("len", "8")]),
+                400,
+                "bad_addr",
+            ),
+            (
+                "GET",
+                "/api/memory/read",
+                q(&[("target", "pid:40"), ("addr", "0x1000"), ("len", "65537")]),
+                400,
+                "bad_len",
+            ),
+            (
+                "GET",
+                "/api/memory/read",
+                q(&[
+                    ("target", "pid:40"),
+                    ("addr", "0xffffffffffffffff"),
+                    ("len", "2"),
+                ]),
+                400,
+                "bad_range",
+            ),
+            (
+                "GET",
+                "/api/memory/read",
+                q(&[("target", "pid:41"), ("addr", "0x1000"), ("len", "8")]),
+                404,
+                "unknown_target",
+            ),
         ];
         for (m, p, params, status, err) in cases {
             let (s, body) = handle(&v, m, p, &params);
@@ -565,6 +660,98 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsysca
             assert_eq!(body["schema"], 1);
             assert_eq!(body["sandbox_backend"], "docker");
         }
+    }
+
+    #[test]
+    fn byte_routes_gate_on_state_epoch_and_caps() {
+        let v = view_with_fixture();
+        let read = |extra: &[(&str, &str)]| {
+            let mut p = q(&[("target", "pid:40"), ("addr", "0x401000"), ("len", "8")]);
+            p.extend(q(extra));
+            handle(&v, "GET", "/api/memory/read", &p)
+        };
+        let post = |path: &str, body: Value| {
+            handle_with_body(&v, "POST", path, &q(&[]), body.to_string().as_bytes())
+        };
+        let (s, b) = read(&[("epoch", "7")]);
+        assert_eq!(
+            (s, b["reason"].as_str()),
+            (409, Some("epoch_mismatch")),
+            "{b}"
+        );
+        assert_eq!(b["current_epoch"], 0);
+        let (s, b) = post(
+            "/api/memory/read_batch",
+            json!({ "target": "pid:40", "ranges": [] }),
+        );
+        assert_eq!((s, b["error"].as_str()), (400, Some("bad_ranges")), "{b}");
+        let many: Vec<Value> = (0..5)
+            .map(|_| json!({ "addr": "0x1000", "len": 65536 }))
+            .collect();
+        let (s, b) = post(
+            "/api/memory/read_batch",
+            json!({ "target": "pid:40", "ranges": many }),
+        );
+        assert_eq!(
+            (s, b["error"].as_str()),
+            (400, Some("batch_too_large")),
+            "{b}"
+        );
+        let (s, b) = post(
+            "/api/memory/read_batch",
+            json!({ "ranges": [{ "addr": 1, "len": 1 }] }),
+        );
+        assert_eq!(
+            (s, b["error"].as_str()),
+            (400, Some("target_required")),
+            "{b}"
+        );
+        let (s, b) = handle_with_body(&v, "POST", "/api/memory/eval", &q(&[]), b"{");
+        assert_eq!((s, b["error"].as_str()), (400, Some("bad_body")));
+        assert_eq!(b["schema"], 1);
+
+        v.resumed(40);
+        let (s, b) = read(&[]);
+        assert_eq!((s, b["reason"].as_str()), (409, Some("running")), "{b}");
+        assert_eq!(b["current_epoch"], 1);
+        let (s, b) = post(
+            "/api/memory/eval",
+            json!({ "target": "pid:40", "expr": "$rip" }),
+        );
+        assert_eq!((s, b["reason"].as_str()), (409, Some("running")), "{b}");
+        let (s, b) = post(
+            "/api/memory/eval",
+            json!({ "target": "pid:40", "expr": "1", "live": true }),
+        );
+        assert_eq!(s, 409, "eval has no live mode: {b}");
+
+        v.gone(40, "exited", Some(0));
+        let (s, b) = read(&[("live", "1")]);
+        assert_eq!((s, b["reason"].as_str()), (409, Some("exited")), "{b}");
+    }
+
+    #[test]
+    fn eval_route_uses_captured_regs() {
+        let v = view_with_fixture();
+        let (s, b) = handle_with_body(
+            &v,
+            "POST",
+            "/api/memory/eval",
+            &q(&[]),
+            br#"{"target":"pid:40","expr":"$rip + 0x10","epoch":0}"#,
+        );
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(b["result"]["value"], 4198416u64);
+        assert_eq!(b["result"]["kind"], "expr");
+        assert_eq!(b["consistency"], "stopped");
+        let (s, b) = handle_with_body(
+            &v,
+            "POST",
+            "/api/memory/eval",
+            &q(&[]),
+            br#"{"target":"pid:40","expr":"$nope"}"#,
+        );
+        assert_eq!((s, b["error"].as_str()), (400, Some("eval_failed")), "{b}");
     }
 
     #[test]

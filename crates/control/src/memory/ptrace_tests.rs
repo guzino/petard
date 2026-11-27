@@ -73,6 +73,38 @@ async fn get(addr: &str, path: &str) -> (u16, Value, Duration) {
     (status, body, took)
 }
 
+async fn post(addr: &str, path: &str, body: Value) -> (u16, Value, Duration) {
+    let t = Instant::now();
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let body = body.to_string();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    sock.write_all(head.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).await.unwrap();
+    let took = t.elapsed();
+    let text = String::from_utf8_lossy(&raw);
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .and_then(|(_, b)| serde_json::from_str(b).ok())
+        .unwrap_or(Value::Null);
+    (status, body, took)
+}
+
+fn le_u64(hex_str: &Value) -> u64 {
+    let bytes = hex::decode(hex_str.as_str().unwrap()).unwrap();
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(arr)
+}
+
 fn region_at(maps: &Value, a: u64) -> Option<Value> {
     maps["regions"].as_array()?.iter().find_map(|r| {
         let (s, e) = (r["start"].as_u64()?, r["end"].as_u64()?);
@@ -371,4 +403,301 @@ async fn memory_routes_stay_live_during_continue_and_track_maps_across_stops() {
         (rb["state"].as_str(), rb["stop_reason"].as_str()),
         (Some("exited"), Some("reset"))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("memory-reads");
+    let fixture = build_memfixture(&base);
+    let statics = base.join("static.json");
+    assert!(std::process::Command::new(&fixture)
+        .arg("--manifest-static")
+        .arg(&statics)
+        .status()
+        .unwrap()
+        .success());
+    let st = read_manifest(&statics).unwrap();
+    let sym = |group: &str, name: &str| addr(&st[group][name]).unwrap();
+    let (phase_marker, g_spins, g_head, g_counter, g_banner) = (
+        sym("functions", "phase_marker"),
+        sym("globals", "g_spins"),
+        sym("globals", "g_head"),
+        sym("globals", "g_counter"),
+        sym("globals", "g_banner"),
+    );
+
+    let state = Arc::new(Mutex::new(AppState::new(
+        base.join("workspace"),
+        base.join("review"),
+    )));
+    let (bus, gate, memory) = {
+        let app = state.lock().await;
+        (
+            Arc::new(app.events.clone()),
+            app.session.interrupt_gate(),
+            app.session.memory_view(),
+        )
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http = listener.local_addr().unwrap().to_string();
+    tokio::spawn(crate::surface::serve_listener(
+        listener,
+        Arc::clone(&bus),
+        base.join("review"),
+        Arc::clone(&state),
+        Arc::new(HostRoutes::new(Arc::clone(&gate), None)),
+        memory,
+        Arc::from("{}"),
+    ));
+
+    let manifest = base.join("manifest.json");
+    let a = call_tool(
+        "launch",
+        json!({
+            "binary": fixture.to_string_lossy(),
+            "args": [manifest.to_string_lossy()],
+            "env": { "MEMFIXTURE_MAX_S": "60" },
+        }),
+        &state,
+    )
+    .await
+    .unwrap()["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    let ta = format!("pid:{a}");
+
+    // A planted int3 reads back as the original byte, on the surface and over MCP.
+    call_tool("set_breakpoint", json!({ "addr": phase_marker }), &state)
+        .await
+        .unwrap();
+    let mut raw = [0u8; 1];
+    std::os::unix::fs::FileExt::read_exact_at(
+        &std::fs::File::open(format!("/proc/{a}/mem")).unwrap(),
+        &mut raw,
+        phase_marker,
+    )
+    .unwrap();
+    assert_eq!(raw[0], 0xCC, "breakpoint is planted in the debuggee");
+    let (s, read, _) = get(
+        &http,
+        &format!("/api/memory/read?target={ta}&addr=0x{phase_marker:x}&len=16"),
+    )
+    .await;
+    assert_eq!(s, 200, "{read}");
+    let masked = &read["masked_breakpoints"][0];
+    assert_eq!(masked["addr"], phase_marker, "{read}");
+    let original = masked["original"].as_u64().unwrap() as u8;
+    assert_ne!(original, 0xCC);
+    assert_eq!(
+        &read["bytes_hex"].as_str().unwrap()[..2],
+        format!("{original:02x}")
+    );
+    assert_eq!(
+        (read["consistency"].as_str(), read["fresh"].as_bool()),
+        (Some("stopped"), Some(true))
+    );
+    let mcp = call_tool(
+        "read_memory",
+        json!({ "addr": phase_marker, "len": 16 }),
+        &state,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mcp["data_hex"], read["bytes_hex"],
+        "MCP read_memory masks too"
+    );
+    assert_eq!(mcp["masked_breakpoints"][0]["addr"], phase_marker);
+    assert_eq!(mcp["holes"], json!([]));
+
+    // Run setup to the breakpoint; the manifest now carries the heap and mmap addresses.
+    let hit = call_tool("continue", json!({}), &state).await.unwrap();
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let m = wait_manifest(&manifest, |m| m["dynamic"]["node_c"].is_string()).await;
+    let dynm = |k: &str| addr(&m["dynamic"][k]).unwrap();
+    let (node_c, hole_base, hole_none, dangling) = (
+        dynm("node_c"),
+        dynm("hole_base"),
+        dynm("hole_none_page"),
+        dynm("dangling"),
+    );
+
+    let (s, holes, _) = get(
+        &http,
+        &format!(
+            "/api/memory/read?target={ta}&addr=0x{:x}&len={}&epoch=1",
+            hole_base + 4096 - 8,
+            4096 + 16
+        ),
+    )
+    .await;
+    assert_eq!(s, 200, "{holes}");
+    assert_eq!(
+        holes["holes"],
+        json!([{ "addr": hole_none, "addr_hex": format!("0x{hole_none:x}"), "len": 4096, "reason": "eperm" }])
+    );
+    let hex_str = holes["bytes_hex"].as_str().unwrap();
+    assert_eq!(&hex_str[..16], "1111111111111111");
+    assert_eq!(&hex_str[hex_str.len() - 16..], "3333333333333333");
+    let (s, gone, _) = get(
+        &http,
+        &format!(
+            "/api/memory/read?target={ta}&addr=0x{:x}&len=16",
+            dangling - 0x10
+        ),
+    )
+    .await;
+    assert_eq!(s, 200, "{gone}");
+    assert_eq!(gone["holes"][0]["reason"], "unmapped", "{gone}");
+
+    let (s, stale, _) = get(
+        &http,
+        &format!("/api/memory/read?target={ta}&addr=0x{g_counter:x}&len=8&epoch=0"),
+    )
+    .await;
+    assert_eq!(
+        (s, stale["reason"].as_str(), stale["current_epoch"].as_u64()),
+        (409, Some("epoch_mismatch"), Some(1)),
+        "{stale}"
+    );
+
+    let (s, batch, _) = post(
+        &http,
+        "/api/memory/read_batch",
+        json!({
+            "target": ta,
+            "epoch": 1,
+            "ranges": [
+                { "addr": g_counter, "len": 8 },
+                { "addr": format!("0x{g_banner:x}"), "len": 20 },
+                { "addr": hole_none, "len": 8 },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{batch}");
+    let r = batch["results"].as_array().unwrap();
+    assert_eq!(le_u64(&r[0]["bytes_hex"]), 0x1122_3344_5566_7788);
+    assert_eq!(r[1]["bytes_hex"], hex::encode("PETARD-MEMFIXTURE v1"));
+    assert_eq!(r[2]["holes"][0]["reason"], "eperm");
+
+    let (s, chain, _) = post(
+        &http,
+        "/api/memory/eval",
+        json!({ "target": ta, "expr": format!("*(u64)*(u64)*(u64)0x{g_head:x}") }),
+    )
+    .await;
+    assert_eq!(s, 200, "{chain}");
+    assert_eq!(chain["result"]["value"], node_c, "g_head -> A -> B -> C");
+    assert_eq!(chain["result"]["derefs"], 3);
+    let (s, tag, _) = post(
+        &http,
+        "/api/memory/eval",
+        json!({ "target": ta, "expr": format!("*(u32*)(0x{node_c:x} + 8)") }),
+    )
+    .await;
+    assert_eq!(
+        (s, tag["result"]["value"].as_u64()),
+        (200, Some(0xC3C3_C3C3)),
+        "{tag}"
+    );
+    let (_, regs, _) = get(&http, &format!("/api/memory/regs?target={ta}")).await;
+    let (s, rip, _) = post(
+        &http,
+        "/api/memory/eval",
+        json!({ "target": ta, "expr": "$rip - 0" }),
+    )
+    .await;
+    assert_eq!(
+        (s, &rip["result"]["value"]),
+        (200, &regs["regs"]["rip"]),
+        "{rip}"
+    );
+    let (s, bad, _) = post(
+        &http,
+        "/api/memory/eval",
+        json!({ "target": ta, "expr": format!("*0x{hole_none:x}") }),
+    )
+    .await;
+    assert_eq!(
+        (s, bad["error"].as_str()),
+        (400, Some("eval_failed")),
+        "{bad}"
+    );
+
+    // D1: reads answer while continue holds AppState; only live reads return bytes.
+    let cont = start_continue(&state, &gate, a).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let read_spins = format!("/api/memory/read?target={ta}&addr=0x{g_spins:x}&len=8");
+    let (s, body, took) = get(&http, &read_spins).await;
+    assert!(took < Duration::from_millis(200), "/read took {took:?}");
+    assert_eq!(
+        (s, body["reason"].as_str()),
+        (409, Some("running")),
+        "{body}"
+    );
+    let (s, live1, took) = get(&http, &format!("{read_spins}&live=1")).await;
+    assert!(
+        took < Duration::from_millis(200),
+        "live /read took {took:?}"
+    );
+    assert_eq!(s, 200, "{live1}");
+    assert_eq!(
+        (
+            live1["torn"].as_bool(),
+            live1["fresh"].as_bool(),
+            live1["consistency"].as_str()
+        ),
+        (Some(true), Some(false), Some("torn"))
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (_, live2, _) = get(&http, &format!("{read_spins}&live=1")).await;
+    assert!(
+        le_u64(&live2["bytes_hex"]) > le_u64(&live1["bytes_hex"]),
+        "g_spins advances under a live read"
+    );
+    let ranges = json!([{ "addr": g_spins, "len": 8 }, { "addr": g_counter, "len": 8 }]);
+    let (s, body, took) = post(
+        &http,
+        "/api/memory/read_batch",
+        json!({ "target": ta, "ranges": ranges }),
+    )
+    .await;
+    assert!(
+        took < Duration::from_millis(200),
+        "/read_batch took {took:?}"
+    );
+    assert_eq!(
+        (s, body["reason"].as_str()),
+        (409, Some("running")),
+        "{body}"
+    );
+    let (s, body, took) = post(
+        &http,
+        "/api/memory/read_batch",
+        json!({ "target": ta, "ranges": ranges, "live": true }),
+    )
+    .await;
+    assert!(
+        took < Duration::from_millis(200),
+        "live /read_batch took {took:?}"
+    );
+    assert_eq!((s, body["torn"].as_bool()), (200, Some(true)), "{body}");
+    let (s, body, _) = post(
+        &http,
+        "/api/memory/eval",
+        json!({ "target": ta, "expr": "$rip" }),
+    )
+    .await;
+    assert_eq!(
+        (s, body["reason"].as_str()),
+        (409, Some("running")),
+        "{body}"
+    );
+    interrupt(&gate, cont).await;
+
+    let roster = call_tool("list_targets", json!({}), &state).await.unwrap();
+    assert_eq!(roster["active_pid"], a);
+    call_tool("reset", json!({}), &state).await.unwrap();
 }

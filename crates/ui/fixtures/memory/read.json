@@ -1,0 +1,18 @@
+{
+  "addr": 4198784,
+  "addr_hex": "0x401180",
+  "bytes_hex": "808182838485868788898a8b8c8d8e8f",
+  "consistency": "stopped",
+  "epoch": 0,
+  "fresh": true,
+  "holes": [],
+  "len": 16,
+  "masked_breakpoints": [],
+  "pid": 40,
+  "sandbox_backend": "docker",
+  "schema": 1,
+  "state": "stopped",
+  "target_id": "pid:40",
+  "torn": false,
+  "write_seq": 0
+}

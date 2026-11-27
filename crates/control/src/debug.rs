@@ -583,8 +583,33 @@ impl DebugSession {
         if len == 0 || len > 1024 * 1024 {
             bail!("len must be 1..=1048576");
         }
+        let snap = self.memory.get(pid.as_raw());
+        let shadow = snap
+            .as_ref()
+            .map(|t| t.bp_shadow.clone())
+            .unwrap_or_default();
         let mut buf = vec![0u8; len];
-        read_proc_mem(pid, addr, &mut buf).map_err(|e| self.escalate_gone(e))?;
+        let (holes, masked) = match read_proc_mem(pid, addr, &mut buf) {
+            Ok(()) => (
+                Vec::new(),
+                crate::memory::source::mask_breakpoints(addr, &mut buf, &shadow),
+            ),
+            Err(e) => {
+                let regions = snap.map(|t| t.regions).unwrap_or_default();
+                let chunk = crate::memory::source::ProcPtraceSource::read(
+                    pid.as_raw(),
+                    addr,
+                    len,
+                    &regions,
+                    &shadow,
+                );
+                if chunk.fully_unreadable() {
+                    return Err(self.escalate_gone(e));
+                }
+                buf = chunk.bytes;
+                (chunk.holes, chunk.masked)
+            }
+        };
         let process_id = self.ir.process_node_id();
         self.ir
             .record_memory_op(addr, len, "read_memory", process_id.as_deref());
@@ -592,6 +617,8 @@ impl DebugSession {
             "addr": addr,
             "len": len,
             "data_hex": hex::encode(&buf),
+            "holes": holes,
+            "masked_breakpoints": masked,
         }))
     }
 
