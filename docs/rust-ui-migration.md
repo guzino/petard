@@ -8,6 +8,7 @@ Petard is moving the human surface from the HTML board/shell toward a **native e
 |---------|--------|
 | **R0** (this work) | Window chrome: brand, sidebar, IR/console/review stubs, footer; status ping to `/api/host/status`; material icons (no tofu) |
 | R1 (partial) | Debugger Console mockup log lines from `ws://127.0.0.1:7410/ws` (+ HTTP `/events/recent` seed); timestamped `[Agent]`/`[IR]`/`[Mem]`/`[OK]` monospace lines + Live badge; board strips rejected (HTML `/board` keeps airport UI) |
+| Agents chat | Left-nav **Agents** → host chat pane (Attach / New chat project / messages + Send) via `:7410` `/api/host/status|start`, `/api/project`, `/api/chat` |
 | R1 (rest) | Ops timeline scrub + stop/step wiring |
 | R2 | Human review drawer with project diff; Approve/Reject (needs API) |
 | R3 | Semantic IR graph from `/review/ir.json` |

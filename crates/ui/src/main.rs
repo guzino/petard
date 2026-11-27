@@ -1,14 +1,16 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Petard IDE native shell (R0): mockup chrome + host status ping + WS log console.
+//! Petard IDE native shell (R0): mockup chrome + host status ping + WS log console + Agents chat.
 
 mod brand;
 mod bus;
+mod chat;
 mod icons;
 mod theme;
 
 use bus::{BusState, LogTone};
+use chat::ChatState;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, TextureHandle, Ui, Vec2};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
@@ -60,6 +62,8 @@ struct PetardApp {
     nav: NavId,
     status: Arc<Mutex<StatusSnapshot>>,
     bus: Arc<Mutex<BusState>>,
+    chat: Arc<Mutex<ChatState>>,
+    chat_draft: String,
     last_poll: Option<Instant>,
 }
 
@@ -71,8 +75,9 @@ impl PetardApp {
         let logo = brand::load_logo(&cc.egui_ctx);
         let status = Arc::new(Mutex::new(StatusSnapshot::default()));
         let bus = Arc::new(Mutex::new(BusState::default()));
+        let chat = Arc::new(Mutex::new(ChatState::default()));
         let host_up = Arc::new(Mutex::new(false));
-        spawn_status_poller(Arc::clone(&status), Arc::clone(&host_up));
+        spawn_status_poller(Arc::clone(&status), Arc::clone(&chat), Arc::clone(&host_up));
         bus::spawn_bus_poller(Arc::clone(&bus), host_up);
         Self {
             tokens,
@@ -80,6 +85,8 @@ impl PetardApp {
             nav: NavId::IrGraph,
             status,
             bus,
+            chat,
+            chat_draft: String::new(),
             last_poll: None,
         }
     }
@@ -90,6 +97,10 @@ impl PetardApp {
 
     fn bus_snapshot(&self) -> BusState {
         self.bus.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn chat_snapshot(&self) -> ChatState {
+        self.chat.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
@@ -107,6 +118,7 @@ impl eframe::App for PetardApp {
 
         let snap = self.snapshot();
         let bus = self.bus_snapshot();
+        let chat = self.chat_snapshot();
         let t = &self.tokens;
 
         egui::TopBottomPanel::top("top_bar")
@@ -160,7 +172,17 @@ impl eframe::App for PetardApp {
                     .show(ui, |ui| {
                         ui.set_min_height(graph_h);
                         ui.set_max_height(graph_h);
-                        draw_ir_stub(ui, t, self.nav);
+                        if self.nav == NavId::Agents {
+                            draw_agents_chat(
+                                ui,
+                                t,
+                                &chat,
+                                &mut self.chat_draft,
+                                Arc::clone(&self.chat),
+                            );
+                        } else {
+                            draw_ir_stub(ui, t, self.nav);
+                        }
                     });
 
                 ui.add_space(gap);
@@ -431,7 +453,7 @@ fn draw_ir_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
                 NavId::IrGraph => "SEMANTIC IR GRAPH",
                 NavId::Memory => "MEMORY (stub)",
                 NavId::Facts => "FACTS (stub)",
-                NavId::Agents => "AGENTS (stub)",
+                NavId::Agents => "AGENT CHAT",
             })
             .strong()
             .color(t.ink)
@@ -465,6 +487,198 @@ fn draw_ir_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
     ui.horizontal(|ui| {
         icons::status_dot(ui, t.ok);
         ui.label(RichText::new("Graph idle (no live IR wired yet)").color(t.muted).size(11.0));
+    });
+}
+
+fn draw_agents_chat(
+    ui: &mut Ui,
+    t: &Tokens,
+    chat: &ChatState,
+    draft: &mut String,
+    chat_slot: Arc<Mutex<ChatState>>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("AGENT CHAT")
+                .strong()
+                .color(t.ink)
+                .size(13.0),
+        );
+        ui.add_space(8.0);
+        let (dot, label) = if !chat.reachable {
+            (t.danger, "Offline")
+        } else if chat.turn_busy() {
+            (t.cyan, "Busy")
+        } else if chat.has_chat_project() {
+            (t.ok, "Ready")
+        } else {
+            (t.muted, "Idle")
+        };
+        icons::status_dot(ui, dot);
+        ui.label(RichText::new(label).color(dot).size(12.0));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let provider = if chat.provider.is_empty() {
+                "provider —".to_string()
+            } else if chat.provider_ready {
+                format!("{} ready", chat.provider)
+            } else {
+                format!("{} (key needed)", chat.provider)
+            };
+            ui.label(RichText::new(provider).color(t.muted).size(11.0));
+            if !chat.session_id.is_empty() {
+                ui.label(RichText::new("·").color(t.muted));
+                ui.label(
+                    RichText::new(&chat.session_id)
+                        .color(t.muted)
+                        .monospace()
+                        .size(11.0),
+                );
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let attach = egui::Button::new(
+            RichText::new("Attach host")
+                .size(12.0)
+                .color(t.ink),
+        )
+        .fill(t.bg_elevated)
+        .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(6))
+        .min_size(Vec2::new(108.0, 28.0));
+        if ui
+            .add_enabled(chat.reachable && !chat.turn_busy(), attach)
+            .on_hover_text("POST /api/host/start")
+            .clicked()
+        {
+            chat::attach(Arc::clone(&chat_slot));
+        }
+
+        let project = egui::Button::new(
+            RichText::new("New chat project")
+                .size(12.0)
+                .color(t.ink),
+        )
+        .fill(t.bg_elevated)
+        .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(6))
+        .min_size(Vec2::new(128.0, 28.0));
+        if ui
+            .add_enabled(chat.reachable && !chat.turn_busy(), project)
+            .on_hover_text("POST /api/project kind=chat")
+            .clicked()
+        {
+            chat::ensure_chat_project(Arc::clone(&chat_slot));
+        }
+
+        if let Some(p) = &chat.project {
+            ui.label(
+                RichText::new(format!("{} · {} · {}", p.name, p.kind, p.mount_status))
+                    .color(t.muted)
+                    .size(11.0),
+            );
+        }
+    });
+
+    if let Some(err) = chat.action_error.as_ref().or(chat.last_error.as_ref()) {
+        ui.add_space(4.0);
+        ui.label(RichText::new(err).color(t.danger).size(11.0));
+    }
+
+    ui.add_space(8.0);
+    let composer_h = 44.0;
+    let gap = 8.0;
+    let log_h = (ui.available_height() - composer_h - gap).max(80.0);
+
+    Frame::NONE
+        .fill(t.bg_deep)
+        .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_min_height(log_h);
+            ui.set_max_height(log_h);
+            ui.set_min_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .id_salt("agents_chat_log")
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    if !chat.reachable {
+                        ui.label(
+                            RichText::new(
+                                "Host unreachable — start surface (:7410) / host (:7420), then Attach.",
+                            )
+                            .color(t.muted)
+                            .size(13.0),
+                        );
+                    } else if chat.messages.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                if chat.has_chat_project() {
+                                    "No messages yet — ask the host to run a turn."
+                                } else {
+                                    "Attach the host, create a chat project, then send a message."
+                                },
+                            )
+                            .color(t.muted)
+                            .size(13.0),
+                        );
+                    }
+                    for msg in &chat.messages {
+                        let (who, who_color) = match msg.role.as_str() {
+                            "user" => ("You", t.cyan),
+                            "system" => ("System", t.muted),
+                            _ => ("Agent", t.purple),
+                        };
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(who)
+                                .color(who_color)
+                                .strong()
+                                .size(11.0),
+                        );
+                        ui.label(
+                            RichText::new(&msg.text)
+                                .color(t.ink)
+                                .size(13.0),
+                        );
+                    }
+                });
+        });
+
+    ui.add_space(gap);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let can_send = chat.reachable && chat.has_chat_project() && !chat.turn_busy();
+        let resp = ui.add_enabled(
+            can_send,
+            egui::TextEdit::singleline(draft)
+                .desired_width((ui.available_width() - 88.0).max(120.0))
+                .hint_text("Message the host agent…")
+                .font(egui::TextStyle::Body),
+        );
+        let send = egui::Button::new(
+            RichText::new("Send")
+                .size(13.0)
+                .color(Color32::WHITE),
+        )
+        .fill(t.purple_deep)
+        .corner_radius(CornerRadius::same(6))
+        .min_size(Vec2::new(72.0, 32.0));
+        let send_clicked = ui.add_enabled(can_send && !draft.trim().is_empty(), send).clicked();
+        let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (send_clicked || enter) && can_send {
+            let text = draft.trim().to_string();
+            if !text.is_empty() {
+                draft.clear();
+                chat::send_message(chat_slot, text);
+            }
+        }
     });
 }
 
@@ -748,11 +962,15 @@ fn display_status(h: &HostStatus) -> &str {
     }
 }
 
-fn spawn_status_poller(slot: Arc<Mutex<StatusSnapshot>>, host_up: Arc<Mutex<bool>>) {
+fn spawn_status_poller(
+    slot: Arc<Mutex<StatusSnapshot>>,
+    chat: Arc<Mutex<ChatState>>,
+    host_up: Arc<Mutex<bool>>,
+) {
     std::thread::Builder::new()
         .name("petard-status-ping".into())
         .spawn(move || loop {
-            let next = ping_host();
+            let (next, raw) = ping_host();
             let up = next.error.is_none() && next.host.is_some();
             if let Ok(mut g) = host_up.lock() {
                 *g = up;
@@ -760,42 +978,70 @@ fn spawn_status_poller(slot: Arc<Mutex<StatusSnapshot>>, host_up: Arc<Mutex<bool
             if let Ok(mut g) = slot.lock() {
                 *g = next;
             }
+            if let Ok(mut g) = chat.lock() {
+                if let Some(value) = raw {
+                    chat::apply_status_json(&mut g, value);
+                } else {
+                    chat::mark_unreachable(&mut g);
+                }
+            }
             std::thread::sleep(Duration::from_secs(2));
         })
         .ok();
 }
 
-fn ping_host() -> StatusSnapshot {
+fn ping_host() -> (StatusSnapshot, Option<serde_json::Value>) {
     let endpoints = [
         ("surface :7410", "http://127.0.0.1:7410/api/host/status"),
         ("host :7420", "http://127.0.0.1:7420/status"),
     ];
     for (source, url) in endpoints {
         match ureq::get(url).timeout(Duration::from_millis(800)).call() {
-            Ok(resp) => match resp.into_json::<HostStatus>() {
-                Ok(host) => {
-                    return StatusSnapshot {
-                        source: source.into(),
-                        host: Some(host),
-                        error: None,
-                    };
-                }
+            Ok(resp) => match resp.into_json::<serde_json::Value>() {
+                Ok(value) => match serde_json::from_value::<HostStatus>(value.clone()) {
+                    Ok(host) => {
+                        return (
+                            StatusSnapshot {
+                                source: source.into(),
+                                host: Some(host),
+                                error: None,
+                            },
+                            Some(value),
+                        );
+                    }
+                    Err(e) => {
+                        return (
+                            StatusSnapshot {
+                                source: source.into(),
+                                host: None,
+                                error: Some(format!("bad json: {e}")),
+                            },
+                            Some(value),
+                        );
+                    }
+                },
                 Err(e) => {
-                    return StatusSnapshot {
-                        source: source.into(),
-                        host: None,
-                        error: Some(format!("bad json: {e}")),
-                    };
+                    return (
+                        StatusSnapshot {
+                            source: source.into(),
+                            host: None,
+                            error: Some(format!("bad json: {e}")),
+                        },
+                        None,
+                    );
                 }
             },
             Err(_) => continue,
         }
     }
-    StatusSnapshot {
-        source: String::new(),
-        host: None,
-        error: Some("unreachable (:7410 / :7420)".into()),
-    }
+    (
+        StatusSnapshot {
+            source: String::new(),
+            host: None,
+            error: Some("unreachable (:7410 / :7420)".into()),
+        },
+        None,
+    )
 }
 
 fn main() -> eframe::Result<()> {
