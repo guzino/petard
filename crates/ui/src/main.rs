@@ -8,6 +8,7 @@ mod bus;
 mod chat;
 mod icons;
 mod ir_graph;
+mod review;
 mod theme;
 
 use bus::{BusState, LogTone};
@@ -201,7 +202,7 @@ impl eframe::App for PetardApp {
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
-                draw_review_stub(ui, t);
+                review::draw_review_stub(ui, t);
             });
 
         // Dock composer above the footer as its own panel so egui reserves height and
@@ -1014,58 +1015,6 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
                 });
         },
     );
-}
-
-fn draw_review_stub(ui: &mut Ui, t: &Tokens) {
-    ui.label(
-        RichText::new("HUMAN REVIEW")
-            .strong()
-            .color(t.ink)
-            .size(13.0),
-    );
-    ui.label(RichText::new("Projected C Source").color(t.muted).size(12.0));
-    ui.add_space(8.0);
-    // Code surface only - minimal fill for readability, no page-card nesting.
-    Frame::NONE
-        .fill(t.bg_elevated)
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_min_height(160.0);
-            ui.label(
-                RichText::new("-  // awaiting projection\n+  // R2 loads DIFF.*.patch\n+  // Approve/Reject API TBD")
-                    .monospace()
-                    .color(t.muted)
-                    .size(12.0),
-            );
-        });
-    ui.add_space(10.0);
-    ui.label(
-        RichText::new("Projection Approve/Reject wires in R2.")
-            .color(t.muted)
-            .size(12.0),
-    );
-    ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        let reject = egui::Button::new(
-            RichText::new(format!("{}  Reject", icons::REJECT))
-                .size(14.0)
-                .color(t.ink),
-        )
-        .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.7)))
-        .corner_radius(CornerRadius::same(6))
-        .min_size(Vec2::new(110.0, 36.0));
-        let approve = egui::Button::new(
-            RichText::new(format!("{}  Approve", icons::APPROVE))
-                .size(14.0)
-                .color(Color32::WHITE),
-        )
-        .fill(t.purple_deep)
-        .corner_radius(CornerRadius::same(6))
-        .min_size(Vec2::new(120.0, 36.0));
-        ui.add_enabled(false, reject);
-        ui.add_enabled(false, approve);
-    });
 }
 
 fn draw_footer(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot) {
