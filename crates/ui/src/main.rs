@@ -119,7 +119,7 @@ impl eframe::App for PetardApp {
             .frame(
                 Frame::NONE
                     .fill(t.bg_panel)
-                    .stroke(Stroke::new(1.0, t.border))
+                    .stroke(Stroke::new(1.0_f32, t.border))
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
@@ -136,7 +136,7 @@ impl eframe::App for PetardApp {
 
                 Frame::NONE
                     .fill(t.bg_panel)
-                    .stroke(Stroke::new(1.0, t.purple.gamma_multiply(0.45)))
+                    .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.45)))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
@@ -149,7 +149,7 @@ impl eframe::App for PetardApp {
 
                 Frame::NONE
                     .fill(t.bg_panel)
-                    .stroke(Stroke::new(1.0, t.border))
+                    .stroke(Stroke::new(1.0_f32, t.border))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
@@ -244,7 +244,7 @@ fn draw_nav(ui: &mut Ui, t: &Tokens, nav: &mut NavId) {
                 Color32::TRANSPARENT
             };
             let stroke = if selected {
-                Stroke::new(1.0, t.purple)
+                Stroke::new(1.0_f32, t.purple)
             } else {
                 Stroke::NONE
             };
@@ -395,7 +395,7 @@ fn draw_review_stub(ui: &mut Ui, t: &Tokens) {
     ui.horizontal(|ui| {
         let reject = egui::Button::new(RichText::new("✕  Reject").color(t.ink))
             .fill(t.bg_elevated)
-            .stroke(Stroke::new(1.0, t.danger.gamma_multiply(0.7)))
+            .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.7)))
             .corner_radius(CornerRadius::same(6))
             .min_size(Vec2::new(110.0, 36.0));
         let approve = egui::Button::new(RichText::new("✓  Approve").color(Color32::WHITE))
@@ -461,7 +461,7 @@ fn draw_footer(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let stop = egui::Button::new(RichText::new("■  Stop Session").color(t.ink))
                 .fill(t.bg_elevated)
-                .stroke(Stroke::new(1.0, t.danger))
+                .stroke(Stroke::new(1.0_f32, t.danger))
                 .corner_radius(CornerRadius::same(6))
                 .min_size(Vec2::new(130.0, 34.0));
             ui.add_enabled(false, stop).on_hover_text("R1: POST /api/host/stop");
@@ -472,7 +472,7 @@ fn draw_footer(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot) {
 fn badge(ui: &mut Ui, text: &str, border: Color32, fill: Color32) {
     Frame::NONE
         .fill(fill)
-        .stroke(Stroke::new(1.0, border))
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
@@ -490,7 +490,7 @@ fn framed_chip(
 ) {
     Frame::NONE
         .fill(fill)
-        .stroke(Stroke::new(1.0, border))
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {

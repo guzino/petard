@@ -16,7 +16,7 @@ Use only signed/trusted installers so Smart App Control does not block UnknownAp
 
 Do **not** use unsigned third-party linkers (random GitHub MinGW zips, scoop/choco mirrors).
 
-If `cargo build` fails with `os error 4551` / Application Control blocking `build_script_build.exe`, Smart App Control is blocking freshly linked unsigned build scripts. Fix on the machine: set Smart App Control to Off or Evaluation (Windows Security), or build inside the official `rust` Docker image:
+Smart App Control must be **Off** or **Evaluation** on the dogfood machine (MAS-1 confirmed Off). If you still see `os error 4551` blocking `build_script_build.exe`, check Windows Security. Fallback verify:
 
 ```bash
 docker run --rm -v "%CD%:/src" -w /src rust:1.88-bookworm bash scripts/docker-build-ui.sh
