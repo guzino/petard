@@ -27,15 +27,19 @@ WORKDIR /src
 COPY Cargo.toml ./
 COPY crates/control/Cargo.toml crates/control/Cargo.toml
 COPY crates/host/Cargo.toml crates/host/Cargo.toml
+COPY crates/ui/Cargo.toml crates/ui/Cargo.toml
 # Cache deps with stub mains before copying sources.
-RUN mkdir -p crates/control/src crates/host/src \
+# petard-ui is a desktop client; sandbox image only builds control+host.
+RUN mkdir -p crates/control/src crates/host/src crates/ui/src \
     && printf 'fn main() {}\n' > crates/control/src/main.rs \
     && printf 'fn main() {}\n' > crates/host/src/main.rs \
+    && printf 'fn main() {}\n' > crates/ui/src/main.rs \
     && cargo build --release -p petard-control -p petard-host \
-    && rm -rf crates/control/src crates/host/src
+    && rm -rf crates/control/src crates/host/src crates/ui/src
 
 COPY crates/control crates/control
 COPY crates/host crates/host
+COPY crates/ui crates/ui
 RUN touch crates/control/src/main.rs crates/host/src/main.rs \
     && cargo build --release -p petard-control -p petard-host \
     && cp target/release/petard-control /usr/local/bin/petard-control \
