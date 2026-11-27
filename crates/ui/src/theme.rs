@@ -18,6 +18,8 @@ pub struct Tokens {
     pub muted: Color32,
     pub ok: Color32,
     pub danger: Color32,
+    /// Board amber (op id / duration / press).
+    pub amber: Color32,
 }
 
 impl Default for Tokens {
@@ -34,6 +36,7 @@ impl Default for Tokens {
             muted: Color32::from_rgb(0x8B, 0x95, 0xA8),
             ok: Color32::from_rgb(0x3D, 0xDC, 0x97),
             danger: Color32::from_rgb(0xE8, 0x5D, 0x5D),
+            amber: Color32::from_rgb(0xF0, 0xB4, 0x29),
         }
     }
 }
