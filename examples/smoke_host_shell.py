@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
-"""Smoke I0+H0: shell page, host attach API, board sees host tool ops."""
+"""Smoke I0+H0: host attach API via the surface proxy; host tool ops reach the event feed."""
 
 from __future__ import annotations
 
@@ -29,23 +29,6 @@ def post(path: str) -> tuple[int, dict]:
 
 
 def main() -> int:
-    code, shell = get("/")
-    assert code == 200, code
-    assert "petard" in shell.lower()
-    assert "Attach AI host agent" in shell
-    assert "New project" in shell
-    assert "host-chip" in shell
-
-    code, board = get("/board")
-    assert code == 200, code
-    assert "flightMarks" in board
-    assert "host-chrome" in board
-    assert "__PETARD_BOARD__" in board
-    # B1: host chrome lives outside clipped .top (fixed strip, fully visible).
-    assert 'id="host-chrome"' in board
-    assert board.index("</header>") < board.index('id="host-chrome"')
-    assert "height: 1.85rem" in board
-
     code, status = get("/api/host/status")
     assert code == 200, code
     st0 = json.loads(status)

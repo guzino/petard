@@ -58,7 +58,7 @@ struct Cli {
     #[arg(long, default_value = "0.0.0.0:7400")]
     bind: String,
 
-    /// Live operations board HTTP + WebSocket bind
+    /// Surface HTTP + WebSocket API bind (native app, petard-host)
     #[arg(long, default_value = "0.0.0.0:7410")]
     surface_bind: String,
 

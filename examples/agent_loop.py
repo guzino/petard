@@ -146,7 +146,7 @@ def main() -> int:
         # Example 3: project for human review
         projected = client.tool("project")
         print("project:", json.dumps(projected, indent=2))
-        print("\nOpen ./review/STATUS.md on the host for the human projection.")
+        print("\nReview the proposed revision in the Petard desktop app (Human Review).")
         return 0
     finally:
         client.close()

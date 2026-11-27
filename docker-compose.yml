@@ -6,7 +6,7 @@
 # Stronger overlay: docker compose -f docker-compose.yml -f docker-compose.strong.yml up --build
 #
 # MCP TCP: localhost:7400
-# Live board: http://localhost:7410/
+# Surface HTTP + WS API for the Petard desktop app: http://localhost:7410/health
 
 services:
   control:

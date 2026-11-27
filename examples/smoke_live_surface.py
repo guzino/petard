@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
-"""Smoke L0 live surface: MCP ops emit events; board HTTP + recent feed."""
+"""Smoke L0 live surface: MCP ops emit events on the recent feed."""
 
 from __future__ import annotations
 
@@ -58,12 +58,6 @@ class McpClient:
 def main() -> int:
     health = urllib.request.urlopen("http://127.0.0.1:7410/health", timeout=10)
     assert health.status == 200
-    board = urllib.request.urlopen("http://127.0.0.1:7410/board", timeout=10)
-    html = board.read().decode("utf-8")
-    assert "petard" in html.lower()
-    assert "Live agent operations" in html or "live agent operations" in html.lower()
-    assert "board-shell" in html
-    assert 'id="target"' in html
 
     c = McpClient()
     mid_target = None

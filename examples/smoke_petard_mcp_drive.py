@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
-"""B2: attach → chat project → chat → board ops via surface HTTP (petard_mcp client)."""
+"""B2: attach → chat project → chat → op events via surface HTTP (petard_mcp client)."""
 
 from __future__ import annotations
 

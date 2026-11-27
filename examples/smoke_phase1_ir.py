@@ -114,7 +114,7 @@ def main() -> int:
         ), snap2["edges"]
 
         p1 = c.tool("project")
-        assert "DIFF.patch" in p1.get("files", [])
+        assert "DIFF.ir.patch" in p1.get("files", [])
         print(
             "PHASE1 IR SMOKE OK",
             {

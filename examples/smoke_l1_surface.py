@@ -108,10 +108,6 @@ def smoke_bridge() -> None:
 
 
 def main() -> int:
-    html = urllib.request.urlopen("http://127.0.0.1:7410/board", timeout=10).read().decode()
-    assert "timeline" in html
-    assert "press_timeline" in html or "timeline-track" in html
-
     smoke_bridge()
 
     c = McpClient()
@@ -139,7 +135,7 @@ def main() -> int:
         c.tool("set_breakpoint", {"addr": int(rip), "kind": "software"})
         cont = c.tool("continue")
         proj = c.tool("project")
-        assert "dashboard.html" in str(proj), proj
+        assert "DIFF.ir.patch" in proj.get("files", []), proj
     finally:
         try:
             c.tool("reset")
@@ -158,14 +154,13 @@ def main() -> int:
     assert any(
         e.get("type") == "op_ended"
         and e.get("tool") == "project"
-        and any(l.get("href") == "/review/dashboard.html" for l in (e.get("links") or []))
+        and any(l.get("href") == "/review/DIFF.ir.patch" for l in (e.get("links") or []))
         for e in events
     ), events
 
-    dash = urllib.request.urlopen("http://127.0.0.1:7410/review/dashboard.html", timeout=10)
-    assert dash.status == 200
-    body = dash.read()
-    assert len(body) > 20
+    patch = urllib.request.urlopen("http://127.0.0.1:7410/review/DIFF.ir.patch", timeout=10)
+    assert patch.status == 200
+    assert len(patch.read()) > 0
 
     print(
         "L1 SURFACE SMOKE OK",

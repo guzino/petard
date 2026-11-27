@@ -1,7 +1,8 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Live agent surface: IDE shell + board + review artifacts + WebSocket feed.
+//! Surface HTTP + WebSocket API for the native app and `petard-host`: IR, review,
+//! constraints, snapshots, host proxy, review artifacts, and the live op feed.
 
 use crate::events::EventBus;
 use crate::ir::ConstraintSource;
@@ -21,9 +22,6 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 
-const SHELL_HTML: &str = include_str!("../static/shell.html");
-const BOARD_HTML: &str = include_str!("../static/board.html");
-const DIFF_PEEK_LINES: usize = 48;
 const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn host_base() -> String {
@@ -108,26 +106,6 @@ async fn handle_conn(
         return accept_ws_with_preface(stream, &raw[..n], bus).await;
     }
 
-    if path == "/" || path == "/shell" || path == "/shell.html" || path == "/index.html" {
-        write_http(
-            &mut stream,
-            200,
-            "text/html; charset=utf-8",
-            SHELL_HTML.as_bytes(),
-        )
-        .await?;
-        return Ok(());
-    }
-    if path == "/board" || path == "/board.html" {
-        write_http(
-            &mut stream,
-            200,
-            "text/html; charset=utf-8",
-            BOARD_HTML.as_bytes(),
-        )
-        .await?;
-        return Ok(());
-    }
     if path == "/health" {
         write_http(&mut stream, 200, "application/json", b"{\"ok\":true}").await?;
         return Ok(());
@@ -203,7 +181,7 @@ async fn handle_conn(
         .await?;
         return Ok(());
     }
-    // Host-local tools (workspace_*) emit board strips without going through control MCP.
+    // Host-local tools (workspace_*) emit op events without going through control MCP.
     if path == "/events/host_op" && method_of(&req) == "POST" {
         let body_bytes = body_of(&raw);
         let payload: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
@@ -253,17 +231,6 @@ async fn handle_conn(
             200,
             "application/json; charset=utf-8",
             br#"{"ok":true}"#,
-        )
-        .await?;
-        return Ok(());
-    }
-    if path == "/companion" {
-        let body = companion_payload(&state, &review, query).await;
-        write_http(
-            &mut stream,
-            200,
-            "application/json; charset=utf-8",
-            body.as_bytes(),
         )
         .await?;
         return Ok(());
@@ -848,39 +815,6 @@ async fn forward_feedback(base: &str, payload: &Value) -> Value {
     }
 }
 
-async fn companion_payload(state: &Arc<Mutex<AppState>>, review: &Path, query: &str) -> String {
-    let params = parse_query(query);
-    let tool = params.get("tool").map(String::as_str);
-    let pid = params.get("pid").and_then(|s| s.parse::<i32>().ok());
-    let op_id = params.get("op_id").cloned();
-
-    let app = state.lock().await;
-    let ir = app.session.ir.companion_view(tool, pid);
-    drop(app);
-
-    let diff_peek = read_peek(review, "DIFF.ir.patch")
-        .or_else(|| read_peek(review, "DIFF.patch"))
-        .unwrap_or_default();
-    let status_peek = read_peek(review, "STATUS.md").unwrap_or_default();
-    let has_dashboard = review.join("dashboard.html").is_file();
-    let has_ir_file = review.join("ir.json").is_file();
-
-    json!({
-        "type": "companion",
-        "op_id": op_id,
-        "ir": ir,
-        "projection": {
-            "has_dashboard": has_dashboard,
-            "has_ir_file": has_ir_file,
-            "dashboard_href": if has_dashboard { Some("/review/dashboard.html") } else { None::<&str> },
-            "ir_href": if has_ir_file { Some("/review/ir.json") } else { None::<&str> },
-            "diff_peek": diff_peek,
-            "status_peek": status_peek,
-        }
-    })
-    .to_string()
-}
-
 fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
     for part in query.split('&') {
@@ -894,16 +828,6 @@ fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> {
         out.insert(percent_decode(k), percent_decode(v));
     }
     out
-}
-
-fn read_peek(review: &Path, name: &str) -> Option<String> {
-    let text = std::fs::read_to_string(review.join(name)).ok()?;
-    let mut lines = text.lines().take(DIFF_PEEK_LINES).collect::<Vec<_>>();
-    let truncated = text.lines().count() > DIFF_PEEK_LINES;
-    if truncated {
-        lines.push("...");
-    }
-    Some(lines.join("\n"))
 }
 
 async fn serve_review_file(stream: &mut TcpStream, review: &Path, rel: &str) -> Result<()> {
@@ -981,11 +905,8 @@ fn content_type(path: &Path) -> &'static str {
         .to_ascii_lowercase()
         .as_str()
     {
-        "html" | "htm" => "text/html; charset=utf-8",
         "json" => "application/json; charset=utf-8",
         "md" => "text/markdown; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" => "text/javascript; charset=utf-8",
         "patch" | "diff" | "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
@@ -1010,7 +931,7 @@ fn body_of(raw: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Proxy shell attach/project/chat calls to petard-host (same-origin for the browser).
+/// Re-attaches the query string to a path proxied to petard-host.
 fn with_query(path: &str, query: &str) -> String {
     if query.is_empty() {
         path.to_string()

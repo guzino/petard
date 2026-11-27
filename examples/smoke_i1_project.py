@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
-"""Smoke I1: Attach → New project (chat + upload stub) → board/chat ops."""
+"""Smoke I1: Attach → New project (chat) → chat turn ops on the event feed."""
 
 from __future__ import annotations
 
@@ -48,26 +48,6 @@ def wait_idle(timeout: float = 45.0) -> dict:
 
 
 def main() -> int:
-    code, shell = get("/")
-    assert code == 200, code
-    assert "New project" in shell
-    assert "Agent chat" in shell
-    assert "Repo upload" in shell
-    assert "GitHub link" in shell
-    assert "chooser" in shell
-    assert "Extract upload" in shell or "Continue with upload" in shell
-    assert "Clone repository" in shell or "Link repository" in shell
-    assert "Start chat project" in shell
-    assert "syncChooserKind" in shell
-    assert "syncCreateEnabled" in shell
-    assert "nameInput.disabled = true" in shell
-    assert ".field[hidden]" in shell
-
-    code, board = get("/board")
-    assert code == 200, code
-    assert "chat-pane" in board
-    assert "board-project-name" in board
-
     # Attach host (stub turn).
     code, started = post_json("/api/host/start", None)
     assert code == 200, started
@@ -97,7 +77,7 @@ def main() -> int:
     got = json.loads(proj_get)
     assert (got.get("project") or {}).get("id") == project["id"], got
 
-    # Chat message triggers another stub turn → more board ops.
+    # Chat message triggers another stub turn → more ops.
     code, chat = post_json("/api/chat", {"message": "inspect hello"})
     assert code == 200, chat
     wait_idle()

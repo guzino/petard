@@ -101,7 +101,7 @@ struct HostState {
     hot_path_nudges: u32,
     /// P2: rounds routed to PETARD_MODEL_FAST after live proof.
     fast_model_rounds: u32,
-    /// P2: host-local promote/golden/board steps executed without an LLM round.
+    /// P2: host-local promote/golden/project steps executed without an LLM round.
     host_local_mechanical_ops: u32,
     /// Approx chars in the last context pack (budget check).
     last_context_pack_chars: u32,

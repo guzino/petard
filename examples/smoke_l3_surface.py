@@ -56,11 +56,6 @@ class McpClient:
 
 
 def main() -> int:
-    html = urllib.request.urlopen("http://127.0.0.1:7410/board", timeout=10).read().decode()
-    assert 'id="filters"' in html
-    assert 'id="replay-toggle"' in html
-    assert 'id="replay-slider"' in html
-
     c = McpClient()
     pids: list[int] = []
     try:

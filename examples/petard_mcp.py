@@ -168,7 +168,7 @@ def tool_schemas() -> list[dict[str, Any]]:
         },
         {
             "name": "petard_events_recent",
-            "description": "GET /events/recent — board event bus snapshot.",
+            "description": "GET /events/recent — live op event bus snapshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
