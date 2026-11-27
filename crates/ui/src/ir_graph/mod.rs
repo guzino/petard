@@ -232,7 +232,8 @@ pub fn draw_ir_panel(
     _nav_title: &str,
     feed: &IrFeedState,
     view: &mut IrViewState,
-) {
+) -> Option<crate::memory::MemoryDeepLink> {
+    let mut deep_link: Option<crate::memory::MemoryDeepLink> = None;
     sync_layout(view, feed);
 
     let mut pending_action = paint::draw_header(ui, t, &view.layout, view.show_past_processes);
@@ -302,7 +303,9 @@ pub fn draw_ir_panel(
 
         show_hover_tooltip(t, view, &canvas_resp);
         if let Some(action) = show_selection_popover(ui.ctx(), t, view, canvas_rect) {
-            apply_popover_action(ui.ctx(), view, feed, action, canvas_rect);
+            if let Some(link) = apply_popover_action(ui.ctx(), view, feed, action, canvas_rect) {
+                deep_link = Some(link);
+            }
         }
     }
 
@@ -314,6 +317,7 @@ pub fn draw_ir_panel(
         }
         apply_pending_fit(view, canvas_rect);
     }
+    deep_link
 }
 
 fn apply_pending_fit(view: &mut IrViewState, canvas_rect: Rect) {
@@ -400,20 +404,37 @@ fn apply_popover_action(
     feed: &IrFeedState,
     action: PopoverAction,
     canvas_rect: Rect,
-) {
+) -> Option<crate::memory::MemoryDeepLink> {
     match action {
         PopoverAction::Close => {
             view.selected = None;
             view.popover_rect = None;
+            None
         }
-        PopoverAction::SelectCard(id) => select_and_reveal(view, &id, canvas_rect),
+        PopoverAction::SelectCard(id) => {
+            select_and_reveal(view, &id, canvas_rect);
+            None
+        }
         PopoverAction::ExpandGroupAndSelect { group, segment_id } => {
             view.expanded_groups.insert(group);
             view.layout_dirty = true;
             sync_layout(view, feed);
             select_and_reveal(view, &segment_id, canvas_rect);
+            None
         }
-        PopoverAction::CopyId(id) => ctx.copy_text(id),
+        PopoverAction::CopyId(id) => {
+            ctx.copy_text(id);
+            None
+        }
+        PopoverAction::InspectInMemory {
+            addr,
+            label,
+            node_id,
+        } => Some(crate::memory::MemoryDeepLink::Address {
+            addr,
+            label,
+            ir_node_id: node_id,
+        }),
     }
 }
 

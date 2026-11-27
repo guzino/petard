@@ -1069,6 +1069,7 @@ pub struct BottomBarContext {
 pub enum TransportUiEffect {
     None,
     FocusComposer,
+    InspectPendingWrite,
 }
 
 #[derive(Debug, Clone)]
@@ -1522,7 +1523,10 @@ fn draw_bottom_bar_inner(
             };
 
             // --- Zone 3: 2-line Stacked Status Block ---
-            let status_rect = draw_status_block(ui, t, view, notice, status_w);
+            let (status_rect, inspect_write) = draw_status_block(ui, t, view, notice, status_w);
+            if inspect_write {
+                effect = TransportUiEffect::InspectPendingWrite;
+            }
             report.control_rects.push(status_rect);
 
             // --- Divider 3 (Status Block | Progress Meter) + Zone 4: Progress Meter ---
@@ -2040,7 +2044,7 @@ fn draw_status_block(
     view: &HostRunView,
     notice: Option<&(String, bool)>,
     width: f32,
-) -> Rect {
+) -> (Rect, bool) {
     let (state_text, dot_color, spinning, mut line1_tip) = status_presentation(view);
     if let Some((msg, _)) = notice {
         line1_tip.push_str(&format!("\n{msg}"));
@@ -2068,18 +2072,39 @@ fn draw_status_block(
         .response;
     line1.on_hover_text(line1_tip);
 
-    // Line 2: `Round: 3 / 8` + optional amber paused-gate summary
+    // Line 2: `Round: 3 / 8` + optional amber paused-gate summary (+ Inspect write CTA)
     let round_str = format_round_counter(view);
     let pause_info = match view {
         HostRunView::Live(r) if r.state == RunState::Paused => r.pause.as_ref(),
         _ => None,
     };
+    let is_write_gate = pause_info.is_some_and(|p| p.tool.as_deref() == Some("write_memory"));
+    let mut inspect_write_clicked = false;
 
     let line2 = child
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(RichText::new(&round_str).size(12.0).color(t.muted));
             if let Some(p) = pause_info {
+                if is_write_gate {
+                    let btn = egui::Button::new(
+                        RichText::new("Inspect write")
+                            .size(10.0)
+                            .color(COLOR_DOT_AMBER),
+                    )
+                    .fill(COLOR_DOT_AMBER.gamma_multiply(0.14))
+                    .stroke(Stroke::new(1.0_f32, COLOR_DOT_AMBER.gamma_multiply(0.6)))
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(Vec2::new(0.0, 16.0));
+                    if ui
+                        .add(btn)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Inspect pending write_memory in Memory tab")
+                        .clicked()
+                    {
+                        inspect_write_clicked = true;
+                    }
+                }
                 let gate_line = format!("- {}", format_pause_body(p));
                 ui.add(
                     egui::Label::new(RichText::new(gate_line).size(11.5).color(COLOR_DOT_AMBER))
@@ -2118,7 +2143,7 @@ fn draw_status_block(
         }
     });
 
-    block_rect
+    (block_rect, inspect_write_clicked)
 }
 
 fn paint_status_indicator(ui: &mut Ui, color: Color32, spinning: bool) {
@@ -3302,5 +3327,73 @@ mod tests {
             format_pause_body(&round_end),
             "at round end model replied without tool calls"
         );
+    }
+
+    #[test]
+    fn write_memory_pause_renders_inspect_write_cta_and_emits_effect() {
+        let mut snap = RunSnapshot {
+            state: RunState::Paused,
+            pause: Some(PauseInfo {
+                reason: PauseReason::MutationGate,
+                boundary: PauseBoundary::Pre,
+                tool: Some("write_memory".into()),
+                class: Some("mutate-live".into()),
+                intrusive: true,
+                summary: "0x401000 <- 2a000000 (4 B)".into(),
+                args_detail: None,
+            }),
+            ..Default::default()
+        };
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view: HostRunView::Live(Box::new(snap.clone())),
+            ..Default::default()
+        }));
+        let review_dirty = Arc::new(AtomicBool::new(false));
+        let t = Tokens::default();
+        let ctx = egui::Context::default();
+        let mut bar = BottomBarState::default();
+        let mut effect = TransportUiEffect::None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let (eff, _) = show_bottom_bar(
+                    ctx,
+                    &t,
+                    &mut bar,
+                    &store,
+                    &review_dirty,
+                    &BottomBarContext::default(),
+                );
+                effect = eff;
+            },
+        );
+        assert_eq!(effect, TransportUiEffect::None);
+
+        snap.pause.as_mut().unwrap().tool = Some("apply_patch".into());
+        let store2 = Arc::new(Mutex::new(RunControlStore {
+            view: HostRunView::Live(Box::new(snap)),
+            ..Default::default()
+        }));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let (eff, _) = show_bottom_bar(
+                    ctx,
+                    &t,
+                    &mut bar,
+                    &store2,
+                    &review_dirty,
+                    &BottomBarContext::default(),
+                );
+                effect = eff;
+            },
+        );
+        assert_eq!(effect, TransportUiEffect::None);
     }
 }

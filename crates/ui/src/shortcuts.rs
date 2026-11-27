@@ -13,6 +13,7 @@ pub enum ShortcutScope {
     Global,
     Transport,
     IrGraph,
+    Memory,
     Review,
     Window,
 }
@@ -22,6 +23,7 @@ impl ShortcutScope {
         ShortcutScope::Global,
         ShortcutScope::Transport,
         ShortcutScope::IrGraph,
+        ShortcutScope::Memory,
         ShortcutScope::Review,
         ShortcutScope::Window,
     ];
@@ -31,6 +33,7 @@ impl ShortcutScope {
             Self::Global => "Global",
             Self::Transport => "Transport",
             Self::IrGraph => "IR Graph (canvas, no text focus)",
+            Self::Memory => "Memory (pane focused, no text focus)",
             Self::Review => "Review (pane hovered or focused)",
             Self::Window => "Window",
         }
@@ -127,6 +130,22 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         scope: ShortcutScope::IrGraph,
         chord: "Esc",
         action: "Clear card selection",
+    },
+    // Memory (M0 implemented chords only)
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "T",
+        action: "Cycle Memory view mode",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "[ / ]",
+        action: "Toggle Memory rail / value drawer",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "Esc",
+        action: "Clear Memory selection",
     },
     // Review
     ShortcutEntry {

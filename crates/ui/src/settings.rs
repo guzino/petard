@@ -117,6 +117,7 @@ impl Default for DisplaySettings {
 pub enum StartPage {
     #[default]
     IrGraph,
+    Memory,
     Agents,
     Console,
 }

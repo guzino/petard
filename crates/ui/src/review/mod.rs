@@ -124,6 +124,11 @@ pub enum ReviewAction {
         op_id: String,
         tool: String,
     },
+    JumpToMemoryOp {
+        op_id: String,
+        tool: String,
+        summary: String,
+    },
     Approve {
         revision: u32,
         note: Option<String>,
@@ -515,7 +520,9 @@ impl ReviewViewState {
             ReviewAction::Refresh => {
                 dirty.store(true, std::sync::atomic::Ordering::Release);
             }
-            ReviewAction::JumpToIrNode(_) | ReviewAction::JumpToConsoleOp { .. } => {}
+            ReviewAction::JumpToIrNode(_)
+            | ReviewAction::JumpToConsoleOp { .. }
+            | ReviewAction::JumpToMemoryOp { .. } => {}
         }
     }
 }

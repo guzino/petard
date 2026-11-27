@@ -11,6 +11,7 @@ mod chat;
 mod endpoints;
 mod icons;
 mod ir_graph;
+mod memory;
 mod review;
 mod settings;
 mod settings_modal;
@@ -28,6 +29,7 @@ use eframe::egui::{
 };
 use endpoints::Endpoints;
 use ir_graph::{IrFeedState, IrViewState};
+use memory::{MemoryAction, MemoryDeepLink, MemoryViewState};
 use review::{ReviewAction, ReviewFeedState, ReviewMode, ReviewViewState};
 use serde::Deserialize;
 use settings::{SettingsStore, StartPage, UiSettings};
@@ -242,6 +244,7 @@ struct PetardApp {
     chat: Arc<Mutex<ChatState>>,
     ir_feed: Arc<Mutex<IrFeedState>>,
     ir_view: IrViewState,
+    memory_view: MemoryViewState,
     review_feed: Arc<Mutex<ReviewFeedState>>,
     review_dirty: Arc<AtomicBool>,
     review_view: ReviewViewState,
@@ -311,6 +314,7 @@ impl PetardApp {
             chat,
             ir_feed,
             ir_view: IrViewState::default(),
+            memory_view: MemoryViewState::default(),
             review_feed,
             review_dirty,
             review_view,
@@ -537,9 +541,28 @@ impl eframe::App for PetardApp {
             &self.review_dirty,
             &bar_ctx,
         );
-        if bar_effect == TransportUiEffect::FocusComposer {
-            self.nav = NavId::Agents;
-            self.focus_chat_composer = true;
+        match bar_effect {
+            TransportUiEffect::FocusComposer => {
+                self.nav = NavId::Agents;
+                self.focus_chat_composer = true;
+            }
+            TransportUiEffect::InspectPendingWrite => {
+                let (summary, detail) = self
+                    .run_store
+                    .lock()
+                    .ok()
+                    .and_then(|g| match &g.view {
+                        transport::HostRunView::Live(r) => r.pause.as_ref().map(|p| {
+                            (p.summary.clone(), p.args_detail.clone())
+                        }),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                self.memory_view
+                    .queue_deep_link(MemoryDeepLink::PendingWrite { summary, detail });
+                self.nav = NavId::Memory;
+            }
+            TransportUiEffect::None => {}
         }
 
         let collapsed = review::should_collapse_nav(
@@ -611,6 +634,18 @@ impl eframe::App for PetardApp {
                         self.nav = NavId::Console;
                         self.console_flash = Some(ConsoleFlash::new(op_id, tool));
                     }
+                    ReviewAction::JumpToMemoryOp {
+                        op_id,
+                        tool,
+                        summary,
+                    } => {
+                        self.memory_view.queue_deep_link(MemoryDeepLink::Op {
+                            op_id,
+                            tool,
+                            summary,
+                        });
+                        self.nav = NavId::Memory;
+                    }
                     other => {
                         self.review_view.dispatch_http_action(
                             other,
@@ -651,23 +686,95 @@ impl eframe::App for PetardApp {
                 });
         }
 
+        if self.nav == NavId::Memory {
+            let review_drawer_open = review::layout::is_drawer_mode(
+                ctx.screen_rect().width(),
+                self.review_view.mode,
+            );
+            memory::handle_memory_shortcuts(ctx, &mut self.memory_view, review_drawer_open);
+        }
+
+        let mut memory_actions: Vec<MemoryAction> = Vec::new();
+        let mut ir_memory_link: Option<MemoryDeepLink> = None;
+
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(t.bg_deep).inner_margin(egui::Margin::same(12)))
             .show(ctx, |ui| {
                 // Pages sit flush on --bg-deep (no nested panel card).
                 match self.nav {
                     NavId::Agents => draw_agents_chat(ui, t, &chat, Arc::clone(&self.chat)),
-                    NavId::IrGraph => ir_graph::draw_ir_panel(
-                        ui,
-                        t,
-                        "SEMANTIC IR GRAPH",
-                        &ir_feed,
-                        &mut self.ir_view,
-                    ),
+                    NavId::IrGraph => {
+                        ir_memory_link = ir_graph::draw_ir_panel(
+                            ui,
+                            t,
+                            "SEMANTIC IR GRAPH",
+                            &ir_feed,
+                            &mut self.ir_view,
+                        );
+                    }
+                    NavId::Memory => {
+                        let review_snap = self
+                            .review_feed
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let run_snap = self
+                            .run_store
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let mem_model = memory::feed::MemoryModel::from_sources(
+                            &ir_feed,
+                            &bus,
+                            &review_snap,
+                            &run_snap,
+                            &snap,
+                        );
+                        let code_font = self.settings.get().display.code_font_size;
+                        let (acts, _) = memory::draw_memory_panel(
+                            ui,
+                            t,
+                            &mem_model,
+                            &mut self.memory_view,
+                            code_font,
+                        );
+                        memory_actions = acts;
+                    }
                     NavId::Console => draw_console(ui, t, &bus, &mut self.console_flash),
                     other => draw_nav_stub(ui, t, other),
                 }
             });
+
+        if let Some(link) = ir_memory_link {
+            self.memory_view.queue_deep_link(link);
+            self.nav = NavId::Memory;
+        }
+        for act in memory_actions {
+            match act {
+                MemoryAction::RevealIrNode(id) => {
+                    self.nav = NavId::IrGraph;
+                    ir_graph::reveal_node(&mut self.ir_view, &id);
+                }
+                MemoryAction::ShowInConsole { op_id, tool } => {
+                    self.nav = NavId::Console;
+                    self.console_flash = Some(ConsoleFlash::new(op_id, tool));
+                }
+                MemoryAction::OpenAgents => {
+                    self.nav = NavId::Agents;
+                    self.focus_chat_composer = true;
+                }
+                MemoryAction::OpenConnectionSettings => {
+                    let cur = self.settings.get();
+                    self.settings_modal
+                        .open_to(SettingsCategory::Connection, &cur);
+                }
+                MemoryAction::FocusReview => {
+                    if self.review_view.mode == ReviewMode::Collapsed {
+                        self.review_view.reopen_from_collapsed();
+                    }
+                }
+            }
+        }
 
         let modal_effect = {
             let mut mctx = ModalContext {
@@ -710,6 +817,7 @@ fn resolve_start_nav(env: Option<&str>, start_page: StartPage) -> NavId {
         "ir" | "ir_graph" | "graph" => NavId::IrGraph,
         _ => match start_page {
             StartPage::IrGraph => NavId::IrGraph,
+            StartPage::Memory => NavId::Memory,
             StartPage::Agents => NavId::Agents,
             StartPage::Console => NavId::Console,
         },

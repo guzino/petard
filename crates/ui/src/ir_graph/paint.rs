@@ -44,6 +44,11 @@ pub enum PopoverAction {
     SelectCard(String),
     ExpandGroupAndSelect { group: String, segment_id: String },
     CopyId(String),
+    InspectInMemory {
+        addr: Option<u64>,
+        label: String,
+        node_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1042,6 +1047,7 @@ pub fn draw_selection_popover(
     let shown = egui::Area::new(id)
         .order(Order::Foreground)
         .fixed_pos(rect.min)
+        .constrain(true)
         .show(ctx, |ui| {
             Frame::NONE
                 .fill(t.bg_elevated)
@@ -1149,8 +1155,38 @@ fn popover_body(ui: &mut Ui, t: &Tokens, g: &LaidGraph, card: &LaidCard) -> Opti
     }
     ui.add_space(6.0);
 
-    section_label(ui, t, "ID");
     let node_id = card_node_id(card);
+    if is_memory_inspectable(card) {
+        let addr = card
+            .props
+            .get("addr")
+            .or_else(|| card.props.get("start"))
+            .and_then(|v| v.as_u64());
+        let btn = egui::Button::new(
+            RichText::new("Inspect in Memory")
+                .size(11.0)
+                .color(t.cyan),
+        )
+        .fill(t.cyan.gamma_multiply(0.14))
+        .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.6)))
+        .corner_radius(CornerRadius::same(4))
+        .min_size(Vec2::new(0.0, 22.0));
+        if ui
+            .add(btn)
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Open this node in the Memory tab")
+            .clicked()
+        {
+            action = Some(PopoverAction::InspectInMemory {
+                addr,
+                label: format!("{} {}", card.display.title, card.display.primary),
+                node_id: node_id.clone(),
+            });
+        }
+        ui.add_space(6.0);
+    }
+
+    section_label(ui, t, "ID");
     ui.horizontal(|ui| {
         let copy = egui::Button::new(icons::glyph(ICON_CONTENT_COPY, 13.0, t.muted)).frame(false);
         if ui.add(copy).on_hover_text("Copy id").clicked() {
@@ -1216,6 +1252,16 @@ fn popover_body(ui: &mut Ui, t: &Tokens, g: &LaidGraph, card: &LaidCard) -> Opti
         }
     }
     action
+}
+
+fn is_memory_inspectable(card: &LaidCard) -> bool {
+    if matches!(card.kind, CardKind::MemoryGroup { .. }) || card.class == "memory" {
+        return true;
+    }
+    matches!(
+        card.display.badge.as_str(),
+        "mem" | "read" | "write" | "bp" | "proc" | "thr"
+    )
 }
 
 struct SegmentRow {
@@ -1523,5 +1569,34 @@ mod tests {
         assert!(!is_incident(&route, &hl(Some("c"), &["a", "b", "c"])));
         assert!(!is_incident(&route, &hl(Some("a"), &["a"])));
         assert!(is_incident(&route, &hl(None, &["a", "b"])));
+    }
+
+    #[test]
+    fn inspect_in_memory_offer_covers_memory_and_target_cards_only() {
+        use crate::ir_graph::feed::DisplayInfo;
+        let mk = |class: &str, badge: &str| LaidCard {
+            id: "c".into(),
+            kind: CardKind::Node,
+            class: class.into(),
+            display: DisplayInfo {
+                title: "t".into(),
+                primary: "p".into(),
+                badge: badge.into(),
+                ..Default::default()
+            },
+            rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 40.0)),
+            expand_rect: None,
+            dimmed: false,
+            raw_node_id: Some("n".into()),
+            props: std::collections::BTreeMap::new(),
+        };
+        assert!(is_memory_inspectable(&mk("memory", "mem")));
+        assert!(is_memory_inspectable(&mk("action", "read")));
+        assert!(is_memory_inspectable(&mk("action", "write")));
+        assert!(is_memory_inspectable(&mk("action", "bp")));
+        assert!(is_memory_inspectable(&mk("runtime", "proc")));
+        assert!(is_memory_inspectable(&mk("runtime", "thr")));
+        assert!(!is_memory_inspectable(&mk("file", "file")));
+        assert!(!is_memory_inspectable(&mk("tool", "tool")));
     }
 }
