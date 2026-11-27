@@ -256,6 +256,7 @@ impl HostState {
             "state": r.state.as_str(),
             "substate": r.substate.map(|s| s.as_str()),
             "mode": self.run_mode().as_str(),
+            "default_mode": r.default_mode.as_str(),
             "pause_id": r.pause.as_ref().map(|p| p.id),
             "pause": r.pause_json(),
             "pending_calls": r.pending_calls,
@@ -287,6 +288,7 @@ impl HostState {
 
     fn snapshot(&self) -> Value {
         json!({
+            "version": env!("CARGO_PKG_VERSION"),
             "status": self.status,
             "session_id": self.session_id,
             "last_error": self.last_error,
@@ -1081,12 +1083,24 @@ async fn handle_run_mode(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, V
     else {
         return bad("mode must be semantic_step, tool_step, or mutation_gate");
     };
+    let default_scope = match body.get("scope") {
+        None | Some(Value::Null) => false,
+        Some(v) => match v.as_str() {
+            Some("project") => false,
+            Some("default") => true,
+            _ => return bad("scope must be project or default"),
+        },
+    };
     let mut st = state.lock().await;
     if let Some(reply) = st.run.cached_reply(request_id) {
         return reply;
     }
-    let project = st.project.as_ref().map(|p| p.id.clone());
-    st.run.set_mode(project.as_deref(), mode);
+    if default_scope {
+        st.run.default_mode = mode;
+    } else {
+        let project = st.project.as_ref().map(|p| p.id.clone());
+        st.run.set_mode(project.as_deref(), mode);
+    }
     publish_run(&mut st, None);
     let reply = (200, json!({ "ok": true, "run": st.run_json() }));
     st.run.remember_reply(request_id, reply.clone());

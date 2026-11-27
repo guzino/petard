@@ -331,6 +331,8 @@ pub struct RunControl {
     pub state: RunState,
     pub substate: Option<Substate>,
     modes: HashMap<String, Mode>,
+    /// Mode for projects that never had one set explicitly.
+    pub default_mode: Mode,
     pause_requested: bool,
     step: Option<StepArm>,
     fast_forward: bool,
@@ -382,6 +384,7 @@ impl RunControl {
             state: RunState::Idle,
             substate: None,
             modes: HashMap::new(),
+            default_mode: Mode::default(),
             pause_requested: false,
             step: None,
             fast_forward: false,
@@ -409,7 +412,7 @@ impl RunControl {
         self.modes
             .get(project.unwrap_or(""))
             .copied()
-            .unwrap_or_default()
+            .unwrap_or(self.default_mode)
     }
 
     /// Takes effect at the next boundary: every boundary reads the mode afresh.
@@ -889,7 +892,10 @@ mod tests {
         let seq = rc.seq;
         assert!(rc.clear_for_project());
         assert_eq!(rc.state, RunState::Idle);
-        assert_eq!((rc.rounds.used, rc.rounds.budget), (0, DEFAULT_ROUND_BUDGET));
+        assert_eq!(
+            (rc.rounds.used, rc.rounds.budget),
+            (0, DEFAULT_ROUND_BUDGET)
+        );
         assert!(!rc.rounds.final_ && rc.last_instruction_preview.is_none());
         assert_eq!((rc.proposed, rc.proposed_revision), (false, None));
         assert_eq!(rc.seq, seq, "seq stays monotonic for control");
@@ -897,6 +903,23 @@ mod tests {
             rc.mode(Some("p1")),
             Mode::MutationGate,
             "modes stay per project"
+        );
+    }
+
+    #[test]
+    fn default_mode_covers_only_projects_without_an_explicit_mode() {
+        let mut rc = RunControl::new("e".into());
+        rc.set_mode(Some("p1"), Mode::ToolStep);
+        rc.default_mode = Mode::MutationGate;
+        assert_eq!(rc.mode(Some("p1")), Mode::ToolStep);
+        assert_eq!(rc.mode(Some("p2")), Mode::MutationGate);
+        assert_eq!(rc.mode(None), Mode::MutationGate);
+        rc.end_turn(RunState::Idle);
+        assert!(rc.clear_for_project());
+        assert_eq!(
+            rc.default_mode,
+            Mode::MutationGate,
+            "survives a project switch"
         );
     }
 

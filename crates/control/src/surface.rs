@@ -38,10 +38,24 @@ pub async fn serve_surface(
     review: PathBuf,
     state: Arc<Mutex<AppState>>,
     host: Arc<HostRoutes>,
+    sandbox_backend: &str,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind).await.context("bind surface HTTP")?;
     tracing::info!(%bind, host_guard = host.guard_label(), "petard live surface listening (HTTP + WS)");
-    serve_listener(listener, bus, review, state, host).await
+    let health = health_body(&host, sandbox_backend).into();
+    serve_listener(listener, bus, review, state, host, health).await
+}
+
+/// Fixed for the life of the process, and built once so `/health` never waits on
+/// `AppState` (held across a running `continue`).
+fn health_body(host: &HostRoutes, sandbox_backend: &str) -> String {
+    json!({
+        "ok": true,
+        "host_guard": host.guard_label(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "sandbox_backend": sandbox_backend,
+    })
+    .to_string()
 }
 
 async fn serve_listener(
@@ -50,6 +64,7 @@ async fn serve_listener(
     review: PathBuf,
     state: Arc<Mutex<AppState>>,
     host: Arc<HostRoutes>,
+    health: Arc<str>,
 ) -> Result<()> {
     loop {
         let (stream, peer) = listener.accept().await?;
@@ -57,8 +72,9 @@ async fn serve_listener(
         let review = review.clone();
         let state = Arc::clone(&state);
         let host = Arc::clone(&host);
+        let health = Arc::clone(&health);
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(stream, bus, review, state, host).await {
+            if let Err(e) = handle_conn(stream, bus, review, state, host, health).await {
                 tracing::debug!(%peer, "surface client ended: {e:#}");
             }
         });
@@ -101,6 +117,7 @@ async fn handle_conn(
     review: PathBuf,
     state: Arc<Mutex<AppState>>,
     host: Arc<HostRoutes>,
+    health: Arc<str>,
 ) -> Result<()> {
     // Full request (headers + body) so POST /api/project is not truncated mid-body.
     let raw = read_http_message(&mut stream, 4 * 1024 * 1024).await?;
@@ -121,8 +138,7 @@ async fn handle_conn(
     }
 
     if path == "/health" {
-        let body = json!({ "ok": true, "host_guard": host.guard_label() }).to_string();
-        write_http(&mut stream, 200, "application/json", body.as_bytes()).await?;
+        write_http(&mut stream, 200, "application/json", health.as_bytes()).await?;
         return Ok(());
     }
     if HostRoutes::is_host_route(method_of(&req), path) {
@@ -1279,6 +1295,24 @@ mod tests {
     }
 
     #[test]
+    fn health_reports_guard_version_and_sandbox_backend() {
+        let gate = Arc::new(crate::debug::InterruptGate::default());
+        for (token, guard) in [(None, "off"), (Some("s3cre".to_string()), "on")] {
+            let host = HostRoutes::new(Arc::clone(&gate), token);
+            let body: Value = serde_json::from_str(&health_body(&host, "docker")).unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "ok": true,
+                    "host_guard": guard,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "sandbox_backend": "docker",
+                })
+            );
+        }
+    }
+
+    #[test]
     fn review_api_paths_and_headers() {
         assert!(is_review_api("/api/review"));
         assert!(is_review_api("/api/review/approve"));
@@ -1337,6 +1371,7 @@ mod tests {
             (Arc::new(app.events.clone()), app.session.interrupt_gate())
         };
         let host = Arc::new(HostRoutes::new(Arc::clone(&gate), Some("tok".into())));
+        let health = health_body(&host, "strong-docker").into();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         tokio::spawn(serve_listener(
@@ -1345,6 +1380,7 @@ mod tests {
             base.join("review"),
             Arc::clone(&state),
             host,
+            health,
         ));
 
         // Same shape as MCP `continue`: the AppState lock is held across waitpid.
@@ -1385,6 +1421,8 @@ mod tests {
             assert!(took < Duration::from_millis(100), "{path} took {took:?}");
             if path == "/health" {
                 assert_eq!(body["host_guard"], "on");
+                assert_eq!(body["sandbox_backend"], "strong-docker");
+                assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
             }
         }
 
@@ -1449,6 +1487,7 @@ mod tests {
             (Arc::new(app.events.clone()), app.session.interrupt_gate())
         };
         let host = Arc::new(HostRoutes::new(Arc::clone(&gate), Some("tok".into())));
+        let health = health_body(&host, "docker").into();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         tokio::spawn(serve_listener(
@@ -1457,6 +1496,7 @@ mod tests {
             base.join("review"),
             Arc::clone(&state),
             host,
+            health,
         ));
         (addr, state, gate)
     }

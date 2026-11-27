@@ -19,7 +19,7 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 
 | Method | Path | Proxies to host | Notes |
 |--------|------|-----------------|-------|
-| GET | `/health` | — | `{ "ok": true, "host_guard": "on|off" }` |
+| GET | `/health` | — | `{ "ok": true, "host_guard": "on|off", "version": "0.1.0", "sandbox_backend": "docker|strong-docker|..." }`; fixed per process, never waits on the debugger |
 | GET | `/api/host/status` | `GET /status` | Session snapshot |
 | GET | `/api/host/last_error` | `GET /last_error` | Same snapshot |
 | POST | `/api/host/start` | `POST /start` | Attach / stub turn |
@@ -65,6 +65,7 @@ Any `/api/host/<rest>` is forwarded to host `/<rest>` (including query string).
 
 ```json
 {
+  "version": "0.1.0",
   "status": "idle|starting|running|stopping|error",
   "session_id": "host-N",
   "last_error": null,
@@ -87,6 +88,10 @@ Starts an offline **stub** MCP turn (attach). Returns status snapshot (`starting
 #### `POST /stop`
 
 Cancels an in-flight turn; returns snapshot.
+
+#### `POST /run/mode`
+
+Body: `{ "mode": "semantic_step|tool_step|mutation_gate", "request_id": "uuid", "scope": "project|default" }`. `scope` is optional and defaults to `project`, which sets the active project's step mode. `default` sets the mode used by every project that has no mode of its own (it is in memory, so it resets when the host restarts). Returns `200 {"ok": true, "run": {...}}`; `run.mode` is the active project's effective mode and `run.default_mode` the default. An unknown `mode` or `scope` returns `400`.
 
 #### `POST /project`
 

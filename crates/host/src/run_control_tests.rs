@@ -385,6 +385,69 @@ async fn invalid_actions_are_409_with_allowed_over_http() {
     assert_eq!(snapshot["run"]["guard"], "off");
 }
 
+#[tokio::test]
+async fn run_mode_scope_default_seeds_projects_without_their_own_mode() {
+    let r = rig(script(vec![]), false, false).await;
+    let set = |mode: &str, scope: Value| {
+        let mut body = json!({ "mode": mode, "request_id": rid() });
+        if !scope.is_null() {
+            body["scope"] = scope;
+        }
+        body
+    };
+
+    let (code, out) = handle_run_mode(&r.state, &set("mutation_gate", json!("default"))).await;
+    assert_eq!(code, 200);
+    assert_eq!(out["run"]["default_mode"], "mutation_gate");
+    assert_eq!(
+        out["run"]["mode"], "mutation_gate",
+        "proj-run had no mode of its own"
+    );
+
+    let (_, out) = handle_run_mode(&r.state, &set("tool_step", json!("project"))).await;
+    assert_eq!(out["run"]["mode"], "tool_step");
+    assert_eq!(out["run"]["default_mode"], "mutation_gate");
+
+    r.state.lock().await.project.as_mut().unwrap().id = "proj-new".into();
+    let snapshot = r.state.lock().await.snapshot();
+    assert_eq!(
+        snapshot["run"]["mode"], "mutation_gate",
+        "a new project starts from the default"
+    );
+
+    let (_, out) = handle_run_mode(&r.state, &set("semantic_step", Value::Null)).await;
+    assert_eq!(
+        out["run"]["mode"], "semantic_step",
+        "no scope means project scope"
+    );
+    assert_eq!(out["run"]["default_mode"], "mutation_gate");
+
+    r.state.lock().await.project.as_mut().unwrap().id = "proj-run".into();
+    let snapshot = r.state.lock().await.snapshot();
+    assert_eq!(
+        snapshot["run"]["mode"], "tool_step",
+        "explicit project modes are kept"
+    );
+
+    let (code, out) = handle_run_mode(&r.state, &set("tool_step", json!("global"))).await;
+    assert_eq!((code, out["error"].as_str()), (400, Some("bad_request")));
+    let (code, _) = handle_run_mode(&r.state, &set("tool_step", json!(7))).await;
+    assert_eq!(code, 400);
+    assert_eq!(
+        r.state.lock().await.snapshot()["run"]["default_mode"],
+        "mutation_gate",
+        "a rejected scope changes nothing"
+    );
+}
+
+#[tokio::test]
+async fn status_reports_the_host_version() {
+    let r = rig(script(vec![]), false, false).await;
+    let snapshot = r.state.lock().await.snapshot();
+    assert_eq!(snapshot["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(snapshot["run"]["default_mode"], "semantic_step");
+}
+
 // Checks 9 and 14: Pause mid model call lands at pre(first) with all calls pending;
 // three Tool Steps run exactly three calls.
 #[tokio::test]
