@@ -856,7 +856,8 @@ impl IrGraph {
     }
 
     /// Human UI graph DTO for native IR panel (`GET /api/ir`).
-    /// Arrays + `class`/`flow` for purple(logic)/cyan(memory); soft-capped.
+    /// Arrays + `class`/`flow` for purple(logic)/cyan(memory) + per-node `display`
+    /// hints + derived `within` edges; soft-capped. View-only: canonical IR is untouched.
     pub fn ui_view(&self, limit: usize) -> Value {
         let limit = limit.max(1);
         let mut node_ids: Vec<NodeId> = self.nodes.keys().cloned().collect();
@@ -867,6 +868,7 @@ impl IrGraph {
             node_ids.truncate(limit);
         }
         let id_set: std::collections::BTreeSet<_> = node_ids.iter().cloned().collect();
+        let regions = self.region_spans();
 
         let nodes: Vec<Value> = node_ids
             .iter()
@@ -878,34 +880,55 @@ impl IrGraph {
                     "label": n.label,
                     "class": node_ui_class(n.kind),
                     "props": n.props,
+                    "display": node_display(n, &regions),
                 })
             })
             .collect();
 
+        let class_of = |id: &str| {
+            self.nodes
+                .get(id)
+                .map(|n| node_ui_class(n.kind))
+                .unwrap_or("logic")
+        };
         let mut edges: Vec<Value> = self
             .edges
             .values()
             .filter(|e| id_set.contains(&e.from) && id_set.contains(&e.to))
             .map(|e| {
-                let from_class = self
-                    .nodes
-                    .get(&e.from)
-                    .map(|n| node_ui_class(n.kind))
-                    .unwrap_or("logic");
-                let to_class = self
-                    .nodes
-                    .get(&e.to)
-                    .map(|n| node_ui_class(n.kind))
-                    .unwrap_or("logic");
                 json!({
                     "id": e.id,
                     "kind": e.kind,
                     "from": e.from,
                     "to": e.to,
-                    "flow": edge_ui_flow(e.kind, from_class, to_class),
+                    "flow": edge_ui_flow(class_of(&e.from), class_of(&e.to)),
+                    "derived": false,
                 })
             })
             .collect();
+
+        let visible_regions: Vec<&RegionSpan> =
+            regions.iter().filter(|r| id_set.contains(&r.id)).collect();
+        let mut derived_edge_count = 0usize;
+        for n in node_ids.iter().filter_map(|id| self.nodes.get(id)) {
+            if n.kind == NodeKind::MemoryRegion {
+                continue;
+            }
+            let Some(addr) = n.props.get("addr").and_then(Value::as_u64) else {
+                continue;
+            };
+            if let Some(region) = containing_region(visible_regions.iter().copied(), addr) {
+                derived_edge_count += 1;
+                edges.push(json!({
+                    "id": format!("within:{}->{}", n.id, region.id),
+                    "kind": "within",
+                    "from": n.id,
+                    "to": region.id,
+                    "flow": "memory",
+                    "derived": true,
+                }));
+            }
+        }
         edges.sort_by(|a, b| {
             let ai = a.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let bi = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -922,10 +945,29 @@ impl IrGraph {
             "source": "live",
             "node_count": total_nodes,
             "edge_count": self.edges.len(),
+            "derived_edge_count": derived_edge_count,
             "truncated": truncated,
             "nodes": nodes,
             "edges": edges,
         })
+    }
+
+    fn region_spans(&self) -> Vec<RegionSpan> {
+        self.nodes
+            .values()
+            .filter(|n| n.kind == NodeKind::MemoryRegion)
+            .filter_map(|n| {
+                let start = n.props.get("start").and_then(Value::as_u64)?;
+                let end = n.props.get("end").and_then(Value::as_u64)?;
+                Some(RegionSpan {
+                    id: n.id.clone(),
+                    start,
+                    end,
+                    group: region_group(n),
+                    perms: prop_str(n, "perms").unwrap_or_default().to_string(),
+                })
+            })
+            .collect()
     }
 
     /// Compact IR subgraph for the live board companion pane.
@@ -1044,17 +1086,279 @@ impl IrGraph {
 
 fn node_ui_class(kind: NodeKind) -> &'static str {
     match kind {
-        NodeKind::MemoryRegion => "memory",
+        NodeKind::MemoryRegion | NodeKind::AddressRange | NodeKind::Patch => "memory",
         _ => "logic",
     }
 }
 
-fn edge_ui_flow(kind: EdgeKind, from_class: &str, to_class: &str) -> &'static str {
-    if matches!(kind, EdgeKind::MapsTo) || from_class == "memory" || to_class == "memory" {
+fn edge_ui_flow(from_class: &str, to_class: &str) -> &'static str {
+    if from_class == "memory" || to_class == "memory" {
         "memory"
     } else {
         "data"
     }
+}
+
+/// Address span of a MemoryRegion node, used for `within` edges and `in:` rows.
+struct RegionSpan {
+    id: NodeId,
+    start: u64,
+    end: u64,
+    group: String,
+    perms: String,
+}
+
+/// Smallest region whose `[start, end)` contains `addr` (ties broken by id).
+fn containing_region<'a>(
+    regions: impl Iterator<Item = &'a RegionSpan>,
+    addr: u64,
+) -> Option<&'a RegionSpan> {
+    regions
+        .filter(|r| r.start <= addr && addr < r.end)
+        .min_by(|a, b| {
+            (a.end - a.start)
+                .cmp(&(b.end - b.start))
+                .then_with(|| a.id.cmp(&b.id))
+        })
+}
+
+fn prop_str<'a>(n: &'a Node, key: &str) -> Option<&'a str> {
+    n.props.get(key).and_then(Value::as_str)
+}
+
+fn prop_u64(n: &Node, key: &str) -> Option<u64> {
+    n.props.get(key).and_then(Value::as_u64)
+}
+
+fn prop_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn path_basename(path: &str) -> &str {
+    path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path)
+}
+
+fn path_dir(path: &str) -> &str {
+    match path.trim_end_matches('/').rsplit_once('/') {
+        Some(("", _)) => "/",
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+/// Grouping key for MemoryRegion nodes: pseudo-path (`[stack]`), basename, `jit`, or `anon`.
+fn region_group(n: &Node) -> String {
+    let path = prop_str(n, "path").unwrap_or_default();
+    if n.props.get("jit_like").and_then(Value::as_bool) == Some(true) {
+        "jit".into()
+    } else if path.is_empty() {
+        "anon".into()
+    } else if path.starts_with('[') {
+        path.into()
+    } else {
+        path_basename(path).into()
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 3] = ["KiB", "MiB", "GiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value.fract() == 0.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn thread_state_text(state: &str) -> &str {
+    match state {
+        "R" => "running",
+        "S" => "sleeping",
+        "D" => "disk wait",
+        "T" => "stopped",
+        "t" => "traced",
+        "Z" => "zombie",
+        "X" => "dead",
+        other => other,
+    }
+}
+
+fn kind_name(kind: NodeKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{kind:?}").to_lowercase())
+}
+
+fn kind_badge(kind: NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Module => "mod",
+        NodeKind::Function => "fn",
+        NodeKind::Type => "type",
+        NodeKind::Variable => "var",
+        NodeKind::BasicBlock => "bb",
+        NodeKind::Process => "proc",
+        NodeKind::Thread => "thr",
+        NodeKind::MemoryRegion => "mem",
+        NodeKind::AddressRange => "read",
+        NodeKind::Breakpoint => "bp",
+        NodeKind::Patch => "write",
+        NodeKind::Test => "test",
+        NodeKind::Trace => "trace",
+        NodeKind::Snapshot => "snap",
+        NodeKind::Contract => "contract",
+        NodeKind::IntentNote => "note",
+    }
+}
+
+/// `in: <group> <perms>` row for address-bearing nodes, when a region contains the address.
+fn within_row(addr: Option<u64>, regions: &[RegionSpan]) -> Option<(String, String)> {
+    let region = containing_region(regions.iter(), addr?)?;
+    let place = if region.perms.is_empty() {
+        region.group.clone()
+    } else {
+        format!("{} {}", region.group, region.perms)
+    };
+    Some(("in".into(), place))
+}
+
+/// View-only card hints for the native IR Graph (`display` in `GET /api/ir`).
+fn node_display(n: &Node, regions: &[RegionSpan]) -> Value {
+    let mut title = kind_name(n.kind).replace('_', " ").to_uppercase();
+    let mut primary = n.label.clone();
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut tag: Option<String> = None;
+    let mut group: Option<String> = None;
+    let mut dimmed = false;
+
+    match n.kind {
+        NodeKind::Process => {
+            if let Some(binary) = prop_str(n, "binary").filter(|b| !b.is_empty()) {
+                primary = path_basename(binary).into();
+            }
+            if let Some(pid) = n.props.get("pid") {
+                rows.push(("pid".into(), prop_text(pid)));
+            }
+            if let Some(state) = prop_str(n, "state") {
+                rows.push(("state".into(), state.into()));
+            }
+            if let Some(maps) = prop_u64(n, "maps_total") {
+                rows.push(("maps".into(), maps.to_string()));
+            }
+            let live = n.props.get("live").and_then(Value::as_bool) == Some(true);
+            if live {
+                tag = Some("live".into());
+            }
+            dimmed = !live;
+        }
+        NodeKind::Thread => {
+            if let Some(tid) = n.props.get("tid") {
+                primary = format!("tid {}", prop_text(tid));
+            }
+            if let Some(state) = prop_str(n, "state") {
+                rows.push(("state".into(), thread_state_text(state).into()));
+            }
+        }
+        NodeKind::Module => {
+            let path = prop_str(n, "path").unwrap_or(n.label.as_str());
+            primary = path_basename(path).into();
+            let dir = path_dir(path);
+            if !dir.is_empty() {
+                rows.push(("dir".into(), dir.into()));
+            }
+            tag = Some("elf".into());
+        }
+        NodeKind::Breakpoint => {
+            if let Some(addr) = prop_str(n, "addr_hex") {
+                primary = addr.into();
+            }
+            if let Some(kind) = prop_str(n, "kind") {
+                rows.push(("kind".into(), kind.into()));
+            }
+            if let Some(hits) = n.props.get("hit_count") {
+                rows.push(("hits".into(), prop_text(hits)));
+            }
+            rows.extend(within_row(prop_u64(n, "addr"), regions));
+            tag = n
+                .props
+                .get("runtime_id")
+                .map(|id| format!("#{}", prop_text(id)));
+        }
+        NodeKind::AddressRange | NodeKind::Patch => {
+            title = if n.kind == NodeKind::Patch {
+                "WRITE".into()
+            } else if prop_str(n, "op") == Some("read_memory") {
+                "READ".into()
+            } else {
+                "ADDR RANGE".into()
+            };
+            let len = prop_u64(n, "len");
+            if let Some(addr) = prop_str(n, "addr_hex") {
+                primary = match len {
+                    Some(len) => format!("{addr} +{len}"),
+                    None => addr.into(),
+                };
+            }
+            rows.extend(within_row(prop_u64(n, "addr"), regions));
+            tag = len.map(|len| format!("{len} B"));
+        }
+        NodeKind::MemoryRegion => {
+            let key = region_group(n);
+            title = match key.as_str() {
+                "[stack]" => "STACK",
+                "[heap]" => "HEAP",
+                "[vdso]" => "VDSO",
+                "[vvar]" => "VVAR",
+                "jit" => "JIT",
+                _ => "MEMORY",
+            }
+            .into();
+            primary = key.clone();
+            let start = prop_u64(n, "start");
+            if let (Some(start), Some(end)) = (start, prop_u64(n, "end")) {
+                rows.push(("size".into(), format_bytes(end.saturating_sub(start))));
+            }
+            let perms = prop_str(n, "perms").map(str::to_string);
+            if let Some(perms) = &perms {
+                rows.push(("perms".into(), perms.clone()));
+            }
+            if let Some(start) = start {
+                rows.push(("base".into(), format!("0x{start:x}")));
+            }
+            tag = perms;
+            group = Some(key);
+        }
+        _ => {
+            rows.extend(
+                n.props
+                    .iter()
+                    .take(2)
+                    .map(|(k, v)| (k.clone(), prop_text(v))),
+            );
+        }
+    }
+    rows.truncate(3);
+
+    json!({
+        "title": title,
+        "badge": kind_badge(n.kind),
+        "primary": primary,
+        "rows": rows,
+        "tag": tag,
+        "group": group,
+        "dimmed": dimmed,
+    })
 }
 
 fn companion_kinds(tool: Option<&str>) -> Vec<NodeKind> {
@@ -1167,6 +1471,234 @@ mod tests {
         let edges = view["edges"].as_array().expect("edges");
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0]["flow"], "memory");
+        assert_eq!(edges[0]["derived"], false);
+    }
+
+    const LD_START: u64 = 0x7a4a_738f_3000;
+    const LD_END: u64 = 0x7a4a_7391_9000;
+    const BP_ADDR: u64 = 0x7a4a_7390_cb70;
+
+    /// Mirrors the live `hello` session: process, thread, module, maps, bp, read.
+    fn live_like_graph() -> (IrGraph, NodeId) {
+        let mut g = IrGraph::new();
+        let pid = g.set_process(40, "/usr/local/bin/hello", &[], "stopped", "t");
+        if let Some(node) = g.nodes.get_mut(&pid) {
+            node.props.insert("maps_total".into(), json!(11));
+        }
+        let ld = "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2";
+        g.sync_memory_maps(
+            &[
+                (
+                    0x60e4_e2a8_f000,
+                    0x60e4_e2a9_0000,
+                    "r-xp",
+                    "/usr/local/bin/hello",
+                ),
+                (LD_START, LD_END, "r-xp", ld),
+                (0x7ffd_9e2c_a000, 0x7ffd_9e2e_b000, "rw-p", "[stack]"),
+            ],
+            &pid,
+        );
+        g.sync_threads(&pid, &[(40, "t")]);
+        g.sync_breakpoints(
+            std::iter::once((1, BP_ADDR, true, 0, "software".to_string(), None)),
+            Some(&pid),
+        );
+        g.record_memory_op(BP_ADDR, 32, "read_memory", Some(&pid));
+        (g, pid)
+    }
+
+    fn view_node<'a>(view: &'a Value, id: &str) -> &'a Value {
+        view["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .find(|n| n["id"] == id)
+            .unwrap_or_else(|| panic!("node {id}"))
+    }
+
+    fn rows(display: &Value) -> Vec<(String, String)> {
+        serde_json::from_value(display["rows"].clone()).expect("rows")
+    }
+
+    fn row(key: &str, value: &str) -> (String, String) {
+        (key.to_string(), value.to_string())
+    }
+
+    #[test]
+    fn ui_view_display_hints_per_kind() {
+        let (g, pid) = live_like_graph();
+        let view = g.ui_view(200);
+
+        let process = &view_node(&view, &pid)["display"];
+        assert_eq!(process["title"], "PROCESS");
+        assert_eq!(process["badge"], "proc");
+        assert_eq!(process["primary"], "hello");
+        assert_eq!(
+            rows(process),
+            vec![row("pid", "40"), row("state", "stopped"), row("maps", "11")]
+        );
+        assert_eq!(process["tag"], "live");
+        assert_eq!(process["dimmed"], false);
+
+        let thread = &view_node(&view, "thread:40")["display"];
+        assert_eq!(thread["badge"], "thr");
+        assert_eq!(thread["primary"], "tid 40");
+        assert_eq!(rows(thread), vec![row("state", "traced")]);
+
+        let module = &view_node(&view, "module:/usr/local/bin/hello")["display"];
+        assert_eq!(module["badge"], "mod");
+        assert_eq!(module["primary"], "hello");
+        assert_eq!(rows(module), vec![row("dir", "/usr/local/bin")]);
+        assert_eq!(module["tag"], "elf");
+
+        let ld_id = format!("memory_region:0x{LD_START:x}-0x{LD_END:x}");
+        let ld = &view_node(&view, &ld_id)["display"];
+        assert_eq!(ld["title"], "MEMORY");
+        assert_eq!(ld["badge"], "mem");
+        assert_eq!(ld["primary"], "ld-linux-x86-64.so.2");
+        assert_eq!(ld["group"], "ld-linux-x86-64.so.2");
+        assert_eq!(
+            rows(ld),
+            vec![
+                row("size", "152 KiB"),
+                row("perms", "r-xp"),
+                row("base", "0x7a4a738f3000"),
+            ]
+        );
+        assert_eq!(ld["tag"], "r-xp");
+
+        let stack = &view_node(&view, "memory_region:0x7ffd9e2ca000-0x7ffd9e2eb000")["display"];
+        assert_eq!(stack["title"], "STACK");
+        assert_eq!(stack["group"], "[stack]");
+        assert_eq!(rows(stack)[0], row("size", "132 KiB"));
+
+        let bp = &view_node(&view, "breakpoint:0x7a4a7390cb70")["display"];
+        assert_eq!(bp["title"], "BREAKPOINT");
+        assert_eq!(bp["badge"], "bp");
+        assert_eq!(bp["primary"], "0x7a4a7390cb70");
+        assert_eq!(
+            rows(bp),
+            vec![
+                row("kind", "software"),
+                row("hits", "0"),
+                row("in", "ld-linux-x86-64.so.2 r-xp"),
+            ]
+        );
+        assert_eq!(bp["tag"], "#1");
+
+        let read = &view_node(&view, "address_range:0x7a4a7390cb70:32:read_memory")["display"];
+        assert_eq!(read["title"], "READ");
+        assert_eq!(read["badge"], "read");
+        assert_eq!(read["primary"], "0x7a4a7390cb70 +32");
+        assert_eq!(rows(read), vec![row("in", "ld-linux-x86-64.so.2 r-xp")]);
+        assert_eq!(read["tag"], "32 B");
+    }
+
+    #[test]
+    fn ui_view_dims_dead_processes() {
+        let mut g = IrGraph::new();
+        let pid = g.set_process(34, "/usr/local/bin/hello", &[], "reset", "t");
+        let view = g.ui_view(200);
+        let display = &view_node(&view, &pid)["display"];
+        assert_eq!(display["dimmed"], true);
+        assert_eq!(display["tag"], Value::Null);
+    }
+
+    #[test]
+    fn ui_view_classifies_memory_ops_and_flow_by_endpoint() {
+        let (g, pid) = live_like_graph();
+        let view = g.ui_view(200);
+
+        let read_id = "address_range:0x7a4a7390cb70:32:read_memory";
+        assert_eq!(view_node(&view, read_id)["class"], "memory");
+        assert_eq!(
+            view_node(&view, "breakpoint:0x7a4a7390cb70")["class"],
+            "logic"
+        );
+
+        let edges = view["edges"].as_array().expect("edges");
+        let flow_of = |from: &str, to: &str| {
+            edges
+                .iter()
+                .find(|e| e["from"] == from && e["to"] == to && e["derived"] == false)
+                .map(|e| e["flow"].clone())
+                .unwrap_or_else(|| panic!("edge {from} -> {to}"))
+        };
+        assert_eq!(flow_of("breakpoint:0x7a4a7390cb70", &pid), "data");
+        assert_eq!(flow_of(read_id, &pid), "memory");
+        assert_eq!(flow_of(&pid, "thread:40"), "data");
+    }
+
+    #[test]
+    fn ui_view_derives_within_edges_without_touching_canonical_ir() {
+        let (mut g, pid) = live_like_graph();
+        g.record_memory_op(0x10, 8, "read_memory", Some(&pid));
+        let canonical_before = g.canonical_json().expect("canonical json");
+        let view = g.ui_view(200);
+        assert_eq!(
+            g.canonical_json().expect("canonical json"),
+            canonical_before
+        );
+        assert!(!canonical_before.contains("\"within"));
+
+        let ld_id = format!("memory_region:0x{LD_START:x}-0x{LD_END:x}");
+        let within: Vec<&Value> = view["edges"]
+            .as_array()
+            .expect("edges")
+            .iter()
+            .filter(|e| e["kind"] == "within")
+            .collect();
+        let targets: Vec<(&str, &str)> = within
+            .iter()
+            .map(|e| (e["from"].as_str().unwrap(), e["to"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                (
+                    "address_range:0x7a4a7390cb70:32:read_memory",
+                    ld_id.as_str()
+                ),
+                ("breakpoint:0x7a4a7390cb70", ld_id.as_str()),
+            ]
+        );
+        for e in &within {
+            assert_eq!(e["flow"], "memory");
+            assert_eq!(e["derived"], true);
+        }
+        assert_eq!(view["derived_edge_count"], 2);
+        assert_eq!(view["edge_count"], g.edges.len());
+    }
+
+    #[test]
+    fn containing_region_prefers_smallest_span() {
+        let wide = RegionSpan {
+            id: "memory_region:wide".into(),
+            start: 0x1000,
+            end: 0x9000,
+            group: "anon".into(),
+            perms: String::new(),
+        };
+        let narrow = RegionSpan {
+            id: "memory_region:narrow".into(),
+            start: 0x2000,
+            end: 0x3000,
+            group: "jit".into(),
+            perms: "r-xp".into(),
+        };
+        let spans = [wide, narrow];
+        let hit = containing_region(spans.iter(), 0x2abc).expect("hit");
+        assert_eq!(hit.id, "memory_region:narrow");
+        assert!(containing_region(spans.iter(), 0x9000).is_none());
+    }
+
+    #[test]
+    fn format_bytes_uses_binary_units() {
+        assert_eq!(format_bytes(32), "32 B");
+        assert_eq!(format_bytes(4096), "4 KiB");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3 MiB");
     }
 
     #[test]

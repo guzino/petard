@@ -148,17 +148,53 @@ Live in-memory IR for the native Semantic IR Graph panel. Query: optional `limit
   "source": "live",
   "node_count": 18,
   "edge_count": 17,
+  "derived_edge_count": 2,
   "truncated": false,
   "nodes": [
-    { "id": "…", "kind": "process", "label": "…", "class": "logic|memory", "props": {} }
+    {
+      "id": "breakpoint:0x7a4a7390cb70",
+      "kind": "breakpoint",
+      "label": "bp@software@0x7a4a7390cb70",
+      "class": "logic",
+      "props": {},
+      "display": {
+        "title": "BREAKPOINT",
+        "badge": "bp",
+        "primary": "0x7a4a7390cb70",
+        "rows": [["kind", "software"], ["hits", "0"], ["in", "ld-linux-x86-64.so.2 r-xp"]],
+        "tag": "#1",
+        "group": null,
+        "dimmed": false
+      }
+    }
   ],
   "edges": [
-    { "id": "…", "kind": "contains", "from": "…", "to": "…", "flow": "data|memory" }
+    { "id": "…", "kind": "contains", "from": "…", "to": "…", "flow": "data|memory", "derived": false },
+    { "id": "within:breakpoint:0x7a4a7390cb70->memory_region:0x7a4a738f3000-0x7a4a73919000",
+      "kind": "within", "from": "breakpoint:0x7a4a7390cb70",
+      "to": "memory_region:0x7a4a738f3000-0x7a4a73919000", "flow": "memory", "derived": true }
   ]
 }
 ```
 
-`class=memory` is `memory_region` only (cyan); other kinds are `logic` (purple). `flow=memory` when an endpoint is memory-class or edge kind is `maps_to`; else `data`. Projected file `/review/ir.json` remains the human-review artifact and is not required for live paint.
+- `class=memory` for `memory_region`, `address_range` (reads) and `patch` (writes), painted cyan; every other kind is `logic` (purple).
+- `flow=memory` when either endpoint is memory-class, else `data`. So `breakpoint -maps_to-> process` is `data`.
+- `display` is a view-only card hint per node:
+
+  | Field | Meaning |
+  |-------|---------|
+  | `title` | Uppercase card title (`PROCESS`, `STACK`, `READ`, ...) |
+  | `badge` | Short kind: `proc`, `thr`, `mod`, `fn`, `bp`, `read`, `write`, `mem`, `test`, `note`, ... |
+  | `primary` | One-line identity (binary basename, `tid N`, hex address, region group) |
+  | `rows` | Up to 3 `[key, value]` pairs, pre-formatted (hex addresses, `KiB` sizes) |
+  | `tag` | Short corner chip or `null` (`live`, `#1`, `32 B`, `r-xp`) |
+  | `group` | Memory grouping key on `memory_region` (basename, `[stack]`, `[heap]`, `[vdso]`, `[vvar]`, `anon`, `jit`), else `null` |
+  | `dimmed` | `true` for processes that are no longer live |
+
+- `within` edges are derived, not stored. Each node with `props.addr` gets one to the smallest visible `memory_region` whose `[start, end)` contains that address. These edges have `flow: "memory"`, `derived: true`, and are counted in `derived_edge_count`. `edge_count` stays the canonical edge total.
+- `display`, `derived` and `within` exist only in this view. Canonical `IrGraph`, `/review/ir.json` and snapshot diffs are unchanged.
+
+Projected file `/review/ir.json` remains the human-review artifact and is not required for live paint.
 
 #### `GET /api/ir/delta?since_version=N` (surface only)
 
