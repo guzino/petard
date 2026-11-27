@@ -57,7 +57,7 @@ impl AppState {
     }
 
     pub fn emit_constraints(&self) {
-        let items = review::constraint_items(&self.session.ir);
+        let items = review::constraint_items(&self.session.ir, self.review.active_project_id());
         self.events
             .emit_constraint_changed(items.len(), &review::constraints_hash(&items));
     }
@@ -602,10 +602,19 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                     .unwrap_or("contract");
                 let target = args.get("target").and_then(|v| v.as_str());
                 let expression = args.get("expression").and_then(|v| v.as_str());
+                let project_id = app.review.active_project_id().map(str::to_string);
                 let (node_id, edge_id) = app
                     .session
                     .ir
-                    .apply_constraint(key, kind, text, target, expression, ConstraintSource::Agent)
+                    .apply_constraint(
+                        key,
+                        kind,
+                        text,
+                        target,
+                        expression,
+                        ConstraintSource::Agent,
+                        project_id.as_deref(),
+                    )
                     .map_err(|e| anyhow::anyhow!(e))?;
                 app.emit_constraints();
                 Ok(json!({
@@ -675,6 +684,7 @@ async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Res
                         .get("source")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
+                    project_id: app.review.active_project_id().map(str::to_string),
                     rev,
                     tree_hash,
                 };

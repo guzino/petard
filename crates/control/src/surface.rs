@@ -431,6 +431,7 @@ impl ConstraintReq {
 
     fn apply(&self, app: &mut AppState) -> std::result::Result<String, Reply> {
         let (key, kind) = self.validated()?;
+        let project_id = app.review.active_project_id().map(str::to_string);
         let (id, _) = app
             .session
             .ir
@@ -441,14 +442,16 @@ impl ConstraintReq {
                 self.target.as_deref(),
                 self.expression.as_deref(),
                 ConstraintSource::Human,
+                project_id.as_deref(),
             )
             .map_err(Reply::bad)?;
         Ok(id)
     }
 }
 
-fn constraints_body(app: &AppState) -> Value {
-    let items = review::constraint_items(&app.session.ir);
+fn constraints_body(app: &AppState, project_override: Option<&str>) -> Value {
+    let project_id = project_override.or_else(|| app.review.active_project_id());
+    let items = review::constraint_items(&app.session.ir, project_id);
     json!({ "hash": review::constraints_hash(&items), "constraints": items })
 }
 
@@ -473,7 +476,11 @@ async fn review_api(
         ("POST", "/api/review/reject") => post_reject(body, state).await,
         ("POST", "/api/review/export") => post_export(body, state).await,
         ("GET", "/api/constraints") => {
-            with_app(state, |app| Reply::ok(constraints_body(app))).await
+            let project_override = params.get("project_id").cloned();
+            with_app(state, move |app| {
+                Reply::ok(constraints_body(app, project_override.as_deref()))
+            })
+            .await
         }
         ("POST", "/api/constraints") => post_constraint(body, state).await,
         ("DELETE", p) if p.starts_with("/api/constraints/") => {
@@ -518,21 +525,28 @@ async fn get_view(
         .or(if_none_match)
         .map(|s| s.trim().trim_matches('"').to_string());
     let view = with_app(state, move |app| {
-        let snapshots = app.snapshots.list_meta().unwrap_or_default();
         let AppState {
-            session, review, ..
+            session,
+            review,
+            snapshots,
+            ..
         } = app;
-        review.view(&session.ir, snapshots, q)
+        review.view_if_changed(
+            &session.ir,
+            || snapshots.list_meta().unwrap_or_default(),
+            q,
+            seen.as_deref(),
+        )
     })
     .await?
     .map_err(Reply::error)?;
-    if seen.as_deref() == Some(view.etag.as_str()) {
+    let Some(view) = view else {
         return Ok(Reply {
             status: 304,
             content_type: "application/json; charset=utf-8",
             body: Vec::new(),
         });
-    }
+    };
     serde_json::to_value(&view)
         .map(Reply::ok)
         .map_err(|e| Reply::error(e.into()))
@@ -584,6 +598,7 @@ async fn post_session(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
                 &session.ir,
             )
             .map_err(Reply::error)?;
+        app.emit_constraints();
         app.emit_projection();
         Ok(Reply::ok(out))
     })
@@ -687,7 +702,7 @@ async fn post_reject(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
 async fn post_export(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
     let req: ExportReq = parse_body(body)?;
     with_app(state, move |app| {
-        let constraints = review::constraint_items(&app.session.ir);
+        let constraints = review::constraint_items(&app.session.ir, app.review.active_project_id());
         let out = app
             .review
             .export(req.revision, &req.mode, &constraints)
@@ -703,7 +718,7 @@ async fn post_constraint(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
     with_app(state, move |app| {
         let id = req.apply(app)?;
         app.emit_constraints();
-        let mut out = constraints_body(app);
+        let mut out = constraints_body(app, None);
         out["ok"] = json!(true);
         out["id"] = json!(id);
         Ok(Reply::ok(out))
@@ -719,7 +734,7 @@ async fn retire_constraint(id: String, state: &Arc<Mutex<AppState>>) -> Routed {
             .retire_constraint(&id)
             .map_err(|e| Reply::not_found("no_constraint", e))?;
         app.emit_constraints();
-        let mut out = constraints_body(app);
+        let mut out = constraints_body(app, None);
         out["ok"] = json!(true);
         out["id"] = json!(id);
         Ok(Reply::ok(out))
@@ -807,8 +822,17 @@ async fn forward_feedback(base: &str, payload: &Value) -> Value {
     )
     .await;
     match sent {
-        Ok(Ok((status, _))) => {
-            json!({ "delivered": (200..300).contains(&status), "status": status })
+        Ok(Ok((status, body))) => {
+            let delivered = (200..300).contains(&status);
+            let mut out = json!({ "delivered": delivered, "status": status });
+            if !delivered {
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&body) {
+                    if let Some(reason) = parsed.get("reason").and_then(|v| v.as_str()) {
+                        out["reason"] = json!(reason);
+                    }
+                }
+            }
+            out
         }
         Ok(Err(e)) => json!({ "delivered": false, "error": format!("{e:#}") }),
         Err(_) => json!({ "delivered": false, "error": "timed out" }),
@@ -1444,5 +1468,53 @@ mod tests {
 
         let (status, _) = call(&state, "POST", "/api/review/approve/now", Value::Null).await;
         assert_eq!(status, 404);
+    }
+
+    #[tokio::test]
+    async fn constraints_api_and_export_trailers_are_scoped_per_project() {
+        let base = review::test_support::scratch("surface-project-scope");
+        let workspace = base.join("workspace");
+        let root_a = workspace.join("projects/a");
+        let root_b = workspace.join("projects/b");
+        std::fs::create_dir_all(root_a.join("src")).unwrap();
+        std::fs::create_dir_all(root_b.join("src")).unwrap();
+        std::fs::write(root_a.join("src/a.c"), "int a;\n").unwrap();
+        std::fs::write(root_b.join("src/b.c"), "int b;\n").unwrap();
+        let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+
+        let (status, _) = call(
+            &state,
+            "POST",
+            "/api/review/session",
+            json!({ "project_id": "proj-a", "root": root_a.display().to_string() }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/api/constraints",
+            json!({ "key": "guard", "kind": "contract", "text": "Only in A" }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["constraints"].as_array().unwrap().len(), 1);
+        assert_eq!(body["constraints"][0]["key"], "guard");
+
+        let (status, _) = call(
+            &state,
+            "POST",
+            "/api/review/session",
+            json!({ "project_id": "proj-b", "root": root_b.display().to_string() }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, body) = call(&state, "GET", "/api/constraints", Value::Null).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["constraints"],
+            json!([]),
+            "Project A constraint must not appear in Project B"
+        );
     }
 }

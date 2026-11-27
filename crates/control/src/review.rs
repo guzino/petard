@@ -428,6 +428,10 @@ impl ReviewStore {
         self.session.as_ref().map(|s| s.state.root.as_path())
     }
 
+    pub fn active_project_id(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| s.state.project_id.as_str())
+    }
+
     pub fn latest_rev(&self) -> u32 {
         self.session
             .as_ref()
@@ -752,8 +756,25 @@ impl ReviewStore {
         snapshots: Vec<SnapshotMeta>,
         q: ViewQuery,
     ) -> ReviewResult<ProjectionView> {
+        self.view_if_changed(ir, || snapshots, q, None)
+            .map(|v| v.expect("unconditional view always returns Some"))
+    }
+
+    /// `GET /api/review` with optional `etag` / `If-None-Match` short-circuit.
+    /// Returns `Ok(None)` before computing file diffs or listing snapshots when the etag matches.
+    pub fn view_if_changed(
+        &mut self,
+        ir: &IrGraph,
+        snapshots: impl FnOnce() -> Vec<SnapshotMeta>,
+        q: ViewQuery,
+        if_none_match: Option<&str>,
+    ) -> ReviewResult<Option<ProjectionView>> {
         if self.session.is_none() {
-            return Ok(empty_view(ir, snapshots, q.scope));
+            let tag = etag(0, ProjectionStatus::Idle, "");
+            if if_none_match == Some(tag.as_str()) {
+                return Ok(None);
+            }
+            return Ok(Some(empty_view(ir, snapshots(), q.scope)));
         }
         self.refresh_live(false)?;
         let live = self.live.as_ref().expect("refreshed");
@@ -791,9 +812,6 @@ impl ReviewStore {
             }
         };
 
-        let target_manifest = manifest_of(session, target, &live.manifest);
-        let files = diff_trees(session, Some(&live.manifest), base, target, target_manifest);
-        let stats = DiffStats::of(&files);
         let (revision, tree_hash, record) = match target {
             TreeRef::Rev(n) => {
                 let rec = &session.revs[&n];
@@ -806,13 +824,22 @@ impl ReviewStore {
             TreeRef::Rev(n) => history_status(&session.state.history, n),
             _ => status_now,
         };
+        let current_etag = etag(revision, status, &tree_hash);
+        if if_none_match == Some(current_etag.as_str()) {
+            return Ok(None);
+        }
+
+        let target_manifest = manifest_of(session, target, &live.manifest);
+        let files = diff_trees(session, Some(&live.manifest), base, target, target_manifest);
+        let stats = DiffStats::of(&files);
         let latest_rec = session.revs.get(&latest);
         let working_tree_dirty = latest_rec.is_some_and(|r| r.tree_hash != live.tree_hash);
         let changed_since_proposed = latest_rec
             .map(|r| changed_paths(&r.manifest, &live.manifest))
             .unwrap_or_default();
 
-        let tests = test_items(ir, &tree_hash);
+        let project_id = session.state.project_id.as_str();
+        let tests = test_items(ir, Some(project_id), &tree_hash);
         let live_proof = has_live_proof(ir, session.state.baseline_at_ms);
         let provenance = build_provenance(record, &files, &tests, live_proof, revision, ir);
         let target_ir = record
@@ -823,11 +850,11 @@ impl ReviewStore {
             _ => &session.state.baseline_ir,
         };
         let updated_at_unix_ms = record.map(|r| r.at_ms).unwrap_or(live.changed_at_ms);
-        Ok(ProjectionView {
+        Ok(Some(ProjectionView {
             project_id: session.state.project_id.clone(),
             revision,
             status,
-            etag: etag(revision, status, &tree_hash),
+            etag: current_etag,
             updated_at_unix_ms,
             ir_version: ir.version,
             tree_hash,
@@ -843,10 +870,10 @@ impl ReviewStore {
             files,
             ir_diff_summary: ir_diff_summary(base_ir, &target_ir),
             tests,
-            snapshots,
-            constraints: constraint_items(ir),
+            snapshots: snapshots(),
+            constraints: constraint_items(ir, Some(project_id)),
             history: session.state.history.clone(),
-        })
+        }))
     }
 
     /// `POST /api/review/approve`: only the latest proposed revision whose frozen tree still
@@ -882,6 +909,7 @@ impl ReviewStore {
         session.state.status = ProjectionStatus::Approved;
         write_json(&session.dir.join("state.json"), &session.state)?;
         Ok(json!({
+            "project_id": session.state.project_id,
             "decision": "approve",
             "revision": revision,
             "note": note,
@@ -928,6 +956,7 @@ impl ReviewStore {
         }
         write_json(&session.dir.join("state.json"), &session.state)?;
         Ok(json!({
+            "project_id": session.state.project_id,
             "decision": "reject",
             "revision": revision,
             "note": reason,
@@ -1263,7 +1292,8 @@ fn patch_trees(
             .flatten();
         let entry = target_manifest.get(&path);
         let new = entry.and_then(|_| read_tree_file(session, target, &path));
-        let exec = entry.is_some_and(|e| e.exec);
+        let exec =
+            entry.is_some_and(|e| e.exec && new.as_deref().is_some_and(|b| b.starts_with(b"#!")));
         match diff_engine::render_patch(&path, old.as_deref(), new.as_deref(), exec) {
             PatchPiece::Text(t) => body.push_str(&t),
             PatchPiece::Binary => skipped.push(path),
@@ -1278,7 +1308,7 @@ fn patch_trees(
     (out, skipped)
 }
 
-fn git(root: &Path, index: Option<&Path>, args: &[&str]) -> anyhow::Result<String> {
+fn git_raw(root: &Path, index: Option<&Path>, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.arg("-c")
         .arg("safe.directory=*")
@@ -1300,7 +1330,49 @@ fn git(root: &Path, index: Option<&Path>, args: &[&str]) -> anyhow::Result<Strin
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(out.stdout)
+}
+
+fn git(root: &Path, index: Option<&Path>, args: &[&str]) -> anyhow::Result<String> {
+    let stdout = git_raw(root, index, args)?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+/// Exact git tree modes (`100644`, `100755`, ...) for every blob in `rev`.
+fn git_tree_modes(root: &Path, rev: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    let raw = git_raw(root, None, &["ls-tree", "-r", "-z", rev])?;
+    let mut modes = BTreeMap::new();
+    for entry in raw.split(|b| *b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(entry);
+        if let Some((meta, path)) = s.split_once('\t') {
+            if let Some(mode) = meta.split_whitespace().next() {
+                modes.insert(path.to_string(), mode.to_string());
+            }
+        }
+    }
+    Ok(modes)
+}
+
+/// Choose the git file mode for an exported blob without blindly inheriting synthetic `0755`
+/// modes from Docker Desktop / 9p bind mounts:
+/// - Existing baseline files keep their exact baseline git tree mode (`100755` or `100644`).
+/// - Newly added files default to `100644` unless they carry both an executable bit and a `#!`
+///   shebang.
+fn resolve_export_mode(base_mode: Option<&str>, entry: &FileEntry, bytes: &[u8]) -> &'static str {
+    match base_mode {
+        Some("100755") => "100755",
+        Some(_) => "100644",
+        None => {
+            if entry.exec && bytes.starts_with(b"#!") {
+                "100755"
+            } else {
+                "100644"
+            }
+        }
+    }
 }
 
 /// Commit the frozen tree onto `base` as `petard/rev-<N>` via a private index, leaving the
@@ -1316,17 +1388,35 @@ fn commit_branch(
     let index = dir.join("export.index");
     let _ = fs::remove_file(&index);
     git(root, Some(&index), &["read-tree", base])?;
+    let base_modes = git_tree_modes(root, base)?;
     for path in changed_paths(&session.baseline, &rec.manifest) {
         match rec.manifest.get(&path) {
             Some(entry) => {
-                let file = dir.join("tree").join(&path);
+                // Skip files whose bytes match the baseline and already exist in `base`:
+                // `git read-tree` keeps their exact baseline blob and mode untouched even when
+                // a bind mount reports synthetic `0755` permissions.
+                let content_same = session
+                    .baseline
+                    .get(&path)
+                    .is_some_and(|b| b.hash == entry.hash && b.size == entry.size);
+                if content_same && base_modes.contains_key(&path) {
+                    continue;
+                }
+                let frozen = dir.join("tree").join(&path);
+                let file = if frozen.is_file() {
+                    frozen
+                } else {
+                    session.dir.join("baseline").join(&path)
+                };
+                let bytes = fs::read(&file)?;
                 let file_s = file.to_string_lossy().to_string();
                 let blob = git(
                     root,
                     Some(&index),
                     &["hash-object", "-w", "--no-filters", &file_s],
                 )?;
-                let mode = if entry.exec { "100755" } else { "100644" };
+                let mode =
+                    resolve_export_mode(base_modes.get(&path).map(String::as_str), entry, &bytes);
                 let info = format!("{mode},{blob},{path}");
                 git(
                     root,
@@ -1597,10 +1687,29 @@ fn prop_str(props: &BTreeMap<String, Value>, key: &str) -> Option<String> {
     props.get(key).and_then(|v| v.as_str()).map(str::to_string)
 }
 
-pub fn test_items(ir: &IrGraph, tree_hash: &str) -> Vec<TestResultItem> {
-    ir.nodes
+/// Scope IR tests and constraints to `active_project` while staying backward-compatible with
+/// legacy untagged IR nodes that have no `project_id` property.
+fn matches_project(props: &BTreeMap<String, Value>, active_project: Option<&str>) -> bool {
+    let node_project = prop_str(props, "project_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let active = active_project.map(str::trim).filter(|s| !s.is_empty());
+    match (active, node_project.as_deref()) {
+        (Some(a), Some(n)) => a == n,
+        (Some(_), None) | (None, None) => true,
+        (None, Some(_)) => false,
+    }
+}
+
+pub fn test_items(
+    ir: &IrGraph,
+    active_project: Option<&str>,
+    tree_hash: &str,
+) -> Vec<TestResultItem> {
+    let mut items: Vec<TestResultItem> = ir
+        .nodes
         .values()
-        .filter(|n| n.kind == NodeKind::Test)
+        .filter(|n| n.kind == NodeKind::Test && matches_project(&n.props, active_project))
         .map(|n| {
             let stamped = prop_str(&n.props, "tree_hash").unwrap_or_default();
             TestResultItem {
@@ -1614,7 +1723,14 @@ pub fn test_items(ir: &IrGraph, tree_hash: &str) -> Vec<TestResultItem> {
                 detail: prop_str(&n.props, "detail"),
             }
         })
-        .collect()
+        .collect();
+    items.sort_by(|a, b| {
+        a.stale
+            .cmp(&b.stale)
+            .then_with(|| b.rev.cmp(&a.rev))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    items
 }
 
 fn has_live_proof(ir: &IrGraph, since_ms: u64) -> bool {
@@ -1801,17 +1917,20 @@ fn collect_evidence_ops(events: &[Value], since_ms: u64) -> Vec<OpChip> {
     chips
 }
 
-pub fn constraint_items(ir: &IrGraph) -> Vec<ConstraintItem> {
+pub fn constraint_items(ir: &IrGraph, active_project: Option<&str>) -> Vec<ConstraintItem> {
     ir.constraint_nodes()
         .into_iter()
-        .filter(|n| n.props.get("active").and_then(|v| v.as_bool()) != Some(false))
+        .filter(|n| {
+            n.props.get("active").and_then(|v| v.as_bool()) != Some(false)
+                && matches_project(&n.props, active_project)
+        })
         .map(|n| ConstraintItem {
             id: n.id.clone(),
-            key: n
-                .id
-                .split_once(':')
-                .map(|(_, k)| k.to_string())
-                .unwrap_or_default(),
+            key: prop_str(&n.props, "key").unwrap_or_else(|| {
+                n.id.split_once(':')
+                    .map(|(_, k)| k.to_string())
+                    .unwrap_or_default()
+            }),
             kind: if n.kind == NodeKind::IntentNote {
                 ConstraintKind::Intent
             } else {
@@ -1898,7 +2017,7 @@ fn empty_view(ir: &IrGraph, snapshots: Vec<SnapshotMeta>, scope: DiffScope) -> P
         },
         tests: Vec::new(),
         snapshots,
-        constraints: constraint_items(ir),
+        constraints: constraint_items(ir, None),
         history: Vec::new(),
     }
 }
@@ -2371,6 +2490,7 @@ mod tests {
             None,
             None,
             ConstraintSource::Human,
+            Some("gh"),
         )
         .unwrap();
         let mut store = env.store();
@@ -2387,7 +2507,13 @@ mod tests {
         let frozen = fs::read_to_string(env.root.join("src/a.c")).unwrap();
         env.write("src/a.c", "post-approval scribble\n");
 
-        let out = store.export(1, "branch", &constraint_items(&ir)).unwrap();
+        let out = store
+            .export(
+                1,
+                "branch",
+                &constraint_items(&ir, store.active_project_id()),
+            )
+            .unwrap();
         assert_eq!(out["branch"], "petard/rev-1");
         let commit = out["commit"].as_str().unwrap();
         assert_eq!(run_git(&env.root, &["rev-parse", "petard/rev-1"]), commit);
@@ -2429,6 +2555,7 @@ mod tests {
         let (rev, tree_hash) = store.test_stamp();
         let stamp = TestStamp {
             source: Some("golden".into()),
+            project_id: store.active_project_id().map(str::to_string),
             rev,
             tree_hash,
         };
@@ -2454,6 +2581,7 @@ mod tests {
         let (rev, tree_hash) = store.test_stamp();
         let stamp = TestStamp {
             source: Some("run_binary".into()),
+            project_id: store.active_project_id().map(str::to_string),
             rev,
             tree_hash,
         };
@@ -2553,5 +2681,335 @@ mod tests {
             "keep-sum-array-pure".len() + 7
         );
         assert!(constraint_key_for("!!!").starts_with("h-"));
+    }
+
+    #[test]
+    fn export_branch_preserves_baseline_modes_and_ignores_spurious_exec() {
+        let Some(base) = git_scratch("review-export-modes") else {
+            return;
+        };
+        let env = Env {
+            workspace: base.join("workspace"),
+            review: base.join("review"),
+            root: base.join("workspace/projects/modes"),
+        };
+        env.write("src/unchanged.c", "int keep = 1;\n");
+        env.write("src/a.c", &c_source("<="));
+        env.write("scripts/keep.sh", "#!/bin/sh\necho keep\n");
+        env.write("scripts/run.sh", "#!/bin/sh\necho v1\n");
+        run_git(&env.root, &["init", "-q"]);
+        run_git(&env.root, &["add", "-A"]);
+        // Explicitly mark scripts executable in git index so the baseline has both 100644 and 100755.
+        run_git(
+            &env.root,
+            &[
+                "update-index",
+                "--chmod=+x",
+                "scripts/keep.sh",
+                "scripts/run.sh",
+            ],
+        );
+        run_git(&env.root, &["commit", "-q", "-m", "init"]);
+        let head = run_git(&env.root, &["rev-parse", "HEAD"]);
+
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("modes", &env.root, Some(&head), &ir)
+            .unwrap();
+
+        env.write("src/a.c", &c_source("<"));
+        env.write("scripts/run.sh", "#!/bin/sh\necho v2\n");
+        env.write("src/new.c", "int added = 2;\n");
+        env.write("scripts/new.sh", "#!/bin/sh\necho new\n");
+        store.propose(&ir, &[], &args("mode test")).unwrap();
+
+        // Simulate a Docker Desktop 9p bind mount where every file reports mode 0755 (exec = true),
+        // including unchanged files and newly added C source files, while baseline had exec = false.
+        {
+            let session = store.session.as_mut().unwrap();
+            for entry in session.baseline.values_mut() {
+                entry.exec = false;
+            }
+            let rec = session.revs.get_mut(&1).unwrap();
+            for entry in rec.manifest.values_mut() {
+                entry.exec = true;
+            }
+        }
+        // Approve directly on the frozen rev (skip live tree hash re-scan after synthetic mutation).
+        {
+            let session = store.session.as_mut().unwrap();
+            set_history(
+                &mut session.state.history,
+                1,
+                ProjectionStatus::Approved,
+                None,
+            );
+            session.state.status = ProjectionStatus::Approved;
+        }
+
+        let out = store.export(1, "branch", &[]).unwrap();
+        assert_eq!(out["branch"], "petard/rev-1");
+        let modes = git_tree_modes(&env.root, "petard/rev-1").unwrap();
+        assert_eq!(
+            modes.get("src/unchanged.c").map(String::as_str),
+            Some("100644")
+        );
+        assert_eq!(modes.get("src/a.c").map(String::as_str), Some("100644"));
+        assert_eq!(modes.get("src/new.c").map(String::as_str), Some("100644"));
+        assert_eq!(
+            modes.get("scripts/keep.sh").map(String::as_str),
+            Some("100755")
+        );
+        assert_eq!(
+            modes.get("scripts/run.sh").map(String::as_str),
+            Some("100755")
+        );
+        assert_eq!(
+            modes.get("scripts/new.sh").map(String::as_str),
+            Some("100755")
+        );
+    }
+
+    #[test]
+    fn tests_and_constraints_are_scoped_per_project_with_legacy_fallback() {
+        let base = scratch("review-project-scope");
+        let workspace = base.join("workspace");
+        let review_dir = base.join("review");
+        let root_a = workspace.join("projects/proj-a");
+        let root_b = workspace.join("projects/proj-b");
+        fs::create_dir_all(root_a.join("src")).unwrap();
+        fs::create_dir_all(root_b.join("src")).unwrap();
+        // Identical files in both projects so their tree_hash values are identical!
+        fs::write(root_a.join("src/a.c"), c_source("<=")).unwrap();
+        fs::write(root_b.join("src/a.c"), c_source("<=")).unwrap();
+
+        let mut ir = IrGraph::new();
+        // Legacy untagged constraint (no project_id) remains visible for backward compatibility.
+        ir.apply_constraint(
+            "legacy",
+            "intent",
+            "Legacy global note",
+            None,
+            None,
+            ConstraintSource::Human,
+            None,
+        )
+        .unwrap();
+
+        let mut store = ReviewStore::new(workspace, review_dir);
+        store
+            .register_session("proj-a", &root_a, None, &ir)
+            .unwrap();
+        fs::write(root_a.join("src/a.c"), c_source("<")).unwrap();
+        store.propose(&ir, &[], &args("fix A")).unwrap();
+        let (rev_a, hash_a) = store.test_stamp();
+        ir.record_test(
+            "golden",
+            "golden A",
+            "pass",
+            None,
+            None,
+            &TestStamp {
+                source: Some("golden".into()),
+                project_id: Some("proj-a".into()),
+                rev: rev_a,
+                tree_hash: hash_a.clone(),
+            },
+        )
+        .unwrap();
+        ir.apply_constraint(
+            "guard",
+            "contract",
+            "Project A contract",
+            None,
+            None,
+            ConstraintSource::Human,
+            Some("proj-a"),
+        )
+        .unwrap();
+
+        // Switch to Project B with the exact same tree hash and its own constraint + failing test.
+        store
+            .register_session("proj-b", &root_b, None, &ir)
+            .unwrap();
+        fs::write(root_b.join("src/a.c"), c_source("<")).unwrap();
+        store.propose(&ir, &[], &args("fix B")).unwrap();
+        let (rev_b, hash_b) = store.test_stamp();
+        assert_eq!(hash_a, hash_b, "identical trees must share tree_hash");
+        ir.apply_constraint(
+            "guard",
+            "contract",
+            "Project B contract",
+            None,
+            None,
+            ConstraintSource::Human,
+            Some("proj-b"),
+        )
+        .unwrap();
+
+        // Project B has no tests recorded yet — Project A's passing test with identical tree_hash
+        // must NOT leak into Project B's view or verification badge.
+        let view_b = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert!(
+            view_b.tests.is_empty(),
+            "got leaked tests: {:?}",
+            view_b.tests
+        );
+        assert_eq!(
+            view_b.provenance.verification,
+            VerificationBadge::Unverified
+        );
+        let texts_b: Vec<&str> = view_b.constraints.iter().map(|c| c.text.as_str()).collect();
+        assert!(texts_b.contains(&"Project B contract"), "{texts_b:?}");
+        assert!(texts_b.contains(&"Legacy global note"), "{texts_b:?}");
+        assert!(!texts_b.contains(&"Project A contract"), "{texts_b:?}");
+
+        // Record Project B's own test and verify switching back to Project A isolates Project B.
+        ir.record_test(
+            "golden",
+            "golden B",
+            "fail",
+            None,
+            Some("exit 1"),
+            &TestStamp {
+                source: Some("golden".into()),
+                project_id: Some("proj-b".into()),
+                rev: rev_b,
+                tree_hash: hash_b,
+            },
+        )
+        .unwrap();
+        store
+            .register_session("proj-a", &root_a, None, &ir)
+            .unwrap();
+        let view_a = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(view_a.tests.len(), 1);
+        assert_eq!(view_a.tests[0].name, "golden A");
+        assert_eq!(view_a.provenance.verification, VerificationBadge::Verified);
+        assert_eq!(
+            view_a.provenance.verification_basis,
+            "1/1 tests passing on rev 1"
+        );
+        let texts_a: Vec<&str> = view_a.constraints.iter().map(|c| c.text.as_str()).collect();
+        assert!(texts_a.contains(&"Project A contract"), "{texts_a:?}");
+        assert!(texts_a.contains(&"Legacy global note"), "{texts_a:?}");
+        assert!(!texts_a.contains(&"Project B contract"), "{texts_a:?}");
+    }
+
+    #[test]
+    fn same_key_record_test_preserves_prior_revision_as_stale() {
+        let env = Env::new("review-multi-rev-tests");
+        env.write("src/a.c", &c_source("<="));
+        let mut ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+
+        // Rev 1 + golden test.
+        env.write("src/a.c", &c_source("<"));
+        store.propose(&ir, &[], &args("rev 1")).unwrap();
+        let (rev1, h1) = store.test_stamp();
+        ir.record_test(
+            "golden",
+            "golden sum",
+            "pass",
+            None,
+            None,
+            &TestStamp {
+                source: Some("golden".into()),
+                project_id: store.active_project_id().map(str::to_string),
+                rev: rev1,
+                tree_hash: h1,
+            },
+        )
+        .unwrap();
+
+        // Rev 2 + golden test with the SAME key "golden".
+        env.write("src/a.c", &format!("// guarded\n{}", c_source("<")));
+        store.propose(&ir, &[], &args("rev 2")).unwrap();
+        let (rev2, h2) = store.test_stamp();
+        ir.record_test(
+            "golden",
+            "golden sum",
+            "pass",
+            None,
+            None,
+            &TestStamp {
+                source: Some("golden".into()),
+                project_id: store.active_project_id().map(str::to_string),
+                rev: rev2,
+                tree_hash: h2,
+            },
+        )
+        .unwrap();
+
+        let view2 = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(
+            view2.tests.len(),
+            2,
+            "both rev 1 and rev 2 tests must remain"
+        );
+        assert_eq!((view2.tests[0].rev, view2.tests[0].stale), (2, false));
+        assert_eq!((view2.tests[1].rev, view2.tests[1].stale), (1, true));
+        assert_eq!(view2.provenance.verification, VerificationBadge::Verified);
+        assert_eq!(
+            view2.provenance.verification_basis,
+            "1/1 tests passing on rev 2 (1 older test stale)"
+        );
+
+        // Viewing Rev 1 flips staleness cleanly and still retains both entries.
+        let view1 = store
+            .view(
+                &ir,
+                vec![],
+                ViewQuery {
+                    rev: Some(1),
+                    ..ViewQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(view1.tests.len(), 2);
+        assert_eq!((view1.tests[0].rev, view1.tests[0].stale), (1, false));
+        assert_eq!((view1.tests[1].rev, view1.tests[1].stale), (2, true));
+    }
+
+    #[test]
+    fn approve_and_reject_feedback_include_project_id_and_etag_short_circuits() {
+        let env = Env::new("review-feedback-pid");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("proj-x", &env.root, None, &ir)
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        store.propose(&ir, &[], &args("rev 1")).unwrap();
+
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        let mut snapshots_called = false;
+        let hit = store
+            .view_if_changed(
+                &ir,
+                || {
+                    snapshots_called = true;
+                    vec![]
+                },
+                ViewQuery::default(),
+                Some(&view.etag),
+            )
+            .unwrap();
+        assert!(hit.is_none());
+        assert!(
+            !snapshots_called,
+            "304 short-circuit must skip snapshot listing and diff computation"
+        );
+
+        let rej = store.reject(1, "add null guard", &[], None).unwrap();
+        assert_eq!(rej["project_id"], "proj-x");
+
+        env.write("src/a.c", &format!("// v2\n{}", c_source("<")));
+        store.propose(&ir, &[], &args("rev 2")).unwrap();
+        let app = store.approve(2, Some("lgtm")).unwrap();
+        assert_eq!(app["project_id"], "proj-x");
     }
 }
