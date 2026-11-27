@@ -6,7 +6,7 @@
 use crate::icons;
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Pos2, Rect, RichText, Sense,
+    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense,
     Shape, Stroke, Ui, Vec2,
 };
 use eframe::epaint::CubicBezierShape;
@@ -487,13 +487,8 @@ pub fn draw_ir_panel(
         Sense::click_and_drag(),
     );
 
-    ui.painter().rect_filled(canvas_rect, CornerRadius::same(6), t.bg_elevated);
-    ui.painter().rect_stroke(
-        canvas_rect,
-        CornerRadius::same(6),
-        Stroke::new(1.0, t.border),
-        egui::StrokeKind::Inside,
-    );
+    // Graph sits on page deep bg - no nested canvas card.
+    ui.painter().rect_filled(canvas_rect, CornerRadius::ZERO, t.bg_deep);
 
     if view.layout.nodes.is_empty() {
         let msg = if let Some(err) = &feed.last_error {
@@ -818,33 +813,27 @@ fn draw_graph_chrome(ui: &mut Ui, t: &Tokens, feed: &IrFeedState, view: &mut IrV
     if let Some(sel) = view.selected.as_ref() {
         if let Some(n) = view.layout.nodes.iter().find(|n| &n.id == sel) {
             ui.add_space(2.0);
-            Frame::NONE
-                .fill(t.bg_elevated)
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(egui::Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Selected · {} · {} · {}",
-                            n.kind, n.class, n.label
-                        ))
-                        .color(t.ink)
-                        .size(11.0),
-                    );
-                    if !n.props.is_empty() {
-                        let peek: Vec<String> = n
-                            .props
-                            .iter()
-                            .take(4)
-                            .map(|(k, v)| format!("{k}={v}"))
-                            .collect();
-                        ui.label(
-                            RichText::new(peek.join(" · "))
-                                .color(t.muted)
-                                .size(10.0),
-                        );
-                    }
-                });
+            ui.label(
+                RichText::new(format!(
+                    "Selected · {} · {} · {}",
+                    n.kind, n.class, n.label
+                ))
+                .color(t.ink)
+                .size(11.0),
+            );
+            if !n.props.is_empty() {
+                let peek: Vec<String> = n
+                    .props
+                    .iter()
+                    .take(4)
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                ui.label(
+                    RichText::new(peek.join(" · "))
+                        .color(t.muted)
+                        .size(10.0),
+                );
+            }
         }
     }
 }

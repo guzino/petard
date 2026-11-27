@@ -162,8 +162,9 @@ impl eframe::App for PetardApp {
             .width_range(260.0..=420.0)
             .frame(
                 Frame::NONE
-                    .fill(t.bg_panel)
-                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .fill(t.bg_deep)
+                    // Quiet separator only - no card stroke/rounding on the page.
+                    .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)))
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
@@ -171,49 +172,27 @@ impl eframe::App for PetardApp {
             });
 
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(t.bg_deep).inner_margin(egui::Margin::same(10)))
+            .frame(Frame::NONE.fill(t.bg_deep).inner_margin(egui::Margin::same(12)))
             .show(ctx, |ui| {
-                let pane_h = ui.available_height().max(160.0);
-                // Console is a nav page (not a permanent bottom strip). WS bus
-                // keeps buffering in the background while other pages are shown.
-                let (stroke, inner) = if self.nav == NavId::Console {
-                    (
-                        Stroke::new(1.0_f32, t.border),
-                        egui::Margin::ZERO,
-                    )
-                } else {
-                    (
-                        Stroke::new(1.0_f32, t.purple.gamma_multiply(0.45)),
-                        egui::Margin::same(12),
-                    )
-                };
-                Frame::NONE
-                    .fill(t.bg_panel)
-                    .stroke(stroke)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(inner)
-                    .show(ui, |ui| {
-                        ui.set_min_height(pane_h);
-                        ui.set_max_height(pane_h);
-                        match self.nav {
-                            NavId::Agents => draw_agents_chat(
-                                ui,
-                                t,
-                                &chat,
-                                &mut self.chat_draft,
-                                Arc::clone(&self.chat),
-                            ),
-                            NavId::IrGraph => ir_graph::draw_ir_panel(
-                                ui,
-                                t,
-                                "SEMANTIC IR GRAPH",
-                                &ir_feed,
-                                &mut self.ir_view,
-                            ),
-                            NavId::Console => draw_console(ui, t, &bus),
-                            other => draw_nav_stub(ui, t, other),
-                        }
-                    });
+                // Pages sit flush on --bg-deep (no nested panel card).
+                match self.nav {
+                    NavId::Agents => draw_agents_chat(
+                        ui,
+                        t,
+                        &chat,
+                        &mut self.chat_draft,
+                        Arc::clone(&self.chat),
+                    ),
+                    NavId::IrGraph => ir_graph::draw_ir_panel(
+                        ui,
+                        t,
+                        "SEMANTIC IR GRAPH",
+                        &ir_feed,
+                        &mut self.ir_view,
+                    ),
+                    NavId::Console => draw_console(ui, t, &bus),
+                    other => draw_nav_stub(ui, t, other),
+                }
             });
     }
 }
@@ -489,21 +468,14 @@ fn draw_nav_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
             .color(t.ink)
             .size(13.0),
     );
-    ui.add_space(8.0);
-    Frame::NONE
-        .fill(t.bg_elevated)
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_min_height(ui.available_height() - 28.0);
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("Pane lands in a later release (R4).")
-                        .color(t.muted)
-                        .size(14.0),
-                );
-            });
-        });
+    ui.add_space(12.0);
+    ui.centered_and_justified(|ui| {
+        ui.label(
+            RichText::new("Pane lands in a later release (R4).")
+                .color(t.muted)
+                .size(14.0),
+        );
+    });
 }
 
 fn draw_agents_chat(
@@ -616,15 +588,13 @@ fn draw_agents_chat(
     let gap = 10.0;
     let log_h = (ui.available_height() - composer_h - gap).max(80.0);
 
-    Frame::NONE
-        .fill(t.bg_deep)
-        .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.55)))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(12, 10))
-        .show(ui, |ui| {
+    // Message log flush on page bg - bubbles remain the interactive containers.
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), log_h),
+        Layout::top_down(Align::Min),
+        |ui| {
             ui.set_min_height(log_h);
             ui.set_max_height(log_h);
-            ui.set_min_width(ui.available_width());
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
@@ -653,7 +623,8 @@ fn draw_agents_chat(
                         chat_bubble(ui, t, &msg.role, &msg.text);
                     }
                 });
-        });
+        },
+    );
 
     ui.add_space(gap);
 
@@ -804,66 +775,42 @@ fn chat_bubble(ui: &mut Ui, t: &Tokens, role: &str, text: &str) {
 }
 
 fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
-    // Match IR graph card content inset (12) so "DEBUGGER CONSOLE" lines up
-    // with "SEMANTIC IR GRAPH"; keep top/bottom of the header strip tight.
-    Frame::NONE
-        .inner_margin(egui::Margin {
-            left: 12,
-            right: 12,
-            top: 8,
-            bottom: 6,
-        })
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("DEBUGGER CONSOLE")
-                        .strong()
-                        .color(t.ink)
-                        .size(13.0),
-                );
-                let (dot, label, label_color) = if bus.connected {
-                    (t.ok, "Live", t.ok)
-                } else if bus.stub_note.as_deref().is_some_and(|n| n.starts_with("Host")) {
-                    (t.cyan, "Host", t.cyan)
-                } else {
-                    (t.danger, "Offline", t.danger)
-                };
-                icons::status_dot(ui, dot);
-                ui.label(RichText::new(label).color(label_color).size(12.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(icons::glyph(icons::EXPAND, 16.0, t.muted));
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Agent: SemanticStepper")
-                            .color(t.muted)
-                            .size(12.0),
-                    );
-                });
-            });
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("DEBUGGER CONSOLE")
+                .strong()
+                .color(t.ink)
+                .size(13.0),
+        );
+        let (dot, label, label_color) = if bus.connected {
+            (t.ok, "Live", t.ok)
+        } else if bus.stub_note.as_deref().is_some_and(|n| n.starts_with("Host")) {
+            (t.cyan, "Host", t.cyan)
+        } else {
+            (t.danger, "Offline", t.danger)
+        };
+        icons::status_dot(ui, dot);
+        ui.label(RichText::new(label).color(label_color).size(12.0));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(icons::glyph(icons::EXPAND, 16.0, t.muted));
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Agent: SemanticStepper")
+                    .color(t.muted)
+                    .size(12.0),
+            );
         });
+    });
+    ui.add_space(6.0);
 
-    // Log pane: flush to card left/right/bottom (no nested card gutter).
-    // Text inset 12 matches the header label so timestamps share its left edge.
+    // Log flush on page bg - no nested panel card.
     let log_h = ui.available_height().max(80.0);
-    Frame::NONE
-        .fill(t.bg_deep)
-        .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.55)))
-        .corner_radius(CornerRadius {
-            nw: 0,
-            ne: 0,
-            sw: 8,
-            se: 8,
-        })
-        .inner_margin(egui::Margin {
-            left: 12,
-            right: 12,
-            top: 6,
-            bottom: 8,
-        })
-        .show(ui, |ui| {
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), log_h),
+        Layout::top_down(Align::Min),
+        |ui| {
             ui.set_min_height(log_h);
             ui.set_max_height(log_h);
-            ui.set_min_width(ui.available_width());
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
@@ -926,9 +873,9 @@ fn draw_review_stub(ui: &mut Ui, t: &Tokens, ir_view: &IrViewState) {
     );
     ui.label(RichText::new("Projected C Source").color(t.muted).size(12.0));
     ui.add_space(8.0);
+    // Code surface only - minimal fill for readability, no page-card nesting.
     Frame::NONE
-        .fill(t.bg_deep)
-        .corner_radius(CornerRadius::same(6))
+        .fill(t.bg_elevated)
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.set_min_height(160.0);
@@ -941,52 +888,40 @@ fn draw_review_stub(ui: &mut Ui, t: &Tokens, ir_view: &IrViewState) {
         });
     ui.add_space(10.0);
     if let Some(sel) = ir_view.selected_detail() {
-        Frame::NONE
-            .fill(t.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.5)))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new("IR selection (read-only)")
-                        .color(t.purple)
-                        .size(11.0),
-                );
-                ui.label(
-                    RichText::new(format!("{} · {}", sel.kind, sel.class))
-                        .color(t.ink)
-                        .size(12.0),
-                );
-                ui.label(RichText::new(&sel.label).color(t.ink).size(12.0));
-                ui.label(
-                    RichText::new(&sel.id)
-                        .monospace()
-                        .color(t.muted)
-                        .size(11.0),
-                );
-                if !sel.props_peek.is_empty() {
-                    ui.label(
-                        RichText::new(&sel.props_peek)
-                            .color(t.muted)
-                            .size(10.0),
-                    );
-                }
-            });
-        ui.add_space(8.0);
-    }
-    Frame::NONE
-        .fill(t.bg_elevated)
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(
-                    "Select an IR node for details. Projection Approve/Reject wires in R2.",
-                )
-                .color(t.muted)
+        ui.label(
+            RichText::new("IR selection (read-only)")
+                .color(t.purple)
+                .size(11.0),
+        );
+        ui.label(
+            RichText::new(format!("{} · {}", sel.kind, sel.class))
+                .color(t.ink)
                 .size(12.0),
+        );
+        ui.label(RichText::new(&sel.label).color(t.ink).size(12.0));
+        ui.label(
+            RichText::new(&sel.id)
+                .monospace()
+                .color(t.muted)
+                .size(11.0),
+        );
+        if !sel.props_peek.is_empty() {
+            ui.label(
+                RichText::new(&sel.props_peek)
+                    .color(t.muted)
+                    .size(10.0),
             );
-        });
+        }
+        ui.add_space(8.0);
+    } else {
+        ui.label(
+            RichText::new(
+                "Select an IR node for details. Projection Approve/Reject wires in R2.",
+            )
+            .color(t.muted)
+            .size(12.0),
+        );
+    }
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         let reject = egui::Button::new(
