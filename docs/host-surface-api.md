@@ -36,8 +36,20 @@ Agents and browsers should prefer **surface** proxies (`/api/host/*`, `/api/proj
 | GET | `/companion` | — | Companion IR peek |
 | GET | `/api/ir` | — | Live IR graph UI view (`type=ir_graph`, node `class`, edge `flow`) |
 | GET | `/api/ir/delta` | — | Incremental IR changes since `since_version` |
+| GET | `/api/review` | — | Projected source/IR review (`ProjectionView`, supports `scope`, `rev`, `base`, `etag` -> `304`) |
+| GET | `/api/review/context` | — | Expand folded context lines from frozen revision (or live tree when `evolving`) |
+| GET | `/api/review/patch` | — | Clean `text/plain` `git apply`-compatible patch (`a/<path>`, `b/<path>`) |
+| POST | `/api/review/approve` | — | Human-only approve (`409 Conflict` if stale); forwards to host `/review/feedback` |
+| POST | `/api/review/reject` | — | Human-only reject with note (+ optional constraint); forwards to host `/review/feedback` |
+| POST | `/api/review/export` | — | Human-only export from frozen approved revision (`patch` or local `branch`) |
+| POST | `/api/review/session` | — | Host-only: register active project root & capture per-project baseline |
+| POST | `/api/review/touch` | — | Host-only: notify `workspace_write` for 400 ms debounced live diff |
+| GET/POST | `/api/constraints` | — | List active constraints (+ `hash`) / add human-authored `contract` or `intent` |
+| DELETE | `/api/constraints/:id` | — | Human-only: retire constraint (`active: false` in IR, audit trail kept) |
+| GET/POST | `/api/snapshots` | — | List or create IR + workspace snapshot |
+| POST | `/api/snapshots/:id/restore` | — | Human-only: restore snapshot (`409` if live target attached) |
 | GET | `/review/*` | — | Projected review files |
-| WS | `/ws` | — | Live board events |
+| WS | `/ws` | — | Live board & review events |
 
 Any `/api/host/<rest>` is forwarded to host `/<rest>` (including query string).
 
@@ -210,6 +222,191 @@ Projected file `/review/ir.json` remains the human-review artifact and is not re
 ```
 
 When `needs_full` is true, clients should refetch `GET /api/ir`.
+
+---
+
+## Projected Diffs & Human Review API (R2)
+
+`petard-control` (`:7410`) owns `Projection` state, per-project baselines (`/review/projects/<project_id>/baseline/`), immutable revisions (`/review/projects/<project_id>/revs/rev-<N>/`), constraints, snapshots, and export from frozen revision trees. `petard-host` (`:7420`) owns project session/touch notifications, constraint prompt injection, test outcome recording, and turning human review decisions into agent feedback.
+
+**Human-only accountability invariants:**
+- `POST /api/review/approve`, `POST /api/review/reject`, `POST /api/review/export`, `DELETE /api/constraints/:id`, and `POST /api/snapshots/:id/restore` are **HTTP-only** and are never exposed as MCP tools to the agent.
+- Optional `project` MCP args (`summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) cannot advance status past `proposed`.
+- HTTP `POST /api/constraints` records `author = "human"`; MCP `apply_constraint` stays `author = "agent"`.
+- All routes remain loopback-only (`127.0.0.1:7410` / `127.0.0.1:7420`).
+
+### `GET /api/review` (surface only)
+
+Query params:
+- `scope`: `cumulative` (default) | `delta` | `since_rev`
+- `rev`: optional revision number `N` (default: latest proposed or live working projection)
+- `base`: optional base revision `K` (used when `scope=since_rev`)
+- `etag`: optional previously seen `"<rev>:<status>:<tree_hash>"` — returns `304 Not Modified` on match.
+
+Returns `ProjectionView` (checked-in fixtures: `fixtures/review/projection-rev3.json` and `fixtures/review/projection-rev3-delta.json`):
+
+```json
+{
+  "project_id": "proj-bugsum",
+  "revision": 3,
+  "status": "idle|evolving|proposed|approved|needs_revision|exported",
+  "etag": "3:proposed:a94f1c2e7b08",
+  "updated_at_unix_ms": 1764245000000,
+  "ir_version": 28,
+  "tree_hash": "a94f1c2e7b08",
+  "working_tree_dirty": false,
+  "changed_since_proposed": [],
+  "scope": "cumulative|delta|since_rev",
+  "base_rev": null,
+  "stats": { "files": 5, "hunks": 4, "additions": 4832, "deletions": 3 },
+  "provenance": {
+    "summary": "Fix off-by-one loop bound and guard NULL input in sum_array",
+    "rationale": "…",
+    "verification": "verified|failing|stale|unverified",
+    "verification_basis": "Live proof + 2/2 tests passing on rev 3 (1 older test stale)",
+    "model_confidence": "high — verified live via write_memory and golden test",
+    "ir_node_ids": [
+      { "id": "bp:0x7bcf0012", "kind": "breakpoint", "label": "sum_array+0x12", "flow": "logic|memory" }
+    ],
+    "evidence_ops": [
+      { "op_id": "op-14", "tool": "write_memory", "summary": "Patched loop bound in live target" }
+    ]
+  },
+  "files": [
+    {
+      "path": "src/bugsum.c",
+      "old_path": null,
+      "change_kind": "added|modified|deleted|renamed",
+      "language": "c",
+      "additions": 5,
+      "deletions": 2,
+      "is_binary": false,
+      "too_large": false,
+      "hunks": [
+        {
+          "id": "12-char-fnv1a",
+          "header": "@@ -12,6 +12,6 @@",
+          "symbol": "int sum_array(const int *a, int n)",
+          "old_start": 12,
+          "old_lines": 6,
+          "new_start": 12,
+          "new_lines": 6,
+          "hidden_before": 11,
+          "hidden_after": 14,
+          "lines": [
+            { "kind": "ctx|add|del", "old_line": 15, "new_line": null, "text": "…", "spans": [[22, 24]] }
+          ],
+          "ir_node_ids": ["bp:0x7bcf0012"]
+        }
+      ]
+    }
+  ],
+  "ir_diff_summary": {
+    "added_nodes": 3,
+    "removed_nodes": 0,
+    "changed_nodes": 2,
+    "raw_patch_href": "/review/DIFF.ir.patch"
+  },
+  "tests": [
+    {
+      "id": "test:golden-sum",
+      "name": "golden_sum",
+      "result": "pass|fail",
+      "source": "golden|run_binary",
+      "rev": 3,
+      "tree_hash": "a94f1c2e7b08",
+      "stale": false,
+      "detail": null
+    }
+  ],
+  "snapshots": [
+    {
+      "id": "snap-07",
+      "created_at_unix_ms": 1764244950000,
+      "note": "Before null guard edit",
+      "ir_version": 26,
+      "ir_phase": 4,
+      "active_process_id": "process:37",
+      "node_count": 18,
+      "edge_count": 19,
+      "restores_live_process": false
+    }
+  ],
+  "constraints": [
+    {
+      "id": "contract:public-api",
+      "key": "public-api",
+      "kind": "contract|intent",
+      "text": "Keep sum_array(const int *, int) signature unchanged",
+      "author": "human|agent",
+      "active": true
+    }
+  ],
+  "history": [
+    { "rev": 2, "status": "needs_revision", "summary": "…", "at_ms": 1764244800000, "additions": 2, "deletions": 2 }
+  ]
+}
+```
+
+**Content-hash `DiffHunk.id`:** Deterministic 12-char lowercase hex prefix of FNV-1a 64-bit (`offset = 0xcbf29ce484222325`, `prime = 0x0100000001b3`) over `path + "\0"` followed by each hunk line's kind prefix (`" "` for `ctx`, `"+"` for `add`, `"-"` for `del`) + `line.text` + `"\n"`. Hashing both sides keeps pure-deletion hunks distinct and preserves per-hunk reviewed checkmarks when unrelated hunks shift line numbers.
+
+**Intraline `spans`:** Each `[start, end]` pair is a UTF-8 byte range on valid char boundaries of `line.text` (`start < end <= line.text.len()`).
+
+**`VerificationBadge` derivation:** `failing` if any test on the active tree failed; else `verified` if live proof or passing tests exist on the current `tree_hash`; else `stale` if tests exist only for older `tree_hash` values (`test.tree_hash != projection.tree_hash`); else `unverified`.
+
+### `GET /api/review/context` (surface only)
+
+Query: `?path=<rel>&start=<1-based>&end=<1-based>&rev=<N>`. Returns `{ "lines": [ DiffLine ] }` from the frozen revision tree (or live working tree when `evolving`).
+
+### `GET /api/review/patch` (surface only)
+
+Query: `?scope=cumulative|delta&rev=<N>`. Returns `text/plain` `git apply`-compatible patch (`a/<path>`, `b/<path>`) rendered from the frozen revision tree.
+
+### `POST /api/review/approve` (surface only, human-only)
+
+Body: `{ "revision": 3, "note": "optional", "create_snapshot": false }`. Succeeds only if `revision` is the latest proposed revision **and** the current working tree hash matches the frozen revision's `tree_hash`. Otherwise returns `409 Conflict`:
+
+```json
+{ "reason": "stale", "current_rev": 3, "changed_files": ["src/bugsum.c"] }
+```
+
+On success, marks `approved`, broadcasts `review_decided`, and forwards to host `POST /review/feedback`.
+
+### `POST /api/review/reject` (surface only, human-only)
+
+Body: `{ "revision": 3, "reason": "Add NULL guard before dereference", "hunk_ids": ["…"], "constraint": { "kind": "contract|intent", "text": "…" } }`. Records the rejection note in projection `history` (not as a persistent constraint unless `constraint` is provided), broadcasts `review_decided`, and forwards to host `POST /review/feedback`.
+
+### `POST /api/review/export` (surface only, human-only)
+
+Body: `{ "revision": 3, "mode": "patch|branch" }`. Requires an `approved` revision and always reads from its frozen tree. Writes `/review/ACCEPTED.rev-<N>.patch` for all project kinds; when `mode == "branch"` on a GitHub project, also commits a local branch `petard/rev-<N>` in the project's git workspace with provenance and active constraints in the commit message (no auto-push in v1).
+
+### `POST /api/review/session` and `POST /api/review/touch` (surface, host-only)
+
+- `POST /api/review/session`: `{ "project_id": "…", "root": "/workspace/projects/…", "git_head": "optional-sha" }` — scopes control's projector to the active project root and captures `/review/projects/<project_id>/baseline/` (ignoring `.git`, `.petard`, `target`, `build`, `*.o`, `*.so`, toolchain outputs).
+- `POST /api/review/touch`: `{ "path": "src/bugsum.c", "op_id": "op-15" }` — marks working tree dirty and schedules a 400 ms debounced live working diff (`status = "evolving"`) + `projection_updated` WS event.
+
+### Constraints & Snapshots (surface `:7410`)
+
+- `GET /api/constraints`: `{ "hash": "<hex>", "constraints": [ ConstraintItem ] }` (host re-checks `hash` between tool rounds for mid-turn constraint nudges).
+- `POST /api/constraints`: `{ "key": "optional", "kind": "contract|intent", "text": "…", "target": "optional", "expression": "optional" }` — creates a `human`-authored IR constraint and broadcasts `constraint_changed`.
+- `DELETE /api/constraints/:id`: human-only — retires the constraint (`active = false` in IR, preserving audit trail) and broadcasts `constraint_changed`.
+- `GET /api/snapshots`: wraps `SnapshotStore::list()`.
+- `POST /api/snapshots`: `{ "id": "optional", "note": "…" }` — wraps `SnapshotStore::create()`.
+- `POST /api/snapshots/:id/restore`: human-only — wraps `SnapshotStore::restore()`. Returns `409 Conflict` while a live debuggee target is attached.
+
+### Review WebSocket events (`ws://127.0.0.1:7410/ws`)
+
+| Event `type` | Payload |
+|--------------|---------|
+| `projection_updated` | `{ "type": "projection_updated", "revision": 3, "status": "proposed", "etag": "…", "stats": { … } }` |
+| `review_decided` | `{ "type": "review_decided", "revision": 3, "decision": "approve|reject", "note": "…" }` |
+| `constraint_changed` | `{ "type": "constraint_changed", "count": 2, "hash": "…" }` |
+
+### `POST /review/feedback` (host `:7420`, control-only)
+
+Body: `{ "decision": "approve|reject", "revision": 3, "note": "optional", "hunk_ids": [], "constraint_id": null }`.
+- On `reject`: injects `[Human Review - Rejected rev N]` into the running turn at the next round, or starts a revision turn automatically when idle.
+- On `approve`: injects `"approved rev N; stop editing"` and ends the active turn.
 
 ---
 

@@ -1,0 +1,272 @@
+{
+  "project_id": "proj-bugsum",
+  "revision": 3,
+  "status": "proposed",
+  "etag": "3:proposed:a94f1c2e7b08",
+  "updated_at_unix_ms": 1764245000000,
+  "ir_version": 28,
+  "tree_hash": "a94f1c2e7b08",
+  "working_tree_dirty": false,
+  "changed_since_proposed": [],
+  "scope": "delta",
+  "base_rev": 2,
+  "stats": {
+    "files": 2,
+    "hunks": 2,
+    "additions": 9,
+    "deletions": 0
+  },
+  "provenance": {
+    "summary": "Add NULL and non-positive length guard + golden test for rev 3",
+    "rationale": "Addresses human rejection of rev 2 requesting a defensive guard before calling sum_array.",
+    "verification": "verified",
+    "verification_basis": "Live proof + 2/2 tests passing on rev 3 (1 older test stale)",
+    "model_confidence": "high — verified live via write_memory and golden test",
+    "ir_node_ids": [
+      {
+        "id": "bp:0x7bcf0012",
+        "kind": "breakpoint",
+        "label": "sum_array+0x12",
+        "flow": "logic"
+      },
+      {
+        "id": "mem:0x7ffe1000",
+        "kind": "memory_region",
+        "label": "stack frame a[0..n]",
+        "flow": "memory"
+      }
+    ],
+    "evidence_ops": [
+      {
+        "op_id": "op-19",
+        "tool": "run_binary",
+        "summary": "Executed build/test_sum with exit code 0"
+      }
+    ]
+  },
+  "files": [
+    {
+      "path": "src/bugsum.c",
+      "old_path": null,
+      "change_kind": "modified",
+      "language": "c",
+      "additions": 3,
+      "deletions": 0,
+      "is_binary": false,
+      "too_large": false,
+      "hunks": [
+        {
+          "id": "97c4f4d3b26b",
+          "header": "@@ -32,3 +32,6 @@",
+          "symbol": "int guard_null(const int *a, int n)",
+          "old_start": 32,
+          "old_lines": 3,
+          "new_start": 32,
+          "new_lines": 6,
+          "hidden_before": 31,
+          "hidden_after": 9,
+          "lines": [
+            {
+              "kind": "ctx",
+              "old_line": 32,
+              "new_line": 32,
+              "text": "int guard_null(const int *a, int n) {",
+              "spans": []
+            },
+            {
+              "kind": "add",
+              "old_line": null,
+              "new_line": 33,
+              "text": "    if (a == NULL || n <= 0) {",
+              "spans": []
+            },
+            {
+              "kind": "add",
+              "old_line": null,
+              "new_line": 34,
+              "text": "        return 0;",
+              "spans": []
+            },
+            {
+              "kind": "add",
+              "old_line": null,
+              "new_line": 35,
+              "text": "    }",
+              "spans": []
+            },
+            {
+              "kind": "ctx",
+              "old_line": 33,
+              "new_line": 36,
+              "text": "    return sum_array(a, n);",
+              "spans": []
+            },
+            {
+              "kind": "ctx",
+              "old_line": 34,
+              "new_line": 37,
+              "text": "}",
+              "spans": []
+            }
+          ],
+          "ir_node_ids": ["contract:public-api"]
+        }
+      ]
+    },
+    {
+      "path": "tests/test_sum.c",
+      "old_path": null,
+      "change_kind": "added",
+      "language": "c",
+      "additions": 6,
+      "deletions": 0,
+      "is_binary": false,
+      "too_large": false,
+      "hunks": [
+        {
+          "id": "8fd17ca6b647",
+          "header": "@@ -0,0 +1,6 @@",
+          "symbol": "int test_golden_sum(void)",
+          "old_start": 0,
+          "old_lines": 0,
+          "new_start": 1,
+          "new_lines": 6,
+          "hidden_before": 0,
+          "hidden_after": 0,
+          "lines": [
+            {
+              "kind": "add",
+              "old_line": null,
+              "new_line": 1,
+              "text": "#include \"bugsum.h\"",
+              "spans": []
+            },
+            {
+              "kind": "add",
+              "old_line": null,
+              "new_line": 2,
+              "text": "#include <assert.h>",
+              "spans": []
+            },
+            {
+              "kind": "add",
+              "old_line": null,
+              "new_line": 3,
+              "text": "int test_golden_sum(void) {",
+              "spans": []
+            },
+            {
+              "kind": "add",
+              "old_line": null,
+              "new_line": 4,
+              "text": "    int xs[3] = {10, 20, 30};",
+              "spans": []
+            },
+            {
+              "kind": "add",
+              "old_line": null,
+              "new_line": 5,
+              "text": "    assert(guard_null(xs, 3) == 60);",
+              "spans": []
+            },
+            {
+              "kind": "add",
+              "old_line": null,
+              "new_line": 6,
+              "text": "    assert(guard_null(NULL, 3) == 0); return 0; }",
+              "spans": []
+            }
+          ],
+          "ir_node_ids": ["test:golden-sum"]
+        }
+      ]
+    }
+  ],
+  "ir_diff_summary": {
+    "added_nodes": 2,
+    "removed_nodes": 0,
+    "changed_nodes": 1,
+    "raw_patch_href": "/review/DIFF.ir.patch"
+  },
+  "tests": [
+    {
+      "id": "test:golden-sum",
+      "name": "golden_sum",
+      "result": "pass",
+      "source": "golden",
+      "rev": 3,
+      "tree_hash": "a94f1c2e7b08",
+      "stale": false,
+      "detail": null
+    },
+    {
+      "id": "test:run-null-guard",
+      "name": "test_sum (NULL guard)",
+      "result": "pass",
+      "source": "run_binary",
+      "rev": 3,
+      "tree_hash": "a94f1c2e7b08",
+      "stale": false,
+      "detail": null
+    },
+    {
+      "id": "test:legacy-bench",
+      "name": "bench_sum_1k",
+      "result": "pass",
+      "source": "run_binary",
+      "rev": 2,
+      "tree_hash": "71d0e8ab44c1",
+      "stale": true,
+      "detail": "Ran on rev 2 before NULL guard was added in rev 3"
+    }
+  ],
+  "snapshots": [
+    {
+      "id": "snap-07",
+      "created_at_unix_ms": 1764244950000,
+      "note": "Before NULL guard edit",
+      "ir_version": 26,
+      "ir_phase": 4,
+      "active_process_id": "process:37",
+      "node_count": 18,
+      "edge_count": 19,
+      "restores_live_process": false
+    }
+  ],
+  "constraints": [
+    {
+      "id": "contract:public-api",
+      "key": "public-api",
+      "kind": "contract",
+      "text": "Keep sum_array(const int *, int) signature unchanged",
+      "author": "human",
+      "active": true
+    },
+    {
+      "id": "intent:pure-sum",
+      "key": "pure-sum",
+      "kind": "intent",
+      "text": "Keep sum_array free of side effects and heap allocation",
+      "author": "agent",
+      "active": true
+    }
+  ],
+  "history": [
+    {
+      "rev": 2,
+      "status": "needs_revision",
+      "summary": "Fix off-by-one loop bound in sum_array",
+      "at_ms": 1764244800000,
+      "additions": 2,
+      "deletions": 2
+    },
+    {
+      "rev": 3,
+      "status": "proposed",
+      "summary": "Fix off-by-one loop bound and guard NULL input in sum_array",
+      "at_ms": 1764245000000,
+      "additions": 4832,
+      "deletions": 3
+    }
+  ]
+}
