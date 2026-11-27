@@ -8,7 +8,9 @@ use crate::review_client::{Constraint, ConstraintSet, Decision, ReviewFeedback};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::env;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -30,12 +32,32 @@ pub const TOOL_RESULT_MAX_CHARS_MECHANICAL: usize = 1_500;
 pub enum ProviderKind {
     Stub,
     OpenaiCompatible,
+    Scripted,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScriptToolCall {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ScriptStep {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Vec<ScriptToolCall>,
+}
+
+pub type ScriptQueue = Arc<Mutex<VecDeque<ScriptStep>>>;
 
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub kind: ProviderKind,
-    /// Status label: stub | openai | xai | openrouter
+    /// Status label: stub | openai | xai | openrouter | scripted
     pub label: String,
     pub api_key: Option<String>,
     pub base_url: String,
@@ -44,15 +66,48 @@ pub struct ModelConfig {
     /// Cheaper/faster model for promote / golden / board tool-loop after live proof.
     pub fast_model: String,
     pub max_rounds: u32,
+    /// True when scripted test provider mode was explicitly opted in via env.
+    pub scripted_opt_in: bool,
+    /// Deterministic script queue consumed when `kind == ProviderKind::Scripted`.
+    pub script_queue: ScriptQueue,
+}
+
+fn env_flag(name: &str) -> bool {
+    env::var(name)
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+pub fn parse_script_steps(value: &Value) -> Result<Vec<ScriptStep>> {
+    if let Some(steps) = value.get("steps") {
+        serde_json::from_value(steps.clone()).context("parse script.steps")
+    } else if value.is_array() {
+        serde_json::from_value(value.clone()).context("parse script array")
+    } else {
+        Err(anyhow!(
+            "script payload must be a JSON array or object with `steps`"
+        ))
+    }
 }
 
 impl ModelConfig {
     pub fn from_env() -> Self {
+        let scripted_opt_in = env_flag("PETARD_SCRIPTED_PROVIDER");
         let raw = env::var("PETARD_MODEL_PROVIDER")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
         let (kind, label) = match raw.as_str() {
+            "scripted" => (ProviderKind::Scripted, "scripted".to_string()),
+            "" | "stub" | "none" | "off" if scripted_opt_in => {
+                (ProviderKind::Scripted, "scripted".to_string())
+            }
             "" | "stub" | "none" | "off" => (ProviderKind::Stub, "stub".to_string()),
             "openai" | "openai_compatible" | "openai-compatible" => {
                 (ProviderKind::OpenaiCompatible, "openai".to_string())
@@ -84,11 +139,13 @@ impl ModelConfig {
         let default_model = match label.as_str() {
             "xai" => DEFAULT_XAI_MODEL,
             "openrouter" => DEFAULT_OPENROUTER_MODEL,
+            "scripted" => "scripted",
             _ => DEFAULT_OPENAI_MODEL,
         };
         let default_fast = match label.as_str() {
             "xai" => DEFAULT_XAI_FAST_MODEL,
             "openrouter" => DEFAULT_OPENROUTER_MODEL,
+            "scripted" => "scripted",
             _ => DEFAULT_OPENAI_MODEL,
         };
         // PETARD_MODEL preferred; PETARD_MODEL_NAME kept as alias.
@@ -115,6 +172,30 @@ impl ModelConfig {
             .and_then(|s| s.trim().parse().ok())
             .filter(|n: &u32| *n > 0)
             .unwrap_or(DEFAULT_MAX_ROUNDS);
+        let script_queue: ScriptQueue = Arc::new(Mutex::new(VecDeque::new()));
+        if kind == ProviderKind::Scripted || scripted_opt_in {
+            if let Ok(path) = env::var("PETARD_SCRIPT_FILE") {
+                let path = path.trim();
+                if !path.is_empty() {
+                    match std::fs::read_to_string(path)
+                        .with_context(|| format!("read PETARD_SCRIPT_FILE {path}"))
+                        .and_then(|s| {
+                            serde_json::from_str::<Value>(&s).context("parse script file")
+                        })
+                        .and_then(|v| parse_script_steps(&v))
+                    {
+                        Ok(steps) => {
+                            if let Ok(mut q) = script_queue.lock() {
+                                q.extend(steps);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, path = %path, "failed to load PETARD_SCRIPT_FILE");
+                        }
+                    }
+                }
+            }
+        }
         Self {
             kind,
             label,
@@ -123,6 +204,23 @@ impl ModelConfig {
             model,
             fast_model,
             max_rounds,
+            scripted_opt_in: scripted_opt_in || kind == ProviderKind::Scripted,
+            script_queue,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn scripted(steps: Vec<ScriptStep>) -> Self {
+        Self {
+            kind: ProviderKind::Scripted,
+            label: "scripted".to_string(),
+            api_key: None,
+            base_url: String::new(),
+            model: "scripted".to_string(),
+            fast_model: "scripted".to_string(),
+            max_rounds: DEFAULT_MAX_ROUNDS,
+            scripted_opt_in: true,
+            script_queue: Arc::new(Mutex::new(VecDeque::from(steps))),
         }
     }
 
@@ -130,16 +228,40 @@ impl ModelConfig {
         &self.label
     }
 
-    /// Live chat completions path is usable (provider selected + key present).
+    /// Live chat completions path is usable (provider selected + key present, or scripted).
     pub fn ready(&self) -> bool {
         match self.kind {
             ProviderKind::Stub => false,
             ProviderKind::OpenaiCompatible => self.api_key.is_some(),
+            ProviderKind::Scripted => true,
         }
     }
 
     pub fn wants_live(&self) -> bool {
-        self.kind == ProviderKind::OpenaiCompatible
+        matches!(
+            self.kind,
+            ProviderKind::OpenaiCompatible | ProviderKind::Scripted
+        )
+    }
+
+    pub fn scripted_enabled(&self) -> bool {
+        self.kind == ProviderKind::Scripted || self.scripted_opt_in
+    }
+
+    pub fn load_script(&self, steps: Vec<ScriptStep>, reset: bool) -> usize {
+        if let Ok(mut q) = self.script_queue.lock() {
+            if reset {
+                q.clear();
+            }
+            q.extend(steps);
+            q.len()
+        } else {
+            0
+        }
+    }
+
+    pub fn pending_script_steps(&self) -> usize {
+        self.script_queue.lock().map(|q| q.len()).unwrap_or(0)
     }
 
     /// Clone config with the fast model selected (mechanical promote/golden/project).
@@ -253,6 +375,55 @@ pub async fn chat_completions(
     messages: &[ChatMsg],
     tools: &[Value],
 ) -> Result<CompletionOutcome> {
+    if cfg.kind == ProviderKind::Scripted {
+        let next = cfg.script_queue.lock().ok().and_then(|mut q| q.pop_front());
+        return match next {
+            Some(step) if !step.tool_calls.is_empty() => {
+                let calls: Vec<Value> =
+                    step.tool_calls
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, tc)| {
+                            let id = tc.id.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                                format!("script_call_{}_{}", messages.len(), idx)
+                            });
+                            let args_str = serde_json::to_string(&tc.arguments)
+                                .unwrap_or_else(|_| "{}".into());
+                            json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": args_str,
+                                }
+                            })
+                        })
+                        .collect();
+                Ok(CompletionOutcome {
+                    message: ChatMsg {
+                        role: "assistant".into(),
+                        content: step.text,
+                        tool_calls: Some(Value::Array(calls)),
+                        tool_call_id: None,
+                        name: None,
+                    },
+                    finish_reason: "tool_calls".into(),
+                })
+            }
+            Some(step) => Ok(CompletionOutcome {
+                message: ChatMsg::assistant_text(
+                    step.text
+                        .unwrap_or_else(|| "scripted provider: step complete".into()),
+                ),
+                finish_reason: "stop".into(),
+            }),
+            None => Ok(CompletionOutcome {
+                message: ChatMsg::assistant_text("scripted provider: script complete"),
+                finish_reason: "stop".into(),
+            }),
+        };
+    }
+
     let key = cfg
         .api_key
         .as_deref()
@@ -1283,6 +1454,7 @@ mod tests {
             text: text.into(),
             author: author.into(),
             active: true,
+            memory: None,
         }
     }
 

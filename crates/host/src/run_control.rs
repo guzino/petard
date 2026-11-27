@@ -5,6 +5,7 @@
 //! and the round meter. Pure state with no I/O; the turn loop and the HTTP routes drive it.
 //! The agent never sees any of this: no MCP tool, no `pause_id`, no gate in its transcript.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 
@@ -163,6 +164,28 @@ pub fn resumes_target(tool: &str) -> bool {
     matches!(tool, "continue" | "step" | "step_over")
 }
 
+/// Fault-safe structured preview of a gated `write_memory` call (M1.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryPreview {
+    pub target: String,
+    pub addr: u64,
+    pub addr_hex: String,
+    pub len: usize,
+    pub proposed_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perms: Option<String>,
+    #[serde(default)]
+    pub guard_hits: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Pause {
     /// JSON number on the wire; increases on every pause of the process.
@@ -173,6 +196,7 @@ pub struct Pause {
     pub class: Option<ToolClass>,
     pub summary: String,
     pub args_detail: Option<String>,
+    pub memory_preview: Option<MemoryPreview>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -580,6 +604,7 @@ impl RunControl {
             class: tool.map(classify),
             summary,
             args_detail: args_text.map(|a| truncate(&a, ARGS_DETAIL_MAX)),
+            memory_preview: None,
         });
         self.state = RunState::Paused;
         self.substate = None;
@@ -766,19 +791,35 @@ impl RunControl {
         self.replies.push_back((request_id.to_string(), reply));
     }
 
+    pub fn set_pause_memory_preview(&mut self, pause_id: u64, preview: MemoryPreview) -> bool {
+        if let Some(p) = self.pause.as_mut() {
+            if p.id == pause_id {
+                p.memory_preview = Some(preview);
+                return true;
+            }
+        }
+        false
+    }
+
     /// The `pause` object in `run` (null unless paused).
     pub fn pause_json(&self) -> Value {
         match &self.pause {
             None => Value::Null,
-            Some(p) => json!({
-                "reason": p.reason.as_str(),
-                "boundary": p.boundary.as_str(),
-                "tool": p.tool,
-                "class": p.class.map(|c| c.class),
-                "intrusive": p.class.map(|c| c.intrusive),
-                "summary": p.summary,
-                "args_detail": p.args_detail,
-            }),
+            Some(p) => {
+                let mut obj = json!({
+                    "reason": p.reason.as_str(),
+                    "boundary": p.boundary.as_str(),
+                    "tool": p.tool,
+                    "class": p.class.map(|c| c.class),
+                    "intrusive": p.class.map(|c| c.intrusive),
+                    "summary": p.summary,
+                    "args_detail": p.args_detail,
+                });
+                if let Some(ref mp) = p.memory_preview {
+                    obj["memory_preview"] = json!(mp);
+                }
+                obj
+            }
         }
     }
 
