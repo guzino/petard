@@ -48,6 +48,7 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | GET | `/api/memory/read` | — | Memory tab: up to 64 KiB of bytes, breakpoints masked, unreadable pages as `holes` (`409` while running unless `live=1`) |
 | POST | `/api/memory/read_batch` | — | Memory tab: up to 64 ranges / 256 KiB in one consistent read |
 | POST | `/api/memory/eval` | — | Memory tab: evaluate registers, arithmetic, and dereferences at the current stop |
+| GET | `/api/memory/ops` | - | Memory tab: lock-free op byte ledger (`read_memory` and `write_memory` before/after bytes, 4 KiB cap, SHA-256 digests) |
 | GET | `/api/review` | — | Projected source/IR review (`ProjectionView`, supports `scope`, `rev`, `base`, `etag` -> `304`) |
 | GET | `/api/review/context` | — | Expand folded context lines from frozen revision (or live tree when `evolving`) |
 | GET | `/api/review/patch` | — | Clean `text/plain` `git apply`-compatible patch (`a/<path>`, `b/<path>`) |
@@ -410,7 +411,7 @@ Body: `{ "revision": 3, "mode": "patch|branch" }`. Requires an `approved` revisi
 ### Constraints & Snapshots (surface `:7410`)
 
 - `GET /api/constraints`: `{ "hash": "<hex>", "constraints": [ ConstraintItem ] }` (host re-checks `hash` between tool rounds for mid-turn constraint nudges).
-- `POST /api/constraints`: `{ "key": "optional", "kind": "contract|intent", "text": "…", "target": "optional", "expression": "optional" }` — creates a `human`-authored IR constraint and broadcasts `constraint_changed`.
+- `POST /api/constraints`: `{ "key": "optional", "kind": "contract|intent", "text": "...", "target": "optional", "expression": "optional", "memory": { "target_id": "pid:40", "addr": 4210688, "len": 16, "rule": "no_agent_write|value_eq|value_in|invariant", "expr": "optional", "region": "optional" } }` - creates a `human`-authored IR constraint (optional `memory` block is validated and advisory in v1; links `ConstrainedBy` to the containing `MemoryRegion` node) and broadcasts `constraint_changed`. Also queryable by the agent via MCP `list_memory_guards`.
 - `DELETE /api/constraints/:id`: human-only — retires the constraint (`active = false` in IR, preserving audit trail) and broadcasts `constraint_changed`.
 - `GET /api/snapshots`: wraps `SnapshotStore::list()`.
 - `POST /api/snapshots`: `{ "id": "optional", "note": "…" }` — wraps `SnapshotStore::create()`.
@@ -431,7 +432,7 @@ Body: `{ "revision": 3, "mode": "patch|branch" }`. Requires an `approved` revisi
 - Baseline and live scans also skip `node_modules`, `__pycache__`, `.venv`, `*.a`, `*.obj`, `*.pyc`, `*.d`, ELF executables (in-place C build outputs), and symlinks.
 - `history[]` entries carry an optional `note` (approve note or reject reason); `snapshots[]` entries carry an optional `revision` (latest review revision when taken).
 - Approve and reject reply `{ "ok", "revision", "status", "feedback", "host_feedback" }`, where `feedback` is the body sent to host `POST /review/feedback` and `host_feedback` is `{ "delivered": bool, "status": <http code> }` or `{ "delivered": false, "error": "..." }`. The decision is recorded before forwarding (2 s timeout), so a missing endpoint (`404`) or an unreachable host is reported, never an error. Approve with `create_snapshot: true` adds `snapshot`. Reject with `constraint` validates it first, applies it as a `human` constraint after the rejection is recorded, and sets `feedback.constraint_id`.
-- Export replies `{ "ok", "revision", "mode", "patch_path", "patch_href", "patch_bytes", "skipped_binary" }`, plus `branch`, `commit`, and `base` for `mode: "branch"`. Binary files are listed in `skipped_binary` and noted at the top of the patch rather than encoded.
+- Export replies `{ "ok", "revision", "mode", "patch_path", "patch_href", "patch_bytes", "skipped_binary", "include_memory_bytes", "memory_evidence" }`, plus `branch`, `commit`, and `base` for `mode: "branch"`. Binary files are listed in `skipped_binary` and noted at the top of the patch rather than encoded. Raw memory ledger bytes (`bytes_b64`, `before_b64`, `after_b64`) are excluded from `memory_evidence` by default (`include_memory_bytes: false`); only metadata and SHA-256 digests are exported unless the caller explicitly sets `include_memory_bytes: true`.
 - `POST /api/snapshots/:id/restore` restores the IR and mirrors the snapshot's copy of the active project root back onto disk (`workspace.files_written`, `workspace.paths_removed`; dotfiles, `.git`, and `target` are left alone). MCP `restore_snapshot` stays IR-only.
 - MCP `record_test` accepts optional `source` and is stamped with the latest `rev` and the live `tree_hash`. `DELETE /api/constraints/:id` keeps the node with `active: false`; re-applying the same key reactivates it.
 
@@ -553,14 +554,24 @@ Grammar (C precedence, wrapping 64-bit arithmetic, little-endian loads): registe
 
 MCP `read_memory` applies the same breakpoint masking and adds `holes` and `masked_breakpoints` next to `data_hex`; it still fails when no byte of the range is readable.
 
+### `GET /api/memory/ops?target=pid:N&addr=&len=&kind=&turn_id=&since_seq=&since_op_id=&limit=&include_bytes=`
+
+Lock-free page over the per-target agent memory op byte ledger (10,000-entry ring per target; retains up to 8 exited/detached targets for post-mortem inspection). Never takes `AppState`. Human viewing routes never record ops here.
+
+- Records both agent `read_memory` (`bytes_b64`, `digests.bytes_sha256`) and `write_memory` (`before_b64`, `after_b64`, `digests.before_sha256`, `digests.after_sha256`).
+- Each raw byte payload is capped at 4 KiB; oversized ops set `"truncated": true` and `"total_len": N` while digests are always computed over the full byte slice.
+- Filters: `target` (`pid:<N>`), `addr` + `len` (half-open range overlap; `addr` accepts `0x...` hex or decimal), `kind` (`read|write`), `turn_id`, `since_seq`, `since_op_id`, `limit` (default `100`, max `1000`), `include_bytes` (default `true`; `false` strips base64 payloads and keeps metadata + digests).
+- MCP `tools/call` accepts optional `_meta { "turn_id", "call_id", "agent_id", "actor" }` (defaults to `"actor": "external"` when omitted). Cited ops are persisted into `revs/rev-<N>/memory_ops.json` on `project` so review evidence survives ring rollover and target exit.
+
 ### Memory WebSocket events
 
-Broadcast on `/ws` but **not** kept in the recent ring (they fire on every resume and stop and would evict op evidence). Reconnecting clients refetch `GET /api/memory/targets`.
+Broadcast on `/ws` but **not** kept in the recent ring (they fire on every resume, stop, and memory op and would evict `op_started`/`op_ended` evidence). Reconnecting clients refetch `GET /api/memory/targets` and `GET /api/memory/ops`.
 
 | Event `type` | Payload |
 |--------------|---------|
 | `memory_epoch` | `{ "type": "memory_epoch", "target_id": "pid:40", "state": "stopped", "epoch": 1, "write_seq": 0, "stop_reason": "interrupted" }` |
 | `memory_regions_changed` | `{ "type": "memory_regions_changed", "target_id": "pid:40", "epoch": 1, "hash": "bca49159d8bfc192", "total": 16, "added": 1, "removed": 0 }` |
+| `memory_op` | `{ "type": "memory_op", "seq": 2, "op_id": "op-0002", "kind": "write", "tool": "write_memory", "actor": "agent", "target_id": "pid:40", "epoch": 0, "write_seq": 1, "addr": 4210688, "addr_hex": "0x404000", "len": 4, "total_len": 4, "truncated": false, "digests": { ... }, "ir_node_id": "patch:op-0002:0x404000:4:write_memory", "t_ms": ... }` (no raw bytes) |
 
 `memory_epoch` fires on launch, attach, every resume (`state: running`) and stop, every write (`write_seq` bump), and exit. `memory_regions_changed` fires only when the region hash changes; `added` and `removed` are counts.
 

@@ -249,6 +249,13 @@ impl EventBus {
         self.broadcast_only("memory_regions_changed", fields);
     }
 
+    /// `memory_op` summary without raw bytes. Broadcast only (kept out of the recent ring
+    /// so high-frequency reads/writes cannot evict `op_started`/`op_ended` review evidence).
+    /// Always call outside ledger/view locks.
+    pub fn emit_memory_op(&self, summary: Value) {
+        let _ = self.tx.send(summary.to_string());
+    }
+
     fn broadcast_only(&self, kind: &str, fields: Value) {
         let mut v = json!({ "type": kind });
         if let (Some(obj), Value::Object(extra)) = (v.as_object_mut(), fields) {

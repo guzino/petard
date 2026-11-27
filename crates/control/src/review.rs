@@ -9,7 +9,8 @@
 //! Approve / reject / export are driven only by the HTTP surface, never by MCP tools.
 
 use crate::diff_engine::{self, DiffFile, DiffLine, DiffStats, PatchPiece};
-use crate::ir::{IrGraph, NodeKind};
+use crate::ir::{IrGraph, MemoryConstraintSpec, NodeKind};
+use crate::memory::{MemOpRecord, MemoryLedger};
 use crate::snapshot::SnapshotMeta;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -183,6 +184,8 @@ pub struct ConstraintItem {
     pub text: String,
     pub author: ConstraintAuthor,
     pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryConstraintSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +233,8 @@ pub struct ProposeArgs {
     pub confidence_note: Option<String>,
     #[serde(default)]
     pub evidence_node_ids: Vec<String>,
+    #[serde(default)]
+    pub evidence_op_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -353,6 +358,8 @@ struct RevisionRecord {
     evidence_node_ids: Vec<String>,
     #[serde(default)]
     evidence_ops: Vec<OpChip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    memory_ops: Vec<MemOpRecord>,
     ir_version: u32,
     #[serde(default)]
     ir_nodes: BTreeMap<String, u64>,
@@ -656,6 +663,19 @@ impl ReviewStore {
         recent_events: &[Value],
         args: &ProposeArgs,
     ) -> ReviewResult<Value> {
+        self.propose_with_ledger(ir, recent_events, args, None)
+    }
+
+    /// MCP `project` with optional memory op ledger: persists cited memory ops into the
+    /// revision directory (`memory_ops.json` and `rev.json`) so evidence survives ring
+    /// rollover, target exit, and restart (Decision C5).
+    pub fn propose_with_ledger(
+        &mut self,
+        ir: &IrGraph,
+        recent_events: &[Value],
+        args: &ProposeArgs,
+        ledger: Option<&MemoryLedger>,
+    ) -> ReviewResult<Value> {
         if self.session.is_none() {
             let workspace = self.workspace.clone();
             fs::create_dir_all(&workspace)?;
@@ -715,6 +735,27 @@ impl ReviewStore {
             .get(&latest)
             .map(|r| r.at_ms)
             .unwrap_or(session.state.baseline_at_ms);
+        let mut evidence_ops = collect_evidence_ops(recent_events, since_ms);
+        // Merge any explicitly cited `evidence_op_ids` not already in the recent window.
+        let mut cited_op_ids: Vec<String> = evidence_ops.iter().map(|c| c.op_id.clone()).collect();
+        for op_id in &args.evidence_op_ids {
+            let id = op_id.trim();
+            if !id.is_empty() && !cited_op_ids.iter().any(|x| x == id) {
+                cited_op_ids.push(id.to_string());
+            }
+        }
+        let persisted_mem_ops = ledger
+            .map(|l| l.cite_for_revision(&cited_op_ids, n))
+            .unwrap_or_default();
+        for op in &persisted_mem_ops {
+            if !evidence_ops.iter().any(|c| c.op_id == op.op_id) {
+                evidence_ops.push(OpChip {
+                    op_id: op.op_id.clone(),
+                    tool: op.tool.clone(),
+                    summary: format!("{} {} ({} B)", op.tool, op.addr_hex, op.len),
+                });
+            }
+        }
         let mut rec = RevisionRecord {
             rev: n,
             tree_hash: live.tree_hash.clone(),
@@ -725,12 +766,16 @@ impl ReviewStore {
             confidence: None,
             confidence_note: None,
             evidence_node_ids: Vec::new(),
-            evidence_ops: collect_evidence_ops(recent_events, since_ms),
+            evidence_ops,
+            memory_ops: persisted_mem_ops,
             ir_version: ir.version,
             ir_nodes: ir_node_map(ir),
             stats,
         };
         apply_propose_args(&mut rec, args);
+        if !rec.memory_ops.is_empty() {
+            write_json(&dir.join("memory_ops.json"), &rec.memory_ops)?;
+        }
         write_json(&dir.join("rev.json"), &rec)?;
         session.state.latest_rev = n;
         session.state.status = ProjectionStatus::Proposed;
@@ -967,11 +1012,22 @@ impl ReviewStore {
 
     /// `POST /api/review/export`: patch (all kinds) or local `petard/rev-<N>` branch (git
     /// projects), always rendered from the frozen revision tree.
+    /// Raw memory ledger bytes are excluded by default (Decision C5).
     pub fn export(
         &mut self,
         revision: u32,
         mode: &str,
         constraints: &[ConstraintItem],
+    ) -> ReviewResult<Value> {
+        self.export_with_options(revision, mode, constraints, false)
+    }
+
+    pub fn export_with_options(
+        &mut self,
+        revision: u32,
+        mode: &str,
+        constraints: &[ConstraintItem],
+        include_memory_bytes: bool,
     ) -> ReviewResult<Value> {
         self.require_session()?;
         if mode != "patch" && mode != "branch" {
@@ -1005,6 +1061,11 @@ impl ReviewStore {
         fs::create_dir_all(&self.review)?;
         let patch_path = self.review.join(&name);
         fs::write(&patch_path, &patch)?;
+        let memory_evidence: Vec<Value> = rec
+            .memory_ops
+            .iter()
+            .map(|op| op.to_value(include_memory_bytes))
+            .collect();
         let mut out = json!({
             "ok": true,
             "revision": revision,
@@ -1013,6 +1074,8 @@ impl ReviewStore {
             "patch_href": format!("/review/{name}"),
             "patch_bytes": patch.len(),
             "skipped_binary": skipped,
+            "include_memory_bytes": include_memory_bytes,
+            "memory_evidence": memory_evidence,
         });
         if mode == "branch" {
             let Some(base) = session.state.git_head.clone() else {
@@ -1047,6 +1110,26 @@ impl ReviewStore {
         }
         write_json(&session.dir.join("state.json"), &session.state)?;
         Ok(out)
+    }
+
+    /// Read persisted memory ops for a frozen revision from disk (`memory_ops.json` / `rev.json`),
+    /// surviving 10k ring rollover and target exit (Decision C5).
+    #[allow(dead_code)]
+    pub fn persisted_memory_ops(&self, revision: u32) -> ReviewResult<Vec<MemOpRecord>> {
+        self.require_session()?;
+        let session = self.session.as_ref().expect("session");
+        let path = rev_dir(&session.dir, revision).join("memory_ops.json");
+        if path.exists() {
+            let ops: Vec<MemOpRecord> = serde_json::from_str(&fs::read_to_string(path)?)?;
+            return Ok(ops);
+        }
+        let Some(rec) = session.revs.get(&revision) else {
+            return Err(ReviewError::not_found(
+                "no_revision",
+                format!("revision {revision} not found"),
+            ));
+        };
+        Ok(rec.memory_ops.clone())
     }
 
     /// `GET /api/review/patch` from a frozen revision.
@@ -1943,6 +2026,10 @@ pub fn constraint_items(ir: &IrGraph, active_project: Option<&str>) -> Vec<Const
                 ConstraintAuthor::Agent
             },
             active: true,
+            memory: n
+                .props
+                .get("memory")
+                .and_then(|v| serde_json::from_value::<MemoryConstraintSpec>(v.clone()).ok()),
         })
         .collect()
 }
@@ -1959,6 +2046,10 @@ pub fn constraints_hash(items: &[ConstraintItem]) -> String {
         } else {
             b'c'
         });
+        if let Some(ref mem) = c.memory {
+            buf.push(0);
+            buf.extend_from_slice(serde_json::to_string(mem).unwrap_or_default().as_bytes());
+        }
         buf.push(b'\n');
     }
     diff_engine::fnv_hex12(&buf)

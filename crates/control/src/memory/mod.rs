@@ -7,10 +7,12 @@
 //! Route handlers read only the registry and never take the `AppState` lock,
 //! which an MCP `continue` holds while the debuggee runs.
 
+pub mod ledger;
 pub mod reads;
 pub mod source;
 pub mod view;
 
+pub use ledger::{MemOpKind, MemOpRecord, MemoryLedger, OpMeta, RecordOpInput};
 pub use view::{MemoryView, TargetSnapshot, TargetState};
 
 use anyhow::{Context, Result};
@@ -191,6 +193,7 @@ pub(crate) fn handle_with_source(
         ("GET", "/api/memory/targets") => (200, targets_body(view)),
         ("GET", "/api/memory/maps") => with_target(view, params, |t| maps_body(view, &t, params)),
         ("GET", "/api/memory/regs") => with_target(view, params, |t| regs_body(view, &t, params)),
+        ("GET", "/api/memory/ops") => ledger::handle_ops(view, params),
         ("GET", "/api/memory/read") => {
             with_target(view, params, |t| reads::read_body(view, src, &t, params))
         }
@@ -201,6 +204,7 @@ pub(crate) fn handle_with_source(
             "/api/memory/targets"
             | "/api/memory/maps"
             | "/api/memory/regs"
+            | "/api/memory/ops"
             | "/api/memory/read"
             | "/api/memory/read_batch"
             | "/api/memory/eval",

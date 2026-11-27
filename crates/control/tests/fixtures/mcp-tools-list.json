@@ -455,6 +455,19 @@
         "type": "object"
       },
       "name": "record_trace"
+    },
+    {
+      "description": "List active constraints that carry a memory guard (target_id, addr, len, rule, kind, note).",
+      "inputSchema": {
+        "properties": {
+          "target": {
+            "description": "Optional pid:<N> filter",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_memory_guards"
     }
   ]
 }

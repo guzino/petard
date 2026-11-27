@@ -12,6 +12,7 @@
 //! `write_seq` increments on every `write_memory` or `set_regs`. Together they
 //! key every client cache.
 
+use super::ledger::MemoryLedger;
 use super::{regions_delta, regions_hash, target_id, MemRegion};
 use crate::events::EventBus;
 use serde::Serialize;
@@ -69,6 +70,7 @@ struct Inner {
 #[derive(Default)]
 pub struct MemoryView {
     inner: Mutex<Inner>,
+    ledger: Arc<MemoryLedger>,
 }
 
 enum Event {
@@ -102,6 +104,37 @@ impl MemoryView {
 
     pub fn get(&self, pid: i32) -> Option<TargetSnapshot> {
         self.lock().targets.get(&pid).cloned()
+    }
+
+    /// Lock-isolated handle to the memory op ledger (never locks `MemoryView::inner` or `AppState`).
+    pub fn ledger(&self) -> Arc<MemoryLedger> {
+        Arc::clone(&self.ledger)
+    }
+
+    pub fn epoch_and_write_seq(&self, pid: i32) -> (u64, u64) {
+        self.lock()
+            .targets
+            .get(&pid)
+            .map(|t| (t.epoch, t.write_seq))
+            .unwrap_or((0, 0))
+    }
+
+    pub fn region_label_at(&self, pid: i32, addr: u64) -> Option<String> {
+        let regions = self
+            .lock()
+            .targets
+            .get(&pid)
+            .map(|t| Arc::clone(&t.regions))?;
+        regions
+            .iter()
+            .find(|r| r.start <= addr && addr < r.end)
+            .map(|r| {
+                if !r.path.is_empty() {
+                    r.path.clone()
+                } else {
+                    r.group.clone()
+                }
+            })
     }
 
     /// A new launch or attach, held at its first ptrace stop.
@@ -145,6 +178,7 @@ impl MemoryView {
             inner.targets.insert(pid, t);
             events
         });
+        self.ledger.mark_live(pid);
     }
 
     pub fn resumed(&self, pid: i32) {
@@ -234,6 +268,7 @@ impl MemoryView {
             evict_old_gone(&mut inner.targets);
             events
         });
+        self.ledger.mark_gone(pid);
     }
 
     fn update(&self, f: impl FnOnce(&mut Inner) -> Vec<Event>) {

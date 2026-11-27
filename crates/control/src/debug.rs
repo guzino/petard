@@ -578,7 +578,19 @@ impl DebugSession {
         self.step()
     }
 
+    #[allow(dead_code)]
     pub fn read_memory(&mut self, addr: u64, len: usize) -> Result<serde_json::Value> {
+        let (val, _, _) = self.read_memory_for_op(addr, len, None)?;
+        Ok(val)
+    }
+
+    /// Reads memory and records a single `op_id`-keyed IR `AddressRange` node with SHA-256 digest.
+    pub fn read_memory_for_op(
+        &mut self,
+        addr: u64,
+        len: usize,
+        op_id: Option<&str>,
+    ) -> Result<(serde_json::Value, Vec<u8>, String)> {
         let pid = self.require_live_pid()?;
         if len == 0 || len > 1024 * 1024 {
             bail!("len must be 1..=1048576");
@@ -610,19 +622,56 @@ impl DebugSession {
                 (chunk.holes, chunk.masked)
             }
         };
+        let digest = crate::memory::ledger::sha256_hex(&buf);
         let process_id = self.ir.process_node_id();
-        self.ir
-            .record_memory_op(addr, len, "read_memory", process_id.as_deref());
-        Ok(serde_json::json!({
+        let node_id = self.ir.record_memory_op_with_meta(
+            addr,
+            len,
+            "read_memory",
+            process_id.as_deref(),
+            &crate::ir::MemoryOpIrMeta {
+                op_id,
+                bytes_digest: Some(&digest),
+                before_digest: None,
+                after_digest: None,
+                truncated: len > crate::memory::ledger::PAYLOAD_BYTE_CAP,
+            },
+        );
+        let val = serde_json::json!({
             "addr": addr,
             "len": len,
             "data_hex": hex::encode(&buf),
             "holes": holes,
             "masked_breakpoints": masked,
-        }))
+        });
+        Ok((val, buf, node_id))
     }
 
+    /// Best-effort read of `before` bytes right before `write_memory`, without mutating IR or view.
+    pub fn read_raw_bytes_for_ledger(&mut self, addr: u64, len: usize) -> Option<Vec<u8>> {
+        if len == 0 || len > 1024 * 1024 {
+            return None;
+        }
+        let pid = self.require_live_pid().ok()?;
+        let mut buf = vec![0u8; len];
+        read_proc_mem(pid, addr, &mut buf).ok()?;
+        Some(buf)
+    }
+
+    #[allow(dead_code)]
     pub fn write_memory(&mut self, addr: u64, data_hex: &str) -> Result<serde_json::Value> {
+        let (val, _, _) = self.write_memory_for_op(addr, data_hex, None, None)?;
+        Ok(val)
+    }
+
+    /// Writes memory and records a single `op_id`-keyed IR `Patch` node with before/after digests.
+    pub fn write_memory_for_op(
+        &mut self,
+        addr: u64,
+        data_hex: &str,
+        op_id: Option<&str>,
+        before_bytes: Option<&[u8]>,
+    ) -> Result<(serde_json::Value, Vec<u8>, String)> {
         let pid = self.require_live_pid()?;
         let data = hex::decode(data_hex).context("data must be hex")?;
         if data.is_empty() || data.len() > 1024 * 1024 {
@@ -630,10 +679,26 @@ impl DebugSession {
         }
         write_proc_mem(pid, addr, &data).map_err(|e| self.escalate_gone(e))?;
         self.memory.wrote(pid.as_raw(), None);
+        let before_digest = before_bytes.map(crate::memory::ledger::sha256_hex);
+        let after_digest = crate::memory::ledger::sha256_hex(&data);
         let process_id = self.ir.process_node_id();
-        self.ir
-            .record_memory_op(addr, data.len(), "write_memory", process_id.as_deref());
-        Ok(serde_json::json!({ "ok": true, "addr": addr, "len": data.len() }))
+        let node_id = self.ir.record_memory_op_with_meta(
+            addr,
+            data.len(),
+            "write_memory",
+            process_id.as_deref(),
+            &crate::ir::MemoryOpIrMeta {
+                op_id,
+                bytes_digest: None,
+                before_digest: before_digest.as_deref(),
+                after_digest: Some(&after_digest),
+                truncated: data.len() > crate::memory::ledger::PAYLOAD_BYTE_CAP
+                    || before_bytes
+                        .is_some_and(|b| b.len() > crate::memory::ledger::PAYLOAD_BYTE_CAP),
+            },
+        );
+        let val = serde_json::json!({ "ok": true, "addr": addr, "len": data.len() });
+        Ok((val, data, node_id))
     }
 
     pub fn get_regs(&mut self) -> Result<serde_json::Value> {

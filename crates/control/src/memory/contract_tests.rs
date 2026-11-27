@@ -270,11 +270,13 @@ fn memory_routes_and_events_match_shared_fixtures() {
 }
 
 const FIXTURES: &[&str] = &[
+    "constraint_memory.json",
     "error_unknown_target_404.json",
     "eval.json",
     "eval_error_400.json",
     "maps.json",
     "maps_unchanged.json",
+    "ops.json",
     "read.json",
     "read_batch.json",
     "read_epoch_mismatch_409.json",
@@ -286,6 +288,7 @@ const FIXTURES: &[&str] = &[
     "regs_running_409.json",
     "targets.json",
     "ws_memory_epoch.json",
+    "ws_memory_op.json",
     "ws_memory_regions_changed.json",
 ];
 
@@ -299,6 +302,89 @@ fn fixture_dir_matches_the_checked_set() {
     on_disk.sort();
     assert_eq!(
         on_disk, FIXTURES,
-        "every memory fixture must be produced by memory_routes_and_events_match_shared_fixtures"
+        "every memory fixture must be produced by contract_tests"
     );
+}
+
+#[test]
+fn memory_ops_and_guard_match_shared_fixtures() {
+    let v = MemoryView::default();
+    v.set_sandbox_backend("docker");
+    v.launched(
+        40,
+        "memfixture",
+        "launch",
+        parse_maps_text(MAPS),
+        Some((40, regs())),
+    );
+    let ledger = v.ledger();
+    let meta = OpMeta {
+        turn_id: Some("turn-001".into()),
+        call_id: Some("call-001".into()),
+        agent_id: Some("agent-main".into()),
+        actor: "agent".into(),
+    };
+    let _read = ledger.record(RecordOpInput {
+        op_id: "op-0001",
+        kind: MemOpKind::Read,
+        tool: "read_memory",
+        meta: &meta,
+        pid: 40,
+        epoch: 0,
+        write_seq: 0,
+        addr: 0x0040_4000,
+        len: 4,
+        region: Some("/usr/local/bin/memfixture".into()),
+        read_bytes: Some(&[0x01, 0x00, 0x00, 0x00]),
+        before_bytes: None,
+        after_bytes: None,
+        ir_node_id: "address_range:op-0001:0x404000:4:read_memory",
+        t_ms: 1_700_000_000_001,
+    });
+    let write = ledger.record(RecordOpInput {
+        op_id: "op-0002",
+        kind: MemOpKind::Write,
+        tool: "write_memory",
+        meta: &meta,
+        pid: 40,
+        epoch: 0,
+        write_seq: 1,
+        addr: 0x0040_4000,
+        len: 4,
+        region: Some("/usr/local/bin/memfixture".into()),
+        read_bytes: None,
+        before_bytes: Some(&[0x01, 0x00, 0x00, 0x00]),
+        after_bytes: Some(&[0x2a, 0x00, 0x00, 0x00]),
+        ir_node_id: "patch:op-0002:0x404000:4:write_memory",
+        t_ms: 1_700_000_000_002,
+    });
+
+    let (s, ops_body) = handle(&v, "GET", "/api/memory/ops", &q(&[("target", "pid:40")]));
+    assert_eq!(s, 200);
+    check("ops.json", &ops_body);
+    check("ws_memory_op.json", &write.ws_summary());
+
+    let mut ir = crate::ir::IrGraph::new();
+    let spec = crate::ir::MemoryConstraintSpec {
+        target_id: "pid:40".into(),
+        addr: 0x0040_4000,
+        len: 16,
+        rule: "no_agent_write".into(),
+        expr: None,
+        region: Some("/usr/local/bin/memfixture".into()),
+    };
+    ir.apply_constraint_with_memory(
+        "protect-header",
+        "contract",
+        "Do not overwrite the fixture header globals",
+        None,
+        None,
+        Some(&spec),
+        crate::ir::ConstraintSource::Human,
+        None,
+    )
+    .unwrap();
+    let items = crate::review::constraint_items(&ir, None);
+    let constraint_json = serde_json::to_value(&items[0]).unwrap();
+    check("constraint_memory.json", &constraint_json);
 }
