@@ -36,6 +36,9 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | POST | `/api/debug/reset` | — | Host-only (token guard): interrupt, then kill and reap every target |
 | GET | `/api/ir` | — | Live IR graph UI view (`type=ir_graph`, node `class`, edge `flow`) |
 | GET | `/api/ir/delta` | — | Incremental IR changes since `since_version` |
+| GET | `/api/memory/targets` | — | Memory tab: target roster with state, `epoch`, `write_seq`; never waits on the debugger |
+| GET | `/api/memory/maps` | — | Memory tab: full `/proc/<pid>/maps` regions, paged and filtered, with `hash` |
+| GET | `/api/memory/regs` | — | Memory tab: registers captured at the current stop (`409` while running) |
 | GET | `/api/review` | — | Projected source/IR review (`ProjectionView`, supports `scope`, `rev`, `base`, `etag` -> `304`) |
 | GET | `/api/review/context` | — | Expand folded context lines from frozen revision (or live tree when `evolving`) |
 | GET | `/api/review/patch` | — | Clean `text/plain` `git apply`-compatible patch (`a/<path>`, `b/<path>`) |
@@ -468,6 +471,62 @@ Body: `{"run": {...}, "gate": {...}}`, where `gate` is optional. Reply: `204`.
 | `run_gate` | `{ "type": "run_gate", "ts_ms": 1764256000000, "turn_id": "t-...", "pause_id": 17, "decision": "approved|stepped|resumed|fast_forwarded|stopped|discarded", "tool": "write_memory", "summary": "...", "actor": "human" }` |
 
 `run_gate` copies `turn_id`, `pause_id`, `decision`, `tool` and `summary` from the posted `gate` (missing keys become `null`), and always sets `actor` to `"human"`.
+
+---
+
+## Memory tab (surface `:7410`)
+
+Read-only routes for the human Memory tab. Each handler reads the control's `MemoryView` registry and **never takes the session lock**, so the routes answer while an MCP `continue` blocks on a running target. The debugger updates the registry on launch, attach, every resume and stop, exit, detach, reset, breakpoint changes, `write_memory`, `set_regs`, `maps`, and `select_target`.
+
+Conventions:
+
+- Every body carries `"schema": 1` and `sandbox_backend`.
+- Every route except `targets` requires `target=pid:<N>` (an opaque target id). Requests never change the agent's active target.
+- `state` is `stopped`, `running`, `exited` or `detached`. `epoch` increments on every resume (`continue`, `step`). `write_seq` increments on every `write_memory` or `set_regs`. Clients key caches on `(target_id, epoch, write_seq)`.
+- Exited and detached targets keep their last region map for post-mortem browsing (the 8 most recent).
+- Errors: `400 {"error": "target_required|bad_target|bad_cursor|bad_limit|bad_tid"}`, `404 {"error": "unknown_target"}`, `405 {"error": "method_not_allowed"}`.
+
+Contract fixtures for every body and event below live in `crates/ui/fixtures/memory/`; a control test fails when output drifts from them.
+
+### `GET /api/memory/targets`
+
+`200 {"schema": 1, "sandbox_backend": "docker", "targets": [{"target_id": "pid:40", "pid": 40, "program": "memfixture", "state": "stopped", "epoch": 0, "write_seq": 0, "stop_reason": "launch", "exit_code": null, "regions_total": 15, "regions_hash": "f96d5d2361cfd2ab", "breakpoints": 1}]}`
+
+`stop_reason` is the kind of the last stop (`launch`, `attach`, `breakpoint`, `hardware_breakpoint`, `step`, `signal`, `interrupted`) or why the target is gone (`exited`, `signaled`, `reset`, `detached`, `gone`).
+
+### `GET /api/memory/maps?target=pid:N&cursor=&limit=&q=&group=&since_hash=`
+
+Full region list (the IR Graph keeps its 64-region cap; this route does not). Re-read from `/proc/<pid>/maps` on every stop, on MCP `maps`, and on `select_target`.
+
+- `limit` defaults to 256, clamped to 1..2048. `cursor` is the opaque `next_cursor` of the previous page (`null` on the last page).
+- `group` filters by exact group (`jit`, `anon`, `[heap]`, `[stack]`, or a file basename, matching IR Graph groups).
+- `q` is a hex address (`0x401234`, regions containing it) or a case-insensitive path or group substring.
+- `since_hash` equal to the current `hash` returns `"unchanged": true` without `regions`.
+- `fresh` is true when the target is stopped and the list was read at the current epoch. While running, the last stop's list is served with `fresh: false`.
+
+Region fields: `start`, `end`, `start_hex`, `end_hex`, `size`, `perms`, `offset`, `dev`, `inode`, `path`, `group`, `jit_like` (anonymous executable), `rwx`.
+
+### `GET /api/memory/regs?target=pid:N&tid=`
+
+Registers of the thread that reported the current stop (`tid` defaults to the pid), captured on the tracer thread at that stop and refreshed by `set_regs`. Reply: `200 {"schema": 1, "target_id": "pid:40", "pid": 40, "tid": 40, "epoch": 0, "write_seq": 0, "regs": {"rip": 4198742, "rsp": ..., ...}}`.
+
+- `409 {"reason": "running|exited|detached", "target_id": ..., "epoch": N}` when the target is not stopped.
+- `404 {"reason": "tid_not_captured"}` for another thread (per-thread capture comes later).
+
+### Memory WebSocket events
+
+Broadcast on `/ws` but **not** kept in the recent ring (they fire on every resume and stop and would evict op evidence). Reconnecting clients refetch `GET /api/memory/targets`.
+
+| Event `type` | Payload |
+|--------------|---------|
+| `memory_epoch` | `{ "type": "memory_epoch", "target_id": "pid:40", "state": "stopped", "epoch": 1, "write_seq": 0, "stop_reason": "interrupted" }` |
+| `memory_regions_changed` | `{ "type": "memory_regions_changed", "target_id": "pid:40", "epoch": 1, "hash": "bca49159d8bfc192", "total": 16, "added": 1, "removed": 0 }` |
+
+`memory_epoch` fires on launch, attach, every resume (`state: running`) and stop, every write (`write_seq` bump), and exit. `memory_regions_changed` fires only when the region hash changes; `added` and `removed` are counts.
+
+### `memfixture` target
+
+`targets/memfixture/memfixture.c`, built `-no-pie` into the image as `/usr/local/bin/memfixture`, is the shared target for memory tests and live acceptance. `memfixture --manifest-static PATH` writes the fixed global and function addresses as JSON. `memfixture PATH` builds its layout (known globals, a heap pointer chain ending in a self-loop, a dangling pointer, a `PROT_NONE` hole page, an `rwx` page, a 1 GiB `MAP_NORESERVE` mapping), writes the full manifest to `PATH`, then spins in `spin()`. Write `g_release = 1` to make it `malloc` 256 MiB (a new mapping) and spin again, and `g_release = 2` to exit 0. An unattended run exits after `MEMFIXTURE_MAX_S` seconds (default 600, `0` = never).
 
 ---
 

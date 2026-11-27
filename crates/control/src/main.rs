@@ -10,6 +10,7 @@ mod events;
 mod host_routes;
 mod ir;
 mod mcp;
+mod memory;
 mod project;
 mod review;
 mod snapshot;
@@ -99,6 +100,8 @@ async fn main() -> Result<()> {
 
     let mut app = AppState::new(cli.workspace.clone(), cli.review.clone());
     app.session.ir.set_sandbox_backend(&backend);
+    let memory = app.session.memory_view();
+    memory.set_sandbox_backend(&backend);
     let bus = Arc::new(app.events.clone());
     let host_routes = Arc::new(host_routes::HostRoutes::from_env(
         app.session.interrupt_gate(),
@@ -123,6 +126,7 @@ async fn main() -> Result<()> {
             surface_review,
             surface_state,
             host_routes,
+            memory,
             &backend,
         )
         .await

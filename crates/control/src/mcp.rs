@@ -34,12 +34,15 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(workspace: PathBuf, review: PathBuf) -> Self {
+        let session = DebugSession::new();
+        let events = EventBus::new();
+        session.memory_view().attach_bus(events.clone());
         Self {
-            session: DebugSession::new(),
+            session,
             snapshots: SnapshotStore::new(review.clone(), workspace.clone()),
             review: ReviewStore::new(workspace, review.clone()),
             projector: Projector::new(review),
-            events: EventBus::new(),
+            events,
         }
     }
 

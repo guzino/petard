@@ -1,0 +1,32 @@
+{
+  "sandbox_backend": "docker",
+  "schema": 1,
+  "targets": [
+    {
+      "breakpoints": 1,
+      "epoch": 0,
+      "exit_code": null,
+      "pid": 40,
+      "program": "memfixture",
+      "regions_hash": "f96d5d2361cfd2ab",
+      "regions_total": 15,
+      "state": "stopped",
+      "stop_reason": "launch",
+      "target_id": "pid:40",
+      "write_seq": 0
+    },
+    {
+      "breakpoints": 0,
+      "epoch": 0,
+      "exit_code": 0,
+      "pid": 57,
+      "program": "hello",
+      "regions_hash": "f96d5d2361cfd2ab",
+      "regions_total": 15,
+      "state": "exited",
+      "stop_reason": "exited",
+      "target_id": "pid:57",
+      "write_seq": 0
+    }
+  ]
+}

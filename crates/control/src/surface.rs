@@ -8,6 +8,7 @@ use crate::events::EventBus;
 use crate::host_routes::{HostRoutes, TOKEN_HEADER};
 use crate::ir::ConstraintSource;
 use crate::mcp::AppState;
+use crate::memory::MemoryView;
 use crate::review::{self, DiffScope, ReviewError, ViewQuery};
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -38,12 +39,13 @@ pub async fn serve_surface(
     review: PathBuf,
     state: Arc<Mutex<AppState>>,
     host: Arc<HostRoutes>,
+    memory: Arc<MemoryView>,
     sandbox_backend: &str,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind).await.context("bind surface HTTP")?;
     tracing::info!(%bind, host_guard = host.guard_label(), "petard live surface listening (HTTP + WS)");
     let health = health_body(&host, sandbox_backend).into();
-    serve_listener(listener, bus, review, state, host, health).await
+    serve_listener(listener, bus, review, state, host, memory, health).await
 }
 
 /// Fixed for the life of the process, and built once so `/health` never waits on
@@ -58,12 +60,13 @@ fn health_body(host: &HostRoutes, sandbox_backend: &str) -> String {
     .to_string()
 }
 
-async fn serve_listener(
+pub(crate) async fn serve_listener(
     listener: TcpListener,
     bus: Arc<EventBus>,
     review: PathBuf,
     state: Arc<Mutex<AppState>>,
     host: Arc<HostRoutes>,
+    memory: Arc<MemoryView>,
     health: Arc<str>,
 ) -> Result<()> {
     loop {
@@ -72,9 +75,10 @@ async fn serve_listener(
         let review = review.clone();
         let state = Arc::clone(&state);
         let host = Arc::clone(&host);
+        let memory = Arc::clone(&memory);
         let health = Arc::clone(&health);
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(stream, bus, review, state, host, health).await {
+            if let Err(e) = handle_conn(stream, bus, review, state, host, memory, health).await {
                 tracing::debug!(%peer, "surface client ended: {e:#}");
             }
         });
@@ -117,6 +121,7 @@ async fn handle_conn(
     review: PathBuf,
     state: Arc<Mutex<AppState>>,
     host: Arc<HostRoutes>,
+    memory: Arc<MemoryView>,
     health: Arc<str>,
 ) -> Result<()> {
     // Full request (headers + body) so POST /api/project is not truncated mid-body.
@@ -140,6 +145,17 @@ async fn handle_conn(
     if path == "/health" {
         write_http(&mut stream, 200, "application/json", health.as_bytes()).await?;
         return Ok(());
+    }
+    if crate::memory::is_memory_api(path) {
+        let (status, body) =
+            crate::memory::handle(&memory, method_of(&req), path, &parse_query(query));
+        return write_http(
+            &mut stream,
+            status,
+            "application/json; charset=utf-8",
+            body.to_string().as_bytes(),
+        )
+        .await;
     }
     if HostRoutes::is_host_route(method_of(&req), path) {
         let token = header_value(&req, TOKEN_HEADER);
@@ -1115,6 +1131,7 @@ async fn write_http(
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
@@ -1366,9 +1383,13 @@ mod tests {
             base.join("workspace"),
             base.join("review"),
         )));
-        let (bus, gate) = {
+        let (bus, gate, memory) = {
             let app = state.lock().await;
-            (Arc::new(app.events.clone()), app.session.interrupt_gate())
+            (
+                Arc::new(app.events.clone()),
+                app.session.interrupt_gate(),
+                app.session.memory_view(),
+            )
         };
         let host = Arc::new(HostRoutes::new(Arc::clone(&gate), Some("tok".into())));
         let health = health_body(&host, "strong-docker").into();
@@ -1380,6 +1401,7 @@ mod tests {
             base.join("review"),
             Arc::clone(&state),
             host,
+            memory,
             health,
         ));
 
@@ -1482,9 +1504,13 @@ mod tests {
             base.join("workspace"),
             base.join("review"),
         )));
-        let (bus, gate) = {
+        let (bus, gate, memory) = {
             let app = state.lock().await;
-            (Arc::new(app.events.clone()), app.session.interrupt_gate())
+            (
+                Arc::new(app.events.clone()),
+                app.session.interrupt_gate(),
+                app.session.memory_view(),
+            )
         };
         let host = Arc::new(HostRoutes::new(Arc::clone(&gate), Some("tok".into())));
         let health = health_body(&host, "docker").into();
@@ -1496,6 +1522,7 @@ mod tests {
             base.join("review"),
             Arc::clone(&state),
             host,
+            memory,
             health,
         ));
         (addr, state, gate)
