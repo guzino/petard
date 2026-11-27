@@ -11,7 +11,7 @@ use resvg::usvg::{self, Tree};
 const LOGO_SVG: &[u8] = include_bytes!("../assets/petard-logo.svg");
 
 /// Logical height (points) of the flame mark in the custom titlebar.
-pub const TITLEBAR_LOGO_HEIGHT_PT: f32 = 28.0;
+pub const TITLEBAR_LOGO_HEIGHT_PT: f32 = 18.0;
 
 /// Target square size for the runtime `ViewportBuilder::with_icon` raster.
 /// 48 px stays sharp across 100%, 125%, and 150% DPI taskbar/Alt-Tab slots while Windows also

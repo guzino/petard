@@ -6,7 +6,8 @@
 
 use eframe::egui::{Color32, CornerRadius, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
 use egui_material_icons::icons::{
-    ICON_CHECK, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_OPEN_IN_FULL,
+    ICON_CHECK, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_GPP_BAD, ICON_GPP_MAYBE,
+    ICON_OPEN_IN_FULL, ICON_SHIELD, ICON_SHIELD_LOCK,
 };
 use std::f32::consts::{PI, TAU};
 
@@ -22,6 +23,10 @@ pub const NAV: &[(NavId, &str)] = &[
 
 pub const CHEVRON_LEFT: &str = ICON_CHEVRON_LEFT;
 pub const CHEVRON_RIGHT: &str = ICON_CHEVRON_RIGHT;
+pub const SHIELD_LOCK: &str = ICON_SHIELD_LOCK;
+pub const GPP_MAYBE: &str = ICON_GPP_MAYBE;
+pub const GPP_BAD: &str = ICON_GPP_BAD;
+pub const SHIELD: &str = ICON_SHIELD;
 pub const APPROVE: &str = ICON_CHECK;
 pub const REJECT: &str = ICON_CLOSE;
 pub const EXPAND: &str = ICON_OPEN_IN_FULL;

@@ -18,9 +18,19 @@ pub struct ScrollbarTokens {
     pub handle_min_length: f32,
 }
 
+/// Titlebar and window-frame spacing tokens (points).
+pub const TITLEBAR_H: f32 = 40.0;
+pub const CAPTION_BTN_W: f32 = 46.0;
+pub const TOOL_BTN: f32 = 28.0;
+pub const ZONE_GAP: f32 = 12.0;
+pub const ITEM_GAP: f32 = 8.0;
+pub const MIN_DRAG_GAP: f32 = 48.0;
+
 #[derive(Clone, Copy)]
 pub struct Tokens {
     pub bg_deep: Color32,
+    #[allow(dead_code)]
+    pub bg_chrome: Color32,
     pub bg_panel: Color32,
     pub bg_elevated: Color32,
     pub border: Color32,
@@ -32,8 +42,11 @@ pub struct Tokens {
     pub ok: Color32,
     pub danger: Color32,
     /// Accent reserved for step / press chrome (amber).
-    #[allow(dead_code)]
     pub amber: Color32,
+    pub caption_hover: Color32,
+    pub caption_pressed: Color32,
+    pub close_hover: Color32,
+    pub close_pressed: Color32,
     pub scrollbar: ScrollbarTokens,
 }
 
@@ -44,6 +57,7 @@ impl Default for Tokens {
         let purple_deep = Color32::from_rgb(0x5B, 0x3F, 0xD9);
         Self {
             bg_deep: Color32::from_rgb(0x0B, 0x0D, 0x11),
+            bg_chrome: Color32::from_rgb(0x0E, 0x11, 0x17),
             bg_panel,
             bg_elevated: Color32::from_rgb(0x1A, 0x1E, 0x28),
             border,
@@ -55,6 +69,10 @@ impl Default for Tokens {
             ok: Color32::from_rgb(0x3D, 0xDC, 0x97),
             danger: Color32::from_rgb(0xE8, 0x5D, 0x5D),
             amber: Color32::from_rgb(0xF0, 0xB4, 0x29),
+            caption_hover: Color32::from_rgb(0x1A, 0x1E, 0x28),
+            caption_pressed: Color32::from_rgb(0x23, 0x28, 0x36),
+            close_hover: Color32::from_rgb(0xC4, 0x2B, 0x1C),
+            close_pressed: Color32::from_rgb(0xB3, 0x27, 0x1A),
             scrollbar: ScrollbarTokens {
                 track: bg_panel,
                 handle_idle: border,
