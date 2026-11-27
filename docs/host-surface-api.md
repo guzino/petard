@@ -579,6 +579,52 @@ Broadcast on `/ws` but **not** kept in the recent ring (they fire on every resum
 
 `targets/memfixture/memfixture.c`, built `-no-pie` into the image as `/usr/local/bin/memfixture`, is the shared target for memory tests and live acceptance. `memfixture --manifest-static PATH` writes the fixed global and function addresses as JSON. `memfixture PATH` builds its layout (known globals, a heap pointer chain ending in a self-loop, a dangling pointer, a `PROT_NONE` hole page, an `rwx` page, a 1 GiB `MAP_NORESERVE` mapping), writes the full manifest to `PATH`, then spins in `spin()`. Write `g_release = 1` to make it `malloc` 256 MiB (a new mapping) and spin again, and `g_release = 2` to exit 0. An unattended run exits after `MEMFIXTURE_MAX_S` seconds (default 600, `0` = never).
 
+### Host memory gate preview, `_meta` correlation, `live_targets`, and scripted test provider (host :7411)
+
+- **MCP `_meta` correlation:** `petard-host` attaches `_meta: { "turn_id": <u64>, "call_id": <string>, "agent_id": <session_id>, "actor": "agent" }` to MCP `tools/call` params (including `read_memory` and `write_memory`) so control's memory op ledger, IR patch nodes, and `memory_op` WS events correlate back to the exact agent turn and tool call.
+- **Fault-safe `pause.memory_preview`:** When pausing at the `Boundary::Pre` Mutation Gate for a `write_memory` call, `petard-host` queries control's lock-free `GET /api/memory/read`, `GET /api/memory/maps`, and `GET /api/constraints` with a tight timeout (~800 ms, outside the host state lock) and attaches `pause.memory_preview`:
+
+```json
+{
+  "target": "pid:40",
+  "addr": 4198400,
+  "addr_hex": "0x401000",
+  "len": 4,
+  "proposed_hex": "cafebabe",
+  "before_hex": "deadbeef",
+  "before_error": null,
+  "truncated": null,
+  "region": "[heap]",
+  "perms": "rw-p",
+  "guard_hits": ["contract:guard-1"]
+}
+```
+
+Preview payloads are capped at 4 KiB (`proposed_hex` truncated to 8192 hex chars with `"truncated": true`). If the preview read fails, times out, returns `409`/`404`, or hits unreadable holes, the Mutation Gate still pauses with `proposed_hex` and `before_error` populated.
+
+- **Roster `live_targets`:** Both `/status` and `run` expose `live_targets` (count of `stopped` + `running` targets from control's `/api/memory/targets`, falling back to `0`/`1` from host debugger attach state) and `live_target_ids` (e.g. `["pid:40"]`).
+
+- **Deterministic scripted test provider (`GET /test/script`, `POST /test/script`):** For deterministic, LLM-free end-to-end tests through the real host turn loop, real Mutation Gate, and real control surface. Strictly gated on:
+  1. Explicit env opt-in: `PETARD_SCRIPTED_PROVIDER=1` or `PETARD_MODEL_PROVIDER=scripted` (optional initial script file via `PETARD_SCRIPT_FILE`). Otherwise returns `403 {"ok": false, "error": "scripted_provider_disabled"}`.
+  2. Loopback peer IP (`127.0.0.1` / `::1`). Non-loopback peers receive `403 {"ok": false, "error": "loopback_only"}`.
+  3. Valid `PETARD_HOST_TOKEN` in `X-Petard-Host-Token` or `Authorization: Bearer <token>` (constant-time compare). Missing/invalid token or unconfigured `PETARD_HOST_TOKEN` receives `401`.
+
+`POST /test/script` body:
+
+```json
+{
+  "reset": true,
+  "activate": true,
+  "steps": [
+    { "tool_calls": [{ "id": "c1", "name": "read_memory", "arguments": { "addr": "0x401000", "len": 4 } }] },
+    { "tool_calls": [{ "id": "c2", "name": "write_memory", "arguments": { "addr": "0x401000", "data": "cafebabe" } }] },
+    { "text": "done" }
+  ]
+}
+```
+
+Returns `200 {"ok": true, "provider": "scripted", "pending_steps": N}`. `GET /test/script` returns `200 {"ok": true, "enabled": true, "active": true, "provider": "scripted", "pending_steps": N}`.
+
 ---
 
 ## MCP bridge

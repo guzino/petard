@@ -204,6 +204,8 @@ async fn rig(reply: Reply, gated: bool, older_control: bool) -> Rig {
         model: "m".into(),
         fast_model: String::new(),
         max_rounds: 8,
+        scripted_opt_in: false,
+        script_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
     };
     let mut st = HostState::new(control, std::env::temp_dir(), cfg);
     st.surface_url = surface_url;
@@ -1073,6 +1075,8 @@ async fn guard_refresh_retries_until_control_listens() {
         model: "m".into(),
         fast_model: String::new(),
         max_rounds: 8,
+        scripted_opt_in: false,
+        script_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
     };
     let state = Arc::new(Mutex::new(HostState::new(
         "127.0.0.1:1".into(),
@@ -1099,4 +1103,584 @@ async fn guard_refresh_retries_until_control_listens() {
         assert!(Instant::now() < deadline, "guard never refreshed");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Spawn a mock control HTTP surface that serves `/api/memory/read`, `/api/memory/maps`,
+/// `/api/memory/targets`, `/api/constraints`, and `/events/agent_state`.
+async fn mock_memory_surface<F>(handler: F) -> String
+where
+    F: Fn(&str, &str) -> (u16, Value) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let raw = read_http_message(&mut sock, 1 << 20)
+                    .await
+                    .unwrap_or_default();
+                if raw.is_empty() {
+                    return;
+                }
+                let Ok((method, path, query, _)) = parse_http_request(&raw) else {
+                    return;
+                };
+                let full_path = if query.is_empty() {
+                    path
+                } else {
+                    format!("{path}?{query}")
+                };
+                let (status, body) = h(&method, &full_path);
+                let _ = write_json(&mut sock, status, &body).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Mock MCP TCP server that records full `tools/call` params (including `_meta`) in order.
+async fn recording_mcp() -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let recorded: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rec = Arc::clone(&recorded);
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        while let Ok((sock, _)) = listener.accept().await {
+            let rec = Arc::clone(&rec);
+            tokio::spawn(async move {
+                let (rd, mut wr) = sock.into_split();
+                let mut lines = BufReader::new(rd).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let id = msg.get("id").cloned();
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    let Some(id) = id else {
+                        continue;
+                    };
+                    let result = match method {
+                        "initialize" => json!({ "protocolVersion": "2024-11-05" }),
+                        "tools/list" => json!({
+                            "tools": [
+                                { "name": "read_memory", "description": "read", "inputSchema": { "type": "object", "properties": {} } },
+                                { "name": "write_memory", "description": "write", "inputSchema": { "type": "object", "properties": {} } },
+                                { "name": "project", "description": "project", "inputSchema": { "type": "object", "properties": {} } }
+                            ]
+                        }),
+                        "tools/call" => {
+                            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                            let name = params
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            rec.lock().unwrap().push(params);
+                            match name.as_str() {
+                                "read_memory" => json!({ "op_id": 1, "bytes_hex": "deadbeef" }),
+                                "write_memory" => json!({ "op_id": 2, "written": 4 }),
+                                "project" => json!({ "revision": 1, "ok": true }),
+                                _ => json!({ "ok": true }),
+                            }
+                        }
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                    let mut out = serde_json::to_string(&resp).unwrap();
+                    out.push('\n');
+                    if wr.write_all(out.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, recorded)
+}
+
+#[tokio::test]
+async fn m1_4_memory_preview_populates_before_region_perms_and_guard_hits() {
+    let base = mock_memory_surface(|_, path| {
+        if path.starts_with("/api/memory/read") {
+            (
+                200,
+                json!({
+                    "target_id": "pid:4242",
+                    "addr": 0x401000u64,
+                    "bytes_hex": "deadbeef",
+                    "holes": []
+                }),
+            )
+        } else if path.starts_with("/api/memory/maps") {
+            (
+                200,
+                json!({
+                    "regions": [{
+                        "start": 0x401000u64,
+                        "end": 0x402000u64,
+                        "perms": "rw-p",
+                        "path": "[heap]",
+                        "group": "heap"
+                    }]
+                }),
+            )
+        } else if path.starts_with("/api/constraints") {
+            (
+                200,
+                json!({
+                    "hash": "h1",
+                    "constraints": [
+                        {
+                            "id": "contract:guard-hit",
+                            "key": "guard-hit",
+                            "kind": "contract",
+                            "text": "Do not overwrite magic header",
+                            "author": "human",
+                            "active": true,
+                            "memory": { "target_id": "pid:4242", "addr": 0x401000u64, "len": 16 }
+                        },
+                        {
+                            "id": "contract:guard-miss",
+                            "key": "guard-miss",
+                            "kind": "contract",
+                            "text": "Elsewhere",
+                            "author": "human",
+                            "active": true,
+                            "memory": { "target_id": "pid:4242", "addr": 0x500000u64, "len": 16 }
+                        }
+                    ]
+                }),
+            )
+        } else {
+            (200, json!({ "ok": true }))
+        }
+    })
+    .await;
+
+    let preview = review_client::fetch_memory_preview(
+        &base,
+        Some(4242),
+        &json!({ "addr": "0x401000", "data": "cafebabe" }),
+    )
+    .await;
+    assert_eq!(preview.target, "pid:4242");
+    assert_eq!(preview.addr, 0x401000);
+    assert_eq!(preview.addr_hex, "0x401000");
+    assert_eq!(preview.len, 4);
+    assert_eq!(preview.proposed_hex, "cafebabe");
+    assert_eq!(preview.before_hex.as_deref(), Some("deadbeef"));
+    assert_eq!(preview.before_error, None);
+    assert_eq!(preview.truncated, None);
+    assert_eq!(preview.region.as_deref(), Some("[heap]"));
+    assert_eq!(preview.perms.as_deref(), Some("rw-p"));
+    assert_eq!(preview.guard_hits, vec!["contract:guard-hit".to_string()]);
+}
+
+#[tokio::test]
+async fn m1_4_memory_preview_is_fault_safe_on_409_holes_closed_port_and_truncation() {
+    // 1. 409 running
+    let base_409 = mock_memory_surface(|_, path| {
+        if path.starts_with("/api/memory/read") {
+            (
+                409,
+                json!({ "error": "target_running", "reason": "running" }),
+            )
+        } else {
+            (404, json!({ "error": "not_found" }))
+        }
+    })
+    .await;
+    let p409 = review_client::fetch_memory_preview(
+        &base_409,
+        Some(7),
+        &json!({ "addr": 4096, "data": "9090" }),
+    )
+    .await;
+    assert_eq!(p409.proposed_hex, "9090");
+    assert_eq!(p409.before_hex, None);
+    assert_eq!(p409.before_error.as_deref(), Some("running"));
+
+    // 2. Full unmapped hole
+    let base_hole = mock_memory_surface(|_, path| {
+        if path.starts_with("/api/memory/read") {
+            (
+                200,
+                json!({
+                    "bytes_hex": "0000",
+                    "holes": [{ "addr": 4096, "len": 2, "reason": "unmapped" }]
+                }),
+            )
+        } else {
+            (404, json!({}))
+        }
+    })
+    .await;
+    let phole = review_client::fetch_memory_preview(
+        &base_hole,
+        Some(7),
+        &json!({ "addr": "0x1000", "data": "abcd" }),
+    )
+    .await;
+    assert_eq!(phole.before_hex, None);
+    assert_eq!(phole.before_error.as_deref(), Some("unmapped"));
+
+    // 3. Closed port + >4 KiB truncation
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        drop(l);
+        format!("http://{a}")
+    };
+    let big_hex = "aa".repeat(5000);
+    let pbig = review_client::fetch_memory_preview(
+        &closed,
+        Some(9),
+        &json!({ "addr": "0x2000", "data": big_hex }),
+    )
+    .await;
+    assert_eq!(pbig.len, 5000);
+    assert_eq!(pbig.proposed_hex.len(), 8192);
+    assert_eq!(pbig.truncated, Some(true));
+    assert!(pbig
+        .before_error
+        .as_deref()
+        .unwrap_or("")
+        .starts_with("preview_read_failed:"));
+}
+
+#[tokio::test]
+async fn m1_4_fetch_live_targets_counts_only_stopped_and_running() {
+    let base = mock_memory_surface(|_, path| {
+        if path.starts_with("/api/memory/targets") {
+            (
+                200,
+                json!({
+                    "targets": [
+                        { "target_id": "pid:101", "state": "stopped" },
+                        { "target_id": "pid:202", "state": "running" },
+                        { "target_id": "pid:303", "state": "exited" }
+                    ]
+                }),
+            )
+        } else {
+            (200, json!({}))
+        }
+    })
+    .await;
+    let (count, ids) = review_client::fetch_live_targets(&base).await.unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(ids, vec!["pid:101".to_string(), "pid:202".to_string()]);
+}
+
+#[test]
+fn m1_4_scripted_provider_auth_requires_opt_in_loopback_and_host_token() {
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let lo4 = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let lo6 = Some(IpAddr::V6(Ipv6Addr::LOCALHOST));
+    let remote = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)));
+    let mut hdr = HashMap::new();
+    hdr.insert("x-petard-host-token".into(), "secret-tok".into());
+
+    assert_eq!(
+        authorize_scripted_request(lo4, Some("secret-tok"), &hdr, false),
+        Err((403, "scripted_provider_disabled"))
+    );
+    assert_eq!(
+        authorize_scripted_request(remote, Some("secret-tok"), &hdr, true),
+        Err((403, "loopback_only"))
+    );
+    assert_eq!(
+        authorize_scripted_request(lo4, None, &hdr, true),
+        Err((401, "host_token_not_configured"))
+    );
+    assert_eq!(
+        authorize_scripted_request(lo4, Some("secret-tok"), &HashMap::new(), true),
+        Err((401, "unauthorized"))
+    );
+    assert_eq!(
+        authorize_scripted_request(lo4, Some("other-tok"), &hdr, true),
+        Err((401, "unauthorized"))
+    );
+    assert_eq!(
+        authorize_scripted_request(lo4, Some("secret-tok"), &hdr, true),
+        Ok(())
+    );
+    let mut bearer = HashMap::new();
+    bearer.insert("authorization".into(), "Bearer secret-tok".into());
+    assert_eq!(
+        authorize_scripted_request(lo6, Some("secret-tok"), &bearer, true),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn m1_4_scripted_turn_forwards_meta_pauses_with_memory_preview_and_executes_on_approve() {
+    let (control, mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, path| {
+        if path.starts_with("/api/memory/read") {
+            (
+                200,
+                json!({
+                    "target_id": "pid:5150",
+                    "addr": 0x401000u64,
+                    "bytes_hex": "deadbeef",
+                    "holes": []
+                }),
+            )
+        } else if path.starts_with("/api/memory/maps") {
+            (
+                200,
+                json!({
+                    "regions": [{
+                        "start": 0x401000u64,
+                        "end": 0x402000u64,
+                        "perms": "rw-p",
+                        "path": "[heap]",
+                        "group": "heap"
+                    }]
+                }),
+            )
+        } else if path.starts_with("/api/constraints") {
+            (
+                200,
+                json!({
+                    "hash": "h2",
+                    "constraints": [{
+                        "id": "contract:mem-guard",
+                        "key": "mem-guard",
+                        "kind": "contract",
+                        "text": "Watch magic word",
+                        "author": "human",
+                        "active": true,
+                        "memory": { "target_id": "pid:5150", "addr": 0x401000u64, "len": 8 }
+                    }]
+                }),
+            )
+        } else {
+            (200, json!({ "ok": true }))
+        }
+    })
+    .await;
+
+    let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(vec![]));
+    st.surface_url = surface_url;
+    st.host_token = Some("test-tok".into());
+    st.debugger.attached = true;
+    st.debugger.pid = Some(5150);
+    st.run.default_mode = Mode::MutationGate;
+    let state = Arc::new(Mutex::new(st));
+
+    // Load script via the real HTTP endpoint with loopback + X-Petard-Host-Token.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host_addr = listener.local_addr().unwrap();
+    let st_http = Arc::clone(&state);
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        handle_http(&mut sock, st_http).await.unwrap();
+    });
+    let script_payload = json!({
+        "reset": true,
+        "steps": [
+            {
+                "tool_calls": [{
+                    "id": "call-read-1",
+                    "name": "read_memory",
+                    "arguments": { "addr": "0x401000", "len": 4 }
+                }]
+            },
+            {
+                "tool_calls": [{
+                    "id": "call-write-2",
+                    "name": "write_memory",
+                    "arguments": { "addr": "0x401000", "data": "cafebabe" }
+                }]
+            },
+            {
+                "text": "scripted patch complete"
+            }
+        ]
+    })
+    .to_string();
+    let mut client_sock = TcpStream::connect(host_addr).await.unwrap();
+    let req = format!(
+        "POST /test/script HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Petard-Host-Token: test-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{script_payload}",
+        script_payload.len()
+    );
+    client_sock.write_all(req.as_bytes()).await.unwrap();
+    let mut resp_raw = String::new();
+    client_sock.read_to_string(&mut resp_raw).await.unwrap();
+    assert!(resp_raw.starts_with("HTTP/1.1 200"), "{resp_raw}");
+
+    // Start the real turn loop.
+    let (turn_id, session_id) = {
+        let mut st = state.lock().await;
+        st.chat.push(ChatMessage {
+            role: "user".into(),
+            text: "run scripted memory patch".into(),
+        });
+        st.chat.push(turn_placeholder(true));
+        assert!(spawn_chat_turn_locked(
+            &mut st,
+            &state,
+            "run scripted memory patch".into()
+        ));
+        (st.run.turn_id.clone().unwrap(), st.session_id.clone())
+    };
+
+    // Wait for Mutation Gate pause on write_memory with pause.memory_preview populated.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pause_id = loop {
+        let run = state.lock().await.run_json();
+        if run["state"] == "paused" && run["pause"]["memory_preview"].is_object() {
+            assert_eq!(run["pause"]["reason"], "mutation_gate");
+            assert_eq!(run["pause"]["tool"], "write_memory");
+            let mp = &run["pause"]["memory_preview"];
+            assert_eq!(mp["target"], "pid:5150");
+            assert_eq!(mp["addr_hex"], "0x401000");
+            assert_eq!(mp["before_hex"], "deadbeef");
+            assert_eq!(mp["proposed_hex"], "cafebabe");
+            assert_eq!(mp["region"], "[heap]");
+            assert_eq!(mp["perms"], "rw-p");
+            assert_eq!(mp["guard_hits"], json!(["contract:mem-guard"]));
+            break run["pause_id"].as_u64().unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "did not pause with memory_preview: {run}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    // Before approval, only read_memory ran (not write_memory).
+    {
+        let calls = mcp_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["name"], "read_memory");
+        assert_eq!(calls[0]["_meta"]["turn_id"], turn_id);
+        assert_eq!(calls[0]["_meta"]["call_id"], "call-read-1");
+        assert_eq!(calls[0]["_meta"]["agent_id"], session_id);
+        assert_eq!(calls[0]["_meta"]["actor"], "agent");
+    }
+
+    // Approve the pause via real handle_run_control and let the turn complete.
+    let (code, out) = handle_run_control(
+        &state,
+        &json!({
+            "action": "resume",
+            "request_id": rid(),
+            "turn_id": turn_id,
+            "pause_id": pause_id
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = {
+            let st = state.lock().await;
+            st.turn.is_none() && !st.run.active()
+        };
+        if done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "scripted turn did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // After approval, write_memory ran with _meta correlation intact!
+    let calls = mcp_calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["name"], "write_memory");
+    assert_eq!(calls[1]["_meta"]["turn_id"], turn_id);
+    assert_eq!(calls[1]["_meta"]["call_id"], "call-write-2");
+    assert_eq!(calls[1]["_meta"]["agent_id"], session_id);
+    assert_eq!(calls[1]["_meta"]["actor"], "agent");
+}
+
+#[tokio::test]
+async fn m1_4_scripted_turn_reject_at_mutation_gate_never_executes_write_memory() {
+    let (control, mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (409, json!({ "reason": "running" }))).await;
+    let steps = vec![
+        provider::ScriptStep {
+            text: None,
+            tool_calls: vec![provider::ScriptToolCall {
+                id: Some("call-write-blocked".into()),
+                name: "write_memory".into(),
+                arguments: json!({ "addr": "0x401000", "data": "9090" }),
+            }],
+        },
+        provider::ScriptStep {
+            text: Some("unreachable".into()),
+            tool_calls: vec![],
+        },
+    ];
+    let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(steps));
+    st.surface_url = surface_url;
+    st.debugger.attached = true;
+    st.debugger.pid = Some(6161);
+    st.run.default_mode = Mode::MutationGate;
+    let state = Arc::new(Mutex::new(st));
+    let turn_id = {
+        let mut st = state.lock().await;
+        st.chat.push(ChatMessage {
+            role: "user".into(),
+            text: "blocked write".into(),
+        });
+        st.chat.push(turn_placeholder(true));
+        assert!(spawn_chat_turn_locked(
+            &mut st,
+            &state,
+            "blocked write".into()
+        ));
+        st.run.turn_id.clone().unwrap()
+    };
+
+    // Even with control returning 409, Mutation Gate MUST still pause with before_error!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let run = state.lock().await.run_json();
+        if run["state"] == "paused" && run["pause"]["memory_preview"].is_object() {
+            assert_eq!(run["pause"]["memory_preview"]["proposed_hex"], "9090");
+            assert_eq!(run["pause"]["memory_preview"]["before_error"], "running");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "did not pause on 409 preview: {run}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Stop while paused -> write_memory must never reach MCP.
+    let (code, out) = handle_run_control(
+        &state,
+        &json!({
+            "action": "stop",
+            "request_id": rid(),
+            "turn_id": turn_id
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = {
+            let st = state.lock().await;
+            st.turn.is_none() && !st.run.active()
+        };
+        if done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "stopped turn did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(mcp_calls.lock().unwrap().is_empty());
 }

@@ -71,7 +71,7 @@ async fn gate(
     tool: Option<&str>,
     args: Option<&Value>,
 ) -> Result<GatePass> {
-    let notify = {
+    let (notify, pause_id, preview_ctx) = {
         let mut st = state.lock().await;
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("cancelled"));
@@ -92,9 +92,36 @@ async fn gate(
             tool = tool.unwrap_or("-"),
             "run paused"
         );
-        publish_run(&mut st, None);
-        Arc::clone(&st.run_notify)
+        let preview_ctx = if boundary == Boundary::Pre
+            && reason == crate::run_control::PauseReason::MutationGate
+            && tool == Some("write_memory")
+        {
+            Some((
+                st.surface_url.clone(),
+                st.debugger.pid,
+                args.cloned().unwrap_or(Value::Null),
+            ))
+        } else {
+            None
+        };
+        if preview_ctx.is_none() {
+            publish_run(&mut st, None);
+        }
+        (Arc::clone(&st.run_notify), pause_id, preview_ctx)
     };
+    if let Some((surface_url, pid, write_args)) = preview_ctx {
+        // Fault-safe lock-free preview outside HostState lock.
+        let preview = cancellable(cancel, async {
+            Ok(review_client::fetch_memory_preview(&surface_url, pid, &write_args).await)
+        })
+        .await?;
+        let mut st = state.lock().await;
+        if cancel.load(Ordering::SeqCst) {
+            return Err(anyhow!("cancelled"));
+        }
+        st.run.set_pause_memory_preview(pause_id, preview);
+        publish_run(&mut st, None);
+    }
     loop {
         let released = notify.notified();
         let (pass, ack) = {
@@ -252,11 +279,20 @@ impl McpClient {
     }
 
     async fn tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
-        self.call(
-            "tools/call",
-            json!({ "name": name, "arguments": arguments }),
-        )
-        .await
+        self.tool_with_meta(name, arguments, None).await
+    }
+
+    async fn tool_with_meta(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        meta: Option<Value>,
+    ) -> Result<Value> {
+        let params = match meta {
+            Some(m) => json!({ "name": name, "arguments": arguments, "_meta": m }),
+            None => json!({ "name": name, "arguments": arguments }),
+        };
+        self.call("tools/call", params).await
     }
 }
 
@@ -403,7 +439,8 @@ async fn stub_turn_inner(
         }
         tracing::info!(tool = name, "host tool call");
         begin_call(state, name).await;
-        let out = client.tool(name, args).await?;
+        let meta = mcp_call_meta(state, &format!("stub-{ops}")).await;
+        let out = client.tool_with_meta(name, args, Some(meta)).await?;
         end_call(state, name, Some((&out, true))).await;
         gate(state, cancel, Boundary::Post, Some(name), None).await?;
         ops += 1;
@@ -672,6 +709,7 @@ async fn model_turn_inner(
     };
 
     // Main rounds + optional host close-the-loop nudges with a few extra rounds.
+    let is_scripted = cfg.kind == provider::ProviderKind::Scripted;
     let mut round: u32 = 0;
     let mut rounds_since_wm: u32 = 0;
     let mut saw_write_memory = false;
@@ -686,7 +724,9 @@ async fn model_turn_inner(
             loop_closed = true;
             break;
         }
-        if loop_closed || provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+        if loop_closed
+            || (!is_scripted && provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write))
+        {
             loop_closed = true;
             if final_text.is_empty() {
                 final_text = "Host closed the fix loop (promote verified + project).".into();
@@ -698,7 +738,10 @@ async fn model_turn_inner(
             break;
         }
         // P4: after live proof, cap further LLM rounds; host-local closes when promote landed.
-        if saw_write_memory && rounds_since_wm >= provider::POST_PROOF_MODEL_ROUND_CAP {
+        if !is_scripted
+            && saw_write_memory
+            && rounds_since_wm >= provider::POST_PROOF_MODEL_ROUND_CAP
+        {
             if let Some(action) = provider::host_local_mechanical_action(
                 &turn_tools,
                 run_binary_ok_after_write,
@@ -776,6 +819,9 @@ async fn model_turn_inner(
                 .content
                 .clone()
                 .unwrap_or_else(|| "(no assistant text)".into());
+            if is_scripted {
+                break;
+            }
             // Prefer host-local close before spending another idle LLM nudge round.
             if let Some(action) = provider::host_local_mechanical_action(
                 &turn_tools,
@@ -973,77 +1019,81 @@ async fn model_turn_inner(
             messages.push(ChatMsg::tool_result(id, content));
         }
 
-        // P2/P4 host-local: after live proof + promote, rebuild/golden/project without LLM.
-        if let Some(action) = provider::host_local_mechanical_action(
-            &turn_tools,
-            run_binary_ok_after_write,
-            last_build_args.is_some(),
-            last_run_binary_path.is_some(),
-        ) {
-            let n = run_host_local_mechanical(
-                control,
-                state,
-                cancel,
-                Some(&mut client),
-                &action,
-                &mut turn_tools,
-                &mut saw_workspace_write,
-                &mut run_binary_ok_after_write,
-                &mut last_build_args,
-                &mut last_run_binary_path,
-                &mut messages,
-                &mut stats,
-                &mut speculative,
-                false,
-            )
-            .await?;
-            if n > 0 {
-                tracing::info!(ops = n, ?action, "host-local mechanical policy");
+        if !is_scripted {
+            // P2/P4 host-local: after live proof + promote, rebuild/golden/project without LLM.
+            if let Some(action) = provider::host_local_mechanical_action(
+                &turn_tools,
+                run_binary_ok_after_write,
+                last_build_args.is_some(),
+                last_run_binary_path.is_some(),
+            ) {
+                let n = run_host_local_mechanical(
+                    control,
+                    state,
+                    cancel,
+                    Some(&mut client),
+                    &action,
+                    &mut turn_tools,
+                    &mut saw_workspace_write,
+                    &mut run_binary_ok_after_write,
+                    &mut last_build_args,
+                    &mut last_run_binary_path,
+                    &mut messages,
+                    &mut stats,
+                    &mut speculative,
+                    false,
+                )
+                .await?;
+                if n > 0 {
+                    tracing::info!(ops = n, ?action, "host-local mechanical policy");
+                }
+                if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+                    loop_closed = true;
+                    final_text = "Host closed the fix loop (rebuild/golden/project).".into();
+                    break;
+                }
             }
+
+            // Model already closed the loop (promote + golden + project) -- stop LLM rounds.
             if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
                 loop_closed = true;
-                final_text = "Host closed the fix loop (rebuild/golden/project).".into();
+                final_text = "Fix loop already closed; skipping further model rounds.".into();
                 break;
             }
-        }
 
-        // Model already closed the loop (promote + golden + project) — stop LLM rounds.
-        if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
-            loop_closed = true;
-            final_text = "Fix loop already closed; skipping further model rounds.".into();
-            break;
-        }
-
-        // Mid-turn: launched and promoted with no live memory proof yet.
-        if close_loop_nudges < 2 {
-            let has_launch = turn_tools.iter().any(|t| t == "launch" || t == "attach");
-            let has_ww = turn_tools.iter().any(|t| t == "workspace_write");
-            let has_wm = turn_tools.iter().any(|t| t == "write_memory");
-            if has_launch && has_ww && !has_wm {
-                tracing::info!("host mid-turn live-proof-before-promote nudge");
-                close_loop_nudges += 1;
-                messages.push(ChatMsg::user(
-                    "Host check: you promoted after launch/attach without write_memory. \
-                     If this is a wrong live value or trap, call write_memory NOW to prove \
-                     golden under the debugger before further workspace_write. Then promote \
-                     source to match; host will verify and project."
-                        .to_string(),
-                ));
-            }
-        }
-
-        // Mid-turn hot-path: live proof done — ask for promote only; host closes the rest.
-        if !hot_path_fired {
-            if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
-                tracing::info!("host mid-turn hot-path nudge");
-                hot_path_fired = true;
-                stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
-                close_loop_nudges = close_loop_nudges.saturating_add(1);
-                let mut text = nudge.to_string();
-                if cfg.uses_distinct_fast_model() {
-                    text.push_str(" Host will route this mechanical continue to the fast model.");
+            // Mid-turn: launched and promoted with no live memory proof yet.
+            if close_loop_nudges < 2 {
+                let has_launch = turn_tools.iter().any(|t| t == "launch" || t == "attach");
+                let has_ww = turn_tools.iter().any(|t| t == "workspace_write");
+                let has_wm = turn_tools.iter().any(|t| t == "write_memory");
+                if has_launch && has_ww && !has_wm {
+                    tracing::info!("host mid-turn live-proof-before-promote nudge");
+                    close_loop_nudges += 1;
+                    messages.push(ChatMsg::user(
+                        "Host check: you promoted after launch/attach without write_memory. \
+                         If this is a wrong live value or trap, call write_memory NOW to prove \
+                         golden under the debugger before further workspace_write. Then promote \
+                         source to match; host will verify and project."
+                            .to_string(),
+                    ));
                 }
-                messages.push(ChatMsg::user(text));
+            }
+
+            // Mid-turn hot-path: live proof done -- ask for promote only; host closes the rest.
+            if !hot_path_fired {
+                if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
+                    tracing::info!("host mid-turn hot-path nudge");
+                    hot_path_fired = true;
+                    stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
+                    close_loop_nudges = close_loop_nudges.saturating_add(1);
+                    let mut text = nudge.to_string();
+                    if cfg.uses_distinct_fast_model() {
+                        text.push_str(
+                            " Host will route this mechanical continue to the fast model.",
+                        );
+                    }
+                    messages.push(ChatMsg::user(text));
+                }
             }
         }
 
@@ -1055,7 +1105,7 @@ async fn model_turn_inner(
     }
 
     // After tool budget: try host-local mechanical once more, then close-loop / hot-path nudges.
-    if !loop_closed {
+    if !is_scripted && !loop_closed {
         if let Some(action) = provider::host_local_mechanical_action(
             &turn_tools,
             run_binary_ok_after_write,
@@ -1088,7 +1138,8 @@ async fn model_turn_inner(
         }
     }
 
-    while !loop_closed
+    while !is_scripted
+        && !loop_closed
         && final_text.is_empty()
         && close_loop_nudges < 2
         && !cancel.load(Ordering::SeqCst)
@@ -1405,6 +1456,19 @@ async fn record_run_outcome(
     }
 }
 
+async fn mcp_call_meta(state: &Arc<Mutex<HostState>>, call_id: &str) -> Value {
+    let (turn_id, agent_id) = {
+        let st = state.lock().await;
+        (st.run.turn_id.clone(), st.session_id.clone())
+    };
+    json!({
+        "turn_id": turn_id,
+        "call_id": call_id,
+        "agent_id": agent_id,
+        "actor": "agent",
+    })
+}
+
 async fn update_debugger_from_tool(
     state: &Arc<Mutex<HostState>>,
     name: &str,
@@ -1415,52 +1479,69 @@ async fn update_debugger_from_tool(
     if skipped {
         return;
     }
-    let mut st = state.lock().await;
-    match name {
-        "launch" | "attach" => {
-            let err = result.get("error").is_some();
-            if !err {
-                st.debugger.attached = true;
-                if let Some(pid) = result
-                    .get("pid")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| result.get("pid").and_then(|v| v.as_i64()).map(|i| i as u64))
-                {
-                    st.debugger.pid = Some(pid);
-                }
-                if let Some(bin) = args
-                    .get("binary")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| result.get("binary").and_then(|v| v.as_str()))
-                {
-                    st.debugger.binary = Some(bin.to_string());
-                }
-                st.debugger.stop = result
-                    .get("stop_reason")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| result.get("status").and_then(|v| v.as_str()))
-                    .map(str::to_string)
-                    .or_else(|| Some("attached".into()));
-            }
-        }
-        "stop" | "continue" | "step" | "step_over" | "get_regs" => {
-            if st.debugger.attached {
-                if let Some(pid) = result.get("pid").and_then(|v| v.as_u64()) {
-                    st.debugger.pid = Some(pid);
-                }
-                if let Some(stop) = result
-                    .get("stop_reason")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| result.get("status").and_then(|v| v.as_str()))
-                {
-                    st.debugger.stop = Some(stop.to_string());
+    let surface_url = {
+        let mut st = state.lock().await;
+        match name {
+            "launch" | "attach" => {
+                let err = result.get("error").is_some();
+                if !err {
+                    st.debugger.attached = true;
+                    if let Some(pid) = result
+                        .get("pid")
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| result.get("pid").and_then(|v| v.as_i64()).map(|i| i as u64))
+                    {
+                        st.debugger.pid = Some(pid);
+                    }
+                    if let Some(bin) = args
+                        .get("binary")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| result.get("binary").and_then(|v| v.as_str()))
+                    {
+                        st.debugger.binary = Some(bin.to_string());
+                    }
+                    st.debugger.stop = result
+                        .get("stop_reason")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| result.get("status").and_then(|v| v.as_str()))
+                        .map(str::to_string)
+                        .or_else(|| Some("attached".into()));
                 }
             }
+            "stop" | "continue" | "step" | "step_over" | "get_regs" => {
+                if st.debugger.attached {
+                    if let Some(pid) = result.get("pid").and_then(|v| v.as_u64()) {
+                        st.debugger.pid = Some(pid);
+                    }
+                    if let Some(stop) = result
+                        .get("stop_reason")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| result.get("status").and_then(|v| v.as_str()))
+                    {
+                        st.debugger.stop = Some(stop.to_string());
+                    }
+                }
+            }
+            "reset" | "detach" => {
+                st.debugger = crate::DebuggerBrief::default();
+            }
+            _ => {}
         }
-        "reset" | "detach" => {
-            st.debugger = crate::DebuggerBrief::default();
+        if matches!(
+            name,
+            "launch" | "attach" | "reset" | "detach" | "stop" | "continue" | "step" | "step_over"
+        ) {
+            Some(st.surface_url.clone())
+        } else {
+            None
         }
-        _ => {}
+    };
+    if let Some(base) = surface_url {
+        if let Some((count, ids)) = review_client::fetch_live_targets(&base).await {
+            let mut st = state.lock().await;
+            st.live_targets_count = Some(count);
+            st.live_target_ids = ids;
+        }
     }
 }
 
@@ -1959,11 +2040,12 @@ async fn execute_one_tool(
             .map(|o| o.keys().take(4).cloned().collect::<Vec<_>>().join(","))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "-".into());
+        let meta = mcp_call_meta(state, &call_id).await;
         let call_result = if let Some(c) = client {
-            c.tool(&name, args).await
+            c.tool_with_meta(&name, args, Some(meta)).await
         } else {
             let (mut c, _) = mcp_handshake(control, cancel).await?;
-            c.tool(&name, args).await
+            c.tool_with_meta(&name, args, Some(meta)).await
         };
         match call_result {
             Ok(v) => (v, true, None, summary),

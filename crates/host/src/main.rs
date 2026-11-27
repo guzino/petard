@@ -135,6 +135,10 @@ struct HostState {
     /// Recent host_op / tool strips for context packing.
     recent_ops: Vec<BoardOpBrief>,
     debugger: DebuggerBrief,
+    /// Roster count of live (`stopped` | `running`) targets from control `/api/memory/targets`.
+    live_targets_count: Option<u32>,
+    /// Live target ids (`pid:<n>`) from control `/api/memory/targets`.
+    live_target_ids: Vec<String>,
     /// Last successful exec_build args (for host-local rebuild).
     last_build_args: Option<Value>,
     last_run_binary_path: Option<String>,
@@ -199,6 +203,8 @@ impl HostState {
             model,
             recent_ops: Vec::new(),
             debugger: DebuggerBrief::default(),
+            live_targets_count: None,
+            live_target_ids: Vec::new(),
             last_build_args: None,
             last_run_binary_path: None,
             last_run_binary_args: None,
@@ -225,6 +231,23 @@ impl HostState {
 
     fn run_mode(&self) -> Mode {
         self.run.mode(self.project.as_ref().map(|p| p.id.as_str()))
+    }
+
+    fn effective_live_targets(&self) -> u32 {
+        self.live_targets_count
+            .unwrap_or_else(|| u32::from(self.debugger.attached))
+    }
+
+    fn effective_live_target_ids(&self) -> Vec<String> {
+        if !self.live_target_ids.is_empty() {
+            return self.live_target_ids.clone();
+        }
+        if self.debugger.attached {
+            if let Some(pid) = self.debugger.pid {
+                return vec![format!("pid:{pid}")];
+            }
+        }
+        Vec::new()
     }
 
     fn run_json(&self) -> Value {
@@ -266,7 +289,8 @@ impl HostState {
                 "status": status,
                 "queued_rejections": self.review_inbox.len(),
             },
-            "live_targets": u32::from(self.debugger.attached),
+            "live_targets": self.effective_live_targets(),
+            "live_target_ids": self.effective_live_target_ids(),
             "last_instruction_preview": r.last_instruction_preview,
             "last_error": self.last_error,
             "guard": r.guard,
@@ -315,8 +339,12 @@ impl HostState {
             "chat": self.chat,
             "provider": self.model.label(),
             "provider_ready": self.model.ready(),
+            "scripted_enabled": self.model.scripted_enabled(),
+            "scripted_pending_steps": self.model.pending_script_steps(),
             "model": self.model.model,
             "debugger": self.debugger,
+            "live_targets": self.effective_live_targets(),
+            "live_target_ids": self.effective_live_target_ids(),
             "review": {
                 "session": self.review_session,
                 "last_feedback": self.last_review,
@@ -1129,6 +1157,65 @@ fn parse_http_request(raw: &[u8]) -> Result<(String, String, String, Vec<u8>)> {
     Ok((method, path, query, body))
 }
 
+fn parse_http_headers(raw: &[u8]) -> std::collections::HashMap<String, String> {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    let head = std::str::from_utf8(&raw[..sep.min(raw.len())]).unwrap_or("");
+    let mut headers = std::collections::HashMap::new();
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    headers
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn authorize_scripted_request(
+    peer_ip: Option<std::net::IpAddr>,
+    expected_token: Option<&str>,
+    headers: &std::collections::HashMap<String, String>,
+    scripted_enabled: bool,
+) -> std::result::Result<(), (u16, &'static str)> {
+    if !scripted_enabled {
+        return Err((403, "scripted_provider_disabled"));
+    }
+    let is_loopback = peer_ip.map(|ip| ip.is_loopback()).unwrap_or(false);
+    if !is_loopback {
+        return Err((403, "loopback_only"));
+    }
+    let Some(expected) = expected_token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err((401, "host_token_not_configured"));
+    };
+    let provided = headers
+        .get("x-petard-host-token")
+        .map(String::as_str)
+        .or_else(|| {
+            headers.get("authorization").and_then(|v| {
+                v.strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+            })
+        })
+        .map(str::trim)
+        .unwrap_or("");
+    if provided.is_empty() || !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        return Err((401, "unauthorized"));
+    }
+    Ok(())
+}
+
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if pair.is_empty() {
@@ -1212,10 +1299,12 @@ async fn read_http_message(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>
 }
 
 async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Result<()> {
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
     let raw = read_http_message(stream, 4 * 1024 * 1024).await?;
     if raw.is_empty() {
         return Ok(());
     }
+    let headers = parse_http_headers(&raw);
     let (method, path, query, body_bytes) = parse_http_request(&raw)?;
     let body_json: Value = if body_bytes.is_empty() {
         Value::Null
@@ -1562,6 +1651,64 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
             }
         }
+        ("GET", "/test/script") => {
+            let st = state.lock().await;
+            match authorize_scripted_request(
+                peer_ip,
+                st.host_token.as_deref(),
+                &headers,
+                st.model.scripted_enabled(),
+            ) {
+                Ok(()) => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "enabled": true,
+                        "active": st.model.kind == provider::ProviderKind::Scripted,
+                        "provider": st.model.label(),
+                        "pending_steps": st.model.pending_script_steps(),
+                    }),
+                ),
+                Err((code, err)) => (code, json!({ "ok": false, "error": err })),
+            }
+        }
+        ("POST", "/test/script") => {
+            let mut st = state.lock().await;
+            match authorize_scripted_request(
+                peer_ip,
+                st.host_token.as_deref(),
+                &headers,
+                st.model.scripted_enabled(),
+            ) {
+                Ok(()) => match provider::parse_script_steps(&body_json) {
+                    Ok(steps) => {
+                        let reset = body_json
+                            .get("reset")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        let activate = body_json
+                            .get("activate")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        if activate {
+                            st.model.kind = provider::ProviderKind::Scripted;
+                            st.model.label = "scripted".to_string();
+                        }
+                        let pending = st.model.load_script(steps, reset);
+                        (
+                            200,
+                            json!({
+                                "ok": true,
+                                "provider": st.model.label(),
+                                "pending_steps": pending,
+                            }),
+                        )
+                    }
+                    Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
+                },
+                Err((code, err)) => (code, json!({ "ok": false, "error": err })),
+            }
+        }
         _ => (
             404,
             json!({
@@ -1571,7 +1718,8 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     "/run/control", "/run/mode",
                     "/project", "/chat",
                     "/workspace/list", "/workspace/read", "/workspace/write",
-                    "/toolchains", "/exec_build", "/run_binary", "/review/feedback"
+                    "/toolchains", "/exec_build", "/run_binary", "/review/feedback",
+                    "/test/script"
                 ]
             }),
         ),
@@ -1585,6 +1733,8 @@ async fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> Result
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         _ => "Error",
@@ -1675,6 +1825,10 @@ pub(crate) mod tests {
             model: "m".into(),
             fast_model: String::new(),
             max_rounds: 2,
+            scripted_opt_in: false,
+            script_queue: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
         }
     }
 

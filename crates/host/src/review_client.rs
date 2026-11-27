@@ -24,6 +24,17 @@ pub fn surface_url_from_env() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ConstraintMemory {
+    pub target_id: String,
+    pub addr: u64,
+    pub len: u64,
+    #[serde(default)]
+    pub rule: String,
+    #[serde(default)]
+    pub region: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Constraint {
     pub id: String,
     #[serde(default)]
@@ -34,6 +45,8 @@ pub struct Constraint {
     pub author: String,
     #[serde(default = "default_active")]
     pub active: bool,
+    #[serde(default)]
+    pub memory: Option<ConstraintMemory>,
 }
 
 fn default_author() -> String {
@@ -207,6 +220,201 @@ pub async fn fetch_constraints(base: &str) -> Result<ConstraintSet> {
         request_json(base, "GET", "/api/constraints", None, REQUEST_TIMEOUT, None).await?,
     )?;
     serde_json::from_value(body).context("parse /api/constraints")
+}
+
+const PREVIEW_TIMEOUT: Duration = Duration::from_millis(800);
+const PREVIEW_MAX_BYTES: usize = 4096;
+
+/// Lock-free query of control's `/api/memory/targets` roster for live (`stopped` | `running`) targets.
+pub async fn fetch_live_targets(base: &str) -> Option<(u32, Vec<String>)> {
+    let (status, body) = request_json(
+        base,
+        "GET",
+        "/api/memory/targets",
+        None,
+        PREVIEW_TIMEOUT,
+        None,
+    )
+    .await
+    .ok()?;
+    if status != 200 {
+        return None;
+    }
+    let targets = body.get("targets")?.as_array()?;
+    let mut ids = Vec::new();
+    for t in targets {
+        let state = t.get("state").and_then(Value::as_str).unwrap_or("");
+        if matches!(state, "stopped" | "running") {
+            if let Some(id) = t.get("target_id").and_then(Value::as_str) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    Some((ids.len() as u32, ids))
+}
+
+fn parse_addr_value(v: Option<&Value>) -> Option<u64> {
+    let v = v?;
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let s = v.as_str()?.trim();
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+/// Fault-safe structured preview for a gated `write_memory` call (M1.4).
+/// Never errors: on timeout, 409/404, unmapped holes, or malformed args, returns a
+/// preview with `proposed_hex` and `before_error` populated so the Mutation Gate always pauses.
+pub async fn fetch_memory_preview(
+    base: &str,
+    target_hint: Option<u64>,
+    args: &Value,
+) -> crate::run_control::MemoryPreview {
+    let addr_opt = parse_addr_value(args.get("addr"));
+    let addr = addr_opt.unwrap_or(0);
+    let addr_hex = format!("0x{addr:x}");
+    let raw_hex = args
+        .get("data")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches("0x").trim_start_matches("0X"))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let total_len = raw_hex.len() / 2;
+    let is_truncated = total_len > PREVIEW_MAX_BYTES;
+    let read_len = total_len.min(PREVIEW_MAX_BYTES);
+    let proposed_hex = if is_truncated {
+        raw_hex.chars().take(PREVIEW_MAX_BYTES * 2).collect()
+    } else {
+        raw_hex.clone()
+    };
+
+    let target = if let Some(pid) = target_hint {
+        format!("pid:{pid}")
+    } else if let Some((_, ids)) = fetch_live_targets(base).await {
+        ids.into_iter().next().unwrap_or_else(|| "unknown".into())
+    } else {
+        "unknown".into()
+    };
+
+    let mut preview = crate::run_control::MemoryPreview {
+        target: target.clone(),
+        addr,
+        addr_hex,
+        len: total_len,
+        proposed_hex,
+        before_hex: None,
+        before_error: None,
+        truncated: is_truncated.then_some(true),
+        region: None,
+        perms: None,
+        guard_hits: Vec::new(),
+    };
+
+    if addr_opt.is_none() {
+        preview.before_error = Some("invalid_addr".into());
+        return preview;
+    }
+    if target == "unknown" {
+        preview.before_error = Some("no_live_target".into());
+        return preview;
+    }
+    if read_len == 0 {
+        preview.before_error = Some("empty_write".into());
+        return preview;
+    }
+
+    // 1. Lock-free before-bytes read.
+    let read_path = format!("/api/memory/read?target={target}&addr=0x{addr:x}&len={read_len}");
+    match request_json(base, "GET", &read_path, None, PREVIEW_TIMEOUT, None).await {
+        Ok((200, body)) => {
+            let bytes_hex = body
+                .get("bytes_hex")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let holes = body
+                .get("holes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if holes.is_empty() {
+                preview.before_hex = bytes_hex;
+            } else {
+                let hole_len: u64 = holes
+                    .iter()
+                    .filter_map(|h| h.get("len").and_then(Value::as_u64))
+                    .sum();
+                let first_reason = holes[0]
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unreadable");
+                if hole_len >= read_len as u64 {
+                    preview.before_error = Some(first_reason.to_string());
+                } else {
+                    preview.before_hex = bytes_hex;
+                    preview.before_error = Some(format!("partial_holes:{first_reason}"));
+                }
+            }
+        }
+        Ok((status, body)) => {
+            let reason = body
+                .get("reason")
+                .or_else(|| body.get("error"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("http_{status}"));
+            preview.before_error = Some(reason);
+        }
+        Err(e) => {
+            preview.before_error = Some(format!("preview_read_failed: {e}"));
+        }
+    }
+
+    // 2. Best-effort containing region + perms from lock-free /api/memory/maps.
+    let maps_path = format!("/api/memory/maps?target={target}&q=0x{addr:x}&limit=1");
+    if let Ok((200, body)) =
+        request_json(base, "GET", &maps_path, None, PREVIEW_TIMEOUT, None).await
+    {
+        if let Some(first) = body
+            .get("regions")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+        {
+            let path = first.get("path").and_then(Value::as_str).unwrap_or("");
+            let group = first.get("group").and_then(Value::as_str).unwrap_or("");
+            let label = if !path.is_empty() { path } else { group };
+            if !label.is_empty() {
+                preview.region = Some(label.to_string());
+            }
+            if let Some(perms) = first.get("perms").and_then(Value::as_str) {
+                preview.perms = Some(perms.to_string());
+            }
+        }
+    }
+
+    // 3. Best-effort guard overlap check from /api/constraints.
+    if let Ok((200, body)) =
+        request_json(base, "GET", "/api/constraints", None, PREVIEW_TIMEOUT, None).await
+    {
+        if let Ok(set) = serde_json::from_value::<ConstraintSet>(body) {
+            let write_end = addr.saturating_add(total_len.max(1) as u64);
+            for c in set.active() {
+                if let Some(ref mem) = c.memory {
+                    if mem.target_id == target {
+                        let mem_end = mem.addr.saturating_add(mem.len.max(1));
+                        if addr < mem_end && mem.addr < write_end {
+                            preview.guard_hits.push(c.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    preview
 }
 
 pub const HOST_TOKEN_HEADER: &str = "X-Petard-Host-Token";
