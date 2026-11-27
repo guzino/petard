@@ -1,0 +1,377 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Authoritative keyboard shortcut registry and modal-aware global shortcut handling.
+//!
+//! Used by both the Settings > Shortcuts reference page and the runtime modal gate so
+//! shortcuts never conflict within the same scope and never leak behind the Settings modal.
+
+use eframe::egui::{self, Id, Key, KeyboardShortcut, Modifiers};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShortcutScope {
+    Global,
+    Transport,
+    IrGraph,
+    Review,
+    Window,
+}
+
+impl ShortcutScope {
+    pub const ALL: &'static [ShortcutScope] = &[
+        ShortcutScope::Global,
+        ShortcutScope::Transport,
+        ShortcutScope::IrGraph,
+        ShortcutScope::Review,
+        ShortcutScope::Window,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Global => "Global",
+            Self::Transport => "Transport",
+            Self::IrGraph => "IR Graph (canvas, no text focus)",
+            Self::Review => "Review (pane hovered or focused)",
+            Self::Window => "Window",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortcutEntry {
+    pub scope: ShortcutScope,
+    pub chord: &'static str,
+    pub action: &'static str,
+}
+
+pub const SHORTCUTS: &[ShortcutEntry] = &[
+    // Global
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
+        chord: "Ctrl+,",
+        action: "Toggle Settings",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
+        chord: "Ctrl+B",
+        action: "Toggle left sidebar",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
+        chord: "Ctrl+Alt+B",
+        action: "Toggle Review pane",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
+        chord: "Ctrl+= / Ctrl+- / Ctrl+0",
+        action: "UI zoom in / out / reset",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
+        chord: "Esc",
+        action: "Close modal or popover",
+    },
+    // Transport
+    ShortcutEntry {
+        scope: ShortcutScope::Transport,
+        chord: "F5",
+        action: "Play / Resume",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Transport,
+        chord: "Shift+F5",
+        action: "Stop",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Transport,
+        chord: "Ctrl+F5",
+        action: "Fast-forward",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Transport,
+        chord: "Ctrl+Shift+F5",
+        action: "Reset session",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Transport,
+        chord: "F6",
+        action: "Pause",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Transport,
+        chord: "F10",
+        action: "Step",
+    },
+    // IR Graph
+    ShortcutEntry {
+        scope: ShortcutScope::IrGraph,
+        chord: "F",
+        action: "Fit graph to view",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::IrGraph,
+        chord: "0",
+        action: "Reset graph zoom to 100%",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::IrGraph,
+        chord: "+ / -",
+        action: "Zoom graph in / out",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::IrGraph,
+        chord: "L",
+        action: "Lock / unlock layout",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::IrGraph,
+        chord: "Esc",
+        action: "Clear card selection",
+    },
+    // Review
+    ShortcutEntry {
+        scope: ShortcutScope::Review,
+        chord: "J / K",
+        action: "Next / previous hunk",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Review,
+        chord: "N / P",
+        action: "Next / previous change unit",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Review,
+        chord: "U",
+        action: "Cycle diff layout",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Review,
+        chord: "Shift+R",
+        action: "Expand / dock Review pane",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Review,
+        chord: "Ctrl+Enter",
+        action: "Submit active Review form",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Review,
+        chord: "Esc",
+        action: "Step down Review pane mode",
+    },
+    // Window
+    ShortcutEntry {
+        scope: ShortcutScope::Window,
+        chord: "Double-click titlebar",
+        action: "Maximize / restore window",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Window,
+        chord: "Drag window edges",
+        action: "Resize frameless window",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Window,
+        chord: "Win+Arrows",
+        action: "Snap window",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Window,
+        chord: "Alt+F4",
+        action: "Close window",
+    },
+];
+
+const CTRL_COMMA: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
+const MODAL_OPEN_ID: &str = "petard_settings_modal_open";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalShortcutAction {
+    None,
+    ToggleSettings,
+    CloseSettings,
+}
+
+/// Records whether a blocking modal (Settings) is open for this frame so downstream shortcut
+/// handlers (transport, review, IR graph, sidebar) suppress themselves automatically.
+pub fn set_modal_open(ctx: &egui::Context, open: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::new(MODAL_OPEN_ID), open));
+}
+
+pub fn is_modal_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(Id::new(MODAL_OPEN_ID)).unwrap_or(false))
+}
+
+/// Processes highest-priority modal shortcuts (`Ctrl+,` and `Esc` when modal is open).
+///
+/// - `Ctrl+,` works even while a `TextEdit` has focus and is consumed via `consume_shortcut`
+///   so text inputs never receive it.
+/// - `Esc` while `modal_open` is consumed first so transport, review, and IR graph `Esc`
+///   handlers never see it in the same frame.
+pub fn handle_modal_shortcuts(ctx: &egui::Context, modal_open: bool) -> ModalShortcutAction {
+    let toggle = ctx.input_mut(|i| i.consume_shortcut(&CTRL_COMMA));
+    if toggle {
+        return ModalShortcutAction::ToggleSettings;
+    }
+    if modal_open {
+        let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if esc {
+            return ModalShortcutAction::CloseSettings;
+        }
+    }
+    ModalShortcutAction::None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn shortcut_table_has_no_duplicate_chords_within_same_scope() {
+        let mut seen: HashSet<(ShortcutScope, String)> = HashSet::new();
+        for entry in SHORTCUTS {
+            let norm = entry.chord.trim().to_ascii_lowercase();
+            assert!(
+                seen.insert((entry.scope, norm.clone())),
+                "duplicate shortcut chord {:?} in scope {:?}",
+                entry.chord,
+                entry.scope
+            );
+        }
+        assert!(!SHORTCUTS.is_empty());
+    }
+
+    #[test]
+    fn ctrl_comma_toggles_even_while_text_edit_has_focus() {
+        let ctx = egui::Context::default();
+        let mut draft = String::new();
+
+        // Frame 1: focus a TextEdit.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = ui.text_edit_singleline(&mut draft);
+                    resp.request_focus();
+                });
+            },
+        );
+
+        // Frame 2: send Ctrl+, while TextEdit holds focus -> still toggles Settings.
+        let mut act = ModalShortcutAction::None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 800.0),
+                )),
+                modifiers: Modifiers::COMMAND,
+                events: vec![egui::Event::Key {
+                    key: Key::Comma,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                act = handle_modal_shortcuts(ctx, false);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.text_edit_singleline(&mut draft);
+                });
+            },
+        );
+        assert_eq!(act, ModalShortcutAction::ToggleSettings);
+        assert!(draft.is_empty(), "TextEdit must not receive consumed Ctrl+,");
+    }
+
+    #[test]
+    fn esc_closes_modal_and_is_consumed_before_downstream_handlers() {
+        let ctx = egui::Context::default();
+        let mut modal_act = ModalShortcutAction::None;
+        let mut downstream_saw_esc = true;
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 800.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                modal_act = handle_modal_shortcuts(ctx, true);
+                downstream_saw_esc = ctx.input(|i| i.key_pressed(Key::Escape));
+            },
+        );
+        assert_eq!(modal_act, ModalShortcutAction::CloseSettings);
+        assert!(
+            !downstream_saw_esc,
+            "Esc must be consumed by Settings modal before downstream handlers run"
+        );
+    }
+
+    #[test]
+    fn modal_open_suppresses_transport_f5_f6_f10_and_review_j() {
+        use crate::review::{ReviewMode, ReviewViewState};
+        use crate::transport::{BottomBarState, RunControlStore, TransportUiEffect};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        let ctx = egui::Context::default();
+        let store = Arc::new(Mutex::new(RunControlStore::default()));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut bar = BottomBarState::default();
+        let mut review_state = ReviewViewState {
+            mode: ReviewMode::Docked,
+            pane_hovered: true,
+            ..Default::default()
+        };
+
+        for key in [Key::F5, Key::F6, Key::F10, Key::J, Key::Escape] {
+            let mut eff = TransportUiEffect::FocusComposer;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1280.0, 800.0),
+                    )),
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    set_modal_open(ctx, true);
+                    eff = crate::transport::handle_shortcuts(ctx, &mut bar, &store, &dirty);
+                    crate::review::steer::handle_review_shortcuts(ctx, &mut review_state, &[]);
+                },
+            );
+            assert_eq!(eff, TransportUiEffect::None, "key {key:?} must be gated");
+            assert_eq!(
+                review_state.mode,
+                ReviewMode::Docked,
+                "Review mode must not change on {key:?} while modal is open"
+            );
+        }
+    }
+}

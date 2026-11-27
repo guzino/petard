@@ -97,6 +97,9 @@ pub fn handle_review_shortcuts(
     state: &mut ReviewViewState,
     units: &[ChangeUnit],
 ) {
+    if crate::shortcuts::is_modal_open(ctx) {
+        return;
+    }
     let has_inline_form = state.has_inline_form();
     let pane_active = state.pane_hovered || has_inline_form;
     let wants_kb = ctx.wants_keyboard_input();

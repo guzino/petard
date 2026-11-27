@@ -296,8 +296,25 @@ impl SettingsStore {
         Arc::clone(&self.shared)
     }
 
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub fn get(&self) -> UiSettings {
         self.shared.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Deletes `settings.json` (if present) and restores all Local settings to defaults.
+    pub fn reset_all(&mut self) {
+        self.dirty_since = None;
+        if let Some(path) = self.path.as_deref() {
+            let _ = std::fs::remove_file(path);
+        }
+        let defaults = UiSettings::default();
+        if let Ok(mut g) = self.shared.lock() {
+            *g = defaults.clone();
+        }
+        self.saved = defaults;
     }
 
     /// Applies `f`; a real change starts the save debounce.

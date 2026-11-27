@@ -13,6 +13,8 @@ mod icons;
 mod ir_graph;
 mod review;
 mod settings;
+mod settings_modal;
+mod shortcuts;
 mod theme;
 mod titlebar;
 mod transport;
@@ -29,6 +31,8 @@ use ir_graph::{IrFeedState, IrViewState};
 use review::{ReviewAction, ReviewFeedState, ReviewMode, ReviewViewState};
 use serde::Deserialize;
 use settings::{SettingsStore, StartPage, UiSettings};
+use settings_modal::{ModalContext, SettingsCategory, SettingsModalState};
+use shortcuts::ModalShortcutAction;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -244,7 +248,7 @@ struct PetardApp {
     run_store: Arc<Mutex<RunControlStore>>,
     transport_ui: BottomBarState,
     focus_chat_composer: bool,
-    settings_open: bool,
+    settings_modal: SettingsModalState,
     console_flash: Option<ConsoleFlash>,
     chat_draft: String,
     last_poll: Option<Instant>,
@@ -313,7 +317,7 @@ impl PetardApp {
             run_store,
             transport_ui: BottomBarState::default(),
             focus_chat_composer: false,
-            settings_open: false,
+            settings_modal: SettingsModalState::default(),
             console_flash: None,
             chat_draft: String::new(),
             last_poll: None,
@@ -427,17 +431,34 @@ impl eframe::App for PetardApp {
         let ir_feed = self.ir_snapshot();
         let t = &self.tokens;
 
+        // Highest-priority modal shortcuts: Ctrl+, (works even in TextEdit) and Esc (consumed
+        // so transport, review, and IR graph never see it in the same frame).
+        match shortcuts::handle_modal_shortcuts(ctx, self.settings_modal.open) {
+            ModalShortcutAction::ToggleSettings => {
+                if self.settings_modal.open {
+                    self.settings_modal.close(&mut self.settings);
+                } else {
+                    self.settings_modal
+                        .open_preserving_category(&self.settings.get());
+                }
+            }
+            ModalShortcutAction::CloseSettings => {
+                self.settings_modal.close(&mut self.settings);
+            }
+            ModalShortcutAction::None => {}
+        }
+        shortcuts::set_modal_open(ctx, self.settings_modal.open);
+
         let collapsed = review::should_collapse_nav(
             self.nav_collapsed,
             ctx.screen_rect().width(),
             self.review_view.mode,
         );
-        handle_sidebar_shortcut(ctx, collapsed, &mut self.nav_collapsed);
-        if handle_review_toggle_shortcut(ctx) {
-            toggle_review_pane(&mut self.review_view);
-        }
-        if handle_settings_shortcut(ctx) {
-            self.settings_open = !self.settings_open;
+        if !self.settings_modal.open {
+            handle_sidebar_shortcut(ctx, collapsed, &mut self.nav_collapsed);
+            if handle_review_toggle_shortcut(ctx) {
+                toggle_review_pane(&mut self.review_view);
+            }
         }
 
         let tb_model = TitlebarModel::from_state(
@@ -454,7 +475,8 @@ impl eframe::App for PetardApp {
             .frame(Frame::NONE.fill(t.bg_deep))
             .show(ctx, |ui| {
                 let logo_tex = self.logo.texture(ctx);
-                tb_actions = titlebar::show(ui, t, &tb_model, logo_tex, self.settings_open);
+                tb_actions =
+                    titlebar::show(ui, t, &tb_model, logo_tex, self.settings_modal.open);
             });
         for action in tb_actions {
             match action {
@@ -464,32 +486,30 @@ impl eframe::App for PetardApp {
                 TitlebarAction::ToggleReview => {
                     toggle_review_pane(&mut self.review_view);
                 }
-                TitlebarAction::OpenSettings | TitlebarAction::OpenConnectionSettings => {
-                    self.settings_open = !self.settings_open;
+                TitlebarAction::OpenSettings => {
+                    if self.settings_modal.open {
+                        self.settings_modal.close(&mut self.settings);
+                    } else {
+                        self.settings_modal
+                            .open_preserving_category(&self.settings.get());
+                    }
+                    shortcuts::set_modal_open(ctx, self.settings_modal.open);
+                }
+                TitlebarAction::OpenConnectionSettings => {
+                    self.settings_modal
+                        .open_to(SettingsCategory::Connection, &self.settings.get());
+                    shortcuts::set_modal_open(ctx, self.settings_modal.open);
                 }
                 TitlebarAction::CopyDiagnostics => {
-                    let diag = serde_json::json!({
-                        "app": APP_NAME,
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "git_sha": env!("PETARD_GIT_SHA"),
-                        "build_profile": env!("PETARD_BUILD_PROFILE"),
-                        "target": env!("PETARD_TARGET"),
-                        "source": snap.source,
-                        "surface": endpoints::current().surface_base(),
-                        "surface_latency_ms": snap.surface_latency_ms,
-                        "health_host_guard": snap.health_host_guard,
-                        "control_version": snap.health_version,
-                        "host_version": snap.host.as_ref().map(|h| h.version.as_str()),
-                        "ws_connected": bus.connected,
-                        "sandbox_backend": ir_feed
-                            .graph
-                            .as_ref()
-                            .map(|g| g.sandbox_backend.as_str())
-                            .filter(|b| !b.is_empty())
-                            .or(snap.health_sandbox_backend.as_deref()),
-                        "settings": self.settings.get(),
-                    });
-                    ctx.copy_text(diag.to_string());
+                    let diag = settings_modal::build_diagnostics_json(
+                        &snap,
+                        &ir_feed,
+                        &bus,
+                        &self.settings.get(),
+                    );
+                    ctx.copy_text(
+                        serde_json::to_string_pretty(&diag).unwrap_or_else(|_| diag.to_string()),
+                    );
                 }
             }
         }
@@ -649,6 +669,31 @@ impl eframe::App for PetardApp {
                 }
             });
 
+        let modal_effect = {
+            let mut mctx = ModalContext {
+                t: &self.tokens,
+                snap: &snap,
+                ir_feed: &ir_feed,
+                bus: &bus,
+                run_store: &self.run_store,
+                store: &mut self.settings,
+            };
+            settings_modal::show_modal(ctx, &mut self.settings_modal, &mut mctx)
+        };
+        if let Some(sb) = modal_effect.sidebar_changed {
+            self.nav_collapsed = sb;
+        }
+        if let Some(past) = modal_effect.show_past_processes_changed {
+            self.ir_view.show_past_processes = past;
+        }
+        if modal_effect.settings_changed {
+            let prefs = self.settings.get();
+            self.apply_settings(ctx, &prefs);
+        }
+        if let Some(msg) = modal_effect.toast {
+            self.toast = Some((msg, Instant::now()));
+        }
+
         self.show_toast(ctx);
         window_frame::show_resize_handles(ctx);
         self.sync_settings_from_ui(ctx);
@@ -692,7 +737,7 @@ fn handle_sidebar_shortcut(
 }
 
 fn handle_review_toggle_shortcut(ctx: &egui::Context) -> bool {
-    if ctx.wants_keyboard_input() {
+    if ctx.wants_keyboard_input() || shortcuts::is_modal_open(ctx) {
         return false;
     }
     ctx.input_mut(|i| {
@@ -700,15 +745,6 @@ fn handle_review_toggle_shortcut(ctx: &egui::Context) -> bool {
             && i.modifiers.alt
             && !i.modifiers.shift
             && i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::B)
-    })
-}
-
-fn handle_settings_shortcut(ctx: &egui::Context) -> bool {
-    ctx.input_mut(|i| {
-        i.modifiers.command
-            && !i.modifiers.alt
-            && !i.modifiers.shift
-            && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)
     })
 }
 
