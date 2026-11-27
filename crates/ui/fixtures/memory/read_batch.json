@@ -1,0 +1,52 @@
+{
+  "consistency": "stopped",
+  "epoch": 0,
+  "fresh": true,
+  "pid": 40,
+  "results": [
+    {
+      "addr": 4198804,
+      "addr_hex": "0x401194",
+      "bytes_hex": "94955597",
+      "holes": [],
+      "len": 4,
+      "masked_breakpoints": [
+        {
+          "addr": 4198806,
+          "addr_hex": "0x401196",
+          "original": 85
+        }
+      ]
+    },
+    {
+      "addr": 4210688,
+      "addr_hex": "0x404000",
+      "bytes_hex": "0001020304050607",
+      "holes": [],
+      "len": 8,
+      "masked_breakpoints": []
+    },
+    {
+      "addr": 139824981811200,
+      "addr_hex": "0x7f2b8a5f2000",
+      "bytes_hex": "00000000",
+      "holes": [
+        {
+          "addr": 139824981811200,
+          "addr_hex": "0x7f2b8a5f2000",
+          "len": 4,
+          "reason": "eperm"
+        }
+      ],
+      "len": 4,
+      "masked_breakpoints": []
+    }
+  ],
+  "sandbox_backend": "docker",
+  "schema": 1,
+  "state": "stopped",
+  "target_id": "pid:40",
+  "torn": false,
+  "total_len": 16,
+  "write_seq": 0
+}

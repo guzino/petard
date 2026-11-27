@@ -47,6 +47,7 @@ fn fixture_dir() -> PathBuf {
 }
 
 fn check(name: &str, actual: &Value) {
+    assert!(FIXTURES.contains(&name), "{name} missing from FIXTURES");
     let path = fixture_dir().join(name);
     let pretty = serde_json::to_string_pretty(actual).unwrap() + "\n";
     if std::env::var_os("PETARD_BLESS_FIXTURES").is_some() {
@@ -66,6 +67,59 @@ fn check(name: &str, actual: &Value) {
         &expected, actual,
         "{name} drifted from the shared contract fixture"
     );
+}
+
+/// Deterministic stand-in for `ProcPtraceSource`: byte = low address byte, a
+/// planted `int3` at every shadow site, holes for `---p` and unmapped pages.
+fn fake_source(
+    _pid: i32,
+    addr: u64,
+    len: usize,
+    regions: &[MemRegion],
+    shadow: &BTreeMap<u64, u8>,
+) -> source::ReadChunk {
+    let mut bytes: Vec<u8> = (addr..addr + len as u64).map(|a| a as u8).collect();
+    for &bp in shadow.range(addr..addr + len as u64).map(|(a, _)| a) {
+        bytes[(bp - addr) as usize] = 0xCC;
+    }
+    let mut holes = Vec::new();
+    let mut cur = addr;
+    while cur < addr + len as u64 {
+        let next = ((cur / 4096) + 1) * 4096;
+        let next = next.min(addr + len as u64);
+        let reason = match regions.iter().find(|r| r.contains(cur)) {
+            None => Some("unmapped"),
+            Some(r) if !r.perms.starts_with('r') => Some("eperm"),
+            Some(_) => None,
+        };
+        if let Some(reason) = reason {
+            bytes[(cur - addr) as usize..(next - addr) as usize].fill(0);
+            source::push_hole(&mut holes, cur, next - cur, reason);
+        }
+        cur = next;
+    }
+    let masked = source::mask_breakpoints(addr, &mut bytes, shadow);
+    source::ReadChunk {
+        addr,
+        bytes,
+        holes,
+        masked,
+    }
+}
+
+fn call(
+    v: &MemoryView,
+    method: &str,
+    path: &str,
+    params: &[(&str, &str)],
+    body: Value,
+) -> (u16, Value) {
+    let body = if body.is_null() {
+        Vec::new()
+    } else {
+        body.to_string().into_bytes()
+    };
+    handle_with_source(v, method, path, &q(params), &body, fake_source)
 }
 
 fn q(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -121,7 +175,71 @@ fn memory_routes_and_events_match_shared_fixtures() {
         &handle(&v, "GET", "/api/memory/regs", &q(&[("target", "pid:40")])).1,
     );
 
+    let read = |extra: &[(&str, &str)]| {
+        let mut p = vec![("target", "pid:40")];
+        p.extend_from_slice(extra);
+        call(&v, "GET", "/api/memory/read", &p, Value::Null)
+    };
+    let (s, body) = read(&[("addr", "0x401180"), ("len", "16"), ("epoch", "0")]);
+    assert_eq!(s, 200, "{body}");
+    check("read.json", &body);
+    let (s, body) = read(&[("addr", "0x401190"), ("len", "16")]);
+    assert_eq!(
+        (s, body["masked_breakpoints"][0]["original"].as_u64()),
+        (200, Some(0x55))
+    );
+    check("read_masked_bp.json", &body);
+    let (s, body) = read(&[("addr", "0x7f2b8a5f1ff8"), ("len", "8208")]);
+    assert_eq!(s, 200, "{body}");
+    let mut trimmed = body.clone();
+    trimmed["bytes_hex"] = json!(format!("<{} bytes elided>", body["len"]));
+    check("read_holes.json", &trimmed);
+    let (s, body) = read(&[("addr", "0x401180"), ("len", "8"), ("epoch", "3")]);
+    assert_eq!(s, 409);
+    check("read_epoch_mismatch_409.json", &body);
+    let (s, body) = call(
+        &v,
+        "POST",
+        "/api/memory/read_batch",
+        &[],
+        json!({
+            "target": "pid:40",
+            "epoch": 0,
+            "ranges": [
+                { "addr": "0x401194", "len": 4 },
+                { "addr": 4210688u64, "len": 8 },
+                { "addr": "0x7f2b8a5f2000", "len": 4 },
+            ],
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    check("read_batch.json", &body);
+    let (s, body) = call(
+        &v,
+        "POST",
+        "/api/memory/eval",
+        &[],
+        json!({ "target": "pid:40", "expr": "*(u32)($rip + 0x10)", "epoch": 0 }),
+    );
+    assert_eq!(s, 200, "{body}");
+    check("eval.json", &body);
+    let (s, body) = call(
+        &v,
+        "POST",
+        "/api/memory/eval",
+        &[],
+        json!({ "target": "pid:40", "expr": "*0x7f2b8a5f2000" }),
+    );
+    assert_eq!(s, 400);
+    check("eval_error_400.json", &body);
+
     v.resumed(40);
+    let (s, body) = read(&[("addr", "0x401180"), ("len", "8")]);
+    assert_eq!(s, 409);
+    check("read_running_409.json", &body);
+    let (s, body) = read(&[("addr", "0x401180"), ("len", "8"), ("live", "1")]);
+    assert_eq!((s, body["torn"].as_bool()), (200, Some(true)), "{body}");
+    check("read_live_torn.json", &body);
     let (s, running) = handle(&v, "GET", "/api/memory/regs", &q(&[("target", "pid:40")]));
     assert_eq!(s, 409);
     check("regs_running_409.json", &running);
@@ -148,5 +266,39 @@ fn memory_routes_and_events_match_shared_fixtures() {
     check(
         "ws_memory_regions_changed.json",
         &last_of("memory_regions_changed"),
+    );
+}
+
+const FIXTURES: &[&str] = &[
+    "error_unknown_target_404.json",
+    "eval.json",
+    "eval_error_400.json",
+    "maps.json",
+    "maps_unchanged.json",
+    "read.json",
+    "read_batch.json",
+    "read_epoch_mismatch_409.json",
+    "read_holes.json",
+    "read_live_torn.json",
+    "read_masked_bp.json",
+    "read_running_409.json",
+    "regs.json",
+    "regs_running_409.json",
+    "targets.json",
+    "ws_memory_epoch.json",
+    "ws_memory_regions_changed.json",
+];
+
+#[test]
+fn fixture_dir_matches_the_checked_set() {
+    let mut on_disk: Vec<String> = std::fs::read_dir(fixture_dir())
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".json"))
+        .collect();
+    on_disk.sort();
+    assert_eq!(
+        on_disk, FIXTURES,
+        "every memory fixture must be produced by memory_routes_and_events_match_shared_fixtures"
     );
 }
