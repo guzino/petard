@@ -19,7 +19,6 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapEntry {
@@ -283,10 +282,7 @@ impl DebugSession {
         let threads = read_task_threads(pid.as_raw())?;
         let process_id = self.ir.process_node_id().unwrap_or_default();
         if !process_id.is_empty() {
-            let view: Vec<(i32, &str)> = threads
-                .iter()
-                .map(|t| (t.0, t.1.as_str()))
-                .collect();
+            let view: Vec<(i32, &str)> = threads.iter().map(|t| (t.0, t.1.as_str())).collect();
             self.ir.sync_threads(&process_id, &view);
         }
         Ok(serde_json::json!({
@@ -307,16 +303,18 @@ impl DebugSession {
             None => return Ok(()),
         };
         if let Ok(threads) = read_task_threads(pid) {
-            let view: Vec<(i32, &str)> = threads
-                .iter()
-                .map(|t| (t.0, t.1.as_str()))
-                .collect();
+            let view: Vec<(i32, &str)> = threads.iter().map(|t| (t.0, t.1.as_str())).collect();
             self.ir.sync_threads(process_id, &view);
         }
         Ok(())
     }
 
-    pub fn launch(&mut self, binary: &str, args: &[String], env: &HashMap<String, String>) -> Result<serde_json::Value> {
+    pub fn launch(
+        &mut self,
+        binary: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+    ) -> Result<serde_json::Value> {
         // Phase 3: allow multiple live targets; new launch becomes active.
         self.sweep_dead_targets();
         let bin_path = Path::new(binary);
@@ -347,7 +345,10 @@ impl DebugSession {
             self.forget_pid(child.as_raw(), "launch_wait_failed");
             e
         })?;
-        if matches!(status, WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)) {
+        if matches!(
+            status,
+            WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)
+        ) {
             self.note_process_gone(child, &status);
             bail!("target exited during launch: {status:?}");
         }
@@ -399,7 +400,10 @@ impl DebugSession {
             let _ = ptrace::detach(child, None);
             e
         })?;
-        if matches!(status, WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)) {
+        if matches!(
+            status,
+            WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)
+        ) {
             bail!("target exited during attach: {status:?}");
         }
         ptrace::setoptions(
@@ -478,9 +482,14 @@ impl DebugSession {
         }
         match wait_for_stop(pid) {
             Ok(status) => {
-                if matches!(status, WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)) {
+                if matches!(
+                    status,
+                    WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)
+                ) {
                     self.note_process_gone(pid, &status);
-                    return Ok(serde_json::json!({ "ok": true, "reset": true, "status": format!("{status:?}") }));
+                    return Ok(
+                        serde_json::json!({ "ok": true, "reset": true, "status": format!("{status:?}") }),
+                    );
                 }
                 self.sync_ir_process("stopped");
                 Ok(serde_json::json!({ "ok": true }))
@@ -501,7 +510,8 @@ impl DebugSession {
         // Classic soft-BP: step off the restored site before re-planting int3.
         self.step_past_pending_rearm()?;
         let pid = self.require_live_pid()?;
-        self.apply_all_breakpoints().map_err(|e| self.escalate_gone(e))?;
+        self.apply_all_breakpoints()
+            .map_err(|e| self.escalate_gone(e))?;
         self.gate.enter(pid.as_raw());
         if let Err(e) = ptrace::cont(pid, None) {
             self.gate.leave(pid.as_raw());
@@ -529,7 +539,8 @@ impl DebugSession {
         }
         self.apply_breakpoints_except_rip(pid)
             .map_err(|e| self.escalate_gone(e))?;
-        ptrace::step(pid, None).map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
+        ptrace::step(pid, None)
+            .map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
         let reason = self.wait_stop_reason(step_resume)?;
         Ok(serde_json::json!({ "stop_reason": reason }))
     }
@@ -767,11 +778,8 @@ impl DebugSession {
         let hints = runtime_language_hints(&binary, &maps);
         let process_id = self.ir.process_node_id();
         if let Some(ref pid_node) = process_id {
-            self.ir.note_runtime_hints(
-                pid_node,
-                &hints,
-                jit_regions.len(),
-            );
+            self.ir
+                .note_runtime_hints(pid_node, &hints, jit_regions.len());
             let view: Vec<(u64, u64, &str, &str)> = maps
                 .iter()
                 .filter(|m| m.perms.contains('x') && (m.path.is_empty() || m.path.starts_with('[')))
@@ -849,12 +857,7 @@ impl DebugSession {
         let (binary, args) = self
             .targets
             .get(&pid)
-            .map(|t| {
-                (
-                    t.binary.clone().unwrap_or_default(),
-                    t.args.clone(),
-                )
-            })
+            .map(|t| (t.binary.clone().unwrap_or_default(), t.args.clone()))
             .unwrap_or_default();
         self.ir
             .set_process(pid, &binary, &args, state, "session_clear");
@@ -879,12 +882,7 @@ impl DebugSession {
         let (binary, args) = self
             .targets
             .get(&pid.as_raw())
-            .map(|t| {
-                (
-                    t.binary.clone().unwrap_or_default(),
-                    t.args.clone(),
-                )
-            })
+            .map(|t| (t.binary.clone().unwrap_or_default(), t.args.clone()))
             .unwrap_or_default();
         let process_id = self
             .ir
@@ -1199,15 +1197,20 @@ fn runtime_language_hints(binary: &str, maps: &[MapEntry]) -> Vec<String> {
     if lower.contains("python") || maps.iter().any(|m| m.path.contains("libpython")) {
         hints.push("python".into());
     }
-    if lower.contains("node") || maps.iter().any(|m| m.path.contains("libnode") || m.path.contains("v8")) {
+    if lower.contains("node")
+        || maps
+            .iter()
+            .any(|m| m.path.contains("libnode") || m.path.contains("v8"))
+    {
         hints.push("javascript/node".into());
     }
     if maps.iter().any(|m| m.path.contains("liblua")) {
         hints.push("lua".into());
     }
-    if maps.iter().any(|m| {
-        m.perms.contains('x') && (m.path.is_empty() || m.path.starts_with("[anon"))
-    }) {
+    if maps
+        .iter()
+        .any(|m| m.perms.contains('x') && (m.path.is_empty() || m.path.starts_with("[anon")))
+    {
         hints.push("jit_or_anon_executable".into());
     }
     if hints.is_empty() {
@@ -1325,13 +1328,17 @@ fn step_resume(pid: Pid) -> nix::Result<()> {
 }
 
 /// Reap a SIGKILLed tracee so it does not linger as a zombie in `ps`.
+///
+/// Blocking `waitpid`: SIGKILL cannot be caught or stopped, so the wait ends promptly,
+/// and nothing here sleeps (the ptrace seccomp profile used to reject `clock_nanosleep`).
+/// Stops already queued before the kill are drained until the death report arrives.
 fn reap_killed(pid: Pid) {
-    let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        match waitpid(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
-            Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) | Err(_) => return,
-            Ok(_) if Instant::now() >= deadline => return,
-            Ok(_) => std::thread::sleep(Duration::from_millis(2)),
+        match waitpid(pid, Some(WaitPidFlag::__WALL)) {
+            Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => return,
+            Err(Errno::EINTR) => continue,
+            Err(_) => return,
+            Ok(_) => continue,
         }
     }
 }
@@ -1568,6 +1575,29 @@ fn set_user_regs(pid: Pid, regs_json: &serde_json::Value) -> Result<()> {
 pub(crate) mod tests {
     use super::*;
     use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// `std::thread::sleep` panics when `clock_nanosleep` fails with anything but EINTR, and
+    /// the ptrace profile answers unknown syscalls with EPERM.
+    #[test]
+    fn ptrace_seccomp_profile_allows_std_sleep() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seccomp/ptrace.json");
+        let profile: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let allowed: Vec<&str> = profile["syscalls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|rule| rule["action"] == "SCMP_ACT_ALLOW")
+            .flat_map(|rule| rule["names"].as_array().unwrap().iter())
+            .filter_map(Value::as_str)
+            .collect();
+        for syscall in ["nanosleep", "clock_nanosleep", "wait4", "kill"] {
+            assert!(
+                allowed.contains(&syscall),
+                "{syscall} missing from ptrace.json"
+            );
+        }
+    }
 
     /// Owns a `DebugSession` on one thread: Linux only accepts ptrace requests
     /// from the tracer thread, while interrupts may come from anywhere.

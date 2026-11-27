@@ -123,10 +123,14 @@ async fn fake_model(reply: Reply, gated: bool) -> FakeModel {
 
 /// Control MCP stand-in: answers every tool and records the ones the agent ran.
 async fn fake_mcp() -> (String, Arc<StdMutex<Vec<String>>>) {
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    (fake_mcp_into(Arc::clone(&calls)).await, calls)
+}
+
+/// Same, appending executed tool names to `seen` (a timeline shared with other fakes).
+async fn fake_mcp_into(seen: Arc<StdMutex<Vec<String>>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let calls = Arc::new(StdMutex::new(Vec::new()));
-    let seen = Arc::clone(&calls);
     tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
             let seen = Arc::clone(&seen);
@@ -159,7 +163,7 @@ async fn fake_mcp() -> (String, Arc<StdMutex<Vec<String>>>) {
             });
         }
     });
-    (addr, calls)
+    addr
 }
 
 type Seen = mpsc::UnboundedReceiver<(String, String, String)>;
@@ -844,4 +848,192 @@ async fn round_meter_matches_model_rounds() {
     );
     assert_eq!(run["rounds"]["host_local"], st.host_local_mechanical_ops);
     assert_eq!(run["guard"], "on", "mirrored from control /health");
+}
+
+/// Control surface that records each `run_gate` into `timeline` only after `gate_delay`,
+/// then answers. `None` never answers a gate push (a wedged control).
+async fn slow_gate_surface(
+    timeline: Arc<StdMutex<Vec<String>>>,
+    gate_delay: Option<Duration>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let timeline = Arc::clone(&timeline);
+            tokio::spawn(async move {
+                let Ok(raw) = read_http_message(&mut sock, 1 << 20).await else {
+                    return;
+                };
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let body: Value = text
+                    .split_once("\r\n\r\n")
+                    .and_then(|(_, b)| serde_json::from_str(b).ok())
+                    .unwrap_or(Value::Null);
+                let reply = if text.starts_with("GET /health") {
+                    r#"{"ok":true,"host_guard":"on"}"#
+                } else {
+                    ""
+                };
+                if let Some(gate) = body.get("gate").filter(|g| g.is_object()) {
+                    let Some(delay) = gate_delay else {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        return;
+                    };
+                    tokio::time::sleep(delay).await;
+                    timeline.lock().unwrap().push(format!(
+                        "gate:{}:{}",
+                        gate["decision"].as_str().unwrap_or("?"),
+                        gate["tool"].as_str().unwrap_or("?")
+                    ));
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    base
+}
+
+/// Mutation Gate on `write_memory` then `launch`, releasing each hold with Play. Returns
+/// the timeline and how long each release took to reach the tool call.
+async fn gate_order_run(gate_delay: Option<Duration>) -> (Vec<String>, Vec<Duration>) {
+    let r = rig(
+        script(vec![tool_reply(&[
+            ("write_memory", json!({ "addr": 1, "bytes": "00" })),
+            ("launch", json!({ "binary": "/bin/x" })),
+        ])]),
+        false,
+        false,
+    )
+    .await;
+    let timeline = Arc::new(StdMutex::new(Vec::new()));
+    {
+        let mut st = r.state.lock().await;
+        st.surface_url = slow_gate_surface(Arc::clone(&timeline), gate_delay).await;
+        st.control = fake_mcp_into(Arc::clone(&timeline)).await;
+    }
+    r.mode("mutation_gate").await;
+    r.start("fix").await;
+    let mut waits = Vec::new();
+    let mut last = None;
+    loop {
+        let after = last;
+        let run = r
+            .until("gate or end", move |st| {
+                st.run.pause.as_ref().is_some_and(|p| Some(p.id) != after)
+                    || (st.turn.is_none() && !st.run.active())
+            })
+            .await;
+        if run["state"] != "paused" {
+            break;
+        }
+        let id = pause_id(&run);
+        let tool = run["pause"]["tool"].as_str().unwrap().to_string();
+        let ran_before = timeline
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| **t == tool)
+            .count();
+        let t0 = Instant::now();
+        let (code, out) = r.act("resume", Some(id)).await;
+        assert_eq!(code, 200, "{out}");
+        while timeline
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| **t == tool)
+            .count()
+            == ran_before
+        {
+            assert!(t0.elapsed() < Duration::from_secs(5), "{tool} never ran");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        waits.push(t0.elapsed());
+        last = Some(id);
+    }
+    let out = timeline.lock().unwrap().clone();
+    (out, waits)
+}
+
+// Bug 3 (live acceptance check 19): the approval is recorded by control before the call it
+// releases reaches control, even when control is slow to record it.
+#[tokio::test]
+async fn run_gate_is_recorded_before_the_released_call() {
+    let (timeline, _) = gate_order_run(Some(Duration::from_millis(150))).await;
+    for tool in ["write_memory", "launch"] {
+        let gate = timeline
+            .iter()
+            .position(|t| *t == format!("gate:approved:{tool}"))
+            .unwrap_or_else(|| panic!("no run_gate for {tool}: {timeline:?}"));
+        let call = timeline
+            .iter()
+            .position(|t| t == tool)
+            .unwrap_or_else(|| panic!("{tool} never ran: {timeline:?}"));
+        assert!(gate < call, "{tool} ran before its run_gate: {timeline:?}");
+    }
+}
+
+// The wait is bounded: a control that never answers costs at most GATE_ACK_TIMEOUT.
+#[tokio::test]
+async fn wedged_control_delays_a_released_call_by_at_most_the_ack_timeout() {
+    let (timeline, waits) = gate_order_run(None).await;
+    assert!(
+        timeline.contains(&"write_memory".to_string()),
+        "{timeline:?}"
+    );
+    assert!(timeline.contains(&"launch".to_string()), "{timeline:?}");
+    for w in waits {
+        assert!(
+            w >= crate::turn::GATE_ACK_TIMEOUT && w < crate::turn::GATE_ACK_TIMEOUT * 2,
+            "released call waited {w:?}"
+        );
+    }
+}
+
+// Bug 4: the host starts before control's surface listens; `run.guard` still turns "on"
+// once `/health` answers, without waiting for a turn.
+#[tokio::test]
+async fn guard_refresh_retries_until_control_listens() {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let cfg = ModelConfig {
+        kind: ProviderKind::OpenaiCompatible,
+        label: "test".into(),
+        api_key: None,
+        base_url: String::new(),
+        model: "m".into(),
+        fast_model: String::new(),
+        max_rounds: 8,
+    };
+    let state = Arc::new(Mutex::new(HostState::new(
+        "127.0.0.1:1".into(),
+        std::env::temp_dir(),
+        cfg,
+    )));
+    spawn_guard_refresh(&state, format!("http://{addr}"));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(state.lock().await.run.guard, "off", "control not up yet");
+    let late = TcpListener::bind(addr).await.unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = late.accept().await {
+            let _ = read_http_message(&mut sock, 1 << 16).await;
+            let body = r#"{"ok":true,"host_guard":"on"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.lock().await.run.guard != "on" {
+        assert!(Instant::now() < deadline, "guard never refreshed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

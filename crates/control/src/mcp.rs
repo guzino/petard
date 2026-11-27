@@ -450,11 +450,14 @@ async fn dispatch(method: &str, params: Value, state: &Arc<Mutex<AppState>>) -> 
     }
 }
 
-async fn call_tool(name: &str, args: Value, state: &Arc<Mutex<AppState>>) -> Result<Value> {
-    // ptrace is sync and must not hold tokio runtime across long waits without spawn_blocking.
+pub(crate) async fn call_tool(
+    name: &str,
+    args: Value,
+    state: &Arc<Mutex<AppState>>,
+) -> Result<Value> {
     let state = Arc::clone(state);
     let name = name.to_string();
-    tokio::task::spawn_blocking(move || {
+    crate::tracer::run(move || {
         let mut app = state.blocking_lock();
         let op_id = app.events.next_op_id();
         let t0 = now_ms();

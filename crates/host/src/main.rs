@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 /// Stop/Reset waits this long for the turn to unwind before aborting its task.
@@ -157,7 +157,16 @@ struct HostState {
     /// `X-Petard-Host-Token` for control's guarded host routes.
     host_token: Option<String>,
     /// Ordered `POST /events/agent_state` queue; started on first publish.
-    publisher: Option<mpsc::UnboundedSender<Value>>,
+    publisher: Option<mpsc::UnboundedSender<Publish>>,
+    /// Fires once the latest `run_gate` push has been answered by control. A released turn
+    /// waits on it so `/events/recent` lists the approval before the call it released.
+    gate_ack: Option<oneshot::Receiver<()>>,
+}
+
+/// One queued `POST /events/agent_state`. `ack` fires after the push completes (any outcome).
+pub(crate) struct Publish {
+    body: Value,
+    ack: Option<oneshot::Sender<()>>,
 }
 
 impl HostState {
@@ -203,6 +212,7 @@ impl HostState {
             run_notify: Arc::new(Notify::new()),
             host_token: review_client::host_token_from_env(),
             publisher: None,
+            gate_ack: None,
         }
     }
 
@@ -309,13 +319,17 @@ impl HostState {
 }
 
 /// Bumps `run.seq` and queues `POST /events/agent_state {run, gate?}` for control.
-/// Best effort and non-blocking; one worker keeps pushes in `seq` order.
+/// Non-blocking; one worker keeps pushes in `seq` order. A gate push leaves `gate_ack`
+/// behind for the turn it releases.
 pub(crate) fn publish_run(st: &mut HostState, gate: Option<Value>) {
     st.run.seq += 1;
     let mut body = json!({ "run": st.run_json() });
-    if let Some(g) = gate {
+    let ack = gate.map(|g| {
         body["gate"] = g;
-    }
+        let (tx, rx) = oneshot::channel();
+        st.gate_ack = Some(rx);
+        tx
+    });
     if st.publisher.as_ref().is_none_or(|tx| tx.is_closed()) {
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(push_agent_state(
@@ -326,7 +340,7 @@ pub(crate) fn publish_run(st: &mut HostState, gate: Option<Value>) {
         st.publisher = Some(tx);
     }
     if let Some(tx) = &st.publisher {
-        let _ = tx.send(body);
+        let _ = tx.send(Publish { body, ack });
     }
 }
 
@@ -334,7 +348,7 @@ pub(crate) fn publish_run(st: &mut HostState, gate: Option<Value>) {
 async fn push_agent_state(
     surface: String,
     token: Option<String>,
-    mut rx: mpsc::UnboundedReceiver<Value>,
+    mut rx: mpsc::UnboundedReceiver<Publish>,
 ) {
     while let Some(first) = rx.recv().await {
         let mut batch = vec![first];
@@ -342,7 +356,7 @@ async fn push_agent_state(
             batch.push(more);
         }
         let last = batch.len() - 1;
-        for (i, body) in batch.into_iter().enumerate() {
+        for (i, Publish { body, ack }) in batch.into_iter().enumerate() {
             if i != last && body.get("gate").is_none() {
                 continue;
             }
@@ -359,16 +373,41 @@ async fn push_agent_state(
                 Ok((s, b)) => tracing::warn!(status = s, %b, "control rejected agent_state"),
                 Err(e) => tracing::debug!("agent_state push failed: {e:#}"),
             }
+            if let Some(ack) = ack {
+                let _ = ack.send(());
+            }
         }
     }
 }
 
-/// Mirrors control's `/health` `host_guard` into `run.guard`.
+/// Retry delays for reading `/health`; the compose entrypoint starts the host before
+/// control's surface is listening.
+const GUARD_RETRY: [Duration; 6] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1600),
+    Duration::from_millis(3200),
+];
+
+/// Mirrors control's `/health` `host_guard` into `run.guard`, retrying briefly while
+/// control is still coming up.
 fn spawn_guard_refresh(state: &Arc<Mutex<HostState>>, surface: String) {
     let state = Arc::clone(state);
     tokio::spawn(async move {
-        let Ok(guard) = review_client::fetch_host_guard(&surface).await else {
-            return;
+        let mut delays = GUARD_RETRY.iter();
+        let guard = loop {
+            match review_client::fetch_host_guard(&surface).await {
+                Ok(guard) => break guard,
+                Err(e) => match delays.next() {
+                    Some(d) => tokio::time::sleep(*d).await,
+                    None => {
+                        tracing::debug!("host_guard unknown, control unreachable: {e:#}");
+                        return;
+                    }
+                },
+            }
         };
         let mut st = state.lock().await;
         if st.run.guard != guard {
@@ -1221,6 +1260,12 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                         project.mount_status == "ready" || project.mount_status == "sandbox_ready";
                     st.project = Some(project.clone());
                     st.review_session = None;
+                    if st.turn.is_none() && st.run.clear_for_project() {
+                        st.last_review = None;
+                        st.review_inbox.clear();
+                        st.review_stop = None;
+                        publish_run(&mut st, None);
+                    }
                     if ok {
                         let (state_bg, mounted) = (Arc::clone(&state), project.clone());
                         tokio::spawn(async move {

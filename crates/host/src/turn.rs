@@ -26,6 +26,8 @@ use crate::{publish_run, ChatMessage, HostState, HostStatus};
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 /// Fallback re-check while held at a gate, in case a wake-up is missed.
 const GATE_POLL: Duration = Duration::from_millis(50);
+/// Longest a released call waits for control to record its `run_gate` event.
+pub(crate) const GATE_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Background rebuild started after a safe promote (live proof already done).
 struct SpeculativeRebuild {
@@ -81,6 +83,7 @@ async fn gate(
         let Some(reason) = st.run.decide(mode, boundary, tool) else {
             return Ok(GatePass::Proceed);
         };
+        st.gate_ack = None;
         let pause_id = st.run.enter_pause(reason, boundary, tool, args);
         tracing::info!(
             %pause_id,
@@ -94,18 +97,28 @@ async fn gate(
     };
     loop {
         let released = notify.notified();
-        {
-            let st = state.lock().await;
+        let (pass, ack) = {
+            let mut st = state.lock().await;
             if cancel.load(Ordering::SeqCst) {
                 return Err(anyhow!("cancelled"));
             }
-            if st.run.pause.is_none() {
-                return Ok(if boundary == Boundary::Pre && st.run.ending {
+            if st.run.pause.is_some() {
+                (None, None)
+            } else {
+                let pass = if boundary == Boundary::Pre && st.run.ending {
                     GatePass::Skip
                 } else {
                     GatePass::Proceed
-                });
+                };
+                (Some(pass), st.gate_ack.take())
             }
+        };
+        if let Some(pass) = pass {
+            if let Some(ack) = ack {
+                // Bounded: an offline or wedged control must not hold the turn.
+                let _ = tokio::time::timeout(GATE_ACK_TIMEOUT, ack).await;
+            }
+            return Ok(pass);
         }
         let _ = tokio::time::timeout(GATE_POLL, released).await;
     }

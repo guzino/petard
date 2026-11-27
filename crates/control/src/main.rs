@@ -14,6 +14,7 @@ mod project;
 mod review;
 mod snapshot;
 mod surface;
+mod tracer;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
@@ -87,6 +88,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    tracer::start();
     std::fs::create_dir_all(&cli.workspace).ok();
     std::fs::create_dir_all(&cli.review).ok();
 
@@ -115,15 +117,14 @@ async fn main() -> Result<()> {
     let surface_review = cli.review.clone();
     let surface_state = Arc::clone(&state);
     tokio::spawn(async move {
-        if let Err(e) =
-            surface::serve_surface(
-                &surface_bind,
-                surface_bus,
-                surface_review,
-                surface_state,
-                host_routes,
-            )
-            .await
+        if let Err(e) = surface::serve_surface(
+            &surface_bind,
+            surface_bus,
+            surface_review,
+            surface_state,
+            host_routes,
+        )
+        .await
         {
             tracing::error!("surface server stopped: {e:#}");
         }
