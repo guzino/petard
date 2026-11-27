@@ -1,15 +1,13 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Host chat client for the Agents tab via surface `:7410` proxies.
+//! Host chat client for the Agents tab via the surface's `/api` proxies.
 
+use crate::endpoints;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-const SURFACE: &str = "http://127.0.0.1:7410";
-const HOST: &str = "http://127.0.0.1:7420";
 
 /// Persistent egui widget ID for the Agents chat composer TextEdit (focused by bottom-bar Play when idle).
 pub const COMPOSER_DRAFT_ID: &str = "agents_chat_draft";
@@ -167,11 +165,8 @@ pub fn mark_unreachable(state: &mut ChatState) {
     }
 }
 
-fn try_urls(path_surface: &str, path_host: &str) -> [(String, String); 2] {
-    [
-        ("surface".into(), format!("{SURFACE}{path_surface}")),
-        ("host".into(), format!("{HOST}{path_host}")),
-    ]
+fn try_urls(path_surface: &str, path_host: &str) -> Vec<(String, String)> {
+    endpoints::current().candidates(path_surface, path_host)
 }
 
 fn get_json(path_surface: &str, path_host: &str) -> Result<serde_json::Value, String> {

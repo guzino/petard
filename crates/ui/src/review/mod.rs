@@ -284,6 +284,10 @@ impl ReviewViewState {
         );
     }
 
+    pub fn set_code_font_size(&mut self, size: f32) {
+        self.cache.set_code_font_size(size);
+    }
+
     pub fn has_inline_form(&self) -> bool {
         self.reject_open
             || self.constraint_open

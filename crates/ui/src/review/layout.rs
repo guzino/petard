@@ -31,6 +31,45 @@ pub const HUNK_HEADER_HEIGHT: f32 = 28.0;
 pub const FOLD_GAP_HEIGHT: f32 = 24.0;
 pub const CODE_LINE_HEIGHT: f32 = 19.0;
 pub const SPLIT_LINE_HEIGHT: f32 = 20.0;
+pub const CODE_FONT_DEFAULT: f32 = 12.0;
+pub const CODE_FONT_MIN: f32 = 11.0;
+pub const CODE_FONT_MAX: f32 = 16.0;
+const CHAR_WIDTH_PER_PT: f32 = 7.25 / CODE_FONT_DEFAULT;
+
+/// Diff monospace size and the row metrics derived from it (12 pt gives 19 / 20 px rows).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CodeMetrics {
+    pub font_size: f32,
+}
+
+impl CodeMetrics {
+    pub fn new(font_size: f32) -> Self {
+        let font_size = if font_size.is_finite() {
+            font_size.clamp(CODE_FONT_MIN, CODE_FONT_MAX)
+        } else {
+            CODE_FONT_DEFAULT
+        };
+        Self { font_size }
+    }
+
+    pub fn line_height(self) -> f32 {
+        self.font_size + (CODE_LINE_HEIGHT - CODE_FONT_DEFAULT)
+    }
+
+    pub fn split_line_height(self) -> f32 {
+        self.font_size + (SPLIT_LINE_HEIGHT - CODE_FONT_DEFAULT)
+    }
+
+    pub fn char_width(self) -> f32 {
+        self.font_size * CHAR_WIDTH_PER_PT
+    }
+}
+
+impl Default for CodeMetrics {
+    fn default() -> Self {
+        Self::new(CODE_FONT_DEFAULT)
+    }
+}
 
 /// Returns whether the left navigation rail should collapse to `60 px`.
 /// Manual user preference (`Some(v)`) always wins over responsive rules.
@@ -591,9 +630,10 @@ impl VirtualMetrics {
         files: &[DiffFileDto],
         rows: &[UnifiedRow],
         text_col_width: f32,
-        char_width: f32,
+        code: CodeMetrics,
         cache_key: String,
     ) -> Self {
+        let char_width = code.char_width();
         let width_bucket = (text_col_width / 4.0).round() as i32;
         let mut row_heights = Vec::with_capacity(rows.len());
         let mut prefix_sums = Vec::with_capacity(rows.len() + 1);
@@ -618,7 +658,7 @@ impl VirtualMetrics {
                 UnifiedRow::FoldGap { .. } => FOLD_GAP_HEIGHT,
                 UnifiedRow::CodeLine { line } => {
                     let wrapped = estimate_wrapped_lines(&line.text, text_col_width, char_width);
-                    (wrapped as f32) * CODE_LINE_HEIGHT
+                    (wrapped as f32) * code.line_height()
                 }
             };
             row_heights.push(h);
@@ -636,7 +676,12 @@ impl VirtualMetrics {
         }
     }
 
-    pub fn build_split(files: &[DiffFileDto], rows: &[SplitRow], cache_key: String) -> Self {
+    pub fn build_split(
+        files: &[DiffFileDto],
+        rows: &[SplitRow],
+        code: CodeMetrics,
+        cache_key: String,
+    ) -> Self {
         let mut row_heights = Vec::with_capacity(rows.len());
         let mut prefix_sums = Vec::with_capacity(rows.len() + 1);
         let mut anchor_y = HashMap::new();
@@ -668,7 +713,7 @@ impl VirtualMetrics {
                             .sum();
                         max_line_chars = max_line_chars.max(chars);
                     }
-                    SPLIT_LINE_HEIGHT
+                    code.split_line_height()
                 }
             };
             row_heights.push(h);
@@ -922,7 +967,13 @@ mod tests {
         let rows = build_unified_rows(&files, &expanded);
         assert_eq!(rows.len(), 5001); // 1 hunk header + 5000 lines
 
-        let metrics = VirtualMetrics::build_unified(&files, &rows, 420.0, 7.2, "stress".into());
+        let metrics = VirtualMetrics::build_unified(
+            &files,
+            &rows,
+            420.0,
+            CodeMetrics::default(),
+            "stress".into(),
+        );
         assert_eq!(metrics.prefix_sums.len(), rows.len() + 1);
         assert!(metrics.total_height() > 5000.0 * CODE_LINE_HEIGHT - 1.0);
 
@@ -961,9 +1012,35 @@ mod tests {
         // Ribbon marks map every unit into [0.0, 1.0].
         let expanded = HashMap::new();
         let rows = build_unified_rows(&view.files, &expanded);
-        let metrics = VirtualMetrics::build_unified(&view.files, &rows, 360.0, 7.2, "rev3".into());
+        let metrics = VirtualMetrics::build_unified(
+            &view.files,
+            &rows,
+            360.0,
+            CodeMetrics::default(),
+            "rev3".into(),
+        );
         let marks = build_ribbon_marks(&units, &metrics);
         assert_eq!(marks.len(), units.len());
         assert!(marks.iter().all(|m| (0.0..=1.0).contains(&m.y_frac)));
+    }
+
+    #[test]
+    fn code_font_size_scales_row_heights_and_clamps() {
+        let base = CodeMetrics::default();
+        assert_eq!(base.line_height(), CODE_LINE_HEIGHT);
+        assert_eq!(base.split_line_height(), SPLIT_LINE_HEIGHT);
+        let big = CodeMetrics::new(14.0);
+        assert_eq!(big.line_height(), 21.0);
+        assert_eq!(big.split_line_height(), 22.0);
+        assert!(big.char_width() > base.char_width());
+        assert_eq!(CodeMetrics::new(40.0).font_size, CODE_FONT_MAX);
+        assert_eq!(CodeMetrics::new(2.0).font_size, CODE_FONT_MIN);
+        assert_eq!(CodeMetrics::new(f32::NAN).font_size, CODE_FONT_DEFAULT);
+
+        let files = vec![synthetic_large_file(100)];
+        let rows = build_split_rows(&files, &HashMap::new());
+        let small = VirtualMetrics::build_split(&files, &rows, base, "a".into());
+        let large = VirtualMetrics::build_split(&files, &rows, big, "a".into());
+        assert!(large.total_height() > small.total_height() + 100.0 * 1.5);
     }
 }

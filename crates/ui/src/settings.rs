@@ -1,0 +1,510 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Local UI settings: a versioned, human-readable `settings.json` next to eframe's `data\`
+//! directory. Window geometry and Review pane keys stay in eframe storage (`app.ron`); run
+//! policy stays on the host. Nothing here ever holds a token or other secret.
+
+use crate::endpoints::{self, Endpoints};
+use crate::transport::StepMode;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const SETTINGS_VERSION: u32 = 1;
+pub const FILE_NAME: &str = "settings.json";
+pub const UI_SCALE_MIN: f32 = 0.8;
+pub const UI_SCALE_MAX: f32 = 1.5;
+pub const CODE_FONT_MIN: f32 = crate::review::layout::CODE_FONT_MIN;
+pub const CODE_FONT_MAX: f32 = crate::review::layout::CODE_FONT_MAX;
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    pub version: u32,
+    pub connection: ConnectionSettings,
+    pub run: RunSettings,
+    pub display: DisplaySettings,
+    pub layout: LayoutSettings,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            version: SETTINGS_VERSION,
+            connection: ConnectionSettings::default(),
+            run: RunSettings::default(),
+            display: DisplaySettings::default(),
+            layout: LayoutSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionSettings {
+    pub surface_url: String,
+    /// Off by default: in the compose topology `:7420` is unreachable from Windows, and a stray
+    /// native host there would otherwise answer instead of the stack.
+    pub direct_host_fallback: bool,
+    pub host_url: String,
+}
+
+impl Default for ConnectionSettings {
+    fn default() -> Self {
+        Self {
+            surface_url: endpoints::DEFAULT_SURFACE.into(),
+            direct_host_fallback: false,
+            host_url: endpoints::DEFAULT_HOST.into(),
+        }
+    }
+}
+
+impl ConnectionSettings {
+    pub fn endpoints(&self) -> Endpoints {
+        Endpoints::new(
+            &self.surface_url,
+            self.direct_host_fallback.then_some(self.host_url.as_str()),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopBehavior {
+    /// Open the Keep / Kill popover when live targets exist.
+    #[default]
+    Ask,
+    KeepFrozen,
+    Kill,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunSettings {
+    /// Re-applied with `POST /run/mode {"scope": "default"}` whenever the host reports a
+    /// different `run.default_mode` (for example after a container restart).
+    pub default_step_mode: StepMode,
+    pub stop_behavior: StopBehavior,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplaySettings {
+    pub ui_scale: f32,
+    pub code_font_size: f32,
+    pub show_derived_edges: bool,
+    pub auto_fit: bool,
+    pub show_past_processes: bool,
+}
+
+impl Default for DisplaySettings {
+    fn default() -> Self {
+        Self {
+            ui_scale: 1.0,
+            code_font_size: crate::review::layout::CODE_FONT_DEFAULT,
+            show_derived_edges: true,
+            auto_fit: true,
+            show_past_processes: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartPage {
+    #[default]
+    IrGraph,
+    Agents,
+    Console,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutSettings {
+    /// `None` = responsive auto-collapse; the `panel-left` toggle and `Ctrl+B` write it too.
+    pub sidebar_collapsed: Option<bool>,
+    pub start_page: StartPage,
+    pub remember_review_layout: bool,
+    pub restore_window_geometry: bool,
+}
+
+impl Default for LayoutSettings {
+    fn default() -> Self {
+        Self {
+            sidebar_collapsed: None,
+            start_page: StartPage::IrGraph,
+            remember_review_layout: true,
+            restore_window_geometry: true,
+        }
+    }
+}
+
+impl UiSettings {
+    /// Forces every value into its supported range; invalid URLs fall back to the defaults.
+    pub fn clamp(mut self) -> Self {
+        self.version = SETTINGS_VERSION;
+        let d = &mut self.display;
+        d.ui_scale = clamp_finite(d.ui_scale, UI_SCALE_MIN, UI_SCALE_MAX, 1.0);
+        d.code_font_size = clamp_finite(
+            d.code_font_size,
+            CODE_FONT_MIN,
+            CODE_FONT_MAX,
+            crate::review::layout::CODE_FONT_DEFAULT,
+        )
+        .round();
+        let c = &mut self.connection;
+        c.surface_url = endpoints::validate(&c.surface_url)
+            .map(|v| v.base)
+            .unwrap_or_else(|_| endpoints::DEFAULT_SURFACE.into());
+        c.host_url = endpoints::validate(&c.host_url)
+            .map(|v| v.base)
+            .unwrap_or_else(|_| endpoints::DEFAULT_HOST.into());
+        self
+    }
+}
+
+fn clamp_finite(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
+pub fn clamp_ui_scale(v: f32) -> f32 {
+    clamp_finite(v, UI_SCALE_MIN, UI_SCALE_MAX, 1.0)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Loaded {
+    pub settings: UiSettings,
+    /// One-line, user-visible message when the file had to be reset.
+    pub notice: Option<String>,
+}
+
+pub fn bad_path(path: &Path) -> PathBuf {
+    sibling(path, ".bad")
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    sibling(path, ".tmp")
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Missing file: defaults, silently. Unparseable file: moved to `settings.json.bad`, defaults,
+/// and a notice. Unknown fields are ignored and missing ones take defaults.
+pub fn load(path: &Path) -> Loaded {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Loaded {
+                settings: UiSettings::default(),
+                notice: None,
+            };
+        }
+        Err(e) => {
+            return Loaded {
+                settings: UiSettings::default(),
+                notice: Some(format!("Settings not loaded: {e}")),
+            };
+        }
+    };
+    match serde_json::from_str::<UiSettings>(&raw) {
+        Ok(s) => Loaded {
+            settings: s.clamp(),
+            notice: None,
+        },
+        Err(_) => {
+            let bad = bad_path(path);
+            let notice = match std::fs::rename(path, &bad) {
+                Ok(()) => {
+                    format!("Settings reset: {FILE_NAME} was unreadable (kept as {FILE_NAME}.bad)")
+                }
+                Err(e) => format!("Settings reset: {FILE_NAME} was unreadable ({e})"),
+            };
+            Loaded {
+                settings: UiSettings::default(),
+                notice: Some(notice),
+            }
+        }
+    }
+}
+
+pub fn to_json(settings: &UiSettings) -> String {
+    serde_json::to_string_pretty(settings).unwrap_or_else(|_| "{}".into())
+}
+
+/// Writes `settings.json.tmp` and renames it over the target, so a crash mid-write never
+/// leaves a truncated file behind.
+pub fn save_atomic(path: &Path, settings: &UiSettings) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = tmp_path(path);
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(to_json(settings).as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// `PETARD_UI_FRESH_WINDOW=1` ignores saved geometry and opens 1280x800 centered.
+pub fn fresh_window_requested(env: Option<&str>) -> bool {
+    matches!(
+        env.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+/// Live settings shared with background pollers, plus debounced persistence.
+pub struct SettingsStore {
+    path: Option<PathBuf>,
+    shared: Arc<Mutex<UiSettings>>,
+    saved: UiSettings,
+    dirty_since: Option<Instant>,
+}
+
+impl SettingsStore {
+    pub fn open(path: Option<PathBuf>) -> (Self, Option<String>) {
+        let loaded = path.as_deref().map(load).unwrap_or(Loaded {
+            settings: UiSettings::default(),
+            notice: None,
+        });
+        let store = Self {
+            path,
+            shared: Arc::new(Mutex::new(loaded.settings.clone())),
+            saved: loaded.settings,
+            dirty_since: None,
+        };
+        (store, loaded.notice)
+    }
+
+    pub fn shared(&self) -> Arc<Mutex<UiSettings>> {
+        Arc::clone(&self.shared)
+    }
+
+    pub fn get(&self) -> UiSettings {
+        self.shared.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Applies `f`; a real change starts the save debounce.
+    pub fn update(&mut self, f: impl FnOnce(&mut UiSettings)) {
+        let changed = match self.shared.lock() {
+            Ok(mut g) => {
+                let before = g.clone();
+                f(&mut g);
+                *g = g.clone().clamp();
+                *g != before
+            }
+            Err(_) => false,
+        };
+        if changed && self.dirty_since.is_none() {
+            self.dirty_since = Some(Instant::now());
+        }
+    }
+
+    /// Call every frame: writes once the debounce has elapsed.
+    pub fn tick(&mut self) {
+        if self
+            .dirty_since
+            .is_some_and(|t| t.elapsed() >= SAVE_DEBOUNCE)
+        {
+            self.flush();
+        }
+    }
+
+    pub fn flush(&mut self) {
+        self.dirty_since = None;
+        let current = self.get();
+        if current == self.saved {
+            return;
+        }
+        if let Some(path) = self.path.as_deref() {
+            if let Err(e) = save_atomic(path, &current) {
+                eprintln!("[petard-ui] failed to save {}: {e}", path.display());
+                return;
+            }
+        }
+        self.saved = current;
+    }
+}
+
+impl Drop for SettingsStore {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("petard-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(FILE_NAME)
+    }
+
+    #[test]
+    fn serde_round_trip_keeps_every_section() {
+        let mut s = UiSettings::default();
+        s.connection.surface_url = "http://10.0.0.5:7410".into();
+        s.connection.direct_host_fallback = true;
+        s.run.default_step_mode = StepMode::MutationGate;
+        s.run.stop_behavior = StopBehavior::Kill;
+        s.display.ui_scale = 1.2;
+        s.display.code_font_size = 14.0;
+        s.display.show_derived_edges = false;
+        s.layout.sidebar_collapsed = Some(true);
+        s.layout.start_page = StartPage::Console;
+        let json = to_json(&s);
+        assert!(json.contains("\"version\": 1"));
+        assert!(json.contains("\"stop_behavior\": \"kill\""));
+        assert!(json.contains("\"default_step_mode\": \"mutation_gate\""));
+        let back: UiSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn unknown_fields_ignored_and_missing_fields_defaulted() {
+        let raw = r#"{"version": 1, "future_section": {"x": 1},
+                      "display": {"ui_scale": 1.1, "nope": true}}"#;
+        let s: UiSettings = serde_json::from_str(raw).unwrap();
+        assert_eq!(s.display.ui_scale, 1.1);
+        assert_eq!(s.display.code_font_size, 12.0);
+        assert!(s.display.show_derived_edges && s.display.auto_fit);
+        assert!(!s.connection.direct_host_fallback);
+        assert_eq!(s.connection.surface_url, endpoints::DEFAULT_SURFACE);
+        assert_eq!(s.run.stop_behavior, StopBehavior::Ask);
+        assert_eq!(s.layout, LayoutSettings::default());
+    }
+
+    #[test]
+    fn clamp_limits_scale_font_and_urls() {
+        let mut s = UiSettings::default();
+        s.display.ui_scale = 3.0;
+        s.display.code_font_size = 40.0;
+        s.connection.surface_url = "ftp://x".into();
+        s.connection.host_url = "http://127.0.0.1:7420/".into();
+        let c = s.clamp();
+        assert_eq!(c.display.ui_scale, UI_SCALE_MAX);
+        assert_eq!(c.display.code_font_size, CODE_FONT_MAX);
+        assert_eq!(c.connection.surface_url, endpoints::DEFAULT_SURFACE);
+        assert_eq!(c.connection.host_url, "http://127.0.0.1:7420");
+
+        let mut low = UiSettings::default();
+        low.display.ui_scale = 0.1;
+        low.display.code_font_size = 2.0;
+        let c = low.clamp();
+        assert_eq!(c.display.ui_scale, UI_SCALE_MIN);
+        assert_eq!(c.display.code_font_size, CODE_FONT_MIN);
+        assert_eq!(clamp_ui_scale(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn missing_file_loads_defaults_without_notice() {
+        let path = scratch("missing");
+        let loaded = load(&path);
+        assert_eq!(loaded.settings, UiSettings::default());
+        assert!(loaded.notice.is_none());
+    }
+
+    #[test]
+    fn corrupt_file_is_quarantined_as_bad_with_a_notice() {
+        let path = scratch("corrupt");
+        std::fs::write(&path, "{ not json").unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.settings, UiSettings::default());
+        let notice = loaded.notice.expect("reset notice");
+        assert!(notice.contains("settings.json.bad"), "{notice}");
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read_to_string(bad_path(&path)).unwrap(),
+            "{ not json"
+        );
+    }
+
+    #[test]
+    fn atomic_save_leaves_no_tmp_and_reloads_identically() {
+        let path = scratch("atomic").with_file_name("nested").join(FILE_NAME);
+        let mut s = UiSettings::default();
+        s.display.code_font_size = 15.0;
+        save_atomic(&path, &s).unwrap();
+        assert!(path.exists());
+        assert!(!tmp_path(&path).exists());
+        assert_eq!(load(&path).settings, s);
+        s.display.code_font_size = 13.0;
+        save_atomic(&path, &s).unwrap();
+        assert_eq!(load(&path).settings, s);
+        assert!(!tmp_path(&path).exists());
+    }
+
+    #[test]
+    fn no_token_key_is_ever_serialized() {
+        let path = scratch("token");
+        std::fs::write(
+            &path,
+            r#"{"version": 1, "token": "s3cret", "connection": {"host_token": "s3cret"}}"#,
+        )
+        .unwrap();
+        let loaded = load(&path);
+        assert!(loaded.notice.is_none());
+        let json = to_json(&loaded.settings);
+        assert!(!json.to_ascii_lowercase().contains("token"), "{json}");
+        assert!(!json.contains("s3cret"));
+    }
+
+    #[test]
+    fn store_debounces_and_flushes_only_real_changes() {
+        let path = scratch("store");
+        let (mut store, notice) = SettingsStore::open(Some(path.clone()));
+        assert!(notice.is_none());
+        store.update(|s| s.display.ui_scale = 1.0);
+        store.flush();
+        assert!(!path.exists(), "no-op update must not write");
+
+        store.update(|s| s.layout.start_page = StartPage::Agents);
+        store.tick();
+        assert!(!path.exists(), "write waits for the debounce");
+        store.flush();
+        assert_eq!(load(&path).settings.layout.start_page, StartPage::Agents);
+        assert_eq!(
+            store.shared().lock().unwrap().layout.start_page,
+            StartPage::Agents
+        );
+    }
+
+    #[test]
+    fn fresh_window_env_values() {
+        assert!(fresh_window_requested(Some("1")));
+        assert!(fresh_window_requested(Some(" TRUE ")));
+        assert!(!fresh_window_requested(Some("0")));
+        assert!(!fresh_window_requested(None));
+    }
+
+    #[test]
+    fn connection_settings_drive_endpoints_and_fallback_toggle() {
+        let mut c = ConnectionSettings::default();
+        assert_eq!(c.endpoints().host("/status"), None);
+        c.direct_host_fallback = true;
+        assert_eq!(
+            c.endpoints().host("/status").as_deref(),
+            Some("http://127.0.0.1:7420/status")
+        );
+    }
+}

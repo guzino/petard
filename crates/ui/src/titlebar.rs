@@ -153,7 +153,8 @@ impl TitlebarModel {
             .graph
             .as_ref()
             .map(|g| g.sandbox_backend.trim())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or(snap.health_sandbox_backend.as_deref());
         let backend_label = backend_raw.unwrap_or("sandbox");
 
         let health_guard = snap
@@ -231,7 +232,7 @@ impl TitlebarModel {
         let sandbox_tooltip = sb_lines.join("\n");
 
         // Connection state.
-        let is_direct_host = snap.source.contains(":7420") || snap.source.starts_with("host");
+        let is_direct_host = snap.source.starts_with("host");
         let model_name = host
             .map(|h| h.model.trim())
             .filter(|s| !s.is_empty())
@@ -279,7 +280,10 @@ impl TitlebarModel {
             .unwrap_or("-");
         let ready = host.map(|h| h.provider_ready).unwrap_or(false);
         let mut conn_lines = vec![
-            format!("Surface: http://127.0.0.1:7410 ({latency_str})"),
+            format!(
+                "Surface: {} ({latency_str})",
+                crate::endpoints::current().surface_base()
+            ),
             format!("WebSocket: {ws_str}"),
             format!("Provider: {provider} / {model} (fast: {fast_model})"),
             format!("Provider ready: {}", if ready { "yes" } else { "no" }),
@@ -593,24 +597,27 @@ pub fn show(
 
     if layout.show_wordmark {
         x += ITEM_GAP;
-        let galley = ui.painter().layout_no_wrap(
-            "Petard".into(),
-            FontId::proportional(14.0),
-            active_ink,
-        );
+        let galley =
+            ui.painter()
+                .layout_no_wrap("Petard".into(), FontId::proportional(14.0), active_ink);
         let wm_size = galley.size();
         let wm_rect = Rect::from_min_size(Pos2::new(x, cy - wm_size.y * 0.5), wm_size);
         ui.painter().galley(wm_rect.left_top(), galley, active_ink);
         // Subtle bold weight pass (+0.35 px horizontal) matching strong wordmark.
-        let galley_b = ui.painter().layout_no_wrap(
-            "Petard".into(),
-            FontId::proportional(14.0),
+        let galley_b =
+            ui.painter()
+                .layout_no_wrap("Petard".into(), FontId::proportional(14.0), active_ink);
+        ui.painter().galley(
+            wm_rect.left_top() + Vec2::new(0.4, 0.0),
+            galley_b,
             active_ink,
         );
-        ui.painter()
-            .galley(wm_rect.left_top() + Vec2::new(0.4, 0.0), galley_b, active_ink);
         ui.interact(wm_rect, ui.id().with("tb_wordmark"), Sense::hover())
-            .on_hover_text(format!("Petard {}", env!("CARGO_PKG_VERSION")));
+            .on_hover_text(format!(
+                "Petard {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("PETARD_GIT_SHA")
+            ));
         x = wm_rect.right();
     }
 
@@ -1088,10 +1095,12 @@ mod tests {
                     guard: guard.map(str::to_string),
                     live_targets: 1,
                 }),
+                ..Default::default()
             }),
             error: None,
             health_host_guard: health_guard.map(str::to_string),
             surface_latency_ms: Some(4),
+            ..Default::default()
         }
     }
 
@@ -1159,6 +1168,7 @@ mod tests {
             error: Some("unreachable".into()),
             health_host_guard: None,
             surface_latency_ms: None,
+            ..Default::default()
         };
         let m_off = TitlebarModel::from_state(
             &offline,

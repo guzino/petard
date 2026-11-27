@@ -8,8 +8,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const IR_URL: &str = "http://127.0.0.1:7410/api/ir";
-const IR_FILE_URL: &str = "http://127.0.0.1:7410/review/ir.json";
 const POLL_MS: u64 = 1500;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -454,10 +452,11 @@ pub fn spawn_ir_poller(slot: Arc<Mutex<IrFeedState>>) {
 }
 
 fn fetch_ir() -> Result<IrGraphDto, String> {
-    match fetch_url(IR_URL) {
+    match fetch_url(&crate::endpoints::surface("/api/ir")) {
         Ok(raw) => parse_live_or_file(&raw, "live"),
         Err(live_err) => {
-            let raw = fetch_url(IR_FILE_URL).map_err(|_| live_err)?;
+            let raw =
+                fetch_url(&crate::endpoints::surface("/review/ir.json")).map_err(|_| live_err)?;
             parse_live_or_file(&raw, "file")
         }
     }

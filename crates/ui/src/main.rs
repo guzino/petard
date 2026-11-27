@@ -8,9 +8,11 @@
 mod brand;
 mod bus;
 mod chat;
+mod endpoints;
 mod icons;
 mod ir_graph;
 mod review;
+mod settings;
 mod theme;
 mod titlebar;
 mod transport;
@@ -22,15 +24,17 @@ use chat::ChatState;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, Ui, Vec2,
 };
+use endpoints::Endpoints;
 use ir_graph::{IrFeedState, IrViewState};
 use review::{ReviewAction, ReviewFeedState, ReviewMode, ReviewViewState};
-use titlebar::{TitlebarAction, TitlebarModel};
 use serde::Deserialize;
+use settings::{SettingsStore, StartPage, UiSettings};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::Tokens;
+use titlebar::{TitlebarAction, TitlebarModel};
 use transport::{
     BottomBarContext, BottomBarState, LatestSnapshotInfo, RunControlStore, TransportUiEffect,
 };
@@ -90,6 +94,9 @@ pub(crate) struct HostStatus {
     pub(crate) project: Option<HostProject>,
     #[serde(default)]
     pub(crate) run: Option<HostRunInfo>,
+    /// Host `CARGO_PKG_VERSION`; empty on hosts that predate the field.
+    #[serde(default)]
+    pub(crate) version: String,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +106,9 @@ pub(crate) struct StatusSnapshot {
     pub(crate) error: Option<String>,
     pub(crate) health_host_guard: Option<String>,
     pub(crate) surface_latency_ms: Option<u64>,
+    /// Control surface version and sandbox backend from `/health` (absent on older stacks).
+    pub(crate) health_version: Option<String>,
+    pub(crate) health_sandbox_backend: Option<String>,
 }
 
 impl Default for StatusSnapshot {
@@ -109,7 +119,33 @@ impl Default for StatusSnapshot {
             error: Some("not polled yet".into()),
             health_host_guard: None,
             surface_latency_ms: None,
+            health_version: None,
+            health_sandbox_backend: None,
         }
+    }
+}
+
+/// The fields of control `GET /health` the shell uses; each is `None` when absent or blank.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SurfaceHealth {
+    pub(crate) host_guard: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) sandbox_backend: Option<String>,
+}
+
+pub(crate) fn parse_health(value: &serde_json::Value) -> SurfaceHealth {
+    let field = |k: &str| {
+        value
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    SurfaceHealth {
+        host_guard: field("host_guard"),
+        version: field("version"),
+        sandbox_backend: field("sandbox_backend"),
     }
 }
 
@@ -185,8 +221,13 @@ impl ConsoleFlash {
     }
 }
 
+/// How long the settings-reset notice stays up unless clicked away.
+const TOAST_SECS: u64 = 12;
+
 struct PetardApp {
     tokens: Tokens,
+    settings: SettingsStore,
+    toast: Option<(String, Instant)>,
     logo: BrandLogo,
     nav: NavId,
     /// `None` means responsive auto-collapse below `NAV_AUTO_COLLAPSE_WIDTH` (or 1400 px when
@@ -210,7 +251,12 @@ struct PetardApp {
 }
 
 impl PetardApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        settings: SettingsStore,
+        settings_notice: Option<String>,
+    ) -> Self {
+        let prefs = settings.get();
         let tokens = Tokens::default();
         egui_material_icons::initialize(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &tokens);
@@ -228,6 +274,7 @@ impl PetardApp {
             Arc::clone(&chat),
             Arc::clone(&host_up),
             Arc::clone(&run_store),
+            settings.shared(),
             Some(cc.egui_ctx.clone()),
         );
         bus::spawn_bus_poller(
@@ -240,14 +287,21 @@ impl PetardApp {
         ir_graph::spawn_ir_poller(Arc::clone(&ir_feed));
         review::spawn_review_poller(Arc::clone(&review_feed), Arc::clone(&review_dirty));
         let mut review_view = ReviewViewState::default();
-        if let Some(storage) = cc.storage {
-            review_view.load_from_storage(storage);
+        if prefs.layout.remember_review_layout {
+            if let Some(storage) = cc.storage {
+                review_view.load_from_storage(storage);
+            }
         }
-        Self {
+        let mut app = Self {
             tokens,
+            settings,
+            toast: settings_notice.map(|msg| (msg, Instant::now())),
             logo,
-            nav: start_nav_from_env(),
-            nav_collapsed: None,
+            nav: resolve_start_nav(
+                std::env::var("PETARD_UI_NAV").ok().as_deref(),
+                prefs.layout.start_page,
+            ),
+            nav_collapsed: prefs.layout.sidebar_collapsed,
             status,
             bus,
             chat,
@@ -263,6 +317,73 @@ impl PetardApp {
             console_flash: None,
             chat_draft: String::new(),
             last_poll: None,
+        };
+        app.apply_settings(&cc.egui_ctx, &prefs);
+        app
+    }
+
+    /// Pushes Local settings into the subsystems that read them. Safe to call on every change.
+    fn apply_settings(&mut self, ctx: &egui::Context, prefs: &UiSettings) {
+        endpoints::configure(prefs.connection.endpoints());
+        ctx.set_zoom_factor(prefs.display.ui_scale);
+        self.review_view
+            .set_code_font_size(prefs.display.code_font_size);
+        self.ir_view
+            .apply_prefs(prefs.display.show_derived_edges, prefs.display.auto_fit);
+        self.transport_ui.stop_behavior = prefs.run.stop_behavior;
+    }
+
+    /// Writes back values the user changed outside Settings: egui's `Ctrl+=/-/0` zoom and the
+    /// sidebar toggle. Out-of-range zoom is pulled back into the supported range.
+    fn sync_settings_from_ui(&mut self, ctx: &egui::Context) {
+        let zoom = ctx.zoom_factor();
+        let clamped = settings::clamp_ui_scale(zoom);
+        if (clamped - zoom).abs() > 1e-4 {
+            ctx.set_zoom_factor(clamped);
+        }
+        let current = self.settings.get();
+        let nav_collapsed = self.nav_collapsed;
+        if (current.display.ui_scale - clamped).abs() > 1e-4
+            || current.layout.sidebar_collapsed != nav_collapsed
+        {
+            self.settings.update(|s| {
+                s.display.ui_scale = clamped;
+                s.layout.sidebar_collapsed = nav_collapsed;
+            });
+        }
+        self.settings.tick();
+    }
+
+    fn show_toast(&mut self, ctx: &egui::Context) {
+        let Some((msg, shown_at)) = self.toast.as_ref() else {
+            return;
+        };
+        let remaining = Duration::from_secs(TOAST_SECS).saturating_sub(shown_at.elapsed());
+        if remaining.is_zero() {
+            self.toast = None;
+            return;
+        }
+        let t = &self.tokens;
+        let resp = egui::Area::new(egui::Id::new("settings_toast"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -72.0))
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(t.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.6)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(msg.as_str()).color(t.ink).size(12.0));
+                    });
+            })
+            .response
+            .interact(Sense::click())
+            .on_hover_text("Click to dismiss");
+        if resp.clicked() {
+            self.toast = None;
+        } else {
+            ctx.request_repaint_after(remaining);
         }
     }
 
@@ -286,6 +407,7 @@ impl PetardApp {
 impl eframe::App for PetardApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.review_view.save_to_storage(storage);
+        self.settings.flush();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -349,11 +471,23 @@ impl eframe::App for PetardApp {
                     let diag = serde_json::json!({
                         "app": APP_NAME,
                         "version": env!("CARGO_PKG_VERSION"),
+                        "git_sha": env!("PETARD_GIT_SHA"),
+                        "build_profile": env!("PETARD_BUILD_PROFILE"),
+                        "target": env!("PETARD_TARGET"),
                         "source": snap.source,
+                        "surface": endpoints::current().surface_base(),
                         "surface_latency_ms": snap.surface_latency_ms,
                         "health_host_guard": snap.health_host_guard,
+                        "control_version": snap.health_version,
+                        "host_version": snap.host.as_ref().map(|h| h.version.as_str()),
                         "ws_connected": bus.connected,
-                        "sandbox_backend": ir_feed.graph.as_ref().map(|g| g.sandbox_backend.as_str()),
+                        "sandbox_backend": ir_feed
+                            .graph
+                            .as_ref()
+                            .map(|g| g.sandbox_backend.as_str())
+                            .filter(|b| !b.is_empty())
+                            .or(snap.health_sandbox_backend.as_deref()),
+                        "settings": self.settings.get(),
                     });
                     ctx.copy_text(diag.to_string());
                 }
@@ -515,21 +649,25 @@ impl eframe::App for PetardApp {
                 }
             });
 
+        self.show_toast(ctx);
         window_frame::show_resize_handles(ctx);
+        self.sync_settings_from_ui(ctx);
     }
 }
 
-fn start_nav_from_env() -> NavId {
-    match std::env::var("PETARD_UI_NAV")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+/// `PETARD_UI_NAV` (for testers) wins over the saved start page.
+fn resolve_start_nav(env: Option<&str>, start_page: StartPage) -> NavId {
+    match env.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "console" => NavId::Console,
         "agents" => NavId::Agents,
         "memory" => NavId::Memory,
         "facts" => NavId::Facts,
-        _ => NavId::IrGraph,
+        "ir" | "ir_graph" | "graph" => NavId::IrGraph,
+        _ => match start_page {
+            StartPage::IrGraph => NavId::IrGraph,
+            StartPage::Agents => NavId::Agents,
+            StartPage::Console => NavId::Console,
+        },
     }
 }
 
@@ -965,7 +1103,10 @@ fn draw_agents_chat(
                         chat_empty_hint(
                             ui,
                             t,
-                            "Host unreachable - start surface (:7410) / host (:7420), then Attach.",
+                            &format!(
+                                "Host unreachable - start the stack (surface {}), then Attach.",
+                                endpoints::current().surface_authority()
+                            ),
                         );
                     } else if chat.messages.is_empty() {
                         chat_empty_hint(
@@ -1390,126 +1531,138 @@ fn spawn_status_poller(
     chat: Arc<Mutex<ChatState>>,
     host_up: Arc<Mutex<bool>>,
     run_store: Arc<Mutex<RunControlStore>>,
+    settings: Arc<Mutex<UiSettings>>,
     egui_ctx: Option<egui::Context>,
 ) {
     std::thread::Builder::new()
         .name("petard-status-ping".into())
-        .spawn(move || loop {
-            let (next, raw) = ping_host();
-            let up = next.error.is_none() && next.host.is_some();
-            if let Ok(mut g) = host_up.lock() {
-                *g = up;
-            }
-            if let Ok(mut g) = run_store.lock() {
+        .spawn(move || {
+            let mut default_mode_attempt: Option<(String, transport::StepMode)> = None;
+            loop {
+                let generation = endpoints::generation();
+                let eps = endpoints::current();
+                let (next, raw) = ping_host_with(&eps, &http_fetch_json);
+                let up = next.error.is_none() && next.host.is_some();
+                if let Ok(mut g) = host_up.lock() {
+                    *g = up;
+                }
+                if let Ok(mut g) = run_store.lock() {
+                    if let Some(value) = raw.as_ref() {
+                        g.apply_status_value(value);
+                    } else {
+                        g.mark_offline(
+                            next.error
+                                .clone()
+                                .unwrap_or_else(|| eps.unreachable_label()),
+                        );
+                    }
+                }
                 if let Some(value) = raw.as_ref() {
-                    g.apply_status_value(value);
-                } else {
-                    g.mark_offline(
-                        next.error
-                            .as_deref()
-                            .unwrap_or("unreachable (:7410 / :7420)"),
-                    );
+                    sync_default_mode(value, &settings, &run_store, &mut default_mode_attempt);
                 }
-            }
-            if let Ok(mut g) = slot.lock() {
-                *g = next;
-            }
-            if let Ok(mut g) = chat.lock() {
-                if let Some(value) = raw {
-                    chat::apply_status_json(&mut g, value);
-                } else {
-                    chat::mark_unreachable(&mut g);
+                if let Ok(mut g) = slot.lock() {
+                    *g = next;
                 }
+                if let Ok(mut g) = chat.lock() {
+                    if let Some(value) = raw {
+                        chat::apply_status_json(&mut g, value);
+                    } else {
+                        chat::mark_unreachable(&mut g);
+                    }
+                }
+                if let Some(ctx) = egui_ctx.as_ref() {
+                    ctx.request_repaint();
+                }
+                // Pull full transcript; status payload may omit older turns.
+                chat::refresh_chat(&chat);
+                endpoints::sleep_unless_changed(Duration::from_secs(2), generation);
             }
-            if let Some(ctx) = egui_ctx.as_ref() {
-                ctx.request_repaint();
-            }
-            // Pull full transcript; status payload may omit older turns.
-            chat::refresh_chat(&chat);
-            std::thread::sleep(Duration::from_secs(2));
         })
         .ok();
 }
 
-fn poll_surface_health() -> (Option<String>, Option<u64>) {
-    let started = Instant::now();
-    let Ok(resp) = ureq::get("http://127.0.0.1:7410/health")
-        .timeout(Duration::from_millis(600))
-        .call()
-    else {
-        return (None, None);
+/// Re-applies the saved default step mode when the host's in-memory default differs (it resets
+/// to Semantic Step whenever the host restarts).
+fn sync_default_mode(
+    status: &serde_json::Value,
+    settings: &Arc<Mutex<UiSettings>>,
+    run_store: &Arc<Mutex<RunControlStore>>,
+    last_attempt: &mut Option<(String, transport::StepMode)>,
+) {
+    let Ok(desired) = settings.lock().map(|s| s.run.default_step_mode) else {
+        return;
     };
-    let latency = started.elapsed().as_millis() as u64;
-    let guard = resp
-        .into_json::<serde_json::Value>()
-        .ok()
-        .and_then(|v| {
-            v.get("host_guard")
-                .and_then(|g| g.as_str())
-                .map(str::to_string)
-        });
-    (guard, Some(latency))
+    let Some(epoch) = transport::default_mode_resync(status, desired, last_attempt.as_ref()) else {
+        return;
+    };
+    *last_attempt = Some((epoch, desired));
+    if let Err(e) = transport::apply_default_mode_blocking(run_store, desired) {
+        if let Ok(mut g) = run_store.lock() {
+            g.set_notice(format!("Default step mode not applied: {e}"), true);
+        }
+    }
 }
 
-fn ping_host() -> (StatusSnapshot, Option<serde_json::Value>) {
-    let (health_host_guard, surface_latency_ms) = poll_surface_health();
-    let endpoints = [
-        ("surface :7410", "http://127.0.0.1:7410/api/host/status"),
-        ("host :7420", "http://127.0.0.1:7420/status"),
-    ];
-    for (source, url) in endpoints {
-        match ureq::get(url).timeout(Duration::from_millis(800)).call() {
-            Ok(resp) => match resp.into_json::<serde_json::Value>() {
-                Ok(value) => match serde_json::from_value::<HostStatus>(value.clone()) {
-                    Ok(host) => {
-                        return (
-                            StatusSnapshot {
-                                source: source.into(),
-                                host: Some(host),
-                                error: None,
-                                health_host_guard,
-                                surface_latency_ms,
-                            },
-                            Some(value),
-                        );
-                    }
-                    Err(e) => {
-                        return (
-                            StatusSnapshot {
-                                source: source.into(),
-                                host: None,
-                                error: Some(format!("bad json: {e}")),
-                                health_host_guard,
-                                surface_latency_ms,
-                            },
-                            Some(value),
-                        );
-                    }
-                },
-                Err(e) => {
-                    return (
-                        StatusSnapshot {
-                            source: source.into(),
-                            host: None,
-                            error: Some(format!("bad json: {e}")),
-                            health_host_guard,
-                            surface_latency_ms,
-                        },
-                        None,
-                    );
-                }
-            },
-            Err(_) => continue,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FetchError {
+    /// Nothing answered; try the next candidate.
+    Unreachable(String),
+    /// Something answered with a body that is not JSON.
+    BadJson(String),
+}
+
+type FetchJson<'a> = dyn Fn(&str, Duration) -> Result<serde_json::Value, FetchError> + 'a;
+
+fn http_fetch_json(url: &str, timeout: Duration) -> Result<serde_json::Value, FetchError> {
+    let resp = ureq::get(url)
+        .timeout(timeout)
+        .call()
+        .map_err(|e| FetchError::Unreachable(e.to_string()))?;
+    resp.into_json::<serde_json::Value>()
+        .map_err(|e| FetchError::BadJson(e.to_string()))
+}
+
+/// Polls control `/health`, then host status via the surface and, only when the direct-host
+/// fallback is enabled, the host itself.
+fn ping_host_with(
+    eps: &Endpoints,
+    fetch: &FetchJson<'_>,
+) -> (StatusSnapshot, Option<serde_json::Value>) {
+    let started = Instant::now();
+    let (health, surface_latency_ms) =
+        match fetch(&eps.surface("/health"), Duration::from_millis(600)) {
+            Ok(v) => (parse_health(&v), Some(started.elapsed().as_millis() as u64)),
+            Err(_) => (SurfaceHealth::default(), None),
+        };
+    let snapshot =
+        |source: String, host: Option<HostStatus>, error: Option<String>| StatusSnapshot {
+            source,
+            host,
+            error,
+            health_host_guard: health.host_guard.clone(),
+            surface_latency_ms,
+            health_version: health.version.clone(),
+            health_sandbox_backend: health.sandbox_backend.clone(),
+        };
+    for (source, url) in eps.candidates("/api/host/status", "/status") {
+        match fetch(&url, Duration::from_millis(800)) {
+            Ok(value) => {
+                return match serde_json::from_value::<HostStatus>(value.clone()) {
+                    Ok(host) => (snapshot(source, Some(host), None), Some(value)),
+                    Err(e) => (
+                        snapshot(source, None, Some(format!("bad json: {e}"))),
+                        Some(value),
+                    ),
+                };
+            }
+            Err(FetchError::BadJson(e)) => {
+                return (snapshot(source, None, Some(format!("bad json: {e}"))), None);
+            }
+            Err(FetchError::Unreachable(_)) => continue,
         }
     }
     (
-        StatusSnapshot {
-            source: String::new(),
-            host: None,
-            error: Some("unreachable (:7410 / :7420)".into()),
-            health_host_guard,
-            surface_latency_ms,
-        },
+        snapshot(String::new(), None, Some(eps.unreachable_label())),
         None,
     )
 }
@@ -1587,8 +1740,25 @@ fn migrate_legacy_storage() {
     }
 }
 
+/// `%APPDATA%\Petard\settings.json` on Windows (a sibling of eframe's `data\`); elsewhere it
+/// sits inside the eframe storage directory.
+fn settings_path() -> Option<PathBuf> {
+    let dir = app_storage_dir(APP_NAME)?;
+    let base = if dir.file_name().is_some_and(|n| n == "data") {
+        dir.parent()?.to_path_buf()
+    } else {
+        dir
+    };
+    Some(base.join(settings::FILE_NAME))
+}
+
 fn main() -> eframe::Result<()> {
     migrate_legacy_storage();
+    let (settings, settings_notice) = SettingsStore::open(settings_path());
+    let prefs = settings.get();
+    endpoints::configure(prefs.connection.endpoints());
+    let fresh_window =
+        settings::fresh_window_requested(std::env::var("PETARD_UI_FRESH_WINDOW").ok().as_deref());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
@@ -1596,12 +1766,14 @@ fn main() -> eframe::Result<()> {
             .with_title(APP_NAME)
             .with_decorations(false)
             .with_icon(brand::window_icon()),
+        persist_window: prefs.layout.restore_window_geometry && !fresh_window,
+        centered: fresh_window,
         ..Default::default()
     };
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(|cc| Ok(Box::new(PetardApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(PetardApp::new(cc, settings, settings_notice)))),
     )
 }
 
@@ -1873,5 +2045,122 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn recording_fetcher<'a>(
+        calls: &'a Mutex<Vec<String>>,
+        answer: impl Fn(&str) -> Result<serde_json::Value, FetchError> + 'a,
+    ) -> impl Fn(&str, Duration) -> Result<serde_json::Value, FetchError> + 'a {
+        move |url, _| {
+            calls.lock().unwrap().push(url.to_string());
+            answer(url)
+        }
+    }
+
+    #[test]
+    fn fallback_off_means_ping_host_never_calls_7420() {
+        let calls = Mutex::new(Vec::new());
+        let down = recording_fetcher(&calls, |_| Err(FetchError::Unreachable("refused".into())));
+        let (snap, raw) = ping_host_with(&Endpoints::default(), &down);
+        assert!(raw.is_none());
+        assert_eq!(snap.error.as_deref(), Some("unreachable (127.0.0.1:7410)"));
+        let seen = calls.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "http://127.0.0.1:7410/health".to_string(),
+                "http://127.0.0.1:7410/api/host/status".to_string(),
+            ]
+        );
+
+        calls.lock().unwrap().clear();
+        let with_host = Endpoints::new(endpoints::DEFAULT_SURFACE, Some(endpoints::DEFAULT_HOST));
+        let host_only = recording_fetcher(&calls, |url| {
+            if url.contains(":7420") {
+                Ok(serde_json::json!({ "status": "idle", "session_id": "host-1" }))
+            } else {
+                Err(FetchError::Unreachable("refused".into()))
+            }
+        });
+        let (snap, raw) = ping_host_with(&with_host, &host_only);
+        assert!(raw.is_some());
+        assert_eq!(snap.source, "host 127.0.0.1:7420");
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u == "http://127.0.0.1:7420/status"));
+    }
+
+    #[test]
+    fn health_and_status_versions_parse_into_the_snapshot() {
+        let calls = Mutex::new(Vec::new());
+        let live = recording_fetcher(&calls, |url| {
+            Ok(if url.ends_with("/health") {
+                serde_json::json!({
+                    "ok": true, "host_guard": "on",
+                    "version": "0.1.0", "sandbox_backend": "strong-docker"
+                })
+            } else {
+                serde_json::json!({ "status": "idle", "version": "0.1.0", "run": {} })
+            })
+        });
+        let (snap, _) = ping_host_with(&Endpoints::default(), &live);
+        assert!(snap.error.is_none());
+        assert_eq!(snap.source, "surface 127.0.0.1:7410");
+        assert_eq!(snap.health_host_guard.as_deref(), Some("on"));
+        assert_eq!(snap.health_version.as_deref(), Some("0.1.0"));
+        assert_eq!(
+            snap.health_sandbox_backend.as_deref(),
+            Some("strong-docker")
+        );
+        assert!(snap.surface_latency_ms.is_some());
+        assert_eq!(snap.host.expect("host").version, "0.1.0");
+
+        let old_stack = parse_health(&serde_json::json!({ "ok": true, "host_guard": "off" }));
+        assert_eq!(
+            old_stack,
+            SurfaceHealth {
+                host_guard: Some("off".into()),
+                version: None,
+                sandbox_backend: None,
+            }
+        );
+        assert_eq!(
+            parse_health(&serde_json::json!({ "version": " " })).version,
+            None
+        );
+    }
+
+    #[test]
+    fn env_nav_overrides_saved_start_page() {
+        assert_eq!(resolve_start_nav(None, StartPage::Console), NavId::Console);
+        assert_eq!(resolve_start_nav(None, StartPage::IrGraph), NavId::IrGraph);
+        assert_eq!(
+            resolve_start_nav(Some("agents"), StartPage::Console),
+            NavId::Agents
+        );
+        assert_eq!(
+            resolve_start_nav(Some(" Console "), StartPage::IrGraph),
+            NavId::Console
+        );
+        assert_eq!(
+            resolve_start_nav(Some("bogus"), StartPage::Agents),
+            NavId::Agents
+        );
+        assert_eq!(
+            resolve_start_nav(Some("ir"), StartPage::Agents),
+            NavId::IrGraph
+        );
+    }
+
+    #[test]
+    fn settings_file_lives_beside_eframe_storage() {
+        if let Some(path) = settings_path() {
+            assert_eq!(path.file_name().unwrap(), settings::FILE_NAME);
+            if cfg!(windows) {
+                assert!(path.parent().unwrap().ends_with(APP_NAME));
+            }
+        }
     }
 }

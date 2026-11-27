@@ -95,6 +95,9 @@ pub struct IrViewState {
     pub hovered: Option<String>,
     pub expanded_groups: HashSet<String>,
     pub show_past_processes: bool,
+    pub show_derived_edges: bool,
+    /// Re-fit when the card set changes; the first layout always fits.
+    pub auto_fit: bool,
     pub popover_rect: Option<Rect>,
     layout: LaidGraph,
     layout_dirty: bool,
@@ -114,6 +117,8 @@ impl Default for IrViewState {
             hovered: None,
             expanded_groups: HashSet::new(),
             show_past_processes: false,
+            show_derived_edges: true,
+            auto_fit: true,
             popover_rect: None,
             layout: LaidGraph::default(),
             layout_dirty: true,
@@ -123,6 +128,17 @@ impl Default for IrViewState {
             last_canvas_rect: None,
             primary_drag_started_on_card: false,
         }
+    }
+}
+
+impl IrViewState {
+    /// Applies the Display settings; a change in what is drawn re-runs layout next frame.
+    pub fn apply_prefs(&mut self, show_derived_edges: bool, auto_fit: bool) {
+        if self.show_derived_edges != show_derived_edges {
+            self.show_derived_edges = show_derived_edges;
+            self.layout_dirty = true;
+        }
+        self.auto_fit = auto_fit;
     }
 }
 
@@ -185,6 +201,7 @@ fn sync_layout(view: &mut IrViewState, feed: &IrFeedState) {
     let opts = LayoutOptions {
         expanded_groups: &view.expanded_groups,
         show_past_processes: view.show_past_processes,
+        show_derived_edges: view.show_derived_edges,
     };
     let next = layout_graph(graph, &opts);
     let next_ids: BTreeSet<String> = next.cards.iter().map(|c| c.id.clone()).collect();
@@ -204,7 +221,7 @@ fn sync_layout(view: &mut IrViewState, feed: &IrFeedState) {
     view.layout_dirty = false;
 
     // Auto-fit on initial load or when unlocked and the card set changed (not on prop-only bumps).
-    if was_empty || (!view.locked && card_set_changed && !user_toggled) {
+    if was_empty || (view.auto_fit && !view.locked && card_set_changed && !user_toggled) {
         view.pending_fit = PendingFit::Initial;
     }
 }
@@ -752,6 +769,74 @@ mod tests {
         assert_eq!(view.pending_fit, PendingFit::Initial);
     }
 
+    #[test]
+    fn auto_fit_off_still_fits_first_layout_but_not_card_set_changes() {
+        let mut view = IrViewState::default();
+        view.apply_prefs(true, false);
+        let mut feed = IrFeedState {
+            graph: Some(sample_graph(1)),
+            reachable: true,
+            ..Default::default()
+        };
+        sync_layout(&mut view, &feed);
+        assert_eq!(view.pending_fit, PendingFit::Initial);
+        view.pending_fit = PendingFit::None;
+
+        let mut g2 = sample_graph(2);
+        g2.nodes.push(IrNodeDto {
+            id: "thread:1".into(),
+            kind: "thread".into(),
+            label: "tid 1".into(),
+            class: "logic".into(),
+            props: BTreeMap::new(),
+            display: None,
+        });
+        feed.graph = Some(g2);
+        sync_layout(&mut view, &feed);
+        assert_eq!(view.layout.cards.len(), 3);
+        assert_eq!(view.pending_fit, PendingFit::None);
+    }
+
+    #[test]
+    fn derived_edge_pref_relayouts_without_derived_routes() {
+        let mut view = IrViewState::default();
+        let mut graph = sample_graph(1);
+        graph.edges.push(IrEdgeDto {
+            id: "edge_d".into(),
+            kind: "within".into(),
+            from: "mem_0".into(),
+            to: "process:1".into(),
+            flow: "memory".into(),
+            derived: true,
+        });
+        let feed = IrFeedState {
+            graph: Some(graph),
+            reachable: true,
+            ..Default::default()
+        };
+        sync_layout(&mut view, &feed);
+        assert!(view.layout.routes.iter().any(|r| r.derived));
+
+        view.apply_prefs(false, true);
+        sync_layout(&mut view, &feed);
+        assert!(view.layout.routes.iter().all(|r| !r.derived));
+        assert_eq!(view.layout.routes.len(), 1);
+    }
+
+    #[test]
+    fn past_process_default_hides_or_shows_dead_processes() {
+        let feed = live_feed();
+        let mut hidden = IrViewState::default();
+        sync_layout(&mut hidden, &feed);
+        let mut shown = IrViewState {
+            show_past_processes: true,
+            ..Default::default()
+        };
+        sync_layout(&mut shown, &feed);
+        assert!(hidden.layout.hidden_past_processes > 0);
+        assert!(shown.layout.cards.len() > hidden.layout.cards.len());
+    }
+
     fn live_feed() -> IrFeedState {
         let graph: IrGraphDto = serde_json::from_str(include_str!("fixtures/ir-live-v34.json"))
             .expect("fixture parses");
@@ -841,6 +926,7 @@ mod tests {
         let opts = LayoutOptions {
             expanded_groups: &expanded,
             show_past_processes: false,
+            show_derived_edges: true,
         };
         let laid = layout::layout_graph(&graph, &opts);
         assert_eq!(laid.cards.len(), 2);

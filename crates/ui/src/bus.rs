@@ -1,10 +1,11 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Surface `:7410/ws` client for Debugger Console log lines (mockup style).
+//! Surface `/ws` client for Debugger Console log lines (mockup style).
 //! Falls back to `GET /events/recent` when WS is down. Board strips are not rendered;
 //! events are filtered into short `[Agent]` / `[IR]` / `[Mem]` / `[OK]` lines.
 
+use crate::endpoints;
 use crate::transport::{RunControlStore, RunSnapshot};
 use eframe::egui;
 use serde::Deserialize;
@@ -17,8 +18,10 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{connect, Message};
 
 const LOG_CAP: usize = 80;
-const WS_URL: &str = "ws://127.0.0.1:7410/ws";
-const RECENT_URL: &str = "http://127.0.0.1:7410/events/recent";
+/// The socket read timeout; generation changes are noticed within one of these.
+const READ_TIMEOUT: Duration = Duration::from_secs(1);
+/// Read timeouts per idle tick (one tick = the old 8 s read timeout).
+const READS_PER_IDLE_TICK: u32 = 8;
 
 #[derive(Debug, Clone)]
 pub struct LogLine {
@@ -115,10 +118,35 @@ pub fn spawn_bus_poller(
         .name("petard-ws-bus".into())
         .spawn(move || {
             let mut seen: HashSet<String> = HashSet::new();
-            reconcile_http(&slot, &mut seen, &review_dirty, &run_store, egui_ctx.as_ref());
+            reconcile_http(
+                &slot,
+                &mut seen,
+                &review_dirty,
+                &run_store,
+                egui_ctx.as_ref(),
+            );
             loop {
                 let up = host_up.lock().map(|g| *g).unwrap_or(false);
-                match run_session(&slot, &mut seen, &review_dirty, &run_store, egui_ctx.as_ref()) {
+                let generation = endpoints::generation();
+                let result = run_session(
+                    &slot,
+                    &mut seen,
+                    &review_dirty,
+                    &run_store,
+                    egui_ctx.as_ref(),
+                );
+                if endpoints::should_reconnect(generation, endpoints::generation()) {
+                    set_disconnected(
+                        &slot,
+                        None,
+                        Some(format!(
+                            "Reconnecting to {}",
+                            endpoints::current().surface_authority()
+                        )),
+                    );
+                    continue;
+                }
+                match result {
                     Ok(()) => {
                         set_disconnected(
                             &slot,
@@ -133,7 +161,10 @@ pub fn spawn_bus_poller(
                             if up {
                                 Some(format!("Host reachable; WS error: {err}"))
                             } else {
-                                Some("Offline - start surface (:7410) for live console".into())
+                                Some(format!(
+                                    "Offline - start surface ({}) for live console",
+                                    endpoints::current().surface_authority()
+                                ))
                             },
                         );
                         reconcile_http(
@@ -145,7 +176,7 @@ pub fn spawn_bus_poller(
                         );
                     }
                 }
-                std::thread::sleep(Duration::from_millis(900));
+                endpoints::sleep_unless_changed(Duration::from_millis(900), generation);
             }
         })
         .ok();
@@ -182,7 +213,9 @@ fn run_session(
     run_store: &Arc<Mutex<RunControlStore>>,
     egui_ctx: Option<&egui::Context>,
 ) -> Result<(), String> {
-    let (mut ws, _) = connect(WS_URL).map_err(|e| format!("connect: {e}"))?;
+    let generation = endpoints::generation();
+    let (mut ws, _) =
+        connect(endpoints::current().ws("/ws")).map_err(|e| format!("connect: {e}"))?;
     if let Ok(mut g) = slot.lock() {
         g.connected = true;
         g.snapshot_seen = false;
@@ -198,17 +231,26 @@ fn run_session(
     }
 
     if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+        let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     }
 
     let mut idle_ticks = 0u32;
+    let mut quiet_reads = 0u32;
     loop {
+        if endpoints::should_reconnect(generation, endpoints::generation()) {
+            let _ = ws.close(None);
+            return Ok(());
+        }
         let msg = match ws.read() {
             Ok(m) => m,
             Err(tungstenite::Error::Io(ref e))
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
+                quiet_reads += 1;
+                if !quiet_reads.is_multiple_of(READS_PER_IDLE_TICK) {
+                    continue;
+                }
                 idle_ticks += 1;
                 if idle_ticks == 1 || idle_ticks.is_multiple_of(4) {
                     if let Some(v) = fetch_recent_json() {
@@ -233,6 +275,7 @@ fn run_session(
                     ingest_value(&v, slot, seen, is_snap, review_dirty, run_store, egui_ctx);
                 }
                 idle_ticks = 0;
+                quiet_reads = 0;
             }
             Message::Ping(p) => {
                 let _ = ws.send(Message::Pong(p));
@@ -257,7 +300,7 @@ fn reconcile_http(
 }
 
 fn fetch_recent_json() -> Option<Value> {
-    let resp = ureq::get(RECENT_URL)
+    let resp = ureq::get(&endpoints::surface("/events/recent"))
         .timeout(Duration::from_millis(700))
         .call()
         .ok()?;

@@ -4,6 +4,7 @@
 //! Bottom Bar App Control: run-state DTOs, `(epoch, seq)` ordering, state-to-enable matrix,
 //! `/api/host/run/*` HTTP client, Painter glyphs, inline popovers, shortcuts, and responsive bar.
 
+use crate::settings::StopBehavior;
 use crate::theme::Tokens;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout, Margin, Order,
@@ -14,9 +15,6 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-const SURFACE_BASE: &str = "http://127.0.0.1:7410";
-const HOST_BASE: &str = "http://127.0.0.1:7420";
 
 pub const FOOTER_HEIGHT: f32 = 50.0;
 const PRESSED_FLASH_MS: u128 = 150;
@@ -231,6 +229,9 @@ pub struct RunSnapshot {
     pub substate: Option<RunSubstate>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mode: StepMode,
+    /// Host-wide default for projects without their own mode; absent on hosts before PR-S3.
+    #[serde(default)]
+    pub default_mode: Option<StepMode>,
     #[serde(default)]
     pub pause_id: Option<u64>,
     #[serde(default)]
@@ -343,7 +344,7 @@ impl RunControlStore {
         true
     }
 
-    /// Applies raw JSON returned by `GET /api/host/status` (or `:7420/status`).
+    /// Applies raw JSON returned by `GET /api/host/status` (or the direct host's `/status`).
     pub fn apply_status_value(&mut self, value: &Value) {
         if let Some(run_val) = value.get("run").filter(|v| !v.is_null()) {
             match serde_json::from_value::<RunSnapshot>(run_val.clone()) {
@@ -786,12 +787,9 @@ fn post_host_json(
     host_path: &str,
     body: Value,
 ) -> Result<(u16, Value), String> {
-    let urls = [
-        format!("{SURFACE_BASE}{surface_path}"),
-        format!("{HOST_BASE}{host_path}"),
-    ];
+    let urls = crate::endpoints::current().candidates(surface_path, host_path);
     let mut last_err = "unreachable".to_string();
-    for url in urls {
+    for (_, url) in urls {
         match ureq::post(&url)
             .timeout(Duration::from_secs(10))
             .send_json(body.clone())
@@ -886,6 +884,62 @@ pub fn dispatch_mode_async(
         .ok();
 }
 
+/// When the host reports a `run.default_mode` that differs from the saved preference, returns
+/// the host epoch to re-apply it for. Hosts without `default_mode` are never sent `scope`, since
+/// they would apply it to the active project instead. One attempt per (epoch, mode).
+pub fn default_mode_resync(
+    status: &Value,
+    desired: StepMode,
+    last_attempt: Option<&(String, StepMode)>,
+) -> Option<String> {
+    let run = status.get("run")?;
+    let host_default: StepMode = serde_json::from_value(run.get("default_mode")?.clone()).ok()?;
+    if host_default == desired {
+        return None;
+    }
+    let epoch = run
+        .get("epoch")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if last_attempt.is_some_and(|(e, m)| *e == epoch && *m == desired) {
+        return None;
+    }
+    Some(epoch)
+}
+
+pub fn default_mode_payload(mode: StepMode, request_id: String) -> Value {
+    json!({
+        "mode": mode.wire_name(),
+        "scope": "default",
+        "request_id": request_id,
+    })
+}
+
+/// Blocking; call from a background thread such as the status poller.
+pub fn apply_default_mode_blocking(
+    store: &Arc<Mutex<RunControlStore>>,
+    mode: StepMode,
+) -> Result<(), String> {
+    let body = default_mode_payload(mode, next_request_id());
+    let (code, val) = post_host_json("/api/host/run/mode", "/run/mode", body)?;
+    if !(200..300).contains(&code) {
+        let err = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("request rejected");
+        return Err(format!("HTTP {code}: {err}"));
+    }
+    if let Some(run_val) = val.get("run").filter(|v| !v.is_null()) {
+        if let Ok(run) = serde_json::from_value::<RunSnapshot>(run_val.clone()) {
+            if let Ok(mut g) = store.lock() {
+                g.apply_run_snapshot(run);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn dispatch_reset_and_restore_async(
     store: Arc<Mutex<RunControlStore>>,
     run: RunSnapshot,
@@ -902,7 +956,7 @@ pub fn dispatch_reset_and_restore_async(
                 return;
             }
             let encoded = percent_encode_segment(&snapshot_id);
-            let url = format!("{SURFACE_BASE}/api/snapshots/{encoded}/restore");
+            let url = crate::endpoints::surface(&format!("/api/snapshots/{encoded}/restore"));
             match ureq::post(&url).timeout(Duration::from_secs(6)).call() {
                 Ok(_) => {
                     if let Ok(mut g) = store.lock() {
@@ -964,6 +1018,8 @@ pub enum OpenOverlay {
 
 #[derive(Debug, Default)]
 pub struct BottomBarState {
+    /// From Settings > Run; only consulted when live targets exist.
+    pub stop_behavior: StopBehavior,
     pub open_overlay: Option<OpenOverlay>,
     pub overlay_just_opened: bool,
     pub pressed: Option<(TransportButtonKind, Instant)>,
@@ -1157,6 +1213,25 @@ fn trigger_play(
     TransportUiEffect::None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopDecision {
+    Popover,
+    Dispatch(StopTargetOption),
+}
+
+/// Without live targets Stop always keeps (there is nothing to kill); with them the saved
+/// behaviour decides between the popover and a direct Keep / Kill.
+pub fn decide_stop(live_targets: u32, behavior: StopBehavior) -> StopDecision {
+    if live_targets == 0 {
+        return StopDecision::Dispatch(StopTargetOption::Keep);
+    }
+    match behavior {
+        StopBehavior::Ask => StopDecision::Popover,
+        StopBehavior::KeepFrozen => StopDecision::Dispatch(StopTargetOption::Keep),
+        StopBehavior::Kill => StopDecision::Dispatch(StopTargetOption::Kill),
+    }
+}
+
 fn trigger_stop(
     ctx: &egui::Context,
     bar: &mut BottomBarState,
@@ -1164,17 +1239,18 @@ fn trigger_stop(
     run: &RunSnapshot,
     review_dirty: &Arc<AtomicBool>,
 ) {
-    if run.live_targets > 0 {
-        bar.toggle_overlay(OpenOverlay::StopPopover);
-    } else {
-        bar.close_overlay();
-        dispatch_control_async(
-            Arc::clone(store),
-            ControlAction::Stop(StopTargetOption::Keep),
-            run.clone(),
-            Arc::clone(review_dirty),
-            ctx.clone(),
-        );
+    match decide_stop(run.live_targets, bar.stop_behavior) {
+        StopDecision::Popover => bar.toggle_overlay(OpenOverlay::StopPopover),
+        StopDecision::Dispatch(target) => {
+            bar.close_overlay();
+            dispatch_control_async(
+                Arc::clone(store),
+                ControlAction::Stop(target),
+                run.clone(),
+                Arc::clone(review_dirty),
+                ctx.clone(),
+            );
+        }
     }
 }
 
@@ -3027,6 +3103,75 @@ mod tests {
         assert_eq!(stop["action"], "stop");
         assert_eq!(stop["options"]["target"], "kill");
         assert!(stop.get("pause_id").is_none());
+    }
+
+    #[test]
+    fn stop_behavior_decides_popover_or_direct_dispatch() {
+        use StopBehavior::*;
+        assert_eq!(decide_stop(1, Ask), StopDecision::Popover);
+        assert_eq!(
+            decide_stop(2, KeepFrozen),
+            StopDecision::Dispatch(StopTargetOption::Keep)
+        );
+        assert_eq!(
+            decide_stop(1, Kill),
+            StopDecision::Dispatch(StopTargetOption::Kill)
+        );
+        for b in [Ask, KeepFrozen, Kill] {
+            assert_eq!(
+                decide_stop(0, b),
+                StopDecision::Dispatch(StopTargetOption::Keep)
+            );
+        }
+
+        let ctx = egui::Context::default();
+        let store = Arc::new(Mutex::new(RunControlStore::default()));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let HostRunView::Live(run) =
+            parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"))
+        else {
+            panic!("expected live view");
+        };
+        assert!(run.live_targets > 0);
+        let mut bar = BottomBarState::default();
+        assert_eq!(bar.stop_behavior, Ask);
+        trigger_stop(&ctx, &mut bar, &store, &run, &dirty);
+        assert_eq!(bar.open_overlay, Some(OpenOverlay::StopPopover));
+    }
+
+    #[test]
+    fn default_mode_resync_only_for_hosts_that_report_a_differing_default() {
+        let status = |default_mode: Option<&str>| {
+            let mut run = serde_json::json!({ "epoch": "e7", "mode": "tool_step" });
+            if let Some(m) = default_mode {
+                run["default_mode"] = serde_json::json!(m);
+            }
+            serde_json::json!({ "run": run })
+        };
+        let gate = StepMode::MutationGate;
+        assert_eq!(default_mode_resync(&status(None), gate, None), None);
+        assert_eq!(
+            default_mode_resync(&status(Some("mutation_gate")), gate, None),
+            None
+        );
+        assert_eq!(
+            default_mode_resync(&status(Some("semantic_step")), gate, None).as_deref(),
+            Some("e7")
+        );
+        let tried = ("e7".to_string(), gate);
+        assert_eq!(
+            default_mode_resync(&status(Some("semantic_step")), gate, Some(&tried)),
+            None
+        );
+        let other_epoch = ("e6".to_string(), gate);
+        assert!(
+            default_mode_resync(&status(Some("semantic_step")), gate, Some(&other_epoch)).is_some()
+        );
+
+        let body = default_mode_payload(gate, "req-9".into());
+        assert_eq!(body["scope"], "default");
+        assert_eq!(body["mode"], "mutation_gate");
+        assert_eq!(body["request_id"], "req-9");
     }
 
     #[test]
