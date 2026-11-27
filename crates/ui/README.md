@@ -2,11 +2,12 @@
 
 Native desktop shell for Petard IDE (egui/eframe). Talks to existing loopback APIs:
 
-- Surface `http://127.0.0.1:7410` (`/api/host/status`, `/api/host/start`, `/api/project`, `/api/chat`) and `ws://127.0.0.1:7410/ws` (Debugger Console log lines)
+- Surface `http://127.0.0.1:7410` (`/api/host/status`, `/api/host/start`, `/api/project`, `/api/chat`, `/api/ir`) and `ws://127.0.0.1:7410/ws` (Debugger Console log lines)
 - Host `http://127.0.0.1:7420` equivalents (fallback when surface is down)
 - Agents nav: host chat pane (messages + input) over those APIs
+- IR Graph nav: paints live `GET /api/ir` (falls back to `/review/ir.json` if the feed route is missing)
 
-Control/host daemons are unchanged. HTML `/board` stays until native parity.
+Control/host daemons are unchanged. HTML `/board` stays until native parity. After pulling IR feed changes, rebuild the surface container so `/api/ir` is present (`docker compose up --build`).
 
 ## Toolchain (Windows)
 
@@ -34,4 +35,4 @@ With daemons up (`docker compose up`), the top bar polls host status every 2s.
 
 ## Layout (R0)
 
-Custom title bar (`decorations = false`): flame mark from `assets/petard-logo-flame.svg` (transparent, tight crop) as window icon + header logo, drag-to-move, min/max/close. Left nav (IR / Memory / Facts stubs; **Agents** = host chat), Debugger Console mockup log lines (WS + HTTP seed, filtered tags; log pane flush to card edges so header/timestamps share one 12px inset), human-review stub, footer transport strip. Icons use `egui_material_icons` (plus drawn status dots) so mockup chrome never shows tofu. See Project store plan `docs/rust-ui-migration-plan.md` / `docs/agents-tab-chat-plan.md`.
+Custom title bar (`decorations = false`): flame mark from `assets/petard-logo-flame.svg` (transparent, tight crop) as window icon + header logo, drag-to-move, min/max/close. Left nav (**IR Graph** = live semantic graph from `/api/ir`; Memory / Facts stubs; **Agents** = host chat), Debugger Console mockup log lines (WS + HTTP seed), human-review stub (shows IR selection details), footer transport strip. Icons use `egui_material_icons` (plus drawn status dots) so mockup chrome never shows tofu. See Project store plan `docs/rust-ui-migration-plan.md` / `docs/ir-graph-plan.md`.

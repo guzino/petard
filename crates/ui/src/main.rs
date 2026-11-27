@@ -1,17 +1,19 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Petard IDE native shell (R0): mockup chrome + host status ping + WS log console + Agents chat.
+//! Petard IDE native shell: mockup chrome + host status + WS console + Agents chat + IR graph.
 
 mod brand;
 mod bus;
 mod chat;
 mod icons;
+mod ir_graph;
 mod theme;
 
 use bus::{BusState, LogTone};
 use chat::ChatState;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, TextureHandle, Ui, Vec2};
+use ir_graph::{IrFeedState, IrViewState};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -63,6 +65,8 @@ struct PetardApp {
     status: Arc<Mutex<StatusSnapshot>>,
     bus: Arc<Mutex<BusState>>,
     chat: Arc<Mutex<ChatState>>,
+    ir_feed: Arc<Mutex<IrFeedState>>,
+    ir_view: IrViewState,
     chat_draft: String,
     last_poll: Option<Instant>,
 }
@@ -76,9 +80,11 @@ impl PetardApp {
         let status = Arc::new(Mutex::new(StatusSnapshot::default()));
         let bus = Arc::new(Mutex::new(BusState::default()));
         let chat = Arc::new(Mutex::new(ChatState::default()));
+        let ir_feed = Arc::new(Mutex::new(IrFeedState::default()));
         let host_up = Arc::new(Mutex::new(false));
         spawn_status_poller(Arc::clone(&status), Arc::clone(&chat), Arc::clone(&host_up));
         bus::spawn_bus_poller(Arc::clone(&bus), host_up);
+        ir_graph::spawn_ir_poller(Arc::clone(&ir_feed));
         Self {
             tokens,
             logo,
@@ -86,6 +92,8 @@ impl PetardApp {
             status,
             bus,
             chat,
+            ir_feed,
+            ir_view: IrViewState::default(),
             chat_draft: String::new(),
             last_poll: None,
         }
@@ -101,6 +109,10 @@ impl PetardApp {
 
     fn chat_snapshot(&self) -> ChatState {
         self.chat.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn ir_snapshot(&self) -> IrFeedState {
+        self.ir_feed.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
@@ -119,6 +131,7 @@ impl eframe::App for PetardApp {
         let snap = self.snapshot();
         let bus = self.bus_snapshot();
         let chat = self.chat_snapshot();
+        let ir_feed = self.ir_snapshot();
         let t = &self.tokens;
 
         egui::TopBottomPanel::top("top_bar")
@@ -153,7 +166,7 @@ impl eframe::App for PetardApp {
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
-                draw_review_stub(ui, t);
+                draw_review_stub(ui, t, &self.ir_view);
             });
 
         egui::CentralPanel::default()
@@ -172,16 +185,22 @@ impl eframe::App for PetardApp {
                     .show(ui, |ui| {
                         ui.set_min_height(graph_h);
                         ui.set_max_height(graph_h);
-                        if self.nav == NavId::Agents {
-                            draw_agents_chat(
+                        match self.nav {
+                            NavId::Agents => draw_agents_chat(
                                 ui,
                                 t,
                                 &chat,
                                 &mut self.chat_draft,
                                 Arc::clone(&self.chat),
-                            );
-                        } else {
-                            draw_ir_stub(ui, t, self.nav);
+                            ),
+                            NavId::IrGraph => ir_graph::draw_ir_panel(
+                                ui,
+                                t,
+                                "SEMANTIC IR GRAPH",
+                                &ir_feed,
+                                &mut self.ir_view,
+                            ),
+                            other => draw_nav_stub(ui, t, other),
                         }
                     });
 
@@ -446,25 +465,19 @@ fn draw_nav(ui: &mut Ui, t: &Tokens, nav: &mut NavId) {
     });
 }
 
-fn draw_ir_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(match nav {
-                NavId::IrGraph => "SEMANTIC IR GRAPH",
-                NavId::Memory => "MEMORY (stub)",
-                NavId::Facts => "FACTS (stub)",
-                NavId::Agents => "AGENT CHAT",
-            })
+fn draw_nav_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
+    let title = match nav {
+        NavId::Memory => "MEMORY (stub)",
+        NavId::Facts => "FACTS (stub)",
+        NavId::IrGraph => "SEMANTIC IR GRAPH",
+        NavId::Agents => "AGENT CHAT",
+    };
+    ui.label(
+        RichText::new(title)
             .strong()
             .color(t.ink)
             .size(13.0),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new("Data Flow").color(t.purple).size(11.0));
-            ui.label(RichText::new("·").color(t.muted));
-            ui.label(RichText::new("Memory Flow").color(t.cyan).size(11.0));
-        });
-    });
+    );
     ui.add_space(8.0);
     Frame::NONE
         .fill(t.bg_elevated)
@@ -474,20 +487,12 @@ fn draw_ir_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
             ui.set_min_height(ui.available_height() - 28.0);
             ui.centered_and_justified(|ui| {
                 ui.label(
-                    RichText::new(
-                        "R0 stub — IR node graph lands in R3\n\
-                         Source: /companion + /review/ir.json",
-                    )
-                    .color(t.muted)
-                    .size(14.0),
+                    RichText::new("Pane lands in a later release (R4).")
+                        .color(t.muted)
+                        .size(14.0),
                 );
             });
         });
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        icons::status_dot(ui, t.ok);
-        ui.label(RichText::new("Graph idle (no live IR wired yet)").color(t.muted).size(11.0));
-    });
 }
 
 fn draw_agents_chat(
@@ -901,7 +906,7 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
         });
 }
 
-fn draw_review_stub(ui: &mut Ui, t: &Tokens) {
+fn draw_review_stub(ui: &mut Ui, t: &Tokens, ir_view: &IrViewState) {
     ui.label(
         RichText::new("HUMAN REVIEW")
             .strong()
@@ -915,7 +920,7 @@ fn draw_review_stub(ui: &mut Ui, t: &Tokens) {
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
-            ui.set_min_height(220.0);
+            ui.set_min_height(160.0);
             ui.label(
                 RichText::new("-  // awaiting projection\n+  // R2 loads DIFF.*.patch\n+  // Approve/Reject API TBD")
                     .monospace()
@@ -924,6 +929,40 @@ fn draw_review_stub(ui: &mut Ui, t: &Tokens) {
             );
         });
     ui.add_space(10.0);
+    if let Some(sel) = ir_view.selected_detail() {
+        Frame::NONE
+            .fill(t.bg_elevated)
+            .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.5)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("IR selection (read-only)")
+                        .color(t.purple)
+                        .size(11.0),
+                );
+                ui.label(
+                    RichText::new(format!("{} · {}", sel.kind, sel.class))
+                        .color(t.ink)
+                        .size(12.0),
+                );
+                ui.label(RichText::new(&sel.label).color(t.ink).size(12.0));
+                ui.label(
+                    RichText::new(&sel.id)
+                        .monospace()
+                        .color(t.muted)
+                        .size(11.0),
+                );
+                if !sel.props_peek.is_empty() {
+                    ui.label(
+                        RichText::new(&sel.props_peek)
+                            .color(t.muted)
+                            .size(10.0),
+                    );
+                }
+            });
+        ui.add_space(8.0);
+    }
     Frame::NONE
         .fill(t.bg_elevated)
         .corner_radius(CornerRadius::same(6))
@@ -931,7 +970,7 @@ fn draw_review_stub(ui: &mut Ui, t: &Tokens) {
         .show(ui, |ui| {
             ui.label(
                 RichText::new(
-                    "Agent will propose a projection from IR semantics. Approve/Reject wires in R2.",
+                    "Select an IR node for details. Projection Approve/Reject wires in R2.",
                 )
                 .color(t.muted)
                 .size(12.0),
