@@ -174,6 +174,11 @@ impl eframe::App for PetardApp {
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(t.bg_deep).inner_margin(egui::Margin::same(12)))
             .show(ctx, |ui| {
+                // Clamp page content to the panel so it cannot paint under the footer.
+                let pane_h = ui.available_height();
+                ui.set_min_height(pane_h);
+                ui.set_max_height(pane_h);
+                ui.set_clip_rect(ui.max_rect());
                 // Pages sit flush on --bg-deep (no nested panel card).
                 match self.nav {
                     NavId::Agents => draw_agents_chat(
@@ -582,11 +587,11 @@ fn draw_agents_chat(
             });
     }
 
-    // Message log + composer share remaining height
-    ui.add_space(10.0);
-    let composer_h = 88.0;
-    let gap = 10.0;
-    let log_h = (ui.available_height() - composer_h - gap).max(80.0);
+    // Message log + composer share remaining height (composer budget includes frame margins).
+    ui.add_space(8.0);
+    let gap = 8.0_f32;
+    let composer_budget = 96.0_f32;
+    let log_h = (ui.available_height() - composer_budget - gap).max(60.0);
 
     // Message log flush on page bg - bubbles remain the interactive containers.
     ui.allocate_ui_with_layout(
@@ -595,6 +600,7 @@ fn draw_agents_chat(
         |ui| {
             ui.set_min_height(log_h);
             ui.set_max_height(log_h);
+            ui.set_clip_rect(ui.max_rect());
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
@@ -650,60 +656,70 @@ fn draw_agents_chat(
         });
     }
 
-    Frame::NONE
-        .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.35)))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_min_height(composer_h - 4.0);
-            ui.set_max_height(composer_h - 4.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                let send_w = 88.0;
-                let edit_w = (ui.available_width() - send_w - 12.0).max(120.0);
-                let edit_h = composer_h - 28.0;
-                ui.vertical(|ui| {
-                    let edit = egui::TextEdit::multiline(draft)
-                        .id(draft_id)
-                        .desired_width(edit_w)
-                        .desired_rows(3)
-                        .hint_text("Message the host agent...")
-                        .font(egui::TextStyle::Body)
-                        .frame(false);
-                    ui.add_enabled_ui(can_send, |ui| {
-                        ui.set_min_height(edit_h - 16.0);
-                        ui.add(edit);
-                    });
-                    ui.label(
-                        RichText::new("Enter to send / Shift+Enter for newline")
-                            .color(t.muted)
-                            .size(10.0),
-                    );
-                });
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), composer_budget),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_min_height(composer_budget);
+            ui.set_max_height(composer_budget);
+            Frame::NONE
+                .fill(t.bg_elevated)
+                .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.35)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    let inner_h = ui.available_height();
+                    ui.set_min_height(inner_h);
+                    ui.set_max_height(inner_h);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let send_w = 88.0;
+                        let edit_w = (ui.available_width() - send_w - 12.0).max(120.0);
+                        let edit_h = (inner_h - 18.0).max(28.0);
+                        ui.vertical(|ui| {
+                            let edit = egui::TextEdit::multiline(draft)
+                                .id(draft_id)
+                                .desired_width(edit_w)
+                                .desired_rows(2)
+                                .hint_text("Message the host agent...")
+                                .font(egui::TextStyle::Body)
+                                .frame(false);
+                            ui.add_enabled_ui(can_send, |ui| {
+                                ui.set_min_height(edit_h);
+                                ui.set_max_height(edit_h);
+                                ui.add(edit);
+                            });
+                            ui.label(
+                                RichText::new("Enter to send / Shift+Enter for newline")
+                                    .color(t.muted)
+                                    .size(10.0),
+                            );
+                        });
 
-                ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                    ui.add_space((edit_h - 36.0).max(0.0) * 0.35);
-                    let send = egui::Button::new(
-                        RichText::new("Send").size(13.0).color(Color32::WHITE),
-                    )
-                    .fill(t.purple_deep)
-                    .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(send_w, 36.0));
-                    let send_clicked = ui
-                        .add_enabled(can_send && !draft.trim().is_empty(), send)
-                        .clicked();
-                    if (send_clicked || send_on_enter) && can_send {
-                        let text = draft.trim().to_string();
-                        if !text.is_empty() {
-                            draft.clear();
-                            chat::send_message(Arc::clone(&chat_slot), text);
-                        }
-                    }
+                        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                            ui.add_space((edit_h - 36.0).max(0.0) * 0.35);
+                            let send = egui::Button::new(
+                                RichText::new("Send").size(13.0).color(Color32::WHITE),
+                            )
+                            .fill(t.purple_deep)
+                            .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(send_w, 36.0));
+                            let send_clicked = ui
+                                .add_enabled(can_send && !draft.trim().is_empty(), send)
+                                .clicked();
+                            if (send_clicked || send_on_enter) && can_send {
+                                let text = draft.trim().to_string();
+                                if !text.is_empty() {
+                                    draft.clear();
+                                    chat::send_message(Arc::clone(&chat_slot), text);
+                                }
+                            }
+                        });
+                    });
                 });
-            });
-        });
+        },
+    );
 }
 
 fn chat_empty_hint(ui: &mut Ui, t: &Tokens, text: &str) {
@@ -803,14 +819,15 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
     });
     ui.add_space(6.0);
 
-    // Log flush on page bg - no nested panel card.
-    let log_h = ui.available_height().max(80.0);
+    // Log flush on page bg - height is exact remaining so it cannot underlap footer.
+    let log_h = ui.available_height().max(1.0);
     ui.allocate_ui_with_layout(
         Vec2::new(ui.available_width(), log_h),
         Layout::top_down(Align::Min),
         |ui| {
             ui.set_min_height(log_h);
             ui.set_max_height(log_h);
+            ui.set_clip_rect(ui.max_rect());
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
@@ -861,7 +878,8 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
                         });
                     }
                 });
-        });
+        },
+    );
 }
 
 fn draw_review_stub(ui: &mut Ui, t: &Tokens, ir_view: &IrViewState) {
