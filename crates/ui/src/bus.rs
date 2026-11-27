@@ -8,6 +8,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::stream::MaybeTlsStream;
@@ -101,15 +102,19 @@ struct WireEvent {
     stop_reason: Option<Value>,
 }
 
-pub fn spawn_bus_poller(slot: Arc<Mutex<BusState>>, host_up: Arc<Mutex<bool>>) {
+pub fn spawn_bus_poller(
+    slot: Arc<Mutex<BusState>>,
+    host_up: Arc<Mutex<bool>>,
+    review_dirty: Arc<AtomicBool>,
+) {
     std::thread::Builder::new()
         .name("petard-ws-bus".into())
         .spawn(move || {
             let mut seen: HashSet<String> = HashSet::new();
-            reconcile_http(&slot, &mut seen);
+            reconcile_http(&slot, &mut seen, &review_dirty);
             loop {
                 let up = host_up.lock().map(|g| *g).unwrap_or(false);
-                match run_session(&slot, &mut seen) {
+                match run_session(&slot, &mut seen, &review_dirty) {
                     Ok(()) => {
                         set_disconnected(
                             &slot,
@@ -127,7 +132,7 @@ pub fn spawn_bus_poller(slot: Arc<Mutex<BusState>>, host_up: Arc<Mutex<bool>>) {
                                 Some("Offline - start surface (:7410) for live console".into())
                             },
                         );
-                        reconcile_http(&slot, &mut seen);
+                        reconcile_http(&slot, &mut seen, &review_dirty);
                     }
                 }
                 std::thread::sleep(Duration::from_millis(900));
@@ -160,7 +165,11 @@ fn set_disconnected(slot: &Arc<Mutex<BusState>>, err: Option<String>, stub: Opti
     }
 }
 
-fn run_session(slot: &Arc<Mutex<BusState>>, seen: &mut HashSet<String>) -> Result<(), String> {
+fn run_session(
+    slot: &Arc<Mutex<BusState>>,
+    seen: &mut HashSet<String>,
+    review_dirty: &Arc<AtomicBool>,
+) -> Result<(), String> {
     let (mut ws, _) = connect(WS_URL).map_err(|e| format!("connect: {e}"))?;
     if let Ok(mut g) = slot.lock() {
         g.connected = true;
@@ -189,9 +198,9 @@ fn run_session(slot: &Arc<Mutex<BusState>>, seen: &mut HashSet<String>) -> Resul
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
                 idle_ticks += 1;
-                if idle_ticks == 1 || idle_ticks % 4 == 0 {
+                if idle_ticks == 1 || idle_ticks.is_multiple_of(4) {
                     if let Some(v) = fetch_recent_json() {
-                        ingest_value(&v, slot, seen, true);
+                        ingest_value(&v, slot, seen, true, review_dirty);
                     }
                 }
                 if ws
@@ -209,7 +218,7 @@ fn run_session(slot: &Arc<Mutex<BusState>>, seen: &mut HashSet<String>) -> Resul
             Message::Text(text) => {
                 if let Ok(v) = serde_json::from_str::<Value>(&text) {
                     let is_snap = v.get("type").and_then(|t| t.as_str()) == Some("snapshot");
-                    ingest_value(&v, slot, seen, is_snap);
+                    ingest_value(&v, slot, seen, is_snap, review_dirty);
                 }
                 idle_ticks = 0;
             }
@@ -222,11 +231,15 @@ fn run_session(slot: &Arc<Mutex<BusState>>, seen: &mut HashSet<String>) -> Resul
     }
 }
 
-fn reconcile_http(slot: &Arc<Mutex<BusState>>, seen: &mut HashSet<String>) {
+fn reconcile_http(
+    slot: &Arc<Mutex<BusState>>,
+    seen: &mut HashSet<String>,
+    review_dirty: &Arc<AtomicBool>,
+) {
     let Some(v) = fetch_recent_json() else {
         return;
     };
-    ingest_value(&v, slot, seen, true);
+    ingest_value(&v, slot, seen, true, review_dirty);
 }
 
 fn fetch_recent_json() -> Option<Value> {
@@ -237,13 +250,24 @@ fn fetch_recent_json() -> Option<Value> {
     resp.into_json::<Value>().ok()
 }
 
+fn is_review_ws_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "projection_updated" | "review_decided" | "constraint_changed"
+    )
+}
+
 fn ingest_value(
     v: &Value,
     slot: &Arc<Mutex<BusState>>,
     seen: &mut HashSet<String>,
     from_snapshot: bool,
+    review_dirty: &Arc<AtomicBool>,
 ) {
     let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if is_review_ws_event(kind) {
+        review_dirty.store(true, Ordering::Release);
+    }
     match kind {
         "snapshot" => {
             if let Ok(mut g) = slot.lock() {
@@ -255,6 +279,11 @@ fn ingest_value(
             }
             if let Some(events) = v.get("events").and_then(|e| e.as_array()) {
                 for ev in events {
+                    if let Some(ev_kind) = ev.get("type").and_then(|t| t.as_str()) {
+                        if is_review_ws_event(ev_kind) {
+                            review_dirty.store(true, Ordering::Release);
+                        }
+                    }
                     emit_event_line(ev, slot, seen);
                 }
             }
@@ -345,9 +374,9 @@ fn map_started(tool: &str, args: &str) -> (&'static str, String, LogTone) {
         }
         TagKind::Ir => {
             let msg = if short.is_empty() {
-                format!("{tool}")
+                tool.to_string()
             } else {
-                format!("{short}")
+                short
             };
             ("[IR]", msg, LogTone::Ink)
         }
@@ -509,4 +538,29 @@ fn unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_ws_events_set_review_dirty_flag() {
+        let slot = Arc::new(Mutex::new(BusState::default()));
+        let mut seen = HashSet::new();
+        for ev_type in ["projection_updated", "review_decided", "constraint_changed"] {
+            let dirty = Arc::new(AtomicBool::new(false));
+            let val = serde_json::json!({ "type": ev_type, "revision": 3 });
+            ingest_value(&val, &slot, &mut seen, false, &dirty);
+            assert!(
+                dirty.load(Ordering::Acquire),
+                "expected {ev_type} to mark review_dirty"
+            );
+        }
+
+        let dirty = Arc::new(AtomicBool::new(false));
+        let other = serde_json::json!({ "type": "press_timeline" });
+        ingest_value(&other, &slot, &mut seen, false, &dirty);
+        assert!(!dirty.load(Ordering::Acquire));
+    }
 }
