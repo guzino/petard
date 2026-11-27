@@ -82,6 +82,8 @@ impl Decision {
 /// Body of host `POST /review/feedback`, as forwarded by control after a human decision.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ReviewFeedback {
+    #[serde(default)]
+    pub project_id: Option<String>,
     decision: String,
     pub revision: u32,
     #[serde(default)]
@@ -102,6 +104,13 @@ impl ReviewFeedback {
             other => bail!("decision must be approve or reject, got {other:?}"),
         };
         Ok((fb, decision))
+    }
+
+    pub fn project_id(&self) -> Option<&str> {
+        self.project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     pub fn note(&self) -> Option<&str> {

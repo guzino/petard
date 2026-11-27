@@ -7,7 +7,7 @@ Native desktop shell for Petard (egui/eframe). Talks to existing loopback APIs:
 - Agents nav: host chat pane (messages + input) over those APIs
 - IR Graph nav: paints live `GET /api/ir` (falls back to `/review/ir.json` if the feed route is missing)
 
-Control/host daemons are unchanged. HTML `/board` stays until native parity. After pulling IR feed changes, rebuild the surface container so `/api/ir` is present (`docker compose up --build`).
+Control/host daemons serve the native surface directly. After pulling surface API changes, rebuild the surface container so the latest routes are present (`docker compose up --build`).
 
 ## Toolchain (Windows)
 

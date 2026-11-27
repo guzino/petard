@@ -104,10 +104,12 @@ pub enum ConstraintSource {
     Agent,
 }
 
-/// Projection stamp for `record_test`; control fills `rev` and `tree_hash`, callers only `source`.
+/// Projection stamp for `record_test`; control fills `project_id`, `rev`, and `tree_hash`,
+/// callers only `source`.
 #[derive(Debug, Clone, Default)]
 pub struct TestStamp {
     pub source: Option<String>,
+    pub project_id: Option<String>,
     pub rev: u32,
     pub tree_hash: Option<String>,
 }
@@ -659,7 +661,10 @@ impl IrGraph {
         self.record_change(IrChangeOp::Meta, "tag_jit_regions", Some("memory_region"));
     }
 
-    /// Test evidence stamped with the projection revision and working tree hash at record time.
+    /// Test evidence stamped with the project, projection revision, and working tree hash at
+    /// record time. Node IDs include `(project_id, key, rev, tree_hash)` when stamped so
+    /// re-recording the same key on a later revision or edited tree preserves prior evidence
+    /// instead of overwriting it.
     pub fn record_test(
         &mut self,
         key: &str,
@@ -674,6 +679,7 @@ impl IrGraph {
             return Err("test key required".into());
         }
         let mut props = BTreeMap::new();
+        props.insert("key".into(), json!(key));
         props.insert("name".into(), json!(name));
         props.insert("result".into(), json!(result));
         if let Some(d) = detail.map(str::trim).filter(|s| !s.is_empty()) {
@@ -687,14 +693,45 @@ impl IrGraph {
         {
             props.insert("source".into(), json!(s));
         }
+        let project_id = stamp
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(p) = project_id {
+            props.insert("project_id".into(), json!(p));
+        }
         props.insert("rev".into(), json!(stamp.rev));
-        if let Some(h) = &stamp.tree_hash {
+        let tree_hash = stamp
+            .tree_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(h) = tree_hash {
             props.insert("tree_hash".into(), json!(h));
         }
+        let mut node_key = String::new();
+        if let Some(p) = project_id {
+            node_key.push_str(p);
+            node_key.push(':');
+        }
+        node_key.push_str(key);
+        if stamp.rev > 0 || tree_hash.is_some() {
+            node_key.push_str(&format!("@r{}", stamp.rev));
+            if let Some(h) = tree_hash {
+                node_key.push(':');
+                node_key.push_str(h);
+            }
+        }
+        let label = if stamp.rev > 0 {
+            format!("test:{key}@r{}", stamp.rev)
+        } else {
+            format!("test:{key}")
+        };
         let node_id = self.upsert_node(
             NodeKind::Test,
-            key,
-            format!("test:{key}"),
+            &node_key,
+            label,
             props,
             Provenance::agent("record_test"),
         );
@@ -772,6 +809,7 @@ impl IrGraph {
     /// is a node id to constrain; defaults to active process when live. `source`
     /// records whether a human (HTTP) or the agent (MCP) authored it; re-applying
     /// a retired key reactivates it.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_constraint(
         &mut self,
         key: &str,
@@ -780,6 +818,7 @@ impl IrGraph {
         target: Option<&str>,
         expression: Option<&str>,
         source: ConstraintSource,
+        project_id: Option<&str>,
     ) -> Result<(NodeId, Option<String>), String> {
         let key = key.trim();
         let text = text.trim();
@@ -804,10 +843,15 @@ impl IrGraph {
             _ => self.active_process_id.clone(),
         };
 
+        let project_id = project_id.map(str::trim).filter(|s| !s.is_empty());
         let mut props = BTreeMap::new();
+        props.insert("key".into(), json!(key));
         props.insert("text".into(), json!(text));
         props.insert("kind".into(), json!(kind));
         props.insert("active".into(), json!(true));
+        if let Some(p) = project_id {
+            props.insert("project_id".into(), json!(p));
+        }
         if let Some(expr) = expression.map(str::trim).filter(|s| !s.is_empty()) {
             props.insert("expression".into(), json!(expr));
         }
@@ -819,8 +863,17 @@ impl IrGraph {
             ConstraintSource::Human => Provenance::human("apply_constraint"),
             ConstraintSource::Agent => Provenance::agent("apply_constraint"),
         };
-        let node_id =
-            self.upsert_node(node_kind, key, format!("{kind}:{key}"), props, provenance());
+        let node_key = match project_id {
+            Some(p) => format!("{p}:{key}"),
+            None => key.to_string(),
+        };
+        let node_id = self.upsert_node(
+            node_kind,
+            &node_key,
+            format!("{kind}:{key}"),
+            props,
+            provenance(),
+        );
 
         let edge_id = target_id.map(|t| {
             self.upsert_edge(
@@ -1583,6 +1636,7 @@ mod tests {
                 None,
                 None,
                 ConstraintSource::Human,
+                None,
             )
             .unwrap();
         let (agent, _) = g
@@ -1593,6 +1647,7 @@ mod tests {
                 None,
                 None,
                 ConstraintSource::Agent,
+                None,
             )
             .unwrap();
         assert_eq!(g.nodes[&human].provenance.author, "human");
@@ -1622,6 +1677,7 @@ mod tests {
             None,
             None,
             ConstraintSource::Human,
+            None,
         )
         .unwrap();
         assert_eq!(g.nodes[&human].props["active"], true);
@@ -1632,6 +1688,7 @@ mod tests {
         let mut g = IrGraph::default();
         let stamp = TestStamp {
             source: Some("make test".into()),
+            project_id: Some("proj-a".into()),
             rev: 3,
             tree_hash: Some("abc123".into()),
         };
@@ -1642,6 +1699,8 @@ mod tests {
         assert_eq!(props["rev"], 3);
         assert_eq!(props["tree_hash"], "abc123");
         assert_eq!(props["source"], "make test");
+        assert_eq!(props["project_id"], "proj-a");
+        assert_eq!(props["key"], "golden");
 
         let (id, _) = g
             .record_test("bare", "bare", "fail", None, None, &TestStamp::default())
@@ -1650,5 +1709,84 @@ mod tests {
         assert_eq!(props["rev"], 0);
         assert!(!props.contains_key("tree_hash"));
         assert!(!props.contains_key("source"));
+        assert!(!props.contains_key("project_id"));
+    }
+
+    #[test]
+    fn record_test_same_key_across_revs_and_projects_keeps_all_records() {
+        let mut g = IrGraph::default();
+        let s1 = TestStamp {
+            source: Some("golden".into()),
+            project_id: Some("proj-a".into()),
+            rev: 1,
+            tree_hash: Some("hash1".into()),
+        };
+        let s2 = TestStamp {
+            source: Some("golden".into()),
+            project_id: Some("proj-a".into()),
+            rev: 2,
+            tree_hash: Some("hash2".into()),
+        };
+        let s_other = TestStamp {
+            source: Some("golden".into()),
+            project_id: Some("proj-b".into()),
+            rev: 1,
+            tree_hash: Some("hash1".into()),
+        };
+
+        let (id1, _) = g
+            .record_test("golden", "golden sum", "pass", None, None, &s1)
+            .unwrap();
+        let (id2, _) = g
+            .record_test("golden", "golden sum", "pass", None, None, &s2)
+            .unwrap();
+        let (id_other, _) = g
+            .record_test("golden", "golden sum", "pass", None, None, &s_other)
+            .unwrap();
+        // Re-running on exact same (project, key, rev, tree_hash) updates in place.
+        let (id2_again, _) = g
+            .record_test("golden", "golden sum", "fail", None, Some("oops"), &s2)
+            .unwrap();
+
+        assert_ne!(id1, id2);
+        assert_ne!(id1, id_other);
+        assert_eq!(id2, id2_again);
+        assert_eq!(g.nodes[&id1].props["rev"], 1);
+        assert_eq!(g.nodes[&id1].props["result"], "pass");
+        assert_eq!(g.nodes[&id2].props["rev"], 2);
+        assert_eq!(g.nodes[&id2].props["result"], "fail");
+        assert_eq!(g.nodes[&id_other].props["project_id"], "proj-b");
+    }
+
+    #[test]
+    fn apply_constraint_same_key_in_different_projects_does_not_collide() {
+        let mut g = IrGraph::default();
+        let (a, _) = g
+            .apply_constraint(
+                "guard",
+                "contract",
+                "Guard NULL in A",
+                None,
+                None,
+                ConstraintSource::Human,
+                Some("proj-a"),
+            )
+            .unwrap();
+        let (b, _) = g
+            .apply_constraint(
+                "guard",
+                "contract",
+                "Guard NULL in B",
+                None,
+                None,
+                ConstraintSource::Human,
+                Some("proj-b"),
+            )
+            .unwrap();
+        assert_ne!(a, b);
+        assert_eq!(g.nodes[&a].props["project_id"], "proj-a");
+        assert_eq!(g.nodes[&b].props["project_id"], "proj-b");
+        assert_eq!(g.nodes[&a].props["text"], "Guard NULL in A");
+        assert_eq!(g.nodes[&b].props["text"], "Guard NULL in B");
     }
 }

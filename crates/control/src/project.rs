@@ -79,8 +79,16 @@ mod tests {
         let patch = fs::read_to_string(review.join("DIFF.ir.patch")).unwrap();
         assert_eq!(patch, "# no IR differences\n");
 
-        ir.apply_constraint("guard", "contract", "check n", None, None, ConstraintSource::Agent)
-            .unwrap();
+        ir.apply_constraint(
+            "guard",
+            "contract",
+            "check n",
+            None,
+            None,
+            ConstraintSource::Agent,
+            None,
+        )
+        .unwrap();
         let third = projector.project(&ir).unwrap();
         assert_eq!(third["constraints"], 1);
         let patch = fs::read_to_string(review.join("DIFF.ir.patch")).unwrap();
