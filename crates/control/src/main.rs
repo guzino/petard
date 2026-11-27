@@ -123,6 +123,7 @@ async fn main() -> Result<()> {
             surface_review,
             surface_state,
             host_routes,
+            &backend,
         )
         .await
         {
