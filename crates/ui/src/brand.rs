@@ -8,7 +8,7 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use resvg::tiny_skia;
 use resvg::usvg::{self, Tree};
 
-const LOGO_SVG: &[u8] = include_bytes!("../assets/petard-logo-flame.svg");
+const LOGO_SVG: &[u8] = include_bytes!("../assets/petard-logo.svg");
 
 /// Logical height (points) of the flame mark in the custom titlebar.
 pub const TITLEBAR_LOGO_HEIGHT_PT: f32 = 28.0;
@@ -23,7 +23,7 @@ pub const RUNTIME_WINDOW_ICON_PX: u32 = 48;
 pub const ICO_SIZES: &[u32] = &[16, 20, 24, 32, 40, 48, 64, 128, 256];
 
 fn tree() -> Tree {
-    Tree::from_data(LOGO_SVG, &usvg::Options::default()).expect("petard-logo-flame.svg must parse")
+    Tree::from_data(LOGO_SVG, &usvg::Options::default()).expect("petard-logo.svg must parse")
 }
 
 /// Premultiplied RGBA -> straight (unmultiplied) RGBA.
@@ -186,7 +186,7 @@ fn load_logo_for_ppp(ctx: &egui::Context, ppp_q: u32) -> TextureHandle {
     let (premul, width, height) = render_height_premul(target_h);
     let image = ColorImage::from_rgba_premultiplied([width as usize, height as usize], &premul);
     ctx.load_texture(
-        format!("petard-logo-flame-{target_h}px"),
+        format!("petard-logo-{target_h}px"),
         image,
         TextureOptions::LINEAR,
     )
@@ -303,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "run explicitly to regenerate assets/petard.ico from assets/petard-logo-flame.svg"]
+    #[ignore = "run explicitly to regenerate assets/petard.ico from assets/petard-logo.svg"]
     fn regenerate_ico_asset() {
         let bytes = encode_multi_size_ico(ICO_SIZES);
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -327,5 +327,35 @@ mod tests {
             found_sizes.push(w);
         }
         assert_eq!(found_sizes, ICO_SIZES);
+    }
+
+    /// Fails when `assets/petard-logo.svg` changes without re-running `regenerate_ico_asset`.
+    /// Pixels are compared with a small tolerance so float differences between platforms pass.
+    #[test]
+    fn bundled_ico_matches_logo_svg_render() {
+        let ico = include_bytes!("../assets/petard.ico");
+        for i in 0..ICO_SIZES.len() {
+            let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
+            let size = if entry[0] == 0 { 256 } else { u32::from(entry[0]) };
+            let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+            let bgra = &ico[offset + 40..offset + 40 + (size * size * 4) as usize];
+            let fresh = render_square_rgba_unmultiplied(size);
+            let mut worst = 0u8;
+            for y in 0..size {
+                for x in 0..size {
+                    let src = (((size - 1 - y) * size + x) * 4) as usize;
+                    let dst = ((y * size + x) * 4) as usize;
+                    let alpha = fresh[dst + 3];
+                    worst = worst.max(alpha.abs_diff(bgra[src + 3]));
+                    if alpha > 64 {
+                        worst = worst
+                            .max(fresh[dst].abs_diff(bgra[src + 2]))
+                            .max(fresh[dst + 1].abs_diff(bgra[src + 1]))
+                            .max(fresh[dst + 2].abs_diff(bgra[src]));
+                    }
+                }
+            }
+            assert!(worst <= 4, "{size}px .ico entry is stale (max channel diff {worst})");
+        }
     }
 }
