@@ -31,7 +31,6 @@ pub enum Availability {
 #[derive(Debug, Clone, Default)]
 pub struct MapsState {
     pub hash: String,
-    pub epoch: u64,
     pub total: u64,
     pub regions: Vec<api::RegionDto>,
 }
@@ -48,7 +47,13 @@ pub struct RegsState {
 
 #[derive(Debug, Clone)]
 pub enum EvalOutcome {
-    Value { value: u64, kind: String, addr: Option<u64> },
+    Value {
+        expr: String,
+        value: u64,
+        kind: String,
+        addr: Option<u64>,
+        derefs: u32,
+    },
     Error(String),
 }
 
@@ -84,7 +89,11 @@ impl LiveShared {
     fn apply_ws(&mut self, ev: &MemoryWsEvent) {
         self.generation += 1;
         self.needs_targets = true;
-        if let Some(t) = self.targets.iter_mut().find(|t| t.target_id == ev.target_id) {
+        if let Some(t) = self
+            .targets
+            .iter_mut()
+            .find(|t| t.target_id == ev.target_id)
+        {
             match ev.kind.as_str() {
                 "memory_epoch" => {
                     t.epoch = ev.epoch;
@@ -151,7 +160,6 @@ impl LiveShared {
                     target.to_string(),
                     MapsState {
                         hash: dto.hash,
-                        epoch: dto.epoch,
                         total: dto.total,
                         regions: dto.regions,
                     },
@@ -165,6 +173,9 @@ impl LiveShared {
         self.regs_in_flight.remove(target);
         self.generation += 1;
         match res {
+            Ok(dto) if dto.target_id != target => {
+                self.last_error = Some(format!("regs reply for {}, asked {target}", dto.target_id));
+            }
             Ok(dto) => {
                 let prev = self
                     .regs
@@ -206,6 +217,7 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 pub enum Spawner {
     Thread,
     /// Runs jobs immediately on the caller (tests only).
+    #[cfg(test)]
     Inline,
 }
 
@@ -266,6 +278,7 @@ impl LiveFeed {
 
     fn spawn(&self, name: &str, job: Job) {
         match self.spawner {
+            #[cfg(test)]
             Spawner::Inline => job(),
             Spawner::Thread => {
                 let _ = std::thread::Builder::new()
@@ -304,7 +317,9 @@ impl LiveFeed {
             } else {
                 TARGETS_REFRESH
             };
-            let stale = s.targets_fetched_at.is_none_or(|t| t.elapsed() >= age_limit);
+            let stale = s
+                .targets_fetched_at
+                .is_none_or(|t| t.elapsed() >= age_limit);
             let want_targets = !s.targets_in_flight && (stale || s.needs_targets);
             if want_targets {
                 s.targets_in_flight = true;
@@ -366,7 +381,13 @@ impl LiveFeed {
         }
     }
 
-    fn parts(&self) -> (Arc<dyn MemoryApi>, Arc<Mutex<LiveShared>>, Option<egui::Context>) {
+    fn parts(
+        &self,
+    ) -> (
+        Arc<dyn MemoryApi>,
+        Arc<Mutex<LiveShared>>,
+        Option<egui::Context>,
+    ) {
         (
             Arc::clone(&self.api),
             Arc::clone(&self.shared),
@@ -410,11 +431,25 @@ impl LiveFeed {
                 let started = Instant::now();
                 let epoch = (!live).then_some(version.epoch);
                 let res: Result<(Version, Vec<api::ChunkDto>), ApiError> = if batch.len() == 1 {
-                    api::read(api.as_ref(), &version.target_id, batch[0].0, batch[0].1, epoch, live)
-                        .map(|r| (reply_version(&version, r.epoch, r.write_seq), vec![r.chunk]))
+                    api::read(
+                        api.as_ref(),
+                        &version.target_id,
+                        batch[0].0,
+                        batch[0].1,
+                        epoch,
+                        live,
+                    )
+                    .and_then(|r| {
+                        check_reply(&version, &r.target_id, &r.state, r.torn, live)?;
+                        Ok((reply_version(&version, r.epoch, r.write_seq), vec![r.chunk]))
+                    })
                 } else {
-                    api::read_batch(api.as_ref(), &version.target_id, &batch, epoch, live)
-                        .map(|r| (reply_version(&version, r.epoch, r.write_seq), r.results))
+                    api::read_batch(api.as_ref(), &version.target_id, &batch, epoch, live).and_then(
+                        |r| {
+                            check_reply(&version, &r.target_id, &r.state, r.torn, live)?;
+                            Ok((reply_version(&version, r.epoch, r.write_seq), r.results))
+                        },
+                    )
                 };
                 let mut s = lock(&shared);
                 match res {
@@ -454,10 +489,16 @@ impl LiveFeed {
             "eval",
             Box::new(move || {
                 let out = match api::eval(api.as_ref(), &target, &expr, epoch) {
+                    Ok(dto) if dto.target_id != target => EvalOutcome::Error(format!(
+                        "eval reply for {}, asked {target}",
+                        dto.target_id
+                    )),
                     Ok(dto) => EvalOutcome::Value {
+                        expr: dto.result.expr,
                         value: dto.result.value,
                         kind: dto.result.kind,
                         addr: dto.result.addr,
+                        derefs: dto.result.derefs.unwrap_or(0),
                     },
                     Err(ApiError::Conflict { reason, .. }) => {
                         EvalOutcome::Error(format!("target {reason}: pause to evaluate"))
@@ -482,9 +523,44 @@ impl LiveFeed {
         self.with(|s| s.evals.remove(&id))
     }
 
+    /// Drops cached pages of exactly `version` so they refetch (`R`, stopped targets only).
+    pub fn invalidate(&self, version: &Version, pages: &[u64], live: bool) -> usize {
+        self.with(|s| {
+            s.generation += 1;
+            s.cache.invalidate(version, pages, live)
+        })
+    }
+
+    pub fn all_loaded(&self, version: &Version, pages: &[u64], live: bool) -> bool {
+        self.with(|s| s.cache.all_loaded(version, pages, live))
+    }
+
     pub fn cells(&self, version: &Version, addr: u64, len: usize, live: bool) -> Vec<Cell> {
         self.with(|s| s.cache.cells(version, addr, len, live))
     }
+}
+
+/// A stopped read must come back stopped, untorn, and for the asked target.
+fn check_reply(
+    asked: &Version,
+    target_id: &str,
+    state: &str,
+    torn: bool,
+    live: bool,
+) -> Result<(), ApiError> {
+    if target_id != asked.target_id {
+        return Err(ApiError::Parse(format!(
+            "read reply for {target_id}, asked {}",
+            asked.target_id
+        )));
+    }
+    if !live && (torn || state == "running") {
+        return Err(ApiError::Conflict {
+            reason: "running".into(),
+            current_epoch: None,
+        });
+    }
+    Ok(())
 }
 
 fn reply_version(asked: &Version, epoch: u64, write_seq: u64) -> Version {
@@ -594,14 +670,25 @@ pub(crate) mod tests {
         let cells = feed.cells(&ver, 0x401196, 1, false);
         assert_eq!(cells[0].kind, cache::CellKind::Masked(0xcc));
         assert_eq!(feed.with(|s| (s.pending_fetches, s.inflight.len())), (0, 0));
-        assert_eq!(feed.ensure_pages(&ver, &[0x401000], false), 0, "cached page is not refetched");
+        assert_eq!(
+            feed.ensure_pages(&ver, &[0x401000], false),
+            0,
+            "cached page is not refetched"
+        );
 
-        api.reply("/api/memory/read_batch", 409, &fixture("read_epoch_mismatch_409.json"));
+        api.reply(
+            "/api/memory/read_batch",
+            409,
+            &fixture("read_epoch_mismatch_409.json"),
+        );
         assert_eq!(feed.ensure_pages(&ver, &[0x500000, 0x600000], false), 2);
         let calls = api.calls.lock().unwrap().clone();
         let batch_call = &calls.last().unwrap().0;
         assert!(batch_call.contains("\"epoch\":0") && batch_call.contains("0x500000"));
-        assert!(feed.with(|s| s.needs_targets), "409 schedules a roster refresh");
+        assert!(
+            feed.with(|s| s.needs_targets),
+            "409 schedules a roster refresh"
+        );
         assert_eq!(feed.with(|s| s.pending_fetches), 0);
     }
 
@@ -611,8 +698,9 @@ pub(crate) mod tests {
         api.reply("/api/memory/targets", 200, &fixture("targets.json"));
         let feed = inline_feed(Arc::clone(&api));
         feed.tick(None);
-        let ev = MemoryWsEvent::parse(&serde_json::from_str(&fixture("ws_memory_epoch.json")).unwrap())
-            .unwrap();
+        let ev =
+            MemoryWsEvent::parse(&serde_json::from_str(&fixture("ws_memory_epoch.json")).unwrap())
+                .unwrap();
         feed.apply_ws_event(&ev);
         let t = feed.with(|s| s.target("pid:40").cloned()).unwrap();
         assert_eq!((t.epoch, t.state.as_str()), (1, "stopped"));
@@ -621,8 +709,13 @@ pub(crate) mod tests {
         )
         .unwrap();
         feed.apply_ws_event(&ev);
-        assert_eq!(feed.with(|s| s.target("pid:40").unwrap().regions_hash.clone()), "bca49159d8bfc192");
-        assert!(push_ws_event(&serde_json::json!({"type":"memory_epoch","target_id":"pid:1","epoch":2})));
+        assert_eq!(
+            feed.with(|s| s.target("pid:40").unwrap().regions_hash.clone()),
+            "bca49159d8bfc192"
+        );
+        assert!(push_ws_event(
+            &serde_json::json!({"type":"memory_epoch","target_id":"pid:1","epoch":2})
+        ));
         assert!(!push_ws_event(&serde_json::json!({"type":"op_started"})));
     }
 
@@ -634,7 +727,13 @@ pub(crate) mod tests {
         let feed = inline_feed(Arc::clone(&api));
         let a = feed.request_eval("pid:40", "*(u32)($rip + 0x10)", Some(0));
         let b = feed.request_eval("pid:40", "$rip", None);
-        assert!(matches!(feed.take_eval(a), Some(EvalOutcome::Value { addr: Some(0x401166), .. })));
+        assert!(matches!(
+            feed.take_eval(a),
+            Some(EvalOutcome::Value {
+                addr: Some(0x401166),
+                ..
+            })
+        ));
         match feed.take_eval(b) {
             Some(EvalOutcome::Error(e)) => assert!(e.contains("running")),
             other => panic!("{other:?}"),
@@ -646,7 +745,11 @@ pub(crate) mod tests {
     fn worker_threads_do_the_http_never_the_caller() {
         let api = Arc::new(MockApi::default());
         api.reply("/api/memory/targets", 200, &fixture("targets.json"));
-        let feed = LiveFeed::new(Arc::clone(&api) as Arc<dyn MemoryApi>, Spawner::Thread, None);
+        let feed = LiveFeed::new(
+            Arc::clone(&api) as Arc<dyn MemoryApi>,
+            Spawner::Thread,
+            None,
+        );
         feed.tick(None);
         let t0 = Instant::now();
         while feed.with(|s| s.targets_in_flight) {
@@ -655,7 +758,9 @@ pub(crate) mod tests {
         }
         let calls = api.calls.lock().unwrap();
         assert!(!calls.is_empty());
-        assert!(calls.iter().all(|(_, tid)| *tid != std::thread::current().id()));
+        assert!(calls
+            .iter()
+            .all(|(_, tid)| *tid != std::thread::current().id()));
     }
 
     #[test]
@@ -663,8 +768,15 @@ pub(crate) mod tests {
         let dto: api::TargetsDto = serde_json::from_str(&fixture("targets.json")).unwrap();
         let ts = dto.targets;
         assert_eq!(resolve_target(&ts, Some("pid:57"), None).unwrap().pid, 57);
-        assert_eq!(resolve_target(&ts, Some("pid:9"), Some("40")).unwrap().pid, 40);
-        assert_eq!(resolve_target(&ts, None, Some("57")).unwrap().pid, 40, "gone pid skipped");
+        assert_eq!(
+            resolve_target(&ts, Some("pid:9"), Some("40")).unwrap().pid,
+            40
+        );
+        assert_eq!(
+            resolve_target(&ts, None, Some("57")).unwrap().pid,
+            40,
+            "gone pid skipped"
+        );
         assert!(resolve_target(&[], None, None).is_none());
     }
 }

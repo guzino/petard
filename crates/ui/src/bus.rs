@@ -348,6 +348,11 @@ fn ingest_value(
     if is_review_ws_event(kind) {
         review_dirty.store(true, Ordering::Release);
     }
+    if kind.starts_with("memory_") && crate::memory::live::push_ws_event(v) {
+        if let Some(ctx) = egui_ctx {
+            ctx.request_repaint();
+        }
+    }
     match kind {
         "agent_state" => {
             if let Some(run_val) = v.get("run") {

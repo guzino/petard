@@ -32,14 +32,6 @@ impl HoleReason {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Eperm => "eperm",
-            Self::Unmapped => "unmapped",
-            Self::Eio => "eio",
-        }
-    }
-
     pub fn explain(self) -> &'static str {
         match self {
             Self::Eperm => "mapping is not readable (eperm)",
@@ -169,10 +161,12 @@ impl PageCache {
         self.pages.len() * PAGE as usize
     }
 
+    #[cfg(test)]
     pub fn pages(&self) -> usize {
         self.pages.len()
     }
 
+    #[cfg(test)]
     pub fn contains(&self, key: &PageKey) -> bool {
         self.pages.contains_key(key)
     }
@@ -182,6 +176,9 @@ impl PageCache {
         let Ok(bytes) = chunk.bytes() else {
             return 0;
         };
+        if bytes.len() as u64 != chunk.len {
+            return 0;
+        }
         self.insert_bytes(
             version,
             live,
@@ -220,10 +217,16 @@ impl PageCache {
                 last_used: 0,
             };
             for h in holes {
-                let (s, e) = (h.addr.max(page), h.addr.saturating_add(h.len).min(page + PAGE));
+                let (s, e) = (
+                    h.addr.max(page),
+                    h.addr.saturating_add(h.len).min(page + PAGE),
+                );
                 if s < e {
-                    p.holes
-                        .push(((s - page) as u16, (e - s) as u16, HoleReason::parse(&h.reason)));
+                    p.holes.push((
+                        (s - page) as u16,
+                        (e - s) as u16,
+                        HoleReason::parse(&h.reason),
+                    ));
                 }
             }
             for &m in masked {
@@ -261,13 +264,31 @@ impl PageCache {
         else {
             return;
         };
-        self.pages.remove(&victim);
+        self.remove(&victim);
+    }
+
+    /// Drops these pages of exactly `version` so the next frame refetches them (`R`).
+    pub fn invalidate(&mut self, version: &Version, pages: &[u64], live: bool) -> usize {
+        pages
+            .iter()
+            .filter(|p| self.remove(&version.key(**p, live)))
+            .count()
+    }
+
+    fn remove(&mut self, victim: &PageKey) -> bool {
+        if self.pages.remove(victim).is_none() {
+            return false;
+        }
         let slot = (victim.target_id.clone(), victim.page, victim.live);
         if self.latest.get(&slot) == Some(&(victim.epoch, victim.write_seq)) {
             let next = self
                 .pages
                 .keys()
-                .filter(|k| k.target_id == victim.target_id && k.page == victim.page && k.live == victim.live)
+                .filter(|k| {
+                    k.target_id == victim.target_id
+                        && k.page == victim.page
+                        && k.live == victim.live
+                })
                 .map(|k| (k.epoch, k.write_seq))
                 .max();
             match next {
@@ -279,6 +300,7 @@ impl PageCache {
                 }
             }
         }
+        true
     }
 
     /// Drops every page of a target (e.g. a reset reused the pid).
@@ -287,13 +309,22 @@ impl PageCache {
         self.latest.retain(|k, _| k.0 != target_id);
     }
 
-    fn resolve(&mut self, version: &Version, page: u64, live: bool) -> Option<(PageKey, bool, bool)> {
+    fn resolve(
+        &mut self,
+        version: &Version,
+        page: u64,
+        live: bool,
+    ) -> Option<(PageKey, bool, bool)> {
         if live {
             let key = version.key(page, true);
             if self.pages.contains_key(&key) {
                 return Some((key, false, true));
             }
-            if let Some((e, w)) = self.latest.get(&(version.target_id.clone(), page, true)).copied() {
+            if let Some((e, w)) = self
+                .latest
+                .get(&(version.target_id.clone(), page, true))
+                .copied()
+            {
                 let key = PageKey {
                     epoch: e,
                     write_seq: w,
@@ -347,7 +378,13 @@ impl PageCache {
     }
 
     /// Bytes at `addr` when every one is readable (stale allowed), plus whether any was stale.
-    pub fn read_exact(&mut self, version: &Version, addr: u64, len: usize) -> Option<(Vec<u8>, bool)> {
+    #[cfg(test)]
+    pub fn read_exact(
+        &mut self,
+        version: &Version,
+        addr: u64,
+        len: usize,
+    ) -> Option<(Vec<u8>, bool)> {
         let cells = self.cells(version, addr, len, false);
         let stale = cells.iter().any(|c| c.stale);
         let bytes: Option<Vec<u8>> = cells.iter().map(Cell::value).collect();
@@ -454,7 +491,10 @@ mod tests {
         fill(&mut c, &ver, 0x4000, 9);
         assert_eq!(c.pages(), 3);
         assert_eq!(c.bytes(), 3 * PAGE as usize);
-        assert!(c.contains(&ver.key(0x1000, false)), "recently read page kept");
+        assert!(
+            c.contains(&ver.key(0x1000, false)),
+            "recently read page kept"
+        );
         assert!(!c.contains(&ver.key(0x2000, false)), "LRU page evicted");
         assert_eq!(c.cells(&ver, 0x2000, 1, false)[0], Cell::MISSING);
     }
@@ -477,13 +517,20 @@ mod tests {
         fill(&mut c, &v(1), 0x1000, 0xAA);
         let cell = c.cells(&v(2), 0x1004, 1, false)[0];
         assert_eq!((cell.kind, cell.stale), (CellKind::Byte(0xAA), true));
-        assert_eq!(c.missing(&v(2), &[0x1000], false, &HashSet::new()), vec![0x1000]);
+        assert_eq!(
+            c.missing(&v(2), &[0x1000], false, &HashSet::new()),
+            vec![0x1000]
+        );
         assert!(!c.all_loaded(&v(2), &[0x1000], false));
         fill(&mut c, &v(2), 0x1000, 0xBB);
         let cell = c.cells(&v(2), 0x1004, 1, false)[0];
         assert_eq!((cell.kind, cell.stale), (CellKind::Byte(0xBB), false));
         let cell = c.cells(&v(1), 0x1004, 1, false)[0];
-        assert_eq!(cell.kind, CellKind::Byte(0xAA), "exact old version still addressable");
+        assert_eq!(
+            cell.kind,
+            CellKind::Byte(0xAA),
+            "exact old version still addressable"
+        );
     }
 
     #[test]
@@ -497,25 +544,50 @@ mod tests {
         }];
         let mut bytes = vec![0x11u8; 3 * PAGE as usize];
         bytes[0x10] = 0x55;
-        assert_eq!(c.insert_bytes(&ver, false, 0x1000, &bytes, &holes, &[0x1010]), 3);
+        assert_eq!(
+            c.insert_bytes(&ver, false, 0x1000, &bytes, &holes, &[0x1010]),
+            3
+        );
         let cells = c.cells(&ver, 0x1ffe, 4, false);
         assert_eq!(cells[0].kind, CellKind::Byte(0x11));
         assert_eq!(cells[2].kind, CellKind::Hole(HoleReason::Eperm));
-        assert_eq!(c.cells(&ver, 0x1010, 1, false)[0].kind, CellKind::Masked(0x55));
-        assert!(c.read_exact(&ver, 0x1ffc, 8).is_none(), "hole breaks an exact read");
+        assert_eq!(
+            c.cells(&ver, 0x1010, 1, false)[0].kind,
+            CellKind::Masked(0x55)
+        );
+        assert!(
+            c.read_exact(&ver, 0x1ffc, 8).is_none(),
+            "hole breaks an exact read"
+        );
         assert_eq!(c.read_exact(&ver, 0x1000, 2).unwrap().0, vec![0x11, 0x11]);
 
         c.insert_bytes(&ver, true, 0x1000, &vec![0x77u8; PAGE as usize], &[], &[]);
         let live = c.cells(&ver, 0x1000, 1, true)[0];
         assert_eq!((live.kind, live.torn), (CellKind::Byte(0x77), true));
-        assert_eq!(c.cells(&ver, 0x1000, 1, false)[0].kind, CellKind::Byte(0x11));
+        assert_eq!(
+            c.cells(&ver, 0x1000, 1, false)[0].kind,
+            CellKind::Byte(0x11)
+        );
+    }
+
+    #[test]
+    fn invalidate_drops_exact_version_and_falls_back_to_older() {
+        let mut c = PageCache::default();
+        fill(&mut c, &v(1), 0x1000, 1);
+        fill(&mut c, &v(2), 0x1000, 2);
+        assert_eq!(c.invalidate(&v(2), &[0x1000, 0x2000], false), 1);
+        let cell = c.cells(&v(2), 0x1000, 1, false)[0];
+        assert_eq!((cell.kind, cell.stale), (CellKind::Byte(1), true));
     }
 
     #[test]
     fn partial_pages_are_dropped_and_forget_clears_target() {
         let mut c = PageCache::default();
         let ver = v(0);
-        assert_eq!(c.insert_bytes(&ver, false, 0x1800, &vec![1u8; PAGE as usize], &[], &[]), 0);
+        assert_eq!(
+            c.insert_bytes(&ver, false, 0x1800, &vec![1u8; PAGE as usize], &[], &[]),
+            0
+        );
         fill(&mut c, &ver, 0x1000, 1);
         c.forget_target("pid:40");
         assert_eq!(c.pages(), 0);
@@ -524,10 +596,16 @@ mod tests {
 
     #[test]
     fn batches_coalesce_contiguous_pages_within_server_caps() {
-        let pages: Vec<u64> = (0..20).map(|i| 0x10000 + i * PAGE).chain([0x90000]).collect();
+        let pages: Vec<u64> = (0..20)
+            .map(|i| 0x10000 + i * PAGE)
+            .chain([0x90000])
+            .collect();
         let b = plan_batches(pages);
         assert_eq!(b.len(), 1);
-        assert_eq!(b[0], vec![(0x10000, READ_MAX), (0x20000, 4 * PAGE), (0x90000, PAGE)]);
+        assert_eq!(
+            b[0],
+            vec![(0x10000, READ_MAX), (0x20000, 4 * PAGE), (0x90000, PAGE)]
+        );
 
         let many: Vec<u64> = (0..200).map(|i| i * 2 * PAGE).collect();
         let b = plan_batches(many);
@@ -540,8 +618,14 @@ mod tests {
 
     #[test]
     fn pages_for_clamps_to_region_and_top_of_address_space() {
-        assert_eq!(pages_for(0x1800, 0x3001, 0x1000, 0x3000), vec![0x1000, 0x2000]);
-        assert_eq!(pages_for(u64::MAX - 10, u64::MAX, 0, u64::MAX), vec![page_floor(u64::MAX)]);
+        assert_eq!(
+            pages_for(0x1800, 0x3001, 0x1000, 0x3000),
+            vec![0x1000, 0x2000]
+        );
+        assert_eq!(
+            pages_for(u64::MAX - 10, u64::MAX, 0, u64::MAX),
+            vec![page_floor(u64::MAX)]
+        );
         assert!(pages_for(0x5000, 0x6000, 0x1000, 0x2000).is_empty());
     }
 }

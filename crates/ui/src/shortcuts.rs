@@ -131,7 +131,7 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         chord: "Esc",
         action: "Clear card selection",
     },
-    // Memory (M0 implemented chords only)
+    // Memory (implemented chords only)
     ShortcutEntry {
         scope: ShortcutScope::Memory,
         chord: "T",
@@ -146,6 +146,31 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         scope: ShortcutScope::Memory,
         chord: "Esc",
         action: "Clear Memory selection",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "Ctrl+G",
+        action: "Go to address or expression (Enter jumps, focus returns to hex)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "Alt+Left / Alt+Right",
+        action: "Back / forward in Memory navigation history",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "Enter",
+        action: "Follow the pointer at the hex cursor (hex focused)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "W",
+        action: "Cycle hex row width (Auto / 8 / 16)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "R",
+        action: "Refresh visible bytes (stopped target, no modifiers)",
     },
     // Review
     ShortcutEntry {

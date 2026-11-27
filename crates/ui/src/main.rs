@@ -245,6 +245,7 @@ struct PetardApp {
     ir_feed: Arc<Mutex<IrFeedState>>,
     ir_view: IrViewState,
     memory_view: MemoryViewState,
+    memory_live: memory::live::LiveFeed,
     review_feed: Arc<Mutex<ReviewFeedState>>,
     review_dirty: Arc<AtomicBool>,
     review_view: ReviewViewState,
@@ -315,6 +316,7 @@ impl PetardApp {
             ir_feed,
             ir_view: IrViewState::default(),
             memory_view: MemoryViewState::default(),
+            memory_live: memory::live::LiveFeed::production(cc.egui_ctx.clone()),
             review_feed,
             review_dirty,
             review_view,
@@ -723,20 +725,35 @@ impl eframe::App for PetardApp {
                             .lock()
                             .map(|g| g.clone())
                             .unwrap_or_default();
-                        let mem_model = memory::feed::MemoryModel::from_sources(
+                        let mut mem_model = memory::feed::MemoryModel::from_sources(
                             &ir_feed,
                             &bus,
                             &review_snap,
                             &run_snap,
                             &snap,
                         );
+                        self.memory_live.drain_ws_inbox();
+                        let agent_pid = mem_model.active_pid.clone();
+                        let chosen = self.memory_view.chosen_target.clone();
+                        let probe = memory::feed::LiveView::capture(
+                            &self.memory_live,
+                            chosen.as_deref(),
+                            agent_pid.as_deref(),
+                        );
+                        self.memory_live.tick(probe.target_id());
+                        mem_model.apply_live(memory::feed::LiveView::capture(
+                            &self.memory_live,
+                            chosen.as_deref(),
+                            agent_pid.as_deref(),
+                        ));
                         let code_font = self.settings.get().display.code_font_size;
-                        let (acts, _) = memory::draw_memory_panel(
+                        let (acts, _) = memory::draw_memory_panel_live(
                             ui,
                             t,
                             &mem_model,
                             &mut self.memory_view,
                             code_font,
+                            Some(&self.memory_live),
                         );
                         memory_actions = acts;
                     }
@@ -771,6 +788,19 @@ impl eframe::App for PetardApp {
                 MemoryAction::FocusReview => {
                     if self.review_view.mode == ReviewMode::Collapsed {
                         self.review_view.reopen_from_collapsed();
+                    }
+                }
+                MemoryAction::Pause => {
+                    if !transport::request_pause(
+                        ctx,
+                        &mut self.transport_ui,
+                        &self.run_store,
+                        &self.review_dirty,
+                    ) {
+                        self.toast = Some((
+                            "Pause is not available in the current run state".into(),
+                            Instant::now(),
+                        ));
                     }
                 }
             }
@@ -1103,7 +1133,7 @@ fn paint_gradient_rounded_pill(
 
 fn draw_nav_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
     let title = match nav {
-        NavId::Memory => "MEMORY (stub)",
+        NavId::Memory => "MEMORY",
         NavId::Facts => "FACTS (stub)",
         NavId::IrGraph => "SEMANTIC IR GRAPH",
         NavId::Agents => "AGENT CHAT",

@@ -5,12 +5,17 @@
 //! banners, IR-backed Address Space / Agent Activity / Guards rail, Regions table,
 //! placeholder hex canvas, Value & Provenance drawer, cross-tab deep links, and scoped shortcuts.
 
+pub mod anchors;
 pub mod api;
 pub mod cache;
+pub mod diag;
 pub mod feed;
+pub mod hex;
+pub mod inspector;
 pub mod layout;
 pub mod live;
 pub mod rail;
+mod view;
 
 use crate::icons;
 use crate::shortcuts;
@@ -23,8 +28,13 @@ use feed::{
     extract_hex_addr, format_addr_compact, format_bytes, MemoryLifecycle, MemoryModel,
     MemoryOpItem, MemoryOpKind, MemoryRegionItem,
 };
-use layout::{compute_layout, MemoryLayout, MemoryLayoutReport, MemoryTier, RowWidthPref};
+use layout::{compute_layout_measured, MemoryLayout, MemoryLayoutReport, MemoryTier, RowWidthPref};
+use live::LiveFeed;
 use std::collections::HashSet;
+pub use view::DrawerTab;
+
+/// Egui id of the go-to input, focused by `Ctrl+G`.
+pub const GOTO_INPUT_ID: &str = "memory_goto_input";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemoryViewMode {
@@ -108,10 +118,15 @@ pub enum MemoryDeepLink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryAction {
     RevealIrNode(String),
-    ShowInConsole { op_id: String, tool: String },
+    ShowInConsole {
+        op_id: String,
+        tool: String,
+    },
     OpenAgents,
     OpenConnectionSettings,
     FocusReview,
+    /// Interrupt the running target through the control Pause dispatch (same as F6).
+    Pause,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +145,21 @@ pub struct MemoryViewState {
     pub goto_feedback: Option<String>,
     pub deep_link_banner: Option<String>,
     pub pending_deep_link: Option<MemoryDeepLink>,
+    pub goto_error: bool,
+    pub focus_goto: bool,
+    pub hex: hex::HexState,
+    pub nav: anchors::NavHistory,
+    pub pinned: Vec<u64>,
+    pub recent: Vec<u64>,
+    pub pending_eval: Option<u64>,
+    /// Target picked in the Memory tab only; the agent's active pid is never changed.
+    pub chosen_target: Option<String>,
+    pub peek_live: bool,
+    pub decode_be: bool,
+    pub drawer_tab: DrawerTab,
+    pub refresh_requested: bool,
+    pub visible_pages: Vec<u64>,
+    pub frame_stats: diag::FrameStats,
 }
 
 impl Default for MemoryViewState {
@@ -149,15 +179,75 @@ impl Default for MemoryViewState {
             goto_feedback: None,
             deep_link_banner: None,
             pending_deep_link: None,
+            goto_error: false,
+            focus_goto: false,
+            hex: hex::HexState::default(),
+            nav: anchors::NavHistory::default(),
+            pinned: Vec::new(),
+            recent: Vec::new(),
+            pending_eval: None,
+            chosen_target: None,
+            peek_live: false,
+            decode_be: false,
+            drawer_tab: DrawerTab::Value,
+            refresh_requested: false,
+            visible_pages: Vec::new(),
+            frame_stats: diag::FrameStats::default(),
         }
     }
 }
 
 impl MemoryViewState {
+    /// Moves the hex cursor to `addr`, recording Back history (a jump to the current address
+    /// records nothing, so pointer loops stay bounded).
+    pub fn jump_to(&mut self, addr: u64) {
+        self.nav.visit(self.hex.cursor, addr);
+        anchors::push_recent(&mut self.recent, addr);
+        self.hex.jump(addr);
+    }
+
+    pub fn history_back(&mut self) -> bool {
+        let Some(cur) = self.hex.cursor else {
+            return false;
+        };
+        match self.nav.go_back(cur) {
+            Some(a) => {
+                self.hex.jump(a);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn history_forward(&mut self) -> bool {
+        let Some(cur) = self.hex.cursor else {
+            return false;
+        };
+        match self.nav.go_forward(cur) {
+            Some(a) => {
+                self.hex.jump(a);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn set_feedback(&mut self, msg: String, error: bool) {
+        self.goto_feedback = Some(msg);
+        self.goto_error = error;
+    }
+
     pub fn select_region(&mut self, region: &MemoryRegionItem) {
         self.selection = MemorySelection::Region(region.id.clone());
         self.goto_input = format_addr_compact(region.start);
         self.goto_feedback = None;
+        if !(self
+            .hex
+            .cursor
+            .is_some_and(|c| region.start <= c && c < region.end))
+        {
+            self.jump_to(region.start);
+        }
     }
 
     pub fn select_op(&mut self, op: &MemoryOpItem) {
@@ -168,6 +258,7 @@ impl MemoryViewState {
         }
         if let Some(addr) = op.addr {
             self.goto_input = format_addr_compact(addr);
+            self.jump_to(addr);
         }
         self.goto_feedback = None;
     }
@@ -191,6 +282,7 @@ impl MemoryViewState {
                 self.deep_link_banner = Some(format!("From IR Graph: {label}"));
                 if let Some(a) = addr {
                     self.goto_input = format_addr_compact(a);
+                    self.jump_to(a);
                     if let Some(op) = model
                         .ops
                         .iter()
@@ -242,6 +334,7 @@ impl MemoryViewState {
                     self.select_op(op);
                 } else if let Some(a) = extract_hex_addr(&summary) {
                     self.goto_input = format_addr_compact(a);
+                    self.jump_to(a);
                 }
             }
             MemoryDeepLink::PendingWrite { summary, detail } => {
@@ -251,13 +344,15 @@ impl MemoryViewState {
                     .or_else(|| detail.as_deref().and_then(extract_hex_addr))
                 {
                     self.goto_input = format_addr_compact(a);
+                    self.jump_to(a);
                 }
             }
         }
     }
 }
 
-/// Processes M0 Memory shortcuts (`T`, `[`, `]`, `Esc`) when the Memory tab is active.
+/// Processes Memory shortcuts (`T`, `[`, `]`, `Esc`, `Ctrl+G`, `Alt+Left/Right`, `W`, `R`)
+/// when the Memory tab is active. `Enter` (follow pointer) is handled by the focused canvas.
 /// Automatically suppressed when a modal is open, a text input has focus, or the narrow
 /// Review overlay drawer is blocking pointer/keyboard input.
 pub fn handle_memory_shortcuts(
@@ -273,11 +368,36 @@ pub fn handle_memory_shortcuts(
     let mut toggle_rail = false;
     let mut toggle_drawer = false;
     let mut clear_selection = false;
+    let mut focus_goto = false;
+    let mut back = false;
+    let mut forward = false;
+    let mut cycle_width = false;
+    let mut refresh = false;
 
     ctx.input_mut(|i| {
-        let plain = !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
+        let ctrl_only =
+            (i.modifiers.ctrl || i.modifiers.command) && !i.modifiers.alt && !i.modifiers.shift;
+        if ctrl_only && i.consume_key(egui::Modifiers::COMMAND, Key::G) {
+            focus_goto = true;
+        }
+        // Alt without Ctrl, so AltGr (`Ctrl+Alt`) arrows never navigate; consumed so the
+        // frameless Windows window does not also see a bare Alt chord.
+        if i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift {
+            back = i.consume_key(egui::Modifiers::ALT, Key::ArrowLeft);
+            forward = i.consume_key(egui::Modifiers::ALT, Key::ArrowRight);
+        }
+        back |= i.pointer.button_pressed(egui::PointerButton::Extra1);
+        forward |= i.pointer.button_pressed(egui::PointerButton::Extra2);
+        let plain =
+            !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
         if plain && i.consume_key(egui::Modifiers::NONE, Key::T) {
             cycle_mode = true;
+        }
+        if plain && i.consume_key(egui::Modifiers::NONE, Key::W) {
+            cycle_width = true;
+        }
+        if plain && i.consume_key(egui::Modifiers::NONE, Key::R) {
+            refresh = true;
         }
 
         // `[` / `]` must work both on US keyboards (plain key) and AltGr / Ctrl+Alt layouts.
@@ -309,6 +429,21 @@ pub fn handle_memory_shortcuts(
     if cycle_mode {
         state.mode = state.mode.next();
     }
+    if focus_goto {
+        state.focus_goto = true;
+    }
+    if back {
+        state.history_back();
+    }
+    if forward {
+        state.history_forward();
+    }
+    if cycle_width {
+        state.row_width_pref = state.row_width_pref.next();
+    }
+    if refresh {
+        state.refresh_requested = true;
+    }
     if toggle_rail {
         state.rail_open = !state.rail_open;
     }
@@ -322,7 +457,8 @@ pub fn handle_memory_shortcuts(
     }
 }
 
-/// Renders the full M0 Memory tab panel flush on `bg_deep` (zero card chrome).
+/// Renders the Memory tab from the IR-derived model only (no live memory API feed).
+#[cfg(test)]
 pub fn draw_memory_panel(
     ui: &mut Ui,
     t: &Tokens,
@@ -330,18 +466,38 @@ pub fn draw_memory_panel(
     state: &mut MemoryViewState,
     code_font_size: f32,
 ) -> (Vec<MemoryAction>, MemoryLayoutReport) {
+    draw_memory_panel_live(ui, t, model, state, code_font_size, None)
+}
+
+/// Renders the full Memory tab flush on `bg_deep` (zero card chrome). `feed` serves byte
+/// pages, registers and eval; the model already carries its per-frame `LiveView`.
+pub fn draw_memory_panel_live(
+    ui: &mut Ui,
+    t: &Tokens,
+    model: &MemoryModel,
+    state: &mut MemoryViewState,
+    code_font_size: f32,
+    feed: Option<&LiveFeed>,
+) -> (Vec<MemoryAction>, MemoryLayoutReport) {
+    let started = std::time::Instant::now();
     state.apply_pending_deep_link(model);
 
     let mut actions = Vec::new();
     let mut report = MemoryLayoutReport::default();
+    let lf = view::live_frame(model, state, feed);
 
     let avail_w = ui.available_width().max(240.0);
-    let layout = compute_layout(
+    let mono = egui::FontId::monospace(code_font_size);
+    let char_w = ui.fonts(|f| f.glyph_width(&mono, '0')).max(1.0);
+    let addr_chars = view::hex_window(model, state.hex.cursor)
+        .map_or(layout::ADDR_CHARS, |(_, end, _)| hex::addr_chars_for(end));
+    let layout = compute_layout_measured(
         avail_w,
         state.rail_open,
         state.drawer_open,
         state.row_width_pref,
-        code_font_size,
+        char_w,
+        addr_chars,
     );
     report.tier = Some(layout.tier);
     report.bytes_per_row = layout.bytes_per_row;
@@ -353,8 +509,9 @@ pub fn draw_memory_panel(
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
         draw_header_strip(ui, t, model, state, &layout, avail_w);
-        draw_goto_bar(ui, t, model, state, &layout, avail_w);
-        draw_lifecycle_banner(ui, t, model, state, avail_w, &mut actions);
+        draw_target_picker(ui, t, model, state, avail_w);
+        view::draw_goto_bar(ui, t, model, state, &layout, avail_w, &lf, &mut report);
+        draw_lifecycle_banner(ui, t, model, state, avail_w, &lf, &mut actions);
 
         if layout.tier == MemoryTier::Compact {
             draw_compact_selector(ui, t, model, state, avail_w);
@@ -387,6 +544,7 @@ pub fn draw_memory_panel(
                 &layout,
                 main_h,
                 code_font_size,
+                &lf,
                 &mut actions,
                 &mut report,
             );
@@ -401,6 +559,7 @@ pub fn draw_memory_panel(
                     layout.right_drawer_w,
                     main_h,
                     false,
+                    &lf,
                     &mut actions,
                     &mut report,
                 );
@@ -417,13 +576,66 @@ pub fn draw_memory_panel(
                 avail_w,
                 layout.bottom_drawer_h,
                 true,
+                &lf,
                 &mut actions,
                 &mut report,
             );
         }
     });
 
+    let reduce = diag::reduce_motion();
+    if model.live.as_ref().is_some_and(|l| l.pending_fetches > 0) || state.pending_eval.is_some() {
+        diag::schedule_pulse(ui.ctx(), reduce);
+    }
+    state
+        .frame_stats
+        .push(started.elapsed().as_secs_f32() * 1000.0);
+    let d = view::diagnostics(model, state, &layout, &lf);
+    report.settled = d.settled;
+    diag::publish(d);
+
     (actions, report)
+}
+
+/// Target picker, shown only when the control reports more than one target.
+fn draw_target_picker(
+    ui: &mut Ui,
+    t: &Tokens,
+    model: &MemoryModel,
+    state: &mut MemoryViewState,
+    avail_w: f32,
+) {
+    let Some(live) = model.live.as_ref() else {
+        return;
+    };
+    if live.targets.len() < 2 {
+        return;
+    }
+    let label = |tg: &api::TargetDto| format!("pid {} {} ({})", tg.pid, tg.program, tg.state);
+    let current = live
+        .target
+        .as_ref()
+        .map(label)
+        .unwrap_or_else(|| "Select target".into());
+    ui.horizontal(|ui| {
+        ui.set_max_width(avail_w);
+        egui::ComboBox::from_id_salt("memory_target_picker")
+            .width((avail_w - 16.0).clamp(140.0, 320.0))
+            .selected_text(RichText::new(current).monospace().size(11.0).color(t.ink))
+            .show_ui(ui, |ui| {
+                for tg in &live.targets {
+                    let sel = live
+                        .target
+                        .as_ref()
+                        .is_some_and(|c| c.target_id == tg.target_id);
+                    if ui.selectable_label(sel, label(tg)).clicked() {
+                        state.chosen_target = Some(tg.target_id.clone());
+                        state.hex = hex::HexState::default();
+                        state.nav = anchors::NavHistory::default();
+                    }
+                }
+            });
+    });
 }
 
 fn draw_header_strip(
@@ -538,144 +750,13 @@ fn draw_header_strip(
     });
 }
 
-fn draw_goto_bar(
-    ui: &mut Ui,
-    t: &Tokens,
-    model: &MemoryModel,
-    state: &mut MemoryViewState,
-    layout: &MemoryLayout,
-    avail_w: f32,
-) {
-    let input_w = match layout.tier {
-        MemoryTier::Wide => 250.0,
-        MemoryTier::Medium => 200.0,
-        MemoryTier::Compact => (avail_w - 60.0).clamp(140.0, 240.0),
-    };
-
-    ui.horizontal(|ui| {
-        ui.set_width(avail_w);
-        ui.spacing_mut().item_spacing.x = 6.0;
-
-        let edit = egui::TextEdit::singleline(&mut state.goto_input)
-            .desired_width(input_w)
-            .font(egui::TextStyle::Monospace)
-            .hint_text("Go to: 0x... / $rsp (M1)");
-        let edit_resp = ui.add(edit);
-
-        let go_btn = egui::Button::new(RichText::new("Go").size(11.5).color(t.ink))
-            .fill(t.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.55)))
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(36.0, 22.0));
-        let submitted = ui
-            .add(go_btn)
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .clicked()
-            || (edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-        if submitted {
-            resolve_goto(model, state);
-        }
-
-        if layout.tier != MemoryTier::Compact {
-            for (anchor, group_key, live_only) in [
-                ("[stack]", "[stack]", false),
-                ("[heap]", "[heap]", false),
-                ("JIT", "jit", false),
-                ("$rip", "$rip", true),
-            ] {
-                let has_group = !live_only && model.groups.iter().any(|g| g.key == group_key);
-                let btn = egui::Button::new(
-                    RichText::new(anchor)
-                        .monospace()
-                        .size(10.5)
-                        .color(if has_group { t.cyan } else { t.muted }),
-                )
-                .fill(t.bg_elevated)
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if has_group {
-                        t.cyan.gamma_multiply(0.45)
-                    } else {
-                        t.border.gamma_multiply(0.45)
-                    },
-                ))
-                .corner_radius(CornerRadius::same(4))
-                .min_size(Vec2::new(0.0, 20.0));
-                let resp = ui
-                    .add_enabled(!live_only, btn)
-                    .on_hover_text(if live_only {
-                        "Register anchors arrive with M1 (/api/memory/regs)"
-                    } else if has_group {
-                        "Jump to region group"
-                    } else {
-                        "Region not mapped in current IR"
-                    });
-                if resp.clicked() {
-                    if let Some(group) = model.groups.iter().find(|g| g.key == group_key) {
-                        state.expanded_groups.insert(group.key.clone());
-                        if let Some(first) = group.regions.first() {
-                            state.select_region(first);
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    if let Some(msg) = state.goto_feedback.as_deref() {
-        ui.add(
-            egui::Label::new(RichText::new(msg).size(11.0).color(t.amber)).truncate(),
-        );
-    }
-}
-
-fn resolve_goto(model: &MemoryModel, state: &mut MemoryViewState) {
-    let raw = state.goto_input.trim();
-    if raw.is_empty() {
-        state.goto_feedback = None;
-        return;
-    }
-    if let Some(addr) = extract_hex_addr(raw) {
-        if let Some(reg) = model
-            .regions
-            .iter()
-            .filter(|r| r.start <= addr && addr < r.end)
-            .min_by_key(|r| r.size)
-        {
-            state.expanded_groups.insert(reg.group.clone());
-            state.selection = MemorySelection::Region(reg.id.clone());
-            state.goto_feedback = Some(format!(
-                "Matched {} ({} {})",
-                format_addr_compact(addr),
-                reg.group,
-                reg.perms
-            ));
-        } else {
-            state.goto_feedback = Some(format!(
-                "Address {} not in current IR regions (full live eval arrives in M1)",
-                format_addr_compact(addr)
-            ));
-        }
-    } else if raw.starts_with('$') || raw.starts_with('*') {
-        state.goto_feedback =
-            Some("Register & expression evaluation arrives with M1 (/api/memory/eval)".into());
-    } else if let Some(reg) = model.regions.iter().find(|r| {
-        r.group.to_ascii_lowercase().contains(&raw.to_ascii_lowercase())
-            || r.path.to_ascii_lowercase().contains(&raw.to_ascii_lowercase())
-    }) {
-        state.expanded_groups.insert(reg.group.clone());
-        state.select_region(reg);
-    } else {
-        state.goto_feedback = Some(format!("No region matching '{raw}'"));
-    }
-}
-
 fn draw_lifecycle_banner(
     ui: &mut Ui,
     t: &Tokens,
     model: &MemoryModel,
     state: &mut MemoryViewState,
     avail_w: f32,
+    lf: &view::LiveFrame<'_>,
     actions: &mut Vec<MemoryAction>,
 ) {
     let lifecycle = model.lifecycle();
@@ -714,17 +795,60 @@ fn draw_lifecycle_banner(
             });
         }
         MemoryLifecycle::Running { pid, program } => {
+            let epoch = lf.version.as_ref().map(|v| v.epoch);
             banner_strip(ui, avail_w, t.amber, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "Target running (pid {pid} {program}) - pause (F6) for consistent state"
-                        ))
-                        .size(11.5)
-                        .color(t.amber),
-                    )
-                    .truncate(),
-                );
+                let btns_w = if lf.feed.is_some() { 170.0 } else { 70.0 };
+                let text_w = (avail_w - 18.0 - 16.0 - btns_w).max(60.0);
+                let msg = match epoch {
+                    Some(e) if state.peek_live => {
+                        format!("Running (pid {pid} {program}) - Peek live: torn read, may race (epoch {e})")
+                    }
+                    Some(e) => format!(
+                        "Running (pid {pid} {program}) - bytes frozen at epoch {e}, may be stale"
+                    ),
+                    None => format!(
+                        "Target running (pid {pid} {program}) - pause (F6) for consistent state"
+                    ),
+                };
+                ui.add_sized(
+                    Vec2::new(text_w, 18.0),
+                    egui::Label::new(RichText::new(&msg).size(11.5).color(t.amber)).truncate(),
+                )
+                .on_hover_text(&msg);
+                let pause = egui::Button::new(RichText::new("Pause (F6)").size(10.5).color(t.ink))
+                    .fill(t.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.7)))
+                    .corner_radius(CornerRadius::same(4));
+                if ui
+                    .add(pause)
+                    .on_hover_text("Interrupt the target for a consistent epoch")
+                    .clicked()
+                {
+                    actions.push(MemoryAction::Pause);
+                }
+                if lf.feed.is_some() {
+                    let label = if state.peek_live {
+                        "Stop peek"
+                    } else {
+                        "Peek live"
+                    };
+                    let peek = egui::Button::new(RichText::new(label).size(10.5).color(t.amber))
+                        .fill(t.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.45)))
+                        .corner_radius(CornerRadius::same(4));
+                    if ui
+                        .add(peek)
+                        .on_hover_text("One torn read of the visible bytes without pausing")
+                        .clicked()
+                    {
+                        state.peek_live = !state.peek_live;
+                        if state.peek_live {
+                            if let (Some(f), Some(v)) = (lf.feed, lf.version.as_ref()) {
+                                f.invalidate(v, &state.visible_pages, true);
+                            }
+                        }
+                    }
+                }
             });
         }
         MemoryLifecycle::Exited {
@@ -736,7 +860,7 @@ fn draw_lifecycle_banner(
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!(
-                            "Exited (pid {pid} {program}) - {op_count} recorded op(s) and region map preserved"
+                            "Exited (pid {pid} {program}) - {op_count} recorded op(s); maps and cached pages stay browsable"
                         ))
                         .size(11.5)
                         .color(t.muted),
@@ -876,6 +1000,7 @@ fn draw_center_canvas(
     layout: &MemoryLayout,
     body_h: f32,
     code_font_size: f32,
+    lf: &view::LiveFrame<'_>,
     actions: &mut Vec<MemoryAction>,
     report: &mut MemoryLayoutReport,
 ) {
@@ -900,7 +1025,7 @@ fn draw_center_canvas(
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
                         match state.mode {
-                            MemoryViewMode::Hex => draw_hex_placeholder(
+                            MemoryViewMode::Hex => view::draw_hex_canvas(
                                 ui,
                                 t,
                                 model,
@@ -910,6 +1035,7 @@ fn draw_center_canvas(
                                 inner_h,
                                 code_font_size,
                                 col_rect,
+                                lf,
                                 actions,
                                 report,
                             ),
@@ -928,226 +1054,6 @@ fn draw_center_canvas(
                 });
         },
     );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_hex_placeholder(
-    ui: &mut Ui,
-    t: &Tokens,
-    model: &MemoryModel,
-    state: &mut MemoryViewState,
-    layout: &MemoryLayout,
-    inner_w: f32,
-    inner_h: f32,
-    code_font_size: f32,
-    col_rect: Rect,
-    actions: &mut Vec<MemoryAction>,
-    report: &mut MemoryLayoutReport,
-) {
-    // Sub-header with current context + resolved density indicator.
-    ui.horizontal(|ui| {
-        ui.set_max_width(inner_w);
-        let density = format!(
-            "{} B/row{}",
-            layout.bytes_per_row,
-            if layout.show_ascii { " + ASCII" } else { "" }
-        );
-        let heading = match &state.selection {
-            MemorySelection::Region(id) => model
-                .regions
-                .iter()
-                .find(|r| &r.id == id)
-                .map(|r| {
-                    format!(
-                        "{} - {} ({} - {})",
-                        format_addr_compact(r.start),
-                        r.group,
-                        r.perms,
-                        format_bytes(r.size)
-                    )
-                })
-                .unwrap_or_else(|| "Memory Inspector".into()),
-            MemorySelection::Op(k) => model
-                .ops
-                .iter()
-                .find(|o| &o.key == k)
-                .map(|o| format!("[{}] {} ({})", o.kind.short_tag(), o.summary, o.region_label))
-                .unwrap_or_else(|| "Agent Memory Op".into()),
-            MemorySelection::PendingGate => "Pending Mutation Gate: write_memory".into(),
-            MemorySelection::Guard(id) => model
-                .guards
-                .iter()
-                .find(|g| &g.id == id)
-                .map(|g| format!("Guard: {}", g.key))
-                .unwrap_or_else(|| "Memory Guard".into()),
-            MemorySelection::None => "Memory Inspector".into(),
-        };
-
-        let badge_reserve = 98.0;
-        let lbl_w = (inner_w - badge_reserve - 6.0).max(60.0);
-        let h_resp = ui.add_sized(
-            Vec2::new(lbl_w, 18.0),
-            egui::Label::new(
-                RichText::new(&heading)
-                    .monospace()
-                    .size(11.5)
-                    .color(t.cyan),
-            )
-            .truncate(),
-        );
-        report.record("canvas", col_rect, h_resp.rect);
-        h_resp.on_hover_text(&heading);
-
-        let d_resp = ui.label(
-            RichText::new(density)
-                .monospace()
-                .size(10.5)
-                .color(t.muted),
-        );
-        report.record("canvas", col_rect, d_resp.rect);
-    });
-
-    ScrollArea::vertical()
-        .id_salt("memory_canvas_scroll")
-        .max_width(inner_w)
-        .max_height((inner_h - 28.0).max(40.0))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.set_width((inner_w - 8.0).max(120.0));
-                ui.set_max_width((inner_w - 8.0).max(120.0));
-                ui.spacing_mut().item_spacing.y = 8.0;
-
-                if matches!(model.lifecycle(), MemoryLifecycle::NoTarget) {
-                    ui.add_space(16.0);
-                    let r1 = ui.label(
-                        RichText::new("No live target process attached.")
-                            .size(13.0)
-                            .color(t.ink),
-                    );
-                    report.record("canvas", col_rect, r1.rect);
-                    let r2 = ui.label(
-                        RichText::new(
-                            "Memory activates when an agent launches or attaches a process in the sandbox.",
-                        )
-                        .size(12.0)
-                        .color(t.muted),
-                    );
-                    report.record("canvas", col_rect, r2.rect);
-                    let cta = egui::Button::new(RichText::new("Open Agents").size(12.0).color(t.ink))
-                        .fill(t.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.7)))
-                        .corner_radius(CornerRadius::same(6));
-                    let cta_resp = ui.add(cta).on_hover_cursor(CursorIcon::PointingHand);
-                    report.record("canvas", col_rect, cta_resp.rect);
-                    if cta_resp.clicked() {
-                        actions.push(MemoryAction::OpenAgents);
-                    }
-                    return;
-                }
-
-                // Honest M0 placeholder: live byte reads arrive with M1 (/api/memory/read).
-                let notice = ui.label(
-                    RichText::new("Live byte inspection arrives with M1 (/api/memory/read).")
-                        .size(12.5)
-                        .color(t.ink),
-                );
-                report.record("canvas", col_rect, notice.rect);
-
-                let sub = ui.label(
-                    RichText::new(
-                        "M0 surfaces the live IR address-space map, agent read/write activity, active constraints, and cross-tab links.",
-                    )
-                    .size(11.5)
-                    .color(t.muted),
-                );
-                report.record("canvas", col_rect, sub.rect);
-
-                // Show compact monospace address header preview using `code_font_size`.
-                let base_addr = match &state.selection {
-                    MemorySelection::Region(id) => model
-                        .regions
-                        .iter()
-                        .find(|r| &r.id == id)
-                        .map(|r| r.start),
-                    MemorySelection::Op(k) => model
-                        .ops
-                        .iter()
-                        .find(|o| &o.key == k)
-                        .and_then(|o| o.addr),
-                    MemorySelection::PendingGate => match model.lifecycle() {
-                        MemoryLifecycle::GatePending { addr, .. } => addr,
-                        _ => None,
-                    },
-                    _ => model.regions.first().map(|r| r.start),
-                };
-
-                if let Some(addr) = base_addr {
-                    let mut cols = String::new();
-                    for b in 0..layout.bytes_per_row {
-                        if b == 8 && layout.bytes_per_row == 16 {
-                            cols.push(' ');
-                        }
-                        cols.push_str(&format!("{b:02x} "));
-                    }
-                    let hdr = format!(
-                        "{:<14}  {}{}",
-                        "ADDRESS",
-                        cols,
-                        if layout.show_ascii { " ASCII" } else { "" }
-                    );
-                    let row = format!(
-                        "{}  {}{}",
-                        format_addr_compact(addr),
-                        "-- ".repeat(layout.bytes_per_row),
-                        if layout.show_ascii {
-                            ".".repeat(layout.bytes_per_row)
-                        } else {
-                            String::new()
-                        }
-                    );
-                    let r_hdr = ui.add(
-                        egui::Label::new(
-                            RichText::new(hdr)
-                                .monospace()
-                                .size(code_font_size)
-                                .color(t.muted),
-                        )
-                        .truncate(),
-                    );
-                    report.record("canvas", col_rect, r_hdr.rect);
-                    let r_row = ui.add(
-                        egui::Label::new(
-                            RichText::new(row)
-                                .monospace()
-                                .size(code_font_size)
-                                .color(t.muted.gamma_multiply(0.7)),
-                        )
-                        .truncate(),
-                    );
-                    report.record("canvas", col_rect, r_row.rect);
-                }
-
-                if !model.regions.is_empty() {
-                    let switch = egui::Button::new(
-                        RichText::new(format!(
-                            "View Regions Table ({} mapped)",
-                            model.regions.len()
-                        ))
-                        .size(11.5)
-                        .color(t.cyan),
-                    )
-                    .fill(t.bg_elevated)
-                    .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.55)))
-                    .corner_radius(CornerRadius::same(4));
-                    let sw_resp = ui.add(switch).on_hover_cursor(CursorIcon::PointingHand);
-                    report.record("canvas", col_rect, sw_resp.rect);
-                    if sw_resp.clicked() {
-                        state.mode = MemoryViewMode::Regions;
-                    }
-                }
-            });
-        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1314,10 +1220,11 @@ fn draw_value_drawer(
     ui: &mut Ui,
     t: &Tokens,
     model: &MemoryModel,
-    state: &MemoryViewState,
+    state: &mut MemoryViewState,
     width: f32,
     height: f32,
     horizontal_strip: bool,
+    lf: &view::LiveFrame<'_>,
     actions: &mut Vec<MemoryAction>,
     report: &mut MemoryLayoutReport,
 ) {
@@ -1353,26 +1260,55 @@ fn draw_value_drawer(
                                     ui.set_max_width(cw);
                                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
-                                    let hdr = ui.add(
-                                        egui::Label::new(
-                                            RichText::new("VALUE & PROVENANCE")
-                                                .strong()
-                                                .size(10.5)
-                                                .color(t.muted),
-                                        )
-                                        .truncate(),
+                                    if horizontal_strip {
+                                        view::draw_drawer_tabs(ui, t, state, col_rect, report);
+                                        match state.drawer_tab {
+                                            DrawerTab::Value => view::draw_value_section(
+                                                ui, t, model, state, lf, cw, col_rect, report,
+                                            ),
+                                            DrawerTab::Stack => view::draw_stack_section(
+                                                ui, t, model, state, lf, cw, 6, col_rect, report,
+                                            ),
+                                            DrawerTab::Regs => view::draw_regs_section(
+                                                ui, t, state, lf, cw, col_rect, report,
+                                            ),
+                                            DrawerTab::Info => draw_drawer_content(
+                                                ui, t, model, state, col_rect, actions, report,
+                                            ),
+                                        }
+                                        return;
+                                    }
+                                    inspector::section_label(
+                                        ui, t, "VALUE", "drawer", col_rect, report,
                                     );
-                                    report.record("drawer", col_rect, hdr.rect);
-
-                                    draw_drawer_content(
+                                    view::draw_value_section(
+                                        ui, t, model, state, lf, cw, col_rect, report,
+                                    );
+                                    inspector::section_label(
                                         ui,
                                         t,
-                                        model,
-                                        state,
-                                        horizontal_strip,
+                                        "REGISTERS",
+                                        "drawer",
                                         col_rect,
-                                        actions,
                                         report,
+                                    );
+                                    view::draw_regs_section(ui, t, state, lf, cw, col_rect, report);
+                                    inspector::section_label(
+                                        ui, t, "STACK", "drawer", col_rect, report,
+                                    );
+                                    view::draw_stack_section(
+                                        ui, t, model, state, lf, cw, 8, col_rect, report,
+                                    );
+                                    inspector::section_label(
+                                        ui,
+                                        t,
+                                        "PROVENANCE",
+                                        "drawer",
+                                        col_rect,
+                                        report,
+                                    );
+                                    draw_drawer_content(
+                                        ui, t, model, state, col_rect, actions, report,
                                     );
                                 });
                             });
@@ -1388,7 +1324,6 @@ fn draw_drawer_content(
     t: &Tokens,
     model: &MemoryModel,
     state: &MemoryViewState,
-    horizontal_strip: bool,
     col_rect: Rect,
     actions: &mut Vec<MemoryAction>,
     report: &mut MemoryLayoutReport,
@@ -1421,15 +1356,6 @@ fn draw_drawer_content(
                 );
                 report.record("drawer", col_rect, l2.rect);
                 l2.on_hover_text(&path_lbl);
-
-                if !horizontal_strip {
-                    let dec = ui.label(
-                        RichText::new("Byte decode (LE/BE) & pointer chase arrive with M1.")
-                            .size(10.5)
-                            .color(t.muted),
-                    );
-                    report.record("drawer", col_rect, dec.rect);
-                }
 
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
@@ -1636,6 +1562,7 @@ mod tests {
     };
     use crate::transport::{HostRunView, RunControlStore, RunSnapshot, RunState};
     use crate::StatusSnapshot;
+    use layout::compute_layout;
 
     fn sample_live_model() -> MemoryModel {
         let raw = include_str!("../ir_graph/fixtures/ir-live-v34.json");
@@ -1791,6 +1718,7 @@ mod tests {
             size: 65536,
             perms: "rwxp".into(),
             path: "/very/deeply/nested/workspace/project/artifacts/libextremely_long_shared_object_name_for_testing_truncation.so.1.2.3".into(),
+            offset: 0,
             group: "libextremely_long_shared_object_name_for_testing_truncation.so.1.2.3".into(),
             jit_like: false,
             rwx: true,
@@ -1985,5 +1913,573 @@ mod tests {
             }
         ));
         assert_eq!(model.ops.first().map(|o| o.kind), Some(MemoryOpKind::Gate));
+    }
+
+    // ---- M1.5 live viewer -------------------------------------------------------------
+
+    use crate::memory::api::tests::{fixture, MockApi};
+    use crate::memory::cache::{Version, PAGE};
+    use crate::memory::feed::LiveView;
+    use crate::memory::live::Spawner;
+    use egui::Id;
+    use std::sync::Arc;
+
+    const WIDTHS: [f32; 9] = [
+        1152.0, 1036.0, 802.0, 686.0, 672.0, 506.0, 422.0, 375.0, 336.0,
+    ];
+    const RSP: u64 = 140_722_887_376_304;
+    const RIP: u64 = 4_198_742;
+
+    fn v0() -> Version {
+        Version {
+            target_id: "pid:40".into(),
+            epoch: 0,
+            write_seq: 0,
+        }
+    }
+
+    fn fill(feed: &LiveFeed, page: u64, live: bool, f: impl Fn(u64) -> u8) {
+        let bytes: Vec<u8> = (0..PAGE).map(|i| f(page + i)).collect();
+        feed.with(|s| {
+            s.cache
+                .insert_bytes(&v0(), live, page, &bytes, &[], &[0x401196]);
+        });
+    }
+
+    /// Feed loaded from the shared fixtures (stopped), with code and stack pages cached.
+    fn stopped_feed() -> (LiveFeed, Arc<MockApi>) {
+        let api = Arc::new(MockApi::default());
+        api.reply("/api/memory/targets", 200, &fixture("targets.json"));
+        let mut maps: serde_json::Value = serde_json::from_str(&fixture("maps.json")).unwrap();
+        maps["next_cursor"] = serde_json::Value::Null;
+        api.reply("/api/memory/maps", 200, &maps.to_string());
+        api.reply("/api/memory/regs", 200, &fixture("regs.json"));
+        let feed = LiveFeed::new(
+            Arc::clone(&api) as Arc<dyn api::MemoryApi>,
+            Spawner::Inline,
+            None,
+        );
+        feed.tick(None);
+        feed.tick(Some("pid:40"));
+        assert!(feed.with(|s| s.regs.contains_key("pid:40") && s.maps.contains_key("pid:40")));
+        for live in [false, true] {
+            fill(&feed, 0x401000, live, |a| (a & 0xff) as u8);
+            let sp = cache::page_floor(RSP);
+            for p in [sp - PAGE, sp, sp + PAGE] {
+                fill(&feed, p, live, |a| (a & 0xff) as u8);
+            }
+        }
+        api.calls.lock().unwrap().clear();
+        (feed, api)
+    }
+
+    fn set_state(feed: &LiveFeed, state: &str) {
+        feed.with(|s| s.targets[0].state = state.into());
+    }
+
+    fn live_model(feed: &LiveFeed) -> MemoryModel {
+        let mut m = sample_live_model();
+        m.apply_live(LiveView::capture(feed, None, None));
+        m
+    }
+
+    fn frame(
+        ctx: &egui::Context,
+        w: f32,
+        events: Vec<egui::Event>,
+        modifiers: egui::Modifiers,
+        mut f: impl FnMut(&mut Ui),
+    ) {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 720.0))),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(Tokens::default().bg_deep))
+                    .show(ctx, |ui| f(ui));
+            },
+        );
+    }
+
+    fn panel_frame(
+        ctx: &egui::Context,
+        w: f32,
+        feed: &LiveFeed,
+        state: &mut MemoryViewState,
+        font: f32,
+        events: Vec<egui::Event>,
+        modifiers: egui::Modifiers,
+    ) -> MemoryLayoutReport {
+        let t = Tokens::default();
+        let model = live_model(feed);
+        let mut report = MemoryLayoutReport::default();
+        frame(ctx, w, events, modifiers, |ui| {
+            shortcuts::set_modal_open(ui.ctx(), false);
+            handle_memory_shortcuts(ui.ctx(), state, false);
+            report = draw_memory_panel_live(ui, &t, &model, state, font, Some(feed)).1;
+        });
+        report
+    }
+
+    fn key(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn assert_layout(report: &MemoryLayoutReport, ctx_label: &str) {
+        for (col, col_rect, r) in &report.checked_widgets {
+            assert!(
+                r.left() >= col_rect.left() - 1.5 && r.right() <= col_rect.right() + 1.5,
+                "E1 {ctx_label} col={col}: {r:?} escaped {col_rect:?}"
+            );
+            assert!(
+                r.height() <= 48.0,
+                "E2 {ctx_label} col={col}: {r:?} wrapped"
+            );
+        }
+        for (col, col_rect, r) in &report.checked_graphics {
+            assert!(
+                r.left() >= col_rect.left() - 1.5 && r.right() <= col_rect.right() + 1.5,
+                "E1 {ctx_label} col={col}: graphic {r:?} escaped {col_rect:?}"
+            );
+        }
+        for (row, rects) in &report.ltr_rows {
+            for pair in rects.windows(2) {
+                assert!(
+                    pair[1].left() >= pair[0].right() - 0.5,
+                    "E3 {ctx_label} row={row}: {:?} not right of {:?}",
+                    pair[1],
+                    pair[0]
+                );
+                assert!(
+                    (pair[1].center().y - pair[0].center().y).abs() < 12.0,
+                    "E3 {ctx_label} row={row}: children on different lines"
+                );
+            }
+        }
+        if report.hex_content_w > 0.0 {
+            assert!(
+                report.hex_row_w <= report.hex_content_w + 0.5,
+                "E4 {ctx_label}: row {} > content {}",
+                report.hex_row_w,
+                report.hex_content_w
+            );
+        }
+    }
+
+    #[test]
+    fn live_viewer_layout_holds_across_nine_widths_and_lifecycle_states() {
+        for (name, target_state, peek) in [
+            ("stopped", "stopped", false),
+            ("running", "running", false),
+            ("torn", "running", true),
+            ("exited", "exited", false),
+        ] {
+            let (feed, api) = stopped_feed();
+            set_state(&feed, target_state);
+            for &w in &WIDTHS {
+                let ctx = egui::Context::default();
+                let mut state = MemoryViewState {
+                    peek_live: peek,
+                    ..Default::default()
+                };
+                let mut report = MemoryLayoutReport::default();
+                for _ in 0..2 {
+                    report =
+                        panel_frame(&ctx, w, &feed, &mut state, 12.0, vec![], Default::default());
+                }
+                assert_layout(&report, &format!("{name} w={w}"));
+                assert!(report.hex_content_w > 0.0, "{name} w={w}: hex viewer drawn");
+                assert_eq!(
+                    state.hex.cursor,
+                    Some(RIP),
+                    "{name}: cursor defaults to $rip"
+                );
+                let model = live_model(&feed);
+                let ok = match name {
+                    "stopped" => matches!(model.lifecycle(), MemoryLifecycle::Stopped { .. }),
+                    "running" | "torn" => {
+                        matches!(model.lifecycle(), MemoryLifecycle::Running { .. })
+                    }
+                    _ => matches!(model.lifecycle(), MemoryLifecycle::Exited { .. }),
+                };
+                assert!(ok, "{name}: lifecycle {:?}", model.lifecycle());
+                assert_eq!(model.regions.len(), 8, "maps cutover replaces IR regions");
+            }
+            let calls = api.calls.lock().unwrap();
+            assert!(
+                calls.iter().all(|(p, _)| !p.contains("/api/memory/read")),
+                "{name}: cached pages must not refetch: {calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_per_row_follows_measured_glyphs_across_code_fonts_11_to_16() {
+        let (feed, _) = stopped_feed();
+        for &w in &[1152.0_f32, 1036.0, 686.0, 422.0, 336.0] {
+            let mut prev = usize::MAX;
+            for font in 11..=16 {
+                let ctx = egui::Context::default();
+                let mut state = MemoryViewState::default();
+                let mut report = MemoryLayoutReport::default();
+                for _ in 0..2 {
+                    report = panel_frame(
+                        &ctx,
+                        w,
+                        &feed,
+                        &mut state,
+                        font as f32,
+                        vec![],
+                        Default::default(),
+                    );
+                }
+                assert!([4, 8, 16].contains(&report.bytes_per_row));
+                assert!(
+                    report.bytes_per_row <= prev,
+                    "w={w} font={font}: density grew with font"
+                );
+                prev = report.bytes_per_row;
+                assert_layout(&report, &format!("font={font} w={w}"));
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut state = MemoryViewState::default();
+        let r = panel_frame(
+            &ctx,
+            1152.0,
+            &feed,
+            &mut state,
+            11.0,
+            vec![],
+            Default::default(),
+        );
+        let r = if r.bytes_per_row == 0 {
+            panel_frame(
+                &ctx,
+                1152.0,
+                &feed,
+                &mut state,
+                11.0,
+                vec![],
+                Default::default(),
+            )
+        } else {
+            r
+        };
+        assert!(
+            r.bytes_per_row >= 8,
+            "1152 px at 11 pt fits at least 8 B + ASCII"
+        );
+    }
+
+    #[test]
+    fn running_target_is_never_polled_and_peek_live_reads_torn() {
+        let (feed, api) = stopped_feed();
+        feed.with(|s| s.cache = cache::PageCache::default());
+        set_state(&feed, "running");
+        let ctx = egui::Context::default();
+        let mut state = MemoryViewState::default();
+        for _ in 0..3 {
+            panel_frame(
+                &ctx,
+                686.0,
+                &feed,
+                &mut state,
+                12.0,
+                vec![],
+                Default::default(),
+            );
+        }
+        assert!(
+            api.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(p, _)| !p.contains("/api/memory/read")),
+            "Decision C2: no automatic reads while running"
+        );
+
+        let page = format!(
+            r#"{{"schema":1,"sandbox_backend":"docker","target_id":"pid:40","state":"running","epoch":0,"write_seq":0,"torn":true,"addr":4198400,"len":4096,"bytes_hex":"{}","holes":[],"masked_breakpoints":[]}}"#,
+            "ab".repeat(4096)
+        );
+        api.reply("/api/memory/read?", 200, &page);
+        state.peek_live = true;
+        let report = panel_frame(
+            &ctx,
+            686.0,
+            &feed,
+            &mut state,
+            12.0,
+            vec![],
+            Default::default(),
+        );
+        assert_layout(&report, "peek");
+        let calls = api.calls.lock().unwrap().clone();
+        let read = calls
+            .iter()
+            .find(|(p, _)| p.contains("/api/memory/read"))
+            .expect("peek read");
+        assert!(
+            read.0.contains("live=1") && !read.0.contains("epoch="),
+            "{}",
+            read.0
+        );
+        let cell = feed.cells(&v0(), RIP, 1, true)[0];
+        assert!(cell.torn && cell.value() == Some(0xab));
+    }
+
+    #[test]
+    fn ctrl_g_focuses_goto_and_enter_jumps_then_returns_focus_to_hex() {
+        let (feed, _) = stopped_feed();
+        let ctx = egui::Context::default();
+        let mut state = MemoryViewState::default();
+        panel_frame(
+            &ctx,
+            1152.0,
+            &feed,
+            &mut state,
+            12.0,
+            vec![],
+            Default::default(),
+        );
+        panel_frame(
+            &ctx,
+            1152.0,
+            &feed,
+            &mut state,
+            12.0,
+            vec![key(Key::G, egui::Modifiers::COMMAND)],
+            egui::Modifiers::COMMAND,
+        );
+        panel_frame(
+            &ctx,
+            1152.0,
+            &feed,
+            &mut state,
+            12.0,
+            vec![],
+            Default::default(),
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(Id::new(GOTO_INPUT_ID))),
+            "Ctrl+G focuses go-to"
+        );
+
+        state.goto_input = "0x401010".into();
+        panel_frame(
+            &ctx,
+            1152.0,
+            &feed,
+            &mut state,
+            12.0,
+            vec![key(Key::Enter, egui::Modifiers::NONE)],
+            Default::default(),
+        );
+        assert_eq!(state.hex.cursor, Some(0x401010));
+        assert!(
+            !ctx.memory(|m| m.has_focus(Id::new(GOTO_INPUT_ID))),
+            "Enter drops TextEdit focus"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(Id::new("memory_hex_viewer"))),
+            "focus returns to hex"
+        );
+        assert!(
+            !state
+                .goto_feedback
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("Followed"),
+            "the same Enter must not also chase a pointer"
+        );
+        assert_eq!(state.nav.depth().0, 1);
+    }
+
+    #[test]
+    fn alt_arrows_navigate_history_with_altgr_and_modal_guards_plus_w_and_r() {
+        let ctx = egui::Context::default();
+        let mut state = MemoryViewState::default();
+        state.jump_to(0x401000);
+        state.jump_to(0x401100);
+        let run =
+            |state: &mut MemoryViewState, ev: egui::Event, m: egui::Modifiers, modal: bool| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        events: vec![ev],
+                        modifiers: m,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        shortcuts::set_modal_open(ctx, modal);
+                        handle_memory_shortcuts(ctx, state, false);
+                    },
+                );
+            };
+        let altgr = egui::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        run(&mut state, key(Key::ArrowLeft, altgr), altgr, false);
+        assert_eq!(
+            state.hex.cursor,
+            Some(0x401100),
+            "AltGr arrows never navigate"
+        );
+        run(
+            &mut state,
+            key(Key::ArrowLeft, egui::Modifiers::ALT),
+            egui::Modifiers::ALT,
+            true,
+        );
+        assert_eq!(state.hex.cursor, Some(0x401100), "modal suppresses history");
+        run(
+            &mut state,
+            key(Key::ArrowLeft, egui::Modifiers::ALT),
+            egui::Modifiers::ALT,
+            false,
+        );
+        assert_eq!(state.hex.cursor, Some(0x401000));
+        run(
+            &mut state,
+            key(Key::ArrowRight, egui::Modifiers::ALT),
+            egui::Modifiers::ALT,
+            false,
+        );
+        assert_eq!(state.hex.cursor, Some(0x401100));
+
+        run(
+            &mut state,
+            key(Key::W, egui::Modifiers::NONE),
+            Default::default(),
+            false,
+        );
+        assert_eq!(state.row_width_pref, RowWidthPref::Bytes8);
+        run(
+            &mut state,
+            key(Key::R, egui::Modifiers::SHIFT),
+            egui::Modifiers::SHIFT,
+            false,
+        );
+        assert!(!state.refresh_requested, "Shift+R belongs to Review");
+        run(
+            &mut state,
+            key(Key::R, egui::Modifiers::NONE),
+            Default::default(),
+            false,
+        );
+        assert!(state.refresh_requested);
+    }
+
+    #[test]
+    fn pointer_chase_follows_jumps_and_self_loop_never_grows_history() {
+        let (feed, _) = stopped_feed();
+        fill(&feed, 0x404000, false, |a| {
+            let slot = a & !7;
+            0x404000u64.to_le_bytes()[(a - slot) as usize]
+        });
+        let model = live_model(&feed);
+        let mut state = MemoryViewState::default();
+        state.jump_to(0x404000);
+        let lf = view::live_frame(&model, &state, Some(&feed));
+        let depth = state.nav.depth();
+        for _ in 0..50 {
+            view::follow_pointer(&model, &mut state, &lf);
+        }
+        assert_eq!(state.nav.depth(), depth, "self-loop records nothing");
+        assert!(state.goto_feedback.as_deref().unwrap().contains("itself"));
+
+        state.jump_to(0x404008);
+        view::follow_pointer(&model, &mut state, &lf);
+        assert_eq!(state.hex.cursor, Some(0x404000));
+        assert!(state.history_back());
+        assert_eq!(state.hex.cursor, Some(0x404008));
+
+        fill(&feed, 0x405000, false, |_| 0);
+        state.jump_to(0x405000);
+        view::follow_pointer(&model, &mut state, &lf);
+        assert_eq!(state.hex.cursor, Some(0x405000));
+        assert!(state.goto_feedback.as_deref().unwrap().contains("NULL"));
+    }
+
+    #[test]
+    fn stopped_frame_settles_and_publishes_the_memory_diagnostics_block() {
+        let (feed, _) = stopped_feed();
+        let ctx = egui::Context::default();
+        let mut state = MemoryViewState::default();
+        let mut report = MemoryLayoutReport::default();
+        for _ in 0..2 {
+            report = panel_frame(
+                &ctx,
+                1036.0,
+                &feed,
+                &mut state,
+                12.0,
+                vec![],
+                Default::default(),
+            );
+        }
+        assert!(
+            report.settled,
+            "all visible pages cached for the active epoch"
+        );
+        let model = live_model(&feed);
+        let lf = view::live_frame(&model, &state, Some(&feed));
+        let layout = compute_layout(1036.0, true, true, RowWidthPref::Auto, 12.0);
+        let d = view::diagnostics(&model, &state, &layout, &lf);
+        assert!(d.settled);
+        assert_eq!(d.epoch_rendered, Some(0));
+        assert_eq!(d.cursor.as_deref(), Some("0x000000401156"));
+        assert_eq!(d.drawer_placement, "right");
+        assert_eq!(d.source, "memory_api");
+        assert!(d.cache_bytes >= 4 * PAGE as usize);
+        assert!(d.frame_ms_p95.is_some());
+        let block = diag::latest_json();
+        assert!(block.get("settled").is_some() && block.get("bytes_per_row").is_some());
+    }
+
+    #[test]
+    fn missing_memory_api_falls_back_to_ir_without_touching_active_pid() {
+        let api = Arc::new(MockApi::default());
+        api.reply("/api/memory/targets", 404, r#"{"error":"not_found"}"#);
+        let feed = LiveFeed::new(
+            Arc::clone(&api) as Arc<dyn api::MemoryApi>,
+            Spawner::Inline,
+            None,
+        );
+        feed.tick(None);
+        let ir_model = sample_live_model();
+        let model = live_model(&feed);
+        assert_eq!(model.regions.len(), ir_model.regions.len());
+        assert_eq!(model.active_pid, ir_model.active_pid);
+        let ctx = egui::Context::default();
+        let mut state = MemoryViewState::default();
+        let report = panel_frame(
+            &ctx,
+            686.0,
+            &feed,
+            &mut state,
+            12.0,
+            vec![],
+            Default::default(),
+        );
+        assert_layout(&report, "ir fallback");
+        assert!(api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(p, _)| !p.contains("select")));
     }
 }

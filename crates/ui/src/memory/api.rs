@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+#[cfg(test)]
 pub const SCHEMA: u32 = 1;
 pub const MAPS_PAGE_LIMIT: usize = 2048;
 pub const MAPS_MAX_PAGES: usize = 8;
@@ -54,6 +55,7 @@ impl TargetDto {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TargetsDto {
+    #[allow(dead_code)]
     pub schema: u32,
     #[serde(default)]
     pub sandbox_backend: String,
@@ -86,6 +88,7 @@ pub struct RegionDto {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct MapsDto {
     pub schema: u32,
     pub target_id: String,
@@ -193,6 +196,7 @@ pub struct EvalResultDto {
 #[derive(Debug, Clone, Deserialize)]
 pub struct EvalDto {
     pub target_id: String,
+    #[allow(dead_code)]
     #[serde(default)]
     pub epoch: u64,
     pub result: EvalResultDto,
@@ -252,7 +256,10 @@ pub enum ApiError {
         current_epoch: Option<u64>,
     },
     /// `400` and other errors with a body.
-    Bad { error: String, detail: Option<String> },
+    Bad {
+        error: String,
+        detail: Option<String>,
+    },
     Parse(String),
 }
 
@@ -287,8 +294,7 @@ impl MemoryApi for UreqApi {
     }
 
     fn post(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
-        let req =
-            ureq::post(&crate::endpoints::surface(path)).timeout(Duration::from_millis(2000));
+        let req = ureq::post(&crate::endpoints::surface(path)).timeout(Duration::from_millis(2000));
         finish(req.send_json(body.clone()))
     }
 }
@@ -473,7 +479,10 @@ pub(crate) mod tests {
                 .unwrap()
                 .push((path.into(), std::thread::current().id()));
             let mut replies = self.replies.lock().unwrap();
-            match replies.iter().position(|(p, _, _)| path.starts_with(p.as_str())) {
+            match replies
+                .iter()
+                .position(|(p, _, _)| path.starts_with(p.as_str()))
+            {
                 Some(i) => {
                     let (_, s, b) = replies.remove(i);
                     Ok((s, b))
@@ -509,7 +518,9 @@ pub(crate) mod tests {
             }
             let ok = match name.as_str() {
                 "targets.json" => serde_json::from_str::<TargetsDto>(&raw).is_ok(),
-                "maps.json" | "maps_unchanged.json" => serde_json::from_str::<MapsDto>(&raw).is_ok(),
+                "maps.json" | "maps_unchanged.json" => {
+                    serde_json::from_str::<MapsDto>(&raw).is_ok()
+                }
                 "regs.json" => serde_json::from_str::<RegsDto>(&raw).is_ok(),
                 "read.json" | "read_masked_bp.json" | "read_holes.json" | "read_live_torn.json" => {
                     serde_json::from_str::<ReadDto>(&raw).is_ok()
@@ -527,7 +538,10 @@ pub(crate) mod tests {
             assert!(ok, "{name} failed to parse into its UI type");
             seen.push(name);
         }
-        assert!(seen.len() >= 17, "expected the full M1.1+M1.2 fixture set, got {seen:?}");
+        assert!(
+            seen.len() >= 17,
+            "expected the full M1.1+M1.2 fixture set, got {seen:?}"
+        );
     }
 
     #[test]
@@ -536,11 +550,19 @@ pub(crate) mod tests {
         api.reply("/api/memory/targets", 200, &fixture("targets.json"));
         api.reply("/api/memory/read?", 200, &fixture("read_masked_bp.json"));
         api.reply("/api/memory/read?", 409, &fixture("read_running_409.json"));
-        api.reply("/api/memory/read?", 409, &fixture("read_epoch_mismatch_409.json"));
+        api.reply(
+            "/api/memory/read?",
+            409,
+            &fixture("read_epoch_mismatch_409.json"),
+        );
         api.reply("/api/memory/read_batch", 200, &fixture("read_batch.json"));
         api.reply("/api/memory/eval", 200, &fixture("eval.json"));
         api.reply("/api/memory/eval", 400, &fixture("eval_error_400.json"));
-        api.reply("/api/memory/regs", 404, &fixture("error_unknown_target_404.json"));
+        api.reply(
+            "/api/memory/regs",
+            404,
+            &fixture("error_unknown_target_404.json"),
+        );
 
         let targets = fetch_targets(&api).unwrap();
         assert_eq!(targets.targets.len(), 2);
@@ -548,7 +570,11 @@ pub(crate) mod tests {
 
         let r = read(&api, "pid:40", 0x401190, 16, Some(0), false).unwrap();
         assert_eq!(r.chunk.masked_breakpoints[0].original, 0x55);
-        assert_eq!(r.chunk.bytes().unwrap()[6], 0x55, "masked byte is the original");
+        assert_eq!(
+            r.chunk.bytes().unwrap()[6],
+            0x55,
+            "masked byte is the original"
+        );
 
         assert_eq!(
             read(&api, "pid:40", 0x401180, 8, None, false).unwrap_err(),
@@ -566,7 +592,10 @@ pub(crate) mod tests {
         );
         let batch = read_batch(&api, "pid:40", &[(0x401194, 4)], Some(0), false).unwrap();
         assert_eq!(batch.results[2].holes[0].reason, "eperm");
-        assert_eq!(eval(&api, "pid:40", "$rip", None).unwrap().result.kind, "deref_u32");
+        assert_eq!(
+            eval(&api, "pid:40", "$rip", None).unwrap().result.kind,
+            "deref_u32"
+        );
         match eval(&api, "pid:40", "*0", None).unwrap_err() {
             ApiError::Bad { error, detail } => {
                 assert_eq!(error, "eval_failed");

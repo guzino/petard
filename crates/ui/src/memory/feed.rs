@@ -1,9 +1,12 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! M0 Memory tab data model: derives address-space regions, agent memory activity,
-//! guards, and honest target lifecycle state from existing IR, WS bus, Review, and Run feeds.
+//! Memory tab data model: derives address-space regions, agent memory activity, guards, and
+//! honest target lifecycle state from IR, WS bus, Review, and Run feeds, then overlays the
+//! live `/api/memory/*` view (full maps, target state, registers) when the control serves it.
 
+use super::api::{RegionDto, TargetDto};
+use super::live::{Availability, LiveFeed, RegsState};
 use crate::bus::BusState;
 use crate::ir_graph::feed::{IrFeedState, IrNodeDto};
 use crate::review::feed::{ConstraintItemDto, OpChipDto, ReviewFeedState};
@@ -67,6 +70,7 @@ pub struct MemoryRegionItem {
     pub size: u64,
     pub perms: String,
     pub path: String,
+    pub offset: u64,
     pub group: String,
     pub jit_like: bool,
     pub rwx: bool,
@@ -145,6 +149,113 @@ pub struct MemoryModel {
     pub guards: Vec<MemoryGuardItem>,
     pub review_rev: Option<u32>,
     pub sandbox_backend: String,
+    /// Live memory API view of the shown target; `None` when the control predates it.
+    pub live: Option<LiveView>,
+}
+
+/// Snapshot of the live feed taken once per frame for the shown target.
+#[derive(Debug, Clone, Default)]
+pub struct LiveView {
+    pub availability: Availability,
+    pub targets: Vec<TargetDto>,
+    pub target: Option<TargetDto>,
+    pub regs: Option<RegsState>,
+    pub maps_loaded: bool,
+    pub maps_total: u64,
+    pub regions: Vec<RegionDto>,
+    pub last_error: Option<String>,
+    pub pending_fetches: usize,
+    pub cache_bytes: usize,
+    pub last_fetch_ms: Option<u64>,
+    pub sandbox_backend: String,
+}
+
+impl LiveView {
+    /// Reads the feed for `chosen` (or the agent's active pid, read only; never selected).
+    pub fn capture(feed: &LiveFeed, chosen: Option<&str>, agent_active_pid: Option<&str>) -> Self {
+        feed.with(|s| {
+            let target = super::live::resolve_target(&s.targets, chosen, agent_active_pid).cloned();
+            let maps = target.as_ref().and_then(|t| s.maps.get(&t.target_id));
+            Self {
+                availability: s.availability,
+                targets: s.targets.clone(),
+                regs: target
+                    .as_ref()
+                    .and_then(|t| s.regs.get(&t.target_id).cloned()),
+                maps_loaded: maps.is_some(),
+                maps_total: maps
+                    .map(|m| m.total.max(m.regions.len() as u64))
+                    .unwrap_or(0),
+                regions: maps.map(|m| m.regions.clone()).unwrap_or_default(),
+                target,
+                last_error: s.last_error.clone(),
+                pending_fetches: s.pending_fetches,
+                cache_bytes: s.cache.bytes(),
+                last_fetch_ms: s.last_fetch_ms,
+                sandbox_backend: s.sandbox_backend.clone(),
+            }
+        })
+    }
+
+    pub fn target_id(&self) -> Option<&str> {
+        self.target.as_ref().map(|t| t.target_id.as_str())
+    }
+}
+
+/// Region id shared with the IR (`memory_region:0x<start>-0x<end>`), so Reveal in IR works.
+pub fn region_id(start: u64, end: u64) -> String {
+    format!("memory_region:0x{start:x}-0x{end:x}")
+}
+
+fn region_from_dto(r: &RegionDto) -> MemoryRegionItem {
+    let group = if r.group.is_empty() {
+        classify_region_group(&r.path, r.jit_like)
+    } else {
+        r.group.clone()
+    };
+    MemoryRegionItem {
+        id: region_id(r.start, r.end),
+        start: r.start,
+        end: r.end,
+        size: r.end.saturating_sub(r.start),
+        perms: r.perms.clone(),
+        path: r.path.clone(),
+        offset: r.offset,
+        group,
+        jit_like: r.jit_like,
+        rwx: r.rwx,
+        read_count: 0,
+        write_count: 0,
+        bp_count: 0,
+    }
+}
+
+/// Groups regions by key, preserving first-seen order by lowest start address.
+fn build_groups(regions: &[MemoryRegionItem]) -> Vec<RegionGroup> {
+    let mut group_order: Vec<String> = Vec::new();
+    let mut by_group: BTreeMap<String, Vec<MemoryRegionItem>> = BTreeMap::new();
+    for r in regions {
+        if !by_group.contains_key(&r.group) {
+            group_order.push(r.group.clone());
+        }
+        by_group.entry(r.group.clone()).or_default().push(r.clone());
+    }
+    group_order
+        .into_iter()
+        .filter_map(|key| {
+            let items = by_group.remove(&key)?;
+            Some(RegionGroup {
+                key,
+                total_size: items.iter().map(|r| r.size).sum(),
+                rwx: items.iter().any(|r| r.rwx),
+                jit_like: items.iter().any(|r| r.jit_like),
+                read_count: items.iter().map(|r| r.read_count).sum(),
+                write_count: items.iter().map(|r| r.write_count).sum(),
+                bp_count: items.iter().map(|r| r.bp_count).sum(),
+                regions: items,
+            })
+        })
+        .collect()
 }
 
 impl MemoryModel {
@@ -230,6 +341,7 @@ impl MemoryModel {
                         size: end.saturating_sub(start),
                         perms,
                         path,
+                        offset: prop_u64(n, "offset").unwrap_or(0),
                         group,
                         jit_like,
                         rwx,
@@ -321,35 +433,7 @@ impl MemoryModel {
                 }
             }
 
-            // Build region groups preserving first-seen order by lowest start address.
-            let mut group_order: Vec<String> = Vec::new();
-            let mut by_group: BTreeMap<String, Vec<MemoryRegionItem>> = BTreeMap::new();
-            for r in &regions {
-                if !by_group.contains_key(&r.group) {
-                    group_order.push(r.group.clone());
-                }
-                by_group.entry(r.group.clone()).or_default().push(r.clone());
-            }
-            for key in group_order {
-                if let Some(items) = by_group.remove(&key) {
-                    let total_size = items.iter().map(|r| r.size).sum();
-                    let rwx = items.iter().any(|r| r.rwx);
-                    let jit_like = items.iter().any(|r| r.jit_like);
-                    let read_count = items.iter().map(|r| r.read_count).sum();
-                    let write_count = items.iter().map(|r| r.write_count).sum();
-                    let bp_count = items.iter().map(|r| r.bp_count).sum();
-                    model.groups.push(RegionGroup {
-                        key,
-                        total_size,
-                        rwx,
-                        jit_like,
-                        read_count,
-                        write_count,
-                        bp_count,
-                        regions: items,
-                    });
-                }
-            }
+            model.groups = build_groups(&regions);
             model.regions = regions;
             model.ops.extend(ir_ops);
         }
@@ -514,6 +598,80 @@ impl MemoryModel {
         });
 
         model
+    }
+
+    /// Overlays the live memory API view. Without it (`404`, offline, not yet loaded) the
+    /// IR-derived model stays as the fallback. The agent's `active_pid` is never changed.
+    pub fn apply_live(&mut self, live: LiveView) {
+        if live.availability != Availability::Available {
+            self.live = Some(live);
+            return;
+        }
+        if !live.sandbox_backend.is_empty() {
+            self.sandbox_backend = live.sandbox_backend.clone();
+        }
+        let keep = matches!(
+            self.lifecycle,
+            Some(MemoryLifecycle::Offline) | Some(MemoryLifecycle::GatePending { .. })
+        );
+        match live.target.as_ref() {
+            None => {
+                if !keep && !matches!(self.lifecycle, Some(MemoryLifecycle::Exited { .. })) {
+                    self.lifecycle = Some(MemoryLifecycle::NoTarget);
+                }
+            }
+            Some(t) => {
+                if live.maps_loaded {
+                    let mut regions: Vec<MemoryRegionItem> =
+                        live.regions.iter().map(region_from_dto).collect();
+                    regions.sort_by_key(|r| (r.start, r.end));
+                    for op in &self.ops {
+                        let Some(r) = op
+                            .addr
+                            .and_then(|a| find_containing_region_mut(&mut regions, a))
+                        else {
+                            continue;
+                        };
+                        match op.kind {
+                            MemoryOpKind::Read => r.read_count += 1,
+                            MemoryOpKind::Write | MemoryOpKind::Gate => r.write_count += 1,
+                            MemoryOpKind::Breakpoint => r.bp_count += 1,
+                        }
+                    }
+                    self.groups = build_groups(&regions);
+                    self.regions = regions;
+                    self.maps_total = live.maps_total as usize;
+                }
+                if let Some(regs) = live.regs.as_ref() {
+                    self.active_tid = Some(regs.tid.to_string());
+                }
+                let pid = t.pid.to_string();
+                let program = if t.program.is_empty() {
+                    "target".to_string()
+                } else {
+                    path_basename(&t.program).to_string()
+                };
+                if !keep {
+                    self.lifecycle = Some(if t.is_running() {
+                        MemoryLifecycle::Running { pid, program }
+                    } else if t.is_stopped() {
+                        MemoryLifecycle::Stopped {
+                            pid,
+                            program,
+                            ir_regions: self.ir_regions_count,
+                            maps_total: self.maps_total,
+                        }
+                    } else {
+                        MemoryLifecycle::Exited {
+                            pid,
+                            program,
+                            op_count: self.ops.len(),
+                        }
+                    });
+                }
+            }
+        }
+        self.live = Some(live);
     }
 }
 
