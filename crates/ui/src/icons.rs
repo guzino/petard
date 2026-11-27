@@ -158,6 +158,42 @@ pub fn paint_nav_icon(p: &Painter, c: Pos2, id: NavId, color: Color32) {
     }
 }
 
+/// Paints a crisp hollow-stroke `panel-left` (`left_side = true`) or `panel-right`
+/// (`left_side = false`) toggle icon matching the nav icon family.
+/// When `expanded` is true, the controlled rail pane gets a subtle tinted fill so
+/// expanded vs collapsed state reads at a glance.
+pub fn panel_toggle(p: &Painter, c: Pos2, left_side: bool, expanded: bool, color: Color32) {
+    let stroke = Stroke::new(1.65_f32, color);
+    let frame = Rect::from_center_size(c, Vec2::new(18.0, 14.5));
+    let div_x = if left_side {
+        frame.left() + 5.6
+    } else {
+        frame.right() - 5.6
+    };
+    if expanded {
+        let rail = if left_side {
+            Rect::from_min_max(
+                Pos2::new(frame.left() + 0.8, frame.top() + 0.8),
+                Pos2::new(div_x, frame.bottom() - 0.8),
+            )
+        } else {
+            Rect::from_min_max(
+                Pos2::new(div_x, frame.top() + 0.8),
+                Pos2::new(frame.right() - 0.8, frame.bottom() - 0.8),
+            )
+        };
+        p.rect_filled(rail, CornerRadius::same(2), color.gamma_multiply(0.24));
+    }
+    p.rect_stroke(frame, CornerRadius::same(3), stroke, StrokeKind::Middle);
+    p.line_segment(
+        [
+            Pos2::new(div_x, frame.top() + 0.5),
+            Pos2::new(div_x, frame.bottom() - 0.5),
+        ],
+        stroke,
+    );
+}
+
 /// Paints a minimal crisp Settings gear icon for the titlebar right-side controls.
 pub fn paint_settings_gear(p: &Painter, c: Pos2, color: Color32) {
     let stroke = Stroke::new(1.5_f32, color);
