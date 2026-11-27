@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Semantic IR Graph panel: poll surface `/api/ir`, lay out, paint with egui.
+//! Semantic IR Graph panel: poll surface `/api/ir`, lay out, handle navigation, paint with egui.
 
 pub mod feed;
 pub mod layout;
@@ -10,9 +10,18 @@ pub mod paint;
 pub use feed::{spawn_ir_poller, IrFeedState};
 
 use crate::theme::Tokens;
-use eframe::egui::{self, Align2, CornerRadius, FontId, Pos2, Rect, Sense, Ui, Vec2};
-use layout::{initial_view, layout_graph, LaidGraph, LayoutOptions};
-use std::collections::HashSet;
+use eframe::egui::{
+    self, Align2, CornerRadius, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Ui, Vec2,
+};
+use layout::{
+    fit_all_view, focus_card_view, initial_view, layout_graph, neighbors, reset_100_view, CardKind,
+    LaidGraph, LayoutOptions,
+};
+use std::collections::{BTreeSet, HashSet};
+
+const ZOOM_MIN: f32 = 0.25;
+const ZOOM_MAX: f32 = 2.5;
+const TOOLBAR_ZOOM_STEP: f32 = 1.15;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ViewTransform {
@@ -68,7 +77,7 @@ pub enum ChromeAction {
     TogglePastProcesses,
 }
 
-/// Kept in PR 0 for `main.rs::draw_review_stub`; PR C removes this and moves selection to the popover.
+/// Kept in PR 0/B for `main.rs::draw_review_stub`; PR C removes this and moves selection to the popover.
 #[derive(Debug, Clone)]
 pub struct SelectedDetail {
     pub id: String,
@@ -78,18 +87,28 @@ pub struct SelectedDetail {
     pub props_peek: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingFit {
+    None,
+    Initial,
+    FitAll,
+    Reset100,
+}
+
 #[derive(Debug, Clone)]
 pub struct IrViewState {
     pub xf: ViewTransform,
     pub locked: bool,
     pub selected: Option<String>,
-    #[allow(dead_code)]
     pub hovered: Option<String>,
     pub expanded_groups: HashSet<String>,
     pub show_past_processes: bool,
     pub popover_rect: Option<Rect>,
     layout: LaidGraph,
-    fit_pending: bool,
+    layout_dirty: bool,
+    last_card_ids: BTreeSet<String>,
+    pending_fit: PendingFit,
+    primary_drag_started_on_card: bool,
 }
 
 impl Default for IrViewState {
@@ -103,7 +122,10 @@ impl Default for IrViewState {
             show_past_processes: false,
             popover_rect: None,
             layout: LaidGraph::default(),
-            fit_pending: true,
+            layout_dirty: true,
+            last_card_ids: BTreeSet::new(),
+            pending_fit: PendingFit::Initial,
+            primary_drag_started_on_card: false,
         }
     }
 }
@@ -137,23 +159,78 @@ pub fn hit_test(graph: &LaidGraph, xf: &ViewTransform, pos: Pos2) -> Option<Stri
     None
 }
 
+fn hit_test_expand_pill(graph: &LaidGraph, xf: &ViewTransform, pos: Pos2) -> Option<String> {
+    for card in graph.cards.iter().rev() {
+        if let (CardKind::MemoryGroup { key, .. }, Some(expand_rect)) =
+            (&card.kind, card.expand_rect)
+        {
+            if xf.rect_to_screen(expand_rect).contains(pos) {
+                return Some(key.clone());
+            }
+        }
+    }
+    None
+}
+
+fn hit_test_collapse_pill(graph: &LaidGraph, xf: &ViewTransform, pos: Pos2) -> Option<String> {
+    for frame in graph.group_frames.iter().rev() {
+        if xf.rect_to_screen(frame.collapse_rect).contains(pos) {
+            return Some(frame.key.clone());
+        }
+    }
+    None
+}
+
+pub(crate) fn pointer_in_popover(view: &IrViewState, pos: Option<Pos2>) -> bool {
+    matches!((view.popover_rect, pos), (Some(rect), Some(p)) if rect.contains(p))
+}
+
+pub(crate) fn zoom_about(xf: &mut ViewTransform, anchor_screen: Pos2, new_zoom: f32) {
+    let clamped = new_zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+    let old = xf.zoom.max(1e-4);
+    let world_before = (anchor_screen.to_vec2() - xf.pan) / old;
+    xf.zoom = clamped;
+    xf.pan = anchor_screen.to_vec2() - world_before * clamped;
+}
+
 fn sync_layout(view: &mut IrViewState, feed: &IrFeedState) {
     let Some(graph) = feed.graph.as_ref() else {
         return;
     };
-    if view.layout.version == graph.version && !view.layout.cards.is_empty() {
+    let version_changed = view.layout.version != graph.version || view.layout.cards.is_empty();
+    if !view.layout_dirty && !version_changed {
         return;
     }
-    if view.locked && !view.layout.cards.is_empty() {
-        // Keep positions; refresh labels/edges in place if ids match.
+    // Lock freezes layout and skips auto re-fit across live polls (unless user explicitly toggled options).
+    if view.locked && !view.layout_dirty && !view.layout.cards.is_empty() {
         return;
     }
+
     let opts = LayoutOptions {
         expanded_groups: &view.expanded_groups,
         show_past_processes: view.show_past_processes,
     };
-    view.layout = layout_graph(graph, &opts);
-    view.fit_pending = true;
+    let next = layout_graph(graph, &opts);
+    let next_ids: BTreeSet<String> = next.cards.iter().map(|c| c.id.clone()).collect();
+    let card_set_changed = next_ids != view.last_card_ids;
+    let was_empty = view.last_card_ids.is_empty();
+
+    if let Some(sel) = view.selected.as_deref() {
+        if !next_ids.contains(sel) {
+            view.selected = None;
+            view.popover_rect = None;
+        }
+    }
+
+    view.layout = next;
+    view.last_card_ids = next_ids;
+    let user_toggled = view.layout_dirty;
+    view.layout_dirty = false;
+
+    // Auto-fit on initial load or when unlocked and the card set changed (not on prop-only bumps).
+    if was_empty || (!view.locked && card_set_changed && !user_toggled) {
+        view.pending_fit = PendingFit::Initial;
+    }
 }
 
 pub fn draw_ir_panel(
@@ -164,14 +241,11 @@ pub fn draw_ir_panel(
     view: &mut IrViewState,
 ) {
     sync_layout(view, feed);
-    view.popover_rect = None;
 
-    if let Some(action) = paint::draw_header(ui, t, &view.layout, view.show_past_processes) {
-        apply_chrome_action(view, action);
-    }
+    let mut pending_action = paint::draw_header(ui, t, &view.layout, view.show_past_processes);
     ui.add_space(6.0);
 
-    // Reserve chrome (status + zoom + selection) so canvas + footer stay in-panel.
+    // Reserve fixed footer budget so the canvas never underlaps the app footer.
     let chrome_budget = 48.0_f32;
     let canvas_h = (ui.available_height() - chrome_budget).max(80.0);
     let (canvas_rect, canvas_resp) = ui.allocate_exact_size(
@@ -183,7 +257,17 @@ pub fn draw_ir_panel(
     ui.painter()
         .rect_filled(canvas_rect, CornerRadius::ZERO, t.bg_deep);
 
+    if let Some(action) = pending_action.take() {
+        apply_chrome_action(view, action, canvas_rect);
+    }
+
+    // Keyboard shortcuts (section 2.5): only when no text field holds focus.
+    if !ui.ctx().wants_keyboard_input() {
+        handle_keyboard_shortcuts(ui, view, canvas_rect);
+    }
+
     if view.layout.cards.is_empty() {
+        view.popover_rect = None;
         let msg = if let Some(err) = &feed.last_error {
             format!("No IR yet\n{err}")
         } else {
@@ -197,63 +281,229 @@ pub fn draw_ir_panel(
             t.muted,
         );
     } else {
-        if view.fit_pending {
-            view.xf = initial_view(&view.layout, canvas_rect);
-            view.fit_pending = false;
+        apply_pending_fit(view, canvas_rect);
+        handle_canvas_input(ui, view, &canvas_resp, canvas_rect);
+
+        // If clicks toggled expand/collapse or past processes, re-sync before painting.
+        if view.layout_dirty {
+            sync_layout(view, feed);
+            apply_pending_fit(view, canvas_rect);
         }
-        handle_canvas_input(ui, view, &canvas_resp);
-        let hl = Highlight {
-            focus: view.selected.clone(),
-            set: HashSet::new(),
+
+        let focus = view.hovered.clone().or_else(|| view.selected.clone());
+        let hl = match focus {
+            Some(id) => {
+                let set = neighbors(&view.layout, &id);
+                Highlight {
+                    focus: Some(id),
+                    set,
+                }
+            }
+            None => Highlight::default(),
         };
         let painter = ui.painter().with_clip_rect(canvas_rect);
         paint::paint_graph(&painter, t, &view.layout, &view.xf, &hl);
+
+        // PR C updates `view.popover_rect` from `paint::draw_selection_popover` here.
+        view.popover_rect = None;
     }
 
     ui.add_space(4.0);
     if let Some(action) = paint::draw_footer(ui, t, feed, &view.layout, view) {
-        apply_chrome_action(view, action);
+        apply_chrome_action(view, action, canvas_rect);
+        if view.layout_dirty {
+            sync_layout(view, feed);
+        }
+        apply_pending_fit(view, canvas_rect);
     }
 }
 
-fn apply_chrome_action(view: &mut IrViewState, action: ChromeAction) {
+fn apply_pending_fit(view: &mut IrViewState, canvas_rect: Rect) {
+    match view.pending_fit {
+        PendingFit::None => {}
+        PendingFit::Initial => {
+            view.xf = initial_view(&view.layout, canvas_rect);
+            view.pending_fit = PendingFit::None;
+        }
+        PendingFit::FitAll => {
+            view.xf = fit_all_view(&view.layout, canvas_rect);
+            view.pending_fit = PendingFit::None;
+        }
+        PendingFit::Reset100 => {
+            view.xf = reset_100_view(&view.layout, view.selected.as_deref(), canvas_rect);
+            view.pending_fit = PendingFit::None;
+        }
+    }
+}
+
+fn apply_chrome_action(view: &mut IrViewState, action: ChromeAction, canvas_rect: Rect) {
     match action {
         ChromeAction::ToggleLock => view.locked = !view.locked,
-        ChromeAction::ZoomIn => view.xf.zoom = (view.xf.zoom * 1.12).clamp(0.25, 3.0),
-        ChromeAction::ZoomOut => view.xf.zoom = (view.xf.zoom / 1.12).clamp(0.25, 3.0),
-        ChromeAction::FitAll => view.fit_pending = true,
-        ChromeAction::Reset100 => view.xf.zoom = 1.0,
+        ChromeAction::ZoomIn => {
+            let next = view.xf.zoom * TOOLBAR_ZOOM_STEP;
+            zoom_about(&mut view.xf, canvas_rect.center(), next);
+        }
+        ChromeAction::ZoomOut => {
+            let next = view.xf.zoom / TOOLBAR_ZOOM_STEP;
+            zoom_about(&mut view.xf, canvas_rect.center(), next);
+        }
+        ChromeAction::FitAll => {
+            view.pending_fit = PendingFit::FitAll;
+            apply_pending_fit(view, canvas_rect);
+        }
+        ChromeAction::Reset100 => {
+            view.pending_fit = PendingFit::Reset100;
+            apply_pending_fit(view, canvas_rect);
+        }
         ChromeAction::TogglePastProcesses => {
             view.show_past_processes = !view.show_past_processes;
+            view.layout_dirty = true;
         }
     }
 }
 
-fn handle_canvas_input(ui: &mut Ui, view: &mut IrViewState, resp: &egui::Response) {
+fn handle_keyboard_shortcuts(ui: &Ui, view: &mut IrViewState, canvas_rect: Rect) {
+    let mut action: Option<ChromeAction> = None;
+    let mut clear_selection = false;
+
+    ui.input(|i| {
+        if i.key_pressed(Key::Escape) {
+            clear_selection = true;
+        } else if i.key_pressed(Key::F) {
+            action = Some(ChromeAction::FitAll);
+        } else if i.key_pressed(Key::Num0) {
+            action = Some(ChromeAction::Reset100);
+        } else if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
+            action = Some(ChromeAction::ZoomIn);
+        } else if i.key_pressed(Key::Minus) {
+            action = Some(ChromeAction::ZoomOut);
+        } else if i.key_pressed(Key::L) {
+            action = Some(ChromeAction::ToggleLock);
+        }
+    });
+
+    if clear_selection {
+        view.selected = None;
+        view.popover_rect = None;
+    }
+    if let Some(act) = action {
+        apply_chrome_action(view, act, canvas_rect);
+    }
+}
+
+fn handle_canvas_input(
+    ui: &mut Ui,
+    view: &mut IrViewState,
+    resp: &egui::Response,
+    canvas_rect: Rect,
+) {
+    let ptr_pos = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+
+    // Popover input isolation (section 2.7): ignore all canvas pointer/wheel input inside popover.
+    if pointer_in_popover(view, ptr_pos) {
+        view.hovered = None;
+        return;
+    }
+
+    // Track hover state and set cursor affordance.
+    let hovered_card = if resp.hovered() {
+        ptr_pos.and_then(|p| hit_test(&view.layout, &view.xf, p))
+    } else {
+        None
+    };
+    let hovered_pill = if resp.hovered() {
+        ptr_pos.is_some_and(|p| {
+            hit_test_expand_pill(&view.layout, &view.xf, p).is_some()
+                || hit_test_collapse_pill(&view.layout, &view.xf, p).is_some()
+        })
+    } else {
+        false
+    };
+    view.hovered = hovered_card.clone();
+
+    // Wheel / pinch zoom toward cursor (0.25..=2.5).
     if resp.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll.abs() > 0.1 {
-            let old = view.xf.zoom;
-            let factor = if scroll > 0.0 { 1.08 } else { 1.0 / 1.08 };
-            view.xf.zoom = (view.xf.zoom * factor).clamp(0.25, 3.0);
-            if let Some(ptr) = resp.hover_pos() {
-                // Zoom toward pointer.
-                let before = (ptr.to_vec2() - view.xf.pan) / old;
-                view.xf.pan = ptr.to_vec2() - before * view.xf.zoom;
-            }
+        let (zoom_delta, scroll_y) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y));
+        if (zoom_delta - 1.0).abs() > 1e-4 {
+            let anchor = ptr_pos.unwrap_or_else(|| canvas_rect.center());
+            let next = view.xf.zoom * zoom_delta;
+            zoom_about(&mut view.xf, anchor, next);
+        } else if scroll_y.abs() > 0.1 {
+            let factor = (1.0 + scroll_y * 0.0025).clamp(0.85, 1.18);
+            let anchor = ptr_pos.unwrap_or_else(|| canvas_rect.center());
+            let next = view.xf.zoom * factor;
+            zoom_about(&mut view.xf, anchor, next);
         }
     }
-    if resp.dragged()
-        && (ui.input(|i| i.pointer.secondary_down() || i.pointer.middle_down())
-            || view.selected.is_none())
-    {
+
+    // Panning:
+    // - Middle or right drag pans from anywhere (including over cards).
+    // - Left drag on empty canvas ALWAYS pans, even when a node is selected.
+    if resp.drag_started_by(PointerButton::Primary) {
+        let start_pos = resp.interact_pointer_pos().or(ptr_pos);
+        view.primary_drag_started_on_card = start_pos
+            .and_then(|p| hit_test(&view.layout, &view.xf, p))
+            .is_some();
+    }
+    if resp.drag_stopped() {
+        view.primary_drag_started_on_card = false;
+    }
+
+    let secondary_or_middle = ui.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
+    let primary_panning =
+        resp.dragged_by(PointerButton::Primary) && !view.primary_drag_started_on_card;
+    let is_panning = (resp.dragged() && secondary_or_middle) || primary_panning;
+    if is_panning {
         view.xf.pan += resp.drag_delta();
     }
 
-    if resp.clicked() {
-        view.selected = resp
-            .interact_pointer_pos()
-            .and_then(|pos| hit_test(&view.layout, &view.xf, pos));
+    // Double-click (check before single click so toggle/focus wins cleanly).
+    if resp.double_clicked_by(PointerButton::Primary) {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some(card_id) = hit_test(&view.layout, &view.xf, pos) {
+                let collapsed_key = view.layout.cards.iter().find_map(|c| {
+                    if c.id == card_id {
+                        if let CardKind::MemoryGroup { key, .. } = &c.kind {
+                            return Some(key.clone());
+                        }
+                    }
+                    None
+                });
+                if let Some(key) = collapsed_key {
+                    view.expanded_groups.insert(key);
+                    view.layout_dirty = true;
+                } else if let Some(xf) = focus_card_view(&view.layout, &card_id, canvas_rect) {
+                    view.xf = xf;
+                }
+            } else {
+                view.xf = fit_all_view(&view.layout, canvas_rect);
+            }
+        }
+    } else if resp.clicked_by(PointerButton::Primary) {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some(key) = hit_test_expand_pill(&view.layout, &view.xf, pos) {
+                view.expanded_groups.insert(key);
+                view.layout_dirty = true;
+            } else if let Some(key) = hit_test_collapse_pill(&view.layout, &view.xf, pos) {
+                view.expanded_groups.remove(&key);
+                view.layout_dirty = true;
+            } else {
+                view.selected = hit_test(&view.layout, &view.xf, pos);
+                if view.selected.is_none() {
+                    view.popover_rect = None;
+                }
+            }
+        }
+    }
+
+    if is_panning {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if resp.hovered() {
+        if hovered_card.is_some() || hovered_pill {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        } else {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        }
     }
 }
 
@@ -263,13 +513,13 @@ mod tests {
     use crate::ir_graph::feed::{IrEdgeDto, IrGraphDto, IrNodeDto};
     use std::collections::BTreeMap;
 
-    fn sample_graph() -> IrGraphDto {
+    fn sample_graph(version: u32) -> IrGraphDto {
         IrGraphDto {
             type_name: None,
-            version: 1,
+            version,
             phase: 1,
             updated_at_unix_ms: 0,
-            active_process_id: None,
+            active_process_id: Some("process:1".into()),
             sandbox_backend: String::new(),
             source: "test".into(),
             node_count: 2,
@@ -277,17 +527,17 @@ mod tests {
             truncated: false,
             nodes: vec![
                 IrNodeDto {
-                    id: "block_0".into(),
-                    kind: "block".into(),
-                    label: "entry".into(),
+                    id: "process:1".into(),
+                    kind: "process".into(),
+                    label: "hello".into(),
                     class: "logic".into(),
                     props: BTreeMap::new(),
                     display: None,
                 },
                 IrNodeDto {
                     id: "mem_0".into(),
-                    kind: "memory".into(),
-                    label: "buf".into(),
+                    kind: "memory_region".into(),
+                    label: "[stack]".into(),
                     class: "memory".into(),
                     props: BTreeMap::new(),
                     display: None,
@@ -295,10 +545,10 @@ mod tests {
             ],
             edges: vec![IrEdgeDto {
                 id: "edge_0".into(),
-                kind: "reads".into(),
-                from: "block_0".into(),
+                kind: "contains".into(),
+                from: "process:1".into(),
                 to: "mem_0".into(),
-                flow: "data".into(),
+                flow: "memory".into(),
                 derived: false,
             }],
         }
@@ -318,8 +568,80 @@ mod tests {
     }
 
     #[test]
+    fn zoom_about_keeps_anchor_point_fixed() {
+        let mut xf = ViewTransform {
+            zoom: 1.0,
+            pan: Vec2::new(100.0, 50.0),
+        };
+        let anchor = Pos2::new(340.0, 220.0);
+        let world_before = xf.to_world(anchor);
+        zoom_about(&mut xf, anchor, 1.45);
+        let world_after = xf.to_world(anchor);
+        assert!((world_after.x - world_before.x).abs() < 1e-3);
+        assert!((world_after.y - world_before.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn popover_rect_isolates_pointer_input() {
+        let mut view = IrViewState::default();
+        assert!(!pointer_in_popover(&view, Some(Pos2::new(150.0, 150.0))));
+
+        view.popover_rect = Some(Rect::from_min_size(
+            Pos2::new(100.0, 100.0),
+            Vec2::new(300.0, 240.0),
+        ));
+        assert!(pointer_in_popover(&view, Some(Pos2::new(200.0, 180.0))));
+        assert!(!pointer_in_popover(&view, Some(Pos2::new(50.0, 180.0))));
+        assert!(!pointer_in_popover(&view, None));
+    }
+
+    #[test]
+    fn sync_layout_respects_lock_and_card_set_refit_policy() {
+        let mut view = IrViewState::default();
+        let mut feed = IrFeedState {
+            graph: Some(sample_graph(1)),
+            reachable: true,
+            ..Default::default()
+        };
+        sync_layout(&mut view, &feed);
+        assert_eq!(view.layout.cards.len(), 2);
+        assert_eq!(view.pending_fit, PendingFit::Initial);
+        view.pending_fit = PendingFit::None;
+
+        // Prop-only version bump (same card ids) does NOT re-fit.
+        feed.graph = Some(sample_graph(2));
+        sync_layout(&mut view, &feed);
+        assert_eq!(view.layout.version, 2);
+        assert_eq!(view.pending_fit, PendingFit::None);
+
+        // Lock freezes layout across new versions with new nodes.
+        view.locked = true;
+        let mut g3 = sample_graph(3);
+        g3.nodes.push(IrNodeDto {
+            id: "thread:1".into(),
+            kind: "thread".into(),
+            label: "tid 1".into(),
+            class: "logic".into(),
+            props: BTreeMap::new(),
+            display: None,
+        });
+        feed.graph = Some(g3);
+        sync_layout(&mut view, &feed);
+        assert_eq!(view.layout.version, 2);
+        assert_eq!(view.layout.cards.len(), 2);
+        assert_eq!(view.pending_fit, PendingFit::None);
+
+        // Unlocking applies the new card set and schedules initial re-fit.
+        view.locked = false;
+        sync_layout(&mut view, &feed);
+        assert_eq!(view.layout.version, 3);
+        assert_eq!(view.layout.cards.len(), 3);
+        assert_eq!(view.pending_fit, PendingFit::Initial);
+    }
+
+    #[test]
     fn layout_hit_test_and_neighbors_contract() {
-        let graph = sample_graph();
+        let graph = sample_graph(1);
         let expanded = HashSet::new();
         let opts = LayoutOptions {
             expanded_groups: &expanded,
@@ -335,11 +657,8 @@ mod tests {
         let hit = hit_test(&laid, &xf, first.rect.center());
         assert_eq!(hit.as_deref(), Some(first.id.as_str()));
 
-        let nb = layout::neighbors(&laid, "block_0");
-        assert!(nb.contains("block_0"));
+        let nb = layout::neighbors(&laid, "process:1");
+        assert!(nb.contains("process:1"));
         assert!(nb.contains("mem_0"));
-
-        let view = IrViewState::default();
-        assert!(view.popover_rect.is_none());
     }
 }
