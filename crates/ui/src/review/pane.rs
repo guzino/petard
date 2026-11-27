@@ -17,7 +17,9 @@ use crate::review::layout::{
     DOCKED_MIN_WIDTH, MODE_ANIMATION_SECS,
 };
 use crate::review::navigator::draw_change_story;
-use crate::review::steer::{draw_steer_bar, handle_review_shortcuts};
+use crate::review::steer::{
+    draw_steer_action_row, draw_steer_upper_chrome, handle_review_shortcuts,
+};
 use crate::review::{DiffLayoutPref, ReviewAction, ReviewMode, ReviewTab, ReviewViewState};
 use crate::theme::Tokens;
 use eframe::egui::{
@@ -29,6 +31,30 @@ use std::time::Duration;
 
 const TOP_BAR_HEIGHT: f32 = 52.0;
 const FOOTER_HEIGHT: f32 = 56.0;
+/// Exact fixed height reserved at the very bottom for the sticky Steer action row (`Reject`,
+/// `+ Constraint`, `Approve rev N` / `Approved + Export v`) + its top hairline.
+pub const STEER_ACTION_ROW_HEIGHT: f32 = 40.0;
+/// Minimum diff viewport height preserved whenever the panel has room above the sticky action row.
+pub const MIN_DIFF_BODY_HEIGHT: f32 = 96.0;
+
+/// Partitions `avail_h` (vertical space below the Review header + provenance block) into:
+/// `(body_h, upper_bottom_cap_h, action_row_h)` with the strict invariant:
+/// `body_h + upper_bottom_cap_h + action_row_h <= avail_h`.
+///
+/// The sticky Steer action row ALWAYS receives `STEER_ACTION_ROW_HEIGHT` (clamped only if the
+/// entire remaining panel is shorter than 40 px), the diff body retains at least
+/// `MIN_DIFF_BODY_HEIGHT` whenever possible, and the growable accountability + inline-form strip
+/// gets its exact last-frame measured height up to the remaining budget (scrolling smoothly if
+/// constrained). Zero hardcoded form/row height guesses, zero footer clipping.
+pub fn split_review_vertical_budget(avail_h: f32, measured_upper_h: f32) -> (f32, f32, f32) {
+    let avail = avail_h.max(0.0);
+    let action_h = STEER_ACTION_ROW_HEIGHT.min(avail);
+    let rem_after_action = (avail - action_h).max(0.0);
+    let max_upper = (rem_after_action - MIN_DIFF_BODY_HEIGHT).max(0.0);
+    let upper_h = measured_upper_h.max(0.0).min(max_upper);
+    let body_h = (rem_after_action - upper_h).max(0.0);
+    (body_h, upper_h, action_h)
+}
 
 /// Renders the right-hand Human Review shell (`Collapsed` | `Docked` | `Expanded`), handling
 /// narrow-window overlay drawer fallback (`< 900 px`), animated preset transitions, splitter
@@ -442,171 +468,195 @@ fn draw_open_review_body(
     );
     ui.add_space(5.0);
 
-    // Reserve bottom space for the accountability strip + sticky Steer Bar so the diff viewport
-    // never clips or pushes the Approve / Reject controls off-screen.
-    let bottom_est = estimate_bottom_chrome_height(view, state);
-    let body_h = (ui.available_height() - bottom_est).max(110.0);
+    // Partition remaining panel height into exact non-overlapping regions (zero spacing leak):
+    //   1) Diff viewport (`body_h`)
+    //   2) Measured accountability + upper steer chrome (`upper_cap_h`, scrolls if constrained)
+    //   3) Sticky Steer action row (`action_h`, always pinned above panel bottom)
+    let avail_h = ui.available_height();
+    let (body_h, upper_cap_h, action_h) =
+        split_review_vertical_budget(avail_h, state.measured_upper_bottom_h);
     let body_w = ui.available_width().max(160.0);
 
     let mut fold_req: Option<FoldExpandRequest> = None;
+    let mut measured_upper_h = 0.0_f32;
 
-    ui.allocate_ui_with_layout(
-        Vec2::new(body_w, body_h),
-        Layout::top_down(Align::Min),
-        |ui| {
-            ui.set_min_height(body_h);
-            ui.set_max_height(body_h);
-            if state.tab == ReviewTab::Ir {
-                draw_ir_diff_tab(ui, t, view, feed_slot, &mut state.ir_raw_open);
-                return;
-            }
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
 
-            let units = build_change_units(&view.files);
-            if state.active_unit_id.is_none() {
-                state.active_unit_id = units.first().map(|u| u.id.clone());
-            }
+        ui.allocate_ui_with_layout(
+            Vec2::new(body_w, body_h),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.set_min_height(body_h);
+                ui.set_max_height(body_h);
+                ui.set_clip_rect(ui.max_rect());
+                if state.tab == ReviewTab::Ir {
+                    draw_ir_diff_tab(ui, t, view, feed_slot, &mut state.ir_raw_open);
+                    return;
+                }
 
-            if state.mode == ReviewMode::Expanded {
-                let total_w = ui.available_width();
-                let avail_h = ui.available_height().max(90.0);
-                let story_w = CHANGE_STORY_EXPANDED_WIDTH.min((total_w * 0.34).max(160.0));
-                let diff_w = (total_w - story_w - 9.0).max(180.0);
+                let units = build_change_units(&view.files);
+                if state.active_unit_id.is_none() {
+                    state.active_unit_id = units.first().map(|u| u.id.clone());
+                }
 
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(story_w, avail_h),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            let nav = draw_change_story(
-                                ui,
-                                t,
-                                &units,
-                                state.active_unit_id.as_deref(),
-                                &state.reviewed_hunks,
-                                false,
-                                &mut state.docked_story_open,
-                            );
-                            apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
-                        },
+                if state.mode == ReviewMode::Expanded {
+                    let total_w = ui.available_width();
+                    let avail_inner_h = ui.available_height().max(60.0);
+                    let story_w = CHANGE_STORY_EXPANDED_WIDTH.min((total_w * 0.34).max(160.0));
+                    let diff_w = (total_w - story_w - 9.0).max(180.0);
+
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(story_w, avail_inner_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                let nav = draw_change_story(
+                                    ui,
+                                    t,
+                                    &units,
+                                    state.active_unit_id.as_deref(),
+                                    &state.reviewed_hunks,
+                                    false,
+                                    &mut state.docked_story_open,
+                                );
+                                apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
+                            },
+                        );
+
+                        // Quiet vertical hairline between Change Story and Diff Explorer.
+                        let (sep_r, _) =
+                            ui.allocate_exact_size(Vec2::new(1.0, avail_inner_h), Sense::hover());
+                        ui.painter().line_segment(
+                            [sep_r.center_top(), sep_r.center_bottom()],
+                            Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
+                        );
+
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(diff_w, avail_inner_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                let diff_out = draw_source_diff(
+                                    ui,
+                                    t,
+                                    view,
+                                    &units,
+                                    state.resolved_split,
+                                    state.active_unit_id.as_deref(),
+                                    &state.reviewed_hunks,
+                                    &state.expanded_gaps,
+                                    state.expanded_rev,
+                                    &mut state.pending_scroll_to_unit,
+                                    &mut state.cache,
+                                );
+                                apply_nav_response(
+                                    state,
+                                    diff_out.jump_to_unit,
+                                    diff_out.toggle_reviewed,
+                                );
+                                fold_req = diff_out.expand_fold;
+                                actions.extend(diff_out.actions);
+                            },
+                        );
+                    });
+                } else {
+                    // Docked mode: compact collapsible Change Story (<= 5 rows) above the diff viewport.
+                    let nav = draw_change_story(
+                        ui,
+                        t,
+                        &units,
+                        state.active_unit_id.as_deref(),
+                        &state.reviewed_hunks,
+                        true,
+                        &mut state.docked_story_open,
                     );
+                    apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
 
-                    // Quiet vertical hairline between Change Story and Diff Explorer.
-                    let (sep_r, _) =
-                        ui.allocate_exact_size(Vec2::new(1.0, avail_h), Sense::hover());
+                    let y = ui.cursor().top() + 3.0;
                     ui.painter().line_segment(
-                        [sep_r.center_top(), sep_r.center_bottom()],
-                        Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
+                        [
+                            Pos2::new(ui.max_rect().left(), y),
+                            Pos2::new(ui.max_rect().right(), y),
+                        ],
+                        Stroke::new(1.0_f32, t.border.gamma_multiply(0.40)),
                     );
+                    ui.add_space(6.0);
 
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(diff_w, avail_h),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            let diff_out = draw_source_diff(
+                    let diff_out = draw_source_diff(
+                        ui,
+                        t,
+                        view,
+                        &units,
+                        state.resolved_split,
+                        state.active_unit_id.as_deref(),
+                        &state.reviewed_hunks,
+                        &state.expanded_gaps,
+                        state.expanded_rev,
+                        &mut state.pending_scroll_to_unit,
+                        &mut state.cache,
+                    );
+                    apply_nav_response(state, diff_out.jump_to_unit, diff_out.toggle_reviewed);
+                    fold_req = diff_out.expand_fold;
+                    actions.extend(diff_out.actions);
+                }
+            },
+        );
+
+        // Accountability strip (Evidence deep-links, Tests, Snapshots) + upper Steer chrome
+        // (constraints, stale banner, inline forms) inside a bounded measured region.
+        if upper_cap_h > 0.0 {
+            ui.allocate_ui_with_layout(
+                Vec2::new(body_w, upper_cap_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.set_max_height(upper_cap_h);
+                    let scroll_out = egui::ScrollArea::vertical()
+                        .id_salt("review_bottom_chrome_scroll")
+                        .max_height(upper_cap_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            draw_accountability_strip(
                                 ui,
                                 t,
                                 view,
-                                &units,
-                                state.resolved_split,
-                                state.active_unit_id.as_deref(),
-                                &state.reviewed_hunks,
-                                &state.expanded_gaps,
-                                state.expanded_rev,
-                                &mut state.pending_scroll_to_unit,
-                                &mut state.cache,
-                            );
-                            apply_nav_response(
                                 state,
-                                diff_out.jump_to_unit,
-                                diff_out.toggle_reviewed,
+                                live_target_attached,
+                                actions,
                             );
-                            fold_req = diff_out.expand_fold;
-                            actions.extend(diff_out.actions);
-                        },
-                    );
-                });
-            } else {
-                // Docked mode: compact collapsible Change Story (<= 5 rows) above the diff viewport.
-                let nav = draw_change_story(
-                    ui,
-                    t,
-                    &units,
-                    state.active_unit_id.as_deref(),
-                    &state.reviewed_hunks,
-                    true,
-                    &mut state.docked_story_open,
-                );
-                apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
+                            draw_steer_upper_chrome(ui, t, view, state, feed_slot, actions);
+                        });
+                    measured_upper_h = scroll_out.content_size.y.ceil();
+                },
+            );
+        }
 
-                let y = ui.cursor().top() + 3.0;
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(ui.max_rect().left(), y),
-                        Pos2::new(ui.max_rect().right(), y),
-                    ],
-                    Stroke::new(1.0_f32, t.border.gamma_multiply(0.40)),
-                );
-                ui.add_space(6.0);
-
-                let diff_out = draw_source_diff(
-                    ui,
-                    t,
-                    view,
-                    &units,
-                    state.resolved_split,
-                    state.active_unit_id.as_deref(),
-                    &state.reviewed_hunks,
-                    &state.expanded_gaps,
-                    state.expanded_rev,
-                    &mut state.pending_scroll_to_unit,
-                    &mut state.cache,
-                );
-                apply_nav_response(state, diff_out.jump_to_unit, diff_out.toggle_reviewed);
-                fold_req = diff_out.expand_fold;
-                actions.extend(diff_out.actions);
-            }
-        },
-    );
+        // Sticky primary Steer action row ALWAYS pinned at the bottom of the panel.
+        if action_h > 0.0 {
+            ui.allocate_ui_with_layout(
+                Vec2::new(body_w, action_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.set_min_height(action_h);
+                    ui.set_max_height(action_h);
+                    draw_steer_action_row(ui, t, view, state, actions);
+                },
+            );
+        }
+    });
 
     if let Some(req) = fold_req {
         trigger_context_expand(state, view.revision, req);
     }
 
-    // Accountability strip (Evidence deep-links, Tests, Snapshots) + Sticky Steer Bar.
-    draw_accountability_strip(ui, t, view, state, live_target_attached, actions);
-    draw_steer_bar(ui, t, view, state, feed_slot, actions);
-}
-
-fn estimate_bottom_chrome_height(view: &ProjectionViewDto, state: &ReviewViewState) -> f32 {
-    let mut h = 76.0_f32; // tests/snapshots row + sticky action row + separators
-    if !view.provenance.ir_node_ids.is_empty() || !view.provenance.evidence_ops.is_empty() {
-        h += 28.0;
+    if (measured_upper_h - state.measured_upper_bottom_h).abs() > 0.5 {
+        state.measured_upper_bottom_h = measured_upper_h;
+        ui.ctx().request_repaint();
     }
-    if state.tests_open && !view.tests.is_empty() {
-        h += (view.tests.len().min(5) as f32) * 24.0 + 18.0;
-    }
-    if view.constraints.iter().any(|c| c.active) {
-        h += 30.0;
-    }
-    if view.working_tree_dirty || state.stale_approve_error.is_some() {
-        h += 38.0;
-    }
-    if state.reject_open {
-        h += if state.reject_add_constraint {
-            154.0
-        } else {
-            124.0
-        };
-    } else if state.constraint_open {
-        h += 96.0;
-    } else if state.snapshot_open || state.pending_restore_snap.is_some() {
-        h += 84.0;
-    }
-    if state.action_feedback.is_some() {
-        h += 22.0;
-    }
-    h
 }
 
 fn apply_nav_response(
@@ -873,5 +923,46 @@ fn status_color(t: &Tokens, status: ProjectionStatus) -> Color32 {
         ProjectionStatus::Proposed => t.purple,
         ProjectionStatus::Approved | ProjectionStatus::Exported => t.ok,
         ProjectionStatus::NeedsRevision => t.danger,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertical_budget_never_overflows_or_clips_steer_action_row() {
+        // Resting docked panel at 1280x800 (~560 px available below header + provenance).
+        let (body, upper, action) = split_review_vertical_budget(560.0, 96.0);
+        assert!((body + upper + action - 560.0).abs() < 1e-4);
+        assert_eq!(action, STEER_ACTION_ROW_HEIGHT);
+        assert_eq!(upper, 96.0);
+        assert!(body >= 400.0);
+
+        // Tall expanded bottom chrome (+ Constraint + 2-row evidence + 12 tests = 420 px).
+        let (body, upper, action) = split_review_vertical_budget(560.0, 420.0);
+        assert!((body + upper + action - 560.0).abs() < 1e-4);
+        assert_eq!(action, STEER_ACTION_ROW_HEIGHT);
+        assert!(body >= MIN_DIFF_BODY_HEIGHT);
+        assert_eq!(upper, 420.0);
+
+        // Extreme overflow case (650 px measured bottom chrome in a 460 px viewport):
+        // upper chrome is capped so diff body keeps MIN_DIFF_BODY_HEIGHT and Steer action row
+        // still receives its full STEER_ACTION_ROW_HEIGHT with zero overflow.
+        let (body, upper, action) = split_review_vertical_budget(460.0, 650.0);
+        assert!((body + upper + action - 460.0).abs() < 1e-4);
+        assert_eq!(action, STEER_ACTION_ROW_HEIGHT);
+        assert_eq!(body, MIN_DIFF_BODY_HEIGHT);
+        assert_eq!(
+            upper,
+            460.0 - STEER_ACTION_ROW_HEIGHT - MIN_DIFF_BODY_HEIGHT
+        );
+
+        // Very short window (120 px remaining): action row still fits without overflowing.
+        let (body, upper, action) = split_review_vertical_budget(120.0, 260.0);
+        assert!(body + upper + action <= 120.0 + 1e-4);
+        assert_eq!(action, STEER_ACTION_ROW_HEIGHT);
+        assert_eq!(upper, 0.0);
+        assert_eq!(body, 80.0);
     }
 }

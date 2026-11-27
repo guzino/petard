@@ -145,19 +145,25 @@ pub fn draw_provenance_header(
             state.rationale_open = !state.rationale_open;
         }
         if state.rationale_open {
-            ui.label(
-                RichText::new(&view.provenance.rationale)
-                    .size(11.5)
-                    .color(t.muted),
-            );
-            if !basis.is_empty() {
-                ui.label(
-                    RichText::new(format!("Basis: {basis}"))
-                        .monospace()
-                        .size(10.5)
-                        .color(t.muted.gamma_multiply(0.9)),
-                );
-            }
+            egui::ScrollArea::vertical()
+                .id_salt("review_rationale_scroll")
+                .max_height(88.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(&view.provenance.rationale)
+                            .size(11.5)
+                            .color(t.muted),
+                    );
+                    if !basis.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Basis: {basis}"))
+                                .monospace()
+                                .size(10.5)
+                                .color(t.muted.gamma_multiply(0.9)),
+                        );
+                    }
+                });
         }
     }
 }
@@ -235,71 +241,80 @@ pub fn draw_accountability_strip(
     );
     ui.add_space(5.0);
 
-    // Row 1: Evidence deep-link chips (IR + Console ops).
+    // Row 1: Evidence deep-link chips (IR + Console ops), bounded so wrapped rows cannot clip Steer.
     if !view.provenance.ir_node_ids.is_empty() || !view.provenance.evidence_ops.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-            ui.label(RichText::new("Evidence:").size(10.5).color(t.muted));
+        egui::ScrollArea::vertical()
+            .id_salt("review_evidence_chips_scroll")
+            .max_height(56.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                    ui.label(RichText::new("Evidence:").size(10.5).color(t.muted));
 
-            for chip in &view.provenance.ir_node_ids {
-                let (fill, border, fg) = match chip.flow {
-                    EvidenceFlow::Logic => (
-                        t.purple.gamma_multiply(0.16),
-                        t.purple.gamma_multiply(0.60),
-                        t.ink,
-                    ),
-                    EvidenceFlow::Memory => (
-                        t.cyan.gamma_multiply(0.14),
-                        t.cyan.gamma_multiply(0.60),
-                        t.cyan,
-                    ),
-                };
-                let resp = ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(&chip.label).monospace().size(10.5).color(fg),
-                        )
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0_f32, border))
-                        .corner_radius(CornerRadius::same(4))
-                        .min_size(Vec2::new(24.0, 19.0)),
-                    )
-                    .on_hover_text(format!(
-                        "{} ({})\nClick to reveal in IR Graph",
-                        chip.kind, chip.id
-                    ));
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if resp.clicked() {
-                    actions.push(ReviewAction::JumpToIrNode(chip.id.clone()));
-                }
-            }
+                    for chip in &view.provenance.ir_node_ids {
+                        let (fill, border, fg) = match chip.flow {
+                            EvidenceFlow::Logic => (
+                                t.purple.gamma_multiply(0.16),
+                                t.purple.gamma_multiply(0.60),
+                                t.ink,
+                            ),
+                            EvidenceFlow::Memory => (
+                                t.cyan.gamma_multiply(0.14),
+                                t.cyan.gamma_multiply(0.60),
+                                t.cyan,
+                            ),
+                        };
+                        let resp = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(&chip.label).monospace().size(10.5).color(fg),
+                                )
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0_f32, border))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(24.0, 19.0)),
+                            )
+                            .on_hover_text(format!(
+                                "{} ({})\nClick to reveal in IR Graph",
+                                chip.kind, chip.id
+                            ));
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            actions.push(ReviewAction::JumpToIrNode(chip.id.clone()));
+                        }
+                    }
 
-            for op in &view.provenance.evidence_ops {
-                let label = format!("{} {}", op.op_id, op.tool);
-                let resp = ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(label).monospace().size(10.5).color(t.cyan),
-                        )
-                        .fill(t.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.55)))
-                        .corner_radius(CornerRadius::same(4))
-                        .min_size(Vec2::new(24.0, 19.0)),
-                    )
-                    .on_hover_text(format!("{}\nClick to jump to op in Console", op.summary));
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if resp.clicked() {
-                    actions.push(ReviewAction::JumpToConsoleOp {
-                        op_id: op.op_id.clone(),
-                        tool: op.tool.clone(),
-                    });
-                }
-            }
-        });
+                    for op in &view.provenance.evidence_ops {
+                        let label = format!("{} {}", op.op_id, op.tool);
+                        let resp = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(label).monospace().size(10.5).color(t.cyan),
+                                )
+                                .fill(t.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.55)))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(24.0, 19.0)),
+                            )
+                            .on_hover_text(format!(
+                                "{}\nClick to jump to op in Console",
+                                op.summary
+                            ));
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            actions.push(ReviewAction::JumpToConsoleOp {
+                                op_id: op.op_id.clone(),
+                                tool: op.tool.clone(),
+                            });
+                        }
+                    }
+                });
+            });
         ui.add_space(4.0);
     }
 
@@ -396,67 +411,75 @@ fn draw_tests_detail_list(
         .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            for test in &view.tests {
-                let stale = is_test_stale(test, view);
-                let failed = test.result.eq_ignore_ascii_case("fail");
-                let (badge, badge_color) = if stale {
-                    (format!("STALE (ran on rev {})", test.rev), t.muted)
-                } else if failed {
-                    ("FAIL".to_string(), t.danger)
-                } else {
-                    ("PASS".to_string(), t.ok)
-                };
+            egui::ScrollArea::vertical()
+                .id_salt("review_tests_detail_scroll")
+                .max_height(132.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for test in &view.tests {
+                        let stale = is_test_stale(test, view);
+                        let failed = test.result.eq_ignore_ascii_case("fail");
+                        let (badge, badge_color) = if stale {
+                            (format!("STALE (ran on rev {})", test.rev), t.muted)
+                        } else if failed {
+                            ("FAIL".to_string(), t.danger)
+                        } else {
+                            ("PASS".to_string(), t.ok)
+                        };
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        RichText::new(&badge)
-                            .monospace()
-                            .size(10.0)
-                            .strong()
-                            .color(badge_color),
-                    );
-                    ui.label(
-                        RichText::new(&test.name)
-                            .monospace()
-                            .size(11.0)
-                            .color(if stale { t.muted } else { t.ink }),
-                    );
-                    if !test.source.is_empty() {
-                        ui.label(
-                            RichText::new(format!("[{}]", test.source))
-                                .monospace()
-                                .size(10.0)
-                                .color(t.muted),
-                        );
-                    }
-                    if test.detail.is_some() {
-                        let expanded = state.expanded_test_ids.contains(&test.id) || failed;
-                        let toggle = if expanded { "hide" } else { "detail" };
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(toggle).size(10.0).color(t.cyan))
-                                    .frame(false),
-                            )
-                            .clicked()
-                            && !state.expanded_test_ids.remove(&test.id)
-                        {
-                            state.expanded_test_ids.insert(test.id.clone());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(&badge)
+                                    .monospace()
+                                    .size(10.0)
+                                    .strong()
+                                    .color(badge_color),
+                            );
+                            ui.label(
+                                RichText::new(&test.name)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(if stale { t.muted } else { t.ink }),
+                            );
+                            if !test.source.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("[{}]", test.source))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(t.muted),
+                                );
+                            }
+                            if test.detail.is_some() {
+                                let expanded = state.expanded_test_ids.contains(&test.id) || failed;
+                                let toggle = if expanded { "hide" } else { "detail" };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(toggle).size(10.0).color(t.cyan),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                    && !state.expanded_test_ids.remove(&test.id)
+                                {
+                                    state.expanded_test_ids.insert(test.id.clone());
+                                }
+                            }
+                        });
+
+                        if let Some(detail) = test.detail.as_deref() {
+                            if failed || state.expanded_test_ids.contains(&test.id) {
+                                ui.label(
+                                    RichText::new(format!("  {detail}"))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(if failed { t.danger } else { t.muted }),
+                                );
+                            }
                         }
                     }
                 });
-
-                if let Some(detail) = test.detail.as_deref() {
-                    if failed || state.expanded_test_ids.contains(&test.id) {
-                        ui.label(
-                            RichText::new(format!("  {detail}"))
-                                .monospace()
-                                .size(10.5)
-                                .color(if failed { t.danger } else { t.muted }),
-                        );
-                    }
-                }
-            }
         });
 }
 

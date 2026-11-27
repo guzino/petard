@@ -196,6 +196,9 @@ pub struct ReviewViewState {
     pub action_in_flight: bool,
     pub action_feedback: Option<(bool, String)>,
     pub pending_action_results: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+    /// Measured natural height of the accountability + upper steer chrome from the last frame
+    /// (replaces hardcoded height guesses so the sticky Steer action row never clips).
+    pub measured_upper_bottom_h: f32,
 }
 
 impl Default for ReviewViewState {
@@ -239,6 +242,7 @@ impl Default for ReviewViewState {
             action_in_flight: false,
             action_feedback: None,
             pending_action_results: Arc::new(Mutex::new(Vec::new())),
+            measured_upper_bottom_h: 96.0,
         }
     }
 }
