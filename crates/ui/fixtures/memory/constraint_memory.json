@@ -1,0 +1,15 @@
+{
+  "active": true,
+  "author": "human",
+  "id": "contract:protect-header",
+  "key": "protect-header",
+  "kind": "contract",
+  "memory": {
+    "addr": 4210688,
+    "len": 16,
+    "region": "/usr/local/bin/memfixture",
+    "rule": "no_agent_write",
+    "target_id": "pid:40"
+  },
+  "text": "Do not overwrite the fixture header globals"
+}

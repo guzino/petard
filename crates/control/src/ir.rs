@@ -12,6 +12,97 @@ const CHANGE_LOG_CAP: usize = 512;
 
 pub type NodeId = String;
 
+const MAX_MEMORY_CONSTRAINT_LEN: u64 = 64 * 1024 * 1024;
+
+/// Validated `memory` block attached to a human or agent constraint (advisory in v1, C3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryConstraintSpec {
+    pub target_id: String,
+    #[serde(deserialize_with = "deserialize_u64_hex_or_dec")]
+    pub addr: u64,
+    pub len: u64,
+    pub rule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+}
+
+impl MemoryConstraintSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        let tid = self.target_id.trim();
+        let valid_target = tid
+            .strip_prefix("pid:")
+            .and_then(|s| s.parse::<i32>().ok())
+            .is_some_and(|p| p > 0);
+        if !valid_target {
+            return Err("memory.target_id must be pid:<positive-integer>".into());
+        }
+        if self.len == 0 || self.len > MAX_MEMORY_CONSTRAINT_LEN {
+            return Err(format!(
+                "memory.len must be 1..={MAX_MEMORY_CONSTRAINT_LEN}, got {}",
+                self.len
+            ));
+        }
+        if self.addr.checked_add(self.len).is_none() {
+            return Err("memory.addr + memory.len overflows u64".into());
+        }
+        let rule = self.rule.trim();
+        if !matches!(
+            rule,
+            "no_agent_write" | "value_eq" | "value_in" | "invariant"
+        ) {
+            return Err(format!(
+                "memory.rule must be no_agent_write, value_eq, value_in, or invariant; got {rule}"
+            ));
+        }
+        if rule != "no_agent_write"
+            && self
+                .expr
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            return Err(format!("memory.expr is required for rule {rule}"));
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_u64_hex_or_dec<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Value::deserialize(deserializer)?;
+    if let Some(n) = v.as_u64() {
+        return Ok(n);
+    }
+    if let Some(s) = v.as_str() {
+        let s = s.trim();
+        if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            return u64::from_str_radix(h, 16)
+                .map_err(|_| serde::de::Error::custom(format!("invalid hex addr: {s}")));
+        }
+        return s
+            .parse::<u64>()
+            .map_err(|_| serde::de::Error::custom(format!("invalid addr: {s}")));
+    }
+    Err(serde::de::Error::custom(
+        "addr must be a u64 integer or 0x... hex string",
+    ))
+}
+
+/// Optional op_id and digest metadata stored on IR memory op nodes (never raw bytes).
+#[derive(Debug, Clone, Default)]
+pub struct MemoryOpIrMeta<'a> {
+    pub op_id: Option<&'a str>,
+    pub bytes_digest: Option<&'a str>,
+    pub before_digest: Option<&'a str>,
+    pub after_digest: Option<&'a str>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
@@ -487,13 +578,49 @@ impl IrGraph {
         self.record_change(IrChangeOp::Meta, "sync_breakpoints", Some("breakpoint"));
     }
 
-    pub fn record_memory_op(&mut self, addr: u64, len: usize, op: &str, process_id: Option<&str>) {
-        let key = format!("0x{addr:x}:{len}:{op}");
+    pub fn record_memory_op(
+        &mut self,
+        addr: u64,
+        len: usize,
+        op: &str,
+        process_id: Option<&str>,
+    ) -> NodeId {
+        self.record_memory_op_with_meta(addr, len, op, process_id, &MemoryOpIrMeta::default())
+    }
+
+    pub fn record_memory_op_with_meta(
+        &mut self,
+        addr: u64,
+        len: usize,
+        op: &str,
+        process_id: Option<&str>,
+        meta: &MemoryOpIrMeta<'_>,
+    ) -> NodeId {
+        let key = match meta.op_id.filter(|s| !s.is_empty()) {
+            Some(op_id) => format!("{op_id}:0x{addr:x}:{len}:{op}"),
+            None => format!("0x{addr:x}:{len}:{op}"),
+        };
         let mut props = BTreeMap::new();
         props.insert("addr".into(), json!(addr));
         props.insert("addr_hex".into(), json!(format!("0x{addr:x}")));
         props.insert("len".into(), json!(len));
+        props.insert("total_len".into(), json!(len));
         props.insert("op".into(), json!(op));
+        if let Some(op_id) = meta.op_id.filter(|s| !s.is_empty()) {
+            props.insert("op_id".into(), json!(op_id));
+        }
+        if let Some(d) = meta.bytes_digest {
+            props.insert("bytes_digest".into(), json!(d));
+        }
+        if let Some(d) = meta.before_digest {
+            props.insert("before_digest".into(), json!(d));
+        }
+        if let Some(d) = meta.after_digest {
+            props.insert("after_digest".into(), json!(d));
+        }
+        if meta.truncated {
+            props.insert("truncated".into(), json!(true));
+        }
         let kind = if op == "write_memory" {
             NodeKind::Patch
         } else {
@@ -520,6 +647,7 @@ impl IrGraph {
                 Provenance::agent(op),
             );
         }
+        node_id
     }
 
     pub fn sync_memory_maps(&mut self, maps: &[(u64, u64, &str, &str)], process_id: &str) {
@@ -820,6 +948,23 @@ impl IrGraph {
         source: ConstraintSource,
         project_id: Option<&str>,
     ) -> Result<(NodeId, Option<String>), String> {
+        self.apply_constraint_with_memory(
+            key, kind, text, target, expression, None, source, project_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_constraint_with_memory(
+        &mut self,
+        key: &str,
+        kind: &str,
+        text: &str,
+        target: Option<&str>,
+        expression: Option<&str>,
+        memory: Option<&MemoryConstraintSpec>,
+        source: ConstraintSource,
+        project_id: Option<&str>,
+    ) -> Result<(NodeId, Option<String>), String> {
         let key = key.trim();
         let text = text.trim();
         if key.is_empty() {
@@ -833,6 +978,9 @@ impl IrGraph {
             "intent" => NodeKind::IntentNote,
             other => return Err(format!("kind must be contract or intent, got {other}")),
         };
+        if let Some(mem) = memory {
+            mem.validate()?;
+        }
         let target_id = match target {
             Some(t) if !t.is_empty() => {
                 if !self.nodes.contains_key(t) {
@@ -857,6 +1005,12 @@ impl IrGraph {
         }
         if let Some(ref t) = target_id {
             props.insert("target".into(), json!(t));
+        }
+        if let Some(mem) = memory {
+            props.insert(
+                "memory".into(),
+                serde_json::to_value(mem).unwrap_or(Value::Null),
+            );
         }
 
         let provenance = || match source {
@@ -884,6 +1038,34 @@ impl IrGraph {
                 provenance(),
             )
         });
+
+        // Link memory guard to its containing MemoryRegion node when present in IR.
+        if let Some(mem) = memory {
+            let containing_region = self
+                .nodes
+                .values()
+                .find(|n| {
+                    n.kind == NodeKind::MemoryRegion
+                        && n.props
+                            .get("start")
+                            .and_then(|v| v.as_u64())
+                            .is_some_and(|s| mem.addr >= s)
+                        && n.props
+                            .get("end")
+                            .and_then(|v| v.as_u64())
+                            .is_some_and(|e| mem.addr < e)
+                })
+                .map(|n| n.id.clone());
+            if let Some(region_id) = containing_region {
+                self.upsert_edge(
+                    EdgeKind::ConstrainedBy,
+                    &region_id,
+                    &node_id,
+                    BTreeMap::new(),
+                    provenance(),
+                );
+            }
+        }
         Ok((node_id, edge_id))
     }
 
@@ -912,6 +1094,63 @@ impl IrGraph {
             .values()
             .filter(|n| matches!(n.kind, NodeKind::Contract | NodeKind::IntentNote))
             .collect()
+    }
+
+    /// Active constraints carrying a `memory` guard spec, optionally filtered by `target_id`.
+    pub fn active_memory_guards(&self, target_filter: Option<&str>) -> Vec<Value> {
+        let mut out = Vec::new();
+        for n in self.constraint_nodes() {
+            if n.props.get("active").and_then(|v| v.as_bool()) == Some(false) {
+                continue;
+            }
+            let Some(mem_val) = n.props.get("memory") else {
+                continue;
+            };
+            let Ok(mem) = serde_json::from_value::<MemoryConstraintSpec>(mem_val.clone()) else {
+                continue;
+            };
+            if let Some(tf) = target_filter.filter(|s| !s.is_empty()) {
+                if mem.target_id != tf {
+                    continue;
+                }
+            }
+            let key = n
+                .props
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let kind = if n.kind == NodeKind::IntentNote {
+                "intent"
+            } else {
+                "contract"
+            };
+            let note = n
+                .props
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let mut row = json!({
+                "id": n.id,
+                "key": key,
+                "kind": kind,
+                "note": note,
+                "author": n.provenance.author,
+                "active": true,
+                "target_id": mem.target_id,
+                "addr": mem.addr,
+                "addr_hex": format!("0x{:x}", mem.addr),
+                "len": mem.len,
+                "rule": mem.rule,
+            });
+            if let Some(expr) = mem.expr {
+                row["expr"] = json!(expr);
+            }
+            if let Some(region) = mem.region {
+                row["region"] = json!(region);
+            }
+            out.push(row);
+        }
+        out
     }
 
     /// Canonical pretty JSON (BTreeMap keys already sorted) for stable diffs.

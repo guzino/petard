@@ -7,7 +7,8 @@ use crate::debug::DebugSession;
 use crate::events::{
     now_ms, press_on_end, press_on_start, summarize_args, EventBus, OpEnded, OpStarted,
 };
-use crate::ir::{ConstraintSource, TestStamp};
+use crate::ir::{ConstraintSource, MemoryConstraintSpec, TestStamp};
+use crate::memory::{MemOpKind, OpMeta, RecordOpInput};
 use crate::project::Projector;
 use crate::review::{self, ProposeArgs, ReviewError, ReviewStore};
 use crate::snapshot::SnapshotStore;
@@ -330,6 +331,16 @@ pub fn tool_schemas() -> Value {
                 },
                 "required": ["key", "summary"]
             }
+        },
+        {
+            "name": "list_memory_guards",
+            "description": "List active constraints that carry a memory guard (target_id, addr, len, rule, kind, note).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Optional pid:<N> filter" }
+                }
+            }
         }
     ])
 }
@@ -442,7 +453,8 @@ async fn dispatch(method: &str, params: Value, state: &Arc<Mutex<AppState>>) -> 
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("tools/call missing name"))?;
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let value = call_tool(name, args, state).await?;
+            let meta = OpMeta::from_meta_value(params.get("_meta").or_else(|| args.get("_meta")));
+            let value = call_tool_with_meta(name, args, meta, state).await?;
             Ok(json!({
                 "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value)? }],
                 "structuredContent": value,
@@ -456,6 +468,16 @@ async fn dispatch(method: &str, params: Value, state: &Arc<Mutex<AppState>>) -> 
 pub(crate) async fn call_tool(
     name: &str,
     args: Value,
+    state: &Arc<Mutex<AppState>>,
+) -> Result<Value> {
+    let meta = OpMeta::from_meta_value(args.get("_meta"));
+    call_tool_with_meta(name, args, meta, state).await
+}
+
+pub(crate) async fn call_tool_with_meta(
+    name: &str,
+    args: Value,
+    meta: OpMeta,
     state: &Arc<Mutex<AppState>>,
 ) -> Result<Value> {
     let state = Arc::clone(state);
@@ -473,6 +495,8 @@ pub(crate) async fn call_tool(
             press: press_on_start(&name),
             t0_unix_ms: t0,
         });
+
+        let mut pending_memory_op: Option<Value> = None;
 
         let result = (|| match name.as_str() {
             "launch" => {
@@ -523,7 +547,32 @@ pub(crate) async fn call_tool(
                     .and_then(|v| v.as_u64())
                     .ok_or_else(|| anyhow::anyhow!("len required"))?
                     as usize;
-                app.session.read_memory(addr, len)
+                let (val, bytes, ir_node_id) =
+                    app.session.read_memory_for_op(addr, len, Some(&op_id))?;
+                if let Some(pid) = app.session.active_pid() {
+                    let mv = app.session.memory_view();
+                    let (epoch, write_seq) = mv.epoch_and_write_seq(pid);
+                    let region = mv.region_label_at(pid, addr);
+                    let rec = mv.ledger().record(RecordOpInput {
+                        op_id: &op_id,
+                        kind: MemOpKind::Read,
+                        tool: "read_memory",
+                        meta: &meta,
+                        pid,
+                        epoch,
+                        write_seq,
+                        addr,
+                        len,
+                        region,
+                        read_bytes: Some(&bytes),
+                        before_bytes: None,
+                        after_bytes: None,
+                        ir_node_id: &ir_node_id,
+                        t_ms: now_ms(),
+                    });
+                    pending_memory_op = Some(rec.ws_summary());
+                }
+                Ok(val)
             }
             "write_memory" => {
                 let addr = args
@@ -534,7 +583,42 @@ pub(crate) async fn call_tool(
                     .get("data")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("data required"))?;
-                app.session.write_memory(addr, data)
+                let planned_len = hex::decode(data).ok().map(|b| b.len()).unwrap_or(0);
+                let before_bytes = if planned_len > 0 {
+                    app.session.read_raw_bytes_for_ledger(addr, planned_len)
+                } else {
+                    None
+                };
+                let (val, after_bytes, ir_node_id) = app.session.write_memory_for_op(
+                    addr,
+                    data,
+                    Some(&op_id),
+                    before_bytes.as_deref(),
+                )?;
+                if let Some(pid) = app.session.active_pid() {
+                    let mv = app.session.memory_view();
+                    let (epoch, write_seq) = mv.epoch_and_write_seq(pid);
+                    let region = mv.region_label_at(pid, addr);
+                    let rec = mv.ledger().record(RecordOpInput {
+                        op_id: &op_id,
+                        kind: MemOpKind::Write,
+                        tool: "write_memory",
+                        meta: &meta,
+                        pid,
+                        epoch,
+                        write_seq,
+                        addr,
+                        len: after_bytes.len(),
+                        region,
+                        read_bytes: None,
+                        before_bytes: before_bytes.as_deref(),
+                        after_bytes: Some(&after_bytes),
+                        ir_node_id: &ir_node_id,
+                        t_ms: now_ms(),
+                    });
+                    pending_memory_op = Some(rec.ws_summary());
+                }
+                Ok(val)
             }
             "get_regs" => app.session.get_regs(),
             "set_regs" => {
@@ -581,11 +665,12 @@ pub(crate) async fn call_tool(
                     serde_json::from_value(args.clone()).context("project arguments")?;
                 let mut out = app.projector.project(&app.session.ir)?;
                 let recent = app.events.recent_events();
+                let ledger = app.session.memory_view().ledger();
                 let AppState {
                     session, review, ..
                 } = &mut *app;
                 let proposed = review
-                    .propose(&session.ir, &recent, &propose)
+                    .propose_with_ledger(&session.ir, &recent, &propose, Some(&ledger))
                     .map_err(review_err)?;
                 if let Some(obj) = out.as_object_mut() {
                     obj.insert("review".into(), proposed);
@@ -608,16 +693,24 @@ pub(crate) async fn call_tool(
                     .unwrap_or("contract");
                 let target = args.get("target").and_then(|v| v.as_str());
                 let expression = args.get("expression").and_then(|v| v.as_str());
+                let memory: Option<MemoryConstraintSpec> = match args.get("memory") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        serde_json::from_value(v.clone())
+                            .map_err(|e| anyhow::anyhow!("invalid memory constraint: {e}"))?,
+                    ),
+                };
                 let project_id = app.review.active_project_id().map(str::to_string);
                 let (node_id, edge_id) = app
                     .session
                     .ir
-                    .apply_constraint(
+                    .apply_constraint_with_memory(
                         key,
                         kind,
                         text,
                         target,
                         expression,
+                        memory.as_ref(),
                         ConstraintSource::Agent,
                         project_id.as_deref(),
                     )
@@ -628,6 +721,14 @@ pub(crate) async fn call_tool(
                     "node_id": node_id,
                     "edge_id": edge_id,
                     "ir_version": app.session.ir.version,
+                }))
+            }
+            "list_memory_guards" => {
+                let target = args.get("target").and_then(|v| v.as_str());
+                let guards = app.session.ir.active_memory_guards(target);
+                Ok(json!({
+                    "guards": guards,
+                    "count": guards.len(),
                 }))
             }
             "snapshot_sandbox" => {
@@ -775,6 +876,11 @@ pub(crate) async fn call_tool(
                     t1_unix_ms: t1,
                 });
             }
+        }
+        let events = app.events.clone();
+        drop(app);
+        if let Some(mem_op_event) = pending_memory_op {
+            events.emit_memory_op(mem_op_event);
         }
         result
     })

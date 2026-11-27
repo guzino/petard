@@ -701,3 +701,188 @@ async fn memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval() {
     assert_eq!(roster["active_pid"], a);
     call_tool("reset", json!({}), &state).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    crate::tracer::start();
+    let dir = scratch("mem-m13-ledger-ptrace");
+    let bin = build_memfixture(&dir);
+    let manifest_path = dir.join("manifest.json");
+    let static_path = dir.join("static.json");
+
+    let status = std::process::Command::new(&bin)
+        .args(["--manifest-static", static_path.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let static_m = read_manifest(&static_path).unwrap();
+    let g_release = addr(&static_m["globals"]["g_release"]).unwrap();
+
+    let app = AppState::new(dir.join("ws"), dir.join("rev"));
+    let memory = app.session.memory_view();
+    let bus = Arc::new(app.events.clone());
+    let mut rx = bus.subscribe();
+    let gate = app.session.interrupt_gate();
+    let state = Arc::new(Mutex::new(app));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let surface_state = Arc::clone(&state);
+    let surface_bus = Arc::clone(&bus);
+    let surface_memory = Arc::clone(&memory);
+    let surface_host = Arc::new(HostRoutes::from_env(gate.clone()));
+    let http_addr = http.clone();
+    tokio::spawn(async move {
+        let _ = crate::surface::serve_surface(
+            &http_addr,
+            surface_bus,
+            dir.join("rev"),
+            surface_state,
+            surface_host,
+            surface_memory,
+            "docker",
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let launched = call_tool(
+        "launch",
+        json!({ "binary": bin, "args": [manifest_path.to_str().unwrap()] }),
+        &state,
+    )
+    .await
+    .unwrap();
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    let target = format!("pid:{pid}");
+
+    // Read g_release (initially 0) and write it twice (0 -> 1 -> 2) with _meta.
+    let meta = crate::memory::OpMeta {
+        turn_id: Some("turn-m13".into()),
+        call_id: Some("call-r1".into()),
+        agent_id: Some("agent-test".into()),
+        actor: "agent".into(),
+    };
+    crate::mcp::call_tool_with_meta(
+        "read_memory",
+        json!({ "addr": g_release, "len": 4 }),
+        meta.clone(),
+        &state,
+    )
+    .await
+    .unwrap();
+
+    crate::mcp::call_tool_with_meta(
+        "write_memory",
+        json!({ "addr": g_release, "data": "01000000" }),
+        meta.clone(),
+        &state,
+    )
+    .await
+    .unwrap();
+
+    crate::mcp::call_tool_with_meta(
+        "write_memory",
+        json!({ "addr": g_release, "data": "02000000" }),
+        meta.clone(),
+        &state,
+    )
+    .await
+    .unwrap();
+
+    // Two distinct IR Patch nodes for the two writes to the same address.
+    {
+        let app = state.lock().await;
+        let patches: Vec<_> = app
+            .session
+            .ir
+            .nodes
+            .values()
+            .filter(|n| n.kind == crate::ir::NodeKind::Patch)
+            .collect();
+        assert_eq!(
+            patches.len(),
+            2,
+            "two writes to same addr must create two Patch nodes"
+        );
+        assert!(patches.iter().all(|p| p.props.contains_key("op_id")));
+        assert!(patches
+            .iter()
+            .all(|p| p.props.contains_key("before_digest")));
+        assert!(patches.iter().all(|p| p.props.contains_key("after_digest")));
+    }
+
+    // Add a human memory guard via IR and query via MCP list_memory_guards.
+    {
+        let mut app = state.lock().await;
+        let spec = crate::ir::MemoryConstraintSpec {
+            target_id: target.clone(),
+            addr: g_release,
+            len: 4,
+            rule: "no_agent_write".into(),
+            expr: None,
+            region: Some("memfixture".into()),
+        };
+        app.session
+            .ir
+            .apply_constraint_with_memory(
+                "guard-release",
+                "contract",
+                "Guard g_release",
+                None,
+                None,
+                Some(&spec),
+                crate::ir::ConstraintSource::Human,
+                None,
+            )
+            .unwrap();
+    }
+    let guards_out = call_tool("list_memory_guards", json!({ "target": target }), &state)
+        .await
+        .unwrap();
+    assert_eq!(guards_out["count"], 1);
+    assert_eq!(guards_out["guards"][0]["rule"], "no_agent_write");
+
+    // Lock-free check: hold AppState lock and verify GET /api/memory/ops still answers immediately!
+    let _held_app_lock = state.lock().await;
+    let (status, ops, took) = get(&http, &format!("/api/memory/ops?target={target}")).await;
+    drop(_held_app_lock);
+    assert_eq!(
+        status, 200,
+        "ops must answer while AppState is locked: {ops}"
+    );
+    assert!(
+        took < Duration::from_millis(500),
+        "lock-free ops took {took:?}"
+    );
+    let list = ops["ops"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0]["kind"], "read");
+    assert_eq!(list[0]["bytes_b64"], "AAAAAA==");
+    assert_eq!(list[1]["kind"], "write");
+    assert_eq!(list[1]["before_b64"], "AAAAAA==");
+    assert_eq!(list[1]["after_b64"], "AQAAAA==");
+    assert_eq!(list[2]["kind"], "write");
+    assert_eq!(list[2]["before_b64"], "AQAAAA==");
+    assert_eq!(list[2]["after_b64"], "AgAAAA==");
+    assert_eq!(list[2]["turn_id"], "turn-m13");
+
+    // Verify WS memory_op events were broadcast without raw bytes.
+    let ws_events: Vec<Value> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|e| e["type"] == "memory_op")
+        .collect();
+    assert_eq!(ws_events.len(), 3);
+    assert!(ws_events.iter().all(|e| e.get("bytes_b64").is_none()
+        && e.get("before_b64").is_none()
+        && e.get("after_b64").is_none()));
+
+    // Kill/reset target and verify post-mortem /api/memory/ops still returns the ledger.
+    call_tool("reset", json!({}), &state).await.unwrap();
+    let (status_after, ops_after, _) =
+        get(&http, &format!("/api/memory/ops?target={target}")).await;
+    assert_eq!(status_after, 200);
+    assert_eq!(ops_after["ops"].as_array().unwrap().len(), 3);
+}

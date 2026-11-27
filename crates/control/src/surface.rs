@@ -453,6 +453,9 @@ struct ExportReq {
     revision: u32,
     #[serde(default = "default_export_mode")]
     mode: String,
+    /// Excluded by default (Decision C5); opt in explicitly to embed raw ledger bytes.
+    #[serde(default)]
+    include_memory_bytes: bool,
 }
 
 fn default_export_mode() -> String {
@@ -467,6 +470,8 @@ struct ConstraintReq {
     text: String,
     target: Option<String>,
     expression: Option<String>,
+    #[serde(default)]
+    memory: Option<crate::ir::MemoryConstraintSpec>,
 }
 
 impl ConstraintReq {
@@ -485,6 +490,9 @@ impl ConstraintReq {
         if kind != "contract" && kind != "intent" {
             return Err(Reply::bad("constraint kind must be contract or intent"));
         }
+        if let Some(ref mem) = self.memory {
+            mem.validate().map_err(Reply::bad)?;
+        }
         let key = self
             .key
             .as_deref()
@@ -501,12 +509,13 @@ impl ConstraintReq {
         let (id, _) = app
             .session
             .ir
-            .apply_constraint(
+            .apply_constraint_with_memory(
                 &key,
                 &kind,
                 self.text.trim(),
                 self.target.as_deref(),
                 self.expression.as_deref(),
+                self.memory.as_ref(),
                 ConstraintSource::Human,
                 project_id.as_deref(),
             )
@@ -771,7 +780,12 @@ async fn post_export(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
         let constraints = review::constraint_items(&app.session.ir, app.review.active_project_id());
         let out = app
             .review
-            .export(req.revision, &req.mode, &constraints)
+            .export_with_options(
+                req.revision,
+                &req.mode,
+                &constraints,
+                req.include_memory_bytes,
+            )
             .map_err(Reply::error)?;
         app.emit_projection();
         Ok(Reply::ok(out))
