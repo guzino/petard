@@ -497,14 +497,15 @@ fn draw_agents_chat(
     draft: &mut String,
     chat_slot: Arc<Mutex<ChatState>>,
 ) {
+    // Header
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(
             RichText::new("AGENT CHAT")
                 .strong()
                 .color(t.ink)
                 .size(13.0),
         );
-        ui.add_space(8.0);
         let (dot, label) = if !chat.reachable {
             (t.danger, "Offline")
         } else if chat.turn_busy() {
@@ -517,8 +518,9 @@ fn draw_agents_chat(
         icons::status_dot(ui, dot);
         ui.label(RichText::new(label).color(dot).size(12.0));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             let provider = if chat.provider.is_empty() {
-                "provider —".to_string()
+                "provider -".to_string()
             } else if chat.provider_ready {
                 format!("{} ready", chat.provider)
             } else {
@@ -537,18 +539,16 @@ fn draw_agents_chat(
         });
     });
 
-    ui.add_space(6.0);
+    // Toolbar - matching outline buttons
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        let attach = egui::Button::new(
-            RichText::new("Attach host")
-                .size(12.0)
-                .color(t.ink),
-        )
-        .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.55)))
-        .corner_radius(CornerRadius::same(6))
-        .min_size(Vec2::new(108.0, 28.0));
+        let btn_h = 30.0;
+        let attach = egui::Button::new(RichText::new("Attach host").size(12.0).color(t.ink))
+            .fill(t.bg_elevated)
+            .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.7)))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(112.0, btn_h));
         if ui
             .add_enabled(chat.reachable && !chat.turn_busy(), attach)
             .on_hover_text("POST /api/host/start")
@@ -557,15 +557,11 @@ fn draw_agents_chat(
             chat::attach(Arc::clone(&chat_slot));
         }
 
-        let project = egui::Button::new(
-            RichText::new("New chat project")
-                .size(12.0)
-                .color(t.ink),
-        )
-        .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.55)))
-        .corner_radius(CornerRadius::same(6))
-        .min_size(Vec2::new(128.0, 28.0));
+        let project = egui::Button::new(RichText::new("New chat project").size(12.0).color(t.ink))
+            .fill(t.bg_elevated)
+            .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.7)))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(136.0, btn_h));
         if ui
             .add_enabled(chat.reachable && !chat.turn_busy(), project)
             .on_hover_text("POST /api/project kind=chat")
@@ -575,29 +571,40 @@ fn draw_agents_chat(
         }
 
         if let Some(p) = &chat.project {
-            ui.label(
-                RichText::new(format!("{} · {} · {}", p.name, p.kind, p.mount_status))
-                    .color(t.muted)
-                    .size(11.0),
+            framed_chip(
+                ui,
+                &format!("{} · {} · {}", p.name, p.kind, p.mount_status),
+                t.border,
+                t.bg_elevated,
+                t.muted,
+                None,
             );
         }
     });
 
     if let Some(err) = chat.action_error.as_ref().or(chat.last_error.as_ref()) {
-        ui.add_space(4.0);
-        ui.label(RichText::new(err).color(t.danger).size(11.0));
+        ui.add_space(6.0);
+        Frame::NONE
+            .fill(t.danger.gamma_multiply(0.12))
+            .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.45)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.label(RichText::new(err).color(t.danger).size(11.0));
+            });
     }
 
-    ui.add_space(8.0);
-    let composer_h = 44.0;
-    let gap = 8.0;
+    // Message log + composer share remaining height
+    ui.add_space(10.0);
+    let composer_h = 88.0;
+    let gap = 10.0;
     let log_h = (ui.available_height() - composer_h - gap).max(80.0);
 
     Frame::NONE
         .fill(t.bg_deep)
         .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.55)))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(10))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_min_height(log_h);
             ui.set_max_height(log_h);
@@ -609,76 +616,174 @@ fn draw_agents_chat(
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     if !chat.reachable {
-                        ui.label(
-                            RichText::new(
-                                "Host unreachable — start surface (:7410) / host (:7420), then Attach.",
-                            )
-                            .color(t.muted)
-                            .size(13.0),
+                        chat_empty_hint(
+                            ui,
+                            t,
+                            "Host unreachable - start surface (:7410) / host (:7420), then Attach.",
                         );
                     } else if chat.messages.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                if chat.has_chat_project() {
-                                    "No messages yet — ask the host to run a turn."
-                                } else {
-                                    "Attach the host, create a chat project, then send a message."
-                                },
-                            )
-                            .color(t.muted)
-                            .size(13.0),
+                        chat_empty_hint(
+                            ui,
+                            t,
+                            if chat.has_chat_project() {
+                                "No messages yet - ask the host to run a turn."
+                            } else {
+                                "Attach the host, create a chat project, then send a message."
+                            },
                         );
                     }
                     for msg in &chat.messages {
-                        let (who, who_color) = match msg.role.as_str() {
-                            "user" => ("You", t.cyan),
-                            "system" => ("System", t.muted),
-                            _ => ("Agent", t.purple),
-                        };
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(who)
-                                .color(who_color)
-                                .strong()
-                                .size(11.0),
-                        );
-                        ui.label(
-                            RichText::new(&msg.text)
-                                .color(t.ink)
-                                .size(13.0),
-                        );
+                        ui.add_space(8.0);
+                        chat_bubble(ui, t, &msg.role, &msg.text);
                     }
                 });
         });
 
     ui.add_space(gap);
+
+    // Composer: multiline, Enter sends, Shift+Enter newline
+    let can_send = chat.reachable && chat.has_chat_project() && !chat.turn_busy();
+    let draft_id = ui.make_persistent_id("agents_chat_draft");
+    let draft_focused = ui.memory(|m| m.has_focus(draft_id));
+    let mut send_on_enter = false;
+    if draft_focused && can_send {
+        ui.input_mut(|i| {
+            i.events.retain(|e| match e {
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.shift => {
+                    send_on_enter = true;
+                    false
+                }
+                _ => true,
+            });
+        });
+    }
+
+    Frame::NONE
+        .fill(t.bg_elevated)
+        .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.35)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_height(composer_h - 4.0);
+            ui.set_max_height(composer_h - 4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let send_w = 88.0;
+                let edit_w = (ui.available_width() - send_w - 12.0).max(120.0);
+                let edit_h = composer_h - 28.0;
+                ui.vertical(|ui| {
+                    let edit = egui::TextEdit::multiline(draft)
+                        .id(draft_id)
+                        .desired_width(edit_w)
+                        .desired_rows(3)
+                        .hint_text("Message the host agent...")
+                        .font(egui::TextStyle::Body)
+                        .frame(false);
+                    ui.add_enabled_ui(can_send, |ui| {
+                        ui.set_min_height(edit_h - 16.0);
+                        ui.add(edit);
+                    });
+                    ui.label(
+                        RichText::new("Enter to send / Shift+Enter for newline")
+                            .color(t.muted)
+                            .size(10.0),
+                    );
+                });
+
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.add_space((edit_h - 36.0).max(0.0) * 0.35);
+                    let send = egui::Button::new(
+                        RichText::new("Send").size(13.0).color(Color32::WHITE),
+                    )
+                    .fill(t.purple_deep)
+                    .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(send_w, 36.0));
+                    let send_clicked = ui
+                        .add_enabled(can_send && !draft.trim().is_empty(), send)
+                        .clicked();
+                    if (send_clicked || send_on_enter) && can_send {
+                        let text = draft.trim().to_string();
+                        if !text.is_empty() {
+                            draft.clear();
+                            chat::send_message(Arc::clone(&chat_slot), text);
+                        }
+                    }
+                });
+            });
+        });
+}
+
+fn chat_empty_hint(ui: &mut Ui, t: &Tokens, text: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(24.0);
+        ui.label(RichText::new(text).color(t.muted).size(13.0));
+    });
+}
+
+fn chat_bubble(ui: &mut Ui, t: &Tokens, role: &str, text: &str) {
+    let (who, accent, fill, align_right, width_frac) = match role {
+        "user" => (
+            "You",
+            t.cyan,
+            Color32::from_rgba_unmultiplied(0x2E, 0xE6, 0xD6, 42),
+            true,
+            0.62,
+        ),
+        "system" => (
+            "System",
+            t.muted,
+            Color32::from_rgb(0x16, 0x1A, 0x24),
+            false,
+            0.88,
+        ),
+        _ => (
+            "Agent",
+            t.purple,
+            Color32::from_rgba_unmultiplied(0x7C, 0x5C, 0xFF, 48),
+            false,
+            0.62,
+        ),
+    };
+
+    let max_w = (ui.available_width() * width_frac).max(200.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let can_send = chat.reachable && chat.has_chat_project() && !chat.turn_busy();
-        let resp = ui.add_enabled(
-            can_send,
-            egui::TextEdit::singleline(draft)
-                .desired_width((ui.available_width() - 88.0).max(120.0))
-                .hint_text("Message the host agent…")
-                .font(egui::TextStyle::Body),
-        );
-        let send = egui::Button::new(
-            RichText::new("Send")
-                .size(13.0)
-                .color(Color32::WHITE),
-        )
-        .fill(t.purple_deep)
-        .corner_radius(CornerRadius::same(6))
-        .min_size(Vec2::new(72.0, 32.0));
-        let send_clicked = ui.add_enabled(can_send && !draft.trim().is_empty(), send).clicked();
-        let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if (send_clicked || enter) && can_send {
-            let text = draft.trim().to_string();
-            if !text.is_empty() {
-                draft.clear();
-                chat::send_message(chat_slot, text);
-            }
+        let avail = ui.available_width();
+        let bubble_w = max_w.min(avail);
+        if align_right {
+            ui.add_space((avail - bubble_w).max(0.0));
         }
+        ui.allocate_ui_with_layout(
+            Vec2::new(bubble_w, 0.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                Frame::NONE
+                    .fill(fill)
+                    .stroke(Stroke::new(1.25_f32, accent.gamma_multiply(0.65)))
+                    .corner_radius(CornerRadius {
+                        nw: if align_right { 12 } else { 4 },
+                        ne: if align_right { 4 } else { 12 },
+                        sw: 12,
+                        se: 12,
+                    })
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_max_width(bubble_w - 8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            icons::status_dot(ui, accent);
+                            ui.label(RichText::new(who).color(accent).strong().size(11.0));
+                        });
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(text).color(t.ink).size(13.0));
+                    });
+            },
+        );
     });
 }
 
@@ -985,6 +1090,8 @@ fn spawn_status_poller(
                     chat::mark_unreachable(&mut g);
                 }
             }
+            // Pull full transcript; status payload may omit older turns.
+            chat::refresh_chat(&chat);
             std::thread::sleep(Duration::from_secs(2));
         })
         .ok();
