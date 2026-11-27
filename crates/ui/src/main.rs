@@ -165,11 +165,13 @@ impl eframe::App for PetardApp {
 
                 ui.add_space(gap);
 
+                // Console card: zero inner margin so the log pane can sit flush
+                // on left/right/bottom (mockup). Header keeps its own inset.
                 Frame::NONE
                     .fill(t.bg_panel)
                     .stroke(Stroke::new(1.0_f32, t.border))
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(12))
+                    .inner_margin(egui::Margin::ZERO)
                     .show(ui, |ui| {
                         ui.set_min_height(console_h);
                         ui.set_max_height(console_h);
@@ -467,40 +469,62 @@ fn draw_ir_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
 }
 
 fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("DEBUGGER CONSOLE")
-                .strong()
-                .color(t.ink)
-                .size(13.0),
-        );
-        let (dot, label, label_color) = if bus.connected {
-            (t.ok, "Live", t.ok)
-        } else if bus.stub_note.as_deref().is_some_and(|n| n.starts_with("Host")) {
-            (t.cyan, "Host", t.cyan)
-        } else {
-            (t.danger, "Offline", t.danger)
-        };
-        icons::status_dot(ui, dot);
-        ui.label(RichText::new(label).color(label_color).size(12.0));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(icons::glyph(icons::EXPAND, 16.0, t.muted));
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Agent: SemanticStepper")
-                    .color(t.muted)
-                    .size(12.0),
-            );
+    // Match IR graph card content inset (12) so "DEBUGGER CONSOLE" lines up
+    // with "SEMANTIC IR GRAPH"; keep top/bottom of the header strip tight.
+    Frame::NONE
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 12,
+            top: 8,
+            bottom: 6,
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("DEBUGGER CONSOLE")
+                        .strong()
+                        .color(t.ink)
+                        .size(13.0),
+                );
+                let (dot, label, label_color) = if bus.connected {
+                    (t.ok, "Live", t.ok)
+                } else if bus.stub_note.as_deref().is_some_and(|n| n.starts_with("Host")) {
+                    (t.cyan, "Host", t.cyan)
+                } else {
+                    (t.danger, "Offline", t.danger)
+                };
+                icons::status_dot(ui, dot);
+                ui.label(RichText::new(label).color(label_color).size(12.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(icons::glyph(icons::EXPAND, 16.0, t.muted));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Agent: SemanticStepper")
+                            .color(t.muted)
+                            .size(12.0),
+                    );
+                });
+            });
         });
-    });
-    ui.add_space(6.0);
 
+    // Log pane: flush to card left/right/bottom (no nested card gutter).
+    // Text inset 12 matches the header label so timestamps share its left edge.
     let log_h = ui.available_height().max(80.0);
     Frame::NONE
         .fill(t.bg_deep)
-        .stroke(Stroke::new(1.0_f32, t.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 8,
+            se: 8,
+        })
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 12,
+            top: 6,
+            bottom: 8,
+        })
         .show(ui, |ui| {
             ui.set_min_height(log_h);
             ui.set_max_height(log_h);
