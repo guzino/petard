@@ -204,12 +204,10 @@ fn step_unit(state: &mut ReviewViewState, units: &[ChangeUnit], forward: bool, h
     state.pending_scroll_to_unit = Some(id);
 }
 
-/// Renders the sticky bottom Steer Bar:
-/// - Active constraint chips (`Contract` purple fill, `Intent` cyan outline, `agent` tag, `×`)
-/// - Stale / 409 conflict banner with direct jump to Delta view
-/// - Inline forms (Reject note, + Constraint, + Snapshot, Snapshot Restore confirmation)
-/// - Sticky action row (`Reject`, `+ Constraint`, `Approve rev N` -> `Approved ✓` + `Export ▾`)
-pub fn draw_steer_bar(
+/// Renders the growable upper portion of the Steer Bar (active constraint chips, 409 stale
+/// banner, inline forms, transient feedback toast). Kept separate from `draw_steer_action_row`
+/// so the primary buttons stay pinned at the bottom of the panel regardless of form/list height.
+pub fn draw_steer_upper_chrome(
     ui: &mut Ui,
     t: &Tokens,
     view: &ProjectionViewDto,
@@ -217,6 +215,17 @@ pub fn draw_steer_bar(
     feed_slot: &Arc<Mutex<ReviewFeedState>>,
     actions: &mut Vec<ReviewAction>,
 ) {
+    let active_constraints: Vec<_> = view.constraints.iter().filter(|c| c.active).collect();
+    let has_upper = !active_constraints.is_empty()
+        || view.working_tree_dirty
+        || state.stale_approve_error.is_some()
+        || state.has_inline_form()
+        || state.action_feedback.is_some();
+
+    if !has_upper {
+        return;
+    }
+
     let sep_y = ui.cursor().top() + 1.0;
     ui.painter().line_segment(
         [
@@ -227,16 +236,21 @@ pub fn draw_steer_bar(
     );
     ui.add_space(5.0);
 
-    // 1. Active constraint chips.
-    let active_constraints: Vec<_> = view.constraints.iter().filter(|c| c.active).collect();
+    // 1. Active constraint chips (bounded scroll if many constraints wrap).
     if !active_constraints.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-            ui.label(RichText::new("Constraints:").size(10.5).color(t.muted));
-            for c in active_constraints {
-                draw_constraint_chip(ui, t, c, actions);
-            }
-        });
+        egui::ScrollArea::vertical()
+            .id_salt("review_constraints_scroll")
+            .max_height(52.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                    ui.label(RichText::new("Constraints:").size(10.5).color(t.muted));
+                    for c in active_constraints {
+                        draw_constraint_chip(ui, t, c, actions);
+                    }
+                });
+            });
         ui.add_space(4.0);
     }
 
@@ -277,8 +291,27 @@ pub fn draw_steer_bar(
         });
         ui.add_space(3.0);
     }
+}
 
-    // 5. Sticky primary steer row.
+/// Renders the sticky bottom Steer action row (`Reject`, `+ Constraint`, `Approve rev N` ->
+/// `Approved ✓` + `Export ▾`), always pinned as the last strip in the Human Review panel.
+pub fn draw_steer_action_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+) {
+    let sep_y = ui.cursor().top() + 1.0;
+    ui.painter().line_segment(
+        [
+            Pos2::new(ui.max_rect().left(), sep_y),
+            Pos2::new(ui.max_rect().right(), sep_y),
+        ],
+        Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
+    );
+    ui.add_space(5.0);
+
     let busy = state.action_in_flight;
     let is_approved = matches!(
         view.status,

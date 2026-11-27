@@ -459,22 +459,27 @@ fn draw_sync_hbar(
     visible_ratio: f32,
     scroll: &mut f32,
 ) {
-    let (track, resp) = ui.allocate_exact_size(Vec2::new(width, 10.0), Sense::click_and_drag());
+    let sb = t.scrollbar;
+    let track_h = (sb.bar_width + 4.0).max(10.0);
+    let (track, resp) = ui.allocate_exact_size(Vec2::new(width, track_h), Sense::click_and_drag());
     let painter = ui.painter();
-    painter.rect_filled(track, 0.0, t.bg_panel);
-    let thumb_w = (track.width() * visible_ratio.clamp(0.12, 0.9)).max(24.0);
+    painter.rect_filled(track, 0.0, sb.track);
+    let thumb_w = (track.width() * visible_ratio.clamp(0.12, 0.9)).max(sb.handle_min_length);
     let usable = (track.width() - thumb_w).max(1.0);
     let frac = (*scroll / max_scroll.max(1.0)).clamp(0.0, 1.0);
+    let pad_y = (track_h - sb.bar_width) * 0.5;
     let thumb = Rect::from_min_size(
-        Pos2::new(track.left() + frac * usable, track.top() + 2.0),
-        Vec2::new(thumb_w, 6.0),
+        Pos2::new(track.left() + frac * usable, track.top() + pad_y),
+        Vec2::new(thumb_w, sb.bar_width),
     );
-    let color = if resp.hovered() || resp.dragged() {
-        t.purple.gamma_multiply(0.75)
+    let color = if resp.dragged() {
+        sb.handle_active
+    } else if resp.hovered() {
+        sb.handle_hover
     } else {
-        t.border
+        sb.handle_idle
     };
-    painter.rect_filled(thumb, 3.0, color);
+    painter.rect_filled(thumb, sb.bar_width * 0.5, color);
     if resp.dragged() {
         let delta_frac = resp.drag_delta().x / usable;
         *scroll = (*scroll + delta_frac * max_scroll).clamp(0.0, max_scroll);
