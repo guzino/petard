@@ -4,7 +4,7 @@ Petard records the isolation backend on the IR as `sandbox_backend`. The control
 
 | Backend | How to run | Notes |
 |---------|------------|-------|
-| `docker` (default) | `docker compose up --build` | Phase 0-2 path. Published MCP `7400`, bind mounts for workspace/review. |
+| `docker` (default) | `docker compose up --build` | Phase 0-2 path. MCP `7400` and surface `7410` published on `127.0.0.1`, bind mounts for workspace/review. |
 | `strong-docker` | `docker compose -f docker-compose.yml -f docker-compose.strong.yml up --build` | Equivalent hardening without Firecracker: `network_mode: none` (MCP only via published port from the base file - use the strong overlay on Linux Engine), tighter tmpfs, no outbound. On Docker Desktop, prefer documented limits in README. |
 | `firecracker` | Linux host with KVM; see `sandbox/firecracker/` | MicroVM option. Not available on Docker Desktop / Windows MAS-1 without nested virt. |
 
@@ -18,6 +18,24 @@ environment:
 # or CLI inside the image
 petard-control --sandbox-backend firecracker ...
 ```
+
+## Published ports
+
+Both compose files (`docker-compose.yml` and the `docker-compose.strong.yml` overlay) publish MCP `:7400` and the surface API `:7410` on the Docker host's loopback only:
+
+```yaml
+ports:
+  - "127.0.0.1:7400:7400"
+  - "127.0.0.1:7410:7410"
+```
+
+Inside the container both still listen on `0.0.0.0`, which Docker port forwarding needs. Other machines on the LAN cannot reach either port. Local processes on the Docker host can:
+
+- MCP `:7400` is unauthenticated and sits outside the host Mutation Gate. A client that connects directly skips host run control, so only `petard-host` should use it.
+- Surface `:7410` routes are open to local callers except the host-only routes guarded by `PETARD_HOST_TOKEN` (see `docs/host-surface-api.md`).
+- A human-session token for human-mutating routes and MCP auth on `:7400` are deferred to Memory tab phase M5.
+
+To reach the stack from another machine, tunnel to loopback (for example `ssh -L 7410:127.0.0.1:7410`) rather than publishing on `0.0.0.0`.
 
 ## Firecracker (or equivalent)
 
