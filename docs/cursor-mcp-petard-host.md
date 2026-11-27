@@ -1,6 +1,6 @@
 # Cursor mcpServers — petard-host bridge (B1)
 
-Wraps surface HTTP (`:7410`) as stdio MCP tools so Project agents can attach, create projects, chat, inspect board events, and (B4) list/read/write under the project workspace.
+Wraps surface HTTP (`:7410`) as stdio MCP tools so Project agents can attach, create projects, chat, inspect live op events, and (B4) list/read/write under the project workspace.
 
 Requires `docker compose up` on MAS-1 first.
 
