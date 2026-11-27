@@ -33,4 +33,4 @@ With daemons up (`docker compose up`), the top bar polls host status every 2s.
 
 ## Layout (R0)
 
-Top brand/session/isolation chrome, left nav, IR + console stubs, human-review stub, footer transport strip. See Project store plan `docs/rust-ui-migration-plan.md`.
+Top brand/session/isolation chrome, left nav, IR + console stubs, human-review stub, footer transport strip. Icons use `egui_material_icons` (plus drawn status dots) so mockup chrome never shows tofu. See Project store plan `docs/rust-ui-migration-plan.md`.

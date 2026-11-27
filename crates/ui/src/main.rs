@@ -3,13 +3,14 @@
 
 //! Petard IDE native shell (R0): mockup chrome + host status ping.
 
+mod icons;
 mod theme;
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, Ui, Vec2};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use theme::{Tokens, NAV};
+use theme::Tokens;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct HostStatus {
@@ -60,6 +61,7 @@ struct PetardApp {
 impl PetardApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let tokens = Tokens::default();
+        egui_material_icons::initialize(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &tokens);
         let status = Arc::new(Mutex::new(StatusSnapshot::default()));
         spawn_status_poller(Arc::clone(&status));
@@ -179,12 +181,12 @@ fn draw_top_bar(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot) {
             .as_ref()
             .map(|h| {
                 if h.session_id.is_empty() {
-                    "Session —".into()
+                    "Session -".into()
                 } else {
                     format!("Session {}", h.session_id)
                 }
             })
-            .unwrap_or_else(|| "Session —".into());
+            .unwrap_or_else(|| "Session -".into());
         ui.label(RichText::new(session).color(t.purple).size(13.0));
 
         badge(ui, "ISOLATED", t.purple, t.bg_elevated);
@@ -198,7 +200,7 @@ fn draw_top_bar(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot) {
                 };
                 (format!("{label} · {}", display_status(h)), true)
             }
-            _ => ("Sandbox — offline".into(), false),
+            _ => ("Sandbox - offline".into(), false),
         };
         let border = if active { t.cyan } else { t.muted };
         framed_chip(ui, &sandbox_label, border, t.bg_elevated, t.ink, active.then_some(t.ok));
@@ -236,7 +238,7 @@ fn draw_top_bar(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot) {
 
 fn draw_nav(ui: &mut Ui, t: &Tokens, nav: &mut NavId) {
     ui.vertical_centered(|ui| {
-        for &(id, glyph, tip) in NAV {
+        for &(id, glyph, tip) in icons::NAV {
             let selected = *nav == id;
             let fill = if selected {
                 t.purple.gamma_multiply(0.35)
@@ -252,11 +254,10 @@ fn draw_nav(ui: &mut Ui, t: &Tokens, nav: &mut NavId) {
             if ui.is_rect_visible(rect) {
                 ui.painter()
                     .rect(rect, CornerRadius::same(10), fill, stroke, egui::StrokeKind::Inside);
-                ui.painter().text(
+                icons::paint_nav_glyph(
+                    ui,
                     rect.center(),
-                    egui::Align2::CENTER_CENTER,
                     glyph,
-                    egui::FontId::proportional(18.0),
                     if selected { t.ink } else { t.muted },
                 );
             }
@@ -268,7 +269,7 @@ fn draw_nav(ui: &mut Ui, t: &Tokens, nav: &mut NavId) {
         }
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(4.0);
-            ui.label(RichText::new("⚙").color(t.muted).size(18.0))
+            ui.label(icons::glyph(icons::SETTINGS, 18.0, t.muted))
                 .on_hover_text("Settings (stub)");
         });
     });
@@ -313,7 +314,7 @@ fn draw_ir_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
         });
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.colored_label(t.ok, "●");
+        icons::status_dot(ui, t.ok);
         ui.label(RichText::new("Graph idle (no live IR wired yet)").color(t.muted).size(11.0));
     });
 }
@@ -326,7 +327,8 @@ fn draw_console_stub(ui: &mut Ui, t: &Tokens) {
                 .color(t.ink)
                 .size(13.0),
         );
-        ui.colored_label(t.ok, "● Live");
+        icons::status_dot(ui, t.ok);
+        ui.label(RichText::new("Live").color(t.ok).size(12.0));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(RichText::new("Agent: SemanticStepper (stub)").color(t.muted).size(12.0));
         });
@@ -393,15 +395,23 @@ fn draw_review_stub(ui: &mut Ui, t: &Tokens) {
         });
     ui.add_space(12.0);
     ui.horizontal(|ui| {
-        let reject = egui::Button::new(RichText::new("✕  Reject").color(t.ink))
-            .fill(t.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.7)))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(110.0, 36.0));
-        let approve = egui::Button::new(RichText::new("✓  Approve").color(Color32::WHITE))
-            .fill(t.purple_deep)
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(120.0, 36.0));
+        let reject = egui::Button::new(
+            RichText::new(format!("{}  Reject", icons::REJECT))
+                .size(14.0)
+                .color(t.ink),
+        )
+        .fill(t.bg_elevated)
+        .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.7)))
+        .corner_radius(CornerRadius::same(6))
+        .min_size(Vec2::new(110.0, 36.0));
+        let approve = egui::Button::new(
+            RichText::new(format!("{}  Approve", icons::APPROVE))
+                .size(14.0)
+                .color(Color32::WHITE),
+        )
+        .fill(t.purple_deep)
+        .corner_radius(CornerRadius::same(6))
+        .min_size(Vec2::new(120.0, 36.0));
         ui.add_enabled(false, reject);
         ui.add_enabled(false, approve);
     });
@@ -410,16 +420,10 @@ fn draw_review_stub(ui: &mut Ui, t: &Tokens) {
 fn draw_footer(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        for (glyph, tip) in [
-            ("⏮", "Reset (stub)"),
-            ("⏸", "Pause (stub)"),
-            ("▶", "Play (stub)"),
-            ("⏪", "Step back (stub)"),
-            ("⏩", "Step forward (stub)"),
-        ] {
+        for &(glyph, tip) in icons::TRANSPORT {
             if ui
                 .add(
-                    egui::Button::new(RichText::new(glyph).size(14.0))
+                    egui::Button::new(icons::glyph(glyph, 16.0, t.ink))
                         .fill(t.bg_elevated)
                         .corner_radius(CornerRadius::same(6))
                         .min_size(Vec2::splat(32.0)),
@@ -446,9 +450,9 @@ fn draw_footer(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot) {
             _ => ("Agent Status: Offline", t.danger),
         };
         ui.add_space(12.0);
-        ui.colored_label(agent_color, "●");
+        icons::status_dot(ui, agent_color);
         ui.label(RichText::new(agent_label).color(t.ink).size(12.0));
-        ui.label(RichText::new("Step: — / —").color(t.muted).size(12.0));
+        ui.label(RichText::new("Step: - / -").color(t.muted).size(12.0));
 
         let bar_w = (ui.available_width() - 140.0).clamp(80.0, 420.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 8.0), Sense::hover());
@@ -459,11 +463,15 @@ fn draw_footer(ui: &mut Ui, t: &Tokens, snap: &StatusSnapshot) {
             .rect_filled(fill, CornerRadius::same(4), t.purple);
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let stop = egui::Button::new(RichText::new("■  Stop Session").color(t.ink))
-                .fill(t.bg_elevated)
-                .stroke(Stroke::new(1.0_f32, t.danger))
-                .corner_radius(CornerRadius::same(6))
-                .min_size(Vec2::new(130.0, 34.0));
+            let stop = egui::Button::new(
+                RichText::new(format!("{}  Stop Session", icons::STOP))
+                    .size(14.0)
+                    .color(t.ink),
+            )
+            .fill(t.bg_elevated)
+            .stroke(Stroke::new(1.0_f32, t.danger))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(130.0, 34.0));
             ui.add_enabled(false, stop).on_hover_text("R1: POST /api/host/stop");
         });
     });
@@ -496,7 +504,7 @@ fn framed_chip(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(c) = dot {
-                    ui.colored_label(c, "●");
+                    icons::status_dot(ui, c);
                 }
                 ui.label(RichText::new(text).color(ink).size(12.0));
             });

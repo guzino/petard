@@ -3,7 +3,6 @@
 
 //! Design tokens from the Petard IDE mockup (dark + purple/cyan).
 
-use crate::NavId;
 use eframe::egui::{self, Color32, Visuals};
 
 #[derive(Clone, Copy)]
@@ -38,13 +37,6 @@ impl Default for Tokens {
         }
     }
 }
-
-pub const NAV: &[(NavId, &str, &str)] = &[
-    (NavId::IrGraph, "◈", "IR Graph"),
-    (NavId::Memory, "▦", "Memory"),
-    (NavId::Facts, "▤", "Facts"),
-    (NavId::Agents, "◎", "Agents"),
-];
 
 pub fn apply(ctx: &egui::Context, t: &Tokens) {
     let mut visuals = Visuals::dark();

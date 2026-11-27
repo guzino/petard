@@ -6,8 +6,8 @@ Petard is moving the human surface from the HTML board/shell toward a **native e
 
 | Release | Ships |
 |---------|--------|
-| **R0** (this work) | Window chrome: brand, sidebar, IR/console/review stubs, footer; status ping to `/api/host/status` |
-| R1 | WS event bus + ops/timeline + stop/step wiring |
+| **R0** (this work) | Window chrome: brand, sidebar, IR/console/review stubs, footer; status ping to `/api/host/status`; material icons (no tofu) |
+| R1 | WS event bus + ops/timeline in Debugger Console + stop/step wiring |
 | R2 | Human review drawer with project diff; Approve/Reject (needs API) |
 | R3 | Semantic IR graph from `/review/ir.json` |
 | R4 | Memory / facts panes |
