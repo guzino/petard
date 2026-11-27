@@ -39,7 +39,6 @@ const POPOVER_HEADER_RESERVE: f32 = 52.0;
 const POPOVER_SCROLL_FALLBACK_HEIGHT: f32 = 220.0;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum PopoverAction {
     Close,
     SelectCard(String),
@@ -48,7 +47,6 @@ pub enum PopoverAction {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct PopoverResponse {
     pub rect: Rect,
     pub action: Option<PopoverAction>,
@@ -949,7 +947,6 @@ fn segmented_zoom_bar(ui: &mut Ui, t: &Tokens, view: &IrViewState) -> Option<Chr
 // Hover tooltip and selection popover
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 pub fn hover_tooltip(ui: &mut Ui, t: &Tokens, card: &LaidCard) {
     let accent = accent_for(t, &card.class);
     ui.set_max_width(260.0);
@@ -986,7 +983,6 @@ pub fn hover_tooltip(ui: &mut Ui, t: &Tokens, card: &LaidCard) {
 
 /// Place a popover of `size` beside `anchor`: right, else left, else below, else above,
 /// then clamp inside `canvas` with a margin. `None` when the anchor is off-canvas.
-#[allow(dead_code)]
 pub fn place_popover(anchor: Rect, size: Vec2, canvas: Rect) -> Option<Rect> {
     if !anchor.intersects(canvas) {
         return None;
@@ -1021,7 +1017,6 @@ pub fn place_popover(anchor: Rect, size: Vec2, canvas: Rect) -> Option<Rect> {
     Some(Rect::from_min_size(min, size))
 }
 
-#[allow(dead_code)]
 pub fn draw_selection_popover(
     ctx: &egui::Context,
     t: &Tokens,
@@ -1159,7 +1154,6 @@ fn popover_body(ui: &mut Ui, t: &Tokens, g: &LaidGraph, card: &LaidCard) -> Opti
     ui.horizontal(|ui| {
         let copy = egui::Button::new(icons::glyph(ICON_CONTENT_COPY, 13.0, t.muted)).frame(false);
         if ui.add(copy).on_hover_text("Copy id").clicked() {
-            ui.ctx().copy_text(node_id.clone());
             action = Some(PopoverAction::CopyId(node_id.clone()));
         }
         ui.add(

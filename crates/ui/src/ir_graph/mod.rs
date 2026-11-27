@@ -17,6 +17,7 @@ use layout::{
     fit_all_view, focus_card_view, initial_view, layout_graph, neighbors, reset_100_view, CardKind,
     LaidGraph, LayoutOptions,
 };
+use paint::PopoverAction;
 use std::collections::{BTreeSet, HashSet};
 
 const ZOOM_MIN: f32 = 0.25;
@@ -60,14 +61,12 @@ impl ViewTransform {
 }
 
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
 pub struct Highlight {
     pub focus: Option<String>,
     pub set: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum ChromeAction {
     ToggleLock,
     ZoomIn,
@@ -75,16 +74,6 @@ pub enum ChromeAction {
     FitAll,
     Reset100,
     TogglePastProcesses,
-}
-
-/// Kept in PR 0/B for `main.rs::draw_review_stub`; PR C removes this and moves selection to the popover.
-#[derive(Debug, Clone)]
-pub struct SelectedDetail {
-    pub id: String,
-    pub kind: String,
-    pub class: String,
-    pub label: String,
-    pub props_peek: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,26 +116,6 @@ impl Default for IrViewState {
             pending_fit: PendingFit::Initial,
             primary_drag_started_on_card: false,
         }
-    }
-}
-
-impl IrViewState {
-    pub fn selected_detail(&self) -> Option<SelectedDetail> {
-        let id = self.selected.as_ref()?;
-        let card = self.layout.cards.iter().find(|c| &c.id == id)?;
-        let props_peek: Vec<String> = card
-            .props
-            .iter()
-            .take(4)
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        Some(SelectedDetail {
-            id: card.id.clone(),
-            kind: card.display.title.clone(),
-            class: card.class.clone(),
-            label: card.display.primary.clone(),
-            props_peek: props_peek.join(" · "),
-        })
     }
 }
 
@@ -304,8 +273,10 @@ pub fn draw_ir_panel(
         let painter = ui.painter().with_clip_rect(canvas_rect);
         paint::paint_graph(&painter, t, &view.layout, &view.xf, &hl);
 
-        // PR C updates `view.popover_rect` from `paint::draw_selection_popover` here.
-        view.popover_rect = None;
+        show_hover_tooltip(t, view, &canvas_resp);
+        if let Some(action) = show_selection_popover(ui.ctx(), t, view, canvas_rect) {
+            apply_popover_action(ui.ctx(), view, feed, action, canvas_rect);
+        }
     }
 
     ui.add_space(4.0);
@@ -360,6 +331,75 @@ fn apply_chrome_action(view: &mut IrViewState, action: ChromeAction, canvas_rect
             view.layout_dirty = true;
         }
     }
+}
+
+fn show_hover_tooltip(t: &Tokens, view: &IrViewState, canvas_resp: &egui::Response) {
+    let Some(hovered) = view.hovered.as_deref() else {
+        return;
+    };
+    if view.selected.as_deref() == Some(hovered) {
+        return;
+    }
+    if let Some(card) = view.layout.cards.iter().find(|c| c.id == hovered) {
+        canvas_resp
+            .clone()
+            .on_hover_ui_at_pointer(|ui| paint::hover_tooltip(ui, t, card));
+    }
+}
+
+fn show_selection_popover(
+    ctx: &egui::Context,
+    t: &Tokens,
+    view: &mut IrViewState,
+    canvas_rect: Rect,
+) -> Option<PopoverAction> {
+    let card = view
+        .selected
+        .as_deref()
+        .and_then(|id| view.layout.cards.iter().find(|c| c.id == id));
+    let Some(card) = card else {
+        view.popover_rect = None;
+        return None;
+    };
+    let anchor = view.xf.rect_to_screen(card.rect);
+    let shown = paint::draw_selection_popover(ctx, t, &view.layout, card, anchor, canvas_rect);
+    view.popover_rect = shown.as_ref().map(|r| r.rect);
+    shown.and_then(|r| r.action)
+}
+
+fn apply_popover_action(
+    ctx: &egui::Context,
+    view: &mut IrViewState,
+    feed: &IrFeedState,
+    action: PopoverAction,
+    canvas_rect: Rect,
+) {
+    match action {
+        PopoverAction::Close => {
+            view.selected = None;
+            view.popover_rect = None;
+        }
+        PopoverAction::SelectCard(id) => select_and_reveal(view, &id, canvas_rect),
+        PopoverAction::ExpandGroupAndSelect { group, segment_id } => {
+            view.expanded_groups.insert(group);
+            view.layout_dirty = true;
+            sync_layout(view, feed);
+            select_and_reveal(view, &segment_id, canvas_rect);
+        }
+        PopoverAction::CopyId(id) => ctx.copy_text(id),
+    }
+}
+
+/// Select `card_id` and pan (keeping zoom) so the card is fully on the canvas.
+fn select_and_reveal(view: &mut IrViewState, card_id: &str, canvas_rect: Rect) {
+    let Some(card) = view.layout.cards.iter().find(|c| c.id == card_id) else {
+        return;
+    };
+    let screen = view.xf.rect_to_screen(card.rect);
+    if !canvas_rect.shrink(16.0).contains_rect(screen) {
+        view.xf.pan += canvas_rect.center() - screen.center();
+    }
+    view.selected = Some(card_id.to_string());
 }
 
 fn handle_keyboard_shortcuts(ui: &Ui, view: &mut IrViewState, canvas_rect: Rect) {
@@ -637,6 +677,88 @@ mod tests {
         assert_eq!(view.layout.version, 3);
         assert_eq!(view.layout.cards.len(), 3);
         assert_eq!(view.pending_fit, PendingFit::Initial);
+    }
+
+    fn live_feed() -> IrFeedState {
+        let graph: IrGraphDto = serde_json::from_str(include_str!("fixtures/ir-live-v34.json"))
+            .expect("fixture parses");
+        IrFeedState {
+            graph: Some(graph),
+            reachable: true,
+            ..Default::default()
+        }
+    }
+
+    fn canvas() -> Rect {
+        Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1200.0, 700.0))
+    }
+
+    #[test]
+    fn popover_close_clears_selection_and_isolation_rect() {
+        let ctx = egui::Context::default();
+        let feed = live_feed();
+        let mut view = IrViewState::default();
+        sync_layout(&mut view, &feed);
+        view.selected = Some(view.layout.cards[0].id.clone());
+        view.popover_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0)));
+        apply_popover_action(&ctx, &mut view, &feed, PopoverAction::Close, canvas());
+        assert!(view.selected.is_none());
+        assert!(view.popover_rect.is_none());
+    }
+
+    #[test]
+    fn popover_select_card_reveals_off_canvas_target() {
+        let ctx = egui::Context::default();
+        let feed = live_feed();
+        let mut view = IrViewState::default();
+        sync_layout(&mut view, &feed);
+        let target = view.layout.cards.last().expect("cards").clone();
+        view.xf = ViewTransform {
+            zoom: 1.0,
+            pan: Vec2::new(-50_000.0, -50_000.0),
+        };
+        apply_popover_action(
+            &ctx,
+            &mut view,
+            &feed,
+            PopoverAction::SelectCard(target.id.clone()),
+            canvas(),
+        );
+        assert_eq!(view.selected.as_deref(), Some(target.id.as_str()));
+        assert_eq!(view.xf.zoom, 1.0);
+        assert!(canvas().contains_rect(view.xf.rect_to_screen(target.rect)));
+    }
+
+    #[test]
+    fn popover_segment_row_expands_group_and_selects_segment() {
+        let ctx = egui::Context::default();
+        let feed = live_feed();
+        let mut view = IrViewState::default();
+        sync_layout(&mut view, &feed);
+        let (group, segment_id) = view
+            .layout
+            .cards
+            .iter()
+            .find_map(|c| match &c.kind {
+                CardKind::MemoryGroup {
+                    key, member_ids, ..
+                } => Some((key.clone(), member_ids[0].clone())),
+                CardKind::Node => None,
+            })
+            .expect("fixture has a collapsed memory group");
+        apply_popover_action(
+            &ctx,
+            &mut view,
+            &feed,
+            PopoverAction::ExpandGroupAndSelect {
+                group: group.clone(),
+                segment_id: segment_id.clone(),
+            },
+            canvas(),
+        );
+        assert!(view.expanded_groups.contains(&group));
+        assert_eq!(view.selected.as_deref(), Some(segment_id.as_str()));
+        assert!(view.layout.cards.iter().any(|c| c.id == segment_id));
     }
 
     #[test]

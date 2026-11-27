@@ -13,7 +13,6 @@ const IR_FILE_URL: &str = "http://127.0.0.1:7410/review/ir.json";
 const POLL_MS: u64 = 1500;
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[allow(dead_code)]
 pub struct IrDisplayDto {
     #[serde(default)]
     pub title: String,
