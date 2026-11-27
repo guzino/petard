@@ -393,6 +393,30 @@ impl RunControl {
         self.modes.insert(project.unwrap_or("").to_string(), mode);
     }
 
+    /// A new active project starts from a clean bar: no review outcome, meter or instruction
+    /// from the previous project. Refused (false) while a turn is in flight.
+    pub fn clear_for_project(&mut self) -> bool {
+        if self.active() {
+            return false;
+        }
+        self.turn_id = None;
+        self.state = RunState::Idle;
+        self.substate = None;
+        self.pause_requested = false;
+        self.step = None;
+        self.fast_forward = false;
+        self.pause = None;
+        self.pending_calls = 0;
+        self.current_tool = None;
+        self.rounds = Rounds::default();
+        self.last_instruction_preview = None;
+        self.proposed = false;
+        self.proposed_revision = None;
+        self.ending = false;
+        self.approved_intrusive = false;
+        true
+    }
+
     pub fn begin_turn(&mut self, budget: u32, instruction: &str) {
         self.turns += 1;
         self.turn_id = Some(format!("t-{}", self.turns));
@@ -821,6 +845,32 @@ mod tests {
         assert!(classify("write_memory").intrusive);
         assert!(!classify("exec_build").intrusive && !classify("project").intrusive);
         assert!(!classify("select_target").intrusive && classify("select_target").checkpoint);
+    }
+
+    #[test]
+    fn clear_for_project_resets_the_bar_but_never_mid_turn() {
+        let mut rc = RunControl::new("e".into());
+        rc.set_mode(Some("p1"), Mode::MutationGate);
+        rc.begin_turn(8, "fix the loop");
+        rc.rounds.used = 8;
+        assert!(!rc.clear_for_project(), "refused while running");
+        assert_eq!(rc.state, RunState::Running);
+
+        rc.proposed = true;
+        rc.proposed_revision = Some(3);
+        rc.end_turn(RunState::AwaitingReview);
+        let seq = rc.seq;
+        assert!(rc.clear_for_project());
+        assert_eq!(rc.state, RunState::Idle);
+        assert_eq!((rc.rounds.used, rc.rounds.budget), (0, 0));
+        assert!(!rc.rounds.final_ && rc.last_instruction_preview.is_none());
+        assert_eq!((rc.proposed, rc.proposed_revision), (false, None));
+        assert_eq!(rc.seq, seq, "seq stays monotonic for control");
+        assert_eq!(
+            rc.mode(Some("p1")),
+            Mode::MutationGate,
+            "modes stay per project"
+        );
     }
 
     #[test]

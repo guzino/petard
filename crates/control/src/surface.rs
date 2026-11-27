@@ -1221,6 +1221,7 @@ impl tokio::io::AsyncWrite for PrefaceStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::debug::InterruptGate;
     use crate::review::test_support::scratch;
 
     /// One-shot fake host: answers the next request with `status` and returns what it received.
@@ -1434,6 +1435,192 @@ mod tests {
             .expect("targets_changed after reset");
         assert_eq!(last_roster["targets"], json!([]));
         let _ = finish_tx.send(());
+    }
+
+    /// Serves the surface over HTTP for a fresh `AppState`, with host token `tok`.
+    async fn live_surface(name: &str) -> (String, Arc<Mutex<AppState>>, Arc<InterruptGate>) {
+        let base = scratch(name);
+        let state = Arc::new(Mutex::new(AppState::new(
+            base.join("workspace"),
+            base.join("review"),
+        )));
+        let (bus, gate) = {
+            let app = state.lock().await;
+            (Arc::new(app.events.clone()), app.session.interrupt_gate())
+        };
+        let host = Arc::new(HostRoutes::new(Arc::clone(&gate), Some("tok".into())));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(serve_listener(
+            listener,
+            bus,
+            base.join("review"),
+            Arc::clone(&state),
+            host,
+        ));
+        (addr, state, gate)
+    }
+
+    async fn launch_busy_loop(state: &Arc<Mutex<AppState>>) -> i32 {
+        let args = json!({ "binary": "/bin/sh", "args": ["-c", "while :; do :; done"] });
+        let out = crate::mcp::call_tool("launch", args, state).await.unwrap();
+        out["pid"].as_i64().expect("launch pid") as i32
+    }
+
+    async fn start_continue(
+        state: &Arc<Mutex<AppState>>,
+        gate: &InterruptGate,
+        pid: i32,
+    ) -> tokio::task::JoinHandle<anyhow::Result<Value>> {
+        let st = Arc::clone(state);
+        let cont =
+            tokio::spawn(async move { crate::mcp::call_tool("continue", json!({}), &st).await });
+        let t = std::time::Instant::now();
+        while gate.running_pid() != Some(pid) {
+            assert!(
+                t.elapsed() < Duration::from_secs(2),
+                "continue never started"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cont
+    }
+
+    /// Zombie children of this test process. Parallel tests reap their own kills, so a
+    /// zombie that outlives a short grace period is a leak.
+    async fn zombie_children() -> Vec<i32> {
+        let mut found = zombie_scan();
+        for _ in 0..20 {
+            if found.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            found = zombie_scan();
+        }
+        found
+    }
+
+    fn zombie_scan() -> Vec<i32> {
+        let me = std::process::id().to_string();
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|pid| {
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                    return false;
+                };
+                let rest: Vec<&str> = stat
+                    .rsplit_once(')')
+                    .map(|(_, r)| r.split_whitespace().collect())
+                    .unwrap_or_default();
+                rest.first() == Some(&"Z") && rest.get(1) == Some(&me.as_str())
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn debug_reset_reaps_a_running_mcp_target_and_unblocks_restore() {
+        let _serial = crate::tracer::TEST_SERIAL.lock().await;
+        let (addr, state, gate) = live_surface("surface-reset-reap").await;
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/api/snapshots",
+            json!({ "id": "pre", "note": "pre" }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+
+        let pid = launch_busy_loop(&state).await;
+        let (status, body) = call(&state, "POST", "/api/snapshots/pre/restore", Value::Null).await;
+        assert_eq!(
+            (status, body["reason"].as_str()),
+            (409, Some("live_target_attached"))
+        );
+        let cont = start_continue(&state, &gate, pid).await;
+
+        let (status, body) = http(
+            &addr,
+            "POST",
+            "/api/debug/reset",
+            Some("tok"),
+            br#"{"reason":"stop"}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, json!({ "ok": true, "killed": [pid] }));
+        let stopped = tokio::time::timeout(Duration::from_secs(2), cont)
+            .await
+            .expect("continue returned")
+            .unwrap()
+            .expect("continue ok");
+        assert_eq!(stopped["stop_reason"]["kind"], "interrupted");
+
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "target killed and reaped"
+        );
+        assert_eq!(
+            zombie_children().await,
+            Vec::<i32>::new(),
+            "no zombies left"
+        );
+        let (status, body) = call(&state, "POST", "/api/snapshots/pre/restore", Value::Null).await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    /// Tokio retires idle blocking-pool threads after about 10 s; a tracer living there lost
+    /// its tracee (`ESRCH`, or SIGKILL through `PTRACE_O_EXITKILL`) after any idle gap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ptrace_survives_an_idle_gap_longer_than_the_blocking_pool_keepalive() {
+        let _serial = crate::tracer::TEST_SERIAL.lock().await;
+        let (addr, state, gate) = live_surface("surface-idle-gap").await;
+        let pid = launch_busy_loop(&state).await;
+        crate::mcp::call_tool("get_regs", json!({}), &state)
+            .await
+            .expect("get_regs right after launch");
+
+        tokio::time::sleep(Duration::from_millis(12_500)).await;
+
+        let regs = crate::mcp::call_tool("get_regs", json!({}), &state)
+            .await
+            .expect("get_regs after 12.5 s idle");
+        assert!(regs["regs"]["rip"].as_u64().is_some(), "{regs}");
+        let cont = start_continue(&state, &gate, pid).await;
+
+        let t0 = std::time::Instant::now();
+        let out = gate.interrupt().expect("interrupt");
+        let fired = t0.elapsed();
+        eprintln!("interrupt during continue after idle gap: {fired:?}");
+        assert!(out.was_running && out.pid == Some(pid), "{out:?}");
+        assert!(
+            fired < Duration::from_millis(50),
+            "interrupt took {fired:?}"
+        );
+        let stopped = tokio::time::timeout(Duration::from_secs(2), cont)
+            .await
+            .expect("continue returned")
+            .unwrap()
+            .expect("continue ok after idle gap");
+        assert_eq!(stopped["stop_reason"]["kind"], "interrupted");
+        crate::mcp::call_tool("get_regs", json!({}), &state)
+            .await
+            .expect("get_regs after interrupt");
+
+        let (status, body) = http(
+            &addr,
+            "POST",
+            "/api/debug/reset",
+            Some("tok"),
+            br#"{"reason":"reset"}"#,
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (200, json!({ "ok": true, "killed": [pid] }))
+        );
+        assert_eq!(zombie_children().await, Vec::<i32>::new());
     }
 
     async fn call(

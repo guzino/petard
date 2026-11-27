@@ -90,6 +90,7 @@
         "mremap",
         "munmap",
         "nanosleep",
+        "clock_nanosleep",
         "newfstatat",
         "open",
         "openat",

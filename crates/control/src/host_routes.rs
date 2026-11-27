@@ -139,7 +139,7 @@ impl HostRoutes {
             }
         }
         let state = Arc::clone(state);
-        let result = tokio::task::spawn_blocking(move || {
+        let result = crate::tracer::run(move || {
             let mut app = state.blocking_lock();
             let out = app.session.reset();
             sync_board_target(&app);
@@ -151,8 +151,9 @@ impl HostRoutes {
                 200,
                 json!({ "ok": true, "killed": out.get("killed").cloned().unwrap_or(json!([])) }),
             ),
-            Ok(Err(e)) => HostReply::json(500, json!({ "ok": false, "error": format!("{e:#}") })),
-            Err(e) => HostReply::json(500, json!({ "ok": false, "error": e.to_string() })),
+            Ok(Err(e)) | Err(e) => {
+                HostReply::json(500, json!({ "ok": false, "error": format!("{e:#}") }))
+            }
         }
     }
 }
