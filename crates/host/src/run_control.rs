@@ -1,0 +1,1128 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bottom bar run control: tool classes, step modes, the pause/step/resume state machine,
+//! and the round meter. Pure state with no I/O; the turn loop and the HTTP routes drive it.
+//! The agent never sees any of this: no MCP tool, no `pause_id`, no gate in its transcript.
+
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+
+const REPLY_CACHE: usize = 64;
+const ARGS_DETAIL_MAX: usize = 2048;
+const SUMMARY_MAX: usize = 160;
+const INSTRUCTION_PREVIEW: usize = 80;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    SemanticStep,
+    ToolStep,
+    MutationGate,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::SemanticStep => "semantic_step",
+            Mode::ToolStep => "tool_step",
+            Mode::MutationGate => "mutation_gate",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "semantic_step" => Some(Mode::SemanticStep),
+            "tool_step" => Some(Mode::ToolStep),
+            "mutation_gate" => Some(Mode::MutationGate),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    Idle,
+    Running,
+    Pausing,
+    Paused,
+    AwaitingReview,
+    Stopping,
+    Error,
+}
+
+impl RunState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunState::Idle => "idle",
+            RunState::Running => "running",
+            RunState::Pausing => "pausing",
+            RunState::Paused => "paused",
+            RunState::AwaitingReview => "awaiting_review",
+            RunState::Stopping => "stopping",
+            RunState::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Substate {
+    Starting,
+    Stepping,
+    FastForward,
+    WaitingModel,
+    WaitingTool,
+    Interrupting,
+}
+
+impl Substate {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Substate::Starting => "starting",
+            Substate::Stepping => "stepping",
+            Substate::FastForward => "fast_forward",
+            Substate::WaitingModel => "waiting_model",
+            Substate::WaitingTool => "waiting_tool",
+            Substate::Interrupting => "interrupting",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boundary {
+    Pre,
+    Post,
+    RoundEnd,
+}
+
+impl Boundary {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Boundary::Pre => "pre",
+            Boundary::Post => "post",
+            Boundary::RoundEnd => "round_end",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseReason {
+    User,
+    Step,
+    MutationGate,
+    Proposal,
+}
+
+impl PauseReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PauseReason::User => "user",
+            PauseReason::Step => "step",
+            PauseReason::MutationGate => "mutation_gate",
+            PauseReason::Proposal => "proposal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolClass {
+    pub class: &'static str,
+    pub checkpoint: bool,
+    pub intrusive: bool,
+}
+
+/// Tool classes from the bottom bar plan. Unknown tools fail closed: checkpoint and intrusive.
+pub fn classify(tool: &str) -> ToolClass {
+    let (class, checkpoint, intrusive) = match tool {
+        "workspace_list" | "workspace_read" | "get_regs" | "maps" | "read_memory"
+        | "runtime_info" | "breakpoint_limits" | "snapshot_ir" | "snapshot_ir_delta"
+        | "list_targets" | "list_threads" | "list_processes" | "list_snapshots" | "evaluate" => {
+            ("observe", false, false)
+        }
+        "continue" | "step" | "step_over" | "stop" => ("execute", true, false),
+        "launch" | "attach" | "detach" | "reset" => ("lifecycle", true, true),
+        "select_target" => ("lifecycle", true, false),
+        "set_breakpoint" | "remove_breakpoint" => ("breakpoints", true, true),
+        "write_memory" | "set_regs" => ("mutate-live", true, true),
+        "workspace_write" => ("mutate-source", true, true),
+        "exec_build" | "run_binary" | "record_test" | "record_trace" => ("verify", true, false),
+        "apply_constraint" | "snapshot_sandbox" | "restore_snapshot" => ("knowledge", true, false),
+        "project" => ("propose", true, false),
+        _ => ("unknown", true, true),
+    };
+    ToolClass {
+        class,
+        checkpoint,
+        intrusive,
+    }
+}
+
+/// Tools that resume the debuggee; a Pause while one runs asks control to interrupt it.
+pub fn resumes_target(tool: &str) -> bool {
+    matches!(tool, "continue" | "step" | "step_over")
+}
+
+#[derive(Debug, Clone)]
+pub struct Pause {
+    pub id: String,
+    pub reason: PauseReason,
+    pub boundary: Boundary,
+    pub tool: Option<String>,
+    pub class: Option<ToolClass>,
+    pub summary: String,
+    pub args_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StepArm {
+    /// Tool Step released from a post or round_end boundary still owes one call.
+    skip_pre: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rounds {
+    pub used: u32,
+    pub budget: u32,
+    pub host_local: u32,
+    pub final_: bool,
+}
+
+impl Rounds {
+    pub fn nudge(&self) -> u32 {
+        self.used.saturating_sub(self.budget)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Pause,
+    Resume,
+    Step,
+    FastForward,
+    Stop,
+    Reset,
+}
+
+impl Action {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "pause" => Some(Action::Pause),
+            "resume" => Some(Action::Resume),
+            "step" => Some(Action::Step),
+            "fast_forward" => Some(Action::FastForward),
+            "stop" => Some(Action::Stop),
+            "reset" => Some(Action::Reset),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub action: Action,
+    pub request_id: String,
+    pub turn_id: Option<String>,
+    pub pause_id: Option<String>,
+    /// Stop with `options.target: "kill"`; Reset always kills.
+    pub kill: bool,
+}
+
+impl Request {
+    pub fn parse(body: &Value) -> Result<Self, String> {
+        let text = |k: &str| {
+            body.get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let action = text("action").ok_or("action required")?;
+        let action = Action::parse(&action).ok_or_else(|| format!("unknown action {action:?}"))?;
+        let request_id = text("request_id").ok_or("request_id required")?;
+        let turn_id = text("turn_id");
+        let pause_id = text("pause_id");
+        if matches!(
+            action,
+            Action::Pause | Action::Resume | Action::Step | Action::FastForward
+        ) && turn_id.is_none()
+        {
+            return Err("turn_id required".into());
+        }
+        if action == Action::Resume && pause_id.is_none() {
+            return Err("pause_id required".into());
+        }
+        let kill = match body.pointer("/options/target").and_then(Value::as_str) {
+            None | Some("keep") => action == Action::Reset,
+            Some("kill") => true,
+            Some(other) => {
+                return Err(format!(
+                    "options.target must be keep or kill, got {other:?}"
+                ))
+            }
+        };
+        Ok(Self {
+            action,
+            request_id,
+            turn_id,
+            pause_id,
+            kill,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rejection {
+    StaleTurn,
+    StalePause,
+    InvalidState,
+    BadRequest(String),
+}
+
+impl Rejection {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Rejection::StaleTurn => "stale_turn",
+            Rejection::StalePause => "stale_pause",
+            Rejection::InvalidState => "invalid_state",
+            Rejection::BadRequest(_) => "bad_request",
+        }
+    }
+}
+
+/// Side effects of an accepted gate action for the caller to carry out after the state lock.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Applied {
+    pub noop: bool,
+    /// `run_gate` payload when a held pause was released.
+    pub gate: Option<Value>,
+    /// Pause landed while the debuggee runs: ask control to interrupt it.
+    pub interrupt: bool,
+}
+
+#[derive(Debug)]
+pub struct RunControl {
+    /// Unique per host process, so control never orders a restarted host behind the old one.
+    pub epoch: String,
+    pub seq: u64,
+    pub turn_id: Option<String>,
+    turns: u64,
+    pub state: RunState,
+    pub substate: Option<Substate>,
+    modes: HashMap<String, Mode>,
+    pause_requested: bool,
+    step: Option<StepArm>,
+    fast_forward: bool,
+    pub pause: Option<Pause>,
+    pauses: u64,
+    pub pending_calls: u32,
+    pub current_tool: Option<String>,
+    pub rounds: Rounds,
+    pub last_instruction_preview: Option<String>,
+    pub guard: String,
+    /// A `project` call landed this turn; the turn ends awaiting review.
+    pub proposed: bool,
+    pub proposed_revision: Option<u64>,
+    /// Review approved while paused: held and later calls are skipped until the turn ends.
+    pub ending: bool,
+    /// Mutation Gate approval for the next intrusive call.
+    approved_intrusive: bool,
+    /// Intrusive calls that ran in Mutation Gate without a human release. Must stay 0.
+    pub ungated_intrusive: u32,
+    replies: VecDeque<(String, (u16, Value))>,
+}
+
+impl Default for RunControl {
+    fn default() -> Self {
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        Self::new(format!("e-{millis}-{}", std::process::id()))
+    }
+}
+
+impl RunControl {
+    pub fn new(epoch: String) -> Self {
+        Self {
+            epoch,
+            seq: 0,
+            turn_id: None,
+            turns: 0,
+            state: RunState::Idle,
+            substate: None,
+            modes: HashMap::new(),
+            pause_requested: false,
+            step: None,
+            fast_forward: false,
+            pause: None,
+            pauses: 0,
+            pending_calls: 0,
+            current_tool: None,
+            rounds: Rounds::default(),
+            last_instruction_preview: None,
+            guard: "off".into(),
+            proposed: false,
+            proposed_revision: None,
+            ending: false,
+            approved_intrusive: false,
+            ungated_intrusive: 0,
+            replies: VecDeque::new(),
+        }
+    }
+
+    /// Step mode for a project (`None` = no project). Revision turns inherit it.
+    pub fn mode(&self, project: Option<&str>) -> Mode {
+        self.modes
+            .get(project.unwrap_or(""))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Takes effect at the next boundary: every boundary reads the mode afresh.
+    pub fn set_mode(&mut self, project: Option<&str>, mode: Mode) {
+        self.modes.insert(project.unwrap_or("").to_string(), mode);
+    }
+
+    pub fn begin_turn(&mut self, budget: u32, instruction: &str) {
+        self.turns += 1;
+        self.turn_id = Some(format!("t-{}", self.turns));
+        self.state = RunState::Running;
+        self.substate = Some(Substate::Starting);
+        self.pause_requested = false;
+        self.step = None;
+        self.fast_forward = false;
+        self.pause = None;
+        self.pending_calls = 0;
+        self.current_tool = None;
+        self.rounds = Rounds {
+            budget,
+            ..Rounds::default()
+        };
+        let preview: String = instruction.chars().take(INSTRUCTION_PREVIEW).collect();
+        self.last_instruction_preview = Some(preview).filter(|s| !s.is_empty());
+        self.proposed = false;
+        self.ending = false;
+        self.approved_intrusive = false;
+    }
+
+    pub fn end_turn(&mut self, state: RunState) {
+        self.turn_id = None;
+        self.state = state;
+        self.substate = None;
+        self.pause_requested = false;
+        self.step = None;
+        self.fast_forward = false;
+        self.pause = None;
+        self.pending_calls = 0;
+        self.current_tool = None;
+        self.rounds.final_ = true;
+        self.ending = false;
+        self.approved_intrusive = false;
+    }
+
+    pub fn active(&self) -> bool {
+        matches!(
+            self.state,
+            RunState::Running | RunState::Pausing | RunState::Paused | RunState::Stopping
+        )
+    }
+
+    /// Substate to show when nothing is in flight.
+    pub fn resting_substate(&self) -> Option<Substate> {
+        if self.state == RunState::Paused {
+            None
+        } else if self.fast_forward {
+            Some(Substate::FastForward)
+        } else if self.step.is_some() {
+            Some(Substate::Stepping)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the turn must hold at this boundary, and why.
+    pub fn decide(
+        &mut self,
+        mode: Mode,
+        boundary: Boundary,
+        tool: Option<&str>,
+    ) -> Option<PauseReason> {
+        if self.pause_requested {
+            return Some(PauseReason::User);
+        }
+        match boundary {
+            Boundary::Pre => {
+                let class = classify(tool?);
+                if mode == Mode::ToolStep {
+                    if let Some(arm) = self.step.as_mut() {
+                        if arm.skip_pre {
+                            arm.skip_pre = false;
+                        } else {
+                            return Some(PauseReason::Step);
+                        }
+                    }
+                }
+                if mode == Mode::MutationGate && class.intrusive && !self.approved_intrusive {
+                    return Some(PauseReason::MutationGate);
+                }
+                None
+            }
+            Boundary::Post => {
+                let class = classify(tool?);
+                if self.fast_forward && tool == Some("project") {
+                    return Some(PauseReason::Proposal);
+                }
+                if self.step.is_some() && mode != Mode::ToolStep && class.checkpoint {
+                    return Some(PauseReason::Step);
+                }
+                None
+            }
+            Boundary::RoundEnd => self.step.map(|_| PauseReason::Step),
+        }
+    }
+
+    /// The turn is about to run `tool` in `mode`; consumes a Mutation Gate approval.
+    pub fn note_execute(&mut self, mode: Mode, tool: &str) {
+        if mode == Mode::MutationGate && classify(tool).intrusive {
+            if self.approved_intrusive {
+                self.approved_intrusive = false;
+            } else {
+                self.ungated_intrusive = self.ungated_intrusive.saturating_add(1);
+                tracing::warn!(%tool, "intrusive call ran in mutation gate without a human release");
+            }
+        }
+    }
+
+    pub fn enter_pause(
+        &mut self,
+        reason: PauseReason,
+        boundary: Boundary,
+        tool: Option<&str>,
+        args: Option<&Value>,
+    ) -> String {
+        self.pauses += 1;
+        let id = format!("p-{}", self.pauses);
+        let args_text = args.map(|a| serde_json::to_string(a).unwrap_or_default());
+        let summary = match (tool, args_text.as_deref()) {
+            (Some(t), Some(a)) => truncate(&format!("{t} {a}"), SUMMARY_MAX),
+            (Some(t), None) => t.to_string(),
+            (None, _) => "model replied without tool calls".to_string(),
+        };
+        self.pause = Some(Pause {
+            id: id.clone(),
+            reason,
+            boundary,
+            tool: tool.map(str::to_string),
+            class: tool.map(classify),
+            summary,
+            args_detail: args_text.map(|a| truncate(&a, ARGS_DETAIL_MAX)),
+        });
+        self.state = RunState::Paused;
+        self.substate = None;
+        self.pause_requested = false;
+        self.step = None;
+        self.fast_forward = false;
+        id
+    }
+
+    /// Releases the held pause. Returns the `run_gate` payload.
+    fn release(&mut self, how: Action) -> Value {
+        let p = self.pause.take().expect("release requires a pause");
+        let decision = match how {
+            Action::Resume if p.reason == PauseReason::MutationGate => "approved",
+            Action::Resume => "resumed",
+            Action::Step => "stepped",
+            Action::FastForward => "fast_forwarded",
+            Action::Pause => "resumed",
+            Action::Stop | Action::Reset => "stopped",
+        };
+        if p.reason == PauseReason::MutationGate && matches!(how, Action::Resume | Action::Step) {
+            self.approved_intrusive = true;
+        }
+        self.state = RunState::Running;
+        match how {
+            Action::Step => {
+                self.step = Some(StepArm {
+                    skip_pre: p.boundary != Boundary::Pre,
+                });
+            }
+            Action::FastForward => self.fast_forward = true,
+            _ => {}
+        }
+        self.substate = self.resting_substate();
+        self.gate_event(&p, decision)
+    }
+
+    fn gate_event(&self, p: &Pause, decision: &str) -> Value {
+        json!({
+            "turn_id": self.turn_id,
+            "pause_id": p.id,
+            "decision": decision,
+            "tool": p.tool,
+            "summary": p.summary,
+            "actor": "human",
+        })
+    }
+
+    /// Review approve while paused: let the turn go so it ends at its next round,
+    /// without running the held call.
+    pub fn release_for_review_approval(&mut self) -> Option<Value> {
+        self.pause.as_ref()?;
+        self.ending = true;
+        Some(self.release(Action::Resume))
+    }
+
+    /// Stop/Reset: discard any held pause. Returns its `run_gate stopped` payload.
+    pub fn begin_stop(&mut self) -> Option<Value> {
+        let gate = self.pause.take().map(|p| self.gate_event(&p, "stopped"));
+        self.state = RunState::Stopping;
+        self.substate = Some(Substate::Interrupting);
+        self.pause_requested = false;
+        self.step = None;
+        self.fast_forward = false;
+        self.pending_calls = 0;
+        gate
+    }
+
+    pub fn reset_rounds(&mut self) {
+        self.rounds = Rounds {
+            budget: self.rounds.budget,
+            ..Rounds::default()
+        };
+    }
+
+    pub fn allowed(&self, mode: Mode) -> Vec<&'static str> {
+        let ff = mode != Mode::MutationGate;
+        let mut out: Vec<&'static str> = match self.state {
+            RunState::Running => vec!["pause", "step"],
+            RunState::Pausing => vec!["pause"],
+            RunState::Paused => vec!["pause", "resume", "step"],
+            _ => vec![],
+        };
+        if ff
+            && matches!(
+                self.state,
+                RunState::Running | RunState::Pausing | RunState::Paused
+            )
+        {
+            out.push("fast_forward");
+        }
+        out.extend(["stop", "reset"]);
+        out
+    }
+
+    /// Turn and pause checks shared by every action.
+    pub fn check(&self, req: &Request) -> Result<(), Rejection> {
+        let needs_turn = matches!(
+            req.action,
+            Action::Pause | Action::Resume | Action::Step | Action::FastForward
+        );
+        match (&self.turn_id, &req.turn_id) {
+            (None, _) if needs_turn => return Err(Rejection::InvalidState),
+            (Some(cur), Some(given)) if cur != given => return Err(Rejection::StaleTurn),
+            _ => {}
+        }
+        if matches!(
+            req.action,
+            Action::Resume | Action::Step | Action::FastForward
+        ) {
+            let held = self.pause.as_ref().map(|p| p.id.as_str());
+            match (held, req.pause_id.as_deref()) {
+                (Some(h), Some(g)) if h == g => {}
+                (Some(_), None) => {
+                    return Err(Rejection::BadRequest(
+                        "pause_id required while paused".into(),
+                    ))
+                }
+                (None, None) if req.action != Action::Resume => {}
+                _ => return Err(Rejection::StalePause),
+            }
+        }
+        Ok(())
+    }
+
+    /// Pause / Resume / Step / Fast-Forward. Stop and Reset are driven by the host routes.
+    pub fn apply(&mut self, mode: Mode, req: &Request) -> Result<Applied, Rejection> {
+        self.check(req)?;
+        let mut out = Applied::default();
+        match (req.action, self.state) {
+            (Action::Pause, RunState::Pausing | RunState::Paused | RunState::Stopping) => {
+                out.noop = true;
+            }
+            (Action::Pause, RunState::Running) => {
+                self.pause_requested = true;
+                self.state = RunState::Pausing;
+                if self.current_tool.as_deref().is_some_and(resumes_target) {
+                    self.substate = Some(Substate::Interrupting);
+                    out.interrupt = true;
+                }
+            }
+            (Action::FastForward, _) if mode == Mode::MutationGate => {
+                return Err(Rejection::InvalidState)
+            }
+            (Action::Resume | Action::Step | Action::FastForward, RunState::Paused) => {
+                out.gate = Some(self.release(req.action));
+            }
+            (Action::Step, RunState::Running) => {
+                self.step = Some(StepArm { skip_pre: false });
+                self.fast_forward = false;
+                self.state = RunState::Pausing;
+                if self.current_tool.is_none() && self.substate != Some(Substate::WaitingModel) {
+                    self.substate = Some(Substate::Stepping);
+                }
+            }
+            (Action::FastForward, RunState::Running | RunState::Pausing) => {
+                self.pause_requested = false;
+                self.step = None;
+                self.fast_forward = true;
+                self.state = RunState::Running;
+                if self.current_tool.is_none() && self.substate != Some(Substate::WaitingModel) {
+                    self.substate = Some(Substate::FastForward);
+                }
+            }
+            _ => return Err(Rejection::InvalidState),
+        }
+        Ok(out)
+    }
+
+    pub fn cached_reply(&self, request_id: &str) -> Option<(u16, Value)> {
+        self.replies
+            .iter()
+            .find(|(id, _)| id == request_id)
+            .map(|(_, r)| r.clone())
+    }
+
+    pub fn remember_reply(&mut self, request_id: &str, reply: (u16, Value)) {
+        if self.cached_reply(request_id).is_some() {
+            return;
+        }
+        if self.replies.len() >= REPLY_CACHE {
+            self.replies.pop_front();
+        }
+        self.replies.push_back((request_id.to_string(), reply));
+    }
+
+    /// The `pause` object in `run` (null unless paused).
+    pub fn pause_json(&self) -> Value {
+        match &self.pause {
+            None => Value::Null,
+            Some(p) => json!({
+                "reason": p.reason.as_str(),
+                "boundary": p.boundary.as_str(),
+                "tool": p.tool,
+                "class": p.class.map(|c| c.class),
+                "intrusive": p.class.map(|c| c.intrusive),
+                "summary": p.summary,
+                "args_detail": p.args_detail,
+            }),
+        }
+    }
+
+    pub fn rounds_json(&self) -> Value {
+        json!({
+            "used": self.rounds.used,
+            "budget": self.rounds.budget,
+            "nudge": self.rounds.nudge(),
+            "host_local": self.rounds.host_local,
+            "final": self.rounds.final_,
+        })
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every tool control's MCP surface or the host offers today.
+    const KNOWN_TOOLS: &[&str] = &[
+        "launch",
+        "attach",
+        "stop",
+        "detach",
+        "reset",
+        "continue",
+        "step",
+        "step_over",
+        "read_memory",
+        "write_memory",
+        "get_regs",
+        "set_regs",
+        "set_breakpoint",
+        "remove_breakpoint",
+        "breakpoint_limits",
+        "runtime_info",
+        "evaluate",
+        "maps",
+        "snapshot_ir",
+        "snapshot_ir_delta",
+        "project",
+        "apply_constraint",
+        "snapshot_sandbox",
+        "list_snapshots",
+        "restore_snapshot",
+        "list_targets",
+        "select_target",
+        "list_threads",
+        "record_test",
+        "record_trace",
+        "workspace_list",
+        "workspace_read",
+        "workspace_write",
+        "exec_build",
+        "run_binary",
+    ];
+
+    fn req(action: &str, turn: Option<&str>, pause: Option<&str>) -> Request {
+        let mut body = json!({ "action": action, "request_id": "r" });
+        if let Some(t) = turn {
+            body["turn_id"] = json!(t);
+        }
+        if let Some(p) = pause {
+            body["pause_id"] = json!(p);
+        }
+        Request::parse(&body).unwrap()
+    }
+
+    fn running() -> RunControl {
+        let mut rc = RunControl::new("e".into());
+        rc.begin_turn(8, "fix the bug");
+        rc
+    }
+
+    #[test]
+    fn every_known_tool_has_a_class_and_unknown_fails_closed() {
+        for t in KNOWN_TOOLS {
+            assert_ne!(classify(t).class, "unknown", "{t} has no class row");
+        }
+        let unknown = classify("format_disk");
+        assert!(unknown.checkpoint && unknown.intrusive);
+        assert!(!classify("read_memory").checkpoint);
+        assert!(classify("write_memory").intrusive);
+        assert!(!classify("exec_build").intrusive && !classify("project").intrusive);
+        assert!(!classify("select_target").intrusive && classify("select_target").checkpoint);
+    }
+
+    #[test]
+    fn request_parse_enforces_required_fields() {
+        let bad = |body: Value| Request::parse(&body).unwrap_err();
+        assert!(bad(json!({ "action": "pause", "turn_id": "t-1" })).contains("request_id"));
+        assert!(bad(json!({ "action": "pause", "request_id": "r" })).contains("turn_id"));
+        assert!(
+            bad(json!({ "action": "resume", "request_id": "r", "turn_id": "t" }))
+                .contains("pause_id")
+        );
+        assert!(bad(json!({ "action": "jump", "request_id": "r" })).contains("unknown action"));
+        assert!(bad(
+            json!({ "action": "stop", "request_id": "r", "options": { "target": "nuke" } })
+        )
+        .contains("keep or kill"));
+        let stop = Request::parse(&json!({ "action": "stop", "request_id": "r" })).unwrap();
+        assert!(!stop.kill, "stop defaults to keep");
+        let kill = Request::parse(
+            &json!({ "action": "stop", "request_id": "r", "options": { "target": "kill" } }),
+        )
+        .unwrap();
+        assert!(kill.kill);
+        assert!(
+            Request::parse(&json!({ "action": "reset", "request_id": "r" }))
+                .unwrap()
+                .kill
+        );
+    }
+
+    #[test]
+    fn idle_rejects_gate_actions_with_allowed_list() {
+        let mut rc = RunControl::new("e".into());
+        for a in ["pause", "resume", "step", "fast_forward"] {
+            let r = req(a, Some("t-1"), Some("p-1"));
+            assert_eq!(
+                rc.apply(Mode::SemanticStep, &r),
+                Err(Rejection::InvalidState),
+                "{a}"
+            );
+        }
+        assert_eq!(rc.allowed(Mode::SemanticStep), vec!["stop", "reset"]);
+    }
+
+    #[test]
+    fn pause_transitions_running_pausing_paused_and_noop() {
+        let mut rc = running();
+        let t = rc.turn_id.clone().unwrap();
+        let out = rc
+            .apply(Mode::SemanticStep, &req("pause", Some(&t), None))
+            .unwrap();
+        assert!(!out.noop && !out.interrupt);
+        assert_eq!(rc.state, RunState::Pausing);
+        assert!(
+            rc.apply(Mode::SemanticStep, &req("pause", Some(&t), None))
+                .unwrap()
+                .noop
+        );
+        assert_eq!(
+            rc.decide(Mode::SemanticStep, Boundary::Pre, Some("get_regs")),
+            Some(PauseReason::User)
+        );
+        let id = rc.enter_pause(
+            PauseReason::User,
+            Boundary::Pre,
+            Some("get_regs"),
+            Some(&json!({})),
+        );
+        assert_eq!(rc.state, RunState::Paused);
+        assert!(
+            rc.apply(Mode::SemanticStep, &req("pause", Some(&t), None))
+                .unwrap()
+                .noop
+        );
+        assert_eq!(
+            rc.allowed(Mode::SemanticStep),
+            vec!["pause", "resume", "step", "fast_forward", "stop", "reset"]
+        );
+
+        assert_eq!(
+            rc.apply(Mode::SemanticStep, &req("resume", Some(&t), Some("p-999"))),
+            Err(Rejection::StalePause)
+        );
+        assert_eq!(
+            rc.apply(Mode::SemanticStep, &req("resume", Some("t-0"), Some(&id))),
+            Err(Rejection::StaleTurn)
+        );
+        let out = rc
+            .apply(Mode::SemanticStep, &req("resume", Some(&t), Some(&id)))
+            .unwrap();
+        assert_eq!(out.gate.unwrap()["decision"], "resumed");
+        assert_eq!(rc.state, RunState::Running);
+        assert!(rc.pause.is_none());
+        assert_eq!(
+            rc.apply(Mode::SemanticStep, &req("resume", Some(&t), Some(&id))),
+            Err(Rejection::StalePause),
+            "a released pause is stale"
+        );
+    }
+
+    #[test]
+    fn pause_during_continue_asks_for_interrupt() {
+        let mut rc = running();
+        let t = rc.turn_id.clone().unwrap();
+        rc.current_tool = Some("continue".into());
+        let out = rc
+            .apply(Mode::SemanticStep, &req("pause", Some(&t), None))
+            .unwrap();
+        assert!(out.interrupt);
+        assert_eq!(rc.substate, Some(Substate::Interrupting));
+    }
+
+    #[test]
+    fn step_while_running_and_paused_requires_matching_pause_id() {
+        let mut rc = running();
+        let t = rc.turn_id.clone().unwrap();
+        assert_eq!(
+            rc.apply(Mode::SemanticStep, &req("step", Some(&t), Some("p-1"))),
+            Err(Rejection::StalePause)
+        );
+        rc.apply(Mode::SemanticStep, &req("step", Some(&t), None))
+            .unwrap();
+        assert_eq!(rc.state, RunState::Pausing);
+        assert_eq!(
+            rc.decide(Mode::SemanticStep, Boundary::Pre, Some("write_memory")),
+            None
+        );
+        assert_eq!(
+            rc.decide(Mode::SemanticStep, Boundary::Post, Some("read_memory")),
+            None
+        );
+        assert_eq!(
+            rc.decide(Mode::SemanticStep, Boundary::Post, Some("write_memory")),
+            Some(PauseReason::Step)
+        );
+        let id = rc.enter_pause(
+            PauseReason::Step,
+            Boundary::Post,
+            Some("write_memory"),
+            None,
+        );
+        assert!(matches!(
+            rc.apply(Mode::SemanticStep, &req("step", Some(&t), None)),
+            Err(Rejection::BadRequest(_))
+        ));
+        let out = rc
+            .apply(Mode::SemanticStep, &req("step", Some(&t), Some(&id)))
+            .unwrap();
+        assert_eq!(out.gate.unwrap()["decision"], "stepped");
+        assert_eq!(rc.substate, Some(Substate::Stepping));
+        assert_eq!(
+            rc.decide(Mode::SemanticStep, Boundary::RoundEnd, None),
+            Some(PauseReason::Step)
+        );
+    }
+
+    #[test]
+    fn tool_step_counts_calls_from_any_boundary() {
+        let mut rc = running();
+        let t = rc.turn_id.clone().unwrap();
+        let mode = Mode::ToolStep;
+        let id = rc.enter_pause(PauseReason::User, Boundary::Pre, Some("get_regs"), None);
+        rc.apply(mode, &req("step", Some(&t), Some(&id))).unwrap();
+        assert_eq!(rc.decide(mode, Boundary::Post, Some("get_regs")), None);
+        assert_eq!(
+            rc.decide(mode, Boundary::Pre, Some("maps")),
+            Some(PauseReason::Step)
+        );
+
+        let id = rc.enter_pause(PauseReason::User, Boundary::Post, Some("maps"), None);
+        rc.apply(mode, &req("step", Some(&t), Some(&id))).unwrap();
+        assert_eq!(
+            rc.decide(mode, Boundary::Pre, Some("maps")),
+            None,
+            "owes one call"
+        );
+        assert_eq!(rc.decide(mode, Boundary::Post, Some("maps")), None);
+        assert_eq!(
+            rc.decide(mode, Boundary::Pre, Some("get_regs")),
+            Some(PauseReason::Step)
+        );
+    }
+
+    #[test]
+    fn mutation_gate_holds_intrusive_pre_and_rejects_fast_forward() {
+        let mut rc = running();
+        let t = rc.turn_id.clone().unwrap();
+        let mode = Mode::MutationGate;
+        assert_eq!(rc.decide(mode, Boundary::Pre, Some("read_memory")), None);
+        assert_eq!(rc.decide(mode, Boundary::Pre, Some("exec_build")), None);
+        assert_eq!(rc.decide(mode, Boundary::Pre, Some("project")), None);
+        assert_eq!(
+            rc.decide(mode, Boundary::Pre, Some("mystery")),
+            Some(PauseReason::MutationGate)
+        );
+        assert_eq!(
+            rc.decide(mode, Boundary::Pre, Some("write_memory")),
+            Some(PauseReason::MutationGate)
+        );
+        let id = rc.enter_pause(
+            PauseReason::MutationGate,
+            Boundary::Pre,
+            Some("write_memory"),
+            None,
+        );
+        assert_eq!(
+            rc.apply(mode, &req("fast_forward", Some(&t), Some(&id))),
+            Err(Rejection::InvalidState)
+        );
+        assert!(!rc.allowed(mode).contains(&"fast_forward"));
+        let out = rc.apply(mode, &req("resume", Some(&t), Some(&id))).unwrap();
+        assert_eq!(out.gate.unwrap()["decision"], "approved");
+        rc.note_execute(mode, "write_memory");
+        rc.note_execute(mode, "set_regs");
+        assert_eq!(rc.ungated_intrusive, 1);
+    }
+
+    #[test]
+    fn fast_forward_holds_only_at_post_project() {
+        let mut rc = running();
+        let t = rc.turn_id.clone().unwrap();
+        rc.apply(Mode::SemanticStep, &req("step", Some(&t), None))
+            .unwrap();
+        rc.apply(Mode::SemanticStep, &req("fast_forward", Some(&t), None))
+            .unwrap();
+        assert_eq!(rc.state, RunState::Running);
+        assert_eq!(
+            rc.decide(Mode::SemanticStep, Boundary::Post, Some("write_memory")),
+            None
+        );
+        assert_eq!(
+            rc.decide(Mode::SemanticStep, Boundary::RoundEnd, None),
+            None
+        );
+        assert_eq!(
+            rc.decide(Mode::SemanticStep, Boundary::Post, Some("project")),
+            Some(PauseReason::Proposal)
+        );
+    }
+
+    #[test]
+    fn stop_discards_pause_and_end_turn_finalizes_rounds() {
+        let mut rc = running();
+        rc.enter_pause(
+            PauseReason::User,
+            Boundary::Pre,
+            Some("launch"),
+            Some(&json!({"binary": "a"})),
+        );
+        let gate = rc.begin_stop().unwrap();
+        assert_eq!(gate["decision"], "stopped");
+        assert_eq!(gate["tool"], "launch");
+        assert_eq!(rc.state, RunState::Stopping);
+        assert!(rc.pause.is_none() && rc.begin_stop().is_none());
+        rc.rounds.used = 10;
+        assert_eq!(rc.rounds.nudge(), 2);
+        rc.end_turn(RunState::Idle);
+        assert!(rc.turn_id.is_none() && rc.rounds.final_);
+        assert_eq!(rc.state, RunState::Idle);
+        rc.reset_rounds();
+        assert_eq!(
+            (rc.rounds.used, rc.rounds.budget, rc.rounds.final_),
+            (0, 8, false)
+        );
+    }
+
+    #[test]
+    fn review_approval_releases_and_marks_ending() {
+        let mut rc = running();
+        assert!(rc.release_for_review_approval().is_none());
+        rc.enter_pause(
+            PauseReason::User,
+            Boundary::Pre,
+            Some("workspace_write"),
+            None,
+        );
+        let gate = rc.release_for_review_approval().unwrap();
+        assert_eq!(gate["decision"], "resumed");
+        assert!(rc.ending && rc.state == RunState::Running);
+    }
+
+    #[test]
+    fn mode_is_per_project_and_defaults_to_semantic() {
+        let mut rc = RunControl::new("e".into());
+        assert_eq!(rc.mode(Some("a")), Mode::SemanticStep);
+        rc.set_mode(Some("a"), Mode::MutationGate);
+        assert_eq!(rc.mode(Some("a")), Mode::MutationGate);
+        assert_eq!(rc.mode(Some("b")), Mode::SemanticStep);
+        assert_eq!(Mode::parse("tool_step"), Some(Mode::ToolStep));
+        assert_eq!(Mode::parse("warp"), None);
+    }
+
+    #[test]
+    fn pause_detail_is_capped_and_reply_cache_is_bounded() {
+        let mut rc = running();
+        let big = json!({ "content": "x".repeat(5000) });
+        rc.enter_pause(
+            PauseReason::User,
+            Boundary::Pre,
+            Some("workspace_write"),
+            Some(&big),
+        );
+        let p = rc.pause_json();
+        assert!(p["args_detail"].as_str().unwrap().len() <= ARGS_DETAIL_MAX);
+        assert!(p["summary"].as_str().unwrap().len() <= SUMMARY_MAX);
+        assert_eq!(p["intrusive"], true);
+        for i in 0..70 {
+            rc.remember_reply(&format!("r{i}"), (200, json!(i)));
+        }
+        assert!(rc.cached_reply("r0").is_none());
+        assert_eq!(rc.cached_reply("r69"), Some((200, json!(69))));
+        rc.begin_turn(8, &"y".repeat(200));
+        assert_eq!(rc.last_instruction_preview.as_ref().unwrap().len(), 80);
+    }
+}

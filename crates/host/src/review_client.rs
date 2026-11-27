@@ -182,6 +182,7 @@ pub async fn register_session(base: &str, payload: &Value) -> Result<Value> {
             "/api/review/session",
             Some(payload),
             SESSION_TIMEOUT,
+            None,
         )
         .await?,
     )
@@ -195,15 +196,47 @@ pub async fn touch(base: &str, payload: &Value) -> Result<Value> {
             "/api/review/touch",
             Some(payload),
             REQUEST_TIMEOUT,
+            None,
         )
         .await?,
     )
 }
 
 pub async fn fetch_constraints(base: &str) -> Result<ConstraintSet> {
-    let body =
-        expect_ok(request_json(base, "GET", "/api/constraints", None, REQUEST_TIMEOUT).await?)?;
+    let body = expect_ok(
+        request_json(base, "GET", "/api/constraints", None, REQUEST_TIMEOUT, None).await?,
+    )?;
     serde_json::from_value(body).context("parse /api/constraints")
+}
+
+pub const HOST_TOKEN_HEADER: &str = "X-Petard-Host-Token";
+
+pub fn host_token_from_env() -> Option<String> {
+    std::env::var("PETARD_HOST_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// POST to a guarded host route on control (`/api/debug/interrupt`, `/api/debug/reset`,
+/// `/events/agent_state`). Returns the raw status: an older control answers 404.
+pub async fn post_host_route(
+    base: &str,
+    path: &str,
+    body: &Value,
+    token: Option<&str>,
+) -> Result<(u16, Value)> {
+    request_json(base, "POST", path, Some(body), REQUEST_TIMEOUT, token).await
+}
+
+/// `host_guard` from control `/health`. A control without the field predates the guard.
+pub async fn fetch_host_guard(base: &str) -> Result<String> {
+    let body = expect_ok(request_json(base, "GET", "/health", None, REQUEST_TIMEOUT, None).await?)?;
+    Ok(body
+        .get("host_guard")
+        .and_then(Value::as_str)
+        .unwrap_or("off")
+        .to_string())
 }
 
 /// Non-2xx reply from the control surface.
@@ -254,18 +287,22 @@ async fn request_json(
     path: &str,
     body: Option<&Value>,
     timeout: Duration,
+    token: Option<&str>,
 ) -> Result<(u16, Value)> {
     let addr = surface_addr(base)?;
     let payload = match body {
         Some(v) => serde_json::to_vec(v)?,
         None => Vec::new(),
     };
+    let auth = token
+        .map(|t| format!("{HOST_TOKEN_HEADER}: {t}\r\n"))
+        .unwrap_or_default();
     let exchange = async {
         let mut stream = TcpStream::connect(&addr)
             .await
             .with_context(|| format!("connect control surface at {addr}"))?;
         let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n",
             payload.len()
         );
         stream.write_all(head.as_bytes()).await?;
@@ -497,6 +534,69 @@ mod tests {
         assert_eq!(set.hash, "h1");
         assert!(set.constraints[0].is_contract());
         assert_eq!(set.constraints[0].author, "human");
+    }
+
+    /// One-shot server that answers `reply` and returns the raw request it saw.
+    async fn raw_once(reply: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !String::from_utf8_lossy(&raw).contains("}") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let resp =
+                format!("HTTP/1.1 {reply}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        (base, task)
+    }
+
+    #[tokio::test]
+    async fn host_routes_carry_the_token_and_surface_404() {
+        let (base, seen) = raw_once("204 No Content").await;
+        let (status, _) = post_host_route(
+            &base,
+            "/events/agent_state",
+            &json!({"run": {}}),
+            Some("s3cret"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 204);
+        let raw = seen.await.unwrap();
+        assert!(
+            raw.starts_with("POST /events/agent_state HTTP/1.1"),
+            "{raw}"
+        );
+        assert!(raw.contains("X-Petard-Host-Token: s3cret\r\n"), "{raw}");
+
+        let (base, seen) = raw_once("404 Not Found").await;
+        let (status, _) = post_host_route(
+            &base,
+            "/api/debug/interrupt",
+            &json!({"reason": "pause"}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 404, "older control: caller decides");
+        assert!(!seen.await.unwrap().contains("X-Petard-Host-Token"));
+    }
+
+    #[tokio::test]
+    async fn host_guard_reads_health_and_defaults_off() {
+        let (base, _) = fake_surface(|_, _| (200, r#"{"ok":true,"host_guard":"on"}"#.into())).await;
+        assert_eq!(fetch_host_guard(&base).await.unwrap(), "on");
+        let (old, _) = fake_surface(|_, _| (200, r#"{"ok":true}"#.into())).await;
+        assert_eq!(fetch_host_guard(&old).await.unwrap(), "off");
     }
 
     #[tokio::test]
