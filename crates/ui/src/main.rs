@@ -5,10 +5,14 @@
 
 //! Petard native shell: mockup chrome + host status + Console nav (WS logs) + Agents chat + IR graph.
 
+mod app_state;
 mod brand;
 mod bus;
 mod chat;
+mod cli;
+mod close_guard;
 mod endpoints;
+mod entry;
 mod icons;
 mod ir_graph;
 mod memory;
@@ -21,16 +25,19 @@ mod theme;
 mod titlebar;
 mod transport;
 mod window_frame;
+mod workspace_ui;
 
+use app_state::{AppState, Effect, Event, HostView, LaunchIntent, Overlay, ProjectRef};
 use brand::BrandLogo;
 use bus::{BusState, LogTone};
 use chat::ChatState;
+use close_guard::GuardFacts;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, Ui, Vec2,
 };
 use endpoints::Endpoints;
-use ir_graph::{IrFeedState, IrViewState};
-use memory::{MemoryAction, MemoryDeepLink, MemoryViewState};
+use ir_graph::IrFeedState;
+use memory::{MemoryAction, MemoryDeepLink};
 use review::{ReviewAction, ReviewFeedState, ReviewMode, ReviewViewState};
 use serde::Deserialize;
 use settings::{SettingsStore, StartPage, UiSettings};
@@ -42,9 +49,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::Tokens;
 use titlebar::{TitlebarAction, TitlebarModel};
-use transport::{
-    BottomBarContext, BottomBarState, LatestSnapshotInfo, RunControlStore, TransportUiEffect,
-};
+use transport::{BottomBarContext, LatestSnapshotInfo, RunControlStore, TransportUiEffect};
+use workspace_ui::WorkspaceUi;
 
 /// OS-visible application name and eframe persistence ID.
 pub const APP_NAME: &str = "Petard";
@@ -123,7 +129,7 @@ impl Default for StatusSnapshot {
         Self {
             source: String::new(),
             host: None,
-            error: Some("not polled yet".into()),
+            error: Some(NOT_POLLED.into()),
             health_host_guard: None,
             surface_latency_ms: None,
             health_version: None,
@@ -190,7 +196,7 @@ fn is_nav_collapsed(pref: Option<bool>, window_width: f32) -> bool {
 const CONSOLE_FLASH_SECS: f32 = 1.2;
 
 #[derive(Debug, Clone)]
-struct ConsoleFlash {
+pub(crate) struct ConsoleFlash {
     op_id: String,
     tool: String,
     started_at: Instant,
@@ -198,7 +204,7 @@ struct ConsoleFlash {
 }
 
 impl ConsoleFlash {
-    fn new(op_id: String, tool: String) -> Self {
+    pub(crate) fn new(op_id: String, tool: String) -> Self {
         Self {
             op_id,
             tool,
@@ -236,7 +242,6 @@ struct PetardApp {
     settings: SettingsStore,
     toast: Option<(String, Instant)>,
     logo: BrandLogo,
-    nav: NavId,
     /// `None` means responsive auto-collapse below `NAV_AUTO_COLLAPSE_WIDTH` (or 1400 px when
     /// Review is Expanded).
     nav_collapsed: Option<bool>,
@@ -244,22 +249,22 @@ struct PetardApp {
     bus: Arc<Mutex<BusState>>,
     chat: Arc<Mutex<ChatState>>,
     ir_feed: Arc<Mutex<IrFeedState>>,
-    ir_view: IrViewState,
-    memory_view: MemoryViewState,
-    memory_live: memory::live::LiveFeed,
     review_feed: Arc<Mutex<ReviewFeedState>>,
     review_dirty: Arc<AtomicBool>,
     chat_dirty: Arc<AtomicBool>,
     chat_refresh_inflight: Arc<AtomicBool>,
+    /// Review pane layout is app-global; its per-project state is reset on every project change.
     review_view: ReviewViewState,
     run_store: Arc<Mutex<RunControlStore>>,
-    transport_ui: BottomBarState,
-    focus_chat_composer: bool,
     settings_modal: SettingsModalState,
-    console_flash: Option<ConsoleFlash>,
-    chat_draft: String,
-    chat_view: chat::ChatViewState,
     last_poll: Option<Instant>,
+    state: AppState,
+    /// Present exactly while `state.screen` is `Workspace`.
+    workspace: Option<WorkspaceUi>,
+    /// Last `chat::client::project_create_marker` count folded into a project switch.
+    seen_project_creates: u64,
+    /// Close guard Stop result, written by its worker thread.
+    stop_result: Arc<Mutex<Option<Result<(), String>>>>,
 }
 
 impl PetardApp {
@@ -267,6 +272,7 @@ impl PetardApp {
         cc: &eframe::CreationContext<'_>,
         settings: SettingsStore,
         settings_notice: Option<String>,
+        intent: LaunchIntent,
     ) -> Self {
         let prefs = settings.get();
         let tokens = Tokens::default();
@@ -307,36 +313,33 @@ impl PetardApp {
                 review_view.load_from_storage(storage);
             }
         }
+        let notice = settings_notice
+            .into_iter()
+            .chain(intent.notes.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" ");
         let mut app = Self {
             tokens,
             settings,
-            toast: settings_notice.map(|msg| (msg, Instant::now())),
+            toast: (!notice.is_empty()).then(|| (notice, Instant::now())),
             logo,
-            nav: resolve_start_nav(
-                std::env::var("PETARD_UI_NAV").ok().as_deref(),
-                prefs.layout.start_page,
-            ),
             nav_collapsed: prefs.layout.sidebar_collapsed,
             status,
             bus,
             chat,
             ir_feed,
-            ir_view: IrViewState::default(),
-            memory_view: MemoryViewState::default(),
-            memory_live: memory::live::LiveFeed::production(cc.egui_ctx.clone()),
             review_feed,
             review_dirty,
             chat_dirty,
             chat_refresh_inflight,
             review_view,
             run_store,
-            transport_ui: BottomBarState::default(),
-            focus_chat_composer: false,
             settings_modal: SettingsModalState::default(),
-            console_flash: None,
-            chat_draft: String::new(),
-            chat_view: chat::ChatViewState::default(),
             last_poll: None,
+            state: AppState::new(intent, Instant::now()),
+            workspace: None,
+            seen_project_creates: 0,
+            stop_result: Arc::new(Mutex::new(None)),
         };
         app.apply_settings(&cc.egui_ctx, &prefs);
         app
@@ -348,9 +351,9 @@ impl PetardApp {
         ctx.set_zoom_factor(prefs.display.ui_scale);
         self.review_view
             .set_code_font_size(prefs.display.code_font_size);
-        self.ir_view
-            .apply_prefs(prefs.display.show_derived_edges, prefs.display.auto_fit);
-        self.transport_ui.stop_behavior = prefs.run.stop_behavior;
+        if let Some(ws) = self.workspace.as_mut() {
+            ws.apply_prefs(prefs);
+        }
     }
 
     /// Writes back values the user changed outside Settings: egui's `Ctrl+=/-/0` zoom and the
@@ -372,13 +375,6 @@ impl PetardApp {
             });
         }
         self.settings.tick();
-    }
-
-    /// Opens Memory on the write pending at the current gate pause.
-    fn inspect_pending_write(&mut self) {
-        self.memory_view
-            .queue_deep_link(pending_write_link(&self.run_store));
-        self.nav = NavId::Memory;
     }
 
     fn show_toast(&mut self, ctx: &egui::Context) {
@@ -429,6 +425,665 @@ impl PetardApp {
     fn ir_snapshot(&self) -> IrFeedState {
         self.ir_feed.lock().map(|g| g.clone()).unwrap_or_default()
     }
+
+    fn guard_facts(
+        &self,
+        snap: &StatusSnapshot,
+        chat: &ChatState,
+        ir_feed: &IrFeedState,
+    ) -> GuardFacts {
+        let run_view = self
+            .run_store
+            .lock()
+            .map(|g| g.view.clone())
+            .unwrap_or_default();
+        let host_live = snap
+            .host
+            .as_ref()
+            .and_then(|h| h.run.as_ref())
+            .map(|r| r.live_targets)
+            .unwrap_or(0);
+        let proposed = self.review_feed.lock().ok().and_then(|g| {
+            g.projection
+                .as_ref()
+                .filter(|p| p.status == review::feed::ProjectionStatus::Proposed)
+                .map(|p| p.revision)
+        });
+        let mut facts = close_guard::collect_facts(
+            &run_view,
+            chat.turn_busy(),
+            host_live,
+            extract_live_target_labels(ir_feed),
+            proposed,
+        );
+        if let Some(ws) = self.workspace.as_ref() {
+            (facts.queued_messages, facts.draft_chars) = ws.unsent_work();
+        }
+        facts.stop_behavior = self.settings.get().run.stop_behavior;
+        facts
+    }
+
+    fn dispatch(&mut self, ctx: &egui::Context, event: Event, facts: &GuardFacts) {
+        let now = Instant::now();
+        let effects = self.state.handle(event, now, facts);
+        self.apply_effects(ctx, effects, now);
+    }
+
+    /// Feeds this frame's host status, timers, worker results and the window close request into
+    /// the state machine.
+    fn drive_state(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &StatusSnapshot,
+        chat: &ChatState,
+        facts: &GuardFacts,
+        now: Instant,
+    ) {
+        let marker = chat::client::project_create_marker();
+        let self_initiated = marker.is_some_and(|(seq, at)| {
+            seq != self.seen_project_creates && at.elapsed() < app_state::OPEN_TIMEOUT
+        });
+        let mut effects = self.state.handle(
+            Event::Poll {
+                host: host_view(snap),
+                self_initiated,
+            },
+            now,
+            facts,
+        );
+        effects.extend(self.state.handle(Event::Tick, now, facts));
+        if matches!(self.state.overlay, Overlay::Opening { .. }) && !chat.busy {
+            if let Some(err) = chat.action_error.clone() {
+                effects.extend(self.state.handle(Event::OpenFailed(err), now, facts));
+            }
+        }
+        let stop = self.stop_result.lock().ok().and_then(|mut g| g.take());
+        if let Some(result) = stop {
+            effects.extend(self.state.handle(Event::StopFinished(result), now, facts));
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F4)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            effects.extend(self.state.handle(Event::WindowCloseRequested, now, facts));
+        }
+        if matches!(self.state.screen, app_state::Screen::Booting { .. })
+            || self.state.overlay != Overlay::None
+        {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        self.apply_effects(ctx, effects, now);
+    }
+
+    fn apply_effects(&mut self, ctx: &egui::Context, effects: Vec<Effect>, now: Instant) {
+        for effect in effects {
+            match effect {
+                Effect::EnterWorkspace(project) => {
+                    let prefs = self.settings.get();
+                    let nav = resolve_start_nav(
+                        std::env::var("PETARD_UI_NAV").ok().as_deref(),
+                        prefs.layout.start_page,
+                    );
+                    self.workspace = Some(WorkspaceUi::production(ctx, project, nav, &prefs));
+                    self.review_view
+                        .reset_project_state(prefs.display.code_font_size);
+                    if let Some((seq, _)) = chat::client::project_create_marker() {
+                        self.seen_project_creates = seq;
+                    }
+                }
+                Effect::LeaveWorkspace => {
+                    self.workspace = None;
+                    let font = self.settings.get().display.code_font_size;
+                    self.review_view.reset_project_state(font);
+                }
+                Effect::CreateProject => {
+                    if let Ok(mut g) = self.chat.lock() {
+                        g.action_error = None;
+                    }
+                    chat::client::ensure_chat_project(Arc::clone(&self.chat));
+                }
+                Effect::CancelClose => ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose),
+                Effect::SendClose => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Effect::Stop(target) => self.spawn_guard_stop(ctx, target),
+                Effect::Toast(msg) => self.toast = Some((msg, now)),
+            }
+        }
+    }
+
+    fn spawn_guard_stop(&self, ctx: &egui::Context, target: transport::StopTargetOption) {
+        let store = Arc::clone(&self.run_store);
+        let slot = Arc::clone(&self.stop_result);
+        let review_dirty = Arc::clone(&self.review_dirty);
+        let ctx = ctx.clone();
+        let run = match store.lock().map(|g| g.view.clone()) {
+            Ok(transport::HostRunView::Live(r)) => *r,
+            _ => serde_json::from_value(serde_json::json!({}))
+                .unwrap_or_else(|_| unreachable!("an empty object always parses as a RunSnapshot")),
+        };
+        std::thread::Builder::new()
+            .name("petard-guard-stop".into())
+            .spawn(move || {
+                let res = transport::send_control_blocking(
+                    &store,
+                    transport::ControlAction::Stop(target),
+                    &run,
+                    &ctx,
+                );
+                if res.is_ok() {
+                    review_dirty.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(res);
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn update_entry(&mut self, ctx: &egui::Context, snap: &StatusSnapshot, facts: &GuardFacts) {
+        let tokens = self.tokens;
+        let t = &tokens;
+        let host = host_view(snap);
+        let readiness = if !host.polled {
+            entry::Readiness::Connecting
+        } else if host.reachable {
+            entry::Readiness::Ready
+        } else {
+            entry::Readiness::Offline
+        };
+        let banner = self.state.banner();
+        let requested_open = self.state.intent().open.clone();
+        let model = entry::EntryModel {
+            readiness,
+            banner: banner.as_ref(),
+            opening: matches!(self.state.overlay, Overlay::Opening { .. }),
+            requested_open: requested_open.as_deref(),
+        };
+        let mut action = None;
+        egui::CentralPanel::default()
+            .frame(
+                Frame::NONE
+                    .fill(t.bg_deep)
+                    .inner_margin(egui::Margin::same(24)),
+            )
+            .show(ctx, |ui| {
+                action = entry::show(ui, t, &model);
+            });
+        match action {
+            Some(entry::EntryAction::OpenActive) => self.dispatch(ctx, Event::OpenActive, facts),
+            Some(entry::EntryAction::NewProject) => self.dispatch(ctx, Event::NewProject, facts),
+            Some(entry::EntryAction::OpenConnectionSettings) => {
+                self.settings_modal
+                    .open_to(SettingsCategory::Connection, &self.settings.get());
+            }
+            None => {}
+        }
+    }
+
+    fn show_guard_dialog(&mut self, ctx: &egui::Context, facts: &GuardFacts) {
+        let Some(session) = self.state.guard_session().cloned() else {
+            return;
+        };
+        let name = self
+            .state
+            .workspace_project()
+            .map(|p| p.display_name().to_string());
+        let action = close_guard::show_dialog(ctx, &self.tokens, &session, name.as_deref());
+        if let Some(s) = self.state.guard_session_mut() {
+            s.focus_cancel = false;
+        }
+        let event = match action {
+            Some(close_guard::DialogAction::Choose(c)) => Event::GuardChoose(c),
+            Some(close_guard::DialogAction::Confirm) => Event::GuardConfirm,
+            Some(close_guard::DialogAction::Cancel) => Event::GuardCancel,
+            Some(close_guard::DialogAction::ForceProceed) => Event::ForceProceed,
+            None => return,
+        };
+        self.dispatch(ctx, event, facts);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_workspace(
+        &mut self,
+        ctx: &egui::Context,
+        ws: &mut WorkspaceUi,
+        snap: &StatusSnapshot,
+        bus: &BusState,
+        chat: &ChatState,
+        ir_feed: &IrFeedState,
+        facts: &GuardFacts,
+    ) {
+        let tokens = self.tokens;
+        let t = &tokens;
+
+        if let Some(banner) = self.state.banner() {
+            match workspace_ui::show_drift_banner(ctx, t, &banner) {
+                Some(workspace_ui::DriftAction::Follow) => {
+                    self.dispatch(ctx, Event::OpenActive, facts);
+                    return;
+                }
+                Some(workspace_ui::DriftAction::BackToStart) => {
+                    self.dispatch(ctx, Event::BackToStart, facts);
+                    return;
+                }
+                None => {}
+            }
+        }
+
+        let shortcut_effect = transport::handle_shortcuts(
+            ctx,
+            &mut ws.transport_ui,
+            &self.run_store,
+            &self.review_dirty,
+        );
+        if shortcut_effect == TransportUiEffect::FocusComposer {
+            ws.nav = NavId::Agents;
+            ws.focus_chat_composer = true;
+        }
+
+        let bar_ctx = BottomBarContext {
+            latest_snapshot: extract_latest_snapshot(&self.review_feed),
+            live_target_labels: extract_live_target_labels(ir_feed),
+        };
+        let (bar_effect, _bar_report) = transport::show_bottom_bar(
+            ctx,
+            t,
+            &mut ws.transport_ui,
+            &self.run_store,
+            &self.review_dirty,
+            &bar_ctx,
+        );
+        match bar_effect {
+            TransportUiEffect::FocusComposer => {
+                ws.nav = NavId::Agents;
+                ws.focus_chat_composer = true;
+            }
+            TransportUiEffect::InspectPendingWrite => {
+                ws.memory_view
+                    .queue_deep_link(pending_write_link(&self.run_store));
+                ws.nav = NavId::Memory;
+            }
+            TransportUiEffect::None => {}
+        }
+
+        let collapsed = review::should_collapse_nav(
+            self.nav_collapsed,
+            ctx.screen_rect().width(),
+            self.review_view.mode,
+        );
+        let nav_width = if collapsed {
+            NAV_WIDTH_COLLAPSED
+        } else {
+            NAV_WIDTH_EXPANDED
+        };
+        let nav_resp = egui::SidePanel::left("nav")
+            .exact_width(nav_width)
+            .resizable(false)
+            .frame(
+                Frame::NONE
+                    .fill(NAV_RAIL_BG)
+                    .inner_margin(egui::Margin::symmetric(10, 12)),
+            )
+            .show(ctx, |ui| {
+                draw_nav(ui, t, &mut ws.nav, collapsed);
+            });
+        // Quiet 1 px right border separating the rail from the page canvas.
+        let nav_rect = nav_resp.response.rect;
+        ctx.layer_painter(nav_resp.response.layer_id).line_segment(
+            [
+                egui::pos2(nav_rect.right() - 0.5, nav_rect.top()),
+                egui::pos2(nav_rect.right() - 0.5, nav_rect.bottom()),
+            ],
+            Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
+        );
+
+        let live_target_attached = ir_feed
+            .graph
+            .as_ref()
+            .and_then(|g| g.active_process_id.as_ref())
+            .is_some();
+
+        let review_actions = review::show_review_panel(
+            ctx,
+            t,
+            nav_width,
+            live_target_attached,
+            &mut self.review_view,
+            &self.review_feed,
+        );
+        if !review_actions.is_empty() {
+            let (tree_hash, scope) = self
+                .review_feed
+                .lock()
+                .map(|g| {
+                    (
+                        g.projection
+                            .as_ref()
+                            .map(|p| p.tree_hash.clone())
+                            .unwrap_or_default(),
+                        g.query.scope,
+                    )
+                })
+                .unwrap_or_default();
+            for act in review_actions {
+                match act {
+                    ReviewAction::JumpToIrNode(id) => {
+                        ws.nav = NavId::IrGraph;
+                        ir_graph::reveal_node(&mut ws.ir_view, &id);
+                    }
+                    ReviewAction::JumpToConsoleOp { op_id, tool } => {
+                        ws.nav = NavId::Console;
+                        ws.console_flash = Some(ConsoleFlash::new(op_id, tool));
+                    }
+                    ReviewAction::JumpToMemoryOp {
+                        op_id,
+                        tool,
+                        summary,
+                    } => {
+                        ws.memory_view.queue_deep_link(MemoryDeepLink::Op {
+                            op_id,
+                            tool,
+                            summary,
+                        });
+                        ws.nav = NavId::Memory;
+                    }
+                    other => {
+                        self.review_view.dispatch_http_action(
+                            other,
+                            tree_hash.clone(),
+                            scope,
+                            &self.review_dirty,
+                        );
+                    }
+                }
+            }
+        }
+
+        if ws.nav == NavId::Memory {
+            let review_drawer_open =
+                review::layout::is_drawer_mode(ctx.screen_rect().width(), self.review_view.mode);
+            memory::handle_memory_shortcuts_gated(
+                ctx,
+                &mut ws.memory_view,
+                memory::ShortcutGates {
+                    review_drawer_open,
+                    review_pane_hovered: self.review_view.pane_hovered,
+                },
+            );
+        }
+
+        let mut memory_actions: Vec<MemoryAction> = Vec::new();
+        let mut ir_memory_link: Option<MemoryDeepLink> = None;
+        let mut chat_actions: Vec<chat::ChatAction> = Vec::new();
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::NONE
+                    .fill(t.bg_deep)
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ctx, |ui| {
+                // Pages sit flush on --bg-deep (no nested panel card).
+                match ws.nav {
+                    NavId::Agents => {
+                        let run_view = self
+                            .run_store
+                            .lock()
+                            .map(|g| g.view.clone())
+                            .unwrap_or_default();
+                        let matrix = transport::compute_control_matrix(&run_view);
+                        let run = match &run_view {
+                            transport::HostRunView::Live(r) => Some(r.as_ref()),
+                            _ => None,
+                        };
+                        let host = snap.host.as_ref();
+                        let page = chat::ChatPage {
+                            chat,
+                            run,
+                            mode_enabled: matrix.mode_dropdown.enabled,
+                            mode_tooltip: matrix.mode_dropdown.tooltip.clone(),
+                            stop_enabled: matrix.stop.enabled,
+                            model_label: chat_model_label(host, chat),
+                            model_tooltip: chat_model_tooltip(host, chat),
+                            target_label: extract_live_target_labels(ir_feed).into_iter().next(),
+                            surface_label: endpoints::current().surface_authority().to_string(),
+                            mentions: if ws.chat_draft.contains('@') {
+                                build_chat_mentions(
+                                    ir_feed,
+                                    &ws.memory_live,
+                                    ws.memory_view.chosen_target.as_deref(),
+                                    &self.review_feed,
+                                )
+                            } else {
+                                Vec::new()
+                            },
+                        };
+                        ws.chat_view.stream.sync_waiting_model(
+                            run.and_then(|r| r.substate)
+                                == Some(transport::RunSubstate::WaitingModel),
+                        );
+                        let focus_now = std::mem::take(&mut ws.focus_chat_composer);
+                        chat_actions = chat::draw_agents_page(
+                            ui,
+                            t,
+                            &page,
+                            &mut ws.chat_view,
+                            &mut ws.chat_draft,
+                            &self.chat,
+                            focus_now,
+                        );
+                        if let Some(reuse_text) = ws.chat_view.stream.take_pending_reuse() {
+                            ws.chat_draft = reuse_text;
+                            ws.focus_chat_composer = true;
+                        }
+                        for link in ws.chat_view.stream.take_pending_links() {
+                            match link {
+                                chat::stream::StreamDeepLink::MemoryAddr { raw, addr } => {
+                                    ws.memory_view.queue_deep_link(MemoryDeepLink::Address {
+                                        addr: Some(addr),
+                                        label: raw,
+                                        ir_node_id: String::new(),
+                                    });
+                                    ws.nav = NavId::Memory;
+                                }
+                                chat::stream::StreamDeepLink::ConsoleOp { op_id, tool } => {
+                                    ws.console_flash = Some(ConsoleFlash::new(op_id, tool));
+                                    ws.nav = NavId::Console;
+                                }
+                                chat::stream::StreamDeepLink::ReviewRev(_rev) => {
+                                    if self.review_view.mode == ReviewMode::Collapsed {
+                                        self.review_view.reopen_from_collapsed();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    NavId::IrGraph => {
+                        ir_memory_link = ir_graph::draw_ir_panel(
+                            ui,
+                            t,
+                            "SEMANTIC IR GRAPH",
+                            ir_feed,
+                            &mut ws.ir_view,
+                        );
+                    }
+                    NavId::Memory => {
+                        let review_snap = self
+                            .review_feed
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let run_snap = self.run_store.lock().map(|g| g.clone()).unwrap_or_default();
+                        let mut mem_model = memory::feed::MemoryModel::from_sources(
+                            ir_feed,
+                            bus,
+                            &review_snap,
+                            &run_snap,
+                            snap,
+                        );
+                        ws.memory_live.drain_ws_inbox();
+                        let agent_pid = mem_model.active_pid.clone();
+                        let chosen = ws.memory_view.chosen_target.clone();
+                        let probe = memory::feed::LiveView::capture(
+                            &ws.memory_live,
+                            chosen.as_deref(),
+                            agent_pid.as_deref(),
+                        );
+                        ws.memory_live.tick(probe.target_id());
+                        mem_model.apply_live(memory::feed::LiveView::capture(
+                            &ws.memory_live,
+                            chosen.as_deref(),
+                            agent_pid.as_deref(),
+                        ));
+                        let code_font = self.settings.get().display.code_font_size;
+                        let (acts, _) = memory::draw_memory_panel_live(
+                            ui,
+                            t,
+                            &mem_model,
+                            &mut ws.memory_view,
+                            code_font,
+                            Some(&ws.memory_live),
+                        );
+                        memory_actions = acts;
+                        if ws.memory_live.take_review_refresh() {
+                            self.review_dirty
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    NavId::Console => draw_console(ui, t, bus, &mut ws.console_flash),
+                    other => draw_nav_stub(ui, t, other),
+                }
+            });
+
+        if let Some(link) = ir_memory_link {
+            ws.memory_view.queue_deep_link(link);
+            ws.nav = NavId::Memory;
+        }
+        for act in chat_actions {
+            match act {
+                chat::ChatAction::Stop => {
+                    if !transport::request_stop(
+                        ctx,
+                        &mut ws.transport_ui,
+                        &self.run_store,
+                        &self.review_dirty,
+                    ) {
+                        self.toast = Some((
+                            "Stop is not available in the current run state".into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                chat::ChatAction::SetMode(mode) => {
+                    transport::dispatch_mode_async(Arc::clone(&self.run_store), mode, ctx.clone());
+                }
+                chat::ChatAction::OpenRunSettings => {
+                    let cur = self.settings.get();
+                    self.settings_modal.open_to(SettingsCategory::Run, &cur);
+                }
+                chat::ChatAction::OpenConnectionSettings => {
+                    let cur = self.settings.get();
+                    self.settings_modal
+                        .open_to(SettingsCategory::Connection, &cur);
+                }
+                chat::ChatAction::OpenMemory => ws.nav = NavId::Memory,
+                chat::ChatAction::ApproveGate => {
+                    if !transport::approve_gate_once(ctx, &mut ws.transport_ui, &self.run_store) {
+                        self.toast = Some((
+                            "Approve already sent for this pause, or Step is unavailable".into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                chat::ChatAction::RejectGate => {
+                    if !transport::request_stop(
+                        ctx,
+                        &mut ws.transport_ui,
+                        &self.run_store,
+                        &self.review_dirty,
+                    ) {
+                        self.toast = Some((
+                            "Stop is not available in the current run state".into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                chat::ChatAction::InspectGate => inspect_pending_write(ws, &self.run_store),
+            }
+        }
+        for act in memory_actions {
+            match act {
+                MemoryAction::RevealIrNode(id) => {
+                    ws.nav = NavId::IrGraph;
+                    ir_graph::reveal_node(&mut ws.ir_view, &id);
+                }
+                MemoryAction::ShowInConsole { op_id, tool } => {
+                    ws.nav = NavId::Console;
+                    ws.console_flash = Some(ConsoleFlash::new(op_id, tool));
+                }
+                MemoryAction::OpenAgents => {
+                    ws.nav = NavId::Agents;
+                    ws.focus_chat_composer = true;
+                }
+                MemoryAction::OpenConnectionSettings => {
+                    let cur = self.settings.get();
+                    self.settings_modal
+                        .open_to(SettingsCategory::Connection, &cur);
+                }
+                MemoryAction::FocusReview => {
+                    if self.review_view.mode == ReviewMode::Collapsed {
+                        self.review_view.reopen_from_collapsed();
+                    }
+                }
+                MemoryAction::Pause => {
+                    if !transport::request_pause(
+                        ctx,
+                        &mut ws.transport_ui,
+                        &self.run_store,
+                        &self.review_dirty,
+                    ) {
+                        self.toast = Some((
+                            "Pause is not available in the current run state".into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                MemoryAction::ApproveGate => {
+                    if !transport::approve_gate_once(ctx, &mut ws.transport_ui, &self.run_store) {
+                        self.toast = Some((
+                            "Approve already sent for this pause, or Step is unavailable".into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                MemoryAction::StopRun => {
+                    if !transport::request_stop(
+                        ctx,
+                        &mut ws.transport_ui,
+                        &self.run_store,
+                        &self.review_dirty,
+                    ) {
+                        self.toast = Some((
+                            "Stop is not available in the current run state".into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                MemoryAction::AskAgent(text) => {
+                    chat::apply_ask_agent_with_chips(
+                        &mut ws.chat_draft,
+                        &mut ws.chat_view.composer.chips,
+                        &text,
+                    );
+                    ws.nav = NavId::Agents;
+                    ws.focus_chat_composer = true;
+                }
+                MemoryAction::OpenReviewRev { revision, op_id } => {
+                    self.review_view.focus_evidence(revision, op_id);
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for PetardApp {
@@ -452,32 +1107,46 @@ impl eframe::App for PetardApp {
         let bus = self.bus_snapshot();
         let chat = self.chat_snapshot();
         let ir_feed = self.ir_snapshot();
-        let t = &self.tokens;
+        let now = Instant::now();
+        let facts = self.guard_facts(&snap, &chat, &ir_feed);
+        self.drive_state(ctx, &snap, &chat, &facts, now);
+
+        // The guard dialog owns Esc first, so nothing behind it reacts to the same press.
+        if self.state.modal_overlay()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.dispatch(ctx, Event::GuardCancel, &facts);
+        }
+
+        let tokens = self.tokens;
+        let t = &tokens;
 
         // Highest-priority modal shortcuts: Ctrl+, (works even in TextEdit) and Esc (consumed
         // so transport, review, and IR graph never see it in the same frame).
-        match shortcuts::handle_modal_shortcuts(ctx, self.settings_modal.open) {
-            ModalShortcutAction::ToggleSettings => {
-                if self.settings_modal.open {
-                    self.settings_modal.close(&mut self.settings);
-                } else {
-                    self.settings_modal
-                        .open_preserving_category(&self.settings.get());
+        if !self.state.modal_overlay() {
+            match shortcuts::handle_modal_shortcuts(ctx, self.settings_modal.open) {
+                ModalShortcutAction::ToggleSettings => {
+                    if self.settings_modal.open {
+                        self.settings_modal.close(&mut self.settings);
+                    } else {
+                        self.settings_modal
+                            .open_preserving_category(&self.settings.get());
+                    }
                 }
+                ModalShortcutAction::CloseSettings => {
+                    self.settings_modal.close(&mut self.settings);
+                }
+                ModalShortcutAction::None => {}
             }
-            ModalShortcutAction::CloseSettings => {
-                self.settings_modal.close(&mut self.settings);
-            }
-            ModalShortcutAction::None => {}
         }
-        shortcuts::set_modal_open(ctx, self.settings_modal.open);
+        shortcuts::set_modal_open(ctx, self.settings_modal.open || self.state.modal_overlay());
 
         let collapsed = review::should_collapse_nav(
             self.nav_collapsed,
             ctx.screen_rect().width(),
             self.review_view.mode,
         );
-        if !self.settings_modal.open {
+        if self.state.is_workspace() && !shortcuts::is_modal_open(ctx) {
             handle_sidebar_shortcut(ctx, collapsed, &mut self.nav_collapsed);
             if handle_review_toggle_shortcut(ctx) {
                 toggle_review_pane(&mut self.review_view);
@@ -562,419 +1231,21 @@ impl eframe::App for PetardApp {
                 .ok();
         }
 
-        let shortcut_effect = transport::handle_shortcuts(
-            ctx,
-            &mut self.transport_ui,
-            &self.run_store,
-            &self.review_dirty,
-        );
-        if shortcut_effect == TransportUiEffect::FocusComposer {
-            self.nav = NavId::Agents;
-            self.focus_chat_composer = true;
-        }
-
-        let bar_ctx = BottomBarContext {
-            latest_snapshot: extract_latest_snapshot(&self.review_feed),
-            live_target_labels: extract_live_target_labels(&ir_feed),
-        };
-        let (bar_effect, _bar_report) = transport::show_bottom_bar(
-            ctx,
-            t,
-            &mut self.transport_ui,
-            &self.run_store,
-            &self.review_dirty,
-            &bar_ctx,
-        );
-        match bar_effect {
-            TransportUiEffect::FocusComposer => {
-                self.nav = NavId::Agents;
-                self.focus_chat_composer = true;
+        if let Some(mut ws) = self.workspace.take() {
+            self.update_workspace(ctx, &mut ws, &snap, &bus, &chat, &ir_feed, &facts);
+            let still_current = self.workspace.is_none()
+                && self
+                    .state
+                    .workspace_project()
+                    .is_some_and(|p| p.id == ws.project.id);
+            if still_current {
+                self.workspace = Some(ws);
             }
-            TransportUiEffect::InspectPendingWrite => {
-                self.memory_view
-                    .queue_deep_link(pending_write_link(&self.run_store));
-                self.nav = NavId::Memory;
-            }
-            TransportUiEffect::None => {}
-        }
-
-        let collapsed = review::should_collapse_nav(
-            self.nav_collapsed,
-            ctx.screen_rect().width(),
-            self.review_view.mode,
-        );
-        let nav_width = if collapsed {
-            NAV_WIDTH_COLLAPSED
         } else {
-            NAV_WIDTH_EXPANDED
-        };
-        let nav_resp = egui::SidePanel::left("nav")
-            .exact_width(nav_width)
-            .resizable(false)
-            .frame(
-                Frame::NONE
-                    .fill(NAV_RAIL_BG)
-                    .inner_margin(egui::Margin::symmetric(10, 12)),
-            )
-            .show(ctx, |ui| {
-                draw_nav(ui, t, &mut self.nav, collapsed);
-            });
-        // Quiet 1 px right border separating the rail from the page canvas.
-        let nav_rect = nav_resp.response.rect;
-        ctx.layer_painter(nav_resp.response.layer_id).line_segment(
-            [
-                egui::pos2(nav_rect.right() - 0.5, nav_rect.top()),
-                egui::pos2(nav_rect.right() - 0.5, nav_rect.bottom()),
-            ],
-            Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
-        );
-
-        let live_target_attached = ir_feed
-            .graph
-            .as_ref()
-            .and_then(|g| g.active_process_id.as_ref())
-            .is_some();
-
-        let review_actions = review::show_review_panel(
-            ctx,
-            t,
-            nav_width,
-            live_target_attached,
-            &mut self.review_view,
-            &self.review_feed,
-        );
-        if !review_actions.is_empty() {
-            let (tree_hash, scope) = self
-                .review_feed
-                .lock()
-                .map(|g| {
-                    (
-                        g.projection
-                            .as_ref()
-                            .map(|p| p.tree_hash.clone())
-                            .unwrap_or_default(),
-                        g.query.scope,
-                    )
-                })
-                .unwrap_or_default();
-            for act in review_actions {
-                match act {
-                    ReviewAction::JumpToIrNode(id) => {
-                        self.nav = NavId::IrGraph;
-                        ir_graph::reveal_node(&mut self.ir_view, &id);
-                    }
-                    ReviewAction::JumpToConsoleOp { op_id, tool } => {
-                        self.nav = NavId::Console;
-                        self.console_flash = Some(ConsoleFlash::new(op_id, tool));
-                    }
-                    ReviewAction::JumpToMemoryOp {
-                        op_id,
-                        tool,
-                        summary,
-                    } => {
-                        self.memory_view.queue_deep_link(MemoryDeepLink::Op {
-                            op_id,
-                            tool,
-                            summary,
-                        });
-                        self.nav = NavId::Memory;
-                    }
-                    other => {
-                        self.review_view.dispatch_http_action(
-                            other,
-                            tree_hash.clone(),
-                            scope,
-                            &self.review_dirty,
-                        );
-                    }
-                }
-            }
+            self.update_entry(ctx, &snap, &facts);
         }
 
-        if self.nav == NavId::Memory {
-            let review_drawer_open =
-                review::layout::is_drawer_mode(ctx.screen_rect().width(), self.review_view.mode);
-            memory::handle_memory_shortcuts_gated(
-                ctx,
-                &mut self.memory_view,
-                memory::ShortcutGates {
-                    review_drawer_open,
-                    review_pane_hovered: self.review_view.pane_hovered,
-                },
-            );
-        }
-
-        let mut memory_actions: Vec<MemoryAction> = Vec::new();
-        let mut ir_memory_link: Option<MemoryDeepLink> = None;
-        let mut chat_actions: Vec<chat::ChatAction> = Vec::new();
-
-        egui::CentralPanel::default()
-            .frame(
-                Frame::NONE
-                    .fill(t.bg_deep)
-                    .inner_margin(egui::Margin::same(12)),
-            )
-            .show(ctx, |ui| {
-                // Pages sit flush on --bg-deep (no nested panel card).
-                match self.nav {
-                    NavId::Agents => {
-                        let run_view = self
-                            .run_store
-                            .lock()
-                            .map(|g| g.view.clone())
-                            .unwrap_or_default();
-                        let matrix = transport::compute_control_matrix(&run_view);
-                        let run = match &run_view {
-                            transport::HostRunView::Live(r) => Some(r.as_ref()),
-                            _ => None,
-                        };
-                        let host = snap.host.as_ref();
-                        let page = chat::ChatPage {
-                            chat: &chat,
-                            run,
-                            mode_enabled: matrix.mode_dropdown.enabled,
-                            mode_tooltip: matrix.mode_dropdown.tooltip.clone(),
-                            stop_enabled: matrix.stop.enabled,
-                            model_label: chat_model_label(host, &chat),
-                            model_tooltip: chat_model_tooltip(host, &chat),
-                            target_label: extract_live_target_labels(&ir_feed).into_iter().next(),
-                            surface_label: endpoints::current().surface_authority().to_string(),
-                            mentions: if self.chat_draft.contains('@') {
-                                build_chat_mentions(
-                                    &ir_feed,
-                                    &self.memory_live,
-                                    self.memory_view.chosen_target.as_deref(),
-                                    &self.review_feed,
-                                )
-                            } else {
-                                Vec::new()
-                            },
-                        };
-                        self.chat_view.stream.sync_waiting_model(
-                            run.and_then(|r| r.substate)
-                                == Some(transport::RunSubstate::WaitingModel),
-                        );
-                        let focus_now = std::mem::take(&mut self.focus_chat_composer);
-                        chat_actions = chat::draw_agents_page(
-                            ui,
-                            t,
-                            &page,
-                            &mut self.chat_view,
-                            &mut self.chat_draft,
-                            &self.chat,
-                            focus_now,
-                        );
-                        if let Some(reuse_text) = self.chat_view.stream.take_pending_reuse() {
-                            self.chat_draft = reuse_text;
-                            self.focus_chat_composer = true;
-                        }
-                        for link in self.chat_view.stream.take_pending_links() {
-                            match link {
-                                chat::stream::StreamDeepLink::MemoryAddr { raw, addr } => {
-                                    self.memory_view.queue_deep_link(MemoryDeepLink::Address {
-                                        addr: Some(addr),
-                                        label: raw,
-                                        ir_node_id: String::new(),
-                                    });
-                                    self.nav = NavId::Memory;
-                                }
-                                chat::stream::StreamDeepLink::ConsoleOp { op_id, tool } => {
-                                    self.console_flash = Some(ConsoleFlash::new(op_id, tool));
-                                    self.nav = NavId::Console;
-                                }
-                                chat::stream::StreamDeepLink::ReviewRev(_rev) => {
-                                    if self.review_view.mode == ReviewMode::Collapsed {
-                                        self.review_view.reopen_from_collapsed();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    NavId::IrGraph => {
-                        ir_memory_link = ir_graph::draw_ir_panel(
-                            ui,
-                            t,
-                            "SEMANTIC IR GRAPH",
-                            &ir_feed,
-                            &mut self.ir_view,
-                        );
-                    }
-                    NavId::Memory => {
-                        let review_snap = self
-                            .review_feed
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
-                        let run_snap = self.run_store.lock().map(|g| g.clone()).unwrap_or_default();
-                        let mut mem_model = memory::feed::MemoryModel::from_sources(
-                            &ir_feed,
-                            &bus,
-                            &review_snap,
-                            &run_snap,
-                            &snap,
-                        );
-                        self.memory_live.drain_ws_inbox();
-                        let agent_pid = mem_model.active_pid.clone();
-                        let chosen = self.memory_view.chosen_target.clone();
-                        let probe = memory::feed::LiveView::capture(
-                            &self.memory_live,
-                            chosen.as_deref(),
-                            agent_pid.as_deref(),
-                        );
-                        self.memory_live.tick(probe.target_id());
-                        mem_model.apply_live(memory::feed::LiveView::capture(
-                            &self.memory_live,
-                            chosen.as_deref(),
-                            agent_pid.as_deref(),
-                        ));
-                        let code_font = self.settings.get().display.code_font_size;
-                        let (acts, _) = memory::draw_memory_panel_live(
-                            ui,
-                            t,
-                            &mem_model,
-                            &mut self.memory_view,
-                            code_font,
-                            Some(&self.memory_live),
-                        );
-                        memory_actions = acts;
-                        if self.memory_live.take_review_refresh() {
-                            self.review_dirty
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                    NavId::Console => draw_console(ui, t, &bus, &mut self.console_flash),
-                    other => draw_nav_stub(ui, t, other),
-                }
-            });
-
-        if let Some(link) = ir_memory_link {
-            self.memory_view.queue_deep_link(link);
-            self.nav = NavId::Memory;
-        }
-        for act in chat_actions {
-            match act {
-                chat::ChatAction::Stop => {
-                    if !transport::request_stop(
-                        ctx,
-                        &mut self.transport_ui,
-                        &self.run_store,
-                        &self.review_dirty,
-                    ) {
-                        self.toast = Some((
-                            "Stop is not available in the current run state".into(),
-                            Instant::now(),
-                        ));
-                    }
-                }
-                chat::ChatAction::SetMode(mode) => {
-                    transport::dispatch_mode_async(Arc::clone(&self.run_store), mode, ctx.clone());
-                }
-                chat::ChatAction::OpenRunSettings => {
-                    let cur = self.settings.get();
-                    self.settings_modal.open_to(SettingsCategory::Run, &cur);
-                }
-                chat::ChatAction::OpenConnectionSettings => {
-                    let cur = self.settings.get();
-                    self.settings_modal
-                        .open_to(SettingsCategory::Connection, &cur);
-                }
-                chat::ChatAction::OpenMemory => self.nav = NavId::Memory,
-                chat::ChatAction::ApproveGate => {
-                    if !transport::approve_gate_once(ctx, &mut self.transport_ui, &self.run_store) {
-                        self.toast = Some((
-                            "Approve already sent for this pause, or Step is unavailable".into(),
-                            Instant::now(),
-                        ));
-                    }
-                }
-                chat::ChatAction::RejectGate => {
-                    if !transport::request_stop(
-                        ctx,
-                        &mut self.transport_ui,
-                        &self.run_store,
-                        &self.review_dirty,
-                    ) {
-                        self.toast = Some((
-                            "Stop is not available in the current run state".into(),
-                            Instant::now(),
-                        ));
-                    }
-                }
-                chat::ChatAction::InspectGate => self.inspect_pending_write(),
-            }
-        }
-        for act in memory_actions {
-            match act {
-                MemoryAction::RevealIrNode(id) => {
-                    self.nav = NavId::IrGraph;
-                    ir_graph::reveal_node(&mut self.ir_view, &id);
-                }
-                MemoryAction::ShowInConsole { op_id, tool } => {
-                    self.nav = NavId::Console;
-                    self.console_flash = Some(ConsoleFlash::new(op_id, tool));
-                }
-                MemoryAction::OpenAgents => {
-                    self.nav = NavId::Agents;
-                    self.focus_chat_composer = true;
-                }
-                MemoryAction::OpenConnectionSettings => {
-                    let cur = self.settings.get();
-                    self.settings_modal
-                        .open_to(SettingsCategory::Connection, &cur);
-                }
-                MemoryAction::FocusReview => {
-                    if self.review_view.mode == ReviewMode::Collapsed {
-                        self.review_view.reopen_from_collapsed();
-                    }
-                }
-                MemoryAction::Pause => {
-                    if !transport::request_pause(
-                        ctx,
-                        &mut self.transport_ui,
-                        &self.run_store,
-                        &self.review_dirty,
-                    ) {
-                        self.toast = Some((
-                            "Pause is not available in the current run state".into(),
-                            Instant::now(),
-                        ));
-                    }
-                }
-                MemoryAction::ApproveGate => {
-                    if !transport::approve_gate_once(ctx, &mut self.transport_ui, &self.run_store) {
-                        self.toast = Some((
-                            "Approve already sent for this pause, or Step is unavailable".into(),
-                            Instant::now(),
-                        ));
-                    }
-                }
-                MemoryAction::StopRun => {
-                    if !transport::request_stop(
-                        ctx,
-                        &mut self.transport_ui,
-                        &self.run_store,
-                        &self.review_dirty,
-                    ) {
-                        self.toast = Some((
-                            "Stop is not available in the current run state".into(),
-                            Instant::now(),
-                        ));
-                    }
-                }
-                MemoryAction::AskAgent(text) => {
-                    chat::apply_ask_agent_with_chips(
-                        &mut self.chat_draft,
-                        &mut self.chat_view.composer.chips,
-                        &text,
-                    );
-                    self.nav = NavId::Agents;
-                    self.focus_chat_composer = true;
-                }
-                MemoryAction::OpenReviewRev { revision, op_id } => {
-                    self.review_view.focus_evidence(revision, op_id);
-                }
-            }
-        }
+        self.show_guard_dialog(ctx, &facts);
 
         let modal_effect = {
             let mut mctx = ModalContext {
@@ -991,7 +1262,9 @@ impl eframe::App for PetardApp {
             self.nav_collapsed = sb;
         }
         if let Some(past) = modal_effect.show_past_processes_changed {
-            self.ir_view.show_past_processes = past;
+            if let Some(ws) = self.workspace.as_mut() {
+                ws.ir_view.show_past_processes = past;
+            }
         }
         if modal_effect.settings_changed {
             let prefs = self.settings.get();
@@ -1004,6 +1277,32 @@ impl eframe::App for PetardApp {
         self.show_toast(ctx);
         window_frame::show_resize_handles(ctx);
         self.sync_settings_from_ui(ctx);
+    }
+}
+
+/// Opens Memory on the write pending at the current gate pause.
+fn inspect_pending_write(ws: &mut WorkspaceUi, store: &Arc<Mutex<RunControlStore>>) {
+    ws.memory_view.queue_deep_link(pending_write_link(store));
+    ws.nav = NavId::Memory;
+}
+
+/// Marks a snapshot as polled once the poller has written anything into it.
+const NOT_POLLED: &str = "not polled yet";
+
+fn host_view(snap: &StatusSnapshot) -> HostView {
+    let project = snap
+        .host
+        .as_ref()
+        .and_then(|h| h.project.as_ref())
+        .filter(|p| !p.id.is_empty())
+        .map(|p| ProjectRef {
+            id: p.id.clone(),
+            name: p.name.clone(),
+        });
+    HostView {
+        polled: snap.error.as_deref() != Some(NOT_POLLED),
+        reachable: snap.error.is_none() && snap.host.is_some(),
+        project,
     }
 }
 
@@ -1869,7 +2168,14 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(PetardApp::new(cc, settings, settings_notice)))),
+        Box::new(move |cc| {
+            Ok(Box::new(PetardApp::new(
+                cc,
+                settings,
+                settings_notice,
+                cli::from_env(),
+            )))
+        }),
     )
 }
 

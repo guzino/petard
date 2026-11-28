@@ -1,0 +1,226 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Per-project UI state. One `WorkspaceUi` exists exactly while a project is open; closing or
+//! switching projects drops it, so no IR selection, Memory target, chat draft, queued message,
+//! transport popover or Console flash survives into the next project.
+//!
+//! App-global state (settings, pollers, shared feeds, sidebar preference, Review pane layout)
+//! stays on `PetardApp`.
+
+use crate::app_state::{Banner, ProjectRef};
+use crate::ir_graph::IrViewState;
+use crate::memory::{self, MemoryViewState};
+use crate::settings::UiSettings;
+use crate::theme::Tokens;
+use crate::transport::BottomBarState;
+use crate::{chat, ConsoleFlash, NavId};
+use eframe::egui::{self, Frame, RichText, Stroke};
+
+pub struct WorkspaceUi {
+    pub project: ProjectRef,
+    pub nav: NavId,
+    pub ir_view: IrViewState,
+    pub memory_view: MemoryViewState,
+    pub memory_live: memory::live::LiveFeed,
+    pub transport_ui: BottomBarState,
+    pub chat_view: chat::ChatViewState,
+    pub chat_draft: String,
+    pub focus_chat_composer: bool,
+    pub console_flash: Option<ConsoleFlash>,
+}
+
+impl WorkspaceUi {
+    pub fn new(
+        project: ProjectRef,
+        nav: NavId,
+        memory_live: memory::live::LiveFeed,
+        prefs: &UiSettings,
+    ) -> Self {
+        let mut ws = Self {
+            project,
+            nav,
+            ir_view: IrViewState::default(),
+            memory_view: MemoryViewState::default(),
+            memory_live,
+            transport_ui: BottomBarState::default(),
+            chat_view: chat::ChatViewState::default(),
+            chat_draft: String::new(),
+            focus_chat_composer: false,
+            console_flash: None,
+        };
+        ws.apply_prefs(prefs);
+        ws
+    }
+
+    pub fn production(
+        ctx: &egui::Context,
+        project: ProjectRef,
+        nav: NavId,
+        prefs: &UiSettings,
+    ) -> Self {
+        Self::new(
+            project,
+            nav,
+            memory::live::LiveFeed::production(ctx.clone()),
+            prefs,
+        )
+    }
+
+    pub fn apply_prefs(&mut self, prefs: &UiSettings) {
+        self.ir_view
+            .apply_prefs(prefs.display.show_derived_edges, prefs.display.auto_fit);
+        self.transport_ui.stop_behavior = prefs.run.stop_behavior;
+    }
+
+    /// Queued follow-ups and the unsent draft, for the close guard.
+    pub fn unsent_work(&self) -> (usize, usize) {
+        (
+            self.chat_view.queue.len(),
+            self.chat_draft.trim().chars().count(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriftAction {
+    Follow,
+    BackToStart,
+}
+
+pub const DRIFT_BANNER_H: f32 = 32.0;
+
+pub fn drift_message(banner: &Banner) -> Option<String> {
+    match banner {
+        Banner::ProjectVanished(_) => Some("The sandbox no longer has this project open.".into()),
+        Banner::ProjectSwitched(p) => {
+            Some(format!("The sandbox switched to {}.", p.display_name()))
+        }
+        Banner::HostHasProject(_) => None,
+    }
+}
+
+/// Non-modal 32 pt notice under the titlebar when the host project drifts away from the open
+/// workspace. Never switches screens on its own.
+pub fn show_drift_banner(ctx: &egui::Context, t: &Tokens, banner: &Banner) -> Option<DriftAction> {
+    let msg = drift_message(banner)?;
+    let follow = matches!(banner, Banner::ProjectSwitched(_));
+    let mut action = None;
+    let resp = egui::TopBottomPanel::top("workspace_drift_banner")
+        .exact_height(DRIFT_BANNER_H)
+        .frame(
+            Frame::NONE
+                .fill(t.bg_chrome)
+                .inner_margin(egui::Margin::symmetric(12, 0)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.label(RichText::new(msg).size(12.0).color(t.amber));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let back =
+                        egui::Button::new(RichText::new("Back to start").color(t.ink)).frame(false);
+                    if ui.add(back).clicked() {
+                        action = Some(DriftAction::BackToStart);
+                    }
+                    if follow
+                        && ui
+                            .add(
+                                egui::Button::new(RichText::new("Follow").color(t.cyan))
+                                    .frame(false),
+                            )
+                            .clicked()
+                    {
+                        action = Some(DriftAction::Follow);
+                    }
+                });
+            });
+        });
+    let r = resp.response.rect;
+    ctx.layer_painter(resp.response.layer_id).line_segment(
+        [
+            egui::pos2(r.left(), r.bottom() - 0.5),
+            egui::pos2(r.right(), r.bottom() - 0.5),
+        ],
+        Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
+    );
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    struct NullApi;
+
+    impl memory::api::MemoryApi for NullApi {
+        fn get(&self, _path: &str) -> Result<(u16, String), String> {
+            Err("offline".into())
+        }
+        fn post(&self, _path: &str, _body: &Value) -> Result<(u16, String), String> {
+            Err("offline".into())
+        }
+        fn delete(&self, _path: &str) -> Result<(u16, String), String> {
+            Err("offline".into())
+        }
+    }
+
+    fn proj(id: &str) -> ProjectRef {
+        ProjectRef {
+            id: id.into(),
+            name: String::new(),
+        }
+    }
+
+    fn workspace() -> WorkspaceUi {
+        let api = std::sync::Arc::new(NullApi);
+        WorkspaceUi::new(
+            proj("p1"),
+            NavId::Agents,
+            memory::live::LiveFeed::new(api, memory::live::Spawner::Inline, None),
+            &UiSettings::default(),
+        )
+    }
+
+    #[test]
+    fn fresh_workspace_has_no_per_project_leftovers() {
+        let ws = workspace();
+        assert_eq!(ws.nav, NavId::Agents);
+        assert_eq!(ws.unsent_work(), (0, 0));
+        assert!(ws.console_flash.is_none());
+        assert!(!ws.focus_chat_composer);
+        assert!(ws.memory_view.chosen_target.is_none());
+    }
+
+    #[test]
+    fn rebuilding_the_workspace_drops_draft_queue_and_selection() {
+        let mut ws = workspace();
+        ws.chat_draft = "half-typed question".into();
+        ws.chat_view.queue.push("queued follow-up");
+        ws.memory_view.chosen_target = Some("pid:4127".into());
+        ws.console_flash = Some(ConsoleFlash::new("op-1".into(), "read_memory".into()));
+        ws.nav = NavId::Memory;
+        assert_eq!(ws.unsent_work(), (1, 19));
+        ws = workspace();
+        assert_eq!(ws.unsent_work(), (0, 0));
+        assert!(ws.memory_view.chosen_target.is_none());
+        assert!(ws.console_flash.is_none());
+        assert_eq!(ws.nav, NavId::Agents);
+    }
+
+    #[test]
+    fn drift_copy_is_ascii_and_entry_banner_is_not_a_drift() {
+        assert_eq!(
+            drift_message(&Banner::ProjectSwitched(ProjectRef {
+                id: "p2".into(),
+                name: "fw".into()
+            }))
+            .as_deref(),
+            Some("The sandbox switched to fw.")
+        );
+        assert!(drift_message(&Banner::ProjectVanished(proj("p1")))
+            .unwrap()
+            .is_ascii());
+        assert!(drift_message(&Banner::HostHasProject(proj("p1"))).is_none());
+    }
+}
