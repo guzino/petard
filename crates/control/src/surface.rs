@@ -276,6 +276,10 @@ async fn handle_conn(
         let sub = with_query(sub, query);
         return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
     }
+    if let Some(sub) = facts_subpath(path) {
+        let sub = with_query(sub, query);
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+    }
     if path == "/events/recent" {
         let body = bus.recent_snapshot().to_string();
         write_http(
@@ -396,6 +400,12 @@ async fn handle_conn(
     }
     write_http(&mut stream, 404, "text/plain; charset=utf-8", b"not found").await?;
     Ok(())
+}
+
+/// Host route for a `/api/facts*` request. The path stays percent-encoded so item ids
+/// containing `/` reach the host intact.
+fn facts_subpath(path: &str) -> Option<&str> {
+    (path == "/api/facts" || path.starts_with("/api/facts/")).then(|| &path["/api".len()..])
 }
 
 fn is_review_api(path: &str) -> bool {
@@ -2168,6 +2178,49 @@ mod tests {
             json!([]),
             "Project A constraint must not appear in Project B"
         );
+    }
+
+    #[test]
+    fn facts_routes_map_to_host_paths_verbatim() {
+        assert_eq!(facts_subpath("/api/facts"), Some("/facts"));
+        assert_eq!(facts_subpath("/api/facts/rescan"), Some("/facts/rescan"));
+        assert_eq!(
+            facts_subpath("/api/facts/items/rule%3Acursor%3A.cursor%2Frules%2Fa.mdc"),
+            Some("/facts/items/rule%3Acursor%3A.cursor%2Frules%2Fa.mdc")
+        );
+        assert_eq!(facts_subpath("/api/factsheet"), None);
+        assert_eq!(facts_subpath("/api/chat"), None);
+    }
+
+    #[tokio::test]
+    async fn facts_route_forwards_encoded_item_path_status_and_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let raw = read_http_message(&mut sock, 64 * 1024).await.unwrap();
+            let req = String::from_utf8_lossy(&raw);
+            assert!(
+                req.starts_with("GET /facts/items/guideline%3Aagents%3AAGENTS.md?x=1 HTTP/1.1"),
+                "{req}"
+            );
+            let bytes = json!({ "ok": false, "error": "no_project" })
+                .to_string()
+                .into_bytes();
+            write_http(&mut sock, 409, "application/json", &bytes)
+                .await
+                .unwrap();
+        });
+        let sub = with_query(
+            facts_subpath("/api/facts/items/guideline%3Aagents%3AAGENTS.md").unwrap(),
+            "x=1",
+        );
+        let (code, body) = forward_http(&addr.to_string(), "GET", &sub, b"")
+            .await
+            .unwrap();
+        assert_eq!(code, 409);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"], "no_project");
     }
 
     #[tokio::test]
