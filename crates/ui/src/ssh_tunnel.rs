@@ -4,8 +4,6 @@
 //! B3: Desktop OpenSSH tunnel manager (`ssh -N -L`) for connecting Petard to a remote Linux
 //! sandbox without storing private keys or passphrases.
 
-#![allow(dead_code)]
-
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::net::TcpListener;

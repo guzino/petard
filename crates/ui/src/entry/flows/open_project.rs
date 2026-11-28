@@ -326,7 +326,7 @@ impl OpenProjectFlow {
         }
         if back {
             out.push(if importing {
-                FlowAction::CancelImport
+                FlowAction::CancelJob
             } else {
                 FlowAction::Close
             });
@@ -624,11 +624,8 @@ mod tests {
         let mut f = OpenProjectFlow::new(OpenTab::Sandbox);
         f.sandbox.list = Some(list());
         let env = FlowEnv {
-            can_submit: true,
-            blocked_reason: "",
-            workspace_root: None,
             now_unix: 1_795_852_800 + 120,
-            hovering_files: false,
+            ..FlowEnv::test()
         };
         let mut texts = Vec::new();
         for _ in 0..2 {

@@ -303,10 +303,33 @@ struct PetardApp {
     sandbox_result: Arc<Mutex<Option<Result<entry::recents::ProjectList, String>>>>,
     /// Folder on this machine behind the sheet's pending local or import request.
     pending_local_path: Option<String>,
+    /// Credential for the clone being submitted; moved into the create worker, never stored.
+    pending_clone_auth: Option<entry::flows::clone::AuthSource>,
+    /// Clone job progress written by the create worker's poll loop.
+    clone_progress: Arc<Mutex<Option<entry::flows::JobProgress>>>,
+    /// Live `ssh -N -L` tunnel; while set, every request goes to the remote sandbox.
+    ssh_tunnel: Option<ssh_tunnel::SshTunnel>,
+    ssh_result: Arc<Mutex<Option<entry::flows::ssh::SshOutcome>>>,
+    key_pick_result: PickSlot,
+    gh_status_result: Arc<Mutex<Option<github::GhAuthStatus>>>,
+    gh_repos_result: RepoListSlot,
+    /// `Reopen last project on startup` has had its one chance.
+    reopen_checked: bool,
 }
 
 type OpenSlot = Arc<Mutex<Option<(String, Result<(), chat::client::OpenError>)>>>;
 type PickSlot = Arc<Mutex<Option<Option<PathBuf>>>>;
+type RepoListSlot = Arc<Mutex<Option<Result<Vec<github::GithubRepo>, String>>>>;
+
+enum SshJob {
+    Test(ssh_tunnel::SshProfile),
+    Connect(ssh_tunnel::SshProfile),
+    Trust {
+        profile: ssh_tunnel::SshProfile,
+        raw_key_line: String,
+        connect: bool,
+    },
+}
 
 /// How often the Entry page re-runs the Recent Projects missing check.
 const MISSING_CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -408,6 +431,14 @@ impl PetardApp {
             pick_locate: None,
             sandbox_result: Arc::new(Mutex::new(None)),
             pending_local_path: None,
+            pending_clone_auth: None,
+            clone_progress: Arc::new(Mutex::new(None)),
+            ssh_tunnel: None,
+            ssh_result: Arc::new(Mutex::new(None)),
+            key_pick_result: Arc::new(Mutex::new(None)),
+            gh_status_result: Arc::new(Mutex::new(None)),
+            gh_repos_result: Arc::new(Mutex::new(None)),
+            reopen_checked: false,
         };
         app.apply_settings(&cc.egui_ctx, &prefs);
         app
@@ -415,7 +446,10 @@ impl PetardApp {
 
     /// Pushes Local settings into the subsystems that read them. Safe to call on every change.
     fn apply_settings(&mut self, ctx: &egui::Context, prefs: &UiSettings) {
-        endpoints::configure(prefs.connection.endpoints());
+        endpoints::configure(match &self.ssh_tunnel {
+            Some(t) => endpoints::Endpoints::new(t.local_surface_url(), None),
+            None => prefs.connection.endpoints(),
+        });
         ctx.set_zoom_factor(prefs.display.ui_scale);
         self.review_view
             .set_code_font_size(prefs.display.code_font_size);
@@ -605,7 +639,7 @@ impl PetardApp {
         let opened = self.open_result.lock().ok().and_then(|mut g| g.take());
         if let Some((project_id, Err(e))) = opened {
             if e.gone {
-                let surface = endpoints::current().surface_base().to_string();
+                let surface = self.surface_key();
                 let id = self
                     .recents
                     .find_host(&project_id, &surface)
@@ -642,7 +676,8 @@ impl PetardApp {
         let Some(flow) = self.flow.as_mut() else {
             return;
         };
-        if !flow.job().busy()
+        if !flow.tracks_project_request()
+            || !flow.job().busy()
             || self.flow_entered
             || self.state.project_action_pending()
             || effects
@@ -659,13 +694,15 @@ impl PetardApp {
         };
         effects.retain(|e| !matches!(e, Effect::Toast(_)));
         let job = flow.job_mut();
-        if job.phase == entry::sheet::JobPhase::Cancelling && msg == entry::flows::local::CANCELLED
-        {
+        let cancelled =
+            msg == entry::flows::local::CANCELLED || msg == entry::flows::clone::CANCELLED;
+        if job.phase == entry::sheet::JobPhase::Cancelling && cancelled {
             job.apply(entry::sheet::JobEvent::Cancelled);
         } else {
             job.apply(entry::sheet::JobEvent::Fail(msg));
         }
         self.pending_local_path = None;
+        self.pending_clone_auth = None;
     }
 
     fn apply_effects(&mut self, ctx: &egui::Context, effects: Vec<Effect>, now: Instant) {
@@ -677,13 +714,16 @@ impl PetardApp {
                         std::env::var("PETARD_UI_NAV").ok().as_deref(),
                         prefs.layout.start_page,
                     );
-                    let from_flow = self.flow.as_ref().is_some_and(|f| f.job().busy());
+                    let from_flow = self
+                        .flow
+                        .as_ref()
+                        .is_some_and(|f| f.tracks_project_request() && f.job().busy());
                     self.flow_entered |= from_flow;
                     let local_path = self.pending_local_path.take().filter(|_| from_flow);
                     let recent_id = self.record_recent(&project, local_path);
                     let mut ws = WorkspaceUi::production(ctx, project, nav, &prefs);
                     if let Some(draft) = recent_id.and_then(|id| self.recents.take_draft(&id)) {
-                        if ws.chat_draft.is_empty() {
+                        if prefs.projects.keep_drafts_in_recents && ws.chat_draft.is_empty() {
                             ws.chat_draft = draft;
                         }
                         self.save_recents();
@@ -697,11 +737,12 @@ impl PetardApp {
                 }
                 Effect::LeaveWorkspace => {
                     if let Some(ws) = self.workspace.take() {
-                        let surface = endpoints::current().surface_base().to_string();
+                        let surface = self.surface_key();
                         let id = self
                             .recents
                             .find_host(&ws.project.id, &surface)
-                            .map(|r| r.id.clone());
+                            .map(|r| r.id.clone())
+                            .filter(|_| self.settings.get().projects.keep_drafts_in_recents);
                         if let Some(id) = id {
                             self.recents.set_draft(&id, &ws.chat_draft);
                             self.save_recents();
@@ -799,10 +840,18 @@ impl PetardApp {
                 name: project.name.clone(),
                 ..HostProject::default()
             });
-        let surface = endpoints::current().surface_base().to_string();
+        let surface = self.surface_key();
         let mut entry =
             entry::recents::from_host(&host_project, &surface, entry::recents::now_unix());
-        if let Some(path) =
+        if let Some(t) = &self.ssh_tunnel {
+            let p = t.profile();
+            entry.locator = entry::recents::Locator::Ssh {
+                user: p.user.clone(),
+                host: p.host.clone(),
+                port: p.port,
+                path: host_project.workspace_path.clone(),
+            };
+        } else if let Some(path) =
             local_path.filter(|_| matches!(host_project.kind.as_str(), "local" | "upload"))
         {
             entry.locator = entry::recents::Locator::Local { path };
@@ -812,6 +861,15 @@ impl PetardApp {
         Some(id)
     }
 
+    /// Recents key for the sandbox in use: the SSH destination while tunnelled (stable across
+    /// local tunnel ports), else the configured surface URL.
+    fn surface_key(&self) -> String {
+        match &self.ssh_tunnel {
+            Some(t) => entry::flows::ssh::surface_key(t.profile()),
+            None => endpoints::current().surface_base().to_string(),
+        }
+    }
+
     fn spawn_create_request(&mut self, ctx: &egui::Context, spec: app_state::ProjectSpec) {
         use std::sync::atomic::Ordering;
         let slot = Arc::clone(&self.create_result);
@@ -819,13 +877,21 @@ impl PetardApp {
         let cancel = Arc::clone(&self.create_cancel);
         let review_dirty = Arc::clone(&self.review_dirty);
         let chat_dirty = Arc::clone(&self.chat_dirty);
+        let progress = Arc::clone(&self.clone_progress);
+        let auth = self
+            .pending_clone_auth
+            .take()
+            .filter(|_| matches!(spec, app_state::ProjectSpec::Clone { .. }));
+        if let Ok(mut g) = progress.lock() {
+            *g = None;
+        }
         let ctx = ctx.clone();
         cancel.store(false, Ordering::Release);
         inflight.store(true, Ordering::Release);
         let spawned = std::thread::Builder::new()
             .name("petard-project-create".into())
             .spawn(move || {
-                let res = chat::client::create_project_blocking(&spec, &cancel);
+                let res = chat::client::create_project_blocking(&spec, &cancel, auth, &progress);
                 if res.is_ok() {
                     review_dirty.store(true, Ordering::Release);
                     chat_dirty.store(true, Ordering::Release);
@@ -912,10 +978,161 @@ impl PetardApp {
 
     fn open_new_project_sheet(&mut self) {
         if !matches!(self.flow, Some(entry::flows::Flow::New(_))) {
+            let toolchain = self.settings.get().projects.default_toolchain;
             self.open_flow(entry::flows::Flow::New(entry::flows::NewProjectFlow::new(
-                "none",
+                &toolchain,
             )));
         }
+    }
+
+    fn open_clone_sheet(&mut self, url: &str, branch: Option<&str>) {
+        let flow = if url.is_empty() {
+            entry::flows::CloneFlow::new()
+        } else {
+            entry::flows::CloneFlow::prefilled(url, branch, None)
+        };
+        self.open_flow(entry::flows::Flow::Clone(flow));
+    }
+
+    fn open_ssh_sheet(&mut self, ctx: &egui::Context, profile_id: Option<&str>) {
+        if matches!(self.flow, Some(entry::flows::Flow::Ssh(_))) && profile_id.is_none() {
+            return;
+        }
+        let connected = self.ssh_tunnel.as_ref().map(|t| {
+            let p = t.profile();
+            format!(
+                "{}:{} (local port {})",
+                p.destination(),
+                p.port,
+                t.local_port()
+            )
+        });
+        let selected = profile_id
+            .map(str::to_string)
+            .or_else(|| self.ssh_tunnel.as_ref().map(|t| t.profile().id.clone()));
+        self.open_flow(entry::flows::Flow::Ssh(entry::flows::SshFlow::new(
+            self.recents.ssh_profiles().to_vec(),
+            selected.as_deref(),
+            connected,
+        )));
+        ctx.request_repaint();
+    }
+
+    fn open_github_sheet(&mut self, ctx: &egui::Context) {
+        if matches!(self.flow, Some(entry::flows::Flow::Github(_))) {
+            return;
+        }
+        self.open_flow(entry::flows::Flow::Github(entry::flows::GithubFlow::new()));
+        if matches!(self.flow, Some(entry::flows::Flow::Github(_))) {
+            self.spawn_gh_status(ctx);
+        }
+    }
+
+    fn spawn_gh_status(&self, ctx: &egui::Context) {
+        let slot = Arc::clone(&self.gh_status_result);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("petard-gh-status".into())
+            .spawn(move || {
+                let status = github::check_gh_auth_status();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(status);
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn spawn_gh_list(&self, ctx: &egui::Context, owner: Option<String>, limit: usize) {
+        let login = match &self.flow {
+            Some(entry::flows::Flow::Github(f)) => f.login().map(str::to_string),
+            _ => None,
+        };
+        let slot = Arc::clone(&self.gh_repos_result);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("petard-gh-repos".into())
+            .spawn(move || {
+                let res = github::list_repos(limit, owner.as_deref(), login.as_deref());
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(res);
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn spawn_ssh(&mut self, ctx: &egui::Context, job: SshJob) {
+        let slot = Arc::clone(&self.ssh_result);
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("petard-ssh".into())
+            .spawn(move || {
+                let out = match job {
+                    SshJob::Test(p) => entry::flows::ssh::run_test(&p),
+                    SshJob::Connect(p) => entry::flows::ssh::run_connect(&p),
+                    SshJob::Trust {
+                        profile,
+                        raw_key_line,
+                        connect,
+                    } => entry::flows::ssh::run_trust(&profile, &raw_key_line, connect),
+                };
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(out);
+                }
+                ctx.request_repaint();
+            });
+        if spawned.is_err() {
+            if let Some(entry::flows::Flow::Ssh(f)) = self.flow.as_mut() {
+                f.on_probe(entry::flows::ssh::SshProbe::Failed(
+                    "Could not start the SSH check.".into(),
+                ));
+            }
+        }
+    }
+
+    /// Points the shell at the remote sandbox behind `tunnel`.
+    fn attach_tunnel(&mut self, ctx: &egui::Context, tunnel: ssh_tunnel::SshTunnel) {
+        let profile = tunnel.profile().clone();
+        if let Some(mut old) = self.ssh_tunnel.replace(tunnel) {
+            old.disconnect();
+        }
+        let prefs = self.settings.get();
+        self.apply_settings(ctx, &prefs);
+        self.recents.upsert_ssh_profile(profile.clone());
+        self.save_recents();
+        self.missing_checked_at = None;
+        self.flow = None;
+        self.toast = Some((
+            format!(
+                "Connected to {}:{}. Pick a project from the remote sandbox.",
+                profile.destination(),
+                profile.port
+            ),
+            Instant::now(),
+        ));
+        self.open_flow(entry::flows::Flow::Open(
+            entry::flows::OpenProjectFlow::new(entry::flows::OpenTab::Sandbox),
+        ));
+        self.spawn_sandbox_list(ctx);
+    }
+
+    /// Closes the tunnel and returns to the sandbox from Settings.
+    fn detach_tunnel(&mut self, ctx: &egui::Context, notice: Option<String>) {
+        let Some(mut t) = self.ssh_tunnel.take() else {
+            return;
+        };
+        t.disconnect();
+        let prefs = self.settings.get();
+        self.apply_settings(ctx, &prefs);
+        self.missing_checked_at = None;
+        if let Some(entry::flows::Flow::Ssh(f)) = self.flow.as_mut() {
+            f.connected = None;
+        }
+        self.toast = Some((
+            notice.unwrap_or_else(|| "Disconnected. Back on the local sandbox.".into()),
+            Instant::now(),
+        ));
     }
 
     fn open_project_sheet(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
@@ -939,7 +1156,7 @@ impl PetardApp {
         };
         let accepts = match &self.flow {
             Some(entry::flows::Flow::Open(f)) => !f.job.busy(),
-            Some(entry::flows::Flow::New(_)) => false,
+            Some(_) => false,
             None => {
                 !self.state.is_workspace()
                     && !self.settings_modal.open
@@ -963,18 +1180,38 @@ impl PetardApp {
             "Another project action is still running."
         };
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let progress = matches!(flow, entry::flows::Flow::Clone(_))
+            .then(|| self.clone_progress_now())
+            .flatten();
+        // SSH reaches another machine, so the local sandbox being offline does not block it.
+        let needs_local = !matches!(flow, entry::flows::Flow::Ssh(_));
         let env = entry::flows::FlowEnv {
-            can_submit: reachable && !pending,
+            can_submit: (reachable || !needs_local) && !pending,
             blocked_reason,
             workspace_root: self.workspace_root.as_deref(),
             now_unix: entry::recents::now_unix(),
             hovering_files,
+            job_progress: progress.as_ref(),
+            in_workspace: self.state.is_workspace(),
         };
         let actions = flow.show(ctx, &self.tokens, &env);
         self.flow = Some(flow);
         for action in actions {
             self.run_flow_action(ctx, action, facts);
         }
+    }
+
+    /// The clone job as last seen by the worker's poll, or by a newer WS `project_job` pulse.
+    fn clone_progress_now(&self) -> Option<entry::flows::JobProgress> {
+        let polled = self.clone_progress.lock().ok().and_then(|g| g.clone())?;
+        let pushed = self
+            .bus
+            .lock()
+            .ok()
+            .and_then(|g| g.latest_project_job.clone())
+            .and_then(|v| entry::flows::JobProgress::from_json(&v))
+            .filter(|p| p.job_id == polled.job_id && p.updated_at_ms > polled.updated_at_ms);
+        Some(pushed.unwrap_or(polled))
     }
 
     fn run_flow_action(
@@ -988,6 +1225,7 @@ impl PetardApp {
             A::Close => {
                 if !self.flow.as_ref().is_some_and(|f| f.job().busy()) {
                     self.flow = None;
+                    self.pending_clone_auth = None;
                 }
             }
             A::Submit(spec) => {
@@ -997,10 +1235,85 @@ impl PetardApp {
                         .as_ref()
                         .map(|root| root.join(source).display().to_string()),
                     app_state::ProjectSpec::Import { path, .. } => Some(path.display().to_string()),
-                    app_state::ProjectSpec::Chat { .. } => None,
+                    app_state::ProjectSpec::Chat { .. } | app_state::ProjectSpec::Clone { .. } => {
+                        None
+                    }
                 };
+                // Held until a create worker takes it or the Clone sheet goes away, so a
+                // submit that waits on the close guard still has it.
+                if let Some(entry::flows::Flow::Clone(f)) = self.flow.as_mut() {
+                    if let Some(auth) = f.take_auth() {
+                        self.pending_clone_auth = Some(auth);
+                    }
+                }
                 self.flow_entered = false;
                 self.dispatch(ctx, Event::NewProject(spec), facts);
+            }
+            A::OpenSandboxList => {
+                self.flow = None;
+                self.open_flow(entry::flows::Flow::Open(
+                    entry::flows::OpenProjectFlow::new(entry::flows::OpenTab::Sandbox),
+                ));
+                self.spawn_sandbox_list(ctx);
+            }
+            A::SshTest(p) => self.spawn_ssh(ctx, SshJob::Test(p)),
+            A::SshConnect(p) => {
+                if self.state.is_workspace() {
+                    if let Some(entry::flows::Flow::Ssh(f)) = self.flow.as_mut() {
+                        f.on_probe(entry::flows::ssh::SshProbe::Failed(
+                            "Close the current project before switching sandboxes.".into(),
+                        ));
+                    }
+                } else {
+                    self.spawn_ssh(ctx, SshJob::Connect(p));
+                }
+            }
+            A::SshTrust {
+                profile,
+                raw_key_line,
+                connect,
+            } => self.spawn_ssh(
+                ctx,
+                SshJob::Trust {
+                    profile,
+                    raw_key_line,
+                    connect: connect && !self.state.is_workspace(),
+                },
+            ),
+            A::SshDisconnect => {
+                if !self.state.is_workspace() {
+                    self.detach_tunnel(ctx, None);
+                }
+            }
+            A::SshRemoveProfile(id) => {
+                if self.recents.remove_ssh_profile(&id) {
+                    self.save_recents();
+                }
+            }
+            A::PickKeyFile => {
+                if let Some(entry::flows::Flow::Ssh(f)) = self.flow.as_mut() {
+                    if !f.picking_key {
+                        f.picking_key = true;
+                        entry::flows::local::spawn_pick_file(
+                            ctx,
+                            "Choose an SSH key file",
+                            Arc::clone(&self.key_pick_result),
+                        );
+                    }
+                }
+            }
+            A::GhStatus => self.spawn_gh_status(ctx),
+            A::GhList { owner, limit } => self.spawn_gh_list(ctx, owner, limit),
+            A::OpenClone { url, branch } => {
+                let auth = match self.flow.as_mut() {
+                    Some(entry::flows::Flow::Github(f)) => f.take_auth(),
+                    _ => None,
+                };
+                self.flow = None;
+                self.open_clone_sheet(&url, branch.as_deref());
+                if let Some(entry::flows::Flow::Clone(f)) = self.flow.as_mut() {
+                    f.set_auth(auth);
+                }
             }
             A::OpenSandbox(id) => {
                 let already_open = self.state.workspace_project().is_some_and(|p| p.id == id);
@@ -1015,7 +1328,7 @@ impl PetardApp {
             A::Browse => self.spawn_picker(ctx, None),
             A::Classify(path) => self.spawn_classify(ctx, path),
             A::RefreshSandbox => self.spawn_sandbox_list(ctx),
-            A::CancelImport => {
+            A::CancelJob => {
                 self.create_cancel
                     .store(true, std::sync::atomic::Ordering::Release);
                 if let Some(f) = self.flow.as_mut() {
@@ -1025,8 +1338,94 @@ impl PetardApp {
         }
     }
 
+    /// Folds SSH and GitHub worker results into their sheets.
+    fn poll_remote_workers(&mut self, ctx: &egui::Context) {
+        use entry::flows::Flow;
+        let key = self.key_pick_result.lock().ok().and_then(|mut g| g.take());
+        if let (Some(choice), Some(Flow::Ssh(f))) = (key, self.flow.as_mut()) {
+            f.picking_key = false;
+            if let Some(path) = choice {
+                f.form.key_path = path.display().to_string();
+                f.probe = None;
+            }
+        }
+        let ssh = self.ssh_result.lock().ok().and_then(|mut g| g.take());
+        match ssh {
+            Some(entry::flows::ssh::SshOutcome::Connected(mut tunnel)) => {
+                if matches!(self.flow, Some(Flow::Ssh(_))) && !self.state.is_workspace() {
+                    self.attach_tunnel(ctx, tunnel);
+                } else {
+                    tunnel.disconnect();
+                }
+            }
+            Some(entry::flows::ssh::SshOutcome::Probe(p)) => {
+                if let Some(Flow::Ssh(f)) = self.flow.as_mut() {
+                    f.on_probe(p);
+                }
+            }
+            None => {}
+        }
+        let status = self.gh_status_result.lock().ok().and_then(|mut g| g.take());
+        let mut list = None;
+        if let (Some(status), Some(Flow::Github(f))) = (status, self.flow.as_mut()) {
+            list = f.on_status(status);
+        }
+        if let Some(entry::flows::FlowAction::GhList { owner, limit }) = list {
+            self.spawn_gh_list(ctx, owner, limit);
+        }
+        let repos = self.gh_repos_result.lock().ok().and_then(|mut g| g.take());
+        if let (Some(repos), Some(Flow::Github(f))) = (repos, self.flow.as_mut()) {
+            f.on_repos(repos);
+        }
+    }
+
+    /// A tunnel whose `ssh` process died drops back to the local sandbox.
+    fn poll_tunnel(&mut self, ctx: &egui::Context) {
+        if self.ssh_tunnel.as_mut().is_some_and(|t| !t.is_alive()) {
+            self.detach_tunnel(
+                ctx,
+                Some("The SSH tunnel closed. Back on the local sandbox.".into()),
+            );
+        }
+    }
+
+    /// `Reopen last project on startup`: once, on Entry, when nothing else asked for a page.
+    fn maybe_reopen_last(&mut self, ctx: &egui::Context, facts: &GuardFacts) {
+        if self.reopen_checked
+            || matches!(self.state.screen, app_state::Screen::Booting { .. })
+            || !host_view(&self.snapshot()).reachable
+        {
+            return;
+        }
+        self.reopen_checked = true;
+        let prefs = self.settings.get();
+        let intent = self.state.intent();
+        if !prefs.projects.reopen_last_on_startup
+            || self.state.is_workspace()
+            || intent.force_entry
+            || intent.open.is_some()
+            || intent.project.is_some()
+            || self.flow.is_some()
+            || self.state.overlay != Overlay::None
+        {
+            return;
+        }
+        let surface = self.surface_key();
+        let last = self
+            .recents
+            .all()
+            .iter()
+            .filter(|r| r.host_project_id.is_some() && r.surface_url == surface)
+            .max_by_key(|r| r.last_opened_unix)
+            .and_then(|r| r.host_project_id.clone());
+        if let Some(hid) = last {
+            self.dispatch(ctx, Event::OpenProject(hid), facts);
+        }
+    }
+
     /// Folds worker results into the sheet and the recents list.
     fn poll_flow_workers(&mut self, ctx: &egui::Context) {
+        self.poll_remote_workers(ctx);
         let picked = self.pick_result.lock().ok().and_then(|mut g| g.take());
         if let Some(picked) = picked {
             if let Some(id) = self.pick_locate.take() {
@@ -1104,6 +1503,7 @@ impl PetardApp {
         }
         self.missing_checked_at = Some(Instant::now());
         let entries = self.recents.all().to_vec();
+        let surface = self.surface_key();
         let slot = Arc::clone(&self.missing_result);
         let ctx = ctx.clone();
         std::thread::Builder::new()
@@ -1112,6 +1512,7 @@ impl PetardApp {
                 let sandbox = chat::client::list_projects_blocking().ok();
                 let missing = entry::recents::compute_missing(
                     &entries,
+                    &surface,
                     sandbox.as_ref().map(|l| l.projects.as_slice()),
                     |p: &Path| p.exists(),
                 );
@@ -1124,9 +1525,14 @@ impl PetardApp {
     }
 
     fn open_recent(&mut self, ctx: &egui::Context, id: &str, facts: &GuardFacts) {
-        let Some(r) = self.recents.get(id) else {
+        let Some(r) = self.recents.get(id).cloned() else {
             return;
         };
+        let other_sandbox = !r.surface_url.is_empty() && r.surface_url != self.surface_key();
+        if r.host_project_id.is_some() && other_sandbox {
+            self.reopen_elsewhere(ctx, &r);
+            return;
+        }
         match r.host_project_id.clone() {
             Some(hid) if !self.recents.is_missing(id) => {
                 self.dispatch(ctx, Event::OpenProject(hid), facts)
@@ -1144,13 +1550,42 @@ impl PetardApp {
                 entry::recents::Locator::Local { path } => {
                     self.open_project_sheet(ctx, Some(PathBuf::from(path)));
                 }
-                _ => {
-                    self.toast = Some((
-                        "Reopening this kind of project arrives in a coming update.".into(),
-                        Instant::now(),
-                    ));
-                }
+                _ => self.reopen_elsewhere(ctx, &r),
             },
+        }
+    }
+
+    /// A recent entry this sandbox cannot open by id: clone it again, or reconnect over SSH.
+    fn reopen_elsewhere(&mut self, ctx: &egui::Context, r: &entry::recents::RecentProject) {
+        use entry::recents::Locator;
+        match &r.locator {
+            Locator::Git { url, branch } => {
+                self.open_clone_sheet(&entry::recents::strip_userinfo(url), branch.as_deref())
+            }
+            Locator::Github {
+                owner,
+                repo,
+                branch,
+            } => self.open_clone_sheet(
+                &format!("https://github.com/{owner}/{repo}"),
+                branch.as_deref(),
+            ),
+            Locator::Ssh {
+                user, host, port, ..
+            } => {
+                let id = entry::flows::ssh::profile_id(user, host, *port);
+                let known = self.recents.ssh_profiles().iter().any(|p| p.id == id);
+                self.open_ssh_sheet(ctx, known.then_some(id.as_str()));
+            }
+            Locator::Local { .. } | Locator::Sandbox { .. } => {
+                self.toast = Some((
+                    format!(
+                        "{} belongs to another sandbox. Connect to it first.",
+                        r.name
+                    ),
+                    Instant::now(),
+                ));
+            }
         }
     }
 
@@ -1269,6 +1704,13 @@ impl PetardApp {
             A::OpenActive => self.dispatch(ctx, Event::OpenActive, facts),
             A::NewProject => self.open_new_project_sheet(),
             A::OpenProject => self.open_project_sheet(ctx, None),
+            A::CloneRepo => {
+                if !matches!(self.flow, Some(entry::flows::Flow::Clone(_))) {
+                    self.open_clone_sheet("", None);
+                }
+            }
+            A::ConnectSsh => self.open_ssh_sheet(ctx, None),
+            A::ConnectGithub => self.open_github_sheet(ctx),
             A::LocateBrowse(id) => self.spawn_picker(ctx, Some(id)),
             A::OpenConnectionSettings => {
                 self.settings_modal
@@ -1791,7 +2233,12 @@ impl eframe::App for PetardApp {
         let facts = self.guard_facts(&snap, &chat, &ir_feed);
         self.drive_state(ctx, &snap, &facts, now);
         self.poll_flow_workers(ctx);
-        if let Some(f) = self.flow.as_mut() {
+        if !matches!(self.flow, Some(entry::flows::Flow::Clone(_))) {
+            self.pending_clone_auth = None;
+        }
+        self.poll_tunnel(ctx);
+        self.maybe_reopen_last(ctx, &facts);
+        if let Some(f) = self.flow.as_mut().filter(|f| f.tracks_project_request()) {
             f.job_mut()
                 .sync(self.state.project_action_pending(), self.flow_entered);
             if f.job().phase == entry::sheet::JobPhase::Succeeded {

@@ -118,6 +118,16 @@ pub enum ProjectSpec {
         path: std::path::PathBuf,
         toolchain: String,
     },
+    /// HTTPS repository cloned by an async host job (`kind: "clone"` or `"github"`). Never
+    /// carries credentials; those travel beside the spec and are wiped after one request.
+    Clone {
+        kind: String,
+        name: String,
+        source: String,
+        branch: Option<String>,
+        depth: u32,
+        toolchain: String,
+    },
 }
 
 impl ProjectSpec {
