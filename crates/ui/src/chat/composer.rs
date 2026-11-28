@@ -9,6 +9,7 @@
 //! Alt) and leaves `Ctrl+Enter` alone, so plain and Ctrl/Cmd `Enter` are taken out of the
 //! input queue before the editor runs, and `Shift+Enter` is left for it.
 
+use super::chips::{ChipKind, ChipShelf, ContextChip};
 use super::layout::{self, ComposerMetrics, Tier};
 use super::popover::{self, Mention, PopoverKey, PopoverState, SlashCommand};
 use super::ComposerIntent;
@@ -48,6 +49,8 @@ pub struct ComposerState {
     pub ime_composing: bool,
     pub mode_menu_open: bool,
     pub popover: PopoverState,
+    /// Structured context chips attached above the composer.
+    pub chips: ChipShelf,
     /// Screen rect of the caret last frame (popover anchor).
     pub caret_rect: Option<Rect>,
 }
@@ -59,6 +62,7 @@ impl Default for ComposerState {
             ime_composing: false,
             mode_menu_open: false,
             popover: PopoverState::default(),
+            chips: ChipShelf::default(),
             caret_rect: None,
         }
     }
@@ -135,6 +139,23 @@ pub fn ime_blocks_enter(composing: &mut bool, events: &[Event]) -> bool {
         }
     }
     *composing || committed
+}
+
+/// Intercepts multi-line `Event::Paste` payloads exceeding `PASTE_SNIPPET_LINE_THRESHOLD`
+/// lines and converts them into compact `ContextChip`s so large pastes do not flood the draft.
+pub fn take_large_paste_chips(events: &mut Vec<Event>) -> Vec<ContextChip> {
+    let mut chips = Vec::new();
+    events.retain(|e| match e {
+        Event::Paste(text) => match ContextChip::from_pasted_snippet(text) {
+            Some(chip) => {
+                chips.push(chip);
+                false
+            }
+            None => true,
+        },
+        _ => true,
+    });
+    chips
 }
 
 /// Removes the `Enter` presses that carry an intent and returns the first intent.
@@ -270,6 +291,13 @@ pub fn show(
                 PopoverKey::Commit => {
                     match rows.get(state.popover.selected.min(rows.len().saturating_sub(1))) {
                         Some(row) => {
+                            if let popover::Pick::Insert(ref insert_str) = row.pick {
+                                if let Some(chip) =
+                                    ContextChip::from_mention_pick(&row.label, insert_str)
+                                {
+                                    state.chips.push(chip);
+                                }
+                            }
                             let (cmd, caret) = popover::apply_pick(draft, &trigger, &row.pick);
                             set_caret(&ctx, id, caret);
                             out.command = cmd;
@@ -285,8 +313,23 @@ pub fn show(
     if state.mode_menu_open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape)) {
         state.mode_menu_open = false;
     }
+    let dropped_files = ui.input(|i| i.raw.dropped_files.clone());
+    for file in dropped_files {
+        if let Some(path) = file.path.as_deref() {
+            state.chips.push(ContextChip::from_dropped_path(path));
+        } else if !file.name.is_empty() {
+            state.chips.push(ContextChip::new(
+                ChipKind::File,
+                file.name.clone(),
+                file.name,
+            ));
+        }
+    }
     let ime_block = ui.input(|i| ime_blocks_enter(&mut state.ime_composing, &i.events));
     if focused && !ime_block {
+        for chip in ui.input_mut(|i| take_large_paste_chips(&mut i.events)) {
+            state.chips.push(chip);
+        }
         out.intent = ui.input_mut(|i| take_enter_intent(&mut i.events, m.busy));
     }
 
@@ -373,6 +416,11 @@ pub fn show(
         );
         out.popover_rect = Some(prect);
         if let Some(row) = clicked.and_then(|i| rows.get(i)) {
+            if let popover::Pick::Insert(ref insert_str) = row.pick {
+                if let Some(chip) = ContextChip::from_mention_pick(&row.label, insert_str) {
+                    state.chips.push(chip);
+                }
+            }
             let (cmd, caret) = popover::apply_pick(draft, &trigger, &row.pick);
             set_caret(&ctx, id, caret);
             ui.memory_mut(|mem| mem.request_focus(id));
@@ -410,7 +458,7 @@ fn toolbar_ui(
 ) {
     let cy = bar.center().y;
     let compact = m.tier == Tier::Compact;
-    let has_text = !draft.trim().is_empty();
+    let has_text = !draft.trim().is_empty() || !state.chips.is_empty();
 
     // Right cluster widths first so the left cluster can be clipped against it.
     let ring_label = m
@@ -1014,5 +1062,53 @@ mod tests {
                 assert_eq!(truncate_to_width(ui, "grok-4", 11.5, 120.0), "grok-4");
             });
         });
+    }
+
+    #[test]
+    fn drag_drop_and_large_paste_attach_chips_without_flooding_draft() {
+        let mut h = Harness::new(760.0);
+        let m = model(false, Tier::Wide);
+        // Focus the composer first.
+        h.frame(&m, vec![], true);
+
+        // Large multi-line paste (>12 lines) becomes a compact chip instead of entering draft.
+        let big_paste = (1..=16)
+            .map(|i| format!("int v{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        h.frame(&m, vec![Event::Paste(big_paste)], false);
+        assert!(h.draft.is_empty(), "large paste should not flood draft");
+        assert_eq!(h.state.chips.len(), 1);
+        assert_eq!(h.state.chips.chips[0].kind, ChipKind::File);
+        assert_eq!(h.state.chips.chips[0].label, "snippet (16 lines)");
+
+        // Dropped file attaches a File chip.
+        let t = Tokens::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 400.0))),
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(std::path::PathBuf::from("/tmp/sample.elf")),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let _ = h.ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let row_h = ui.fonts(|f| f.row_height(&text_font()));
+                let metrics = layout::composer_metrics(h.state.rows, row_h, 400.0);
+                let _ = show(
+                    ui,
+                    &t,
+                    &m,
+                    &mut h.state,
+                    &mut h.draft,
+                    false,
+                    metrics,
+                    760.0,
+                );
+            });
+        });
+        assert_eq!(h.state.chips.len(), 2);
+        assert_eq!(h.state.chips.chips[1].label, "sample.elf");
     }
 }

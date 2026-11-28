@@ -121,7 +121,10 @@ pub fn show_rich(
         let key = format!("think:{msg_key}");
         let open = expanded_thinking.contains(&key);
         let color = if waiting_elapsed.is_some() {
-            t.purple
+            let reduce = crate::motion::reduce_motion();
+            let alpha = crate::motion::pulse_alpha(ui.input(|i| i.time), reduce);
+            crate::motion::schedule_pulse(ui.ctx(), reduce);
+            t.purple.gamma_multiply(alpha)
         } else {
             t.muted
         };

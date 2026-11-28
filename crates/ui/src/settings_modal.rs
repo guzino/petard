@@ -259,6 +259,7 @@ pub fn build_diagnostics_json(
         "sandbox_backend": backend,
         "settings": settings,
         "memory": crate::memory::diag::latest_json(),
+        "chat": crate::chat::diag::latest_json(),
     })
 }
 
@@ -408,11 +409,8 @@ pub fn show_modal(
                                                 stroke,
                                                 StrokeKind::Inside,
                                             );
-                                            let col = if selected || hovered {
-                                                t.ink
-                                            } else {
-                                                t.muted
-                                            };
+                                            let col =
+                                                if selected || hovered { t.ink } else { t.muted };
                                             let icon_col = if selected { t.purple } else { col };
                                             if compact_rail {
                                                 ui.painter().text(
@@ -459,7 +457,8 @@ pub fn show_modal(
                     // Vertical 1 px divider between rail and content.
                     let (div_rect, _) =
                         ui.allocate_exact_size(Vec2::new(1.0, body_h), Sense::hover());
-                    ui.painter().rect_filled(div_rect, CornerRadius::ZERO, t.border);
+                    ui.painter()
+                        .rect_filled(div_rect, CornerRadius::ZERO, t.border);
 
                     // Right scrollable content pane (explicit vertical layout).
                     let content_resp = ui.allocate_ui_with_layout(
@@ -485,7 +484,8 @@ pub fn show_modal(
                                             ui.vertical(|ui| {
                                                 ui.set_width(page_w);
                                                 ui.set_max_width(page_w);
-                                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
+                                                ui.spacing_mut().item_spacing =
+                                                    Vec2::new(8.0, 12.0);
                                                 match state.category {
                                                     SettingsCategory::Connection => {
                                                         draw_connection_page(
@@ -559,7 +559,12 @@ fn source_tag(ui: &mut Ui, t: &Tokens, tag: SourceTag) {
             ui.label(RichText::new("Host").size(10.5).color(t.cyan));
         }
         SourceTag::ReadOnly => {
-            ui.label(RichText::new("Read-only").size(10.5).italics().color(t.muted));
+            ui.label(
+                RichText::new("Read-only")
+                    .size(10.5)
+                    .italics()
+                    .color(t.muted),
+            );
         }
     }
 }
@@ -578,22 +583,18 @@ fn setting_row(
 
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        ui.allocate_ui_with_layout(
-            Vec2::new(text_w, 0.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                ui.set_width(text_w);
-                ui.set_max_width(text_w);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new(label).size(13.0).color(t.ink));
-                    source_tag(ui, t, tag);
-                });
-                if !description.is_empty() {
-                    ui.label(RichText::new(description).size(12.0).color(t.muted));
-                }
-            },
-        );
+        ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(text_w);
+            ui.set_max_width(text_w);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new(label).size(13.0).color(t.ink));
+                source_tag(ui, t, tag);
+            });
+            if !description.is_empty() {
+                ui.label(RichText::new(description).size(12.0).color(t.muted));
+            }
+        });
         ui.add_space(12.0);
         ui.allocate_ui_with_layout(
             Vec2::new(control_w, 0.0),
@@ -607,11 +608,8 @@ fn setting_row(
     });
     ui.add_space(2.0);
     let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 1.0), Sense::hover());
-    ui.painter().rect_filled(
-        sep_rect,
-        CornerRadius::ZERO,
-        t.border.gamma_multiply(0.4),
-    );
+    ui.painter()
+        .rect_filled(sep_rect, CornerRadius::ZERO, t.border.gamma_multiply(0.4));
 }
 
 fn draw_connection_page(
@@ -660,7 +658,10 @@ fn draw_connection_page(
                     .map(|v| v.base != prefs.connection.surface_url)
                     .unwrap_or(false);
                 if ui
-                    .add_enabled(valid_ok && changed, egui::Button::new("Apply and reconnect"))
+                    .add_enabled(
+                        valid_ok && changed,
+                        egui::Button::new("Apply and reconnect"),
+                    )
                     .clicked()
                 {
                     if let Ok(v) = &validation {
@@ -689,7 +690,11 @@ fn draw_connection_page(
                 Ok(_) => {}
             }
             if state.test_in_flight.load(Ordering::Acquire) {
-                ui.label(RichText::new("Testing /health...").size(11.5).color(t.muted));
+                ui.label(
+                    RichText::new("Testing /health...")
+                        .size(11.5)
+                        .color(t.muted),
+                );
             } else if let Ok(g) = state.test_result.lock() {
                 match g.as_ref() {
                     Some(TestOutcome::Ok(msg)) => {
@@ -903,11 +908,7 @@ fn draw_run_page(
             _ => None,
         })
         .unwrap_or_default();
-    let mode_op = state
-        .mode_op
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let mode_op = state.mode_op.lock().map(|g| g.clone()).unwrap_or_default();
 
     setting_row(
         ui,
@@ -920,14 +921,13 @@ fn draw_run_page(
                 ui.label(RichText::new("No project").size(12.0).color(t.muted));
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    for mode in [StepMode::SemanticStep, StepMode::ToolStep, StepMode::MutationGate]
-                    {
+                    for mode in [
+                        StepMode::SemanticStep,
+                        StepMode::ToolStep,
+                        StepMode::MutationGate,
+                    ] {
                         let selected = active_mode == mode;
-                        if ui
-                            .selectable_label(selected, mode.label())
-                            .clicked()
-                            && !selected
-                        {
+                        if ui.selectable_label(selected, mode.label()).clicked() && !selected {
                             let store = Arc::clone(mctx.run_store);
                             let op_slot = Arc::clone(&state.mode_op);
                             let ctx = ui.ctx().clone();
@@ -961,7 +961,11 @@ fn draw_run_page(
         "Saved locally and applied to host via scope=default for every newly created project.",
         |ui| {
             ui.horizontal_wrapped(|ui| {
-                for mode in [StepMode::SemanticStep, StepMode::ToolStep, StepMode::MutationGate] {
+                for mode in [
+                    StepMode::SemanticStep,
+                    StepMode::ToolStep,
+                    StepMode::MutationGate,
+                ] {
                     let selected = prefs.run.default_step_mode == mode;
                     if ui.selectable_label(selected, mode.label()).clicked() && !selected {
                         mctx.store.update(|s| s.run.default_step_mode = mode);
@@ -1045,7 +1049,11 @@ fn draw_run_page(
 
     // Read-only model / provider.
     let model_line = if let Some(h) = host {
-        let ready = if h.provider_ready { "ready" } else { "not ready" };
+        let ready = if h.provider_ready {
+            "ready"
+        } else {
+            "not ready"
+        };
         format!(
             "{} - {} (fast: {}) - {ready}",
             non_empty(&h.provider, "-"),
@@ -1087,11 +1095,7 @@ fn draw_host_op_status(ui: &mut Ui, t: &Tokens, op: &HostOpState) {
     }
 }
 
-fn draw_display_page(
-    ui: &mut Ui,
-    mctx: &mut ModalContext<'_>,
-    effect: &mut SettingsModalEffect,
-) {
+fn draw_display_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut SettingsModalEffect) {
     let t = mctx.t;
     let prefs = mctx.store.get();
 
@@ -1139,14 +1143,24 @@ fn draw_display_page(
             ui.horizontal(|ui| {
                 let min_f = CODE_FONT_MIN as i32;
                 let max_f = CODE_FONT_MAX as i32;
-                if ui.add_enabled(font_sz > min_f, egui::Button::new("-")).clicked() {
+                if ui
+                    .add_enabled(font_sz > min_f, egui::Button::new("-"))
+                    .clicked()
+                {
                     font_sz -= 1;
                     mctx.store
                         .update(|s| s.display.code_font_size = font_sz as f32);
                     effect.settings_changed = true;
                 }
-                ui.label(RichText::new(format!("{font_sz} pt")).size(12.5).color(t.ink));
-                if ui.add_enabled(font_sz < max_f, egui::Button::new("+")).clicked() {
+                ui.label(
+                    RichText::new(format!("{font_sz} pt"))
+                        .size(12.5)
+                        .color(t.ink),
+                );
+                if ui
+                    .add_enabled(font_sz < max_f, egui::Button::new("+"))
+                    .clicked()
+                {
                     font_sz += 1;
                     mctx.store
                         .update(|s| s.display.code_font_size = font_sz as f32);
@@ -1196,8 +1210,7 @@ fn draw_display_page(
         "Initial visibility for exited/reset processes in the IR graph.",
         |ui| {
             if ui.checkbox(&mut past, "Enabled").changed() {
-                mctx.store
-                    .update(|s| s.display.show_past_processes = past);
+                mctx.store.update(|s| s.display.show_past_processes = past);
                 effect.settings_changed = true;
                 effect.show_past_processes_changed = Some(past);
             }
@@ -1213,11 +1226,7 @@ fn draw_display_page(
     }
 }
 
-fn draw_layout_page(
-    ui: &mut Ui,
-    mctx: &mut ModalContext<'_>,
-    effect: &mut SettingsModalEffect,
-) {
+fn draw_layout_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut SettingsModalEffect) {
     let t = mctx.t;
     let prefs = mctx.store.get();
 
@@ -1412,7 +1421,11 @@ fn draw_about_page(
         SourceTag::ReadOnly,
         "Reported by /api/host/status and /health.",
         |ui| {
-            ui.label(RichText::new(format!("Host: {host_ver}")).size(11.5).color(t.ink));
+            ui.label(
+                RichText::new(format!("Host: {host_ver}"))
+                    .size(11.5)
+                    .color(t.ink),
+            );
             ui.label(
                 RichText::new(format!("Control: {ctrl_ver}"))
                     .size(11.5)
@@ -1593,10 +1606,7 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_ne!(calls[0]["request_id"], calls[1]["request_id"]);
         assert_eq!(ctrl.displayed_mode, StepMode::MutationGate);
-        assert_eq!(
-            ctrl.op,
-            HostOpState::Error("HTTP 409: run busy".into())
-        );
+        assert_eq!(ctrl.op, HostOpState::Error("HTTP 409: run busy".into()));
     }
 
     #[test]
@@ -1611,24 +1621,25 @@ mod tests {
         let mut state = SettingsModalState::default();
         state.open_to(SettingsCategory::Connection, &store.get());
 
-        let run_frame = |events: Vec<Event>, state: &mut SettingsModalState, store: &mut SettingsStore| {
-            let raw = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
-                events,
-                ..Default::default()
-            };
-            let _ = ctx.run(raw, |ctx| {
-                let mut mctx = ModalContext {
-                    t: &t,
-                    snap: &snap,
-                    ir_feed: &ir,
-                    bus: &bus,
-                    run_store: &run_store,
-                    store,
+        let run_frame =
+            |events: Vec<Event>, state: &mut SettingsModalState, store: &mut SettingsStore| {
+                let raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    events,
+                    ..Default::default()
                 };
-                let _ = show_modal(ctx, state, &mut mctx);
-            });
-        };
+                let _ = ctx.run(raw, |ctx| {
+                    let mut mctx = ModalContext {
+                        t: &t,
+                        snap: &snap,
+                        ir_feed: &ir,
+                        bus: &bus,
+                        run_store: &run_store,
+                        store,
+                    };
+                    let _ = show_modal(ctx, state, &mut mctx);
+                });
+            };
 
         // Warmup frame so egui records modal bounds.
         run_frame(vec![], &mut state, &mut store);

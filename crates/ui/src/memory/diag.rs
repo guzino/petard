@@ -4,43 +4,16 @@
 //! Memory tab diagnostics (Copy diagnostics `"memory"` block), frame timing, and motion
 //! policy (`PETARD_UI_REDUCE_MOTION=1`, throttled pulse repaints).
 
+pub use crate::motion::{pulse_alpha, reduce_motion, schedule_pulse};
+#[cfg(test)]
+use crate::motion::{reduce_motion_from, PULSE_REPAINT};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
+#[cfg(test)]
 use std::time::Duration;
 
-pub const REDUCE_MOTION_ENV: &str = "PETARD_UI_REDUCE_MOTION";
-/// Pulse animations repaint at ~30 Hz instead of every vsync.
-pub const PULSE_REPAINT: Duration = Duration::from_millis(33);
 const FRAME_RING: usize = 120;
-
-pub fn reduce_motion_from(value: Option<&str>) -> bool {
-    matches!(
-        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "yes" | "on")
-    )
-}
-
-pub fn reduce_motion() -> bool {
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| reduce_motion_from(std::env::var(REDUCE_MOTION_ENV).ok().as_deref()))
-}
-
-/// Pulse alpha in `[0.45, 1.0]` with a 1.6 s period; constant when motion is reduced.
-pub fn pulse_alpha(time_s: f64, reduce: bool) -> f32 {
-    if reduce {
-        return 1.0;
-    }
-    let phase = (time_s * std::f64::consts::TAU / 1.6).sin() as f32;
-    0.725 + 0.275 * phase
-}
-
-/// Schedules the next pulse frame (throttled), or nothing when motion is reduced.
-pub fn schedule_pulse(ctx: &eframe::egui::Context, reduce: bool) {
-    if !reduce {
-        ctx.request_repaint_after(PULSE_REPAINT);
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct FrameStats {
