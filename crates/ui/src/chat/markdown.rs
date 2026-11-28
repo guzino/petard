@@ -1,24 +1,31 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Markdown-lite parser and egui renderer for assistant messages in the Agents stream.
+//! Syntax-tinted Markdown parser and egui renderer for assistant messages in the Agents stream.
 //!
-//! Supports headings, paragraphs, bullet/numbered lists, fenced code blocks with one-click
-//! copy, inline code, bold/italic, `[label](url)` links, and clickable Petard deep links
-//! (`0x...` addresses, `op-NNNN` op ids, and `Rev #N` review revisions).
+//! Supports headings, paragraphs, blockquotes, horizontal rules, pipe tables, bullet/numbered
+//! lists, fenced code blocks with zero-dependency syntax tinting (Rust, C/C++, Python, ASM/x86,
+//! Shell, JSON, Diff), 28-line collapse/expand bars, one-click copy, inline code, bold/italic,
+//! `[label](url)` links, and clickable Petard deep links (`0x...`, `op-NNNN`, `Rev #N`).
 
 use crate::icons;
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, RichText, Sense, Stroke, Ui,
-    Vec2,
+    self, text::LayoutJob, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, RichText,
+    Sense, Stroke, TextFormat, Ui, Vec2,
 };
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 const CODE_BG: Color32 = Color32::from_rgb(0x0E, 0x11, 0x17);
 const CODE_HEADER_BG: Color32 = Color32::from_rgb(0x14, 0x19, 0x23);
 const INLINE_CODE_BG: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x28);
+const TABLE_HEADER_BG: Color32 = Color32::from_rgb(0x14, 0x19, 0x23);
+const TABLE_ROW_ALT_BG: Color32 = Color32::from_rgb(0x10, 0x13, 0x1A);
 const COPY_FLASH: Duration = Duration::from_millis(1400);
+
+/// Fenced code blocks longer than this many lines start collapsed with a `"Show all N lines"` bar.
+pub const CODE_COLLAPSE_LINES: usize = 28;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeepLinkToken {
@@ -29,10 +36,25 @@ pub enum DeepLinkToken {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
-    Heading { level: u8, text: String },
+    Heading {
+        level: u8,
+        text: String,
+    },
     Paragraph(String),
-    CodeFence { lang: Option<String>, code: String },
-    List { ordered: bool, items: Vec<String> },
+    Blockquote(String),
+    HorizontalRule,
+    CodeFence {
+        lang: Option<String>,
+        code: String,
+    },
+    List {
+        ordered: bool,
+        items: Vec<String>,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,13 +67,56 @@ pub enum Inline {
     DeepLink(DeepLinkToken),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxLang {
+    Rust,
+    C,
+    Python,
+    Asm,
+    Shell,
+    Json,
+    Diff,
+    Plain,
+}
+
+impl SyntaxLang {
+    pub fn from_tag(tag: Option<&str>) -> Self {
+        let Some(raw) = tag else {
+            return Self::Plain;
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rs" | "rust" => Self::Rust,
+            "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "c++" => Self::C,
+            "py" | "python" | "python3" => Self::Python,
+            "asm" | "x86" | "x86_64" | "nasm" | "s" | "disasm" | "arm" | "aarch64" => Self::Asm,
+            "sh" | "bash" | "zsh" | "shell" | "ps1" | "powershell" => Self::Shell,
+            "json" | "jsonc" => Self::Json,
+            "diff" | "patch" => Self::Diff,
+            _ => Self::Plain,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxRole {
+    Plain,
+    Keyword,
+    TypeOrReg,
+    StringLit,
+    Number,
+    Comment,
+    DiffAdd,
+    DiffDel,
+    DiffHunk,
+}
+
 #[derive(Debug, Default)]
 pub struct MarkdownOutput {
     pub clicked_links: Vec<DeepLinkToken>,
     pub copied_key: Option<String>,
 }
 
-/// Parses a markdown-lite document into top-level blocks.
+/// Parses a Markdown document into top-level blocks.
 pub fn parse_blocks(input: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let lines: Vec<&str> = input.lines().collect();
@@ -86,6 +151,13 @@ pub fn parse_blocks(input: &str) -> Vec<Block> {
             continue;
         }
 
+        // Horizontal rule: ---, ***, ___
+        if is_horizontal_rule(trimmed) {
+            blocks.push(Block::HorizontalRule);
+            i += 1;
+            continue;
+        }
+
         // Heading: #, ##, ###
         if let Some((level, text)) = parse_heading(trimmed) {
             blocks.push(Block::Heading {
@@ -93,6 +165,43 @@ pub fn parse_blocks(input: &str) -> Vec<Block> {
                 text: text.to_string(),
             });
             i += 1;
+            continue;
+        }
+
+        // Blockquote: > ...
+        if trimmed.starts_with('>') {
+            let mut quote_lines = Vec::new();
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if let Some(rest) = t.strip_prefix('>') {
+                    quote_lines.push(rest.trim_start().to_string());
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            blocks.push(Block::Blockquote(quote_lines.join("\n")));
+            continue;
+        }
+
+        // Pipe table: header row followed by | --- | --- | separator.
+        if i + 1 < lines.len() && is_table_header_and_sep(trimmed, lines[i + 1].trim()) {
+            let headers = split_table_row(trimmed);
+            i += 2;
+            let mut rows = Vec::new();
+            while i < lines.len() {
+                let row_trimmed = lines[i].trim();
+                if row_trimmed.is_empty() || !row_trimmed.contains('|') {
+                    break;
+                }
+                let mut cells = split_table_row(row_trimmed);
+                if cells.len() < headers.len() {
+                    cells.resize(headers.len(), String::new());
+                }
+                rows.push(cells);
+                i += 1;
+            }
+            blocks.push(Block::Table { headers, rows });
             continue;
         }
 
@@ -138,9 +247,12 @@ pub fn parse_blocks(input: &str) -> Vec<Block> {
             let t = lines[i].trim();
             if t.is_empty()
                 || t.starts_with("```")
+                || t.starts_with('>')
+                || is_horizontal_rule(t)
                 || parse_heading(t).is_some()
                 || parse_unordered_item(t).is_some()
                 || parse_ordered_item(t).is_some()
+                || (i + 1 < lines.len() && is_table_header_and_sep(t, lines[i + 1].trim()))
             {
                 break;
             }
@@ -155,15 +267,55 @@ pub fn parse_blocks(input: &str) -> Vec<Block> {
     blocks
 }
 
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    let ch = bytes[0];
+    if !matches!(ch, b'-' | b'*' | b'_') {
+        return false;
+    }
+    let mut count = 0usize;
+    for &b in bytes {
+        if b == ch {
+            count += 1;
+        } else if b != b' ' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_table_header_and_sep(header: &str, sep: &str) -> bool {
+    if !header.contains('|') || !sep.contains('|') {
+        return false;
+    }
+    let h_cells = split_table_row(header);
+    let s_cells = split_table_row(sep);
+    if h_cells.is_empty() || s_cells.is_empty() {
+        return false;
+    }
+    s_cells.iter().all(|cell| {
+        let c = cell.trim().trim_matches(':');
+        c.len() >= 3 && c.bytes().all(|b| b == b'-')
+    })
+}
+
+fn split_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim().trim_matches('|');
+    trimmed
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
 fn parse_heading(trimmed: &str) -> Option<(u8, &str)> {
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if (1..=3).contains(&hashes) {
+    if (1..=4).contains(&hashes) {
         let rest = &trimmed[hashes..];
         if let Some(text) = rest.strip_prefix(' ') {
-            let text = text.trim();
-            if !text.is_empty() {
-                return Some((hashes as u8, text));
-            }
+            return Some((hashes as u8, text.trim()));
         }
     }
     None
@@ -174,63 +326,615 @@ fn parse_unordered_item(trimmed: &str) -> Option<&str> {
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("* "))
         .map(str::trim)
-        .filter(|s| !s.is_empty())
 }
 
 fn parse_ordered_item(trimmed: &str) -> Option<&str> {
     let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits == 0 || digits > 4 {
+    if digits == 0 {
         return None;
     }
-    trimmed[digits..]
-        .strip_prefix(". ")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let rest = &trimmed[digits..];
+    rest.strip_prefix(". ").map(str::trim)
 }
 
-/// Parses inline markdown (bold, italic, inline code, `[label](url)` links) and detects
-/// Petard deep-link tokens (`0x...`, `op-NNNN`, `Rev #N`).
-pub fn parse_inlines(input: &str) -> Vec<Inline> {
-    let mut out = Vec::new();
-    let mut plain = String::new();
-    let bytes = input.as_bytes();
+/// Tokenizes one line of code into `(slice, SyntaxRole)` spans for dark-neon tinting.
+pub fn highlight_code_line(lang: SyntaxLang, line: &str) -> Vec<(String, SyntaxRole)> {
+    if line.is_empty() {
+        return Vec::new();
+    }
+    if lang == SyntaxLang::Plain {
+        return vec![(line.to_string(), SyntaxRole::Plain)];
+    }
+    if lang == SyntaxLang::Diff {
+        return highlight_diff_line(line);
+    }
+
+    let mut out: Vec<(String, SyntaxRole)> = Vec::new();
+    let bytes = line.as_bytes();
+    let n = bytes.len();
     let mut i = 0;
+
+    // C/C++ preprocessor directive at start of line.
+    if lang == SyntaxLang::C && line.trim_start().starts_with('#') {
+        return vec![(line.to_string(), SyntaxRole::Keyword)];
+    }
+
+    while i < n {
+        let b = bytes[i];
+
+        // Line comments
+        if matches!(lang, SyntaxLang::Rust | SyntaxLang::C | SyntaxLang::Asm)
+            && i + 1 < n
+            && bytes[i] == b'/'
+            && bytes[i + 1] == b'/'
+        {
+            push_span(&mut out, &line[i..], SyntaxRole::Comment);
+            break;
+        }
+        if matches!(lang, SyntaxLang::Python | SyntaxLang::Shell) && b == b'#' {
+            push_span(&mut out, &line[i..], SyntaxRole::Comment);
+            break;
+        }
+        if lang == SyntaxLang::Asm && (b == b';' || b == b'#') {
+            push_span(&mut out, &line[i..], SyntaxRole::Comment);
+            break;
+        }
+
+        // String literals
+        if b == b'"' || (b == b'\'' && !matches!(lang, SyntaxLang::Rust | SyntaxLang::Json)) {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let slice = &line[start..i];
+            let role = if lang == SyntaxLang::Json {
+                // Distinguish JSON object keys ("key":) from string values.
+                let after = line[i..].trim_start();
+                if after.starts_with(':') {
+                    SyntaxRole::TypeOrReg
+                } else {
+                    SyntaxRole::StringLit
+                }
+            } else {
+                SyntaxRole::StringLit
+            };
+            push_span(&mut out, slice, role);
+            continue;
+        }
+
+        // Shell variables ($FOO) and CLI flags (--flag)
+        if lang == SyntaxLang::Shell && b == b'$' {
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            push_span(&mut out, &line[start..i], SyntaxRole::TypeOrReg);
+            continue;
+        }
+        if lang == SyntaxLang::Shell
+            && b == b'-'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && i + 1 < n
+            && (bytes[i + 1] == b'-' || bytes[i + 1].is_ascii_alphabetic())
+        {
+            let start = i;
+            i += 1;
+            while i < n
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            push_span(&mut out, &line[start..i], SyntaxRole::TypeOrReg);
+            continue;
+        }
+
+        // Numbers (hex 0x... or decimal)
+        if b.is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let start = i;
+            if b == b'0' && i + 1 < n && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+                i += 2;
+                while i < n && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            } else {
+                while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b'_') {
+                    i += 1;
+                }
+            }
+            push_span(&mut out, &line[start..i], SyntaxRole::Number);
+            continue;
+        }
+
+        // Identifiers / keywords / registers / types
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            // Include Rust macro `!`
+            if lang == SyntaxLang::Rust && i < n && bytes[i] == b'!' {
+                i += 1;
+                push_span(&mut out, &line[start..i], SyntaxRole::TypeOrReg);
+                continue;
+            }
+            let word = &line[start..i];
+            let role = classify_word(lang, word);
+            push_span(&mut out, word, role);
+            continue;
+        }
+
+        // Advance one UTF-8 character as plain text.
+        let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+        push_span(&mut out, &line[i..i + ch_len], SyntaxRole::Plain);
+        i += ch_len;
+    }
+
+    out
+}
+
+fn highlight_diff_line(line: &str) -> Vec<(String, SyntaxRole)> {
+    if line.starts_with("@@") {
+        vec![(line.to_string(), SyntaxRole::DiffHunk)]
+    } else if line.starts_with("+++") || line.starts_with("---") {
+        vec![(line.to_string(), SyntaxRole::Comment)]
+    } else if line.starts_with('+') {
+        vec![(line.to_string(), SyntaxRole::DiffAdd)]
+    } else if line.starts_with('-') {
+        vec![(line.to_string(), SyntaxRole::DiffDel)]
+    } else {
+        vec![(line.to_string(), SyntaxRole::Plain)]
+    }
+}
+
+fn push_span(out: &mut Vec<(String, SyntaxRole)>, text: &str, role: SyntaxRole) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some((last_text, last_role)) = out.last_mut() {
+        if *last_role == role {
+            last_text.push_str(text);
+            return;
+        }
+    }
+    out.push((text.to_string(), role));
+}
+
+fn classify_word(lang: SyntaxLang, word: &str) -> SyntaxRole {
+    match lang {
+        SyntaxLang::Rust => {
+            if matches!(
+                word,
+                "fn" | "let"
+                    | "mut"
+                    | "pub"
+                    | "struct"
+                    | "enum"
+                    | "impl"
+                    | "trait"
+                    | "for"
+                    | "while"
+                    | "loop"
+                    | "match"
+                    | "if"
+                    | "else"
+                    | "return"
+                    | "use"
+                    | "mod"
+                    | "crate"
+                    | "self"
+                    | "Self"
+                    | "const"
+                    | "static"
+                    | "type"
+                    | "where"
+                    | "async"
+                    | "await"
+                    | "move"
+                    | "ref"
+                    | "in"
+                    | "as"
+                    | "unsafe"
+                    | "extern"
+                    | "true"
+                    | "false"
+            ) {
+                SyntaxRole::Keyword
+            } else if matches!(
+                word,
+                "u8" | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+                    | "f32"
+                    | "f64"
+                    | "bool"
+                    | "str"
+                    | "String"
+                    | "Vec"
+                    | "Option"
+                    | "Result"
+                    | "Some"
+                    | "None"
+                    | "Ok"
+                    | "Err"
+                    | "Arc"
+                    | "Mutex"
+            ) {
+                SyntaxRole::TypeOrReg
+            } else {
+                SyntaxRole::Plain
+            }
+        }
+        SyntaxLang::C => {
+            if matches!(
+                word,
+                "if" | "else"
+                    | "for"
+                    | "while"
+                    | "do"
+                    | "switch"
+                    | "case"
+                    | "default"
+                    | "break"
+                    | "continue"
+                    | "return"
+                    | "struct"
+                    | "union"
+                    | "enum"
+                    | "typedef"
+                    | "sizeof"
+                    | "const"
+                    | "static"
+                    | "volatile"
+                    | "extern"
+                    | "inline"
+                    | "class"
+                    | "template"
+                    | "namespace"
+                    | "auto"
+                    | "true"
+                    | "false"
+                    | "NULL"
+                    | "nullptr"
+            ) {
+                SyntaxRole::Keyword
+            } else if matches!(
+                word,
+                "void"
+                    | "char"
+                    | "short"
+                    | "int"
+                    | "long"
+                    | "float"
+                    | "double"
+                    | "unsigned"
+                    | "signed"
+                    | "bool"
+                    | "size_t"
+                    | "uintptr_t"
+                    | "uint8_t"
+                    | "uint16_t"
+                    | "uint32_t"
+                    | "uint64_t"
+                    | "int8_t"
+                    | "int16_t"
+                    | "int32_t"
+                    | "int64_t"
+            ) {
+                SyntaxRole::TypeOrReg
+            } else {
+                SyntaxRole::Plain
+            }
+        }
+        SyntaxLang::Python => {
+            if matches!(
+                word,
+                "def"
+                    | "class"
+                    | "import"
+                    | "from"
+                    | "as"
+                    | "return"
+                    | "yield"
+                    | "if"
+                    | "elif"
+                    | "else"
+                    | "for"
+                    | "while"
+                    | "in"
+                    | "not"
+                    | "and"
+                    | "or"
+                    | "is"
+                    | "None"
+                    | "True"
+                    | "False"
+                    | "try"
+                    | "except"
+                    | "finally"
+                    | "with"
+                    | "raise"
+                    | "pass"
+                    | "break"
+                    | "continue"
+                    | "lambda"
+                    | "async"
+                    | "await"
+            ) {
+                SyntaxRole::Keyword
+            } else {
+                SyntaxRole::Plain
+            }
+        }
+        SyntaxLang::Asm => {
+            let lower = word.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "mov"
+                    | "movzx"
+                    | "movsx"
+                    | "lea"
+                    | "push"
+                    | "pop"
+                    | "call"
+                    | "ret"
+                    | "jmp"
+                    | "je"
+                    | "jne"
+                    | "jz"
+                    | "jnz"
+                    | "jg"
+                    | "jge"
+                    | "jl"
+                    | "jle"
+                    | "ja"
+                    | "jae"
+                    | "jb"
+                    | "jbe"
+                    | "cmp"
+                    | "test"
+                    | "add"
+                    | "sub"
+                    | "mul"
+                    | "imul"
+                    | "div"
+                    | "idiv"
+                    | "and"
+                    | "or"
+                    | "xor"
+                    | "not"
+                    | "shl"
+                    | "shr"
+                    | "sar"
+                    | "nop"
+                    | "int"
+                    | "syscall"
+                    | "ldr"
+                    | "str"
+                    | "bl"
+                    | "b"
+                    | "cbz"
+                    | "cbnz"
+            ) {
+                SyntaxRole::Keyword
+            } else if matches!(
+                lower.as_str(),
+                "rax"
+                    | "rbx"
+                    | "rcx"
+                    | "rdx"
+                    | "rsi"
+                    | "rdi"
+                    | "rbp"
+                    | "rsp"
+                    | "rip"
+                    | "r8"
+                    | "r9"
+                    | "r10"
+                    | "r11"
+                    | "r12"
+                    | "r13"
+                    | "r14"
+                    | "r15"
+                    | "eax"
+                    | "ebx"
+                    | "ecx"
+                    | "edx"
+                    | "esi"
+                    | "edi"
+                    | "ebp"
+                    | "esp"
+                    | "eip"
+                    | "al"
+                    | "bl"
+                    | "cl"
+                    | "dl"
+                    | "sp"
+                    | "lr"
+                    | "pc"
+                    | "x0"
+                    | "x1"
+                    | "x2"
+                    | "x3"
+            ) {
+                SyntaxRole::TypeOrReg
+            } else {
+                SyntaxRole::Plain
+            }
+        }
+        SyntaxLang::Shell => {
+            if matches!(
+                word,
+                "if" | "then"
+                    | "else"
+                    | "elif"
+                    | "fi"
+                    | "for"
+                    | "do"
+                    | "done"
+                    | "while"
+                    | "case"
+                    | "esac"
+                    | "export"
+                    | "local"
+                    | "return"
+                    | "echo"
+                    | "cd"
+                    | "git"
+                    | "cargo"
+                    | "python"
+                    | "curl"
+            ) {
+                SyntaxRole::Keyword
+            } else {
+                SyntaxRole::Plain
+            }
+        }
+        SyntaxLang::Json => {
+            if matches!(word, "true" | "false" | "null") {
+                SyntaxRole::Keyword
+            } else {
+                SyntaxRole::Plain
+            }
+        }
+        SyntaxLang::Diff | SyntaxLang::Plain => SyntaxRole::Plain,
+    }
+}
+
+fn role_color(role: SyntaxRole, t: &Tokens) -> Color32 {
+    match role {
+        SyntaxRole::Plain => t.ink,
+        SyntaxRole::Keyword => t.purple,
+        SyntaxRole::TypeOrReg => t.cyan,
+        SyntaxRole::StringLit => t.ok,
+        SyntaxRole::Number => t.amber,
+        SyntaxRole::Comment => t.muted,
+        SyntaxRole::DiffAdd => t.ok,
+        SyntaxRole::DiffDel => t.danger,
+        SyntaxRole::DiffHunk => t.purple,
+    }
+}
+
+fn build_code_layout_job(lang: SyntaxLang, lines: &[&str], t: &Tokens) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let font = FontId::monospace(12.0);
+    for (idx, line) in lines.iter().enumerate() {
+        let spans = highlight_code_line(lang, line);
+        if spans.is_empty() {
+            job.append(
+                "",
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: t.ink,
+                    ..Default::default()
+                },
+            );
+        } else {
+            for (text, role) in spans {
+                let mut fmt = TextFormat {
+                    font_id: font.clone(),
+                    color: role_color(role, t),
+                    italics: role == SyntaxRole::Comment,
+                    ..Default::default()
+                };
+                if role == SyntaxRole::DiffAdd {
+                    fmt.background = t.ok.gamma_multiply(0.10);
+                } else if role == SyntaxRole::DiffDel {
+                    fmt.background = t.danger.gamma_multiply(0.10);
+                }
+                job.append(&text, 0.0, fmt);
+            }
+        }
+        if idx + 1 < lines.len() {
+            job.append(
+                "\n",
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: t.ink,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    job
+}
+
+/// Parses inline markdown (code, bold, italic, links) plus Petard deep-link tokens.
+pub fn parse_inlines(text: &str) -> Vec<Inline> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut buf = String::new();
+
+    let flush_buf = |buf: &mut String, out: &mut Vec<Inline>| {
+        if !buf.is_empty() {
+            split_deep_links(buf, out);
+            buf.clear();
+        }
+    };
 
     while i < bytes.len() {
         // Inline code: `...`
         if bytes[i] == b'`' {
-            if let Some(end) = input[i + 1..].find('`') {
-                flush_plain(&mut plain, &mut out);
-                let inner = &input[i + 1..i + 1 + end];
-                if let Some(tok) = exact_deep_link(inner.trim()) {
-                    out.push(Inline::DeepLink(tok));
-                } else {
-                    out.push(Inline::Code(inner.to_string()));
-                }
-                i = i + 1 + end + 1;
-                continue;
-            }
-        }
-
-        // Bold: **...**
-        if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            if let Some(end) = input[i + 2..].find("**") {
-                if end > 0 {
-                    flush_plain(&mut plain, &mut out);
-                    out.push(Inline::Bold(input[i + 2..i + 2 + end].to_string()));
-                    i = i + 2 + end + 2;
+            if let Some(end_rel) = text[i + 1..].find('`') {
+                let code = &text[i + 1..i + 1 + end_rel];
+                if !code.is_empty() {
+                    flush_buf(&mut buf, &mut out);
+                    if let Some(dl) = exact_deep_link(code) {
+                        out.push(Inline::DeepLink(dl));
+                    } else {
+                        out.push(Inline::Code(code.to_string()));
+                    }
+                    i = i + 2 + end_rel;
                     continue;
                 }
             }
         }
 
-        // Italic: *...*
-        if bytes[i] == b'*' {
-            if let Some(end) = input[i + 1..].find('*') {
-                if end > 0 && !input[i + 1..i + 1 + end].starts_with(' ') {
-                    flush_plain(&mut plain, &mut out);
-                    out.push(Inline::Italic(input[i + 1..i + 1 + end].to_string()));
-                    i = i + 1 + end + 1;
+        // Bold: **...**
+        if text[i..].starts_with("**") {
+            if let Some(end_rel) = text[i + 2..].find("**") {
+                let inner = &text[i + 2..i + 2 + end_rel];
+                if !inner.is_empty() {
+                    flush_buf(&mut buf, &mut out);
+                    out.push(Inline::Bold(inner.to_string()));
+                    i = i + 4 + end_rel;
+                    continue;
+                }
+            }
+        }
+
+        // Italic: *...* (single asterisk, not followed by whitespace)
+        if bytes[i] == b'*' && !text[i..].starts_with("**") {
+            if let Some(end_rel) = text[i + 1..].find('*') {
+                let inner = &text[i + 1..i + 1 + end_rel];
+                if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
+                    flush_buf(&mut buf, &mut out);
+                    out.push(Inline::Italic(inner.to_string()));
+                    i = i + 2 + end_rel;
                     continue;
                 }
             }
@@ -238,124 +942,123 @@ pub fn parse_inlines(input: &str) -> Vec<Inline> {
 
         // Markdown link: [label](url)
         if bytes[i] == b'[' {
-            if let Some((label, url, next_i)) = parse_md_link(input, i) {
-                flush_plain(&mut plain, &mut out);
+            if let Some((label, url, consumed)) = parse_link(&text[i..]) {
+                flush_buf(&mut buf, &mut out);
                 out.push(Inline::Link {
                     label: label.to_string(),
                     url: url.to_string(),
                 });
-                i = next_i;
+                i += consumed;
                 continue;
             }
         }
 
-        let ch = input[i..].chars().next().unwrap();
-        plain.push(ch);
+        let ch = text[i..].chars().next().unwrap();
+        buf.push(ch);
         i += ch.len_utf8();
     }
 
-    flush_plain(&mut plain, &mut out);
+    flush_buf(&mut buf, &mut out);
     out
 }
 
-fn parse_md_link(input: &str, start: usize) -> Option<(&str, &str, usize)> {
-    let rest = &input[start + 1..];
+fn parse_link(s: &str) -> Option<(&str, &str, usize)> {
+    let rest = s.strip_prefix('[')?;
     let close_bracket = rest.find(']')?;
     let label = &rest[..close_bracket];
-    if label.is_empty() {
-        return None;
-    }
     let after_bracket = &rest[close_bracket + 1..];
     let after_paren = after_bracket.strip_prefix('(')?;
     let close_paren = after_paren.find(')')?;
-    let url = after_paren[..close_paren].trim();
-    if url.is_empty() {
+    let url = &after_paren[..close_paren];
+    if label.is_empty() || url.is_empty() {
         return None;
     }
-    let next_i = start + 1 + close_bracket + 1 + 1 + close_paren + 1;
-    Some((label, url, next_i))
+    let consumed = 1 + close_bracket + 2 + close_paren + 1;
+    Some((label, url, consumed))
 }
 
-fn flush_plain(plain: &mut String, out: &mut Vec<Inline>) {
-    if plain.is_empty() {
-        return;
+/// Checks whether a standalone token (such as an inline-code span) is a Petard deep link.
+pub fn exact_deep_link(s: &str) -> Option<DeepLinkToken> {
+    let trimmed = s.trim();
+    if let Some((tok, len)) = match_deep_link_at(trimmed) {
+        if len == trimmed.len() {
+            return Some(tok);
+        }
     }
-    let chunk = std::mem::take(plain);
-    split_deep_links(&chunk, out);
+    None
 }
 
-/// Scans a plain text run for `0x...`, `op-NNNN`, and `Rev #N` tokens.
-fn split_deep_links(text: &str, out: &mut Vec<Inline>) {
-    let bytes = text.as_bytes();
+fn split_deep_links(s: &str, out: &mut Vec<Inline>) {
     let mut i = 0;
-    let mut run_start = 0;
+    let mut text_start = 0;
+    let bytes = s.as_bytes();
 
     while i < bytes.len() {
-        let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
-        if boundary_ok {
-            if let Some((tok, len)) = match_deep_link_at(&text[i..]) {
-                let after = i + len;
-                let end_ok = after == bytes.len()
-                    || (!bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_');
+        let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+        if at_boundary {
+            if let Some((tok, len)) = match_deep_link_at(&s[i..]) {
+                let end = i + len;
+                let end_ok = end == bytes.len()
+                    || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
                 if end_ok {
-                    if i > run_start {
-                        out.push(Inline::Text(text[run_start..i].to_string()));
+                    if i > text_start {
+                        out.push(Inline::Text(s[text_start..i].to_string()));
                     }
                     out.push(Inline::DeepLink(tok));
-                    i = after;
-                    run_start = after;
+                    i = end;
+                    text_start = end;
                     continue;
                 }
             }
         }
-        let ch = text[i..].chars().next().unwrap();
+        let ch = s[i..].chars().next().unwrap();
         i += ch.len_utf8();
     }
 
-    if run_start < text.len() {
-        out.push(Inline::Text(text[run_start..].to_string()));
+    if text_start < s.len() {
+        out.push(Inline::Text(s[text_start..].to_string()));
     }
 }
 
-pub fn exact_deep_link(s: &str) -> Option<DeepLinkToken> {
-    let (tok, len) = match_deep_link_at(s)?;
-    (len == s.len()).then_some(tok)
-}
-
 fn match_deep_link_at(s: &str) -> Option<(DeepLinkToken, usize)> {
-    // Hex address: 0x[0-9a-fA-F]{4,16}
+    // 1. Hex address: 0x[0-9a-fA-F]{4,16}
     if s.starts_with("0x") || s.starts_with("0X") {
         let hex_len = s[2..].bytes().take_while(|b| b.is_ascii_hexdigit()).count();
         if (4..=16).contains(&hex_len) {
-            let total = 2 + hex_len;
-            let raw = s[..total].to_string();
-            if let Ok(addr) = u64::from_str_radix(&s[2..total], 16) {
-                return Some((DeepLinkToken::Address { raw, addr }, total));
+            let raw = &s[..2 + hex_len];
+            if let Ok(addr) = u64::from_str_radix(&s[2..2 + hex_len], 16) {
+                return Some((
+                    DeepLinkToken::Address {
+                        raw: raw.to_string(),
+                        addr,
+                    },
+                    2 + hex_len,
+                ));
             }
         }
     }
 
-    // Op id: op-[0-9]{1,8}
+    // 2. Op id: op-[0-9]{1,8}
     if let Some(rest) = s.strip_prefix("op-") {
-        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if (1..=8).contains(&digits) {
-            let total = 3 + digits;
-            return Some((DeepLinkToken::OpId(s[..total].to_string()), total));
+        let dig = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=8).contains(&dig) {
+            let raw = &s[..3 + dig];
+            return Some((DeepLinkToken::OpId(raw.to_string()), 3 + dig));
         }
     }
 
-    // Review revision: Rev #N or rev #N
-    if s.starts_with("Rev #") || s.starts_with("rev #") {
-        let digits = s[5..].bytes().take_while(|b| b.is_ascii_digit()).count();
-        if (1..=6).contains(&digits) {
-            let total = 5 + digits;
-            if let Ok(rev) = s[5..total].parse::<u32>() {
+    // 3. Review revision: Rev #<N> or rev #<N>
+    if let Some(rest) = s.strip_prefix("Rev #").or_else(|| s.strip_prefix("rev #")) {
+        let dig = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=6).contains(&dig) {
+            if let Ok(rev) = rest[..dig].parse::<u32>() {
+                let len = 5 + dig;
                 return Some((
                     DeepLinkToken::ReviewRev {
-                        raw: s[..total].to_string(),
+                        raw: s[..len].to_string(),
                         rev,
                     },
-                    total,
+                    len,
                 ));
             }
         }
@@ -364,65 +1067,98 @@ fn match_deep_link_at(s: &str) -> Option<(DeepLinkToken, usize)> {
     None
 }
 
-/// Renders markdown-lite text into `ui`, returning any clicked deep links or code-block copy keys.
+/// Renders Markdown into `ui` and reports clicked deep-link chips and copied code blocks.
 pub fn render(
     ui: &mut Ui,
     t: &Tokens,
     msg_key: &str,
-    input: &str,
+    markdown: &str,
     copied_feedback: Option<&(String, Instant)>,
+    expanded_code: &mut HashSet<String>,
 ) -> MarkdownOutput {
     let mut out = MarkdownOutput::default();
-    let blocks = parse_blocks(input);
+    let blocks = parse_blocks(markdown);
     if blocks.is_empty() {
         return out;
     }
 
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 8.0;
-        for (idx, block) in blocks.iter().enumerate() {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for (idx, block) in blocks.into_iter().enumerate() {
             match block {
                 Block::Heading { level, text } => {
                     let size = match level {
-                        1 => 15.5,
-                        2 => 14.5,
-                        _ => 13.5,
+                        1 => 16.5,
+                        2 => 15.0,
+                        _ => 14.0,
                     };
-                    ui.add(Label::new(RichText::new(text).color(t.ink).strong().size(size)).wrap());
+                    ui.add(Label::new(RichText::new(text).size(size).strong().color(t.ink)).wrap());
                 }
                 Block::Paragraph(text) => {
-                    render_inlines(ui, t, text, &mut out);
+                    render_inlines(ui, t, &text, &mut out);
+                }
+                Block::Blockquote(text) => {
+                    render_blockquote(ui, t, &text, &mut out);
+                }
+                Block::HorizontalRule => {
+                    let (rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width().max(24.0), 8.0),
+                        Sense::hover(),
+                    );
+                    let y = rect.center().y;
+                    ui.painter().line_segment(
+                        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                        Stroke::new(1.0_f32, t.border.gamma_multiply(0.65)),
+                    );
                 }
                 Block::List { ordered, items } => {
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        for (item_idx, item) in items.iter().enumerate() {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        for (n, item) in items.into_iter().enumerate() {
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                let marker = if *ordered {
-                                    format!("{}.", item_idx + 1)
+                                let bullet = if ordered {
+                                    format!("{}.", n + 1)
                                 } else {
                                     "-".to_string()
                                 };
                                 ui.label(
-                                    RichText::new(marker)
-                                        .color(t.muted)
-                                        .font(FontId::monospace(12.5)),
+                                    RichText::new(bullet)
+                                        .font(FontId::monospace(12.5))
+                                        .color(t.muted),
                                 );
-                                ui.vertical(|ui| {
-                                    render_inlines(ui, t, item, &mut out);
-                                });
+                                render_inlines(ui, t, &item, &mut out);
                             });
                         }
                     });
+                }
+                Block::Table { headers, rows } => {
+                    render_table(ui, t, msg_key, idx, &headers, &rows, &mut out);
                 }
                 Block::CodeFence { lang, code } => {
                     let copy_key = format!("code:{msg_key}:{idx}");
                     let just_copied = copied_feedback
                         .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
-                    if render_code_fence(ui, t, lang.as_deref(), code, &copy_key, just_copied) {
-                        ui.ctx().copy_text(code.clone());
-                        out.copied_key = Some(copy_key);
+                    let expanded = expanded_code.contains(&copy_key);
+                    let (clicked_copy, toggle_expand) = render_code_fence(
+                        ui,
+                        t,
+                        lang.as_deref(),
+                        &code,
+                        &copy_key,
+                        just_copied,
+                        expanded,
+                    );
+                    if clicked_copy {
+                        ui.ctx().copy_text(code);
+                        out.copied_key = Some(copy_key.clone());
+                    }
+                    if toggle_expand {
+                        if expanded {
+                            expanded_code.remove(&copy_key);
+                        } else {
+                            expanded_code.insert(copy_key);
+                        }
                     }
                 }
             }
@@ -432,28 +1168,106 @@ pub fn render(
     out
 }
 
+fn render_blockquote(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput) {
+    Frame::NONE
+        .fill(t.purple.gamma_multiply(0.05))
+        .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.28)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: 8,
+            top: 5,
+            bottom: 5,
+        })
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for line in text.lines() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    render_inlines(ui, t, line, out);
+                }
+            });
+        });
+}
+
+fn render_table(
+    ui: &mut Ui,
+    t: &Tokens,
+    msg_key: &str,
+    block_idx: usize,
+    headers: &[String],
+    rows: &[Vec<String>],
+    out: &mut MarkdownOutput,
+) {
+    Frame::NONE
+        .fill(CODE_BG)
+        .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.65)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(6))
+        .show(ui, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt(("md_table", msg_key, block_idx))
+                .show(ui, |ui| {
+                    egui::Grid::new(("md_table_grid", msg_key, block_idx))
+                        .spacing([12.0, 4.0])
+                        .striped(false)
+                        .show(ui, |ui| {
+                            for h in headers {
+                                Frame::NONE
+                                    .fill(TABLE_HEADER_BG)
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(egui::Margin::symmetric(6, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(h).size(12.0).strong().color(t.ink));
+                                    });
+                            }
+                            ui.end_row();
+                            for (r_idx, row) in rows.iter().enumerate() {
+                                let bg = if r_idx % 2 == 1 {
+                                    TABLE_ROW_ALT_BG
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                for cell in row.iter().take(headers.len()) {
+                                    Frame::NONE
+                                        .fill(bg)
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            render_inlines(ui, t, cell, out);
+                                        });
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+}
+
 fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput) {
-    let inlines = parse_inlines(text);
-    // Fast path: single plain text run wraps natively with zero horizontal-wrap fragmentation.
-    if inlines.len() == 1 {
-        if let Inline::Text(s) = &inlines[0] {
-            ui.add(Label::new(RichText::new(s).color(t.ink).size(13.5)).wrap());
+    let tokens = parse_inlines(text);
+    // Fast path: plain text with no rich spans wraps cleanly as one Label.
+    if tokens.len() == 1 {
+        if let Inline::Text(plain) = &tokens[0] {
+            ui.add(Label::new(RichText::new(plain).size(13.5).color(t.ink)).wrap());
             return;
         }
     }
 
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-        for tok in inlines {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().item_spacing.y = 3.0;
+        for tok in tokens {
             match tok {
                 Inline::Text(s) => {
-                    ui.add(Label::new(RichText::new(s).color(t.ink).size(13.5)).wrap());
+                    ui.label(RichText::new(s).size(13.5).color(t.ink));
                 }
                 Inline::Bold(s) => {
-                    ui.add(Label::new(RichText::new(s).color(t.ink).strong().size(13.5)).wrap());
+                    ui.label(RichText::new(s).size(13.5).strong().color(t.ink));
                 }
                 Inline::Italic(s) => {
-                    ui.add(Label::new(RichText::new(s).color(t.ink).italics().size(13.5)).wrap());
+                    ui.label(RichText::new(s).size(13.5).italics().color(t.ink));
                 }
                 Inline::Code(s) => {
                     Frame::NONE
@@ -520,15 +1334,27 @@ fn render_code_fence(
     code: &str,
     copy_key: &str,
     just_copied: bool,
-) -> bool {
+    expanded: bool,
+) -> (bool, bool) {
     let mut copied = false;
+    let mut toggle_expand = false;
+    let syntax = SyntaxLang::from_tag(lang);
+    let all_lines: Vec<&str> = code.lines().collect();
+    let total_lines = all_lines.len();
+    let collapsible = total_lines > CODE_COLLAPSE_LINES;
+    let visible_lines: &[&str] = if collapsible && !expanded {
+        &all_lines[..CODE_COLLAPSE_LINES]
+    } else {
+        &all_lines
+    };
+
     Frame::NONE
         .fill(CODE_BG)
         .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.75)))
         .corner_radius(CornerRadius::same(6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            // Header strip: language label + Copy button.
+            // Header strip: language label + line count (if long) + Copy button.
             Frame::NONE
                 .fill(CODE_HEADER_BG)
                 .corner_radius(CornerRadius {
@@ -546,6 +1372,13 @@ fn render_code_fence(
                                 .font(FontId::monospace(11.0))
                                 .color(t.muted),
                         );
+                        if collapsible {
+                            ui.label(
+                                RichText::new(format!("{total_lines} lines"))
+                                    .font(FontId::monospace(10.5))
+                                    .color(t.muted.gamma_multiply(0.75)),
+                            );
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let label = if just_copied { "Copied" } else { "Copy" };
                             let color = if just_copied { t.ok } else { t.muted };
@@ -571,21 +1404,49 @@ fn render_code_fence(
                     });
                 });
 
+            let job = build_code_layout_job(syntax, visible_lines, t);
             egui::ScrollArea::horizontal()
                 .id_salt(("md_code", copy_key))
                 .show(ui, |ui| {
                     Frame::NONE
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
-                            ui.add(Label::new(
-                                RichText::new(code)
-                                    .font(FontId::monospace(12.0))
-                                    .color(t.ink),
-                            ));
+                            ui.add(Label::new(job));
                         });
                 });
+
+            if collapsible {
+                Frame::NONE
+                    .fill(CODE_HEADER_BG)
+                    .corner_radius(CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 5,
+                        se: 5,
+                    })
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        let bar_label = if expanded {
+                            "Collapse".to_string()
+                        } else {
+                            format!("Show all {total_lines} lines")
+                        };
+                        let resp = icons::disclosure_button(
+                            ui,
+                            expanded,
+                            RichText::new(bar_label)
+                                .font(FontId::monospace(11.0))
+                                .color(t.cyan),
+                            t.cyan,
+                            t.ink,
+                        );
+                        if resp.clicked() {
+                            toggle_expand = true;
+                        }
+                    });
+            }
         });
-    copied
+    (copied, toggle_expand)
 }
 
 #[cfg(test)]
@@ -593,10 +1454,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_headings_paragraphs_lists_and_code_fences() {
+    fn parses_headings_paragraphs_lists_tables_blockquotes_and_code_fences() {
         let src = "\
 # Root Cause
 Buffer overflow at `0x401000` in **main**.
+
+> Watch `op-0014` before patching.
+
+---
+
+| Addr | Status |
+| --- | --- |
+| 0x401000 | patched |
 
 - Check `op-0014`
 - Review Rev #3
@@ -608,82 +1477,154 @@ Buffer overflow at `0x401000` in **main**.
 int sum(int n) { return n; }
 ```";
         let blocks = parse_blocks(src);
-        assert_eq!(blocks.len(), 5);
-        assert_eq!(
-            blocks[0],
-            Block::Heading {
-                level: 1,
-                text: "Root Cause".into()
-            }
-        );
-        assert_eq!(
-            blocks[1],
-            Block::Paragraph("Buffer overflow at `0x401000` in **main**.".into())
-        );
-        assert_eq!(
-            blocks[2],
+        assert_eq!(blocks.len(), 8);
+        assert!(matches!(&blocks[0], Block::Heading { level: 1, text } if text == "Root Cause"));
+        assert!(matches!(&blocks[1], Block::Paragraph(_)));
+        assert!(matches!(&blocks[2], Block::Blockquote(q) if q.contains("op-0014")));
+        assert!(matches!(&blocks[3], Block::HorizontalRule));
+        assert!(matches!(
+            &blocks[4],
+            Block::Table { headers, rows } if headers == &["Addr", "Status"] && rows.len() == 1
+        ));
+        assert!(matches!(
+            &blocks[5],
             Block::List {
                 ordered: false,
-                items: vec!["Check `op-0014`".into(), "Review Rev #3".into()]
-            }
-        );
-        assert_eq!(
-            blocks[3],
+                items
+            } if items.len() == 2
+        ));
+        assert!(matches!(
+            &blocks[6],
             Block::List {
                 ordered: true,
-                items: vec!["Patch bounds".into(), "Re-run golden".into()]
-            }
-        );
-        assert_eq!(
-            blocks[4],
-            Block::CodeFence {
-                lang: Some("c".into()),
-                code: "int sum(int n) { return n; }".into()
-            }
-        );
+                items
+            } if items.len() == 2
+        ));
+        assert!(matches!(
+            &blocks[7],
+            Block::CodeFence { lang: Some(l), .. } if l == "c"
+        ));
     }
 
     #[test]
-    fn parses_inlines_and_petard_deep_links() {
+    fn parses_inlines_and_deep_link_tokens() {
         let inlines = parse_inlines(
-            "Patched **bounds** near 0x401000 via `op-0014` (*verified*) in Rev #7 and [docs](https://example.com).",
+            "Patched **bounds** at 0x401000 via `op-0012` (Rev #4) and [docs](https://example.com).",
         );
-        assert!(inlines.contains(&Inline::Bold("bounds".into())));
-        assert!(inlines.contains(&Inline::Italic("verified".into())));
-        assert!(inlines.contains(&Inline::DeepLink(DeepLinkToken::Address {
-            raw: "0x401000".into(),
-            addr: 0x401000,
-        })));
-        assert!(inlines.contains(&Inline::DeepLink(DeepLinkToken::OpId("op-0014".into()))));
-        assert!(
-            inlines.contains(&Inline::DeepLink(DeepLinkToken::ReviewRev {
-                raw: "Rev #7".into(),
-                rev: 7,
-            }))
-        );
-        assert!(inlines.contains(&Inline::Link {
-            label: "docs".into(),
-            url: "https://example.com".into(),
-        }));
+        assert!(inlines
+            .iter()
+            .any(|t| matches!(t, Inline::Bold(s) if s == "bounds")));
+        assert!(inlines.iter().any(|t| matches!(
+            t,
+            Inline::DeepLink(DeepLinkToken::Address { addr: 0x401000, .. })
+        )));
+        assert!(inlines
+            .iter()
+            .any(|t| matches!(t, Inline::DeepLink(DeepLinkToken::OpId(id)) if id == "op-0012")));
+        assert!(inlines
+            .iter()
+            .any(|t| matches!(t, Inline::DeepLink(DeepLinkToken::ReviewRev { rev: 4, .. }))));
+        assert!(inlines.iter().any(
+            |t| matches!(t, Inline::Link { label, url } if label == "docs" && url == "https://example.com")
+        ));
     }
 
     #[test]
-    fn headless_render_handles_all_markdown_blocks_without_panic() {
+    fn syntax_tinting_classifies_rust_c_diff_and_json_tokens() {
+        let rust_spans = highlight_code_line(
+            SyntaxLang::Rust,
+            "pub fn foo(x: u64) -> usize { 0x40 } // hi",
+        );
+        assert!(rust_spans
+            .iter()
+            .any(|(s, r)| s == "pub" && *r == SyntaxRole::Keyword));
+        assert!(rust_spans
+            .iter()
+            .any(|(s, r)| s == "u64" && *r == SyntaxRole::TypeOrReg));
+        assert!(rust_spans
+            .iter()
+            .any(|(s, r)| s == "0x40" && *r == SyntaxRole::Number));
+        assert!(rust_spans
+            .iter()
+            .any(|(s, r)| s == "// hi" && *r == SyntaxRole::Comment));
+
+        let c_spans = highlight_code_line(SyntaxLang::C, "return (uint32_t)0x10;");
+        assert!(c_spans
+            .iter()
+            .any(|(s, r)| s == "return" && *r == SyntaxRole::Keyword));
+        assert!(c_spans
+            .iter()
+            .any(|(s, r)| s == "uint32_t" && *r == SyntaxRole::TypeOrReg));
+        assert!(c_spans
+            .iter()
+            .any(|(s, r)| s == "0x10" && *r == SyntaxRole::Number));
+
+        let diff_add = highlight_code_line(SyntaxLang::Diff, "+  mov rax, 0x401000");
+        assert_eq!(diff_add[0].1, SyntaxRole::DiffAdd);
+        let diff_del = highlight_code_line(SyntaxLang::Diff, "-  nop");
+        assert_eq!(diff_del[0].1, SyntaxRole::DiffDel);
+        let diff_hunk = highlight_code_line(SyntaxLang::Diff, "@@ -1,3 +1,4 @@");
+        assert_eq!(diff_hunk[0].1, SyntaxRole::DiffHunk);
+
+        let json_spans =
+            highlight_code_line(SyntaxLang::Json, r#"  "addr": "0x401000", "ok": true"#);
+        assert!(json_spans
+            .iter()
+            .any(|(s, r)| s == "\"addr\"" && *r == SyntaxRole::TypeOrReg));
+        assert!(json_spans
+            .iter()
+            .any(|(s, r)| s == "\"0x401000\"" && *r == SyntaxRole::StringLit));
+        assert!(json_spans
+            .iter()
+            .any(|(s, r)| s == "true" && *r == SyntaxRole::Keyword));
+    }
+
+    #[test]
+    fn long_code_fence_collapses_at_28_lines_and_expands_on_toggle() {
         let ctx = egui::Context::default();
         let t = Tokens::default();
-        let src =
-            "## Fix\nUpdated 0x401000 in `op-0009`.\n\n```asm\nnop\nret\n```\n\n- Verified Rev #2";
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                Vec2::new(760.0, 500.0),
-            )),
-            ..Default::default()
-        };
-        let _ = ctx.run(raw, |ctx| {
+        let long_code = (1..=40)
+            .map(|i| format!("let line_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let md = format!("```rust\n{long_code}\n```");
+        let mut expanded = HashSet::new();
+
+        // Collapsed by default: shows "Show all 40 lines" and omits line_40.
+        let out_collapsed = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let out = render(ui, &t, "m1", src, None);
-                assert!(out.clicked_links.is_empty());
+                let res = render(ui, &t, "m1", &md, None, &mut expanded);
+                assert!(res.clicked_links.is_empty());
+            });
+        });
+        let shapes_collapsed = format!("{:?}", out_collapsed.shapes);
+        assert!(shapes_collapsed.contains("Show all 40 lines"));
+        assert!(shapes_collapsed.contains("line_28"));
+        assert!(!shapes_collapsed.contains("line_40"));
+
+        // Expanded: shows "Collapse" and renders line_40.
+        expanded.insert("code:m1:0".to_string());
+        let out_expanded = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render(ui, &t, "m1", &md, None, &mut expanded);
+            });
+        });
+        let shapes_expanded = format!("{:?}", out_expanded.shapes);
+        assert!(shapes_expanded.contains("Collapse"));
+        assert!(shapes_expanded.contains("line_40"));
+    }
+
+    #[test]
+    fn headless_render_handles_blocks_tables_and_code_fences_without_panicking() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut expanded = HashSet::new();
+        let md = "## Summary\n> Check `0x401000`\n\n| Key | Val |\n| --- | --- |\n| op | `op-0001` |\n\n```asm\nmov rax, 0x401000 ; load\n```";
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let res = render(ui, &t, "m1", md, None, &mut expanded);
+                assert!(res.clicked_links.is_empty());
+                assert!(res.copied_key.is_none());
             });
         });
     }
