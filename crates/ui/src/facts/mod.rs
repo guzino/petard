@@ -150,7 +150,7 @@ pub enum FactsAction {
     },
     CancelDelete,
     ToggleToolAttach {
-        name: String,
+        id: String,
         attached: bool,
     },
     OpenCompiledPreview,
@@ -372,6 +372,10 @@ pub fn draw_facts_panel_live(
                     actions.push(FactsAction::SaveDraft(edit_id));
                 }
             }
+        }
+        let new_pressed = ui.input(|i| i.modifiers.command && i.key_pressed(Key::N));
+        if new_pressed && state.new_draft.is_none() {
+            state.open_new_item_strip();
         }
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             if state.compiled_preview_open {
@@ -696,9 +700,9 @@ pub fn draw_facts_panel_live(
                     feed.delete_item(&id, &mode, expected_etag.as_deref());
                 }
             }
-            FactsAction::ToggleToolAttach { name, attached } => {
+            FactsAction::ToggleToolAttach { id, attached } => {
                 if let Some(feed) = live {
-                    feed.toggle_tool_attach(&name, attached);
+                    feed.toggle_tool_attach(&id, attached);
                 }
             }
             FactsAction::Rescan => {
@@ -1975,7 +1979,7 @@ mod tests {
             &json!({
                 "tools": [
                     {
-                        "id": "tool:write_memory",
+                        "id": "sandbox:write_memory",
                         "name": "write_memory",
                         "provider": "sandbox",
                         "provider_label": "Sandbox",
@@ -1983,28 +1987,66 @@ mod tests {
                         "toggleable": true,
                         "safety_class": "mutate_live",
                         "mutation_gated": true
+                    },
+                    {
+                        "id": "mcp:github:search_code",
+                        "name": "search_code",
+                        "provider": "mcp",
+                        "provider_label": "MCP github",
+                        "attached": false,
+                        "toggleable": true,
+                        "safety_class": "observe",
+                        "mutation_gated": false
                     }
                 ]
             })
             .to_string(),
         );
         mock.reply(
-            "/api/facts/tools/write_memory",
+            "/api/facts/tools/sandbox%3Awrite_memory",
             404,
-            r#"{"ok":false,"error":"not_found","message":"PATCH /facts/tools/write_memory"}"#,
+            r#"{"ok":false,"error":"not_found","message":"PATCH /facts/tools/sandbox:write_memory"}"#,
+        );
+        mock.reply(
+            "/api/facts/tools/mcp%3Agithub%3Asearch_code",
+            200,
+            &json!({
+                "tool": {
+                    "id": "mcp:github:search_code",
+                    "name": "search_code",
+                    "provider": "mcp",
+                    "provider_label": "MCP github",
+                    "attached": true,
+                    "toggleable": true,
+                    "safety_class": "observe",
+                    "mutation_gated": false
+                }
+            })
+            .to_string(),
         );
 
         let feed = FactsLiveFeed::new(mock.clone(), Spawner::Inline, None, "proj-h1".into());
         feed.ensure_tools_loaded();
         assert_eq!(
             feed.with(|s| s.tools_override.as_ref().map(|v| v.len())),
-            Some(1)
+            Some(2)
         );
 
-        feed.toggle_tool_attach("write_memory", false);
+        feed.toggle_tool_attach("sandbox:write_memory", false);
         let (msg, is_err) = feed.take_toast().expect("404 fallback toast");
         assert!(!is_err);
         assert!(msg.contains("H5"), "unexpected toast: {msg}");
+
+        feed.toggle_tool_attach("mcp:github:search_code", true);
+        let (msg2, is_err2) = feed.take_toast().expect("attach success toast");
+        assert!(!is_err2);
+        assert!(msg2.contains("search_code"), "unexpected toast: {msg2}");
+        assert!(feed.with(|s| {
+            s.tools_override
+                .as_ref()
+                .and_then(|v| v.iter().find(|t| t.id == "mcp:github:search_code"))
+                .is_some_and(|t| t.attached)
+        }));
 
         let calls = mock.calls.lock().unwrap().clone();
         assert_eq!(calls[0], ("GET".into(), "/api/facts/tools".into(), None));
@@ -2012,9 +2054,68 @@ mod tests {
             calls[1],
             (
                 "PATCH".into(),
-                "/api/facts/tools/write_memory".into(),
+                "/api/facts/tools/sandbox%3Awrite_memory".into(),
                 Some(json!({ "attached": false }))
             )
+        );
+        assert_eq!(
+            calls[2],
+            (
+                "PATCH".into(),
+                "/api/facts/tools/mcp%3Agithub%3Asearch_code".into(),
+                Some(json!({ "attached": true }))
+            )
+        );
+    }
+
+    #[test]
+    fn scoped_ctrl_n_shortcut_opens_new_fact_draft_and_respects_modal_guard() {
+        let t = Tokens::default();
+        let mut state = FactsViewState::default();
+        assert!(state.new_draft.is_none());
+
+        let ctrl_n_input = || {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 820.0),
+                )),
+                ..Default::default()
+            };
+            raw.modifiers = egui::Modifiers::COMMAND;
+            raw.events.push(egui::Event::Key {
+                key: Key::N,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            });
+            raw
+        };
+
+        // Suppressed when an app modal is open.
+        let ctx = egui::Context::default();
+        crate::shortcuts::set_modal_open(&ctx, true);
+        let _ = ctx.run(ctrl_n_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_facts_panel_live(ui, &t, &mut state, None);
+            });
+        });
+        assert!(
+            state.new_draft.is_none(),
+            "Ctrl+N must be suppressed while a modal is open"
+        );
+
+        // Fires when Facts is active and no modal is open.
+        crate::shortcuts::set_modal_open(&ctx, false);
+        let _ = ctx.run(ctrl_n_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_facts_panel_live(ui, &t, &mut state, None);
+            });
+        });
+        assert!(
+            state.new_draft.is_some(),
+            "Ctrl+N should open the + New creation strip when Facts is active"
         );
     }
 

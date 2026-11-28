@@ -375,13 +375,13 @@ pub fn fetch_tools(api: &dyn FactsApi) -> Result<Vec<ToolEntryDto>, FactsApiErro
     Ok(reply.tools)
 }
 
-/// `PATCH /api/facts/tools/{name}` with `{ "attached": bool }` (H5 tool attach toggle).
+/// `PATCH /api/facts/tools/{percent_encoded_id}` with `{ "attached": bool }` (H5 tool attach toggle).
 pub fn patch_tool_attach(
     api: &dyn FactsApi,
-    tool_name: &str,
+    tool_id: &str,
     attached: bool,
 ) -> Result<Option<ToolEntryDto>, FactsApiError> {
-    let path = format!("/api/facts/tools/{}", percent_encode_segment(tool_name));
+    let path = format!("/api/facts/tools/{}", percent_encode_segment(tool_id));
     let payload = serde_json::json!({ "attached": attached });
     let (status, body) = api.patch(&path, &payload).map_err(FactsApiError::Offline)?;
     if !(200..300).contains(&status) {

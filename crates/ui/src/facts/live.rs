@@ -505,24 +505,28 @@ impl FactsLiveFeed {
         );
     }
 
-    /// Non-blocking `PATCH /api/facts/tools/{name}` with `{ "attached": bool }` (graceful 404/405
-    /// toast until H5 merges).
-    pub fn toggle_tool_attach(&self, tool_name: &str, attached: bool) {
-        let name = tool_name.to_string();
+    /// Non-blocking `PATCH /api/facts/tools/{percent_encoded_id}` with `{ "attached": bool }`
+    /// (graceful 404/405 toast until H5 merges).
+    pub fn toggle_tool_attach(&self, tool_id: &str, attached: bool) {
+        let id = tool_id.to_string();
         let api = Arc::clone(&self.api);
         let shared = Arc::clone(&self.shared);
         let repaint = self.repaint.clone();
         self.spawn(
             "tool-toggle",
             Box::new(move || {
-                let res = api::patch_tool_attach(api.as_ref(), &name, attached);
+                let res = api::patch_tool_attach(api.as_ref(), &id, attached);
                 if let Ok(mut s) = shared.lock() {
                     match res {
                         Ok(Some(updated)) => {
+                            let display_name = if updated.name.is_empty() {
+                                id.clone()
+                            } else {
+                                updated.name.clone()
+                            };
                             if let Some(list) = &mut s.tools_override {
-                                if let Some(slot) = list
-                                    .iter_mut()
-                                    .find(|t| t.name == updated.name || t.id == updated.id)
+                                if let Some(slot) =
+                                    list.iter_mut().find(|t| t.id == updated.id || t.id == id)
                                 {
                                     *slot = updated.clone();
                                 }
@@ -531,18 +535,18 @@ impl FactsLiveFeed {
                                 if let Some(slot) = idx
                                     .tools
                                     .iter_mut()
-                                    .find(|t| t.name == updated.name || t.id == updated.id)
+                                    .find(|t| t.id == updated.id || t.id == id)
                                 {
                                     *slot = updated;
                                 }
                             }
                             let verb = if attached { "Attached" } else { "Detached" };
-                            s.pending_toast = Some((format!("{verb} {name}"), false));
+                            s.pending_toast = Some((format!("{verb} {display_name}"), false));
                         }
                         Ok(None) => {
                             s.tools_fetched = false;
                             let verb = if attached { "Attached" } else { "Detached" };
-                            s.pending_toast = Some((format!("{verb} {name}"), false));
+                            s.pending_toast = Some((format!("{verb} {id}"), false));
                         }
                         Err(FactsApiError::Unsupported(_)) => {
                             s.pending_toast = Some((

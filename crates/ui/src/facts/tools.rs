@@ -161,7 +161,7 @@ pub fn draw_tool_detail(
                 .on_disabled_hover_text(&tip);
             if btn.clicked() {
                 actions.push(FactsAction::ToggleToolAttach {
-                    name: tool.name.clone(),
+                    id: tool.id.clone(),
                     attached: !tool.attached,
                 });
             }
