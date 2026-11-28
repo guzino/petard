@@ -673,8 +673,10 @@ pub enum TransportShortcut {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TransportShortcutInput {
-    pub wants_keyboard_input: bool,
     pub has_open_overlay: bool,
+    /// A chat popover (composer mode menu, later `/` and `@`) was open last frame; its own
+    /// `Esc` handling wins so one press never closes it and a bottom-bar overlay together.
+    pub chat_popover_open: bool,
     pub ctrl: bool,
     pub shift: bool,
     pub key_f5: bool,
@@ -683,12 +685,15 @@ pub struct TransportShortcutInput {
     pub key_esc: bool,
 }
 
+/// Text focus is deliberately not an input: F5 / F6 / F10 (with modifiers) fire while a
+/// `TextEdit` is focused, so `Approve (F10)` works from the chat composer, and no text widget
+/// uses them. Letter chords live in other handlers that stay gated on text focus.
 pub fn decide_transport_shortcut(inp: TransportShortcutInput) -> Option<TransportShortcut> {
+    if inp.key_esc && inp.chat_popover_open {
+        return None;
+    }
     if inp.key_esc && inp.has_open_overlay {
         return Some(TransportShortcut::ClosePopover);
-    }
-    if inp.wants_keyboard_input {
-        return None;
     }
     if inp.key_f5 {
         if inp.ctrl && inp.shift {
@@ -1298,6 +1303,21 @@ pub fn request_stop(
 // Global Shortcut Integration
 // ---------------------------------------------------------------------------
 
+/// Foreground `Area` ids of chat popovers that handle their own `Esc`.
+pub const CHAT_POPOVER_AREA_IDS: &[&str] = &["agents_mode_menu"];
+
+/// Whether any chat popover was shown last frame (shortcuts run before the page draws).
+pub fn chat_popover_open(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| {
+        CHAT_POPOVER_AREA_IDS.iter().any(|id| {
+            m.areas().visible_last_frame(&egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new(*id),
+            ))
+        })
+    })
+}
+
 pub fn handle_shortcuts(
     ctx: &egui::Context,
     bar: &mut BottomBarState,
@@ -1307,11 +1327,11 @@ pub fn handle_shortcuts(
     if crate::shortcuts::is_modal_open(ctx) {
         return TransportUiEffect::None;
     }
-    let wants_kb = crate::shortcuts::text_input_focused(ctx);
     let has_overlay = bar.open_overlay.is_some();
+    let chat_popover = chat_popover_open(ctx);
     let inp = ctx.input(|i| TransportShortcutInput {
-        wants_keyboard_input: wants_kb,
         has_open_overlay: has_overlay,
+        chat_popover_open: chat_popover,
         ctrl: i.modifiers.ctrl || i.modifiers.command,
         shift: i.modifiers.shift,
         key_f5: i.key_pressed(Key::F5),
@@ -1325,6 +1345,8 @@ pub fn handle_shortcuts(
     };
 
     if shortcut == TransportShortcut::ClosePopover {
+        // Consumed so the same press does not also blur a focused composer.
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         bar.close_overlay();
         return TransportUiEffect::None;
     }
@@ -3255,11 +3277,46 @@ mod tests {
 
     #[test]
     fn shortcuts_respect_keyboard_focus_and_modifier_precedence() {
-        // Typing suppresses all transport shortcuts.
+        // F-keys (focused TextEdit or not, see the headless F10 test below).
+        for (inp, want) in [
+            (
+                TransportShortcutInput {
+                    key_f5: true,
+                    ..Default::default()
+                },
+                TransportShortcut::Play,
+            ),
+            (
+                TransportShortcutInput {
+                    shift: true,
+                    key_f5: true,
+                    ..Default::default()
+                },
+                TransportShortcut::Stop,
+            ),
+            (
+                TransportShortcutInput {
+                    key_f6: true,
+                    ..Default::default()
+                },
+                TransportShortcut::Pause,
+            ),
+            (
+                TransportShortcutInput {
+                    key_f10: true,
+                    ..Default::default()
+                },
+                TransportShortcut::Step,
+            ),
+        ] {
+            assert_eq!(decide_transport_shortcut(inp), Some(want));
+        }
+        // An open chat popover owns Esc, even with a bottom-bar overlay open.
         assert_eq!(
             decide_transport_shortcut(TransportShortcutInput {
-                wants_keyboard_input: true,
-                key_f5: true,
+                has_open_overlay: true,
+                chat_popover_open: true,
+                key_esc: true,
                 ..Default::default()
             }),
             None
@@ -3267,7 +3324,6 @@ mod tests {
         // Esc closes an open popover even when focus is inside a widget.
         assert_eq!(
             decide_transport_shortcut(TransportShortcutInput {
-                wants_keyboard_input: true,
                 has_open_overlay: true,
                 key_esc: true,
                 ..Default::default()
@@ -3613,5 +3669,116 @@ mod tests {
             },
         );
         assert_eq!(effect, TransportUiEffect::None);
+    }
+
+    fn key_event(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn screen_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn f10_in_a_focused_text_edit_approves_the_gate_through_transport() {
+        let ctx = egui::Context::default();
+        let run = RunSnapshot {
+            epoch: "composer-f10".into(),
+            turn_id: Some("t-1".into()),
+            state: RunState::Paused,
+            pause_id: Some(41),
+            pause: Some(PauseInfo {
+                reason: PauseReason::MutationGate,
+                boundary: PauseBoundary::Pre,
+                tool: Some("write_memory".into()),
+                class: Some("mutate-live".into()),
+                intrusive: true,
+                summary: "write_memory 4 B".into(),
+                args_detail: None,
+                memory_preview: None,
+            }),
+            ..Default::default()
+        };
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view: HostRunView::Live(Box::new(run)),
+            last_notice: None,
+        }));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut bar = BottomBarState::default();
+        let mut draft = String::new();
+        let _ = ctx.run(screen_input(vec![]), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_multiline(&mut draft).request_focus();
+            });
+        });
+        let mut effect = TransportUiEffect::FocusComposer;
+        let _ = ctx.run(
+            screen_input(vec![key_event(Key::F10, egui::Modifiers::NONE)]),
+            |ctx| {
+                assert!(crate::shortcuts::text_input_focused(ctx));
+                effect = handle_shortcuts(ctx, &mut bar, &store, &dirty);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.text_edit_multiline(&mut draft);
+                });
+            },
+        );
+        assert_eq!(effect, TransportUiEffect::None);
+        assert!(
+            bar.is_pressed(TransportButtonKind::Step),
+            "F10 reached the Step dispatch while typing"
+        );
+        assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn esc_with_a_chat_popover_open_leaves_the_bottom_bar_overlay_alone() {
+        let ctx = egui::Context::default();
+        let store = Arc::new(Mutex::new(RunControlStore::default()));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut bar = BottomBarState {
+            open_overlay: Some(OpenOverlay::StepModeMenu),
+            ..Default::default()
+        };
+        let _ = ctx.run(screen_input(vec![]), |ctx| {
+            egui::Area::new(egui::Id::new(CHAT_POPOVER_AREA_IDS[0]))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| ui.label("Mutation Gate"));
+        });
+        let mut esc_left_for_chat = false;
+        let _ = ctx.run(
+            screen_input(vec![key_event(Key::Escape, egui::Modifiers::NONE)]),
+            |ctx| {
+                assert!(chat_popover_open(ctx));
+                handle_shortcuts(ctx, &mut bar, &store, &dirty);
+                esc_left_for_chat = ctx.input(|i| i.key_pressed(Key::Escape));
+            },
+        );
+        assert!(esc_left_for_chat, "the chat popover still sees its Esc");
+        assert_eq!(bar.open_overlay, Some(OpenOverlay::StepModeMenu));
+
+        let mut esc_consumed = false;
+        let _ = ctx.run(
+            screen_input(vec![key_event(Key::Escape, egui::Modifiers::NONE)]),
+            |ctx| {
+                assert!(!chat_popover_open(ctx));
+                handle_shortcuts(ctx, &mut bar, &store, &dirty);
+                esc_consumed = !ctx.input(|i| i.key_pressed(Key::Escape));
+            },
+        );
+        assert_eq!(bar.open_overlay, None, "next Esc closes the overlay");
+        assert!(
+            esc_consumed,
+            "and is consumed so the composer does not also blur"
+        );
     }
 }

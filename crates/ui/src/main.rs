@@ -366,6 +366,13 @@ impl PetardApp {
         self.settings.tick();
     }
 
+    /// Opens Memory on the write pending at the current gate pause.
+    fn inspect_pending_write(&mut self) {
+        self.memory_view
+            .queue_deep_link(pending_write_link(&self.run_store));
+        self.nav = NavId::Memory;
+    }
+
     fn show_toast(&mut self, ctx: &egui::Context) {
         let Some((msg, shown_at)) = self.toast.as_ref() else {
             return;
@@ -551,27 +558,8 @@ impl eframe::App for PetardApp {
                 self.focus_chat_composer = true;
             }
             TransportUiEffect::InspectPendingWrite => {
-                let (summary, detail, addr) = self
-                    .run_store
-                    .lock()
-                    .ok()
-                    .and_then(|g| match &g.view {
-                        transport::HostRunView::Live(r) => r.pause.as_ref().map(|p| {
-                            (
-                                p.summary.clone(),
-                                p.args_detail.clone(),
-                                p.memory_preview.as_ref().map(|m| m.addr),
-                            )
-                        }),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
                 self.memory_view
-                    .queue_deep_link(MemoryDeepLink::PendingWrite {
-                        summary,
-                        detail,
-                        addr,
-                    });
+                    .queue_deep_link(pending_write_link(&self.run_store));
                 self.nav = NavId::Memory;
             }
             TransportUiEffect::None => {}
@@ -821,6 +809,28 @@ impl eframe::App for PetardApp {
                         .open_to(SettingsCategory::Connection, &cur);
                 }
                 chat::ChatAction::OpenMemory => self.nav = NavId::Memory,
+                chat::ChatAction::ApproveGate => {
+                    if !transport::approve_gate_once(ctx, &mut self.transport_ui, &self.run_store) {
+                        self.toast = Some((
+                            "Approve already sent for this pause, or Step is unavailable".into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                chat::ChatAction::RejectGate => {
+                    if !transport::request_stop(
+                        ctx,
+                        &mut self.transport_ui,
+                        &self.run_store,
+                        &self.review_dirty,
+                    ) {
+                        self.toast = Some((
+                            "Stop is not available in the current run state".into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                chat::ChatAction::InspectGate => self.inspect_pending_write(),
             }
         }
         for act in memory_actions {
@@ -1397,6 +1407,29 @@ fn extract_latest_snapshot(review_feed: &Arc<Mutex<ReviewFeedState>>) -> Option<
         id: snap.id.clone(),
         display_name,
     })
+}
+
+/// Memory deep link for the write pending at the current gate pause.
+fn pending_write_link(store: &Arc<Mutex<RunControlStore>>) -> MemoryDeepLink {
+    let (summary, detail, addr) = store
+        .lock()
+        .ok()
+        .and_then(|g| match &g.view {
+            transport::HostRunView::Live(r) => r.pause.as_ref().map(|p| {
+                (
+                    p.summary.clone(),
+                    p.args_detail.clone(),
+                    p.memory_preview.as_ref().map(|m| m.addr),
+                )
+            }),
+            _ => None,
+        })
+        .unwrap_or_default();
+    MemoryDeepLink::PendingWrite {
+        summary,
+        detail,
+        addr,
+    }
 }
 
 /// Read-only composer pill text: the host's model, else its provider, else a dash.

@@ -4,8 +4,8 @@
 //! Agents page: thread header, message stream (or welcome view), gate band, queued follow-up
 //! strip, and the docked composer, all inside one `CentralPanel` in a centered column.
 //!
-//! Submodules own one region each; `gate_card`, `queue`, `stream` and `timeline` expose stable
-//! interfaces so they can be filled in without editing this file.
+//! Submodules own one region each; this file wires their outputs to sends, steers and shell
+//! actions.
 
 pub mod client;
 pub mod composer;
@@ -43,6 +43,12 @@ pub enum ChatAction {
     OpenRunSettings,
     OpenConnectionSettings,
     OpenMemory,
+    /// Inline gate band: approve once through the transport latch (same path as F10).
+    ApproveGate,
+    /// Inline gate band: stop the turn at the gate (same path as Shift+F5).
+    RejectGate,
+    /// Inline gate band: show the pending write in Memory.
+    InspectGate,
 }
 
 #[derive(Debug, Default)]
@@ -101,15 +107,38 @@ pub fn draw_agents_page(
 ) -> Vec<ChatAction> {
     let chat = page.chat;
     let mut actions = Vec::new();
-    if chat.rejected_draft.is_some() {
-        if let Some(text) = slot.lock().ok().and_then(|mut g| g.rejected_draft.take()) {
-            if draft.trim().is_empty() {
+    if chat.rejected_draft.is_some() || chat.steer_notice.is_some() {
+        let (rejected, steer_notice) = slot
+            .lock()
+            .map(|mut g| (g.rejected_draft.take(), g.steer_notice.take()))
+            .unwrap_or_default();
+        if let Some(text) = rejected {
+            if !view.queue.on_rejected(&text) && draft.trim().is_empty() {
                 *draft = text;
             }
+        }
+        if steer_notice.is_some() {
+            view.notice = steer_notice;
         }
     }
     let busy = page_busy(chat, page.run);
     let ready = chat.reachable && chat.has_chat_project();
+    let turn_id = page.run.and_then(|r| r.turn_id.as_deref());
+    let last_kind = chat
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .and_then(|m| m.kind.as_deref());
+    if let Some(text) = view.queue.tick(queue::QueueTick {
+        busy,
+        ready,
+        run_state: page.run.map(|r| r.state),
+        last_kind,
+    }) {
+        view.stream.request_jump();
+        client::send_message(Arc::clone(slot), text);
+    }
     let page_w = ui.available_width();
     let page_h = ui.available_height();
     let tier = layout::tier(page_w);
@@ -228,15 +257,45 @@ pub fn draw_agents_page(
         });
     };
 
+    let mut gate_action = None;
     if gate_h > 0.0 {
+        centered(ui, &mut |ui| gate_action = gate_card::show(ui, t, page.run));
+    }
+    match gate_action {
+        Some(gate_card::GateAction::Approve) => actions.push(ChatAction::ApproveGate),
+        Some(gate_card::GateAction::Reject) => {
+            view.queue.note_stop();
+            actions.push(ChatAction::RejectGate);
+        }
+        Some(gate_card::GateAction::Inspect) => actions.push(ChatAction::InspectGate),
+        None => {}
+    }
+    let mut queue_cmd = None;
+    if queue_h > 0.0 {
         centered(ui, &mut |ui| {
-            if let Some(action) = gate_card::show(ui, t, page.run) {
-                match action {}
-            }
+            queue_cmd = view.queue.show_strip(ui, t, busy, tier);
         });
     }
-    if queue_h > 0.0 {
-        centered(ui, &mut |ui| view.queue.show_strip(ui, t));
+    match queue_cmd {
+        Some(queue::QueueCommand::Send(text)) if ready && !busy => {
+            view.stream.request_jump();
+            client::send_message(Arc::clone(slot), text);
+        }
+        Some(queue::QueueCommand::Send(text)) => {
+            view.queue.push(&text);
+        }
+        Some(queue::QueueCommand::Steer(text)) => match turn_id {
+            Some(tid) => client::steer(Arc::clone(slot), text, tid.to_string()),
+            None => {
+                view.queue.push(&text);
+                view.notice = Some("This host reports no running turn id to steer.".into());
+            }
+        },
+        Some(queue::QueueCommand::Edit(text)) => {
+            apply_ask_agent(draft, &text);
+            request_focus = true;
+        }
+        None => {}
     }
 
     let cm = composer::ComposerModel {
@@ -266,6 +325,7 @@ pub fn draw_agents_page(
     });
 
     if out.stop {
+        view.queue.note_stop();
         actions.push(ChatAction::Stop);
     }
     if let Some(mode) = out.set_mode {
@@ -275,7 +335,7 @@ pub fn draw_agents_page(
         actions.push(ChatAction::OpenRunSettings);
     }
     if let Some(intent) = out.intent {
-        submit(intent, busy, ready, draft, view, slot);
+        submit(intent, busy, ready, turn_id, draft, view, slot);
     }
     if let Some(note) = view.notice.as_deref() {
         ui.horizontal(|ui| {
@@ -291,6 +351,7 @@ fn submit(
     intent: ComposerIntent,
     busy: bool,
     ready: bool,
+    turn_id: Option<&str>,
     draft: &mut String,
     view: &mut ChatViewState,
     slot: &Arc<Mutex<ChatState>>,
@@ -308,10 +369,18 @@ fn submit(
                 client::send_message(Arc::clone(slot), text);
             }
         }
-        busy_intent => match view.queue.offer(busy_intent, &text) {
-            queue::QueueOutcome::Accepted => {
+        busy_intent => match view.queue.offer(busy_intent, &text, turn_id) {
+            queue::QueueOutcome::Queued => {
                 draft.clear();
                 view.notice = None;
+            }
+            queue::QueueOutcome::Steer(text) => {
+                draft.clear();
+                view.notice = None;
+                view.stream.request_jump();
+                if let Some(tid) = turn_id {
+                    client::steer(Arc::clone(slot), text, tid.to_string());
+                }
             }
             queue::QueueOutcome::Declined { reason } => view.notice = Some(reason.into()),
         },
@@ -385,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn busy_intent_keeps_the_draft_and_explains_why() {
+    fn enter_while_busy_queues_and_clears_the_draft() {
         let slot = Arc::new(Mutex::new(ChatState::default()));
         let mut view = ChatViewState::default();
         let mut draft = "follow up".to_string();
@@ -393,23 +462,78 @@ mod tests {
             ComposerIntent::Queue,
             true,
             true,
+            Some("t-1"),
             &mut draft,
             &mut view,
             &slot,
         );
-        assert_eq!(draft, "follow up");
-        assert!(view.notice.is_some());
+        assert!(draft.is_empty());
+        assert_eq!(view.queue.len(), 1);
         let mut empty = String::new();
-        view.notice = None;
         submit(
             ComposerIntent::Send,
             false,
             true,
+            None,
             &mut empty,
             &mut view,
             &slot,
         );
         assert!(view.notice.is_none(), "empty drafts are a no-op");
+    }
+
+    #[test]
+    fn steer_without_a_turn_id_keeps_the_draft_and_explains_why() {
+        let slot = Arc::new(Mutex::new(ChatState::default()));
+        let mut view = ChatViewState::default();
+        let mut draft = "look at rsp".to_string();
+        submit(
+            ComposerIntent::Steer,
+            true,
+            true,
+            None,
+            &mut draft,
+            &mut view,
+            &slot,
+        );
+        assert_eq!(draft, "look at rsp");
+        assert!(view.notice.is_some());
+        assert!(view.queue.is_empty());
+    }
+
+    #[test]
+    fn refused_queued_send_stays_queued_instead_of_refilling_the_composer() {
+        let mut view = ChatViewState::default();
+        view.queue.push("queued one");
+        view.queue.tick(queue::QueueTick {
+            busy: true,
+            ready: true,
+            ..Default::default()
+        });
+        let sent = view.queue.tick(queue::QueueTick {
+            busy: false,
+            ready: true,
+            ..Default::default()
+        });
+        assert_eq!(sent.as_deref(), Some("queued one"));
+        let chat = ChatState {
+            rejected_draft: Some("queued one".into()),
+            ..ready_chat(false)
+        };
+        let ctx = egui::Context::default();
+        let mut draft = String::new();
+        page_frame(
+            &ctx,
+            Vec2::new(1152.0, 760.0),
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![],
+        );
+        assert!(draft.is_empty());
+        assert_eq!(view.queue.len(), 1);
     }
 
     #[allow(clippy::too_many_arguments)]
