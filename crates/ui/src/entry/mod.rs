@@ -217,12 +217,10 @@ pub fn show(
         .expand2(Vec2::new(14.0, 10.0))
         .intersect(ui.max_rect());
     if island_rect.width() > 24.0 && island_rect.height() > 24.0 {
-        ui.painter().rect(
+        ui.painter().rect_filled(
             island_rect,
             CornerRadius::same(crate::shell::ISLAND_RADIUS),
             t.bg_island,
-            egui::Stroke::new(1.0_f32, t.island_rim),
-            egui::StrokeKind::Inside,
         );
     }
     if let Some(footer) = l.footer {

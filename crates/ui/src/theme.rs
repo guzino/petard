@@ -30,7 +30,6 @@ pub const MIN_DRAG_GAP: f32 = 48.0;
 pub struct Tokens {
     pub bg_deep: Color32,
     pub bg_island: Color32,
-    pub island_rim: Color32,
     pub window_rim: Color32,
     #[allow(dead_code)]
     pub bg_chrome: Color32,
@@ -55,15 +54,14 @@ pub struct Tokens {
 
 impl Default for Tokens {
     fn default() -> Self {
-        let bg_deep = Color32::from_rgb(0x0B, 0x08, 0x0C);
+        let bg_deep = Color32::from_rgb(0x09, 0x09, 0x0C);
         let bg_panel = Color32::from_rgb(0x12, 0x15, 0x1C);
         let border = Color32::from_rgb(0x2A, 0x31, 0x40);
         let purple_deep = Color32::from_rgb(0x5B, 0x3F, 0xD9);
         Self {
             bg_deep,
             bg_island: bg_deep,
-            island_rim: Color32::from_rgba_unmultiplied(255, 255, 255, 9),
-            window_rim: Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+            window_rim: Color32::from_rgba_unmultiplied(255, 255, 255, 10),
             bg_chrome: Color32::from_rgb(0x0E, 0x11, 0x17),
             bg_panel,
             bg_elevated: Color32::from_rgb(0x1A, 0x1E, 0x28),

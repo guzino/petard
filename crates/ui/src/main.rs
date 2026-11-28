@@ -1871,14 +1871,15 @@ impl PetardApp {
         let _nav_resp = egui::SidePanel::left("nav")
             .exact_width(nav_width)
             .resizable(false)
+            .show_separator_line(false)
             .frame(
                 Frame::NONE
                     .fill(Color32::TRANSPARENT)
                     .inner_margin(egui::Margin {
                         left: 10,
-                        right: 10,
-                        top: 4,
-                        bottom: 4,
+                        right: 4,
+                        top: 6,
+                        bottom: 6,
                     }),
             )
             .show(ctx, |ui| {
@@ -1977,10 +1978,10 @@ impl PetardApp {
                 Frame::NONE
                     .fill(Color32::TRANSPARENT)
                     .inner_margin(egui::Margin {
-                        left: 0,
+                        left: shell::SHELL_GUTTER_X as i8,
                         right: right_margin,
-                        top: 0,
-                        bottom: 0,
+                        top: shell::SHELL_OUTER_Y as i8,
+                        bottom: shell::SHELL_OUTER_Y as i8,
                     }),
             )
             .show(ctx, |ui| {
@@ -2399,6 +2400,7 @@ impl eframe::App for PetardApp {
         let mut bar_rect = egui::Rect::NOTHING;
         egui::TopBottomPanel::top("top_bar")
             .exact_height(theme::TITLEBAR_H)
+            .show_separator_line(false)
             .frame(Frame::NONE.fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 bar_rect = ui.max_rect();
@@ -3570,6 +3572,7 @@ mod tests {
                 egui::SidePanel::left("nav_test")
                     .exact_width(w)
                     .resizable(false)
+                    .show_separator_line(false)
                     .frame(
                         Frame::NONE
                             .fill(Color32::TRANSPARENT)

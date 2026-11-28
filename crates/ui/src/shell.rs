@@ -29,7 +29,9 @@ pub const SHELL_OUTER_RIGHT_COMPACT: f32 = 6.0;
 /// Viewport width threshold below which `SHELL_OUTER_RIGHT_COMPACT` applies.
 pub const SHELL_COMPACT_BREAKPOINT: f32 = 900.0;
 /// Crisp corner radius shared by recessed content islands.
-pub const ISLAND_RADIUS: u8 = 6;
+pub const ISLAND_RADIUS: u8 = 8;
+/// Outer top/bottom gutter around workspace and review islands so the silk shell frames them.
+pub const SHELL_OUTER_Y: f32 = 6.0;
 /// Standard height for a split top sub-header island.
 #[allow(dead_code)]
 pub const SUBHEADER_ISLAND_H: f32 = 38.0;
@@ -39,8 +41,9 @@ pub const BACKDROP_COLS: usize = 32;
 /// Subdivided grid rows for the cached obsidian-silk backdrop mesh.
 pub const BACKDROP_ROWS: usize = 20;
 
-/// Base obsidian shell RGB (`#0C0C0E`).
-const BASE_RGB: [f32; 3] = [12.0, 12.0, 14.0];
+/// Base obsidian-silk shell RGB (`#131419`), lifted above `#09090C` matte islands so recessed
+/// surfaces separate purely through negative space and tonal contrast (zero border lines).
+const BASE_RGB: [f32; 3] = [19.0, 20.0, 25.0];
 
 /// Standard 4x4 Bayer threshold matrix (values 0..15) for deterministic anti-banding dithering.
 const BAYER_4X4: [[f32; 4]; 4] = [
@@ -90,9 +93,9 @@ pub fn sample_backdrop_rgb(u: f32, v: f32) -> [f32; 3] {
     let w3 = (-0.5 * (rx3 * rx3 + ry3 * ry3)).exp();
 
     [
-        (BASE_RGB[0] + 13.0 * w1 + 7.0 * w2 + 10.0 * w3).clamp(0.0, 255.0),
-        (BASE_RGB[1] + 12.0 * w1 + 6.5 * w2 + 9.0 * w3).clamp(0.0, 255.0),
-        (BASE_RGB[2] + 13.0 * w1 + 7.5 * w2 + 10.0 * w3).clamp(0.0, 255.0),
+        (BASE_RGB[0] + 16.0 * w1 + 10.0 * w2 + 7.0 * w3).clamp(0.0, 255.0),
+        (BASE_RGB[1] + 16.0 * w1 + 10.0 * w2 + 7.0 * w3).clamp(0.0, 255.0),
+        (BASE_RGB[2] + 19.0 * w1 + 12.0 * w2 + 9.0 * w3).clamp(0.0, 255.0),
     ]
 }
 
@@ -224,12 +227,13 @@ pub fn paint_window_rim(ctx: &egui::Context, t: &Tokens) {
         );
 }
 
-/// Standard matte-obsidian recessed island frame (`#0B080C` fill, 6 pt corners, 1 pt whisper rim).
+/// Standard matte-obsidian recessed island frame (`#09090C` fill, 8 pt corners, zero stroke).
+/// Separation comes purely from tonal contrast and negative space against the silk shell.
 pub fn island_frame(t: &Tokens, inner_margin: Margin) -> Frame {
     Frame::NONE
         .fill(t.bg_island)
         .corner_radius(CornerRadius::same(ISLAND_RADIUS))
-        .stroke(Stroke::new(1.0_f32, t.island_rim))
+        .stroke(Stroke::NONE)
         .inner_margin(inner_margin)
 }
 
@@ -285,34 +289,39 @@ mod tests {
 
     #[test]
     fn backdrop_evaluator_matches_reference_lobes_and_base() {
-        // Primary top-center-right silk peak near (0.62, 0.05) -> ~#19181B (25, 24, 27).
+        // Primary top-center-right silk peak near (0.62, 0.05) -> ~#23242C (35, 36, 44).
         let peak = sample_backdrop_rgb(0.62, 0.05);
         assert!(
-            (peak[0] - 25.0).abs() <= 2.5
-                && (peak[1] - 24.0).abs() <= 2.5
-                && (peak[2] - 27.0).abs() <= 2.5,
+            (peak[0] - 35.0).abs() <= 3.0
+                && (peak[1] - 36.0).abs() <= 3.0
+                && (peak[2] - 44.0).abs() <= 3.0,
             "unexpected top silk peak: {peak:?}"
         );
-        // Secondary bottom-right counter-sheen near (0.99, 0.99) -> ~#161518 (22, 21, 24).
+        // Secondary bottom-right counter-sheen near (0.99, 0.99) -> ~#1A1B22 (26, 27, 34).
         let br = sample_backdrop_rgb(0.99, 0.99);
         assert!(
-            (br[0] - 22.0).abs() <= 2.0
-                && (br[1] - 21.0).abs() <= 2.0
-                && (br[2] - 24.0).abs() <= 2.0,
+            (br[0] - 26.0).abs() <= 2.5
+                && (br[1] - 27.0).abs() <= 2.5
+                && (br[2] - 34.0).abs() <= 2.5,
             "unexpected bottom-right sheen: {br:?}"
         );
-        // Upper-left rail lift near (0.14, 0.04) -> warmer than deep base.
+        // Upper-left rail lift near (0.14, 0.04) -> ~#1D1E25 (29, 30, 37), well above base.
         let ul = sample_backdrop_rgb(0.14, 0.04);
-        assert!(ul[0] > BASE_RGB[0] + 5.0 && ul[2] > BASE_RGB[2] + 5.0);
-        // Bottom-center deep obsidian base -> near #0C0C0E (12, 12, 14).
+        assert!(ul[0] > BASE_RGB[0] + 8.0 && ul[2] > BASE_RGB[2] + 9.0);
+        // Bottom-center obsidian-silk base -> near #131419 (19, 20, 25), clearly brighter than
+        // the #09090C recessed matte islands so islands pop with zero border strokes.
         let base = sample_backdrop_rgb(0.50, 0.98);
         assert!(
             (base[0] - BASE_RGB[0]).abs() <= 1.5
                 && (base[1] - BASE_RGB[1]).abs() <= 1.5
                 && (base[2] - BASE_RGB[2]).abs() <= 1.5,
-            "unexpected deep base: {base:?}"
+            "unexpected shell base: {base:?}"
         );
-        // Subtle cool plum-obsidian spectral signature: B > R across sampled points.
+        assert!(
+            base[0] >= 18.0 && base[2] >= 24.0,
+            "shell base must stay visibly above #09090C islands: {base:?}"
+        );
+        // Subtle cool obsidian-slate spectral signature: B > R across sampled points.
         for (u, v) in [(0.62, 0.05), (0.14, 0.04), (0.99, 0.99), (0.50, 0.98)] {
             let rgb = sample_backdrop_rgb(u, v);
             assert!(rgb[2] > rgb[0], "expected B > R at ({u}, {v}), got {rgb:?}");
@@ -385,14 +394,17 @@ mod tests {
                 });
         });
 
-        // Each island frame adds its inner margin plus 1 pt stroke around the inner rect.
-        let header_outer_bottom = header_rect.bottom() + 6.0 + 1.0;
-        let body_outer_top = body_rect.top() - 12.0 - 1.0;
+        // Island frames use Stroke::NONE, so outer bounds equal inner rect + margin only.
+        let header_outer_bottom = header_rect.bottom() + 6.0;
+        let body_outer_top = body_rect.top() - 12.0;
         let gutter = body_outer_top - header_outer_bottom;
         assert!(
             (gutter - SHELL_GUTTER_Y).abs() <= 0.5,
             "expected {SHELL_GUTTER_Y} pt gutter, got {gutter} (header_outer_bottom={header_outer_bottom}, body_outer_top={body_outer_top})"
         );
+        let frame = island_frame(&t, Margin::same(12));
+        assert_eq!(frame.stroke, Stroke::NONE);
+        assert_eq!(frame.corner_radius, CornerRadius::same(ISLAND_RADIUS));
     }
 
     #[test]
@@ -410,8 +422,9 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         let t = Tokens::default();
-        assert_eq!(t.bg_deep, Color32::from_rgb(0x0B, 0x08, 0x0C));
+        assert_eq!(t.bg_deep, Color32::from_rgb(0x09, 0x09, 0x0C));
         assert_eq!(t.bg_island, t.bg_deep);
+        assert_eq!(island_frame(&t, Margin::same(8)).stroke, Stroke::NONE);
 
         // 1. Entry screen over unified backdrop + frameless rim (not maximized).
         let ctx = egui::Context::default();
@@ -465,6 +478,7 @@ mod tests {
                 egui::SidePanel::left("nav_shell_test")
                     .exact_width(180.0)
                     .resizable(false)
+                    .show_separator_line(false)
                     .frame(Frame::NONE.fill(Color32::TRANSPARENT))
                     .show(ctx, |ui| {
                         ui.label("nav");
