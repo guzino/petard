@@ -4,14 +4,31 @@
 //! Center read-only detail/preview views (Guidelines, Rules, Commands/Skills, Detected files)
 //! and the Right Provenance / Inspector Island (also rendered inline in Medium/Compact tiers).
 
+use crate::facts::editor::{
+    draw_compiled_preview_panel, draw_conflict_banner, draw_delete_confirm_strip, draw_item_editor,
+    draw_new_fact_strip, ConflictState, DeleteConfirmState, FactDraft,
+};
 use crate::facts::model::{
-    DetectedFileDto, FactItemDto, FactKind, FactsIndexDto, McpServerEntryDto, ToolEntryDto,
-    ToolHealth,
+    CompiledFactsDto, DetectedFileDto, FactItemDto, FactKind, FactsIndexDto, McpServerEntryDto,
+    ToolEntryDto, ToolHealth,
 };
 use crate::facts::tools::{badge_pill, draw_mcp_server_detail, draw_tool_detail, safety_colors};
 use crate::facts::{FactsAction, FactsSelection, FactsViewState};
 use crate::theme::Tokens;
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke, Ui, Vec2};
+
+/// Live status snapshot passed into `draw_center_detail` for editor, conflict, and compiled views.
+#[derive(Debug, Clone, Default)]
+pub struct CenterDetailCtx {
+    pub item_body_loading: bool,
+    pub item_saving: bool,
+    pub creating_item: bool,
+    pub deleting_item: bool,
+    pub conflict: Option<ConflictState>,
+    pub compiled: Option<CompiledFactsDto>,
+    pub compiled_loading: bool,
+    pub compiled_error: Option<String>,
+}
 
 /// Renders the Center Detail/Preview Island for the active selection.
 #[allow(clippy::too_many_arguments)]
@@ -22,7 +39,7 @@ pub fn draw_center_detail(
     show_back_button: bool,
     show_inspector_toggle: bool,
     inline_inspector: bool,
-    item_body_loading: bool,
+    ctx: &CenterDetailCtx,
     actions: &mut Vec<FactsAction>,
 ) {
     if show_back_button || show_inspector_toggle {
@@ -72,10 +89,59 @@ pub fn draw_center_detail(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
+
+            if state.compiled_preview_open {
+                draw_compiled_preview_panel(
+                    ui,
+                    t,
+                    &mut state.compiled_paths_input,
+                    ctx.compiled.as_ref(),
+                    ctx.compiled_loading,
+                    ctx.compiled_error.as_deref(),
+                    actions,
+                );
+                return;
+            }
+
+            if let Some(new_draft) = &mut state.new_draft {
+                draw_new_fact_strip(ui, t, new_draft, ctx.creating_item, actions);
+                ui.add_space(8.0);
+            }
+
             match sel {
                 Some(FactsSelection::Item(id)) => {
                     if let Some(item) = index.items.iter().find(|i| i.id == id) {
-                        draw_item_detail(ui, t, &index, item, item_body_loading, actions);
+                        if let Some(conflict) =
+                            ctx.conflict.as_ref().filter(|c| c.item_id == item.id)
+                        {
+                            draw_conflict_banner(ui, t, conflict, actions);
+                            ui.add_space(6.0);
+                        }
+                        if let Some(confirm) = state
+                            .delete_confirm
+                            .as_ref()
+                            .filter(|c| c.item_id == item.id)
+                            .cloned()
+                        {
+                            draw_delete_confirm_strip(ui, t, &confirm, ctx.deleting_item, actions);
+                            ui.add_space(6.0);
+                        }
+                        let editing = state.editing_item_id.as_deref() == Some(item.id.as_str());
+                        if editing {
+                            state
+                                .drafts
+                                .entry(item.id.clone())
+                                .or_insert_with(|| FactDraft::from_item(item));
+                        }
+                        draw_item_header(ui, t, &index, item, editing, state, actions);
+                        if editing {
+                            if let Some(draft) = state.drafts.get_mut(&item.id) {
+                                ui.add_space(4.0);
+                                draw_item_editor(ui, t, item, draft, ctx.item_saving, actions);
+                            }
+                        } else {
+                            draw_item_readonly_body(ui, t, item, ctx.item_body_loading);
+                        }
                         if inline_inspector {
                             ui.add_space(10.0);
                             draw_inline_inspector_card(ui, t, |ui| {
@@ -170,12 +236,13 @@ pub fn draw_right_inspector(
         });
 }
 
-fn draw_item_detail(
+fn draw_item_header(
     ui: &mut Ui,
     t: &Tokens,
     index: &FactsIndexDto,
     item: &FactItemDto,
-    body_loading: bool,
+    editing: bool,
+    state: &mut FactsViewState,
     actions: &mut Vec<FactsAction>,
 ) {
     // Top title + badges + quick actions row.
@@ -223,6 +290,57 @@ fn draw_item_detail(
             });
         }
 
+        if !item.read_only {
+            let edit_label = if editing { "Preview" } else { "Edit" };
+            let edit_fill = if editing {
+                t.purple.gamma_multiply(0.24)
+            } else {
+                t.bg_elevated
+            };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(edit_label).size(11.0).color(if editing {
+                        t.ink
+                    } else {
+                        t.muted
+                    }))
+                    .fill(edit_fill)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(Vec2::new(0.0, 22.0)),
+                )
+                .clicked()
+            {
+                if editing {
+                    state.editing_item_id = None;
+                } else {
+                    state.editing_item_id = Some(item.id.clone());
+                    state
+                        .drafts
+                        .entry(item.id.clone())
+                        .or_insert_with(|| FactDraft::from_item(item));
+                }
+            }
+
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Delete").size(11.0).color(t.danger))
+                        .fill(t.bg_elevated)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(Vec2::new(0.0, 22.0)),
+                )
+                .clicked()
+            {
+                state.delete_confirm = Some(DeleteConfirmState {
+                    item_id: item.id.clone(),
+                    rel_path: item.rel_path.clone(),
+                    etag: item.etag.clone(),
+                    link_mode: item.link_mode,
+                });
+            }
+        }
+
         if matches!(item.kind, FactKind::Command | FactKind::Skill)
             && ui
                 .add(
@@ -252,7 +370,9 @@ fn draw_item_detail(
             .size(11.0)
             .color(t.muted),
     );
+}
 
+fn draw_item_readonly_body(ui: &mut Ui, t: &Tokens, item: &FactItemDto, body_loading: bool) {
     // Structured metadata inset for Rules (tonal #0E1117, zero border).
     if let Some(rm) = &item.rule_meta {
         ui.add_space(4.0);

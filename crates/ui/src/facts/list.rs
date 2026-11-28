@@ -236,7 +236,8 @@ pub fn draw_index_list(ui: &mut Ui, t: &Tokens, state: &mut FactsViewState) -> b
                             &state.selected,
                             Some(FactsSelection::Item(id)) if id == &item.id
                         );
-                        if draw_item_row(ui, t, &index, item, selected) {
+                        let is_dirty = state.drafts.get(&item.id).is_some_and(|d| d.is_dirty());
+                        if draw_item_row(ui, t, &index, item, selected, is_dirty) {
                             state.selected = Some(FactsSelection::Item(item.id.clone()));
                             picked = true;
                         }
@@ -311,6 +312,7 @@ fn draw_item_row(
     index: &FactsIndexDto,
     item: &FactItemDto,
     selected: bool,
+    is_dirty: bool,
 ) -> bool {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
@@ -321,7 +323,7 @@ fn draw_item_row(
         let demoted = index.is_demoted(&item.id);
         let dot_color = if !item.warnings.is_empty() && item.read_only {
             t.danger
-        } else if demoted || item.source_diverged {
+        } else if is_dirty || demoted || item.source_diverged {
             t.amber
         } else if item.enabled {
             t.ok
@@ -334,18 +336,26 @@ fn draw_item_row(
             dot_color,
         );
 
-        let badge = if item.kind == FactKind::Skill {
+        let badge = if demoted {
+            "demoted"
+        } else if item.kind == FactKind::Skill {
             "Skill"
         } else if item.duplicate_of.is_some() {
             "dup"
         } else {
             item.origin.badge()
         };
-        let badge_w = paint_trailing_pill(p, t, rect, badge, item.kind == FactKind::Skill);
+        let badge_w =
+            paint_trailing_pill(p, t, rect, badge, item.kind == FactKind::Skill || demoted);
 
         let label_x = rect.left() + 23.0;
         let max_label_w = (rect.right() - badge_w - 12.0 - label_x).max(40.0);
-        let name = elide_end(&item.display_name(), max_label_w, 6.8);
+        let raw_name = if is_dirty {
+            format!("* {}", item.display_name())
+        } else {
+            item.display_name()
+        };
+        let name = elide_end(&raw_name, max_label_w, 6.8);
         let name_color = if item.enabled { t.ink } else { t.muted };
         p.text(
             Pos2::new(label_x, rect.center().y - 6.0),

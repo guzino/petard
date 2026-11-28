@@ -33,6 +33,7 @@ pub struct GuardFacts {
     pub live_target_labels: Vec<String>,
     pub queued_messages: usize,
     pub draft_chars: usize,
+    pub unsaved_facts_drafts: usize,
     pub proposed_revision: Option<u32>,
     pub stop_behavior: StopBehavior,
 }
@@ -47,6 +48,7 @@ impl GuardFacts {
         self.stoppable()
             || self.queued_messages > 0
             || self.draft_chars > 0
+            || self.unsaved_facts_drafts > 0
             || (kind == GuardKind::CloseProject && self.proposed_revision.is_some())
     }
 
@@ -223,6 +225,17 @@ pub fn lines(kind: GuardKind, f: &GuardFacts) -> Vec<String> {
     }
     if f.draft_chars > 0 {
         out.push("Your unsent message will be discarded.".into());
+    }
+    if f.unsaved_facts_drafts > 0 {
+        let noun = if f.unsaved_facts_drafts == 1 {
+            "unsaved Facts edit"
+        } else {
+            "unsaved Facts edits"
+        };
+        out.push(format!(
+            "{} {noun} will be discarded.",
+            f.unsaved_facts_drafts
+        ));
     }
     if let Some(rev) = f.proposed_revision {
         out.push(format!("Revision #{rev} is waiting for Approve or Reject."));
