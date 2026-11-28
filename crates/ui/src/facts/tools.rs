@@ -129,6 +129,10 @@ pub fn draw_tool_detail(
             badge_pill(ui, t.amber.gamma_multiply(0.18), t.amber, "Mutation Gate");
         }
 
+        if !tool.toggleable {
+            badge_pill(ui, t.bg_elevated, t.muted, "Locked");
+        }
+
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (btn_label, fill, fg) = if tool.attached {
                 ("Attached", t.ok.gamma_multiply(0.18), t.ok)
@@ -137,10 +141,12 @@ pub fn draw_tool_detail(
             };
             let tip = if let Some(reason) = tool.lock_reason.as_deref() {
                 reason.to_string()
+            } else if !tool.toggleable {
+                "Locked core tool (cannot be detached)".to_string()
             } else if tool.attached {
-                "Attached for this project (live toggle lands in Wave 2)".to_string()
+                "Click to detach this tool for the current project".to_string()
             } else {
-                "Available to attach (live toggle lands in Wave 2)".to_string()
+                "Click to attach this tool for the current project".to_string()
             };
             let btn = ui
                 .add_enabled(
@@ -154,10 +160,10 @@ pub fn draw_tool_detail(
                 .on_hover_text(&tip)
                 .on_disabled_hover_text(&tip);
             if btn.clicked() {
-                actions.push(FactsAction::ShowToast(
-                    format!("Tool attach toggle for {} lands in Wave 2", tool.name),
-                    false,
-                ));
+                actions.push(FactsAction::ToggleToolAttach {
+                    id: tool.id.clone(),
+                    attached: !tool.attached,
+                });
             }
         });
     });

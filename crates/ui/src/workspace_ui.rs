@@ -94,6 +94,11 @@ impl WorkspaceUi {
             self.chat_draft.trim().chars().count(),
         )
     }
+
+    /// Number of dirty unsaved drafts in the Facts inline editor, for the close guard.
+    pub fn unsaved_facts_drafts(&self) -> usize {
+        self.facts_view.dirty_draft_count()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

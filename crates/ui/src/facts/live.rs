@@ -7,8 +7,12 @@
 //! `Context::request_repaint()`. Never blocks the UI thread.
 
 use super::api::{self, FactsApi, FactsApiError, UreqFactsApi};
-use super::model::{FactItemDto, FactsIndexDto, FactsIndexReply, FactsWsEvent};
+use super::editor::ConflictState;
+use super::model::{
+    CompiledFactsDto, FactItemDto, FactsIndexDto, FactsIndexReply, FactsWsEvent, ToolEntryDto,
+};
 use eframe::egui;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -42,6 +46,19 @@ pub struct FactsLiveShared {
     pub inflight_items: HashSet<String>,
     pub failed_items: HashMap<String, String>,
     pub loaded_items: HashMap<String, FactItemDto>,
+    pub saving_items: HashSet<String>,
+    pub saved_items: HashMap<String, FactItemDto>,
+    pub conflicts: HashMap<String, ConflictState>,
+    pub creating_item: bool,
+    pub last_created_id: Option<String>,
+    pub deleting_item: bool,
+    pub last_deleted_id: Option<String>,
+    pub compiled: Option<CompiledFactsDto>,
+    pub inflight_compiled: bool,
+    pub compiled_error: Option<String>,
+    pub tools_override: Option<Vec<ToolEntryDto>>,
+    pub inflight_tools: bool,
+    pub tools_fetched: bool,
     pub pending_refresh: bool,
     pub latest_ws_epoch: u64,
     pub last_endpoint_gen: u64,
@@ -65,6 +82,10 @@ impl FactsLiveShared {
             self.index = None;
             self.loaded_items.clear();
             self.failed_items.clear();
+            self.conflicts.clear();
+            self.compiled = None;
+            self.tools_override = None;
+            self.tools_fetched = false;
             self.latest_ws_epoch = ev.scan_epoch;
             self.pending_refresh = true;
             return true;
@@ -110,11 +131,20 @@ impl FactsLiveShared {
                 }
             }
         }
+        if let Some(tools) = &self.tools_override {
+            if !tools.is_empty() {
+                idx.tools = tools.clone();
+            }
+        }
         Some(idx)
     }
 
     pub fn is_item_loading(&self, id: &str) -> bool {
         self.inflight_items.contains(id)
+    }
+
+    pub fn is_item_saving(&self, id: &str) -> bool {
+        self.saving_items.contains(id)
     }
 }
 
@@ -242,6 +272,8 @@ impl FactsLiveFeed {
                 s.index = None;
                 s.loaded_items.clear();
                 s.failed_items.clear();
+                s.tools_override = None;
+                s.tools_fetched = false;
                 s.pending_refresh = true;
             }
             if s.inflight_index {
@@ -404,6 +436,318 @@ impl FactsLiveFeed {
         );
     }
 
+    /// Non-blocking `GET /api/facts/compiled` (with optional `paths_csv`).
+    pub fn fetch_compiled(&self, paths_csv: &str) {
+        let should_run = self.with(|s| {
+            if s.inflight_compiled {
+                return false;
+            }
+            s.inflight_compiled = true;
+            s.compiled_error = None;
+            true
+        });
+        if !should_run {
+            return;
+        }
+        let paths = paths_csv.to_string();
+        let api = Arc::clone(&self.api);
+        let shared = Arc::clone(&self.shared);
+        let repaint = self.repaint.clone();
+        self.spawn(
+            "compiled",
+            Box::new(move || {
+                let res = api::fetch_compiled(api.as_ref(), &paths);
+                if let Ok(mut s) = shared.lock() {
+                    s.inflight_compiled = false;
+                    match res {
+                        Ok(c) => {
+                            s.compiled = Some(c);
+                            s.compiled_error = None;
+                        }
+                        Err(e) => {
+                            s.compiled_error = Some(e.message());
+                        }
+                    }
+                }
+                Self::wake(&repaint);
+            }),
+        );
+    }
+
+    /// Non-blocking `GET /api/facts/tools` (gracefully ignored on 404/405 until H5 merges).
+    pub fn ensure_tools_loaded(&self) {
+        let should_run = self.with(|s| {
+            if s.inflight_tools || s.tools_fetched {
+                return false;
+            }
+            s.inflight_tools = true;
+            true
+        });
+        if !should_run {
+            return;
+        }
+        let api = Arc::clone(&self.api);
+        let shared = Arc::clone(&self.shared);
+        let repaint = self.repaint.clone();
+        self.spawn(
+            "tools",
+            Box::new(move || {
+                let res = api::fetch_tools(api.as_ref());
+                if let Ok(mut s) = shared.lock() {
+                    s.inflight_tools = false;
+                    s.tools_fetched = true;
+                    if let Ok(tools) = res {
+                        s.tools_override = Some(tools);
+                    }
+                }
+                Self::wake(&repaint);
+            }),
+        );
+    }
+
+    /// Non-blocking `PATCH /api/facts/tools/{percent_encoded_id}` with `{ "attached": bool }`
+    /// (graceful 404/405 toast until H5 merges).
+    pub fn toggle_tool_attach(&self, tool_id: &str, attached: bool) {
+        let id = tool_id.to_string();
+        let api = Arc::clone(&self.api);
+        let shared = Arc::clone(&self.shared);
+        let repaint = self.repaint.clone();
+        self.spawn(
+            "tool-toggle",
+            Box::new(move || {
+                let res = api::patch_tool_attach(api.as_ref(), &id, attached);
+                if let Ok(mut s) = shared.lock() {
+                    match res {
+                        Ok(Some(updated)) => {
+                            let display_name = if updated.name.is_empty() {
+                                id.clone()
+                            } else {
+                                updated.name.clone()
+                            };
+                            if let Some(list) = &mut s.tools_override {
+                                if let Some(slot) =
+                                    list.iter_mut().find(|t| t.id == updated.id || t.id == id)
+                                {
+                                    *slot = updated.clone();
+                                }
+                            }
+                            if let Some(idx) = &mut s.index {
+                                if let Some(slot) = idx
+                                    .tools
+                                    .iter_mut()
+                                    .find(|t| t.id == updated.id || t.id == id)
+                                {
+                                    *slot = updated;
+                                }
+                            }
+                            let verb = if attached { "Attached" } else { "Detached" };
+                            s.pending_toast = Some((format!("{verb} {display_name}"), false));
+                        }
+                        Ok(None) => {
+                            s.tools_fetched = false;
+                            let verb = if attached { "Attached" } else { "Detached" };
+                            s.pending_toast = Some((format!("{verb} {id}"), false));
+                        }
+                        Err(FactsApiError::Unsupported(_)) => {
+                            s.pending_toast = Some((
+                                "Tool attach toggle requires host Tools API (H5)".into(),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            s.pending_toast = Some((e.message(), true));
+                        }
+                    }
+                }
+                Self::wake(&repaint);
+            }),
+        );
+    }
+
+    /// Non-blocking content/frontmatter `PUT /api/facts/items/{id}` with `expected_etag`.
+    /// On 409 `etag_mismatch`, records a `ConflictState` for the inline conflict banner.
+    pub fn save_item_content(&self, id: &str, payload: Value) {
+        let should_run = self.with(|s| {
+            if s.saving_items.contains(id) {
+                return false;
+            }
+            s.saving_items.insert(id.to_string());
+            true
+        });
+        if !should_run {
+            return;
+        }
+        let item_id = id.to_string();
+        let api = Arc::clone(&self.api);
+        let shared = Arc::clone(&self.shared);
+        let repaint = self.repaint.clone();
+        self.spawn(
+            "save",
+            Box::new(move || {
+                let res = api::put_item_content(api.as_ref(), &item_id, &payload);
+                if let Ok(mut s) = shared.lock() {
+                    s.saving_items.remove(&item_id);
+                    match res {
+                        Ok(Some(updated)) => {
+                            s.conflicts.remove(&item_id);
+                            if let Some(idx) = &mut s.index {
+                                if let Some(slot) =
+                                    idx.items.iter_mut().find(|i| i.id == updated.id)
+                                {
+                                    *slot = updated.clone();
+                                }
+                            }
+                            s.loaded_items.insert(updated.id.clone(), updated.clone());
+                            s.saved_items.insert(item_id, updated);
+                            s.pending_toast = Some(("Saved Facts item".into(), false));
+                        }
+                        Ok(None) => {
+                            s.conflicts.remove(&item_id);
+                            s.pending_refresh = true;
+                            s.pending_toast = Some(("Saved Facts item".into(), false));
+                        }
+                        Err(FactsApiError::EtagMismatch { message, current }) => {
+                            s.conflicts.insert(
+                                item_id.clone(),
+                                ConflictState {
+                                    item_id,
+                                    message,
+                                    current: current.map(|b| *b),
+                                },
+                            );
+                        }
+                        Err(FactsApiError::Unsupported(_)) => {
+                            s.pending_toast = Some((
+                                "Content editing requires host atomic-edit API (H4)".into(),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            s.pending_toast = Some((format!("Save failed: {}", e.message()), true));
+                        }
+                    }
+                }
+                Self::wake(&repaint);
+            }),
+        );
+    }
+
+    /// Non-blocking `POST /api/facts/items` for `+ New` creation flow.
+    pub fn create_item(&self, payload: Value) {
+        let should_run = self.with(|s| {
+            if s.creating_item {
+                return false;
+            }
+            s.creating_item = true;
+            true
+        });
+        if !should_run {
+            return;
+        }
+        let api = Arc::clone(&self.api);
+        let shared = Arc::clone(&self.shared);
+        let repaint = self.repaint.clone();
+        self.spawn(
+            "create",
+            Box::new(move || {
+                let res = api::post_create_item(api.as_ref(), &payload);
+                if let Ok(mut s) = shared.lock() {
+                    s.creating_item = false;
+                    match res {
+                        Ok(Some(item)) => {
+                            let new_id = item.id.clone();
+                            if let Some(idx) = &mut s.index {
+                                idx.items.push(item.clone());
+                            }
+                            s.loaded_items.insert(new_id.clone(), item);
+                            s.last_created_id = Some(new_id);
+                            s.pending_refresh = true;
+                            s.pending_toast = Some(("Created Facts item".into(), false));
+                        }
+                        Ok(None) => {
+                            s.last_created_id = Some(String::new());
+                            s.pending_refresh = true;
+                            s.pending_toast = Some(("Created Facts item".into(), false));
+                        }
+                        Err(FactsApiError::Unsupported(_)) => {
+                            s.pending_toast = Some((
+                                "Creating Facts items requires host write API (H4)".into(),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            s.pending_toast =
+                                Some((format!("Create failed: {}", e.message()), true));
+                        }
+                    }
+                }
+                Self::wake(&repaint);
+            }),
+        );
+    }
+
+    /// Non-blocking `DELETE /api/facts/items/{id}?mode=unlink|delete_file[&expected_etag=...]`.
+    pub fn delete_item(&self, id: &str, mode: &str, expected_etag: Option<&str>) {
+        let should_run = self.with(|s| {
+            if s.deleting_item {
+                return false;
+            }
+            s.deleting_item = true;
+            true
+        });
+        if !should_run {
+            return;
+        }
+        let item_id = id.to_string();
+        let mode_s = mode.to_string();
+        let etag_s = expected_etag.map(String::from);
+        let api = Arc::clone(&self.api);
+        let shared = Arc::clone(&self.shared);
+        let repaint = self.repaint.clone();
+        self.spawn(
+            "delete",
+            Box::new(move || {
+                let res = api::delete_item(api.as_ref(), &item_id, &mode_s, etag_s.as_deref());
+                if let Ok(mut s) = shared.lock() {
+                    s.deleting_item = false;
+                    match res {
+                        Ok(reply) => {
+                            let removed = if reply.removed_id.is_empty() {
+                                item_id.clone()
+                            } else {
+                                reply.removed_id
+                            };
+                            if let Some(idx) = &mut s.index {
+                                idx.items.retain(|i| i.id != removed);
+                            }
+                            s.loaded_items.remove(&removed);
+                            s.conflicts.remove(&removed);
+                            s.last_deleted_id = Some(removed);
+                            s.pending_refresh = true;
+                            let verb = if mode_s == "unlink" {
+                                "Unlinked item"
+                            } else {
+                                "Moved item to .petard/trash/"
+                            };
+                            s.pending_toast = Some((verb.into(), false));
+                        }
+                        Err(FactsApiError::Unsupported(_)) => {
+                            s.pending_toast = Some((
+                                "Deleting Facts items requires host write API (H4)".into(),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            s.pending_toast =
+                                Some((format!("Delete failed: {}", e.message()), true));
+                        }
+                    }
+                }
+                Self::wake(&repaint);
+            }),
+        );
+    }
+
     /// Wires untrusted-repo Trust CTA to `POST /api/facts/import` (`{ mode: "trust_repo", trusted: true }`).
     pub fn trust_repo(&self) {
         let api = Arc::clone(&self.api);
@@ -516,7 +860,7 @@ impl FactsLiveFeed {
     }
 
     /// Wires override-only Enable/Disable toggle to `PUT /api/facts/items/{id}` (`{ "enabled": bool }`,
-    /// no `expected_etag` per Section 6; handles 404/405 cleanly before H2).
+    /// no `expected_etag` per Section 6).
     pub fn toggle_item_enabled(&self, id: &str, enabled: bool) {
         let item_id = id.to_string();
         let api = Arc::clone(&self.api);

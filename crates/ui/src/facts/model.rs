@@ -574,7 +574,81 @@ pub struct BudgetReportDto {
     #[serde(default = "default_cap_chars")]
     pub cap_chars: usize,
     #[serde(default)]
+    pub item_cap_chars: usize,
+    #[serde(default)]
+    pub included_ids: Vec<String>,
+    #[serde(default)]
     pub demoted_ids: Vec<String>,
+}
+
+/// Attached-for-path match entry in `GET /api/facts/compiled`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledAttachedDto {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub rel_path: String,
+    #[serde(default)]
+    pub matched_path: String,
+    #[serde(default)]
+    pub attached: bool,
+}
+
+/// Reply of `GET /api/facts/compiled?paths=a,b` (matches H2 `compiled_reply`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledFactsDto {
+    #[serde(default)]
+    pub scan_epoch: u64,
+    #[serde(default)]
+    pub index_hash: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub system_section: String,
+    #[serde(default)]
+    pub chars: usize,
+    #[serde(default)]
+    pub token_estimate: usize,
+    #[serde(default = "default_cap_chars")]
+    pub budget_chars: usize,
+    #[serde(default)]
+    pub item_cap_chars: usize,
+    #[serde(default)]
+    pub always_chars: usize,
+    #[serde(default)]
+    pub included_ids: Vec<String>,
+    #[serde(default)]
+    pub demoted_ids: Vec<String>,
+    #[serde(default)]
+    pub on_request_ids: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub attached_for_paths: Vec<CompiledAttachedDto>,
+    #[serde(default)]
+    pub attachment_text: String,
+}
+
+/// Reply of `DELETE /api/facts/items/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct DeleteItemReply {
+    #[serde(default)]
+    pub removed_id: String,
+    #[serde(default)]
+    pub scan_epoch: u64,
+}
+
+/// Reply of `GET /api/facts/tools` (H5).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ToolsCatalogReply {
+    #[serde(default)]
+    pub tools: Vec<ToolEntryDto>,
+}
+
+/// Reply of `PATCH /api/facts/tools/{name}` (H5).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ToolToggleReply {
+    pub tool: ToolEntryDto,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

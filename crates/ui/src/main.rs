@@ -600,6 +600,7 @@ impl PetardApp {
         );
         if let Some(ws) = self.workspace.as_ref() {
             (facts.queued_messages, facts.draft_chars) = ws.unsent_work();
+            facts.unsaved_facts_drafts = ws.unsaved_facts_drafts();
         }
         facts.stop_behavior = self.settings.get().run.stop_behavior;
         facts
@@ -2286,12 +2287,7 @@ impl PetardApp {
                 facts::FactsAction::ShowToast(msg, _) => {
                     self.toast = Some((msg, Instant::now()));
                 }
-                facts::FactsAction::Rescan
-                | facts::FactsAction::TrustRepo
-                | facts::FactsAction::LinkDetected(_)
-                | facts::FactsAction::CopyDetected(_)
-                | facts::FactsAction::IgnoreDetected(_, _)
-                | facts::FactsAction::ToggleItemEnabled { .. } => {}
+                _ => {}
             }
         }
     }
@@ -2389,7 +2385,15 @@ impl eframe::App for PetardApp {
         }
         let app_blocked =
             self.settings_modal.open || self.state.modal_overlay() || self.flow.is_some();
+        let facts_active =
+            !app_blocked && self.workspace.as_ref().is_some_and(|w| w.nav == NavId::Facts);
         let shortcut_action = match shortcuts::handle_app_shortcuts(ctx, app_blocked) {
+            shortcuts::AppShortcut::NewProject if facts_active => {
+                if let Some(ws) = &mut self.workspace {
+                    ws.facts_view.open_new_item_strip();
+                }
+                None
+            }
             shortcuts::AppShortcut::NewProject => Some(menu::AppMenuAction::NewProject),
             shortcuts::AppShortcut::OpenProject => Some(menu::AppMenuAction::OpenProject),
             shortcuts::AppShortcut::CloseProject => Some(menu::AppMenuAction::CloseProject),

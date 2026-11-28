@@ -5,6 +5,7 @@
 //! and Tools (Attached vs Available), built on borderless recessed `#09090C` islands.
 
 pub mod api;
+pub mod editor;
 pub mod layout;
 pub mod list;
 pub mod live;
@@ -14,6 +15,7 @@ pub mod viewer;
 
 use crate::shell::{island_frame, themed_search_input, SHELL_GUTTER_X, SHELL_GUTTER_Y};
 use crate::theme::Tokens;
+use editor::{DeleteConfirmState, FactDraft, NewFactDraft};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Key, Layout, Margin, Rect, RichText, Sense, Stroke, Ui,
     UiBuilder, Vec2,
@@ -23,7 +25,8 @@ use live::{FactsLiveFeed, FactsLoadState};
 use model::{
     FactItemDto, FactOrigin, FactsGroup, FactsIndexDto, LinkMode, ToolEntryDto, ToolProvider,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use viewer::CenterDetailCtx;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FactsSelection {
@@ -129,7 +132,30 @@ pub enum FactsAction {
     LinkDetected(String),
     CopyDetected(String),
     IgnoreDetected(String, bool),
-    ToggleItemEnabled { id: String, enabled: bool },
+    ToggleItemEnabled {
+        id: String,
+        enabled: bool,
+    },
+    SaveDraft(String),
+    DiscardDraft(String),
+    ResolveConflictReload(String),
+    ResolveConflictOverwrite(String),
+    DismissConflict(String),
+    SubmitNewFact,
+    CancelNewFact,
+    ConfirmDeleteItem {
+        id: String,
+        mode: String,
+        expected_etag: Option<String>,
+    },
+    CancelDelete,
+    ToggleToolAttach {
+        id: String,
+        attached: bool,
+    },
+    OpenCompiledPreview,
+    RefreshCompiledPreview,
+    CloseCompiledPreview,
 }
 
 /// Geometry report emitted by `draw_facts_panel` for deterministic headless layout tests.
@@ -174,6 +200,30 @@ pub struct FactsViewState {
     pub raw_schema_open: bool,
     pub collapsed_groups: HashSet<FactsGroup>,
     pub collapsed_detected: bool,
+    pub editing_item_id: Option<String>,
+    pub drafts: HashMap<String, FactDraft>,
+    pub new_draft: Option<NewFactDraft>,
+    pub delete_confirm: Option<DeleteConfirmState>,
+    pub compiled_preview_open: bool,
+    pub compiled_paths_input: String,
+}
+
+impl FactsViewState {
+    /// Count of dirty unsaved drafts (for `close_guard`).
+    pub fn dirty_draft_count(&self) -> usize {
+        self.drafts.values().filter(|d| d.is_dirty()).count()
+            + usize::from(
+                self.new_draft
+                    .as_ref()
+                    .is_some_and(|n| !n.slug.trim().is_empty() || !n.body.trim().is_empty()),
+            )
+    }
+
+    pub fn open_new_item_strip(&mut self) {
+        self.compiled_preview_open = false;
+        self.new_draft.get_or_insert_with(NewFactDraft::default);
+        self.compact_detail_open = true;
+    }
 }
 
 impl Default for FactsViewState {
@@ -196,6 +246,12 @@ impl Default for FactsViewState {
             raw_schema_open: false,
             collapsed_groups: HashSet::new(),
             collapsed_detected: false,
+            editing_item_id: None,
+            drafts: HashMap::new(),
+            new_draft: None,
+            delete_confirm: None,
+            compiled_preview_open: false,
+            compiled_paths_input: String::new(),
         }
     }
 }
@@ -215,16 +271,74 @@ pub fn draw_facts_panel_live(
 
     let mut load_state = FactsLoadState::Ready;
     let mut rescan_inflight = false;
-    let mut item_body_loading = false;
+    let mut detail_ctx = CenterDetailCtx::default();
 
     if let Some(feed) = live {
         feed.ensure_loaded();
-        let (ls, merged, rescanning) =
-            feed.with(|s| (s.load_state.clone(), s.merged_index(), s.inflight_rescan));
+        feed.ensure_tools_loaded();
+        let (
+            ls,
+            merged,
+            rescanning,
+            saved_map,
+            created_id,
+            deleted_id,
+            creating,
+            deleting,
+            compiled,
+            compiled_loading,
+            compiled_err,
+        ) = feed.with(|s| {
+            (
+                s.load_state.clone(),
+                s.merged_index(),
+                s.inflight_rescan,
+                std::mem::take(&mut s.saved_items),
+                s.last_created_id.take(),
+                s.last_deleted_id.take(),
+                s.creating_item,
+                s.deleting_item,
+                s.compiled.clone(),
+                s.inflight_compiled,
+                s.compiled_error.clone(),
+            )
+        });
         load_state = ls;
         rescan_inflight = rescanning;
+        detail_ctx.creating_item = creating;
+        detail_ctx.deleting_item = deleting;
+        detail_ctx.compiled = compiled;
+        detail_ctx.compiled_loading = compiled_loading;
+        detail_ctx.compiled_error = compiled_err;
+
         if let Some(idx) = merged {
             state.index = idx;
+            reconcile_selection(state);
+        }
+        for (saved_id, _) in saved_map {
+            state.drafts.remove(&saved_id);
+            if state.editing_item_id.as_deref() == Some(saved_id.as_str()) {
+                state.editing_item_id = None;
+            }
+        }
+        if let Some(new_id) = created_id {
+            state.new_draft = None;
+            if !new_id.is_empty() {
+                state.selected = Some(FactsSelection::Item(new_id));
+            }
+        }
+        if let Some(del_id) = deleted_id {
+            state.drafts.remove(&del_id);
+            if state.editing_item_id.as_deref() == Some(del_id.as_str()) {
+                state.editing_item_id = None;
+            }
+            if state
+                .delete_confirm
+                .as_ref()
+                .is_some_and(|c| c.item_id == del_id)
+            {
+                state.delete_confirm = None;
+            }
             reconcile_selection(state);
         }
         if let Some(FactsSelection::Item(id)) = &state.selected {
@@ -233,10 +347,46 @@ pub fn draw_facts_panel_live(
                     feed.ensure_item_body(id);
                 }
             }
-            item_body_loading = feed.with(|s| s.is_item_loading(id));
+            let (loading, saving, conflict) = feed.with(|s| {
+                (
+                    s.is_item_loading(id),
+                    s.is_item_saving(id),
+                    s.conflicts.get(id).cloned(),
+                )
+            });
+            detail_ctx.item_body_loading = loading;
+            detail_ctx.item_saving = saving;
+            detail_ctx.conflict = conflict;
         }
         if let Some((msg, is_err)) = feed.take_toast() {
             actions.push(FactsAction::ShowToast(msg, is_err));
+        }
+    }
+
+    // Scoped Facts keyboard shortcuts (suppressed while any app modal is open).
+    if !crate::shortcuts::is_modal_open(ui.ctx()) {
+        let save_pressed = ui.input(|i| i.modifiers.command && i.key_pressed(Key::S));
+        if save_pressed {
+            if let Some(edit_id) = state.editing_item_id.clone() {
+                if state.drafts.get(&edit_id).is_some_and(|d| d.is_dirty()) {
+                    actions.push(FactsAction::SaveDraft(edit_id));
+                }
+            }
+        }
+        let new_pressed = ui.input(|i| i.modifiers.command && i.key_pressed(Key::N));
+        if new_pressed && state.new_draft.is_none() {
+            state.open_new_item_strip();
+        }
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            if state.compiled_preview_open {
+                actions.push(FactsAction::CloseCompiledPreview);
+            } else if state.delete_confirm.is_some() {
+                actions.push(FactsAction::CancelDelete);
+            } else if state.new_draft.is_some() {
+                actions.push(FactsAction::CancelNewFact);
+            } else if let Some(edit_id) = state.editing_item_id.clone() {
+                actions.push(FactsAction::DiscardDraft(edit_id));
+            }
         }
     }
 
@@ -318,7 +468,7 @@ pub fn draw_facts_panel_live(
                         true,
                         true,
                         layout.inline_inspector,
-                        item_body_loading,
+                        &detail_ctx,
                         &mut actions,
                     );
                 } else if list::draw_index_list(&mut inner, t, state) {
@@ -397,7 +547,7 @@ pub fn draw_facts_panel_live(
                                     false,
                                     true,
                                     layout.inline_inspector,
-                                    item_body_loading,
+                                    &detail_ctx,
                                     &mut actions,
                                 );
                             });
@@ -443,24 +593,152 @@ pub fn draw_facts_panel_live(
         }
     });
 
-    // Dispatch live-feed actions off-thread and forward only shell-level actions to PetardApp.
-    if let Some(feed) = live {
-        let mut forwarded = Vec::new();
-        for act in actions {
-            match act {
-                FactsAction::Rescan => feed.rescan(),
-                FactsAction::TrustRepo => feed.trust_repo(),
-                FactsAction::LinkDetected(p) => feed.link_detected(&p),
-                FactsAction::CopyDetected(p) => feed.copy_detected(&p),
-                FactsAction::IgnoreDetected(p, ignored) => feed.ignore_detected(&p, ignored),
-                FactsAction::ToggleItemEnabled { id, enabled } => {
+    // Handle local state transitions and dispatch live-feed actions off-thread.
+    let mut forwarded = Vec::new();
+    for act in actions {
+        match act {
+            FactsAction::DiscardDraft(id) => {
+                state.drafts.remove(&id);
+                if state.editing_item_id.as_deref() == Some(id.as_str()) {
+                    state.editing_item_id = None;
+                }
+                if let Some(feed) = live {
+                    feed.with(|s| {
+                        s.conflicts.remove(&id);
+                    });
+                }
+            }
+            FactsAction::CancelNewFact => {
+                state.new_draft = None;
+            }
+            FactsAction::CancelDelete => {
+                state.delete_confirm = None;
+            }
+            FactsAction::OpenCompiledPreview => {
+                state.compiled_preview_open = true;
+                state.compact_detail_open = true;
+                if let Some(feed) = live {
+                    feed.fetch_compiled(&state.compiled_paths_input);
+                }
+            }
+            FactsAction::RefreshCompiledPreview => {
+                if let Some(feed) = live {
+                    feed.fetch_compiled(&state.compiled_paths_input);
+                }
+            }
+            FactsAction::CloseCompiledPreview => {
+                state.compiled_preview_open = false;
+            }
+            FactsAction::SaveDraft(id) => {
+                if let Some(draft) = state.drafts.get(&id) {
+                    if let Some(item) = state.index.items.iter().find(|i| i.id == id) {
+                        let payload = draft.to_put_payload(item.kind);
+                        if let Some(feed) = live {
+                            feed.save_item_content(&id, payload);
+                        }
+                    }
+                }
+            }
+            FactsAction::ResolveConflictReload(id) => {
+                let current =
+                    live.and_then(|f| f.with(|s| s.conflicts.remove(&id).and_then(|c| c.current)));
+                if let Some(cur) = current {
+                    if let Some(slot) = state.index.items.iter_mut().find(|i| i.id == id) {
+                        *slot = cur.clone();
+                    }
+                    state.drafts.insert(id, FactDraft::from_item(&cur));
+                } else {
+                    state.drafts.remove(&id);
+                    if let Some(feed) = live {
+                        feed.fetch_index(true);
+                    }
+                }
+            }
+            FactsAction::ResolveConflictOverwrite(id) => {
+                let latest_etag = live.and_then(|f| {
+                    f.with(|s| {
+                        s.conflicts
+                            .remove(&id)
+                            .and_then(|c| c.current)
+                            .map(|c| c.etag)
+                    })
+                });
+                if let (Some(etag), Some(draft)) = (latest_etag, state.drafts.get_mut(&id)) {
+                    draft.base_etag = etag;
+                    if let Some(item) = state.index.items.iter().find(|i| i.id == id) {
+                        let payload = draft.to_put_payload(item.kind);
+                        if let Some(feed) = live {
+                            feed.save_item_content(&id, payload);
+                        }
+                    }
+                }
+            }
+            FactsAction::DismissConflict(id) => {
+                if let Some(feed) = live {
+                    feed.with(|s| {
+                        s.conflicts.remove(&id);
+                    });
+                }
+            }
+            FactsAction::SubmitNewFact => {
+                if let Some(new_draft) = &state.new_draft {
+                    if new_draft.can_submit() {
+                        let payload = new_draft.to_post_payload();
+                        if let Some(feed) = live {
+                            feed.create_item(payload);
+                        }
+                    }
+                }
+            }
+            FactsAction::ConfirmDeleteItem {
+                id,
+                mode,
+                expected_etag,
+            } => {
+                state.delete_confirm = None;
+                if let Some(feed) = live {
+                    feed.delete_item(&id, &mode, expected_etag.as_deref());
+                }
+            }
+            FactsAction::ToggleToolAttach { id, attached } => {
+                if let Some(feed) = live {
+                    feed.toggle_tool_attach(&id, attached);
+                }
+            }
+            FactsAction::Rescan => {
+                if let Some(feed) = live {
+                    feed.rescan();
+                }
+            }
+            FactsAction::TrustRepo => {
+                if let Some(feed) = live {
+                    feed.trust_repo();
+                }
+            }
+            FactsAction::LinkDetected(p) => {
+                if let Some(feed) = live {
+                    feed.link_detected(&p);
+                }
+            }
+            FactsAction::CopyDetected(p) => {
+                if let Some(feed) = live {
+                    feed.copy_detected(&p);
+                }
+            }
+            FactsAction::IgnoreDetected(p, ignored) => {
+                if let Some(feed) = live {
+                    feed.ignore_detected(&p, ignored);
+                }
+            }
+            FactsAction::ToggleItemEnabled { id, enabled } => {
+                if let Some(feed) = live {
                     feed.toggle_item_enabled(&id, enabled);
                 }
-                other => forwarded.push(other),
             }
+            other => forwarded.push(other),
         }
-        actions = forwarded;
     }
+    actions = forwarded;
 
     (actions, report)
 }
@@ -627,7 +905,52 @@ fn draw_header_actions(
         }
     };
 
-    let draw_new = |ui: &mut Ui, actions: &mut Vec<FactsAction>| {
+    let draw_compiled =
+        |ui: &mut Ui, state: &mut FactsViewState, actions: &mut Vec<FactsAction>| {
+            let budget = &state.index.budget;
+            let demoted_n = budget.demoted_ids.len();
+            let label = if demoted_n > 0 {
+                format!("Compiled ({demoted_n} demoted)")
+            } else if budget.cap_chars > 0 && budget.always_chars > 0 {
+                format!("Compiled ({}/{})", budget.always_chars, budget.cap_chars)
+            } else {
+                "Compiled".to_string()
+            };
+            let active = state.compiled_preview_open;
+            let fill = if active {
+                t.purple.gamma_multiply(0.24)
+            } else if demoted_n > 0 {
+                t.amber.gamma_multiply(0.16)
+            } else {
+                t.bg_elevated
+            };
+            let fg = if demoted_n > 0 && !active {
+                t.amber
+            } else if active {
+                t.ink
+            } else {
+                t.muted
+            };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(label).size(11.0).color(fg))
+                        .fill(fill)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(Vec2::new(0.0, 24.0)),
+                )
+                .on_hover_text("Inspect the compiled prompt section and budget usage")
+                .clicked()
+            {
+                if active {
+                    actions.push(FactsAction::CloseCompiledPreview);
+                } else {
+                    actions.push(FactsAction::OpenCompiledPreview);
+                }
+            }
+        };
+
+    let draw_new = |ui: &mut Ui, state: &mut FactsViewState| {
         if ui
             .add(
                 egui::Button::new(
@@ -641,13 +964,10 @@ fn draw_header_actions(
                 .corner_radius(CornerRadius::same(5))
                 .min_size(Vec2::new(0.0, 24.0)),
             )
-            .on_hover_text("Create a new guideline, rule, or command")
+            .on_hover_text("Create a new guideline, rule, or command (Ctrl+N)")
             .clicked()
         {
-            actions.push(FactsAction::ShowToast(
-                "Inline creation lands in Wave 3 (F3)".into(),
-                false,
-            ));
+            state.open_new_item_strip();
         }
     };
 
@@ -675,11 +995,13 @@ fn draw_header_actions(
 
     if right_to_left {
         draw_rescan(ui, actions);
-        draw_new(ui, actions);
+        draw_new(ui, state);
+        draw_compiled(ui, state, actions);
         draw_detected(ui, state);
     } else {
         draw_detected(ui, state);
-        draw_new(ui, actions);
+        draw_compiled(ui, state, actions);
+        draw_new(ui, state);
         draw_rescan(ui, actions);
     }
 }
@@ -920,6 +1242,14 @@ mod tests {
 
         fn put(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
             self.answer("PUT", path, Some(body.clone()))
+        }
+
+        fn patch(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
+            self.answer("PATCH", path, Some(body.clone()))
+        }
+
+        fn delete(&self, path: &str) -> Result<(u16, String), String> {
+            self.answer("DELETE", path, None)
         }
     }
 
@@ -1486,5 +1816,389 @@ mod tests {
             "offline mode paints header + status island"
         );
         assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn editor_dirty_tracking_lossless_frontmatter_and_409_conflict_recovery() {
+        let mut idx = model::sample_fixture_index();
+        let rule = idx
+            .items
+            .iter_mut()
+            .find(|i| i.kind == FactKind::Rule)
+            .expect("rule item");
+        if let Some(rm) = &mut rule.rule_meta {
+            rm.extra_frontmatter = "alwaysApply: false\ncustomKey: keep-me\n".into();
+        }
+        let rule_id = rule.id.clone();
+        let mut draft = FactDraft::from_item(rule);
+        assert!(!draft.is_dirty());
+
+        draft.body.push_str("\n- New edited bullet");
+        draft.globs_csv = "crates/**/*.rs, tests/**/*.rs".into();
+        assert!(draft.is_dirty());
+
+        let payload = draft.to_put_payload(FactKind::Rule);
+        assert_eq!(payload["expected_etag"], json!(rule.etag));
+        assert_eq!(
+            payload["rule_meta"]["globs"],
+            json!(["crates/**/*.rs", "tests/**/*.rs"])
+        );
+        assert_eq!(
+            payload["rule_meta"]["extra_frontmatter"],
+            json!("alwaysApply: false\ncustomKey: keep-me\n")
+        );
+
+        let mock = Arc::new(MockFactsApi::default());
+        mock.reply(
+            "/api/facts/items/",
+            409,
+            &json!({
+                "ok": false,
+                "error": "etag_mismatch",
+                "message": "Disk version moved to fnv64:newetag",
+                "current": {
+                    "id": rule_id,
+                    "kind": "rule",
+                    "title": "SOLID",
+                    "slug": "solid",
+                    "rel_path": ".cursor/rules/solid.mdc",
+                    "etag": "fnv64:newetag",
+                    "body": "# Disk updated body"
+                }
+            })
+            .to_string(),
+        );
+        mock.reply(
+            "/api/facts/items/",
+            200,
+            &json!({
+                "ok": true,
+                "scan_epoch": 11,
+                "item": {
+                    "id": rule_id,
+                    "kind": "rule",
+                    "title": "SOLID",
+                    "slug": "solid",
+                    "rel_path": ".cursor/rules/solid.mdc",
+                    "etag": "fnv64:savedetag",
+                    "body": draft.body
+                }
+            })
+            .to_string(),
+        );
+
+        let feed = FactsLiveFeed::new(mock.clone(), Spawner::Inline, None, "proj-h1".into());
+        feed.save_item_content(&rule_id, payload);
+        let conflict = feed
+            .with(|s| s.conflicts.get(&rule_id).cloned())
+            .expect("409 conflict recorded");
+        assert_eq!(
+            conflict.current.as_ref().map(|c| c.etag.as_str()),
+            Some("fnv64:newetag")
+        );
+
+        draft.base_etag = "fnv64:newetag".into();
+        feed.save_item_content(&rule_id, draft.to_put_payload(FactKind::Rule));
+        assert!(feed.with(|s| s.conflicts.is_empty()));
+        assert!(feed.with(|s| s.saved_items.contains_key(&rule_id)));
+    }
+
+    #[test]
+    fn create_item_and_safe_delete_wire_contracts() {
+        let mut new_draft = NewFactDraft::default();
+        assert!(!new_draft.can_submit());
+        new_draft.kind = FactKind::Rule;
+        new_draft.slug = "ascii-guard".into();
+        new_draft.title = "ASCII Guard".into();
+        new_draft.globs_csv = "crates/**/*.rs".into();
+        new_draft.body = "Keep files ASCII.".into();
+        assert!(new_draft.can_submit());
+        let create_payload = new_draft.to_post_payload();
+        assert_eq!(create_payload["kind"], json!("rule"));
+        assert_eq!(create_payload["target"], json!("petard"));
+        assert_eq!(create_payload["slug"], json!("ascii-guard"));
+        assert_eq!(create_payload["globs"], json!(["crates/**/*.rs"]));
+
+        let mock = Arc::new(MockFactsApi::default());
+        mock.reply(
+            "/api/facts/items",
+            201,
+            &json!({
+                "ok": true,
+                "scan_epoch": 12,
+                "item": {
+                    "id": "rule:petard:.petard/rules/ascii-guard.md",
+                    "kind": "rule",
+                    "title": "ASCII Guard",
+                    "slug": "ascii-guard",
+                    "rel_path": ".petard/rules/ascii-guard.md",
+                    "etag": "fnv64:1111"
+                }
+            })
+            .to_string(),
+        );
+        mock.reply(
+            "/api/facts/items/",
+            200,
+            r#"{"removed_id":"rule:petard:.petard/rules/ascii-guard.md","scan_epoch":13}"#,
+        );
+
+        let feed = FactsLiveFeed::new(mock.clone(), Spawner::Inline, None, "proj-h1".into());
+        feed.create_item(create_payload);
+        assert_eq!(
+            feed.with(|s| s.last_created_id.clone()),
+            Some("rule:petard:.petard/rules/ascii-guard.md".into())
+        );
+
+        feed.delete_item(
+            "rule:petard:.petard/rules/ascii-guard.md",
+            "delete_file",
+            Some("fnv64:1111"),
+        );
+        assert_eq!(
+            feed.with(|s| s.last_deleted_id.clone()),
+            Some("rule:petard:.petard/rules/ascii-guard.md".into())
+        );
+
+        let calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(calls[0].1, "/api/facts/items");
+        assert_eq!(calls[1].0, "DELETE");
+        assert_eq!(
+            calls[1].1,
+            "/api/facts/items/rule%3Apetard%3A.petard%2Frules%2Fascii-guard.md?mode=delete_file&expected_etag=fnv64%3A1111"
+        );
+    }
+
+    #[test]
+    fn tools_catalog_and_attach_toggle_contract_with_404_fallback() {
+        let mock = Arc::new(MockFactsApi::default());
+        mock.reply(
+            "/api/facts/tools",
+            200,
+            &json!({
+                "tools": [
+                    {
+                        "id": "sandbox:write_memory",
+                        "name": "write_memory",
+                        "provider": "sandbox",
+                        "provider_label": "Sandbox",
+                        "attached": true,
+                        "toggleable": true,
+                        "safety_class": "mutate_live",
+                        "mutation_gated": true
+                    },
+                    {
+                        "id": "mcp:github:search_code",
+                        "name": "search_code",
+                        "provider": "mcp",
+                        "provider_label": "MCP github",
+                        "attached": false,
+                        "toggleable": true,
+                        "safety_class": "observe",
+                        "mutation_gated": false
+                    }
+                ]
+            })
+            .to_string(),
+        );
+        mock.reply(
+            "/api/facts/tools/sandbox%3Awrite_memory",
+            404,
+            r#"{"ok":false,"error":"not_found","message":"PATCH /facts/tools/sandbox:write_memory"}"#,
+        );
+        mock.reply(
+            "/api/facts/tools/mcp%3Agithub%3Asearch_code",
+            200,
+            &json!({
+                "tool": {
+                    "id": "mcp:github:search_code",
+                    "name": "search_code",
+                    "provider": "mcp",
+                    "provider_label": "MCP github",
+                    "attached": true,
+                    "toggleable": true,
+                    "safety_class": "observe",
+                    "mutation_gated": false
+                }
+            })
+            .to_string(),
+        );
+
+        let feed = FactsLiveFeed::new(mock.clone(), Spawner::Inline, None, "proj-h1".into());
+        feed.ensure_tools_loaded();
+        assert_eq!(
+            feed.with(|s| s.tools_override.as_ref().map(|v| v.len())),
+            Some(2)
+        );
+
+        feed.toggle_tool_attach("sandbox:write_memory", false);
+        let (msg, is_err) = feed.take_toast().expect("404 fallback toast");
+        assert!(!is_err);
+        assert!(msg.contains("H5"), "unexpected toast: {msg}");
+
+        feed.toggle_tool_attach("mcp:github:search_code", true);
+        let (msg2, is_err2) = feed.take_toast().expect("attach success toast");
+        assert!(!is_err2);
+        assert!(msg2.contains("search_code"), "unexpected toast: {msg2}");
+        assert!(feed.with(|s| {
+            s.tools_override
+                .as_ref()
+                .and_then(|v| v.iter().find(|t| t.id == "mcp:github:search_code"))
+                .is_some_and(|t| t.attached)
+        }));
+
+        let calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(calls[0], ("GET".into(), "/api/facts/tools".into(), None));
+        assert_eq!(
+            calls[1],
+            (
+                "PATCH".into(),
+                "/api/facts/tools/sandbox%3Awrite_memory".into(),
+                Some(json!({ "attached": false }))
+            )
+        );
+        assert_eq!(
+            calls[2],
+            (
+                "PATCH".into(),
+                "/api/facts/tools/mcp%3Agithub%3Asearch_code".into(),
+                Some(json!({ "attached": true }))
+            )
+        );
+    }
+
+    #[test]
+    fn scoped_ctrl_n_shortcut_opens_new_fact_draft_and_respects_modal_guard() {
+        let t = Tokens::default();
+        let mut state = FactsViewState::default();
+        assert!(state.new_draft.is_none());
+
+        let ctrl_n_input = || {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 820.0),
+                )),
+                ..Default::default()
+            };
+            raw.modifiers = egui::Modifiers::COMMAND;
+            raw.events.push(egui::Event::Key {
+                key: Key::N,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            });
+            raw
+        };
+
+        // Suppressed when an app modal is open.
+        let ctx = egui::Context::default();
+        crate::shortcuts::set_modal_open(&ctx, true);
+        let _ = ctx.run(ctrl_n_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_facts_panel_live(ui, &t, &mut state, None);
+            });
+        });
+        assert!(
+            state.new_draft.is_none(),
+            "Ctrl+N must be suppressed while a modal is open"
+        );
+
+        // Fires when Facts is active and no modal is open.
+        crate::shortcuts::set_modal_open(&ctx, false);
+        let _ = ctx.run(ctrl_n_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_facts_panel_live(ui, &t, &mut state, None);
+            });
+        });
+        assert!(
+            state.new_draft.is_some(),
+            "Ctrl+N should open the + New creation strip when Facts is active"
+        );
+    }
+
+    #[test]
+    fn budget_demotion_and_compiled_prompt_preview_contract() {
+        let mock = Arc::new(MockFactsApi::default());
+        mock.reply(
+            "/api/facts/compiled?paths=crates%2Fui%2Fsrc%2Fmain.rs",
+            200,
+            &json!({
+                "ok": true,
+                "scan_epoch": 15,
+                "index_hash": "fnv64:aaaa",
+                "title": "Project Facts",
+                "system_section": "# Project Facts\nKeep ASCII only.",
+                "chars": 32,
+                "token_estimate": 8,
+                "budget_chars": 16000,
+                "item_cap_chars": 8000,
+                "always_chars": 32,
+                "included_ids": ["guideline:agents:AGENTS.md"],
+                "demoted_ids": ["rule:cursor:.cursor/rules/solid.mdc"],
+                "on_request_ids": [],
+                "paths": ["crates/ui/src/main.rs"],
+                "attached_for_paths": [],
+                "attachment_text": ""
+            })
+            .to_string(),
+        );
+
+        let feed = FactsLiveFeed::new(mock, Spawner::Inline, None, "proj-h1".into());
+        feed.fetch_compiled("crates/ui/src/main.rs");
+        let compiled = feed.with(|s| s.compiled.clone()).expect("compiled loaded");
+        assert_eq!(compiled.always_chars, 32);
+        assert_eq!(compiled.budget_chars, 16000);
+        assert_eq!(
+            compiled.demoted_ids,
+            vec!["rule:cursor:.cursor/rules/solid.mdc"]
+        );
+        assert!(compiled.system_section.contains("Keep ASCII only."));
+    }
+
+    #[test]
+    fn close_guard_warns_on_unsaved_facts_drafts_and_editor_renders_without_overflow() {
+        let mut state = FactsViewState::default();
+        assert_eq!(state.dirty_draft_count(), 0);
+        let first_item = state.index.items[0].clone();
+        let mut draft = FactDraft::from_item(&first_item);
+        draft.body.push_str("\nUnsaved line");
+        state.drafts.insert(first_item.id.clone(), draft);
+        state.editing_item_id = Some(first_item.id.clone());
+        assert_eq!(state.dirty_draft_count(), 1);
+
+        let guard = crate::close_guard::GuardFacts {
+            unsaved_facts_drafts: state.dirty_draft_count(),
+            ..Default::default()
+        };
+        assert!(guard.needs_dialog(crate::close_guard::GuardKind::CloseProject));
+        let lines = crate::close_guard::lines(crate::close_guard::GuardKind::CloseProject, &guard);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("1 unsaved Facts edit will be discarded.")),
+            "expected unsaved Facts warning in close_guard lines: {lines:?}"
+        );
+
+        for (w, h, zoom) in [
+            (1280.0, 800.0, 1.0),
+            (960.0, 720.0, 1.0),
+            (740.0, 700.0, 1.0),
+            (760.0, 700.0, 1.5),
+        ] {
+            let logical_w = w / zoom;
+            state.compact_detail_open = true;
+            let (_rep, islands, lines) = run_facts(w, h, zoom, &mut state);
+            assert!(islands.len() >= 2);
+            for r in &islands {
+                assert!(
+                    r.min.x >= -0.5 && r.max.x <= logical_w + 0.5,
+                    "editor island clipped at {w}x{h}@{zoom}: {r:?}"
+                );
+            }
+            assert!(lines.is_empty(), "expected zero 1 px divider lines");
+        }
     }
 }
