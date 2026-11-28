@@ -248,6 +248,8 @@ struct PetardApp {
     memory_live: memory::live::LiveFeed,
     review_feed: Arc<Mutex<ReviewFeedState>>,
     review_dirty: Arc<AtomicBool>,
+    chat_dirty: Arc<AtomicBool>,
+    chat_refresh_inflight: Arc<AtomicBool>,
     review_view: ReviewViewState,
     run_store: Arc<Mutex<RunControlStore>>,
     transport_ui: BottomBarState,
@@ -276,6 +278,8 @@ impl PetardApp {
         let ir_feed = Arc::new(Mutex::new(IrFeedState::default()));
         let review_feed = Arc::new(Mutex::new(ReviewFeedState::default()));
         let review_dirty = Arc::new(AtomicBool::new(false));
+        let chat_dirty = Arc::new(AtomicBool::new(false));
+        let chat_refresh_inflight = Arc::new(AtomicBool::new(false));
         let run_store = Arc::new(Mutex::new(RunControlStore::default()));
         let host_up = Arc::new(Mutex::new(false));
         spawn_status_poller(
@@ -290,6 +294,7 @@ impl PetardApp {
             Arc::clone(&bus),
             host_up,
             Arc::clone(&review_dirty),
+            Arc::clone(&chat_dirty),
             Arc::clone(&run_store),
             Some(cc.egui_ctx.clone()),
         );
@@ -320,6 +325,8 @@ impl PetardApp {
             memory_live: memory::live::LiveFeed::production(cc.egui_ctx.clone()),
             review_feed,
             review_dirty,
+            chat_dirty,
+            chat_refresh_inflight,
             review_view,
             run_store,
             transport_ui: BottomBarState::default(),
@@ -490,8 +497,7 @@ impl eframe::App for PetardApp {
             .frame(Frame::NONE.fill(t.bg_deep))
             .show(ctx, |ui| {
                 let logo_tex = self.logo.texture(ctx);
-                tb_actions =
-                    titlebar::show(ui, t, &tb_model, logo_tex, self.settings_modal.open);
+                tb_actions = titlebar::show(ui, t, &tb_model, logo_tex, self.settings_modal.open);
             });
         for action in tb_actions {
             match action {
@@ -527,6 +533,32 @@ impl eframe::App for PetardApp {
                     );
                 }
             }
+        }
+
+        if self
+            .chat_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+            && self
+                .chat_refresh_inflight
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            let chat_slot = Arc::clone(&self.chat);
+            let inflight = Arc::clone(&self.chat_refresh_inflight);
+            let ctx_clone = ctx.clone();
+            std::thread::Builder::new()
+                .name("petard-chat-ws-refresh".into())
+                .spawn(move || {
+                    chat::refresh_chat(&chat_slot);
+                    inflight.store(false, std::sync::atomic::Ordering::Release);
+                    ctx_clone.request_repaint();
+                })
+                .ok();
         }
 
         let shortcut_effect = transport::handle_shortcuts(
@@ -659,10 +691,8 @@ impl eframe::App for PetardApp {
         }
 
         if self.nav == NavId::Memory {
-            let review_drawer_open = review::layout::is_drawer_mode(
-                ctx.screen_rect().width(),
-                self.review_view.mode,
-            );
+            let review_drawer_open =
+                review::layout::is_drawer_mode(ctx.screen_rect().width(), self.review_view.mode);
             memory::handle_memory_shortcuts_gated(
                 ctx,
                 &mut self.memory_view,
@@ -678,7 +708,11 @@ impl eframe::App for PetardApp {
         let mut chat_actions: Vec<chat::ChatAction> = Vec::new();
 
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(t.bg_deep).inner_margin(egui::Margin::same(12)))
+            .frame(
+                Frame::NONE
+                    .fill(t.bg_deep)
+                    .inner_margin(egui::Margin::same(12)),
+            )
             .show(ctx, |ui| {
                 // Pages sit flush on --bg-deep (no nested panel card).
                 match self.nav {
@@ -705,6 +739,10 @@ impl eframe::App for PetardApp {
                             target_label: extract_live_target_labels(&ir_feed).into_iter().next(),
                             surface_label: endpoints::current().surface_authority().to_string(),
                         };
+                        self.chat_view.stream.sync_waiting_model(
+                            run.and_then(|r| r.substate)
+                                == Some(transport::RunSubstate::WaitingModel),
+                        );
                         let focus_now = std::mem::take(&mut self.focus_chat_composer);
                         chat_actions = chat::draw_agents_page(
                             ui,
@@ -715,6 +753,31 @@ impl eframe::App for PetardApp {
                             &self.chat,
                             focus_now,
                         );
+                        if let Some(reuse_text) = self.chat_view.stream.take_pending_reuse() {
+                            self.chat_draft = reuse_text;
+                            self.focus_chat_composer = true;
+                        }
+                        for link in self.chat_view.stream.take_pending_links() {
+                            match link {
+                                chat::stream::StreamDeepLink::MemoryAddr { raw, addr } => {
+                                    self.memory_view.queue_deep_link(MemoryDeepLink::Address {
+                                        addr: Some(addr),
+                                        label: raw,
+                                        ir_node_id: String::new(),
+                                    });
+                                    self.nav = NavId::Memory;
+                                }
+                                chat::stream::StreamDeepLink::ConsoleOp { op_id, tool } => {
+                                    self.console_flash = Some(ConsoleFlash::new(op_id, tool));
+                                    self.nav = NavId::Console;
+                                }
+                                chat::stream::StreamDeepLink::ReviewRev(_rev) => {
+                                    if self.review_view.mode == ReviewMode::Collapsed {
+                                        self.review_view.reopen_from_collapsed();
+                                    }
+                                }
+                            }
+                        }
                     }
                     NavId::IrGraph => {
                         ir_memory_link = ir_graph::draw_ir_panel(
@@ -731,11 +794,7 @@ impl eframe::App for PetardApp {
                             .lock()
                             .map(|g| g.clone())
                             .unwrap_or_default();
-                        let run_snap = self
-                            .run_store
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
+                        let run_snap = self.run_store.lock().map(|g| g.clone()).unwrap_or_default();
                         let mut mem_model = memory::feed::MemoryModel::from_sources(
                             &ir_feed,
                             &bus,
@@ -978,7 +1037,10 @@ fn handle_review_toggle_shortcut(ctx: &egui::Context) -> bool {
         i.modifiers.command
             && i.modifiers.alt
             && !i.modifiers.shift
-            && i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::B)
+            && i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+                egui::Key::B,
+            )
     })
 }
 
@@ -1149,7 +1211,11 @@ fn build_gradient_rounded_pill_mesh(
 
     // 1. Interior fill (exact horizontal linear gradient via center triangle fan).
     let center = rect.center();
-    let c_idx = add_v(&mut mesh, center, lerp_rgb(fill_left, fill_right, t_of(center.x)));
+    let c_idx = add_v(
+        &mut mesh,
+        center,
+        lerp_rgb(fill_left, fill_right, t_of(center.x)),
+    );
     let fill_ring_base = mesh.vertices.len() as u32;
     for &p in &inner_pts {
         add_v(&mut mesh, p, lerp_rgb(fill_left, fill_right, t_of(p.x)));
@@ -1190,14 +1256,22 @@ fn build_gradient_rounded_pill_mesh(
     let aa_outer_base = mesh.vertices.len() as u32;
     for &p in &aa_outer_pts {
         let c = lerp_rgb(border_left, border_right, t_of(p.x));
-        add_v(&mut mesh, p, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 0));
+        add_v(
+            &mut mesh,
+            p,
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 0),
+        );
     }
     push_strip(&mut mesh, aa_outer_base, border_outer_base);
 
     let aa_inner_base = mesh.vertices.len() as u32;
     for &p in &aa_inner_pts {
         let c = lerp_rgb(border_left, border_right, t_of(p.x));
-        add_v(&mut mesh, p, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 0));
+        add_v(
+            &mut mesh,
+            p,
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 0),
+        );
     }
     push_strip(&mut mesh, border_inner_base, aa_inner_base);
 
@@ -1235,12 +1309,7 @@ fn draw_nav_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
         NavId::Agents => "AGENT CHAT",
         NavId::Console => "DEBUGGER CONSOLE",
     };
-    ui.label(
-        RichText::new(title)
-            .strong()
-            .color(t.ink)
-            .size(13.0),
-    );
+    ui.label(RichText::new(title).strong().color(t.ink).size(13.0));
     ui.add_space(12.0);
     ui.centered_and_justified(|ui| {
         ui.label(
@@ -1268,7 +1337,11 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState, console_flash: &mut Opt
         );
         let (dot, label, label_color) = if bus.connected {
             (t.ok, "Live", t.ok)
-        } else if bus.stub_note.as_deref().is_some_and(|n| n.starts_with("Host")) {
+        } else if bus
+            .stub_note
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Host"))
+        {
             (t.cyan, "Host", t.cyan)
         } else {
             (t.danger, "Offline", t.danger)
@@ -1325,11 +1398,7 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState, console_flash: &mut Opt
                     }
                     for (idx, line) in bus.logs.iter().enumerate() {
                         let is_flash = matched_idx == Some(idx) && flash_intensity > 0.0;
-                        let tag_color = if line.tag == "[OK]" {
-                            t.ok
-                        } else {
-                            t.cyan
-                        };
+                        let tag_color = if line.tag == "[OK]" { t.ok } else { t.cyan };
                         let msg_color = match line.tone {
                             LogTone::Ink => t.ink,
                             LogTone::Muted => t.muted,
@@ -1390,7 +1459,9 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState, console_flash: &mut Opt
     );
 }
 
-fn extract_latest_snapshot(review_feed: &Arc<Mutex<ReviewFeedState>>) -> Option<LatestSnapshotInfo> {
+fn extract_latest_snapshot(
+    review_feed: &Arc<Mutex<ReviewFeedState>>,
+) -> Option<LatestSnapshotInfo> {
     let guard = review_feed.lock().ok()?;
     let snap = guard
         .projection

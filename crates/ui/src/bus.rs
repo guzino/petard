@@ -40,6 +40,14 @@ pub enum LogTone {
     Cyan,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatStatePulse {
+    pub rev: u64,
+    pub turn_id: Option<String>,
+    pub session_id: String,
+    pub agent_id: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct BusState {
     pub connected: bool,
@@ -48,7 +56,24 @@ pub struct BusState {
     pub logs: Vec<LogLine>,
     /// Note when host HTTP is up but WS is down (or offline).
     pub stub_note: Option<String>,
+    /// Set whenever a newer `chat_state` WS pulse arrives.
+    pub chat_dirty: bool,
+    /// Latest `rev` reported by a `chat_state` WS pulse.
+    pub latest_chat_rev: u64,
+    /// Most recent `chat_state` WS pulse payload.
+    pub latest_chat_state: Option<ChatStatePulse>,
     pub updated_at: Instant,
+}
+
+impl BusState {
+    #[allow(dead_code)]
+    pub fn take_chat_dirty(&mut self) -> Option<ChatStatePulse> {
+        if !self.chat_dirty {
+            return None;
+        }
+        self.chat_dirty = false;
+        self.latest_chat_state.clone()
+    }
 }
 
 impl Default for BusState {
@@ -59,6 +84,9 @@ impl Default for BusState {
             last_error: Some("not connected".into()),
             logs: default_boot_logs(),
             stub_note: None,
+            chat_dirty: false,
+            latest_chat_rev: 0,
+            latest_chat_state: None,
             updated_at: Instant::now(),
         }
     }
@@ -111,6 +139,7 @@ pub fn spawn_bus_poller(
     slot: Arc<Mutex<BusState>>,
     host_up: Arc<Mutex<bool>>,
     review_dirty: Arc<AtomicBool>,
+    chat_dirty: Arc<AtomicBool>,
     run_store: Arc<Mutex<RunControlStore>>,
     egui_ctx: Option<egui::Context>,
 ) {
@@ -122,6 +151,7 @@ pub fn spawn_bus_poller(
                 &slot,
                 &mut seen,
                 &review_dirty,
+                &chat_dirty,
                 &run_store,
                 egui_ctx.as_ref(),
             );
@@ -132,6 +162,7 @@ pub fn spawn_bus_poller(
                     &slot,
                     &mut seen,
                     &review_dirty,
+                    &chat_dirty,
                     &run_store,
                     egui_ctx.as_ref(),
                 );
@@ -171,6 +202,7 @@ pub fn spawn_bus_poller(
                             &slot,
                             &mut seen,
                             &review_dirty,
+                            &chat_dirty,
                             &run_store,
                             egui_ctx.as_ref(),
                         );
@@ -210,6 +242,7 @@ fn run_session(
     slot: &Arc<Mutex<BusState>>,
     seen: &mut HashSet<String>,
     review_dirty: &Arc<AtomicBool>,
+    chat_dirty: &Arc<AtomicBool>,
     run_store: &Arc<Mutex<RunControlStore>>,
     egui_ctx: Option<&egui::Context>,
 ) -> Result<(), String> {
@@ -254,13 +287,19 @@ fn run_session(
                 idle_ticks += 1;
                 if idle_ticks == 1 || idle_ticks.is_multiple_of(4) {
                     if let Some(v) = fetch_recent_json() {
-                        ingest_value(&v, slot, seen, true, review_dirty, run_store, egui_ctx);
+                        ingest_value(
+                            &v,
+                            slot,
+                            seen,
+                            true,
+                            review_dirty,
+                            chat_dirty,
+                            run_store,
+                            egui_ctx,
+                        );
                     }
                 }
-                if ws
-                    .send(Message::Ping(tungstenite::Bytes::new()))
-                    .is_err()
-                {
+                if ws.send(Message::Ping(tungstenite::Bytes::new())).is_err() {
                     return Err("ping failed".into());
                 }
                 continue;
@@ -272,7 +311,16 @@ fn run_session(
             Message::Text(text) => {
                 if let Ok(v) = serde_json::from_str::<Value>(&text) {
                     let is_snap = v.get("type").and_then(|t| t.as_str()) == Some("snapshot");
-                    ingest_value(&v, slot, seen, is_snap, review_dirty, run_store, egui_ctx);
+                    ingest_value(
+                        &v,
+                        slot,
+                        seen,
+                        is_snap,
+                        review_dirty,
+                        chat_dirty,
+                        run_store,
+                        egui_ctx,
+                    );
                 }
                 idle_ticks = 0;
                 quiet_reads = 0;
@@ -290,13 +338,23 @@ fn reconcile_http(
     slot: &Arc<Mutex<BusState>>,
     seen: &mut HashSet<String>,
     review_dirty: &Arc<AtomicBool>,
+    chat_dirty: &Arc<AtomicBool>,
     run_store: &Arc<Mutex<RunControlStore>>,
     egui_ctx: Option<&egui::Context>,
 ) {
     let Some(v) = fetch_recent_json() else {
         return;
     };
-    ingest_value(&v, slot, seen, true, review_dirty, run_store, egui_ctx);
+    ingest_value(
+        &v,
+        slot,
+        seen,
+        true,
+        review_dirty,
+        chat_dirty,
+        run_store,
+        egui_ctx,
+    );
 }
 
 fn fetch_recent_json() -> Option<Value> {
@@ -335,12 +393,76 @@ fn apply_agent_state_value(
     }
 }
 
+fn parse_chat_state_pulse(v: &Value) -> Option<ChatStatePulse> {
+    let rev = v.get("rev").and_then(|x| x.as_u64())?;
+    let session_id = v
+        .get("session_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let turn_id = v
+        .get("turn_id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let agent_id = v
+        .get("agent_id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("primary")
+        .to_string();
+    Some(ChatStatePulse {
+        rev,
+        turn_id,
+        session_id,
+        agent_id,
+    })
+}
+
+fn apply_chat_state_value(
+    v: &Value,
+    slot: &Arc<Mutex<BusState>>,
+    chat_dirty: &Arc<AtomicBool>,
+    egui_ctx: Option<&egui::Context>,
+) {
+    let Some(pulse) = parse_chat_state_pulse(v) else {
+        return;
+    };
+    let accepted = if let Ok(mut g) = slot.lock() {
+        let is_stale = g.latest_chat_state.as_ref().is_some_and(|prev| {
+            prev.session_id == pulse.session_id && pulse.rev > 0 && prev.rev >= pulse.rev
+        });
+        if is_stale {
+            false
+        } else {
+            g.latest_chat_rev = pulse.rev;
+            g.latest_chat_state = Some(pulse);
+            g.chat_dirty = true;
+            g.connected = true;
+            g.last_error = None;
+            g.stub_note = None;
+            g.updated_at = Instant::now();
+            true
+        }
+    } else {
+        false
+    };
+    if accepted {
+        chat_dirty.store(true, Ordering::Release);
+        if let Some(ctx) = egui_ctx {
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn ingest_value(
     v: &Value,
     slot: &Arc<Mutex<BusState>>,
     seen: &mut HashSet<String>,
     from_snapshot: bool,
     review_dirty: &Arc<AtomicBool>,
+    chat_dirty: &Arc<AtomicBool>,
     run_store: &Arc<Mutex<RunControlStore>>,
     egui_ctx: Option<&egui::Context>,
 ) {
@@ -354,6 +476,9 @@ fn ingest_value(
         }
     }
     match kind {
+        "chat_state" => {
+            apply_chat_state_value(v, slot, chat_dirty, egui_ctx);
+        }
         "agent_state" => {
             if let Some(run_val) = v.get("run") {
                 apply_agent_state_value(run_val, run_store, egui_ctx);
@@ -370,6 +495,9 @@ fn ingest_value(
                 let run_val = agent_state.get("run").unwrap_or(agent_state);
                 apply_agent_state_value(run_val, run_store, egui_ctx);
             }
+            if let Some(chat_state) = v.get("chat_state") {
+                apply_chat_state_value(chat_state, slot, chat_dirty, egui_ctx);
+            }
             if let Ok(mut g) = slot.lock() {
                 g.connected = true;
                 g.snapshot_seen = true;
@@ -382,6 +510,10 @@ fn ingest_value(
                     if let Some(ev_kind) = ev.get("type").and_then(|t| t.as_str()) {
                         if is_review_ws_event(ev_kind) {
                             review_dirty.store(true, Ordering::Release);
+                        }
+                        if ev_kind == "chat_state" {
+                            apply_chat_state_value(ev, slot, chat_dirty, egui_ctx);
+                            continue;
                         }
                         if ev_kind == "agent_state" {
                             if let Some(run_val) = ev.get("run") {
@@ -554,15 +686,8 @@ fn map_started(tool: &str, args: &str) -> (&'static str, String, LogTone) {
 
 fn map_ended(tool: &str, args: &str, ev: &WireEvent) -> (&'static str, String, LogTone) {
     let short = short_args(args);
-    let failed = ev
-        .error
-        .as_ref()
-        .map(|e| !e.is_null())
-        .unwrap_or(false)
-        || matches!(
-            ev.status.as_deref(),
-            Some("error" | "failed")
-        );
+    let failed = ev.error.as_ref().map(|e| !e.is_null()).unwrap_or(false)
+        || matches!(ev.status.as_deref(), Some("error" | "failed"));
 
     if failed {
         let msg = if short.is_empty() {
@@ -596,7 +721,10 @@ fn map_ended(tool: &str, args: &str, ev: &WireEvent) -> (&'static str, String, L
                     }
                 }
             };
-            if matches!(tool, "step" | "step_over" | "continue" | "launch" | "attach") {
+            if matches!(
+                tool,
+                "step" | "step_over" | "continue" | "launch" | "attach"
+            ) {
                 ("[Agent]", msg, LogTone::Ink)
             } else {
                 ("[OK]", msg, LogTone::Ok)
@@ -621,11 +749,7 @@ fn classify(tool: &str) -> TagKind {
     if t.contains("memory") || t == "read_memory" || t == "write_memory" {
         return TagKind::Mem;
     }
-    if matches!(
-        t.as_str(),
-        "snapshot_ir" | "snapshot_ir_delta" | "project"
-    ) || t.contains("ir")
-    {
+    if matches!(t.as_str(), "snapshot_ir" | "snapshot_ir_delta" | "project") || t.contains("ir") {
         return TagKind::Ir;
     }
     if matches!(
@@ -735,11 +859,21 @@ mod tests {
     fn review_ws_events_set_review_dirty_flag() {
         let slot = Arc::new(Mutex::new(BusState::default()));
         let run_store = Arc::new(Mutex::new(RunControlStore::default()));
+        let chat_dirty = Arc::new(AtomicBool::new(false));
         let mut seen = HashSet::new();
         for ev_type in ["projection_updated", "review_decided", "constraint_changed"] {
             let dirty = Arc::new(AtomicBool::new(false));
             let val = serde_json::json!({ "type": ev_type, "revision": 3 });
-            ingest_value(&val, &slot, &mut seen, false, &dirty, &run_store, None);
+            ingest_value(
+                &val,
+                &slot,
+                &mut seen,
+                false,
+                &dirty,
+                &chat_dirty,
+                &run_store,
+                None,
+            );
             assert!(
                 dirty.load(Ordering::Acquire),
                 "expected {ev_type} to mark review_dirty"
@@ -748,7 +882,16 @@ mod tests {
 
         let dirty = Arc::new(AtomicBool::new(false));
         let other = serde_json::json!({ "type": "press_timeline" });
-        ingest_value(&other, &slot, &mut seen, false, &dirty, &run_store, None);
+        ingest_value(
+            &other,
+            &slot,
+            &mut seen,
+            false,
+            &dirty,
+            &chat_dirty,
+            &run_store,
+            None,
+        );
         assert!(!dirty.load(Ordering::Acquire));
     }
 
@@ -757,6 +900,7 @@ mod tests {
         let slot = Arc::new(Mutex::new(BusState::default()));
         let run_store = Arc::new(Mutex::new(RunControlStore::default()));
         let dirty = Arc::new(AtomicBool::new(false));
+        let chat_dirty = Arc::new(AtomicBool::new(false));
         let mut seen = HashSet::new();
 
         let ev_new = serde_json::json!({
@@ -771,7 +915,16 @@ mod tests {
                 "rounds": { "used": 3, "budget": 8, "nudge": 0, "host_local": 0, "final": false }
             }
         });
-        ingest_value(&ev_new, &slot, &mut seen, false, &dirty, &run_store, None);
+        ingest_value(
+            &ev_new,
+            &slot,
+            &mut seen,
+            false,
+            &dirty,
+            &chat_dirty,
+            &run_store,
+            None,
+        );
         assert!(matches!(
             run_store.lock().unwrap().view,
             HostRunView::Live(ref r) if r.seq == 12 && r.state == RunState::Paused
@@ -788,10 +941,102 @@ mod tests {
             },
             "events": []
         });
-        ingest_value(&snap_old, &slot, &mut seen, true, &dirty, &run_store, None);
+        ingest_value(
+            &snap_old,
+            &slot,
+            &mut seen,
+            true,
+            &dirty,
+            &chat_dirty,
+            &run_store,
+            None,
+        );
         assert!(matches!(
             run_store.lock().unwrap().view,
             HostRunView::Live(ref r) if r.seq == 12 && r.state == RunState::Paused
         ));
+    }
+
+    #[test]
+    fn chat_state_ws_event_sets_dirty_tracks_rev_and_skips_console_logs() {
+        let slot = Arc::new(Mutex::new(BusState::default()));
+        let initial_logs = slot.lock().unwrap().logs.len();
+        let run_store = Arc::new(Mutex::new(RunControlStore::default()));
+        let review_dirty = Arc::new(AtomicBool::new(false));
+        let chat_dirty = Arc::new(AtomicBool::new(false));
+        let mut seen = HashSet::new();
+
+        let ev = serde_json::json!({
+            "type": "chat_state",
+            "rev": 7,
+            "turn_id": "turn-42",
+            "session_id": "sess-1"
+        });
+        ingest_value(
+            &ev,
+            &slot,
+            &mut seen,
+            false,
+            &review_dirty,
+            &chat_dirty,
+            &run_store,
+            None,
+        );
+        assert!(chat_dirty.load(Ordering::Acquire));
+        assert!(!review_dirty.load(Ordering::Acquire));
+
+        let pulse = slot.lock().unwrap().take_chat_dirty().expect("chat pulse");
+        assert_eq!(pulse.rev, 7);
+        assert_eq!(pulse.turn_id.as_deref(), Some("turn-42"));
+        assert_eq!(pulse.session_id, "sess-1");
+        assert_eq!(pulse.agent_id, "primary");
+        assert_eq!(slot.lock().unwrap().latest_chat_rev, 7);
+        assert_eq!(slot.lock().unwrap().logs.len(), initial_logs);
+
+        // Stale rev for the same session is ignored.
+        chat_dirty.store(false, Ordering::Release);
+        let stale = serde_json::json!({
+            "type": "chat_state",
+            "rev": 6,
+            "session_id": "sess-1"
+        });
+        ingest_value(
+            &stale,
+            &slot,
+            &mut seen,
+            false,
+            &review_dirty,
+            &chat_dirty,
+            &run_store,
+            None,
+        );
+        assert!(!chat_dirty.load(Ordering::Acquire));
+        assert!(slot.lock().unwrap().take_chat_dirty().is_none());
+
+        // Snapshot carrying a newer rev or new session is accepted.
+        let snap = serde_json::json!({
+            "type": "snapshot",
+            "chat_state": {
+                "rev": 2,
+                "session_id": "sess-2",
+                "agent_id": "worker-1"
+            },
+            "events": []
+        });
+        ingest_value(
+            &snap,
+            &slot,
+            &mut seen,
+            true,
+            &review_dirty,
+            &chat_dirty,
+            &run_store,
+            None,
+        );
+        assert!(chat_dirty.load(Ordering::Acquire));
+        let pulse2 = slot.lock().unwrap().take_chat_dirty().expect("pulse2");
+        assert_eq!(pulse2.rev, 2);
+        assert_eq!(pulse2.session_id, "sess-2");
+        assert_eq!(pulse2.agent_id, "worker-1");
     }
 }
