@@ -287,6 +287,8 @@ struct PetardApp {
     missing_checked_at: Option<Instant>,
     /// The toast showing this message offers Undo for the last recents removal.
     undo_toast: Option<String>,
+    /// The toast showing this message offers Reopen for this host project id.
+    reopen_toast: Option<(String, String)>,
     /// New Project / Open Project sheet.
     flow: Option<entry::flows::Flow>,
     /// The workspace opened while the sheet's request was running.
@@ -420,6 +422,7 @@ impl PetardApp {
             missing_result: Arc::new(Mutex::new(None)),
             missing_checked_at: None,
             undo_toast: None,
+            reopen_toast: None,
             flow: None,
             flow_entered: false,
             workspace_root: entry::flows::local::workspace_root_from_env(),
@@ -479,19 +482,22 @@ impl PetardApp {
         self.settings.tick();
     }
 
-    fn show_toast(&mut self, ctx: &egui::Context) {
-        let Some((msg, shown_at)) = self.toast.as_ref() else {
-            return;
-        };
+    /// Draws the toast; returns a host project id when its Reopen button was clicked.
+    fn show_toast(&mut self, ctx: &egui::Context) -> Option<String> {
+        let (msg, shown_at) = self.toast.as_ref()?;
         let remaining = Duration::from_secs(TOAST_SECS).saturating_sub(shown_at.elapsed());
         if remaining.is_zero() {
             self.toast = None;
-            return;
+            return None;
         }
         let t = &self.tokens;
-        let offers_undo =
-            self.undo_toast.as_deref() == Some(msg.as_str()) && self.recents.can_undo();
-        let mut undo = false;
+        let offer = toast_offer(
+            msg,
+            self.undo_toast.as_deref(),
+            self.recents.can_undo(),
+            self.reopen_toast.as_ref(),
+        );
+        let mut clicked = false;
         let resp = egui::Area::new(egui::Id::new("settings_toast"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -72.0))
@@ -504,11 +510,11 @@ impl PetardApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(msg.as_str()).color(t.ink).size(12.0));
-                            if offers_undo {
-                                undo = ui
+                            if let Some(label) = offer.label() {
+                                clicked = ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("Undo").color(t.cyan).size(12.0),
+                                            RichText::new(label).color(t.cyan).size(12.0),
                                         )
                                         .frame(false),
                                     )
@@ -518,21 +524,31 @@ impl PetardApp {
                     });
             })
             .response;
-        let dismissed = !offers_undo
+        let dismissed = offer == ToastOffer::None
             && resp
                 .interact(Sense::click())
                 .on_hover_text("Click to dismiss")
                 .clicked();
-        if undo {
-            self.recents.undo();
-            self.save_recents();
+        if clicked {
             self.toast = None;
-            self.undo_toast = None;
+            match offer {
+                ToastOffer::Undo => {
+                    self.recents.undo();
+                    self.save_recents();
+                    self.undo_toast = None;
+                }
+                ToastOffer::Reopen(id) => {
+                    self.reopen_toast = None;
+                    return Some(id);
+                }
+                ToastOffer::None => {}
+            }
         } else if dismissed {
             self.toast = None;
         } else {
             ctx.request_repaint_after(remaining);
         }
+        None
     }
 
     fn snapshot(&self) -> StatusSnapshot {
@@ -729,6 +745,11 @@ impl PetardApp {
                         self.save_recents();
                     }
                     self.workspace = Some(ws);
+                    if let Ok(mut g) = self.chat.lock() {
+                        g.on_reconnect();
+                    }
+                    self.chat_dirty
+                        .store(true, std::sync::atomic::Ordering::Release);
                     self.review_view
                         .reset_project_state(prefs.display.code_font_size);
                     if let Some((seq, _)) = chat::client::project_create_marker() {
@@ -759,6 +780,13 @@ impl PetardApp {
                 Effect::SendClose => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 Effect::Stop(target) => self.spawn_guard_stop(ctx, target),
                 Effect::Toast(msg) => self.toast = Some((msg, now)),
+                Effect::ClosedToast {
+                    message,
+                    project_id,
+                } => {
+                    self.reopen_toast = Some((message.clone(), project_id));
+                    self.toast = Some((message, now));
+                }
             }
         }
     }
@@ -2477,7 +2505,9 @@ impl eframe::App for PetardApp {
             self.toast = Some((msg, Instant::now()));
         }
 
-        self.show_toast(ctx);
+        if let Some(id) = self.show_toast(ctx) {
+            self.dispatch(ctx, Event::OpenProject(id), &facts);
+        }
         window_frame::show_resize_handles(ctx);
         self.sync_settings_from_ui(ctx);
     }
@@ -3179,6 +3209,41 @@ fn spawn_status_poller(
         .ok();
 }
 
+/// The action button a toast carries, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToastOffer {
+    None,
+    Undo,
+    Reopen(String),
+}
+
+impl ToastOffer {
+    fn label(&self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Undo => Some("Undo"),
+            Self::Reopen(_) => Some("Reopen"),
+        }
+    }
+}
+
+/// Undo applies to the recents-removal toast, Reopen to the `Closed <name>.` toast; a newer toast
+/// with another message offers neither.
+fn toast_offer(
+    msg: &str,
+    undo_toast: Option<&str>,
+    can_undo: bool,
+    reopen_toast: Option<&(String, String)>,
+) -> ToastOffer {
+    if undo_toast == Some(msg) && can_undo {
+        return ToastOffer::Undo;
+    }
+    match reopen_toast {
+        Some((m, id)) if m == msg => ToastOffer::Reopen(id.clone()),
+        _ => ToastOffer::None,
+    }
+}
+
 /// Re-applies the saved default step mode when the host's in-memory default differs (it resets
 /// to Semantic Step whenever the host restarts).
 fn sync_default_mode(
@@ -3385,6 +3450,30 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_toast_offers_reopen_and_removal_toast_offers_undo() {
+        let closed = ("Closed demo.".to_string(), "p1".to_string());
+        assert_eq!(
+            toast_offer("Closed demo.", None, false, Some(&closed)),
+            ToastOffer::Reopen("p1".into())
+        );
+        assert_eq!(ToastOffer::Reopen("p1".into()).label(), Some("Reopen"));
+        assert_eq!(
+            toast_offer("Saved.", None, false, Some(&closed)),
+            ToastOffer::None,
+            "a newer toast does not inherit the Reopen button"
+        );
+        let removed = "Removed demo from Recent projects.";
+        assert_eq!(
+            toast_offer(removed, Some(removed), true, Some(&closed)),
+            ToastOffer::Undo
+        );
+        assert_eq!(
+            toast_offer(removed, Some(removed), false, None),
+            ToastOffer::None
+        );
+    }
 
     #[test]
     fn nav_auto_collapses_below_threshold() {

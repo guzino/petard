@@ -20,6 +20,7 @@ use layout::{
 use paint::PopoverAction;
 use std::collections::{BTreeSet, HashSet};
 
+const EMPTY_IR_TEXT: &str = "No IR nodes yet - launch a target or wait for project";
 const ZOOM_MIN: f32 = 0.25;
 const ZOOM_MAX: f32 = 2.5;
 const TOOLBAR_ZOOM_STEP: f32 = 1.15;
@@ -265,7 +266,7 @@ pub fn draw_ir_panel(
         let msg = if let Some(err) = &feed.last_error {
             format!("No IR yet\n{err}")
         } else {
-            "No IR nodes yet — launch a target or wait for project".into()
+            EMPTY_IR_TEXT.into()
         };
         ui.painter().text(
             canvas_rect.center(),
@@ -663,6 +664,12 @@ mod tests {
     use super::*;
     use crate::ir_graph::feed::{IrEdgeDto, IrGraphDto, IrNodeDto};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn empty_ir_line_is_ascii() {
+        assert!(EMPTY_IR_TEXT.is_ascii());
+        assert!(EMPTY_IR_TEXT.contains("yet - launch"));
+    }
 
     fn sample_graph(version: u32) -> IrGraphDto {
         IrGraphDto {

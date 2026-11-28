@@ -70,9 +70,20 @@ pub fn probe_for_key(status: HostKeyStatus) -> Option<SshProbe> {
         HostKeyStatus::Unreachable(e) => Some(SshProbe::Failed(if e.trim().is_empty() {
             "The host did not answer on that port.".into()
         } else {
-            format!("The host did not answer: {}", e.trim())
+            format!("The host did not answer: {}", dedupe_lines(&e))
         })),
     }
+}
+
+/// OpenSSH tools repeat one failure per key type or address; keep each distinct line once.
+fn dedupe_lines(text: &str) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !seen.contains(&line) {
+            seen.push(line);
+        }
+    }
+    seen.join("\n")
 }
 
 /// `~/.ssh/known_hosts`, the file OpenSSH itself checks.
@@ -363,6 +374,10 @@ impl SshFlow {
 
     /// A worker finished with something to show (the tunnel itself goes to `main.rs`).
     pub fn on_probe(&mut self, probe: SshProbe) {
+        let probe = match probe {
+            SshProbe::Failed(e) => SshProbe::Failed(dedupe_lines(&e)),
+            other => other,
+        };
         if self.job.busy() {
             self.job = Job::default();
             if let SshProbe::Failed(e) = &probe {
@@ -733,6 +748,21 @@ mod tests {
             t.trust(),
             Some(FlowAction::SshTrust { connect: false, .. })
         ));
+    }
+
+    #[test]
+    fn repeated_ssh_error_lines_show_once() {
+        let line = "getaddrinfo invalid.invalid: No such host is known.";
+        let stderr = format!("{line}\r\n{line}\r\n  {line}\n{line}\n");
+        assert!(matches!(
+            probe_for_key(HostKeyStatus::Unreachable(stderr.clone())),
+            Some(SshProbe::Failed(m)) if m == format!("The host did not answer: {line}")
+        ));
+        assert_eq!(dedupe_lines("a\nb\na\n\nb\nc"), "a\nb\nc");
+
+        let mut g = SshFlow::new(Vec::new(), None, None);
+        g.on_probe(SshProbe::Failed(stderr));
+        assert!(matches!(&g.probe, Some(SshProbe::Failed(m)) if m == line));
     }
 
     #[test]

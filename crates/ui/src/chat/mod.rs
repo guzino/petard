@@ -187,7 +187,7 @@ pub fn draw_agents_page(
         None => {}
     }
 
-    let alert = chat.action_error.as_ref().or(chat.last_error.as_ref());
+    let alert = chat.alert();
     let alert_h = if alert.is_some() {
         layout::ALERT_H
     } else {
