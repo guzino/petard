@@ -179,7 +179,8 @@ pub(crate) struct ChatMessage {
     pub session_id: String,
     #[serde(default = "default_agent_id")]
     pub agent_id: String,
-    /// "running" | "final" | "steer" | "steer_undelivered" | "review" | "system" | "stopped" | "error"
+    /// "running" | "segment" | "final" | "steer" | "steer_undelivered" | "review" | "system" |
+    /// "stopped" | "error"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,6 +310,9 @@ struct HostState {
     surface_url: String,
     /// Mid-turn human review rejections and native steer nudges, drained before each model round.
     turn_inbox: Vec<TurnInboxItem>,
+    /// `(turn assistant id, current segment id)` once a mid-turn steer split the assistant
+    /// message. The turn keeps its original id; live updates resolve to the segment.
+    assistant_segment: Option<(u64, u64)>,
     /// Revision the human approved mid-turn; the turn stops editing at the next round.
     review_stop: Option<u32>,
     last_review: Option<Value>,
@@ -416,6 +420,7 @@ impl HostState {
             last_run_binary_args: None,
             surface_url: review_client::surface_url_from_env(),
             turn_inbox: Vec::new(),
+            assistant_segment: None,
             review_stop: None,
             last_review: None,
             review_session: None,
@@ -642,6 +647,85 @@ impl HostState {
             msg_id,
             text,
         });
+    }
+
+    /// The message the turn's live updates land in: the newest assistant segment once a
+    /// mid-turn steer split `turn_msg_id`, otherwise `turn_msg_id` itself.
+    pub(crate) fn assistant_segment_id(&self, turn_msg_id: u64) -> u64 {
+        match self.assistant_segment {
+            Some((root, segment)) if root == turn_msg_id => segment,
+            _ => turn_msg_id,
+        }
+    }
+
+    /// Appends a mid-turn steer row. While the turn's assistant message is still a running
+    /// shell, it is sealed as a `segment` and a fresh running segment opens below the steer,
+    /// so post-steer tool steps, live status, gates and the final reply render after it.
+    /// In-flight (running / gated) steps, pending gate pills and usage move to the new segment.
+    pub(crate) fn push_steer_msg(&mut self, text: String, turn_id: &str) -> u64 {
+        let running = self.chat.iter().rposition(|m| {
+            m.role == "assistant"
+                && m.status.as_deref() == Some("running")
+                && m.turn_id.as_deref() == Some(turn_id)
+                && is_turn_shell_text(&m.text)
+        });
+        let Some(idx) = running else {
+            return self.push_chat_msg("user", text, Some("steer"), Some(turn_id.to_string()));
+        };
+        let prev = &mut self.chat[idx];
+        let prev_id = prev.id;
+        let shell = if prev.text.starts_with("Running stub") {
+            STUB_TURN_PLACEHOLDER
+        } else {
+            MODEL_TURN_PLACEHOLDER
+        };
+        let (in_flight, done): (Vec<_>, Vec<_>) = std::mem::take(&mut prev.tool_steps)
+            .into_iter()
+            .partition(|s| s.status == "running" || s.status == "gated");
+        prev.tool_steps = done;
+        let (pending_gates, kept_gates): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut prev.gate_resolutions)
+                .into_iter()
+                .partition(|g| {
+                    g.op_id.is_none()
+                        && in_flight
+                            .iter()
+                            .any(|s| g.tool.as_deref() == Some(s.name.as_str()))
+                });
+        prev.gate_resolutions = kept_gates;
+        let model = prev.model.clone();
+        let usage = prev.usage.take();
+        let finished_work = !prev.tool_steps.is_empty()
+            || !prev.thinking.is_empty()
+            || !prev.gate_resolutions.is_empty();
+        if finished_work {
+            prev.status = Some("segment".into());
+            prev.text = STEER_SEGMENT_TEXT.into();
+        } else {
+            // Nothing finished above the steer: move the running segment below it instead of
+            // leaving an empty sealed bubble (repeat steers while paused at one gate).
+            self.chat.remove(idx);
+        }
+
+        let steer_id = self.push_chat_msg("user", text, Some("steer"), Some(turn_id.to_string()));
+        let segment_id = self.push_chat_msg(
+            "assistant",
+            shell.into(),
+            Some("running"),
+            Some(turn_id.into()),
+        );
+        if let Some(seg) = self.chat_msg_mut(segment_id) {
+            seg.model = model;
+            seg.usage = usage;
+            seg.tool_steps = in_flight;
+            seg.gate_resolutions = pending_gates;
+        }
+        let root = match self.assistant_segment {
+            Some((root, current)) if current == prev_id => root,
+            _ => prev_id,
+        };
+        self.assistant_segment = Some((root, segment_id));
+        steer_id
     }
 
     pub(crate) fn drain_undelivered_steers(&mut self) -> usize {
@@ -1272,6 +1356,7 @@ pub(crate) fn spawn_chat_turn_locked(
     st.cancel.store(false, Ordering::SeqCst);
     st.last_error = None;
     st.turn_inbox.clear();
+    st.assistant_segment = None;
     st.review_stop = None;
     st.turn_epoch = st.turn_epoch.wrapping_add(1);
     st.status = HostStatus::Starting;
@@ -1317,6 +1402,12 @@ pub(crate) fn spawn_chat_turn_locked(
 
 const MODEL_TURN_PLACEHOLDER: &str = "Running model turn...";
 const STUB_TURN_PLACEHOLDER: &str = "Running stub turn...";
+/// Text of an assistant segment sealed by a mid-turn steer (`status: segment`).
+pub(crate) const STEER_SEGMENT_TEXT: &str = "Steered; continuing below.";
+
+fn is_turn_shell_text(text: &str) -> bool {
+    text.starts_with("Running stub") || text.starts_with("Running model")
+}
 
 #[cfg(test)]
 pub(crate) fn turn_placeholder(model_ready: bool) -> ChatMessage {
@@ -1349,10 +1440,9 @@ pub(crate) fn push_turn_placeholder(st: &mut HostState, model_ready: bool) -> u6
 /// The in-flight turn's assistant placeholder. Review feedback or steer messages can land
 /// after it, so it is not always the last message.
 pub(crate) fn last_turn_placeholder(chat: &mut [ChatMessage]) -> Option<&mut ChatMessage> {
-    chat.iter_mut().rev().find(|m| {
-        m.role == "assistant"
-            && (m.text.starts_with("Running stub") || m.text.starts_with("Running model"))
-    })
+    chat.iter_mut()
+        .rev()
+        .find(|m| m.role == "assistant" && is_turn_shell_text(&m.text))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1562,12 +1652,7 @@ async fn handle_chat_steer(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16,
             }),
         );
     }
-    let msg_id = st.push_chat_msg(
-        "user",
-        text.clone(),
-        Some("steer"),
-        Some(req_turn_id.clone()),
-    );
+    let msg_id = st.push_steer_msg(text.clone(), &req_turn_id);
     st.push_steer_inbox(text, Some(msg_id));
     let rev = st.bump_chat_rev();
     publish_chat_state(&mut st);
@@ -4098,6 +4183,67 @@ pub(crate) mod tests {
         last_turn_placeholder(&mut chat).unwrap().text = "done".into();
         assert_eq!(chat[1].text, "done");
         assert!(last_turn_placeholder(&mut chat).is_none());
+    }
+
+    fn done_step(id: &str) -> ChatToolStep {
+        ChatToolStep {
+            id: id.into(),
+            op_id: None,
+            round: 1,
+            name: "read_memory".into(),
+            status: "ok".into(),
+            duration_ms: None,
+            args_preview: None,
+            output_preview: None,
+        }
+    }
+
+    #[test]
+    fn steer_seals_each_segment_and_resolves_the_turn_id_to_the_newest() {
+        let mut st = HostState::new("127.0.0.1:1".into(), std::env::temp_dir(), model(false));
+        st.push_chat_msg("user", "go".into(), None, Some("t-1".into()));
+        let root = push_turn_placeholder(&mut st, false);
+        st.chat_msg_mut(root).unwrap().turn_id = Some("t-1".into());
+        st.chat_msg_mut(root)
+            .unwrap()
+            .tool_steps
+            .push(done_step("a"));
+
+        let s1 = st.push_steer_msg("one".into(), "t-1");
+        let seg1 = st.assistant_segment_id(root);
+        assert_ne!(seg1, root);
+        st.chat_msg_mut(seg1)
+            .unwrap()
+            .tool_steps
+            .push(done_step("b"));
+        let s2 = st.push_steer_msg("two".into(), "t-1");
+        let seg2 = st.assistant_segment_id(root);
+        assert_ne!(seg2, seg1);
+
+        let ids: Vec<u64> = st.chat.iter().skip(1).map(|m| m.id).collect();
+        assert_eq!(ids, [root, s1, seg1, s2, seg2]);
+        let status = |id: u64| st.chat.iter().find(|m| m.id == id).unwrap().status.clone();
+        assert_eq!(status(root).as_deref(), Some("segment"));
+        assert_eq!(status(seg1).as_deref(), Some("segment"));
+        assert_eq!(status(seg2).as_deref(), Some("running"));
+        let tail = st.chat.last().unwrap();
+        assert_eq!(tail.text, STUB_TURN_PLACEHOLDER);
+        assert_eq!(tail.turn_id.as_deref(), Some("t-1"));
+        assert!(last_turn_placeholder(&mut st.chat).is_some_and(|m| m.id == seg2));
+    }
+
+    #[test]
+    fn steer_after_the_reply_text_landed_or_for_another_turn_only_appends() {
+        let mut st = HostState::new("127.0.0.1:1".into(), std::env::temp_dir(), model(false));
+        let root = push_turn_placeholder(&mut st, false);
+        st.chat_msg_mut(root).unwrap().turn_id = Some("t-1".into());
+        let s0 = st.push_steer_msg("other turn".into(), "t-2");
+        st.chat_msg_mut(root).unwrap().text = "final answer".into();
+        let s1 = st.push_steer_msg("late".into(), "t-1");
+        let ids: Vec<u64> = st.chat.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [root, s0, s1]);
+        assert_eq!(st.chat[0].status.as_deref(), Some("running"));
+        assert_eq!(st.assistant_segment_id(root), root);
     }
 
     #[test]

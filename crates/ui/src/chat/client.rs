@@ -151,8 +151,8 @@ pub struct ChatMessage {
     pub text: String,
     #[serde(default)]
     pub turn_id: Option<String>,
-    /// Host message status: `running` | `final` | `steer` | `steer_undelivered` | `review` |
-    /// `system` | `stopped` | `error` (older payloads called it `kind`).
+    /// Host message status: `running` | `segment` | `final` | `steer` | `steer_undelivered` |
+    /// `review` | `system` | `stopped` | `error` (older payloads called it `kind`).
     #[serde(default, alias = "kind")]
     pub status: Option<String>,
     #[serde(default)]
@@ -209,6 +209,12 @@ impl ChatMessage {
                         || self.text == SENDING_PLACEHOLDER)
             }
         }
+    }
+
+    /// Assistant work the host sealed when a mid-turn steer landed; the turn continues in a
+    /// newer assistant message below the steer.
+    pub fn is_steer_segment(&self) -> bool {
+        self.role == "assistant" && self.status.as_deref() == Some("segment")
     }
 }
 
