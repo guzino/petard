@@ -12,7 +12,7 @@
 #[path = "markdown.rs"]
 pub mod markdown;
 
-use super::client::{ChatMessage, ChatToolStep, GateResolution};
+use super::client::{is_ready_banner, ChatMessage, ChatToolStep, GateResolution};
 use super::layout;
 use super::timeline::{self, TimelineLink};
 use crate::icons;
@@ -313,10 +313,20 @@ pub fn show(
                 if top_spacer > 0.0 {
                     ui.add_space(top_spacer);
                 }
+                let first_shown = messages.iter().position(|m| !is_ready_banner(m));
                 for i in render_range.clone() {
                     let msg = &messages[i];
+                    if is_ready_banner(msg) {
+                        // The dock paints it above the composer.
+                        state.measured_heights.insert(msg_key(i, msg), 0.0);
+                        continue;
+                    }
                     let before_y = ui.cursor().top();
-                    ui.add_space(if i == 0 { 12.0 } else { TURN_GAP });
+                    ui.add_space(if Some(i) == first_shown {
+                        12.0
+                    } else {
+                        TURN_GAP
+                    });
                     let is_active_assistant = Some(i) == last_assistant_idx
                         && (msg.is_placeholder() || state.waiting_model_since.is_some());
                     message(ui, t, i, msg, geom.col_w, is_active_assistant, state);
