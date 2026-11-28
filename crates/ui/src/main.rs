@@ -23,6 +23,7 @@ mod readiness;
 mod review;
 mod settings;
 mod settings_modal;
+mod shell;
 mod shortcuts;
 mod ssh_tunnel;
 mod theme;
@@ -184,7 +185,6 @@ const NAV_WIDTH_EXPANDED: f32 = 180.0;
 const NAV_WIDTH_COLLAPSED: f32 = 64.0;
 const NAV_AUTO_COLLAPSE_WIDTH: f32 = 1020.0;
 
-const NAV_RAIL_BG: Color32 = Color32::from_rgb(0x0E, 0x11, 0x17);
 // Left-to-right gradient stops sampled from `media/menu-design.png` (selected IR Graph pill):
 // brighter purple-violet on the left fading smoothly to dimmer dark slate-indigo on the right.
 const NAV_ITEM_SELECTED_FILL_LEFT: Color32 = Color32::from_rgb(0x23, 0x1E, 0x4A);
@@ -193,7 +193,7 @@ const NAV_ITEM_SELECTED_BORDER_LEFT: Color32 = Color32::from_rgb(0x5A, 0x44, 0x9
 const NAV_ITEM_SELECTED_BORDER_RIGHT: Color32 = Color32::from_rgb(0x24, 0x23, 0x40);
 const NAV_ITEM_SELECTED_ICON: Color32 = Color32::from_rgb(0x8E, 0x6B, 0xFF);
 const NAV_ITEM_SELECTED_TEXT: Color32 = Color32::from_rgb(0xF2, 0xF5, 0xFA);
-const NAV_ITEM_HOVER_FILL: Color32 = Color32::from_rgb(0x14, 0x18, 0x22);
+const NAV_ITEM_HOVER_FILL: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
 const NAV_ITEM_HOVER_BORDER: Color32 = Color32::from_rgb(0x23, 0x2A, 0x38);
 const NAV_ITEM_IDLE_INK: Color32 = Color32::from_rgb(0x9A, 0xA4, 0xB8);
 
@@ -248,6 +248,7 @@ const TOAST_SECS: u64 = 12;
 
 struct PetardApp {
     tokens: Tokens,
+    backdrop: shell::ShellBackdropCache,
     settings: SettingsStore,
     toast: Option<(String, Instant)>,
     logo: BrandLogo,
@@ -393,6 +394,7 @@ impl PetardApp {
             .join(" ");
         let mut app = Self {
             tokens,
+            backdrop: shell::ShellBackdropCache::default(),
             settings,
             toast: (!notice.is_empty()).then(|| (notice, Instant::now())),
             logo,
@@ -1712,7 +1714,7 @@ impl PetardApp {
         let entry_ui = &mut self.entry_ui;
         let logo = &mut self.entry_logo;
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(t.bg_deep))
+            .frame(Frame::NONE.fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 actions = entry::show(ui, t, &model, entry_ui, Some(logo));
             });
@@ -1866,26 +1868,22 @@ impl PetardApp {
         } else {
             NAV_WIDTH_EXPANDED
         };
-        let nav_resp = egui::SidePanel::left("nav")
+        let _nav_resp = egui::SidePanel::left("nav")
             .exact_width(nav_width)
             .resizable(false)
             .frame(
                 Frame::NONE
-                    .fill(NAV_RAIL_BG)
-                    .inner_margin(egui::Margin::symmetric(10, 12)),
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin {
+                        left: 10,
+                        right: 10,
+                        top: 4,
+                        bottom: 4,
+                    }),
             )
             .show(ctx, |ui| {
                 draw_nav(ui, t, &mut ws.nav, collapsed);
             });
-        // Quiet 1 px right border separating the rail from the page canvas.
-        let nav_rect = nav_resp.response.rect;
-        ctx.layer_painter(nav_resp.response.layer_id).line_segment(
-            [
-                egui::pos2(nav_rect.right() - 0.5, nav_rect.top()),
-                egui::pos2(nav_rect.right() - 0.5, nav_rect.bottom()),
-            ],
-            Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
-        );
 
         let live_target_attached = ir_feed
             .graph
@@ -1966,144 +1964,167 @@ impl PetardApp {
         let mut ir_memory_link: Option<MemoryDeepLink> = None;
         let mut chat_actions: Vec<chat::ChatAction> = Vec::new();
 
+        let screen_w = ctx.screen_rect().width();
+        let review_drawer_mode = review::layout::is_drawer_mode(screen_w, self.review_view.mode);
+        let right_margin = if review_drawer_mode {
+            shell::outer_right_bezel(screen_w) as i8
+        } else {
+            0
+        };
+
         egui::CentralPanel::default()
             .frame(
                 Frame::NONE
-                    .fill(t.bg_deep)
-                    .inner_margin(egui::Margin::same(12)),
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: right_margin,
+                        top: 0,
+                        bottom: 0,
+                    }),
             )
             .show(ctx, |ui| {
-                // Pages sit flush on --bg-deep (no nested panel card).
-                match ws.nav {
-                    NavId::Agents => {
-                        let run_view = self
-                            .run_store
-                            .lock()
-                            .map(|g| g.view.clone())
-                            .unwrap_or_default();
-                        let matrix = transport::compute_control_matrix(&run_view);
-                        let run = match &run_view {
-                            transport::HostRunView::Live(r) => Some(r.as_ref()),
-                            _ => None,
-                        };
-                        let host = snap.host.as_ref();
-                        let page = chat::ChatPage {
-                            chat,
-                            run,
-                            mode_enabled: matrix.mode_dropdown.enabled,
-                            mode_tooltip: matrix.mode_dropdown.tooltip.clone(),
-                            stop_enabled: matrix.stop.enabled,
-                            model_label: chat_model_label(host, chat),
-                            model_tooltip: chat_model_tooltip(host, chat),
-                            target_label: extract_live_target_labels(ir_feed).into_iter().next(),
-                            surface_label: endpoints::current().surface_authority().to_string(),
-                            mentions: if ws.chat_draft.contains('@') {
-                                build_chat_mentions(
-                                    ir_feed,
-                                    &ws.memory_live,
-                                    ws.memory_view.chosen_target.as_deref(),
-                                    &self.review_feed,
-                                )
-                            } else {
-                                Vec::new()
-                            },
-                        };
-                        ws.chat_view.stream.sync_waiting_model(
-                            run.and_then(|r| r.substate)
-                                == Some(transport::RunSubstate::WaitingModel),
-                        );
-                        ws.chat_view.stream.sync_live_run(run);
-                        let focus_now = std::mem::take(&mut ws.focus_chat_composer);
-                        chat_actions = chat::draw_agents_page(
-                            ui,
-                            t,
-                            &page,
-                            &mut ws.chat_view,
-                            &mut ws.chat_draft,
-                            &self.chat,
-                            focus_now,
-                        );
-                        if let Some(reuse_text) = ws.chat_view.stream.take_pending_reuse() {
-                            ws.chat_draft = reuse_text;
-                            ws.focus_chat_composer = true;
-                        }
-                        for link in ws.chat_view.stream.take_pending_links() {
-                            match link {
-                                chat::stream::StreamDeepLink::MemoryAddr { raw, addr } => {
-                                    ws.memory_view.queue_deep_link(MemoryDeepLink::Address {
-                                        addr: Some(addr),
-                                        label: raw,
-                                        ir_node_id: String::new(),
-                                    });
-                                    ws.nav = NavId::Memory;
-                                }
-                                chat::stream::StreamDeepLink::ConsoleOp { op_id, tool } => {
-                                    ws.console_flash = Some(ConsoleFlash::new(op_id, tool));
-                                    ws.nav = NavId::Console;
-                                }
-                                chat::stream::StreamDeepLink::ReviewRev(_rev) => {
-                                    if self.review_view.mode == ReviewMode::Collapsed {
-                                        self.review_view.reopen_from_collapsed();
+                let inner_margin = egui::Margin::same(12);
+                let avail = ui.available_size();
+                let inner_w = (avail.x - inner_margin.sum().x).max(1.0);
+                let inner_h = (avail.y - inner_margin.sum().y).max(1.0);
+                shell::island_frame(t, inner_margin).show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(inner_w, inner_h));
+                    ui.set_max_width(inner_w);
+                    match ws.nav {
+                        NavId::Agents => {
+                            let run_view = self
+                                .run_store
+                                .lock()
+                                .map(|g| g.view.clone())
+                                .unwrap_or_default();
+                            let matrix = transport::compute_control_matrix(&run_view);
+                            let run = match &run_view {
+                                transport::HostRunView::Live(r) => Some(r.as_ref()),
+                                _ => None,
+                            };
+                            let host = snap.host.as_ref();
+                            let page = chat::ChatPage {
+                                chat,
+                                run,
+                                mode_enabled: matrix.mode_dropdown.enabled,
+                                mode_tooltip: matrix.mode_dropdown.tooltip.clone(),
+                                stop_enabled: matrix.stop.enabled,
+                                model_label: chat_model_label(host, chat),
+                                model_tooltip: chat_model_tooltip(host, chat),
+                                target_label: extract_live_target_labels(ir_feed)
+                                    .into_iter()
+                                    .next(),
+                                surface_label: endpoints::current().surface_authority().to_string(),
+                                mentions: if ws.chat_draft.contains('@') {
+                                    build_chat_mentions(
+                                        ir_feed,
+                                        &ws.memory_live,
+                                        ws.memory_view.chosen_target.as_deref(),
+                                        &self.review_feed,
+                                    )
+                                } else {
+                                    Vec::new()
+                                },
+                            };
+                            ws.chat_view.stream.sync_waiting_model(
+                                run.and_then(|r| r.substate)
+                                    == Some(transport::RunSubstate::WaitingModel),
+                            );
+                            ws.chat_view.stream.sync_live_run(run);
+                            let focus_now = std::mem::take(&mut ws.focus_chat_composer);
+                            chat_actions = chat::draw_agents_page(
+                                ui,
+                                t,
+                                &page,
+                                &mut ws.chat_view,
+                                &mut ws.chat_draft,
+                                &self.chat,
+                                focus_now,
+                            );
+                            if let Some(reuse_text) = ws.chat_view.stream.take_pending_reuse() {
+                                ws.chat_draft = reuse_text;
+                                ws.focus_chat_composer = true;
+                            }
+                            for link in ws.chat_view.stream.take_pending_links() {
+                                match link {
+                                    chat::stream::StreamDeepLink::MemoryAddr { raw, addr } => {
+                                        ws.memory_view.queue_deep_link(MemoryDeepLink::Address {
+                                            addr: Some(addr),
+                                            label: raw,
+                                            ir_node_id: String::new(),
+                                        });
+                                        ws.nav = NavId::Memory;
+                                    }
+                                    chat::stream::StreamDeepLink::ConsoleOp { op_id, tool } => {
+                                        ws.console_flash = Some(ConsoleFlash::new(op_id, tool));
+                                        ws.nav = NavId::Console;
+                                    }
+                                    chat::stream::StreamDeepLink::ReviewRev(_rev) => {
+                                        if self.review_view.mode == ReviewMode::Collapsed {
+                                            self.review_view.reopen_from_collapsed();
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    NavId::IrGraph => {
-                        ir_memory_link = ir_graph::draw_ir_panel(
-                            ui,
-                            t,
-                            "SEMANTIC IR GRAPH",
-                            ir_feed,
-                            &mut ws.ir_view,
-                        );
-                    }
-                    NavId::Memory => {
-                        let review_snap = self
-                            .review_feed
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
-                        let run_snap = self.run_store.lock().map(|g| g.clone()).unwrap_or_default();
-                        let mut mem_model = memory::feed::MemoryModel::from_sources(
-                            ir_feed,
-                            bus,
-                            &review_snap,
-                            &run_snap,
-                            snap,
-                        );
-                        ws.memory_live.drain_ws_inbox();
-                        let agent_pid = mem_model.active_pid.clone();
-                        let chosen = ws.memory_view.chosen_target.clone();
-                        let probe = memory::feed::LiveView::capture(
-                            &ws.memory_live,
-                            chosen.as_deref(),
-                            agent_pid.as_deref(),
-                        );
-                        ws.memory_live.tick(probe.target_id());
-                        mem_model.apply_live(memory::feed::LiveView::capture(
-                            &ws.memory_live,
-                            chosen.as_deref(),
-                            agent_pid.as_deref(),
-                        ));
-                        let code_font = self.settings.get().display.code_font_size;
-                        let (acts, _) = memory::draw_memory_panel_live(
-                            ui,
-                            t,
-                            &mem_model,
-                            &mut ws.memory_view,
-                            code_font,
-                            Some(&ws.memory_live),
-                        );
-                        memory_actions = acts;
-                        if ws.memory_live.take_review_refresh() {
-                            self.review_dirty
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        NavId::IrGraph => {
+                            ir_memory_link = ir_graph::draw_ir_panel(
+                                ui,
+                                t,
+                                "SEMANTIC IR GRAPH",
+                                ir_feed,
+                                &mut ws.ir_view,
+                            );
                         }
+                        NavId::Memory => {
+                            let review_snap = self
+                                .review_feed
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            let run_snap =
+                                self.run_store.lock().map(|g| g.clone()).unwrap_or_default();
+                            let mut mem_model = memory::feed::MemoryModel::from_sources(
+                                ir_feed,
+                                bus,
+                                &review_snap,
+                                &run_snap,
+                                snap,
+                            );
+                            ws.memory_live.drain_ws_inbox();
+                            let agent_pid = mem_model.active_pid.clone();
+                            let chosen = ws.memory_view.chosen_target.clone();
+                            let probe = memory::feed::LiveView::capture(
+                                &ws.memory_live,
+                                chosen.as_deref(),
+                                agent_pid.as_deref(),
+                            );
+                            ws.memory_live.tick(probe.target_id());
+                            mem_model.apply_live(memory::feed::LiveView::capture(
+                                &ws.memory_live,
+                                chosen.as_deref(),
+                                agent_pid.as_deref(),
+                            ));
+                            let code_font = self.settings.get().display.code_font_size;
+                            let (acts, _) = memory::draw_memory_panel_live(
+                                ui,
+                                t,
+                                &mem_model,
+                                &mut ws.memory_view,
+                                code_font,
+                                Some(&ws.memory_live),
+                            );
+                            memory_actions = acts;
+                            if ws.memory_live.take_review_refresh() {
+                                self.review_dirty
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        NavId::Console => draw_console(ui, t, bus, &mut ws.console_flash),
+                        other => draw_nav_stub(ui, t, other),
                     }
-                    NavId::Console => draw_console(ui, t, bus, &mut ws.console_flash),
-                    other => draw_nav_stub(ui, t, other),
-                }
+                });
             });
 
         if let Some(link) = ir_memory_link {
@@ -2244,6 +2265,7 @@ impl eframe::App for PetardApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.backdrop.paint(ctx);
         // Keep console log lines live without busy-looping.
         if self
             .last_poll
@@ -2377,7 +2399,7 @@ impl eframe::App for PetardApp {
         let mut bar_rect = egui::Rect::NOTHING;
         egui::TopBottomPanel::top("top_bar")
             .exact_height(theme::TITLEBAR_H)
-            .frame(Frame::NONE.fill(t.bg_deep))
+            .frame(Frame::NONE.fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 bar_rect = ui.max_rect();
                 let logo_tex = self.logo.texture(ctx);
@@ -2509,6 +2531,7 @@ impl eframe::App for PetardApp {
         if let Some(id) = self.show_toast(ctx) {
             self.dispatch(ctx, Event::OpenProject(id), &facts);
         }
+        shell::paint_window_rim(ctx, &self.tokens);
         window_frame::show_resize_handles(ctx);
         self.sync_settings_from_ui(ctx);
     }
@@ -3549,7 +3572,7 @@ mod tests {
                     .resizable(false)
                     .frame(
                         Frame::NONE
-                            .fill(NAV_RAIL_BG)
+                            .fill(Color32::TRANSPARENT)
                             .inner_margin(egui::Margin::symmetric(10, 12)),
                     )
                     .show(ctx, |ui| {

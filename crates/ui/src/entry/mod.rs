@@ -209,6 +209,22 @@ pub fn show(
     let mut out = Vec::new();
     let l = layout::compute(ui.max_rect());
     brand_band(ui, t, m, &l, logo, &mut out);
+
+    // Subtle recessed matte island behind the Actions + Recent Projects stage so Entry shares
+    // the Workspace shell language without shifting any layout rects.
+    let island_rect = l
+        .content
+        .expand2(Vec2::new(14.0, 10.0))
+        .intersect(ui.max_rect());
+    if island_rect.width() > 24.0 && island_rect.height() > 24.0 {
+        ui.painter().rect(
+            island_rect,
+            CornerRadius::same(crate::shell::ISLAND_RADIUS),
+            t.bg_island,
+            egui::Stroke::new(1.0_f32, t.island_rim),
+            egui::StrokeKind::Inside,
+        );
+    }
     if let Some(footer) = l.footer {
         let font = FontId::proportional(11.0);
         let text = fit_text(ui.ctx(), m.footer, &font, l.content.width(), Elide::End);
@@ -250,7 +266,6 @@ fn brand_band(
     out: &mut Vec<EntryAction>,
 ) {
     let painter = ui.painter().clone();
-    painter.rect_filled(l.band, 0.0, t.bg_chrome);
     let inner = l.band_inner;
     let mid_y = inner.center().y;
 

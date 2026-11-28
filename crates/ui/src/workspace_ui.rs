@@ -106,43 +106,49 @@ pub fn show_drift_banner(ctx: &egui::Context, t: &Tokens, banner: &Banner) -> Op
     let msg = drift_message(banner)?;
     let follow = matches!(banner, Banner::ProjectSwitched(_));
     let mut action = None;
-    let resp = egui::TopBottomPanel::top("workspace_drift_banner")
-        .exact_height(DRIFT_BANNER_H)
+    let _resp = egui::TopBottomPanel::top("workspace_drift_banner")
+        .exact_height(DRIFT_BANNER_H + crate::shell::SHELL_GUTTER_Y)
         .frame(
             Frame::NONE
-                .fill(t.bg_chrome)
-                .inner_margin(egui::Margin::symmetric(12, 0)),
+                .fill(egui::Color32::TRANSPARENT)
+                .inner_margin(egui::Margin {
+                    left: 10,
+                    right: 10,
+                    top: 0,
+                    bottom: crate::shell::SHELL_GUTTER_Y as i8,
+                }),
         )
         .show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(msg).size(12.0).color(t.amber));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let back =
-                        egui::Button::new(RichText::new("Back to start").color(t.ink)).frame(false);
-                    if ui.add(back).clicked() {
-                        action = Some(DriftAction::BackToStart);
-                    }
-                    if follow
-                        && ui
-                            .add(
-                                egui::Button::new(RichText::new("Follow").color(t.cyan))
-                                    .frame(false),
-                            )
-                            .clicked()
-                    {
-                        action = Some(DriftAction::Follow);
-                    }
+            Frame::NONE
+                .fill(t.bg_island)
+                .corner_radius(egui::CornerRadius::same(crate::shell::ISLAND_RADIUS))
+                .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.40)))
+                .inner_margin(egui::Margin::symmetric(10, 0))
+                .show(ui, |ui| {
+                    ui.set_min_height(DRIFT_BANNER_H - 2.0);
+                    ui.horizontal_centered(|ui| {
+                        ui.label(RichText::new(msg).size(12.0).color(t.amber));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let back =
+                                egui::Button::new(RichText::new("Back to start").color(t.ink))
+                                    .frame(false);
+                            if ui.add(back).clicked() {
+                                action = Some(DriftAction::BackToStart);
+                            }
+                            if follow
+                                && ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Follow").color(t.cyan))
+                                            .frame(false),
+                                    )
+                                    .clicked()
+                            {
+                                action = Some(DriftAction::Follow);
+                            }
+                        });
+                    });
                 });
-            });
         });
-    let r = resp.response.rect;
-    ctx.layer_painter(resp.response.layer_id).line_segment(
-        [
-            egui::pos2(r.left(), r.bottom() - 0.5),
-            egui::pos2(r.right(), r.bottom() - 0.5),
-        ],
-        Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
-    );
     action
 }
 

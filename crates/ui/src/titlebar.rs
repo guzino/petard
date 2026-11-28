@@ -1053,15 +1053,6 @@ pub fn show(
         }
     }
 
-    // 5. Quiet 1 px bottom hairline matching the sidebar rail border.
-    ui.painter().line_segment(
-        [
-            Pos2::new(bar_rect.left(), bar_rect.bottom() - 0.5),
-            Pos2::new(bar_rect.right(), bar_rect.bottom() - 0.5),
-        ],
-        Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
-    );
-
     actions
 }
 
@@ -1215,7 +1206,7 @@ fn caption_btn(
                 let knockout = if fill != Color32::TRANSPARENT {
                     fill
                 } else {
-                    t.bg_deep
+                    crate::shell::sample_backdrop_color(rect.center(), ui.ctx().screen_rect())
                 };
                 p.rect_stroke(back, CornerRadius::ZERO, stroke, StrokeKind::Inside);
                 p.rect_filled(front, CornerRadius::ZERO, knockout);
