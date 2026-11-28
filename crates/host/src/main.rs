@@ -198,6 +198,20 @@ pub(crate) struct ChatMessage {
     pub gate_resolutions: Vec<GateResolution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<provider::TokenUsage>,
+    /// Facts command this user message invoked: `{ id, invocation, rel_path, args,
+    /// expanded_chars }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Value>,
+    /// The prompt the model got for a `/command` message (`text` keeps `/slug args`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded_text: Option<String>,
+}
+
+impl ChatMessage {
+    /// What the model sees for this message in later turns.
+    pub(crate) fn model_text(&self) -> &str {
+        self.expanded_text.as_deref().unwrap_or(&self.text)
+    }
 }
 
 #[cfg(test)]
@@ -218,6 +232,8 @@ impl ChatMessage {
             tool_steps: Vec::new(),
             gate_resolutions: Vec::new(),
             usage: None,
+            command: None,
+            expanded_text: None,
         }
     }
 }
@@ -619,6 +635,8 @@ impl HostState {
             tool_steps: Vec::new(),
             gate_resolutions: Vec::new(),
             usage: None,
+            command: None,
+            expanded_text: None,
         });
         id
     }
@@ -1530,20 +1548,38 @@ fn check_chat_project_ready(project: Option<&Project>) -> Result<(), String> {
 
 /// Atomic `POST /chat`: validates, appends user + running assistant placeholder, and spawns
 /// the turn under a single `HostState` lock so concurrent sends can never race or orphan.
+/// `command: { id, args? }` (or a leading `/slug args` naming an enabled Facts command) is
+/// recorded as `/slug args` and the turn runs on the expanded prompt.
 async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
-    let text = body
+    let message = body
         .get("message")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let Some(text) = text else {
+        .filter(|s| !s.is_empty());
+    let command = body.get("command").filter(|v| !v.is_null());
+    if message.is_none() && command.is_none() {
         return (400, json!({ "ok": false, "error": "message required" }));
-    };
+    }
     let agent_id = match validate_agent_id(body) {
         Ok(id) => id,
         Err(err) => return err,
     };
+    let expansion = if command.is_some() || message.is_some_and(|m| m.starts_with('/')) {
+        match facts::resolve_command(state, message, command).await {
+            Ok(x) => x,
+            Err(reply) => return reply,
+        }
+    } else {
+        None
+    };
+    let text = match &expansion {
+        Some(x) => x.display.clone(),
+        None => message.unwrap_or_default().to_string(),
+    };
+    let turn_text = expansion
+        .as_ref()
+        .map(|x| x.prompt.clone())
+        .unwrap_or_else(|| text.clone());
 
     let mut st = state.lock().await;
     if let Err(err) = check_chat_project_ready(st.project.as_ref()) {
@@ -1574,8 +1610,12 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
 
     let model_ready = st.model.ready();
     let user_msg_id = st.push_chat_msg("user", text.clone(), None, None);
+    if let (Some(x), Some(m)) = (&expansion, st.chat_msg_mut(user_msg_id)) {
+        m.command = Some(x.summary());
+        m.expanded_text = Some(x.prompt.clone());
+    }
     let assistant_msg_id = push_turn_placeholder(&mut st, model_ready);
-    if !spawn_chat_turn_locked(&mut st, state, text.clone(), Some(assistant_msg_id)) {
+    if !spawn_chat_turn_locked(&mut st, state, turn_text, Some(assistant_msg_id)) {
         st.chat
             .retain(|m| m.id != user_msg_id && m.id != assistant_msg_id);
         return (
@@ -1599,6 +1639,9 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
     if let Some(obj) = out.as_object_mut() {
         obj.insert("ok".into(), json!(true));
         obj.insert("accepted_message".into(), json!(text));
+        if let Some(x) = &expansion {
+            obj.insert("command".into(), x.summary());
+        }
         obj.insert("message_id".into(), json!(user_msg_id));
         obj.insert("assistant_message_id".into(), json!(assistant_msg_id));
         obj.insert("turn_id".into(), json!(turn_id));
@@ -3979,6 +4022,7 @@ pub(crate) mod tests {
                 std::collections::VecDeque::new(),
             )),
             script_log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            script_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 

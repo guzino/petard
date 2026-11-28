@@ -559,7 +559,18 @@ async fn get_rescan_since_epoch_and_item_fetch() {
     assert!(epoch > 0);
     assert!(body["items"].as_array().unwrap().len() >= 8);
     assert!(!body["detected"].as_array().unwrap().is_empty());
-    assert_eq!(body["tools"], json!([]));
+    let tool_ids: Vec<&str> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert!(
+        tool_ids.contains(&"tool:builtin:workspace_read"),
+        "{tool_ids:?}"
+    );
+    assert!(tool_ids.contains(&"tool:mcp:github"), "{tool_ids:?}");
+    assert_eq!(body["detached_tools"], json!([]));
     let long = body["items"]
         .as_array()
         .unwrap()
@@ -1243,9 +1254,9 @@ async fn import_links_ignores_and_trusts_with_git_exclude() {
             "path_not_allowed",
         ),
         (
-            json!({ "mode": "copy", "paths": [".clinerules"] }),
-            400,
-            "unsupported_mode",
+            json!({ "mode": "copy", "paths": ["src/lib.rs"] }),
+            403,
+            "path_not_allowed",
         ),
         (
             json!({ "mode": "nuke", "paths": [".clinerules"] }),
@@ -1326,8 +1337,8 @@ async fn override_put_toggles_without_etag_and_persists() {
     for (payload, code, error) in [
         (
             json!({ "raw_text": "x", "expected_etag": "e" }),
-            400,
-            "content_edit_unsupported",
+            403,
+            "not_linked",
         ),
         (json!({ "precedence": 99_999 }), 400, "bad_request"),
         (json!({ "enabled": "no" }), 400, "bad_request"),
@@ -1398,5 +1409,549 @@ async fn compiled_route_returns_the_exact_section_and_path_attachments() {
     assert_eq!(none["attachment_text"], Value::Null);
     let (c, _) = call(&state, "POST", "/facts/compiled", "").await;
     assert_eq!(c, 405);
+    let _ = fs::remove_dir_all(&root);
+}
+
+const SOLID: &str = "/facts/items/rule%3Acursor%3A.cursor%2Frules%2Fsolid.mdc";
+
+async fn item(state: &Arc<Mutex<HostState>>, path: &str) -> Value {
+    let (code, body) = call(state, "GET", path, "").await;
+    assert_eq!(code, 200, "{body}");
+    body["item"].clone()
+}
+
+#[tokio::test]
+async fn content_put_keeps_bom_crlf_and_unknown_keys_and_checks_the_etag() {
+    let root = fixture_repo("edit");
+    let (state, mut rx) = state_with(Some(&root), "local").await;
+    let (surface, mut touches) =
+        crate::review_client::test_support::fake_surface(|_, _| (200, "{}".into())).await;
+    state.lock().await.surface_url = surface;
+    let before = item(&state, SOLID).await;
+    let etag0 = before["etag"].as_str().unwrap().to_string();
+    drain(&mut rx);
+
+    let (code, body) = send(
+        &state,
+        "PUT",
+        SOLID,
+        "",
+        json!({ "expected_etag": etag0, "description": "SOLID v2", "body": "# SOLID\nNew body\n" }),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    let on_disk = fs::read(root.join(".cursor/rules/solid.mdc")).unwrap();
+    let want = format!(
+        "\u{feff}---\r\ndescription: SOLID v2\r\n{SOLID_EXTRA}alwaysApply: true\r\n---\r\n# SOLID\r\nNew body\r\n"
+    );
+    assert_eq!(String::from_utf8(on_disk).unwrap(), want);
+    assert_eq!(body["item"]["rule_meta"]["description"], "SOLID v2");
+    assert_eq!(body["item"]["rule_meta"]["extra_frontmatter"], SOLID_EXTRA);
+    assert_eq!(body["item"]["has_bom"], true);
+    let etag1 = body["item"]["etag"].as_str().unwrap().to_string();
+    assert_ne!(etag1, etag0);
+    let events = drain(&mut rx);
+    assert_eq!(events.last().unwrap()["reason"], "edit");
+    let (_, _, touch) = touches.recv().await.expect("review touch");
+    assert!(touch.contains(".cursor/rules/solid.mdc"), "{touch}");
+
+    let (code, body) = send(
+        &state,
+        "PUT",
+        SOLID,
+        "",
+        json!({ "expected_etag": etag0, "raw_text": "lost" }),
+    )
+    .await;
+    assert_eq!((code, body["error"].as_str()), (409, Some("etag_mismatch")));
+    assert_eq!(body["current"]["etag"], etag1);
+    assert_eq!(body["current_etag"], etag1);
+
+    let (code, body) = send(
+        &state,
+        "PUT",
+        SOLID,
+        "",
+        json!({
+            "expected_etag": etag1,
+            "rule_meta": { "apply_mode": "auto_glob", "globs": ["src/**/*.rs"] },
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["item"]["apply_mode"], "auto_glob");
+    assert_eq!(body["item"]["rule_meta"]["globs"], json!(["src/**/*.rs"]));
+    assert_eq!(body["warnings"], json!([]));
+    let text = fs::read_to_string(root.join(".cursor/rules/solid.mdc")).unwrap();
+    assert!(
+        text.contains("alwaysApply: false\r\nglobs: src/**/*.rs\r\n---\r\n"),
+        "{text}"
+    );
+    assert!(text.contains(SOLID_EXTRA));
+
+    let etag2 = body["item"]["etag"].as_str().unwrap().to_string();
+    let (code, body) = send(
+        &state,
+        "PUT",
+        SOLID,
+        "",
+        json!({ "expected_etag": etag2, "raw_text": "---\nalwaysApply: true\n---\nraw\n", "precedence": 3 }),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        fs::read(root.join(".cursor/rules/solid.mdc")).unwrap(),
+        b"\xEF\xBB\xBF---\r\nalwaysApply: true\r\n---\r\nraw\r\n"
+    );
+    assert_eq!(body["item"]["precedence"], 3);
+
+    let etag3 = body["item"]["etag"].as_str().unwrap().to_string();
+    for (payload, code, error) in [
+        (json!({ "raw_text": "x" }), 400, "etag_required"),
+        (
+            json!({ "expected_etag": etag3, "raw_text": 5 }),
+            400,
+            "bad_request",
+        ),
+        (
+            json!({ "expected_etag": etag3, "title": "T" }),
+            422,
+            "validation_failed",
+        ),
+        (
+            json!({ "expected_etag": etag3, "rule_meta": { "apply_mode": "auto_glob", "globs": [] } }),
+            422,
+            "validation_failed",
+        ),
+        (
+            json!({ "expected_etag": etag3, "body": "x".repeat(index::MAX_FILE_BYTES as usize) }),
+            422,
+            "validation_failed",
+        ),
+    ] {
+        let (c, b) = send(&state, "PUT", SOLID, "", payload.clone()).await;
+        assert_eq!((c, b["error"].as_str()), (code, Some(error)), "{payload}");
+    }
+    let (_, b) = send(
+        &state,
+        "PUT",
+        SOLID,
+        "",
+        json!({ "expected_etag": etag3, "title": "T" }),
+    )
+    .await;
+    assert_eq!(b["warnings"][0]["code"], "not_editable");
+
+    while touches.try_recv().is_ok() {}
+    let petard = "/facts/items/rule%3Apetard%3A.petard%2Frules%2Fr.md";
+    let etag = item(&state, petard).await["etag"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (code, body) = send(
+        &state,
+        "PUT",
+        petard,
+        "",
+        json!({ "expected_etag": etag, "body": "Petard rule v2\n" }),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        fs::read_to_string(root.join(".petard/rules/r.md")).unwrap(),
+        "Petard rule v2\n"
+    );
+    assert!(
+        touches.try_recv().is_err(),
+        ".petard files are not sent to Human Review"
+    );
+
+    send(
+        &state,
+        "POST",
+        "/facts/import",
+        "",
+        json!({ "mode": "link", "paths": [".cursor/rules/huge.mdc"] }),
+    )
+    .await;
+    let huge = "/facts/items/rule%3Acursor%3A.cursor%2Frules%2Fhuge.mdc";
+    let etag = item(&state, huge).await["etag"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (c, b) = send(
+        &state,
+        "PUT",
+        huge,
+        "",
+        json!({ "expected_etag": etag, "raw_text": "x" }),
+    )
+    .await;
+    assert_eq!((c, b["error"].as_str()), (403, Some("read_only")));
+    assert_eq!(b["read_only_reason"], "too_large");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn content_put_refuses_to_write_through_a_symlink() {
+    let root = fixture_repo("symlink");
+    std::os::unix::fs::symlink(root.join("AGENTS.md"), root.join(".cursor/rules/link.mdc"))
+        .unwrap();
+    let (state, _rx) = state_with(Some(&root), "local").await;
+    send(
+        &state,
+        "POST",
+        "/facts/import",
+        "",
+        json!({ "mode": "link", "paths": [".cursor/rules/link.mdc"] }),
+    )
+    .await;
+    let link = "/facts/items/rule%3Acursor%3A.cursor%2Frules%2Flink.mdc";
+    let etag = item(&state, link).await["etag"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (c, b) = send(
+        &state,
+        "PUT",
+        link,
+        "",
+        json!({ "expected_etag": etag, "raw_text": "x" }),
+    )
+    .await;
+    assert_eq!(
+        (c, b["error"].as_str()),
+        (403, Some("symlink_refused")),
+        "{b}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("AGENTS.md")).unwrap(),
+        "# Agents\n\nUse ports and adapters.\n"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn create_then_unlink_and_delete_to_trash() {
+    let root = compile_repo("create");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let (state, mut rx) = state_with(Some(&root), "local").await;
+    call(&state, "GET", "/facts", "").await;
+    drain(&mut rx);
+
+    let rule = json!({
+        "kind": "rule", "target": "cursor_rule", "slug": "rust-style",
+        "description": "Rust", "globs": ["src/**/*.rs"], "body": "Use rustfmt."
+    });
+    let (code, body) = send(&state, "POST", "/facts/items", "", rule.clone()).await;
+    assert_eq!(code, 201, "{body}");
+    assert_eq!(
+        body["item"]["id"],
+        "rule:cursor:.cursor/rules/rust-style.mdc"
+    );
+    assert_eq!(body["item"]["link_mode"], "linked");
+    assert_eq!(body["item"]["apply_mode"], "auto_glob");
+    assert!(overrides_on_disk(&root)["linked"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(".cursor/rules/rust-style.mdc")));
+    assert_eq!(drain(&mut rx).last().unwrap()["reason"], "create");
+    let (c, b) = send(&state, "POST", "/facts/items", "", rule).await;
+    assert_eq!((c, b["error"].as_str()), (409, Some("already_exists")));
+
+    let (code, body) = send(
+        &state,
+        "POST",
+        "/facts/items",
+        "",
+        json!({ "kind": "skill", "slug": "pdf", "description": "Read PDFs", "body": "Steps" }),
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    assert_eq!(
+        body["item"]["id"],
+        "skill:petard:.petard/skills/pdf/SKILL.md"
+    );
+    assert_eq!(body["item"]["link_mode"], "petard");
+    assert_eq!(body["item"]["enabled"], true);
+    let lines = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+    assert!(lines.contains("/.petard/"));
+
+    let (c, b) = send(
+        &state,
+        "POST",
+        "/facts/items",
+        "",
+        json!({ "kind": "command", "slug": "help", "body": "x" }),
+    )
+    .await;
+    assert_eq!((c, b["error"].as_str()), (422, Some("validation_failed")));
+    assert_eq!(b["warnings"][0]["code"], "collides_with_builtin");
+    let (c, _) = call(&state, "GET", "/facts/items", "").await;
+    assert_eq!(c, 405);
+
+    let rust = "/facts/items/rule%3Acursor%3A.cursor%2Frules%2Frust-style.mdc";
+    let (code, body) = call(&state, "DELETE", rust, "mode=unlink").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        body["removed_id"],
+        "rule:cursor:.cursor/rules/rust-style.mdc"
+    );
+    assert_eq!(item(&state, rust).await["link_mode"], "detected");
+    assert!(root.join(".cursor/rules/rust-style.mdc").is_file());
+    let (c, b) = call(&state, "DELETE", rust, "mode=unlink").await;
+    assert_eq!((c, b["error"].as_str()), (409, Some("not_linked")));
+
+    let agents = "/facts/items/guideline%3Aagents%3AAGENTS.md";
+    let (code, _) = call(&state, "DELETE", agents, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(overrides_on_disk(&root)["ignored"], json!(["AGENTS.md"]));
+
+    let house = "/facts/items/guideline%3Apetard%3A.petard%2Fguidelines%2Fhouse.md";
+    let (c, b) = call(&state, "DELETE", house, "mode=unlink").await;
+    assert_eq!((c, b["error"].as_str()), (400, Some("bad_mode")));
+    let (c, b) = call(&state, "DELETE", house, "mode=delete_file").await;
+    assert_eq!((c, b["error"].as_str()), (400, Some("etag_required")));
+    let (c, b) = call(
+        &state,
+        "DELETE",
+        house,
+        "mode=delete_file&expected_etag=fnv64%3A0",
+    )
+    .await;
+    assert_eq!((c, b["error"].as_str()), (409, Some("etag_mismatch")));
+    let etag = item(&state, house).await["etag"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let q = format!(
+        "mode=delete_file&expected_etag={}",
+        etag.replace(':', "%3A")
+    );
+    let (code, body) = call(&state, "DELETE", house, &q).await;
+    assert_eq!(code, 200, "{body}");
+    let trash = body["trash_path"].as_str().unwrap();
+    assert!(trash.starts_with(".petard/trash/") && trash.ends_with("/.petard/guidelines/house.md"));
+    assert_eq!(
+        fs::read_to_string(root.join(trash)).unwrap(),
+        "# House\n\nPetard house rules.\n"
+    );
+    assert!(!root.join(".petard/guidelines/house.md").exists());
+    let (c, _) = call(&state, "GET", house, "").await;
+    assert_eq!(c, 404);
+    let (c, b) = call(&state, "DELETE", house, "mode=shred").await;
+    assert_eq!((c, b["error"].as_str()), (400, Some("bad_mode")));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn copy_import_records_provenance_and_flags_divergence() {
+    let root = fixture_repo("copy");
+    let (state, _rx) = state_with(Some(&root), "local").await;
+    call(&state, "GET", "/facts", "").await;
+    let paths = json!([
+        ".github/instructions/ts.instructions.md",
+        ".cursor/rules/arch.mdc"
+    ]);
+    let (code, body) = send(
+        &state,
+        "POST",
+        "/facts/import",
+        "",
+        json!({ "mode": "copy", "paths": paths }),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["copied"][0]["to"], ".petard/rules/ts.md");
+    let ts = listed(&body, ".petard/rules/ts.md").unwrap();
+    assert_eq!(ts["link_mode"], "copied");
+    assert_eq!(
+        ts["imported_from"],
+        ".github/instructions/ts.instructions.md"
+    );
+    assert_eq!(ts["source_diverged"], false);
+    assert_eq!(ts["apply_mode"], "auto_glob");
+    assert_eq!(ts["rule_meta"]["globs"], json!(["**/*.ts", "**/*.tsx"]));
+    let text = fs::read_to_string(root.join(".petard/rules/ts.md")).unwrap();
+    assert!(!text.contains("applyTo"), "{text}");
+    let arch = listed(&body, ".petard/rules/arch.md").unwrap();
+    assert_eq!(arch["rule_meta"]["description"], "Layers");
+    let copies = &overrides_on_disk(&root)["copies"];
+    assert_eq!(
+        copies[".petard/rules/arch.md"]["from"],
+        ".cursor/rules/arch.mdc"
+    );
+    assert!(copies[".petard/rules/arch.md"]["from_etag"]
+        .as_str()
+        .unwrap()
+        .starts_with("fnv64:"));
+
+    let (c, b) = send(
+        &state,
+        "POST",
+        "/facts/import",
+        "",
+        json!({ "mode": "copy", "paths": [".cursor/rules/arch.mdc"] }),
+    )
+    .await;
+    assert_eq!((c, b["error"].as_str()), (409, Some("already_exists")));
+
+    write(
+        &root,
+        ".cursor/rules/arch.mdc",
+        "---\ndescription: Layers v2\n---\nArch\n",
+    );
+    let (_, body) = call(&state, "POST", "/facts/rescan", "").await;
+    assert_eq!(
+        listed(&body, ".petard/rules/arch.md").unwrap()["source_diverged"],
+        true
+    );
+    assert_eq!(
+        listed(&body, ".petard/rules/ts.md").unwrap()["source_diverged"],
+        false
+    );
+
+    for (path, code, error) in [
+        (".petard/rules/r.md", 400, "already_native"),
+        (".windsurfrules", 403, "read_only"),
+    ] {
+        let (c, b) = send(
+            &state,
+            "POST",
+            "/facts/import",
+            "",
+            json!({ "mode": "copy", "paths": [path] }),
+        )
+        .await;
+        assert_eq!((c, b["error"].as_str()), (code, Some(error)), "{path}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn tools_catalog_patch_persists_detaches_and_refuses_locked_tools() {
+    let root = fixture_repo("tools");
+    let (state, mut rx) = state_with(Some(&root), "local").await;
+    let (code, body) = call(&state, "GET", "/facts/tools", "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["control"]["health"], "offline");
+    let exec = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "tool:builtin:exec_build")
+        .unwrap();
+    assert_eq!(
+        (exec["attached"].as_bool(), exec["toggleable"].as_bool()),
+        (Some(true), Some(true))
+    );
+    drain(&mut rx);
+
+    let (code, body) = send(
+        &state,
+        "PATCH",
+        "/facts/tools/exec_build",
+        "",
+        json!({ "attached": false }),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["tool"]["attached"], false);
+    assert_eq!(body["detached_tools"], json!(["exec_build"]));
+    assert_eq!(drain(&mut rx).last().unwrap()["reason"], "tools");
+    assert_eq!(
+        overrides_on_disk(&root)["tools"],
+        json!({ "exec_build": { "attached": false } })
+    );
+    assert!(is_tool_detached(&*state.lock().await, "exec_build"));
+    let (code, _) = send(
+        &state,
+        "PATCH",
+        "/facts/tools/tool%3Abuiltin%3Arun_binary",
+        "",
+        json!({ "attached": false }),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let (_, list) = call(&state, "GET", "/facts", "").await;
+    assert_eq!(list["detached_tools"], json!(["exec_build", "run_binary"]));
+
+    for (path, payload, code, error) in [
+        (
+            "/facts/tools/workspace_write",
+            json!({ "attached": false }),
+            409,
+            "locked",
+        ),
+        (
+            "/facts/tools/github",
+            json!({ "attached": true }),
+            409,
+            "not_toggleable",
+        ),
+        (
+            "/facts/tools/nope",
+            json!({ "attached": false }),
+            404,
+            "unknown_tool",
+        ),
+        (
+            "/facts/tools/exec_build",
+            json!({ "attached": "no" }),
+            400,
+            "bad_request",
+        ),
+    ] {
+        let (c, b) = send(&state, "PATCH", path, "", payload).await;
+        assert_eq!((c, b["error"].as_str()), (code, Some(error)), "{path}");
+        if error == "locked" {
+            assert_eq!(b["lock_reason"], tools::LOCK_REASON);
+        }
+    }
+    let (c, _) = call(&state, "POST", "/facts/tools", "").await;
+    assert_eq!(c, 405);
+
+    send(
+        &state,
+        "PATCH",
+        "/facts/tools/exec_build",
+        "",
+        json!({ "attached": true }),
+    )
+    .await;
+    send(
+        &state,
+        "PATCH",
+        "/facts/tools/run_binary",
+        "",
+        json!({ "attached": true }),
+    )
+    .await;
+    assert!(overrides_on_disk(&root).get("tools").is_none());
+
+    write(
+        &root,
+        ".petard/facts.json",
+        r#"{"tools":{"reset":{"attached":false},"evaluate":{"attached":false,"note":"keep"}}}"#,
+    );
+    let (_, list) = call(&state, "GET", "/facts", "").await;
+    assert_eq!(
+        list["detached_tools"],
+        json!(["evaluate"]),
+        "locked tools stay attached"
+    );
+    send(
+        &state,
+        "PATCH",
+        "/facts/tools/exec_build",
+        "",
+        json!({ "attached": false }),
+    )
+    .await;
+    assert_eq!(
+        overrides_on_disk(&root)["tools"]["evaluate"]["note"],
+        "keep"
+    );
     let _ = fs::remove_dir_all(&root);
 }

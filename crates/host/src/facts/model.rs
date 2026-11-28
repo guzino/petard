@@ -70,8 +70,10 @@ pub enum Tier {
 pub enum LinkMode {
     /// Repo file indexed and edited in place.
     Linked,
-    /// Native `.petard/{guidelines,rules,commands}` item.
+    /// Native `.petard/{guidelines,rules,commands,skills}` item.
     Petard,
+    /// `.petard/` copy of a repo file (`imported_from`, `source_diverged`).
+    Copied,
     /// Found on disk but not linked yet (listed under `detected`).
     Detected,
 }
@@ -154,6 +156,10 @@ pub struct RuleMeta {
 pub struct CommandMeta {
     /// `/slug` as typed in the composer.
     pub invocation: String,
+    /// `/<origin>:<slug>`; always accepted, and the only form when `/slug` collides with a
+    /// built-in composer command.
+    pub namespaced_invocation: String,
+    pub collides_with_builtin: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,8 +274,10 @@ pub struct FactsIndex {
     /// Full items behind `detected`, for `GET /facts/items/{id}`; never listed.
     #[serde(skip)]
     pub detected_items: Vec<FactItem>,
-    /// Tool catalog arrives in H5; always empty here.
+    /// Filled per response from the tool catalog (`tools.rs`); empty in the cached index.
     pub tools: Vec<serde_json::Value>,
+    /// Tools detached in `facts.json` (locked core tools never appear), sorted.
+    pub detached_tools: Vec<String>,
     pub mcp_servers: Vec<McpServerEntry>,
     pub budget: BudgetReport,
     pub warnings: Vec<Diagnostic>,

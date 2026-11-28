@@ -117,6 +117,7 @@ pub struct ScriptStep {
 
 pub type ScriptQueue = Arc<Mutex<VecDeque<ScriptStep>>>;
 pub type ScriptLog = Arc<Mutex<Vec<Vec<ChatMsg>>>>;
+pub type ScriptToolsLog = Arc<Mutex<Vec<Vec<String>>>>;
 
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
@@ -136,6 +137,8 @@ pub struct ModelConfig {
     pub script_queue: ScriptQueue,
     /// Recorded model-round inputs when `kind == ProviderKind::Scripted` (test assertions).
     pub script_log: ScriptLog,
+    /// Tool names offered in each scripted round (parallel to `script_log`).
+    pub script_tools: ScriptToolsLog,
 }
 
 fn env_flag(name: &str) -> bool {
@@ -273,6 +276,7 @@ impl ModelConfig {
             scripted_opt_in: scripted_opt_in || kind == ProviderKind::Scripted,
             script_queue,
             script_log: Arc::new(Mutex::new(Vec::new())),
+            script_tools: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -289,12 +293,21 @@ impl ModelConfig {
             scripted_opt_in: true,
             script_queue: Arc::new(Mutex::new(VecDeque::from(steps))),
             script_log: Arc::new(Mutex::new(Vec::new())),
+            script_tools: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     #[cfg(test)]
     pub fn script_log_snapshot(&self) -> Vec<Vec<ChatMsg>> {
         self.script_log
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn script_tools_snapshot(&self) -> Vec<Vec<String>> {
+        self.script_tools
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
@@ -522,6 +535,14 @@ pub async fn chat_completions(
     if cfg.kind == ProviderKind::Scripted {
         if let Ok(mut log) = cfg.script_log.lock() {
             log.push(messages.to_vec());
+        }
+        if let Ok(mut log) = cfg.script_tools.lock() {
+            log.push(
+                tools
+                    .iter()
+                    .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                    .collect(),
+            );
         }
         let next = cfg.script_queue.lock().ok().and_then(|mut q| q.pop_front());
         if let Some(ms) = next.as_ref().and_then(|s| s.delay_ms) {

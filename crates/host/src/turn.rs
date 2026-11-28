@@ -488,6 +488,13 @@ async fn mcp_handshake(control: &str, cancel: &AtomicBool) -> Result<(McpClient,
     Ok((client, tools))
 }
 
+/// Control's `tools/list` over a short-lived MCP session (Facts tool catalog).
+pub(crate) async fn list_control_tools(control: &str) -> Result<Value> {
+    let cancel = AtomicBool::new(false);
+    let (_client, tools) = mcp_handshake(control, &cancel).await?;
+    Ok(tools)
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct TurnStats {
     pub ops: u64,
@@ -690,6 +697,7 @@ async fn model_turn_inner(
     }
 
     let (mut client, tools_raw) = mcp_handshake(control, cancel).await?;
+    crate::facts::remember_mcp_tools(state, &tools_raw).await;
     let mut openai_tools = provider::mcp_tools_to_openai(&tools_raw);
     openai_tools.extend(provider::host_local_tool_schemas());
 
@@ -703,7 +711,7 @@ async fn model_turn_inner(
             .chat
             .iter()
             .filter(|m| m.role == "user" || m.role == "assistant")
-            .map(|m| (m.role.clone(), m.text.clone()))
+            .map(|m| (m.role.clone(), m.model_text().to_string()))
             .collect();
         let root = st
             .project
@@ -803,6 +811,9 @@ async fn model_turn_inner(
     }
     let (mut turn_facts, facts_section) = crate::facts::turn_start(state).await;
     sys.push_str(&facts_section);
+    sys.push_str(&crate::facts::tools::detached_note(
+        turn_facts.detached_tools(),
+    ));
     let surface = state.lock().await.surface_url.clone();
     let mut seen_constraints = match review_client::fetch_constraints(&surface).await {
         Ok(set) => {
@@ -1020,12 +1031,14 @@ async fn model_turn_inner(
         }
         stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
         note_rounds(state, &stats).await;
+        let round_tools =
+            crate::facts::tools::filter_openai(&openai_tools, turn_facts.detached_tools());
         let outcome = model_round(
             state,
             cancel,
             &active_cfg,
             &messages,
-            &openai_tools,
+            &round_tools,
             assistant_msg_id,
             stats.model_rounds,
         )
@@ -1479,12 +1492,14 @@ async fn model_turn_inner(
             }
             stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
             note_rounds(state, &stats).await;
+            let round_tools =
+                crate::facts::tools::filter_openai(&openai_tools, turn_facts.detached_tools());
             let outcome = model_round(
                 state,
                 cancel,
                 &active_cfg,
                 &messages,
-                &openai_tools,
+                &round_tools,
                 assistant_msg_id,
                 stats.model_rounds,
             )
@@ -1928,6 +1943,9 @@ async fn maybe_spawn_speculative(
     }
     let prepared = {
         let st = state.lock().await;
+        if crate::facts::is_tool_detached(&st, "exec_build") {
+            return;
+        }
         st.project.as_ref().and_then(|p| {
             let root = PathBuf::from(&p.workspace_path);
             let profile = toolchain::ToolchainProfile::parse(&p.toolchain).ok()?;
@@ -2029,6 +2047,13 @@ async fn host_local_exec_one(
     last_bin: &mut Option<String>,
     stats: &mut TurnStats,
 ) -> Result<bool> {
+    if crate::facts::is_tool_detached(&*state.lock().await, name) {
+        tracing::info!(
+            tool = name,
+            "host-local hot path skipped: detached in Facts"
+        );
+        return Ok(false);
+    }
     let inspect = InspectFreshness {
         live: true,
         last_launch_binary: None,
@@ -2342,6 +2367,32 @@ async fn execute_one_tool(
 
     if assistant_msg_id.is_some() {
         record_tool_step_start(state, assistant_msg_id, round, &call_id, &name, &args).await;
+    }
+
+    if crate::facts::is_tool_detached(&*state.lock().await, &name) {
+        let msg = crate::facts::tools::DETACHED_ERROR;
+        let result = json!({ "ok": false, "error": msg, "tool": name });
+        if assistant_msg_id.is_some() {
+            record_tool_step_update(
+                state,
+                assistant_msg_id,
+                &call_id,
+                "error",
+                Some(0),
+                None,
+                Some(msg.into()),
+            )
+            .await;
+        }
+        return Ok((
+            call_id,
+            name,
+            result,
+            false,
+            Some(msg.into()),
+            "-".into(),
+            false,
+        ));
     }
 
     // Skip redundant launch/inspect when live context is already fresh.

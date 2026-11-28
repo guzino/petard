@@ -340,6 +340,14 @@ impl TurnFacts {
         self.attached.iter().map(String::as_str)
     }
 
+    /// Tools detached in Facts as of the last checkpoint.
+    pub fn detached_tools(&self) -> &[String] {
+        self.seen
+            .as_deref()
+            .map(|i| i.detached_tools.as_slice())
+            .unwrap_or(&[])
+    }
+
     /// One user message attaching newly matched scoped items (capped per turn; the rest
     /// are offered via `facts_read`), or `None` when nothing new applies.
     pub fn attach(&mut self, touched: &[String]) -> Option<String> {

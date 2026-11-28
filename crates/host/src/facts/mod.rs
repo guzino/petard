@@ -4,20 +4,26 @@
 //! Facts: the project's agent guidelines, rules, commands and skills, auto-detected from
 //! repo conventions (`AGENTS.md`, `CLAUDE.md`, `.cursor/`, Copilot, ...) and `.petard/`.
 //!
-//! Routes: `GET /facts`, `GET /facts/items/{id}`, `POST /facts/rescan`, `GET
-//! /facts/compiled`, `POST /facts/import` and override-only `PUT /facts/items/{id}`.
-//! Re-indexing compares a stat fingerprint (no file watcher: inotify is unreliable on Docker
-//! Desktop bind mounts); any change bumps the host-wide `scan_epoch` and queues `POST
-//! /events/facts_changed` for control's `/ws`. Turns get the compiled section at start,
-//! `facts_read`, scoped attachments and a change nudge through the `turn_*` helpers.
+//! Routes: `GET /facts`, `POST /facts/rescan`, `GET /facts/compiled`, `POST /facts/import`
+//! (`link` | `ignore` | `unignore` | `copy` | `trust_repo`), `GET|PUT|DELETE
+//! /facts/items/{id}`, `POST /facts/items`, `GET /facts/tools` and `PATCH
+//! /facts/tools/{name}`. Re-indexing compares a stat fingerprint (no file watcher: inotify
+//! is unreliable on Docker Desktop bind mounts); any change bumps the host-wide
+//! `scan_epoch` and queues `POST /events/facts_changed` for control's `/ws`. Turns get the
+//! compiled section at start, `facts_read`, scoped attachments, a change nudge and the
+//! detached-tool filter through the `turn_*` / `*_tool*` helpers.
 
+pub mod commands;
 pub mod compile;
 pub mod detect;
+pub mod edit;
 pub mod frontmatter;
 pub mod glob;
 pub mod index;
 pub mod model;
 pub mod store;
+pub mod tools;
+mod writes;
 
 pub use compile::TurnFacts;
 
@@ -25,9 +31,10 @@ use crate::{ensure_publisher, query_param, workspace_fs, HostState, Publish};
 use index::{ProjectRef, ScanOutcome};
 use model::{FactItem, FactsIndex};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use store::{FactsOverrides, Patch};
 use tokio::sync::Mutex;
 
@@ -36,7 +43,8 @@ pub const TICK: Duration = Duration::from_secs(5);
 /// Numeric precedence overrides outside this range are rejected.
 pub const PRECEDENCE_LIMIT: i64 = 10_000;
 const MAX_IMPORT_PATHS: usize = 400;
-/// `PUT` fields that edit file content; those land with etag-checked editing (H4).
+const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(3);
+/// `PUT` fields that edit file content (etag-checked, see `writes.rs`).
 const CONTENT_FIELDS: [&str; 6] = [
     "raw_text",
     "body",
@@ -55,6 +63,8 @@ pub struct FactsCache {
     project_id: String,
     fingerprint: u64,
     index: Option<Arc<FactsIndex>>,
+    /// Control's last `tools/list`; independent of the project.
+    mcp: Option<tools::McpSnapshot>,
 }
 
 type Reply = (u16, Value);
@@ -79,6 +89,7 @@ pub async fn handle(
     body: &Value,
 ) -> Reply {
     const ITEMS: &str = "/facts/items/";
+    const TOOLS: &str = "/facts/tools/";
     match (method, path) {
         ("GET", "/facts") => {
             let since = query_param(query, "since_epoch").and_then(|s| s.parse::<u64>().ok());
@@ -87,16 +98,23 @@ pub async fn handle(
                     200,
                     json!({ "ok": true, "unchanged": true, "scan_epoch": idx.scan_epoch }),
                 ),
-                Ok(idx) => list_reply(&idx),
+                Ok(idx) => list_reply(state, &idx).await,
                 Err(reply) => reply,
             }
         }
         ("POST", "/facts/rescan") => match refresh(state, true, "rescan").await {
-            Ok(idx) => list_reply(&idx),
+            Ok(idx) => list_reply(state, &idx).await,
             Err(reply) => reply,
         },
         ("GET", "/facts/compiled") => compiled_reply(state, query).await,
         ("POST", "/facts/import") => import(state, body).await,
+        ("POST", "/facts/items") => writes::create(state, body).await,
+        ("GET", "/facts/tools") => tools_get(state).await,
+        ("PATCH", p) if p.starts_with(TOOLS) => tools_patch(state, &p[TOOLS.len()..], body).await,
+        ("DELETE", p) if p.starts_with(ITEMS) => match item_id(&p[ITEMS.len()..]) {
+            Some(id) => writes::delete(state, &id, query).await,
+            None => bad_id(),
+        },
         ("GET", p) if p.starts_with(ITEMS) => {
             let Some(id) = item_id(&p[ITEMS.len()..]) else {
                 return bad_id();
@@ -117,10 +135,12 @@ pub async fn handle(
             Some(id) => put_item(state, &id, body).await,
             None => bad_id(),
         },
-        (_, "/facts" | "/facts/rescan" | "/facts/compiled" | "/facts/import") => {
-            err(405, "method_not_allowed", format!("{method} {path}"))
-        }
-        (_, p) if p.starts_with(ITEMS) => {
+        (
+            _,
+            "/facts" | "/facts/rescan" | "/facts/compiled" | "/facts/import" | "/facts/items"
+            | "/facts/tools",
+        ) => err(405, "method_not_allowed", format!("{method} {path}")),
+        (_, p) if p.starts_with(ITEMS) || p.starts_with(TOOLS) => {
             err(405, "method_not_allowed", format!("{method} {path}"))
         }
         _ => err(404, "not_found", format!("{method} {path}")),
@@ -142,13 +162,171 @@ fn find_item<'a>(idx: &'a FactsIndex, id: &str) -> Option<&'a FactItem> {
         .find(|i| i.id == id)
 }
 
-fn list_reply(idx: &FactsIndex) -> Reply {
+/// The index plus the tool catalog from the cached control tool list (no network).
+async fn list_reply(state: &Arc<Mutex<HostState>>, idx: &FactsIndex) -> Reply {
+    let (tools, _) = tools_now(state, idx).await;
     let mut v = serde_json::to_value(index::list_view(idx)).unwrap_or_else(|_| json!({}));
     if let Some(obj) = v.as_object_mut() {
         obj.insert("ok".into(), json!(true));
         obj.insert("unchanged".into(), json!(false));
+        obj.insert("tools".into(), json!(tools));
     }
     (200, v)
+}
+
+async fn tools_now(
+    state: &Arc<Mutex<HostState>>,
+    idx: &FactsIndex,
+) -> (Vec<tools::ToolEntry>, Value) {
+    let snap = state.lock().await.facts.mcp.clone();
+    let cat = tools::catalog(snap.as_ref(), &idx.detached_tools, &idx.mcp_servers);
+    let control = match &snap {
+        None => json!({ "health": "offline", "error": "control MCP not reached yet" }),
+        Some(s) => json!({
+            "health": if s.error.is_some() { "offline" } else { "ready" },
+            "error": s.error,
+            "age_ms": s.at.elapsed().as_millis() as u64,
+        }),
+    };
+    (cat, control)
+}
+
+/// Records control's tool list from a turn handshake.
+pub async fn remember_mcp_tools(state: &Arc<Mutex<HostState>>, tools: &Value) {
+    state.lock().await.facts.mcp = Some(tools::McpSnapshot {
+        at: Instant::now(),
+        tools: tools.clone(),
+        error: None,
+    });
+}
+
+/// Re-lists control's tools when the cached list is missing or older than `MCP_TTL`.
+async fn ensure_mcp(state: &Arc<Mutex<HostState>>) {
+    let (control, stale) = {
+        let st = state.lock().await;
+        let stale = st
+            .facts
+            .mcp
+            .as_ref()
+            .is_none_or(|s| s.at.elapsed() > tools::MCP_TTL);
+        (st.control.clone(), stale)
+    };
+    if !stale {
+        return;
+    }
+    let res =
+        tokio::time::timeout(MCP_LIST_TIMEOUT, crate::turn::list_control_tools(&control)).await;
+    let mut st = state.lock().await;
+    let old = st.facts.mcp.take().map(|s| s.tools).unwrap_or(Value::Null);
+    let (tools, error) = match res {
+        Ok(Ok(v)) => (v, None),
+        Ok(Err(e)) => (old, Some(format!("{e:#}"))),
+        Err(_) => (old, Some("tools/list timed out".to_string())),
+    };
+    st.facts.mcp = Some(tools::McpSnapshot {
+        at: Instant::now(),
+        tools,
+        error,
+    });
+}
+
+/// `GET /facts/tools`: the catalog with a fresh (<= 30 s) control tool list.
+async fn tools_get(state: &Arc<Mutex<HostState>>) -> Reply {
+    let idx = match refresh(state, false, "scan").await {
+        Ok(idx) => idx,
+        Err(reply) => return reply,
+    };
+    ensure_mcp(state).await;
+    let (tools, control) = tools_now(state, &idx).await;
+    (
+        200,
+        json!({
+            "ok": true,
+            "scan_epoch": idx.scan_epoch,
+            "index_hash": idx.index_hash,
+            "tools": tools,
+            "detached_tools": idx.detached_tools,
+            "control": control,
+        }),
+    )
+}
+
+/// `PATCH /facts/tools/{name or tool:<provider>:<name>} { attached }`.
+async fn tools_patch(state: &Arc<Mutex<HostState>>, enc: &str, body: &Value) -> Reply {
+    let Some(attached) = body.get("attached").and_then(Value::as_bool) else {
+        return err(400, "bad_request", "attached must be a boolean");
+    };
+    let Some(raw) = item_id(enc) else {
+        return bad_id();
+    };
+    let name = match raw.strip_prefix("tool:") {
+        Some(rest) => rest
+            .split_once(':')
+            .map(|(_, n)| n)
+            .unwrap_or(rest)
+            .to_string(),
+        None => raw.clone(),
+    };
+    let idx = match refresh(state, false, "scan").await {
+        Ok(idx) => idx,
+        Err(reply) => return reply,
+    };
+    let mut cat = tools_now(state, &idx).await.0;
+    if !cat.iter().any(|t| t.name == name) {
+        ensure_mcp(state).await;
+        cat = tools_now(state, &idx).await.0;
+    }
+    let Some(tool) = cat.into_iter().find(|t| t.name == name) else {
+        return err(404, "unknown_tool", format!("no tool named {name}"));
+    };
+    if tools::is_locked(&name) {
+        let (code, mut v) = err(409, "locked", format!("{name} cannot be detached"));
+        v["lock_reason"] = json!(tools::LOCK_REASON);
+        v["tool"] = json!(tool);
+        return (code, v);
+    }
+    if !tool.toggleable {
+        let (code, mut v) = err(409, "not_toggleable", format!("{name} cannot be attached"));
+        v["lock_reason"] = json!(tool.lock_reason);
+        v["tool"] = json!(tool);
+        return (code, v);
+    }
+    if let Err(reply) = write_overrides(state, &idx.project_id, |o| {
+        o.set_tool_attached(&name, attached)
+    })
+    .await
+    {
+        return reply;
+    }
+    let idx = match refresh(state, true, "tools").await {
+        Ok(idx) => idx,
+        Err(reply) => return reply,
+    };
+    let tool = tools_now(state, &idx)
+        .await
+        .0
+        .into_iter()
+        .find(|t| t.name == name);
+    (
+        200,
+        json!({
+            "ok": true,
+            "scan_epoch": idx.scan_epoch,
+            "index_hash": idx.index_hash,
+            "tool": tool,
+            "detached_tools": idx.detached_tools,
+        }),
+    )
+}
+
+/// Whether the active project's Facts detach `name` (cached index; no re-scan).
+pub fn is_tool_detached(st: &HostState, name: &str) -> bool {
+    let active = st.project.as_ref().map(|p| p.id.as_str());
+    st.facts
+        .index
+        .as_ref()
+        .filter(|i| Some(i.project_id.as_str()) == active)
+        .is_some_and(|i| i.detached_tools.iter().any(|d| d == name))
 }
 
 /// `GET /facts/compiled?paths=a,b`: the exact section a turn would get, plus what would
@@ -203,8 +381,8 @@ async fn compiled_reply(state: &Arc<Mutex<HostState>>, query: &str) -> Reply {
     )
 }
 
-/// `POST /facts/import { mode, paths }` with `mode` = `link` | `ignore` | `unignore`, or
-/// `{ mode: "trust_repo", trusted? }`. Only paths the index knows are accepted.
+/// `POST /facts/import { mode, paths }` with `mode` = `link` | `ignore` | `unignore` |
+/// `copy`, or `{ mode: "trust_repo", trusted? }`. Only paths the index knows are accepted.
 async fn import(state: &Arc<Mutex<HostState>>, body: &Value) -> Reply {
     let mode = body.get("mode").and_then(Value::as_str).unwrap_or("");
     let idx = match refresh(state, false, "scan").await {
@@ -224,19 +402,12 @@ async fn import(state: &Arc<Mutex<HostState>>, body: &Value) -> Reply {
         }
         return reindex_reply(state, "trust").await;
     }
-    if !matches!(mode, "link" | "ignore" | "unignore") {
-        return match mode {
-            "copy" => err(
-                400,
-                "unsupported_mode",
-                "copy import lands with Facts editing; use link to index the file in place",
-            ),
-            _ => err(
-                400,
-                "bad_mode",
-                "mode must be link, ignore, unignore or trust_repo",
-            ),
-        };
+    if !matches!(mode, "link" | "ignore" | "unignore" | "copy") {
+        return err(
+            400,
+            "bad_mode",
+            "mode must be link, copy, ignore, unignore or trust_repo",
+        );
     }
     let Some(list) = body.get("paths").and_then(Value::as_array) else {
         return err(400, "bad_request", "paths must be an array of repo paths");
@@ -269,6 +440,9 @@ async fn import(state: &Arc<Mutex<HostState>>, body: &Value) -> Reply {
         }
         paths.push(p.to_string());
     }
+    if mode == "copy" {
+        return writes::copy_import(state, &idx, &paths).await;
+    }
     let edit = |o: &mut FactsOverrides| {
         for p in &paths {
             match mode {
@@ -286,7 +460,7 @@ async fn import(state: &Arc<Mutex<HostState>>, body: &Value) -> Reply {
 
 async fn reindex_reply(state: &Arc<Mutex<HostState>>, reason: &str) -> Reply {
     match refresh(state, true, reason).await {
-        Ok(idx) => list_reply(&idx),
+        Ok(idx) => list_reply(state, &idx).await,
         Err(reply) => reply,
     }
 }
@@ -305,21 +479,15 @@ fn patch_field<T>(
     }
 }
 
-/// Override-only `PUT /facts/items/{id}`: `enabled`, `precedence` (`null` clears either)
-/// and `ignored`. No etag: the repo file is not touched.
+/// `PUT /facts/items/{id}`. Content (`raw_text`, or structured `body` / `title` /
+/// `description` / `rule_meta` / `command_meta`) needs `expected_etag` and rewrites the
+/// file; `enabled`, `precedence` (`null` clears either) and `ignored` are overrides in
+/// `facts.json` and need no etag. Both may come in one request.
 async fn put_item(state: &Arc<Mutex<HostState>>, id: &str, body: &Value) -> Reply {
     if !body.is_object() {
         return err(400, "bad_request", "body must be a JSON object");
     }
-    if let Some(k) = CONTENT_FIELDS.iter().find(|k| body.get(**k).is_some()) {
-        return err(
-            400,
-            "content_edit_unsupported",
-            format!(
-                "`{k}` edits file content; only enabled, precedence and ignored are accepted here"
-            ),
-        );
-    }
+    let content = CONTENT_FIELDS.iter().any(|k| body.get(*k).is_some());
     let enabled = match patch_field(body, "enabled", Value::as_bool) {
         Ok(p) => p,
         Err(reply) => return reply,
@@ -337,45 +505,82 @@ async fn put_item(state: &Arc<Mutex<HostState>>, id: &str, body: &Value) -> Repl
         Some(Value::Bool(b)) => Some(*b),
         Some(_) => return err(400, "bad_request", "ignored must be a boolean"),
     };
-    if enabled == Patch::Keep && precedence == Patch::Keep && ignored.is_none() {
+    let overrides = enabled != Patch::Keep || precedence != Patch::Keep || ignored.is_some();
+    if !content && !overrides {
         return err(
             400,
             "bad_request",
-            "expected at least one of enabled, precedence or ignored",
+            "expected content (raw_text, body, ...) or enabled, precedence or ignored",
         );
     }
-    let idx = match refresh(state, false, "scan").await {
+    let mut asked_mode = None;
+    if content {
+        asked_mode = match writes::put_content(state, id, body).await {
+            Ok(m) => m,
+            Err(reply) => return reply,
+        };
+    }
+    if overrides {
+        let idx = match refresh(state, content, "scan").await {
+            Ok(idx) => idx,
+            Err(reply) => return reply,
+        };
+        let Some(rel) = find_item(&idx, id).map(|i| i.rel_path.clone()) else {
+            return err(404, "not_found", format!("no Facts item {id}"));
+        };
+        let edit = |o: &mut FactsOverrides| {
+            o.patch_item(id, enabled, precedence);
+            if let Some(ig) = ignored {
+                o.set_ignored(&rel, ig);
+            }
+        };
+        if let Err(reply) = write_overrides(state, &idx.project_id, edit).await {
+            return reply;
+        }
+    }
+    let reason = if content { "edit" } else { "override" };
+    let idx = match refresh(state, true, reason).await {
         Ok(idx) => idx,
         Err(reply) => return reply,
     };
-    let Some(rel) = find_item(&idx, id).map(|i| i.rel_path.clone()) else {
+    let Some(item) = find_item(&idx, id) else {
         return err(404, "not_found", format!("no Facts item {id}"));
     };
-    let edit = |o: &mut FactsOverrides| {
-        o.patch_item(id, enabled, precedence);
-        if let Some(ig) = ignored {
-            o.set_ignored(&rel, ig);
-        }
-    };
-    if let Err(reply) = write_overrides(state, &idx.project_id, edit).await {
-        return reply;
+    let mut warnings = Vec::new();
+    if let Some(mode) = asked_mode.filter(|m| *m != item.apply_mode) {
+        warnings.push(edit::warn(
+            "rule_meta.apply_mode",
+            "apply_mode_derived",
+            format!(
+                "asked for {mode:?} but the file now reads as {:?}",
+                item.apply_mode
+            ),
+        ));
     }
-    let idx = match refresh(state, true, "override").await {
-        Ok(idx) => idx,
-        Err(reply) => return reply,
-    };
-    match find_item(&idx, id) {
-        Some(item) => (
-            200,
-            json!({
-                "ok": true,
-                "scan_epoch": idx.scan_epoch,
-                "index_hash": idx.index_hash,
-                "item": item,
-            }),
-        ),
-        None => err(404, "not_found", format!("no Facts item {id}")),
+    (
+        200,
+        json!({
+            "ok": true,
+            "scan_epoch": idx.scan_epoch,
+            "index_hash": idx.index_hash,
+            "item": item,
+            "warnings": warnings,
+        }),
+    )
+}
+
+/// The active project's root, or an error when the project changed under the request.
+fn active_root(st: &HostState, project_id: &str) -> Result<PathBuf, Reply> {
+    let root = workspace_fs::require_project_root(st.project.as_ref())
+        .map_err(|e| err(409, "no_project", e.to_string()))?;
+    if st.project.as_ref().map(|p| p.id.as_str()) != Some(project_id) {
+        return Err(err(
+            409,
+            "project_changed",
+            "active project changed during the request",
+        ));
     }
+    Ok(root)
 }
 
 /// Load, edit and atomically save `.petard/facts.json` under the state lock (one writer at a
@@ -386,15 +591,7 @@ async fn write_overrides(
     edit: impl FnOnce(&mut FactsOverrides),
 ) -> Result<(), Reply> {
     let st = state.lock().await;
-    let root = workspace_fs::require_project_root(st.project.as_ref())
-        .map_err(|e| err(409, "no_project", e.to_string()))?;
-    if st.project.as_ref().map(|p| p.id.as_str()) != Some(project_id) {
-        return Err(err(
-            409,
-            "project_changed",
-            "active project changed during the request",
-        ));
-    }
+    let root = active_root(&st, project_id)?;
     let (mut overrides, _, diag) = store::load(&root);
     if let Some(d) = diag {
         return Err(err(
@@ -479,11 +676,9 @@ fn apply(st: &mut HostState, outcome: ScanOutcome, reason: &str) -> Arc<FactsInd
     index.scan_epoch = SCAN_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     index.scanned_at_unix = crate::project_store::now_ms() / 1000;
     let index = Arc::new(*index);
-    st.facts = FactsCache {
-        project_id: index.project_id.clone(),
-        fingerprint,
-        index: Some(Arc::clone(&index)),
-    };
+    st.facts.project_id = index.project_id.clone();
+    st.facts.fingerprint = fingerprint;
+    st.facts.index = Some(Arc::clone(&index));
     publish_facts_changed(st, &index, reason);
     index
 }
@@ -526,6 +721,54 @@ pub async fn turn_checkpoint(
 ) -> Option<String> {
     let idx = refresh(state, false, "disk_change").await.ok()?;
     turn.observe(idx)
+}
+
+/// `POST /chat` command expansion. `command: { id, args? }` must name an enabled command
+/// (else 404 `unknown_command`); without it, a leading `/token args` that matches one is
+/// expanded and anything else is sent verbatim (`Ok(None)`).
+pub async fn resolve_command(
+    state: &Arc<Mutex<HostState>>,
+    message: Option<&str>,
+    command: Option<&Value>,
+) -> Result<Option<commands::Expansion>, Reply> {
+    let leading = message.and_then(commands::parse_leading);
+    if let Some(c) = command {
+        let Some(id) = c
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(err(
+                400,
+                "bad_request",
+                "command.id must be a Facts command id",
+            ));
+        };
+        let args = match c.get("args") {
+            None | Some(Value::Null) => leading.map(|(_, a)| a).unwrap_or("").to_string(),
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(_) => return Err(err(400, "bad_request", "command.args must be a string")),
+        };
+        let idx = refresh(state, false, "command").await?;
+        let Some((item, inv)) = commands::find_by_id(&idx, id) else {
+            let (code, mut v) = err(
+                404,
+                "unknown_command",
+                format!("{id} is not a linked, enabled Facts command"),
+            );
+            v["id"] = json!(id);
+            return Err((code, v));
+        };
+        return Ok(Some(commands::expand(item, &inv, &args)));
+    }
+    let Some((token, args)) = leading else {
+        return Ok(None);
+    };
+    let Ok(idx) = refresh(state, false, "command").await else {
+        return Ok(None);
+    };
+    Ok(commands::find_by_invocation(&idx, token)
+        .map(|(item, inv)| commands::expand(item, &inv, args)))
 }
 
 /// Host-local `facts_read { id }`.

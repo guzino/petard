@@ -24,7 +24,7 @@ pub const SKIP_DIRS: [&str; 12] = [
     "vendor",
     ".next",
 ];
-pub const PETARD_FACT_DIRS: [&str; 3] = ["guidelines", "rules", "commands"];
+pub const PETARD_FACT_DIRS: [&str; 4] = ["guidelines", "rules", "commands", "skills"];
 pub const MAX_DEPTH: usize = 8;
 pub const MAX_RULES_DEPTH: usize = 4;
 pub const MAX_VISITED: usize = 5_000;
@@ -169,6 +169,9 @@ pub fn classify(rel: &str) -> Option<Candidate> {
             _ => return None,
         };
         return fact(s);
+    }
+    if segs.len() == 4 && segs[0] == ".petard" && segs[1] == "skills" && name == "SKILL.md" {
+        return fact(spec(Skill, O::Petard, P1, true, prec::COMMAND));
     }
     None
 }
@@ -472,6 +475,13 @@ mod tests {
             ),
             (".petard/rules/r.md", Rule, O::Petard, Tier::P1, true),
             (".petard/commands/c.md", Command, O::Petard, Tier::P1, true),
+            (
+                ".petard/skills/s/SKILL.md",
+                Skill,
+                O::Petard,
+                Tier::P1,
+                true,
+            ),
         ];
         for (rel, kind, origin, tier, auto) in cases {
             let s = fact(rel).unwrap_or_else(|| panic!("{rel} must classify"));
@@ -510,6 +520,8 @@ mod tests {
             ".petard/facts.json",
             ".petard/tmp/x.md",
             ".petard/guidelines/deep/x.md",
+            ".petard/skills/x.md",
+            ".petard/skills/x/README.md",
             "docs/GEMINI.md",
         ] {
             assert!(classify(rel).is_none(), "{rel} must not classify");
