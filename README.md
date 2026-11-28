@@ -2,7 +2,9 @@
 
 <img src="crates/ui/assets/petard-logo.svg" alt="Petard flame logo" width="72">
 
-**Agent-native IDE: you direct and review, the agent debugs live processes.**
+**Agent-native debugging workspace: you direct and review, the agent debugs live processes.**
+
+> **Documentation:** Browse the [Petard GitHub Wiki](https://github.com/guzino/petard/wiki) for guided walkthroughs, screenshots, and references: [Quick Start](https://github.com/guzino/petard/wiki/Quick-Start) | [Architecture](https://github.com/guzino/petard/wiki/Architecture-Overview) | [Chat & Composer](https://github.com/guzino/petard/wiki/Chat-and-Composer) | [Memory Tab & Mutation Gate](https://github.com/guzino/petard/wiki/Memory-Tab-and-Mutation-Gate) | [Human Review & Console](https://github.com/guzino/petard/wiki/Review-and-Console) | [Host API & MCP](https://github.com/guzino/petard/wiki/Host-API-and-MCP-Tools)
 
 An AI agent works inside an isolated Linux sandbox. It builds the program, runs it under a real ptrace debugger (breakpoints, stepping, registers, reading and writing live memory), keeps a live **Semantic IR Graph** of the process, and proposes each fix as a frozen, evidenced revision. You approve it, or reject it with a note and an optional rule the agent must follow next time.
 
@@ -19,18 +21,18 @@ Petard is designed specifically for engineers working on systems/low-level softw
 ```text
  Petard desktop app (crates/ui, petard-ui)            Docker sandbox (petard-control:phase4)
  +-------------------------------------+        +-------------------------------------------+
- | Agents chat | Debugger Console      |  HTTP  | petard-control                            |
- | Semantic IR Graph                   | <----> |   :7410 surface API (HTTP + WS)           |
+ | Agents & Chat | Memory Inspector    |  HTTP  | petard-control                            |
+ | Semantic IR Graph | Console         | <----> |   :7410 surface API (HTTP + WS)           |
  | Projected Diffs & Human Review      |   WS   |   :7400 MCP JSON-RPC (debugger, IR, ...)  |
- +-------------------------------------+        |   ptrace, IR, review store, snapshots     |
+ +-------------------------------------+        |   ptrace, memory, IR, review, snapshots   |
                                                 | petard-host (loopback :7420)              |
  Cursor / any MCP client --- :7400 ---------->  |   projects, toolchains, model tool loop,  |
-                                                |   review feedback -> revision turns       |
+                                                |   run control & mutation gate, review     |
                                                 +-------------------------------------------+
                                                    ./workspace -> /workspace   ./review -> /review
 ```
 
-- **Petard desktop app** (`crates/ui`, binary `petard-ui`, egui). The only human UI. Left nav: **IR Graph** (live `GET /api/ir`), **Agents** (host chat), **Console** (Debugger Console from `/ws`), plus Memory / Facts stubs. The **Human Review** pane docks beside every page.
+- **Petard desktop app** (`crates/ui`, binary `petard-ui`, egui). The only human UI. Left nav: **Agents** (chat stream, tool timeline, inline Mutation Gate, follow-up queue, mid-turn steer, Context Chips), **Memory** (live `/proc/<pid>/maps` rail, virtualized hex+ASCII canvas, registers/stack/eval, op byte ledger, Memory Guards), **IR Graph** (live `GET /api/ir`), **Console** (Debugger Console from `/ws`), plus a **Facts** stub. The **Human Review** pane docks beside every page.
 - **`petard-control`** (`crates/control`). MCP server on `:7400` with the debugger, memory, IR, `project`, `record_test`, constraint, and snapshot tools. Surface on `:7410` serves the JSON/WS API the app uses: IR, review, constraints, snapshots, the live op feed, `/review/*` files, and proxies to the host. It serves no HTML.
 - **`petard-host`** (`crates/host`). Runs in the same container on loopback `:7420`. Mounts projects under `/workspace/projects/<id>/`, runs build toolchains, drives the model tool loop (offline stub or an OpenAI-compatible provider), injects active constraints into the system prompt, and turns review decisions into revision turns.
 
@@ -164,6 +166,7 @@ python examples/smoke_toolchain_c.py
 
 ## Docs
 
+- Guided manual, screenshots, and architecture: [Petard GitHub Wiki](https://github.com/guzino/petard/wiki)
 - Use cases, market fit, and product direction: [docs/use-cases.md](docs/use-cases.md)
 - MCP tools: [docs/tools.md](docs/tools.md)
 - Surface and host HTTP, review API: [docs/host-surface-api.md](docs/host-surface-api.md)
