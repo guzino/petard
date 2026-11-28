@@ -32,7 +32,7 @@ pub const TOOL_RESULT_MAX_CHARS_WORKSPACE_READ: usize = 32_000;
 /// Character cap applied when serializing a tool result into the model prompt.
 /// `workspace_read` gets a larger cap so ranged reads of large files are not clipped at 4k.
 pub fn tool_result_max_chars(tool_name: &str, mechanical: bool) -> usize {
-    if tool_name == "workspace_read" {
+    if tool_name == "workspace_read" || tool_name == "facts_read" {
         TOOL_RESULT_MAX_CHARS_WORKSPACE_READ
     } else if mechanical {
         TOOL_RESULT_MAX_CHARS_MECHANICAL
@@ -698,7 +698,28 @@ pub fn is_workspace_tool(name: &str) -> bool {
 }
 
 pub fn is_host_local_tool(name: &str) -> bool {
-    is_workspace_tool(name) || matches!(name, "exec_build" | "exec_test" | "run_binary")
+    is_workspace_tool(name)
+        || matches!(
+            name,
+            "exec_build" | "exec_test" | "run_binary" | "facts_read"
+        )
+}
+
+pub fn facts_read_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "facts_read",
+            "description": "Load one project guideline, rule, skill or command from Facts by its id (listed under \"Available on request\" in the Project guidelines (Facts) section, or named in a [Facts - ... available] note). Use it for agent-requested rules and skills that fit the task, and for guidelines left out of the prompt budget. Only enabled items can be read.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Facts id, for example rule:cursor:.cursor/rules/solid.mdc" }
+                },
+                "required": ["id"]
+            }
+        }
+    })
 }
 
 pub fn host_local_tool_schemas() -> Vec<Value> {
@@ -770,6 +791,7 @@ pub fn host_local_tool_schemas() -> Vec<Value> {
                 }
             }
         }),
+        facts_read_tool_schema(),
     ]);
     tools
 }
@@ -1014,6 +1036,7 @@ pub fn is_parallel_safe_tool(name: &str) -> bool {
         name,
         "workspace_list"
             | "workspace_read"
+            | "facts_read"
             | "get_regs"
             | "maps"
             | "read_memory"

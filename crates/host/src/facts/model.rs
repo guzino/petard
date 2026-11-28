@@ -142,7 +142,7 @@ pub struct RuleMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub globs: Vec<String>,
-    /// Filled by the glob matcher in H3.
+    /// Walked repo files matched by `globs` (`None` when there are no globs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_files_count: Option<u32>,
     /// Exact source text of frontmatter keys Petard does not interpret.
@@ -240,6 +240,19 @@ pub struct McpServerEntry {
     pub health: &'static str,
 }
 
+/// How the always-on items fit the compiled prompt budget (see `compile.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BudgetReport {
+    pub cap_chars: u32,
+    pub item_cap_chars: u32,
+    /// Chars of the always-on item blocks that made it into the prompt.
+    pub always_chars: u32,
+    pub included_ids: Vec<String>,
+    /// Always-on items left out (over budget or over the per-item cap); the agent can
+    /// still load them with `facts_read`.
+    pub demoted_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct FactsIndex {
     pub project_id: String,
@@ -258,5 +271,6 @@ pub struct FactsIndex {
     /// Tool catalog arrives in H5; always empty here.
     pub tools: Vec<serde_json::Value>,
     pub mcp_servers: Vec<McpServerEntry>,
+    pub budget: BudgetReport,
     pub warnings: Vec<Diagnostic>,
 }

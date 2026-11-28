@@ -3234,3 +3234,154 @@ async fn history_replay_skips_host_synthesized_assistant_texts() {
         );
     }
 }
+
+// Facts H2/H3: compiled section after the playbook, facts_read, scoped attach after tool
+// results, and the change nudge after the agent edits AGENTS.md mid-turn.
+#[tokio::test]
+async fn facts_section_facts_read_scoped_attach_and_change_nudge_in_a_scripted_turn() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let project = c0_chat_project("facts");
+    let root = std::path::PathBuf::from(&project.workspace_path);
+    for (rel, text) in [
+        ("AGENTS.md", "# Agents\n\nAlways run the formatter.\n"),
+        (
+            ".cursor/rules/rs.mdc",
+            "---\ndescription: Rust\nglobs: src/**/*.rs\n---\nPrefer iterators.\n",
+        ),
+        (
+            ".cursor/skills/wiki/SKILL.md",
+            "---\nname: wiki\ndescription: Update the wiki\n---\nWiki steps here.\n",
+        ),
+        ("crates/x/AGENTS.md", "Crate x rules.\n"),
+        ("crates/x/a.rs", "fn a() {}\n"),
+        ("src/lib.rs", "pub fn f() {}\n"),
+        (
+            ".petard/facts.json",
+            r#"{"linked":[".cursor/rules/rs.mdc",".cursor/skills/wiki/SKILL.md"]}"#,
+        ),
+    ] {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let call = |id: &str, name: &str, arguments: Value| provider::ScriptToolCall {
+        id: Some(id.into()),
+        name: name.into(),
+        arguments,
+    };
+    let steps = vec![
+        provider::ScriptStep {
+            tool_calls: vec![
+                call("f1", "workspace_read", json!({ "path": "src/lib.rs" })),
+                call(
+                    "f2",
+                    "facts_read",
+                    json!({ "id": "skill:cursor:.cursor/skills/wiki/SKILL.md" }),
+                ),
+            ],
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            tool_calls: vec![
+                call(
+                    "f3",
+                    "workspace_write",
+                    json!({ "path": "AGENTS.md", "content": "# Agents\n\nAlways run clippy too.\n" }),
+                ),
+                call("f4", "workspace_read", json!({ "path": "crates/x/a.rs" })),
+            ],
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("done".into()),
+            ..Default::default()
+        },
+    ];
+    let model_cfg = ModelConfig::scripted(steps);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.project = Some(project);
+    let state = Arc::new(Mutex::new(st));
+
+    let (c, body) = handle_chat_post(&state, &json!({ "message": "tidy up" })).await;
+    assert_eq!(c, 200, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if state.lock().await.turn.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "turn never finished");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let log = model_cfg.script_log_snapshot();
+    assert_eq!(log.len(), 3, "{log:?}");
+    let text = |m: &provider::ChatMsg| m.content.clone().unwrap_or_default();
+
+    let sys = text(&log[0][0]);
+    let playbook_at = sys.find("You are the petard host agent").unwrap();
+    let facts_at = sys
+        .find("--- Project guidelines (Facts) ---")
+        .expect("facts section");
+    assert!(facts_at > playbook_at, "facts come after the playbook");
+    assert!(sys.contains("Always run the formatter."));
+    assert!(sys.contains("Human Review contracts override"));
+    assert!(sys.contains("- skill:cursor:.cursor/skills/wiki/SKILL.md: wiki"));
+    assert!(
+        !sys.contains("Prefer iterators."),
+        "glob rules wait for a path"
+    );
+    assert!(
+        !sys.contains("Crate x rules."),
+        "nested AGENTS.md waits for a path"
+    );
+
+    let round2: Vec<(String, String)> = log[1].iter().map(|m| (m.role.clone(), text(m))).collect();
+    assert!(
+        round2
+            .iter()
+            .any(|(r, c)| r == "tool" && c.contains("Wiki steps here.")),
+        "facts_read result reaches the model: {round2:?}"
+    );
+    let attach = round2
+        .iter()
+        .rposition(|(r, c)| {
+            r == "user"
+                && c.starts_with(
+                    "[Facts - Rule attached: .cursor/rules/rs.mdc] applies to src/lib.rs",
+                )
+        })
+        .expect("glob rule attached after the read");
+    let last_tool = round2.iter().rposition(|(r, _)| r == "tool").unwrap();
+    assert!(attach > last_tool, "attachment follows the tool results");
+
+    let round3: Vec<(String, String)> = log[2].iter().map(|m| (m.role.clone(), text(m))).collect();
+    let users: Vec<&str> = round3
+        .iter()
+        .filter(|(r, _)| r == "user")
+        .map(|(_, c)| c.as_str())
+        .collect();
+    assert!(users.iter().any(|c| c
+        .starts_with("[Facts - Guideline attached: crates/x/AGENTS.md]")
+        && c.contains("Crate x rules.")));
+    let nudge = users
+        .iter()
+        .find(|c| c.starts_with("[Facts - Guidelines changed]"))
+        .expect("change nudge after the agent edited AGENTS.md");
+    assert!(nudge.contains("Changed:\n- guideline:agents:AGENTS.md (AGENTS.md)"));
+    assert!(nudge.contains("Always run clippy too."));
+    assert_eq!(
+        users
+            .iter()
+            .filter(|c| c.contains("[Facts - Rule attached: .cursor/rules/rs.mdc]"))
+            .count(),
+        1,
+        "each scoped item attaches once per turn"
+    );
+    assert!(state
+        .lock()
+        .await
+        .recent_ops
+        .iter()
+        .any(|o| o.tool == "facts_read" && o.ok));
+}

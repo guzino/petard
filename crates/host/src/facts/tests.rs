@@ -487,6 +487,10 @@ fn percent_decode_is_strict() {
 
 // ---- HTTP routes ----
 
+async fn call(state: &Arc<Mutex<HostState>>, m: &str, p: &str, q: &str) -> Reply {
+    handle(state, m, p, q, &Value::Null).await
+}
+
 async fn state_with(
     root: Option<&Path>,
     kind: &str,
@@ -531,14 +535,14 @@ async fn routes_require_a_project() {
         ("POST", "/facts/rescan"),
         ("GET", "/facts/items/x"),
     ] {
-        let (code, body) = handle(&state, m, p, "").await;
+        let (code, body) = call(&state, m, p, "").await;
         assert_eq!(code, 409, "{m} {p}");
         assert_eq!(body["error"], "no_project");
         assert_eq!(body["ok"], false);
     }
-    let (code, _) = handle(&state, "DELETE", "/facts", "").await;
+    let (code, _) = call(&state, "DELETE", "/facts", "").await;
     assert_eq!(code, 405);
-    let (code, _) = handle(&state, "GET", "/facts/compiled-later", "").await;
+    let (code, _) = call(&state, "GET", "/facts/compiled-later", "").await;
     assert_eq!(code, 404);
 }
 
@@ -547,7 +551,7 @@ async fn get_rescan_since_epoch_and_item_fetch() {
     let root = fixture_repo("http");
     let (state, mut rx) = state_with(Some(&root), "local").await;
 
-    let (code, body) = handle(&state, "GET", "/facts", "").await;
+    let (code, body) = call(&state, "GET", "/facts", "").await;
     assert_eq!(code, 200, "{body}");
     assert_eq!(body["ok"], true);
     assert_eq!(body["unchanged"], false);
@@ -571,24 +575,24 @@ async fn get_rescan_since_epoch_and_item_fetch() {
     assert_eq!(events[0]["reason"], "scan");
     assert_eq!(events[0]["index_hash"], body["index_hash"]);
 
-    let (_, same) = handle(&state, "GET", "/facts", &format!("since_epoch={epoch}")).await;
+    let (_, same) = call(&state, "GET", "/facts", &format!("since_epoch={epoch}")).await;
     assert_eq!(
         same,
         json!({ "ok": true, "unchanged": true, "scan_epoch": epoch })
     );
-    let (_, stale) = handle(&state, "GET", "/facts", "since_epoch=0").await;
+    let (_, stale) = call(&state, "GET", "/facts", "since_epoch=0").await;
     assert_eq!(stale["unchanged"], false);
 
-    let (code, re) = handle(&state, "POST", "/facts/rescan", "").await;
+    let (code, re) = call(&state, "POST", "/facts/rescan", "").await;
     assert_eq!(code, 200);
     assert_eq!(re["scan_epoch"], epoch, "no content change keeps the epoch");
     assert!(drain(&mut rx).is_empty());
 
     let enc = "guideline%3Apetard%3A.petard%2Fguidelines%2Flong.md";
-    let (code, item) = handle(&state, "GET", &format!("/facts/items/{enc}"), "").await;
+    let (code, item) = call(&state, "GET", &format!("/facts/items/{enc}"), "").await;
     assert_eq!(code, 200, "{item}");
     assert!(item["item"]["body"].as_str().unwrap().len() > index::LIST_BODY_MAX);
-    let (code, det) = handle(
+    let (code, det) = call(
         &state,
         "GET",
         "/facts/items/rule:cursor:.cursor/rules/arch.mdc",
@@ -597,9 +601,9 @@ async fn get_rescan_since_epoch_and_item_fetch() {
     .await;
     assert_eq!(code, 200, "unencoded slashes also resolve");
     assert_eq!(det["item"]["link_mode"], "detected");
-    let (code, _) = handle(&state, "GET", "/facts/items/rule%3Anope", "").await;
+    let (code, _) = call(&state, "GET", "/facts/items/rule%3Anope", "").await;
     assert_eq!(code, 404);
-    let (code, _) = handle(&state, "GET", "/facts/items/%zz", "").await;
+    let (code, _) = call(&state, "GET", "/facts/items/%zz", "").await;
     assert_eq!(code, 400);
 
     write(
@@ -607,7 +611,7 @@ async fn get_rescan_since_epoch_and_item_fetch() {
         "AGENTS.md",
         "# Agents\n\nEdited on disk, longer now.\n",
     );
-    let (_, after) = handle(&state, "GET", "/facts", &format!("since_epoch={epoch}")).await;
+    let (_, after) = call(&state, "GET", "/facts", &format!("since_epoch={epoch}")).await;
     let epoch2 = after["scan_epoch"].as_u64().unwrap();
     assert!(epoch2 > epoch);
     assert_eq!(after["unchanged"], false);
@@ -623,16 +627,776 @@ async fn scan_epoch_stays_monotonic_across_project_switches() {
     let b = fixture_repo("switch-b");
     write(&b, "AGENTS.md", "# B\n\nOther project.\n");
     let (state, _rx) = state_with(Some(&a), "local").await;
-    let (_, ra) = handle(&state, "GET", "/facts", "").await;
+    let (_, ra) = call(&state, "GET", "/facts", "").await;
     {
         let mut st = state.lock().await;
         let p = st.project.as_mut().unwrap();
         p.id = "p-other".into();
         p.workspace_path = b.display().to_string();
     }
-    let (_, rb) = handle(&state, "GET", "/facts", "").await;
+    let (_, rb) = call(&state, "GET", "/facts", "").await;
     assert_eq!(rb["project_id"], "p-other");
     assert!(rb["scan_epoch"].as_u64() > ra["scan_epoch"].as_u64());
     let _ = fs::remove_dir_all(&a);
     let _ = fs::remove_dir_all(&b);
+}
+
+// ---- Prompt compiler, scoped attach, facts_read ----
+
+const LINKED_FACTS_JSON: &str = r#"{"version":1,"linked":[".github/copilot-instructions.md",".cursor/rules/always.mdc",".cursor/rules/glob.mdc",".cursor/rules/ask.mdc",".cursorrules",".cursor/skills/wiki/SKILL.md",".cursor/commands/review.md"]}"#;
+
+fn facts_json(edit: impl FnOnce(&mut Value)) -> String {
+    let mut v: Value = serde_json::from_str(LINKED_FACTS_JSON).unwrap();
+    edit(&mut v);
+    v.to_string()
+}
+
+/// One file per precedence tier, plus scoped, on-request and invoke-only items.
+fn compile_repo(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("petard-facts-c-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    write(&root, ".cursorrules", "Legacy rules.\n");
+    write(
+        &root,
+        ".cursor/rules/always.mdc",
+        "---\nalwaysApply: true\n---\nAlways rule.\n",
+    );
+    write(&root, "CLAUDE.md", "# Claude\n\nRun the tests.\n");
+    write(&root, ".github/copilot-instructions.md", "Copilot notes.\n");
+    write(&root, "AGENTS.md", "# Agents\n\nUse ports and adapters.\n");
+    write(
+        &root,
+        ".petard/guidelines/house.md",
+        "# House\n\nPetard house rules.\n",
+    );
+    write(
+        &root,
+        ".cursor/rules/glob.mdc",
+        "---\ndescription: Rust style\nglobs: src/**/*.rs\n---\nUse rustfmt.\n",
+    );
+    write(
+        &root,
+        ".cursor/rules/ask.mdc",
+        "---\ndescription: Release process\n---\nTag releases.\n",
+    );
+    write(
+        &root,
+        ".cursor/skills/wiki/SKILL.md",
+        "---\nname: wiki\ndescription: Update the wiki\n---\nWiki steps.\n",
+    );
+    write(&root, ".cursor/commands/review.md", "Review $ARGUMENTS\n");
+    write(&root, "crates/x/AGENTS.md", "# X\n\nCrate rules.\n");
+    write(&root, ".clinerules", "Cline rules.\n");
+    write(&root, "src/lib.rs", "pub fn a() {}\n");
+    write(&root, "src/a/b.rs", "pub fn b() {}\n");
+    write(&root, "README.md", "readme\n");
+    write(&root, ".petard/facts.json", LINKED_FACTS_JSON);
+    root
+}
+
+fn golden_section() -> String {
+    [
+        "\n--- Project guidelines (Facts) ---\n",
+        compile::INTRO,
+        "\n### .petard/guidelines/house.md\n# House\n\nPetard house rules.\n",
+        "\n### AGENTS.md\n# Agents\n\nUse ports and adapters.\n",
+        "\n### CLAUDE.md\n# Claude\n\nRun the tests.\n",
+        "\n### .github/copilot-instructions.md\nCopilot notes.\n",
+        "\n### .cursor/rules/always.mdc\nAlways rule.\n",
+        "\n### .cursorrules\nLegacy rules.\n",
+        "\nAvailable on request (load one with facts_read and its id when relevant):\n",
+        "- rule:cursor:.cursor/rules/ask.mdc: ask.mdc (.cursor/rules/ask.mdc) - Release process\n",
+        "- skill:cursor:.cursor/skills/wiki/SKILL.md: wiki (.cursor/skills/wiki/SKILL.md) - Update the wiki\n",
+        "\nPath-scoped rules and nested AGENTS.md files attach automatically when your tools touch matching paths.\n",
+    ]
+    .concat()
+}
+
+#[test]
+fn compiled_section_is_golden_and_follows_the_precedence_tiers() {
+    let root = compile_repo("golden");
+    let idx = build(&root, "local");
+    let c = compile::compile(&idx.items, idx.budget.cap_chars as usize);
+    assert_eq!(c.section, golden_section());
+    assert_eq!(
+        c.included,
+        [
+            "guideline:petard:.petard/guidelines/house.md",
+            "guideline:agents:AGENTS.md",
+            "guideline:claude:CLAUDE.md",
+            "guideline:copilot:.github/copilot-instructions.md",
+            "rule:cursor:.cursor/rules/always.mdc",
+            "guideline:cursor_legacy:.cursorrules",
+        ]
+    );
+    assert!(c.demoted.is_empty());
+    assert_eq!(
+        c.on_request,
+        [
+            "rule:cursor:.cursor/rules/ask.mdc",
+            "skill:cursor:.cursor/skills/wiki/SKILL.md"
+        ]
+    );
+    assert!(
+        !c.section.contains("Review $ARGUMENTS"),
+        "commands are invoke-only"
+    );
+    assert!(
+        !c.section.contains("Cline rules"),
+        "unlinked files never inject"
+    );
+    assert!(
+        !c.section.contains("Crate rules"),
+        "nested AGENTS.md attaches by path"
+    );
+    assert_eq!(idx.budget.cap_chars as usize, compile::DEFAULT_BUDGET_CHARS);
+    assert_eq!(idx.budget.included_ids, c.included);
+    assert_eq!(idx.budget.always_chars as usize, c.always_chars);
+    let glob_rule = find(&idx, "rule:cursor:.cursor/rules/glob.mdc");
+    assert_eq!(glob_rule.apply_mode, ApplyMode::AutoGlob);
+    assert_eq!(
+        glob_rule.rule_meta.as_ref().unwrap().matched_files_count,
+        Some(2)
+    );
+    assert_eq!(
+        find(&idx, "rule:cursor:.cursor/rules/ask.mdc")
+            .rule_meta
+            .as_ref()
+            .unwrap()
+            .matched_files_count,
+        None
+    );
+
+    // A numeric override moves an item across tiers; ties break on depth then path.
+    write(
+        &root,
+        ".petard/facts.json",
+        facts_json(|v| {
+            v["items"] = json!({ "guideline:cursor_legacy:.cursorrules": { "precedence": 1 } })
+        }),
+    );
+    let idx = build(&root, "local");
+    let c = compile::compile(&idx.items, idx.budget.cap_chars as usize);
+    assert_eq!(c.included[0], "guideline:cursor_legacy:.cursorrules");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn matched_files_count_tracks_added_files() {
+    let root = compile_repo("count");
+    let p = project_ref(&root, "local");
+    let ScanOutcome::Built { fingerprint, .. } = index::scan(&p, None, false) else {
+        panic!("first scan builds");
+    };
+    write(&root, "src/new.rs", "pub fn n() {}\n");
+    let ScanOutcome::Built { index, .. } = index::scan(&p, Some(fingerprint), false) else {
+        panic!("a new source file must re-index for glob counts");
+    };
+    let rule = find(&index, "rule:cursor:.cursor/rules/glob.mdc");
+    assert_eq!(
+        rule.rule_meta.as_ref().unwrap().matched_files_count,
+        Some(3)
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn budget_demotes_whole_items_and_never_truncates() {
+    assert_eq!(compile::budget_chars(None), compile::DEFAULT_BUDGET_CHARS);
+    assert_eq!(compile::budget_chars(Some(10)), compile::MIN_BUDGET_CHARS);
+    assert_eq!(
+        compile::budget_chars(Some(1_000_000)),
+        compile::MAX_BUDGET_CHARS
+    );
+
+    let root = compile_repo("budget");
+    let huge = "y".repeat(compile::ITEM_MAX_CHARS + 1);
+    write(&root, ".petard/guidelines/house.md", &huge);
+    write(
+        &root,
+        "AGENTS.md",
+        format!("# Agents\n\n{}\n", "a".repeat(1_500)),
+    );
+    write(
+        &root,
+        "CLAUDE.md",
+        format!("# Claude\n\n{}\n", "c".repeat(1_000)),
+    );
+    write(
+        &root,
+        ".petard/facts.json",
+        facts_json(|v| v["budget_chars"] = json!(2000)),
+    );
+    let idx = build(&root, "local");
+    assert_eq!(idx.budget.cap_chars, 2_000);
+    let c = compile::compile(&idx.items, idx.budget.cap_chars as usize);
+    assert_eq!(c.included, ["guideline:agents:AGENTS.md"]);
+    let reasons: Vec<(&str, compile::DemoteReason)> = c
+        .demoted
+        .iter()
+        .map(|d| (d.id.as_str(), d.reason))
+        .collect();
+    use compile::DemoteReason::*;
+    assert_eq!(
+        reasons,
+        [
+            ("guideline:petard:.petard/guidelines/house.md", ItemTooLarge),
+            ("guideline:claude:CLAUDE.md", OverBudget),
+            (
+                "guideline:copilot:.github/copilot-instructions.md",
+                OverBudget
+            ),
+            ("rule:cursor:.cursor/rules/always.mdc", OverBudget),
+            ("guideline:cursor_legacy:.cursorrules", OverBudget),
+        ],
+        "once one item overflows, every weaker one is demoted too"
+    );
+    assert!(c.always_chars <= 2_000);
+    assert!(!c.section.contains("### .petard/guidelines/house.md"));
+    assert!(!c.section.contains("### CLAUDE.md"));
+    assert!(
+        !c.section.contains(&"y".repeat(200)),
+        "only a capped hint, no body"
+    );
+    assert!(
+        !c.section.contains(&"c".repeat(200)),
+        "only a capped hint, no body"
+    );
+    assert!(!c.section.contains("### .github/copilot-instructions.md"));
+    assert!(c.section.contains(&"a".repeat(1_500)));
+    assert!(c.section.contains(
+        "- guideline:petard:.petard/guidelines/house.md: house.md (.petard/guidelines/house.md) - yyy"
+    ));
+    assert!(c.section.contains("[left out: too large for the prompt]"));
+    assert!(c
+        .section
+        .contains("- guideline:claude:CLAUDE.md: Claude (CLAUDE.md) - ccc"));
+    assert!(c.section.contains("[left out: over the prompt budget]"));
+    assert_eq!(c.on_request[..5], idx.budget.demoted_ids[..]);
+    let line = c
+        .section
+        .lines()
+        .find(|l| l.contains("house.md (.petard"))
+        .unwrap();
+    assert!(line.len() < 300, "hints are capped: {}", line.len());
+
+    let read = compile::read(&idx, "guideline:petard:.petard/guidelines/house.md");
+    assert_eq!(read["ok"], true, "demoted items stay loadable");
+    assert_eq!(read["body"].as_str().unwrap().trim(), huge);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn empty_or_untrusted_projects_compile_to_nothing() {
+    let root = std::env::temp_dir().join(format!("petard-facts-c-empty-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    write(&root, "src/main.rs", "fn main() {}\n");
+    let idx = build(&root, "local");
+    assert_eq!(
+        compile::compile(&idx.items, 16_000),
+        compile::Compiled {
+            budget_chars: 16_000,
+            ..Default::default()
+        }
+    );
+    let _ = fs::remove_dir_all(&root);
+
+    let root = compile_repo("untrusted");
+    let idx = build(&root, "github");
+    let c = compile::compile(&idx.items, 16_000);
+    assert!(c.section.is_empty() && c.included.is_empty());
+    let r = compile::read(&idx, "guideline:agents:AGENTS.md");
+    assert_eq!(
+        (
+            r["ok"].clone(),
+            r["error"].clone(),
+            r["enabled_source"].clone()
+        ),
+        (json!(false), json!("disabled"), json!("untrusted"))
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn glob_rules_and_nested_agents_attach_once_per_turn() {
+    let root = compile_repo("attach");
+    let idx = Arc::new(build(&root, "local"));
+    let mut turn = TurnFacts::new(Some(Arc::clone(&idx)));
+    assert_eq!(turn.attach(&["README.md".into()]), None);
+    let first = turn.attach(&["src/a/b.rs".into()]).unwrap();
+    assert_eq!(
+        first,
+        "[Facts - Rule attached: .cursor/rules/glob.mdc] applies to src/a/b.rs\nUse rustfmt."
+    );
+    assert_eq!(turn.attach(&["src/lib.rs".into()]), None, "once per turn");
+    let nested = turn.attach(&["crates/x/src/main.rs".into()]).unwrap();
+    assert_eq!(
+        nested,
+        "[Facts - Guideline attached: crates/x/AGENTS.md] applies to crates/x/src/main.rs\n# X\n\nCrate rules."
+    );
+    assert!(compile::scoped_matches(&idx.items, &["crates/xy/a.rs".into()]).is_empty());
+    let dir_hit = compile::scoped_matches(&idx.items, &["crates/x".into()]);
+    assert_eq!(
+        dir_hit.len(),
+        1,
+        "workspace_list of the scope dir attaches too"
+    );
+    assert_eq!(
+        turn.attached_ids().collect::<Vec<_>>(),
+        [
+            "guideline:agents:crates/x/AGENTS.md",
+            "rule:cursor:.cursor/rules/glob.mdc"
+        ]
+    );
+
+    let untrusted = Arc::new(build(&root, "clone"));
+    let mut turn = TurnFacts::new(Some(untrusted));
+    assert_eq!(
+        turn.attach(&["src/lib.rs".into(), "crates/x/a.rs".into()]),
+        None
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn scoped_attach_is_capped_and_offers_the_rest_via_facts_read() {
+    let root = std::env::temp_dir().join(format!("petard-facts-c-cap-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let mut linked = Vec::new();
+    write(
+        &root,
+        ".cursor/rules/a0.mdc",
+        format!(
+            "---\nglobs: \"**/*.txt\"\n---\n{}\n",
+            "z".repeat(compile::ATTACH_MAX_CHARS)
+        ),
+    );
+    linked.push(".cursor/rules/a0.mdc".to_string());
+    for n in 1..=5 {
+        let rel = format!(".cursor/rules/g{n}.mdc");
+        write(
+            &root,
+            &rel,
+            format!("---\nglobs: \"*.txt\"\n---\nRule {n}.\n"),
+        );
+        linked.push(rel);
+    }
+    write(
+        &root,
+        ".petard/facts.json",
+        json!({ "linked": linked }).to_string(),
+    );
+    let idx = Arc::new(build(&root, "local"));
+    let mut turn = TurnFacts::new(Some(idx));
+    let text = turn.attach(&["notes/a.txt".into()]).unwrap();
+    assert_eq!(text.matches("] applies to notes/a.txt\n").count(), 3);
+    for n in 1..=3 {
+        assert!(text.contains(&format!("[Facts - Rule attached: .cursor/rules/g{n}.mdc]")));
+    }
+    for rel in ["a0", "g4", "g5"] {
+        assert!(
+            text.contains(&format!(
+                "[Facts - Rule available: .cursor/rules/{rel}.mdc] applies to notes/a.txt; over this turn's attach limit, load it with facts_read {{\"id\": \"rule:cursor:.cursor/rules/{rel}.mdc\"}}"
+            )),
+            "{rel}"
+        );
+    }
+    assert!(!text.contains("zzzzzzzzzz"));
+    assert_eq!(
+        turn.attach(&["b.txt".into()]),
+        None,
+        "offered items are not repeated"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn touched_paths_come_from_workspace_and_build_args_only() {
+    use compile::touched_paths as t;
+    assert_eq!(
+        t("workspace_read", &json!({ "path": "./src//x.rs" })),
+        ["src/x.rs"]
+    );
+    assert_eq!(
+        t("workspace_patch", &json!({ "path": "a\\b.rs" })),
+        ["a/b.rs"]
+    );
+    assert_eq!(
+        t(
+            "exec_build",
+            &json!({ "source": "a.c", "sources": ["a.c", "b.c"] })
+        ),
+        ["a.c", "b.c"]
+    );
+    assert_eq!(t("exec_test", &json!({ "source": "t.rs" })), ["t.rs"]);
+    for bad in ["../etc/passwd", "/abs/x", "C:/x", ".", ""] {
+        assert!(
+            t("workspace_read", &json!({ "path": bad })).is_empty(),
+            "{bad}"
+        );
+    }
+    assert!(t("write_memory", &json!({ "path": "x" })).is_empty());
+    assert!(t("workspace_read", &json!({})).is_empty());
+}
+
+#[test]
+fn facts_read_is_an_observe_only_host_local_tool_with_a_schema() {
+    assert!(crate::provider::is_host_local_tool("facts_read"));
+    assert!(crate::provider::is_parallel_safe_tool("facts_read"));
+    let class = crate::run_control::classify("facts_read");
+    assert_eq!(
+        (class.class, class.checkpoint, class.intrusive),
+        ("observe", false, false)
+    );
+    let schema = crate::provider::host_local_tool_schemas()
+        .into_iter()
+        .find(|t| t["function"]["name"] == "facts_read")
+        .expect("facts_read schema");
+    assert_eq!(schema["function"]["parameters"]["required"], json!(["id"]));
+    assert_eq!(
+        crate::provider::tool_result_max_chars("facts_read", true),
+        crate::provider::TOOL_RESULT_MAX_CHARS_WORKSPACE_READ
+    );
+}
+
+#[test]
+fn change_nudge_fires_only_when_active_guidance_changes() {
+    let root = compile_repo("nudge");
+    let first = Arc::new(build(&root, "local"));
+    let mut turn = TurnFacts::new(Some(Arc::clone(&first)));
+    assert_eq!(turn.observe(Arc::clone(&first)), None);
+
+    write(&root, "AGENTS.md", "# Agents\n\nUse hexagonal layers.\n");
+    let edited = Arc::new(build(&root, "local"));
+    let nudge = turn.observe(Arc::clone(&edited)).unwrap();
+    assert!(nudge.starts_with("[Facts - Guidelines changed]"), "{nudge}");
+    assert!(nudge.contains("Changed:\n- guideline:agents:AGENTS.md (AGENTS.md)\n"));
+    assert!(!nudge.contains("Added:") && !nudge.contains("Disabled"));
+    assert!(nudge.contains("--- Project guidelines (Facts) ---"));
+    assert!(nudge.contains("Use hexagonal layers."));
+    assert_eq!(turn.observe(Arc::clone(&edited)), None, "same index: quiet");
+
+    write(
+        &root,
+        ".petard/facts.json",
+        facts_json(|v| {
+            v["items"] = json!({ "guideline:claude:CLAUDE.md": { "enabled": false } });
+            v["linked"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(".clinerules"));
+        }),
+    );
+    let toggled = Arc::new(build(&root, "local"));
+    let nudge = turn.observe(Arc::clone(&toggled)).unwrap();
+    assert!(
+        nudge.contains("Added:\n- guideline:cline:.clinerules (.clinerules)\n"),
+        "{nudge}"
+    );
+    assert!(
+        nudge.contains("Disabled (no longer applies):\n- guideline:claude:CLAUDE.md (CLAUDE.md)\n")
+    );
+
+    // Reordering changes the hash but not what applies: no nudge.
+    let mut reordered = (*toggled).clone();
+    reordered.index_hash = "fnv64:reordered".into();
+    reordered.items.reverse();
+    assert_eq!(turn.observe(Arc::new(reordered)), None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn facts_read_serves_enabled_linked_items_only() {
+    let root = compile_repo("read");
+    write(
+        &root,
+        ".petard/facts.json",
+        facts_json(|v| v["items"] = json!({ "guideline:claude:CLAUDE.md": { "enabled": false } })),
+    );
+    let idx = build(&root, "local");
+    let ok = compile::read(&idx, "skill:cursor:.cursor/skills/wiki/SKILL.md");
+    assert_eq!(ok["ok"], true);
+    assert_eq!(ok["kind"], "skill");
+    assert_eq!(ok["body"], "Wiki steps.\n");
+    assert_eq!(ok["truncated"], false);
+    let cmd = compile::read(&idx, "command:cursor:.cursor/commands/review.md");
+    assert_eq!(cmd["body"], "Review $ARGUMENTS\n");
+    for (id, error) in [
+        ("guideline:claude:CLAUDE.md", "disabled"),
+        ("guideline:cline:.clinerules", "not_linked"),
+        ("rule:cursor:nope.mdc", "not_found"),
+    ] {
+        let r = compile::read(&idx, id);
+        assert_eq!(
+            (r["ok"].clone(), r["error"].clone()),
+            (json!(false), json!(error)),
+            "{id}"
+        );
+        assert!(r.get("body").is_none());
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ---- Override and import routes ----
+
+async fn send(state: &Arc<Mutex<HostState>>, m: &str, p: &str, q: &str, body: Value) -> Reply {
+    handle(state, m, p, q, &body).await
+}
+
+fn overrides_on_disk(root: &Path) -> Value {
+    serde_json::from_slice(&fs::read(store::overrides_path(root)).unwrap()).unwrap()
+}
+
+fn listed<'a>(list: &'a Value, rel: &str) -> Option<&'a Value> {
+    list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["rel_path"] == rel)
+}
+
+#[tokio::test]
+async fn import_links_ignores_and_trusts_with_git_exclude() {
+    let root = compile_repo("import");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let (state, mut rx) = state_with(Some(&root), "clone").await;
+    let (_, before) = call(&state, "GET", "/facts", "").await;
+    assert_eq!(before["trusted"], false);
+    let epoch0 = before["scan_epoch"].as_u64().unwrap();
+    drain(&mut rx);
+
+    let (code, body) = send(
+        &state,
+        "POST",
+        "/facts/import",
+        "",
+        json!({ "mode": "link", "paths": [".clinerules"] }),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    let cline = listed(&body, ".clinerules").expect("linked in place");
+    assert_eq!(cline["link_mode"], "linked");
+    assert_eq!(cline["enabled_source"], "untrusted");
+    assert!(body["scan_epoch"].as_u64().unwrap() > epoch0);
+    assert_eq!(drain(&mut rx)[0]["reason"], "import");
+    let disk = overrides_on_disk(&root);
+    assert!(disk["linked"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(".clinerules")));
+    assert_eq!(disk["version"], 1);
+    assert_eq!(
+        fs::read_to_string(root.join(".git/info/exclude")).unwrap(),
+        "/.petard/\n"
+    );
+
+    let (code, body) = send(
+        &state,
+        "POST",
+        "/facts/import",
+        "",
+        json!({ "mode": "trust_repo" }),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["trusted"], true);
+    assert_eq!(listed(&body, "AGENTS.md").unwrap()["enabled"], true);
+    assert_eq!(overrides_on_disk(&root)["trust_repo"], true);
+
+    let (_, body) = send(
+        &state,
+        "POST",
+        "/facts/import",
+        "",
+        json!({ "mode": "ignore", "paths": ["AGENTS.md"] }),
+    )
+    .await;
+    assert!(listed(&body, "AGENTS.md").is_none());
+    let det = body["detected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["rel_path"] == "AGENTS.md")
+        .unwrap();
+    assert_eq!(det["ignored"], true);
+    let (_, body) = send(
+        &state,
+        "POST",
+        "/facts/import",
+        "",
+        json!({ "mode": "unignore", "paths": ["AGENTS.md"] }),
+    )
+    .await;
+    assert_eq!(listed(&body, "AGENTS.md").unwrap()["link_mode"], "linked");
+
+    for (payload, code, error) in [
+        (
+            json!({ "mode": "link", "paths": ["src/lib.rs"] }),
+            403,
+            "path_not_allowed",
+        ),
+        (
+            json!({ "mode": "link", "paths": ["../AGENTS.md"] }),
+            403,
+            "path_not_allowed",
+        ),
+        (
+            json!({ "mode": "copy", "paths": [".clinerules"] }),
+            400,
+            "unsupported_mode",
+        ),
+        (
+            json!({ "mode": "nuke", "paths": [".clinerules"] }),
+            400,
+            "bad_mode",
+        ),
+        (json!({ "mode": "link", "paths": [] }), 400, "bad_request"),
+        (json!({ "mode": "link" }), 400, "bad_request"),
+        (
+            json!({ "mode": "trust_repo", "trusted": "yes" }),
+            400,
+            "bad_request",
+        ),
+    ] {
+        let (c, b) = send(&state, "POST", "/facts/import", "", payload.clone()).await;
+        assert_eq!((c, b["error"].as_str()), (code, Some(error)), "{payload}");
+    }
+    let (c, _) = call(&state, "GET", "/facts/import", "").await;
+    assert_eq!(c, 405);
+    let lines = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+    assert_eq!(
+        lines.matches("/.petard/").count(),
+        1,
+        "exclude line added once"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn override_put_toggles_without_etag_and_persists() {
+    let root = compile_repo("put");
+    let (state, mut rx) = state_with(Some(&root), "local").await;
+    let (_, before) = call(&state, "GET", "/facts", "").await;
+    let epoch0 = before["scan_epoch"].as_u64().unwrap();
+    drain(&mut rx);
+    let agents = "/facts/items/guideline%3Aagents%3AAGENTS.md";
+
+    let (code, body) = send(&state, "PUT", agents, "", json!({ "enabled": false })).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["item"]["enabled"], false);
+    assert_eq!(body["item"]["enabled_source"], "override");
+    let epoch1 = body["scan_epoch"].as_u64().unwrap();
+    assert!(epoch1 > epoch0);
+    let events = drain(&mut rx);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["reason"], "override");
+    assert_eq!(events[0]["scan_epoch"], epoch1);
+    assert_eq!(
+        overrides_on_disk(&root)["items"]["guideline:agents:AGENTS.md"],
+        json!({ "enabled": false })
+    );
+    assert!(!root.join(".git").exists(), "no .git: nothing created");
+    let (_, compiled) = call(&state, "GET", "/facts/compiled", "").await;
+    assert!(!compiled["system_section"]
+        .as_str()
+        .unwrap()
+        .contains("ports and adapters"));
+
+    let (code, body) = send(
+        &state,
+        "PUT",
+        agents,
+        "",
+        json!({ "enabled": null, "precedence": -5 }),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["item"]["enabled_source"], "default");
+    assert_eq!(body["item"]["precedence"], -5);
+    let (_, compiled) = call(&state, "GET", "/facts/compiled", "").await;
+    assert_eq!(compiled["included_ids"][0], "guideline:agents:AGENTS.md");
+
+    let (code, body) = send(&state, "PUT", agents, "", json!({ "ignored": true })).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["item"]["link_mode"], "detected");
+    assert_eq!(overrides_on_disk(&root)["ignored"], json!(["AGENTS.md"]));
+
+    for (payload, code, error) in [
+        (
+            json!({ "raw_text": "x", "expected_etag": "e" }),
+            400,
+            "content_edit_unsupported",
+        ),
+        (json!({ "precedence": 99_999 }), 400, "bad_request"),
+        (json!({ "enabled": "no" }), 400, "bad_request"),
+        (json!({ "ignored": null }), 400, "bad_request"),
+        (json!({}), 400, "bad_request"),
+        (json!([1]), 400, "bad_request"),
+    ] {
+        let (c, b) = send(&state, "PUT", agents, "", payload.clone()).await;
+        assert_eq!((c, b["error"].as_str()), (code, Some(error)), "{payload}");
+    }
+    let (c, b) = send(
+        &state,
+        "PUT",
+        "/facts/items/rule%3Anope",
+        "",
+        json!({ "enabled": true }),
+    )
+    .await;
+    assert_eq!((c, b["error"].as_str()), (404, Some("not_found")));
+
+    write(&root, ".petard/facts.json", "{broken");
+    let (c, b) = send(&state, "PUT", agents, "", json!({ "enabled": true })).await;
+    assert_eq!((c, b["error"].as_str()), (409, Some("facts_json_invalid")));
+    assert_eq!(
+        fs::read_to_string(store::overrides_path(&root)).unwrap(),
+        "{broken",
+        "a malformed file is never overwritten"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn compiled_route_returns_the_exact_section_and_path_attachments() {
+    let root = compile_repo("route");
+    let (state, _rx) = state_with(Some(&root), "local").await;
+    let (code, body) = call(
+        &state,
+        "GET",
+        "/facts/compiled",
+        "paths=src%2Flib.rs,crates/x/main.rs,README.md,../x",
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["system_section"], golden_section());
+    assert_eq!(body["title"], "Project guidelines (Facts)");
+    let chars = golden_section().chars().count();
+    assert_eq!(body["chars"], chars);
+    assert_eq!(body["token_estimate"], chars.div_ceil(4));
+    assert_eq!(body["budget_chars"], 16_000);
+    assert_eq!(body["item_cap_chars"], 8_000);
+    assert_eq!(body["demoted_ids"], json!([]));
+    assert_eq!(body["included_ids"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        body["paths"],
+        json!(["src/lib.rs", "crates/x/main.rs", "README.md"])
+    );
+    assert_eq!(
+        body["attached_for_paths"],
+        json!([
+            { "id": "guideline:agents:crates/x/AGENTS.md", "rel_path": "crates/x/AGENTS.md", "matched_path": "crates/x/main.rs", "attached": true },
+            { "id": "rule:cursor:.cursor/rules/glob.mdc", "rel_path": ".cursor/rules/glob.mdc", "matched_path": "src/lib.rs", "attached": true },
+        ])
+    );
+    let text = body["attachment_text"].as_str().unwrap();
+    assert!(text.contains("[Facts - Rule attached: .cursor/rules/glob.mdc] applies to src/lib.rs"));
+    let (_, none) = call(&state, "GET", "/facts/compiled", "").await;
+    assert_eq!(none["attached_for_paths"], json!([]));
+    assert_eq!(none["attachment_text"], Value::Null);
+    let (c, _) = call(&state, "POST", "/facts/compiled", "").await;
+    assert_eq!(c, 405);
+    let _ = fs::remove_dir_all(&root);
 }
