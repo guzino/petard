@@ -1410,6 +1410,25 @@ fn validate_agent_id(body: &Value) -> std::result::Result<String, (u16, Value)> 
     }
 }
 
+fn check_chat_project_ready(project: Option<&Project>) -> Result<(), String> {
+    let Some(p) = project else {
+        return Err("no active project; create or open one first".to_string());
+    };
+    if !matches!(
+        p.kind.as_str(),
+        "chat" | "local" | "upload" | "clone" | "git" | "github"
+    ) {
+        return Err(format!("unsupported project kind for chat: {}", p.kind));
+    }
+    if p.mount_status != "ready" && p.mount_status != "sandbox_ready" {
+        return Err(format!(
+            "active project mount_status is {}; need ready",
+            p.mount_status
+        ));
+    }
+    Ok(())
+}
+
 /// Atomic `POST /chat`: validates, appends user + running assistant placeholder, and spawns
 /// the turn under a single `HostState` lock so concurrent sends can never race or orphan.
 async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
@@ -1428,11 +1447,8 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
     };
 
     let mut st = state.lock().await;
-    if st.project.as_ref().map(|p| p.kind.as_str()) != Some("chat") {
-        return (
-            400,
-            json!({ "ok": false, "error": "active project kind must be chat" }),
-        );
+    if let Err(err) = check_chat_project_ready(st.project.as_ref()) {
+        return (400, json!({ "ok": false, "error": err }));
     }
     if st.model.wants_live() && !st.model.ready() {
         return (
@@ -2266,7 +2282,7 @@ async fn activate_created_project(state: &Arc<Mutex<HostState>>, project: Projec
     }
     st.persist_active_chat();
     st.chat.clear();
-    if project.kind == "chat" && project.mount_status == "ready" {
+    if check_chat_project_ready(Some(&project)).is_ok() {
         let mode = if st.model.ready() {
             "model provider tool loop"
         } else {
@@ -4634,5 +4650,52 @@ pub(crate) mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn chat_gate_allows_all_ready_workspace_project_kinds_and_rejects_none() {
+        assert!(check_chat_project_ready(None).is_err());
+
+        for kind in ["chat", "local", "upload", "clone", "git", "github"] {
+            let p = Project {
+                id: format!("p-{kind}-1"),
+                name: format!("proj-{kind}"),
+                kind: kind.into(),
+                toolchain: "rust-stable".into(),
+                source: None,
+                git_branch: None,
+                workspace_path: "/workspace/projects/p-1".into(),
+                mount_status: "ready".into(),
+                mount_note: String::new(),
+                created_at_ms: 0,
+                last_opened_at_ms: 0,
+            };
+            assert!(
+                check_chat_project_ready(Some(&p)).is_ok(),
+                "kind={kind} should be accepted by chat gate"
+            );
+        }
+
+        let not_ready = Project {
+            id: "p-err-1".into(),
+            name: "proj-err".into(),
+            kind: "github".into(),
+            toolchain: "rust-stable".into(),
+            source: None,
+            git_branch: None,
+            workspace_path: "/workspace/projects/p-err-1".into(),
+            mount_status: "pending".into(),
+            mount_note: String::new(),
+            created_at_ms: 0,
+            last_opened_at_ms: 0,
+        };
+        assert!(check_chat_project_ready(Some(&not_ready)).is_err());
+
+        let unknown_kind = Project {
+            kind: "unknown".into(),
+            mount_status: "ready".into(),
+            ..not_ready
+        };
+        assert!(check_chat_project_ready(Some(&unknown_kind)).is_err());
     }
 }
