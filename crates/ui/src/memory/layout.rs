@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pure responsive geometry and log-scaled address-strip math for the Memory tab.
+//! Pure responsive geometry and log-scaled region-size math for the Memory tab.
 //!
 //! Tiers match Petard's real center-column widths:
 //! - Wide (`>= 960 px`): 3-pane (left rail | inspector | right value drawer)
@@ -125,51 +125,57 @@ pub fn compute_layout_measured(
     let avail_w = avail_w.max(240.0);
     let tier = MemoryTier::from_width(avail_w);
 
-    let (show_left_rail, rail_w, show_right_drawer, right_drawer_w, show_bottom_drawer, bottom_drawer_h) =
-        match tier {
-            MemoryTier::Wide => {
-                let tight = avail_w < 1100.0;
-                let rw = if rail_open {
-                    if tight {
-                        WIDE_RAIL_WIDTH_TIGHT
-                    } else {
-                        WIDE_RAIL_WIDTH
-                    }
+    let (
+        show_left_rail,
+        rail_w,
+        show_right_drawer,
+        right_drawer_w,
+        show_bottom_drawer,
+        bottom_drawer_h,
+    ) = match tier {
+        MemoryTier::Wide => {
+            let tight = avail_w < 1100.0;
+            let rw = if rail_open {
+                if tight {
+                    WIDE_RAIL_WIDTH_TIGHT
                 } else {
-                    0.0
-                };
-                let dw = if drawer_open {
-                    if tight {
-                        WIDE_DRAWER_WIDTH_TIGHT
-                    } else {
-                        WIDE_DRAWER_WIDTH
-                    }
+                    WIDE_RAIL_WIDTH
+                }
+            } else {
+                0.0
+            };
+            let dw = if drawer_open {
+                if tight {
+                    WIDE_DRAWER_WIDTH_TIGHT
                 } else {
-                    0.0
-                };
-                (rail_open, rw, drawer_open, dw, false, 0.0)
-            }
-            MemoryTier::Medium => {
-                let rw = if rail_open { MEDIUM_RAIL_WIDTH } else { 0.0 };
-                let bh = if drawer_open {
-                    MEDIUM_BOTTOM_DRAWER_HEIGHT
-                } else {
-                    0.0
-                };
-                (rail_open, rw, false, 0.0, drawer_open, bh)
-            }
-            MemoryTier::Compact => {
-                let bh = if drawer_open {
-                    COMPACT_BOTTOM_DRAWER_HEIGHT
-                } else {
-                    0.0
-                };
-                (false, 0.0, false, 0.0, drawer_open, bh)
-            }
-        };
+                    WIDE_DRAWER_WIDTH
+                }
+            } else {
+                0.0
+            };
+            (rail_open, rw, drawer_open, dw, false, 0.0)
+        }
+        MemoryTier::Medium => {
+            let rw = if rail_open { MEDIUM_RAIL_WIDTH } else { 0.0 };
+            let bh = if drawer_open {
+                MEDIUM_BOTTOM_DRAWER_HEIGHT
+            } else {
+                0.0
+            };
+            (rail_open, rw, false, 0.0, drawer_open, bh)
+        }
+        MemoryTier::Compact => {
+            let bh = if drawer_open {
+                COMPACT_BOTTOM_DRAWER_HEIGHT
+            } else {
+                0.0
+            };
+            (false, 0.0, false, 0.0, drawer_open, bh)
+        }
+    };
 
-    let dividers = (if show_left_rail { 1.0 } else { 0.0 })
-        + (if show_right_drawer { 1.0 } else { 0.0 });
+    let dividers =
+        (if show_left_rail { 1.0 } else { 0.0 }) + (if show_right_drawer { 1.0 } else { 0.0 });
     let canvas_w = (avail_w - rail_w - right_drawer_w - dividers).max(MIN_CANVAS_WIDTH);
     let inner_canvas_w = (canvas_w - CANVAS_INNER_PAD).max(160.0);
     let (bytes_per_row, show_ascii) =
@@ -241,48 +247,46 @@ pub fn resolve_hex_density_for(
         .unwrap_or((4, false))
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct StripBar {
-    pub group_key: String,
-    pub y0: f32,
-    pub y1: f32,
-    pub has_read: bool,
-    pub has_write: bool,
-    pub has_bp: bool,
-    pub rwx: bool,
+/// Activity classification for a region group's left-edge bar, ordered by visual priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionActivity {
+    Rwx,
+    Write,
+    Breakpoint,
+    Read,
+    Untouched,
 }
 
-/// Computes log-scaled vertical segments for the 6 px address-space overview strip
-/// so `2^47` sparse virtual memory maps remain visually legible.
-pub fn log_scaled_strip_bars(groups: &[RegionGroup], strip_h: f32) -> Vec<StripBar> {
-    if groups.is_empty() || strip_h <= 4.0 {
-        return Vec::new();
+impl RegionActivity {
+    pub fn from_group(group: &RegionGroup) -> Self {
+        if group.rwx {
+            Self::Rwx
+        } else if group.write_count > 0 {
+            Self::Write
+        } else if group.bp_count > 0 {
+            Self::Breakpoint
+        } else if group.read_count > 0 {
+            Self::Read
+        } else {
+            Self::Untouched
+        }
     }
-    let weights: Vec<f32> = groups
-        .iter()
-        .map(|g| ((g.total_size.max(4096) as f64).log2() as f32).max(1.0))
-        .collect();
-    let total_w: f32 = weights.iter().sum::<f32>().max(1.0);
-    let gap = 2.0_f32;
-    let usable_h = (strip_h - gap * (groups.len().saturating_sub(1) as f32)).max(4.0);
+}
 
-    let mut y = 0.0_f32;
-    let mut out = Vec::with_capacity(groups.len());
-    for (g, w) in groups.iter().zip(weights.iter()) {
-        let seg_h = ((w / total_w) * usable_h).max(4.0);
-        let y1 = (y + seg_h).min(strip_h);
-        out.push(StripBar {
-            group_key: g.key.clone(),
-            y0: y,
-            y1,
-            has_read: g.read_count > 0,
-            has_write: g.write_count > 0,
-            has_bp: g.bp_count > 0,
-            rwx: g.rwx,
-        });
-        y = (y1 + gap).min(strip_h);
+/// Computes the log2-scaled underline fraction in `0.0..=1.0` for a region of `size` bytes
+/// relative to `max_size` in the filtered list.
+///
+/// Anchors the floor at 4 KiB (`2^12`) with `+ 1.0` so a 4 KiB region renders as a visible
+/// short stub (`> 0.0`) and `size == max_size` renders as a full line (`1.0`).
+pub fn log_size_fraction(size: u64, max_size: u64) -> f32 {
+    const MIN_BYTES: u64 = 4096;
+    const FLOOR_LOG2: f64 = 12.0;
+    let num = (size.max(MIN_BYTES) as f64).log2() - FLOOR_LOG2 + 1.0;
+    let den = (max_size.max(MIN_BYTES) as f64).log2() - FLOOR_LOG2 + 1.0;
+    if den <= 0.0 || !den.is_finite() || !num.is_finite() {
+        return 0.0;
     }
-    out
+    (num / den).clamp(0.0, 1.0) as f32
 }
 
 /// Diagnostic layout snapshot returned by `draw_memory_panel` for headless geometry assertions.
@@ -297,7 +301,7 @@ pub struct MemoryLayoutReport {
     /// `(column_name, column_rect, child_widget_rect)` pairs captured for overflow and
     /// single-character wrap assertions.
     pub checked_widgets: Vec<(&'static str, Rect, Rect)>,
-    /// Intentional non-text graphic rects (e.g. the 6 px overview strip) checked for
+    /// Intentional non-text graphic rects (e.g. painted canvas and scrollbar) checked for
     /// column bounds without the text-wrap heuristic.
     pub checked_graphics: Vec<(&'static str, Rect, Rect)>,
     /// Rows whose children must read left to right without overlap (E3).
@@ -373,5 +377,82 @@ mod tests {
             resolve_hex_density(100.0, cw, RowWidthPref::Bytes16),
             (4, false)
         );
+    }
+
+    #[test]
+    fn log_size_fraction_handles_stub_max_monotonicity_and_small_bounds() {
+        let max_size = 1024_u64 * 1024 * 1024; // 1 GiB
+        let stub = log_size_fraction(4096, max_size);
+        assert!(
+            stub > 0.0 && stub < 1.0,
+            "4 KiB stub should be in (0, 1): {stub}"
+        );
+
+        let full = log_size_fraction(max_size, max_size);
+        assert!(
+            (full - 1.0).abs() < 1e-6,
+            "max_size should equal 1.0: {full}"
+        );
+
+        let sizes = [
+            4 * 1024,
+            8 * 1024,
+            16 * 1024,
+            132 * 1024,
+            212 * 1024,
+            2 * 1024 * 1024,
+            max_size,
+        ];
+        for pair in sizes.windows(2) {
+            let a = log_size_fraction(pair[0], max_size);
+            let b = log_size_fraction(pair[1], max_size);
+            assert!(
+                a < b,
+                "expected strict monotonicity for {} < {}: {} >= {}",
+                pair[0],
+                pair[1],
+                a,
+                b
+            );
+        }
+
+        // max_size < 4096 and empty-list max_size (0) must stay finite with no div-by-zero / NaN.
+        let empty: &[u64] = &[];
+        let empty_max = empty.iter().copied().max().unwrap_or(0);
+        for (sz, mx) in [(0_u64, empty_max), (512, 1024), (2048, 2048), (0, 2048)] {
+            let f = log_size_fraction(sz, mx);
+            assert!(
+                f.is_finite() && (0.0..=1.0).contains(&f),
+                "bad frac {f} for ({sz}, {mx})"
+            );
+        }
+    }
+
+    #[test]
+    fn region_activity_priority_order() {
+        let base = RegionGroup {
+            key: "test".to_string(),
+            regions: Vec::new(),
+            total_size: 4096,
+            read_count: 0,
+            write_count: 0,
+            bp_count: 0,
+            rwx: false,
+            jit_like: false,
+        };
+        assert_eq!(RegionActivity::from_group(&base), RegionActivity::Untouched);
+
+        let mut g = base.clone();
+        g.read_count = 1;
+        assert_eq!(RegionActivity::from_group(&g), RegionActivity::Read);
+
+        g.bp_count = 1;
+        assert_eq!(RegionActivity::from_group(&g), RegionActivity::Breakpoint);
+
+        g.write_count = 1;
+        assert_eq!(RegionActivity::from_group(&g), RegionActivity::Write);
+
+        g.rwx = true;
+        assert_eq!(RegionActivity::from_group(&g), RegionActivity::Rwx);
     }
 }
