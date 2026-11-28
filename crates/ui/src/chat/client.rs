@@ -1267,7 +1267,7 @@ mod tests {
             "ok": true,
             "chat": [
                 { "role": "user", "text": "hi" },
-                { "role": "assistant", "text": "Running model tool loop against control..." }
+                { "role": "assistant", "text": "Running model turn..." }
             ],
             "project": { "id": "p1", "name": "sandbox", "kind": "chat", "mount_status": "ready" },
             "provider": "xai",
@@ -1329,7 +1329,7 @@ mod tests {
                 { "id": 1, "role": "system", "text": "Project sandbox ready", "status": "system" },
                 { "id": 2, "role": "user", "text": "check rsp", "turn_id": "t-1", "status": "steer" },
                 {
-                    "id": 3, "role": "assistant", "text": "Running model tool loop against control...",
+                    "id": 3, "role": "assistant", "text": "Running model turn...",
                     "turn_id": "t-1", "status": "running",
                     "tool_steps": [{
                         "id": "call_7", "op_id": "op-0012", "round": 2, "name": "read_memory",
