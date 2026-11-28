@@ -299,6 +299,20 @@ impl ReviewViewState {
         self.cache.set_code_font_size(size);
     }
 
+    /// Drops everything tied to the previous project (selection, reviewed hunks, steer forms,
+    /// diff cache, in-flight results) and keeps the pane layout the user chose.
+    pub fn reset_project_state(&mut self, code_font_size: f32) {
+        *self = Self {
+            mode: self.mode,
+            last_open_mode: self.last_open_mode,
+            docked_width: self.docked_width,
+            expanded_width: self.expanded_width,
+            layout_pref: self.layout_pref,
+            ..Self::default()
+        };
+        self.set_code_font_size(code_font_size);
+    }
+
     pub fn has_inline_form(&self) -> bool {
         self.reject_open
             || self.constraint_open
@@ -563,6 +577,36 @@ mod tests {
             self.0.insert(key.to_string(), value);
         }
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn reset_project_state_keeps_layout_and_drops_project_state() {
+        let mut s = ReviewViewState {
+            mode: ReviewMode::Expanded,
+            last_open_mode: ReviewMode::Expanded,
+            docked_width: 512.0,
+            expanded_width: Some(900.0),
+            layout_pref: DiffLayoutPref::Split,
+            tab: ReviewTab::Ir,
+            reject_open: true,
+            reject_note: "wrong file".into(),
+            active_unit_id: Some("unit-1".into()),
+            focused_evidence: Some((3, "op-1".into())),
+            last_seen_proposed_rev: 5,
+            ..Default::default()
+        };
+        s.reviewed_hunks.insert("h1".into());
+        s.reset_project_state(14.0);
+        assert_eq!(s.mode, ReviewMode::Expanded);
+        assert_eq!(s.last_open_mode, ReviewMode::Expanded);
+        assert_eq!(s.docked_width, 512.0);
+        assert_eq!(s.expanded_width, Some(900.0));
+        assert_eq!(s.layout_pref, DiffLayoutPref::Split);
+        assert_eq!(s.tab, ReviewTab::Source);
+        assert!(!s.reject_open && s.reject_note.is_empty());
+        assert!(s.reviewed_hunks.is_empty());
+        assert!(s.active_unit_id.is_none() && s.focused_evidence.is_none());
+        assert_eq!(s.last_seen_proposed_rev, 0);
     }
 
     #[test]

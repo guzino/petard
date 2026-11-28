@@ -13,7 +13,25 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+static PROJECT_CREATES: Mutex<(u64, Option<Instant>)> = Mutex::new((0, None));
+
+/// Count and time of the latest `ensure_chat_project` call, so the shell can tell a project
+/// switch this client asked for from one made elsewhere.
+pub fn project_create_marker() -> Option<(u64, Instant)> {
+    PROJECT_CREATES
+        .lock()
+        .ok()
+        .and_then(|g| g.1.map(|at| (g.0, at)))
+}
+
+fn note_project_create() {
+    if let Ok(mut g) = PROJECT_CREATES.lock() {
+        g.0 += 1;
+        g.1 = Some(Instant::now());
+    }
+}
 
 /// Persistent egui widget ID for the Agents chat composer TextEdit (focused by bottom-bar Play when idle).
 pub const COMPOSER_DRAFT_ID: &str = "agents_chat_draft";
@@ -446,6 +464,7 @@ pub fn refresh_chat(slot: &Arc<Mutex<ChatState>>) {
 
 /// Creates a fresh chat project on the host (header `Init Chat` / `New`).
 pub fn ensure_chat_project(slot: Arc<Mutex<ChatState>>) {
+    note_project_create();
     std::thread::Builder::new()
         .name("petard-chat-project".into())
         .spawn(move || {

@@ -576,7 +576,9 @@ pub fn compute_control_matrix(view: &HostRunView) -> ControlMatrix {
                 RunState::Running => ControlSlot::off("Turn is already running"),
                 RunState::Pausing => ControlSlot::off("Waiting for turn to pause"),
                 RunState::Stopping => ControlSlot::off("Stopping in progress"),
-                RunState::Error => ControlSlot::off("Turn failed: check error or send a new instruction"),
+                RunState::Error => {
+                    ControlSlot::off("Turn failed: check error or send a new instruction")
+                }
             };
 
             // Step
@@ -593,9 +595,10 @@ pub fn compute_control_matrix(view: &HostRunView) -> ControlMatrix {
                         ControlSlot::on(format!("Step once ({}) (F10)", run.mode.label()))
                     }
                 }
-                RunState::Running => {
-                    ControlSlot::on(format!("Pause after current unit ({}) (F10)", run.mode.label()))
-                }
+                RunState::Running => ControlSlot::on(format!(
+                    "Pause after current unit ({}) (F10)",
+                    run.mode.label()
+                )),
                 RunState::Pausing => ControlSlot::off("Waiting for turn to pause"),
                 RunState::Stopping => ControlSlot::off("Stopping in progress"),
                 RunState::Idle | RunState::AwaitingReview | RunState::Error => {
@@ -928,11 +931,34 @@ pub fn dispatch_control_async(
         .ok();
 }
 
-pub fn dispatch_mode_async(
-    store: Arc<Mutex<RunControlStore>>,
-    mode: StepMode,
-    ctx: egui::Context,
-) {
+/// Sends one control command on the calling thread (close guard Stop). `Err` carries the host or
+/// transport error; the run store is updated exactly like the async path.
+pub fn send_control_blocking(
+    store: &Arc<Mutex<RunControlStore>>,
+    action: ControlAction,
+    run: &RunSnapshot,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    if matches!(action, ControlAction::Stop(_)) {
+        note_stop_dispatched(ctx);
+    }
+    let body = build_control_payload(action, run, next_request_id());
+    let res = post_host_json("/api/host/run/control", "/run/control", body);
+    let err = match &res {
+        Ok((code, _)) if (200..300).contains(code) => None,
+        Ok((code, val)) => Some(format!(
+            "HTTP {code}: {}",
+            val.get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("request rejected")
+        )),
+        Err(e) => Some(e.clone()),
+    };
+    apply_control_response(store, res, ctx);
+    err.map_or(Ok(()), Err)
+}
+
+pub fn dispatch_mode_async(store: Arc<Mutex<RunControlStore>>, mode: StepMode, ctx: egui::Context) {
     let body = json!({
         "mode": mode.wire_name(),
         "request_id": next_request_id(),
@@ -1536,15 +1562,8 @@ pub fn show_bottom_bar(
                 .inner_margin(Margin::symmetric(14, 0)),
         )
         .show(ctx, |ui| {
-            let (eff, rep) = draw_bottom_bar_inner(
-                ui,
-                t,
-                bar,
-                &view,
-                notice.as_ref(),
-                store,
-                review_dirty,
-            );
+            let (eff, rep) =
+                draw_bottom_bar_inner(ui, t, bar, &view, notice.as_ref(), store, review_dirty);
             effect = eff;
             report = rep;
         });
@@ -1553,13 +1572,14 @@ pub fn show_bottom_bar(
     report.footer_rect = footer_rect;
 
     // 1 px top stroke `#1E2430` across the flat footer.
-    ctx.layer_painter(panel_resp.response.layer_id).line_segment(
-        [
-            Pos2::new(footer_rect.left(), footer_rect.top() + 0.5),
-            Pos2::new(footer_rect.right(), footer_rect.top() + 0.5),
-        ],
-        Stroke::new(1.0_f32, COLOR_TOP_STROKE),
-    );
+    ctx.layer_painter(panel_resp.response.layer_id)
+        .line_segment(
+            [
+                Pos2::new(footer_rect.left(), footer_rect.top() + 0.5),
+                Pos2::new(footer_rect.right(), footer_rect.top() + 0.5),
+            ],
+            Stroke::new(1.0_f32, COLOR_TOP_STROKE),
+        );
 
     // Keep pressed highlight crisp for 150 ms.
     if let Some((_, at)) = bar.pressed {
@@ -2310,9 +2330,7 @@ fn draw_status_block(
             ui.spacing_mut().item_spacing.x = 5.0;
             ui.label(RichText::new("Agent Status:").size(12.0).color(t.muted));
             paint_status_indicator(ui, dot_color, spinning);
-            ui.add(
-                egui::Label::new(RichText::new(state_text).size(12.0).color(t.ink)).truncate(),
-            );
+            ui.add(egui::Label::new(RichText::new(state_text).size(12.0).color(t.ink)).truncate());
         })
         .response;
     line1.on_hover_text(line1_tip);
@@ -2380,9 +2398,12 @@ fn draw_status_block(
         if let HostRunView::Live(r) = view {
             if r.rounds.host_local > 0 {
                 ui.label(
-                    RichText::new(format!("+{} host-local mechanical step(s)", r.rounds.host_local))
-                        .size(11.0)
-                        .color(t.muted),
+                    RichText::new(format!(
+                        "+{} host-local mechanical step(s)",
+                        r.rounds.host_local
+                    ))
+                    .size(11.0)
+                    .color(t.muted),
                 );
             }
         }
@@ -2408,7 +2429,8 @@ fn paint_status_indicator(ui: &mut Ui, color: Color32, spinning: bool) {
                 Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
             })
             .collect();
-        ui.painter().add(Shape::line(pts, Stroke::new(1.6_f32, color)));
+        ui.painter()
+            .add(Shape::line(pts, Stroke::new(1.6_f32, color)));
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     } else {
         ui.painter().circle_filled(c, 3.5, color);
@@ -2484,7 +2506,9 @@ fn draw_open_overlay(
             let pos = bar
                 .mode_anchor
                 .map(|r| Pos2::new(r.left(), r.top() - 6.0))
-                .unwrap_or_else(|| Pos2::new(220.0, ctx.screen_rect().bottom() - FOOTER_HEIGHT - 6.0));
+                .unwrap_or_else(|| {
+                    Pos2::new(220.0, ctx.screen_rect().bottom() - FOOTER_HEIGHT - 6.0)
+                });
             let guard_off = run.guard.as_deref() == Some("off");
             let resp = egui::Area::new(egui::Id::new("bottom_bar_step_mode_menu"))
                 .order(Order::Foreground)
@@ -2519,7 +2543,9 @@ fn draw_open_overlay(
             let pos = bar
                 .reset_anchor
                 .map(|r| Pos2::new(r.left(), r.top() - 8.0))
-                .unwrap_or_else(|| Pos2::new(14.0, ctx.screen_rect().bottom() - FOOTER_HEIGHT - 8.0));
+                .unwrap_or_else(|| {
+                    Pos2::new(14.0, ctx.screen_rect().bottom() - FOOTER_HEIGHT - 8.0)
+                });
             let resp = egui::Area::new(egui::Id::new("bottom_bar_reset_popover"))
                 .order(Order::Foreground)
                 .pivot(egui::Align2::LEFT_BOTTOM)
@@ -2626,10 +2652,8 @@ fn draw_open_overlay(
                     )
                 });
             let active_turn = run.has_active_turn();
-            let target_summary = format_live_targets_summary(
-                run.live_targets,
-                &bar_ctx.live_target_labels,
-            );
+            let target_summary =
+                format_live_targets_summary(run.live_targets, &bar_ctx.live_target_labels);
             let resp = egui::Area::new(egui::Id::new("bottom_bar_stop_popover"))
                 .order(Order::Foreground)
                 .pivot(egui::Align2::RIGHT_BOTTOM)
@@ -2865,12 +2889,30 @@ mod tests {
     use super::*;
 
     const FIXTURES: &[(&str, &str)] = &[
-        ("offline", include_str!("../fixtures/bottom_bar/offline.json")),
-        ("legacy_host", include_str!("../fixtures/bottom_bar/legacy_host.json")),
-        ("idle_never", include_str!("../fixtures/bottom_bar/idle_never.json")),
-        ("idle_done", include_str!("../fixtures/bottom_bar/idle_done.json")),
-        ("running", include_str!("../fixtures/bottom_bar/running.json")),
-        ("pausing_model", include_str!("../fixtures/bottom_bar/pausing_model.json")),
+        (
+            "offline",
+            include_str!("../fixtures/bottom_bar/offline.json"),
+        ),
+        (
+            "legacy_host",
+            include_str!("../fixtures/bottom_bar/legacy_host.json"),
+        ),
+        (
+            "idle_never",
+            include_str!("../fixtures/bottom_bar/idle_never.json"),
+        ),
+        (
+            "idle_done",
+            include_str!("../fixtures/bottom_bar/idle_done.json"),
+        ),
+        (
+            "running",
+            include_str!("../fixtures/bottom_bar/running.json"),
+        ),
+        (
+            "pausing_model",
+            include_str!("../fixtures/bottom_bar/pausing_model.json"),
+        ),
         (
             "paused_guard_write_memory",
             include_str!("../fixtures/bottom_bar/paused_guard_write_memory.json"),
@@ -2883,12 +2925,27 @@ mod tests {
             "paused_round_end",
             include_str!("../fixtures/bottom_bar/paused_round_end.json"),
         ),
-        ("stepping", include_str!("../fixtures/bottom_bar/stepping.json")),
-        ("fast_forward", include_str!("../fixtures/bottom_bar/fast_forward.json")),
-        ("awaiting_review", include_str!("../fixtures/bottom_bar/awaiting_review.json")),
-        ("stopping", include_str!("../fixtures/bottom_bar/stopping.json")),
+        (
+            "stepping",
+            include_str!("../fixtures/bottom_bar/stepping.json"),
+        ),
+        (
+            "fast_forward",
+            include_str!("../fixtures/bottom_bar/fast_forward.json"),
+        ),
+        (
+            "awaiting_review",
+            include_str!("../fixtures/bottom_bar/awaiting_review.json"),
+        ),
+        (
+            "stopping",
+            include_str!("../fixtures/bottom_bar/stopping.json"),
+        ),
         ("error", include_str!("../fixtures/bottom_bar/error.json")),
-        ("over_budget", include_str!("../fixtures/bottom_bar/over_budget.json")),
+        (
+            "over_budget",
+            include_str!("../fixtures/bottom_bar/over_budget.json"),
+        ),
     ];
 
     fn render_fixture_at(
@@ -2964,7 +3021,10 @@ mod tests {
             }
             let _ = bytes;
         }
-        assert!(count >= 10, "expected real .clicked() handlers in transport.rs, saw {count}");
+        assert!(
+            count >= 10,
+            "expected real .clicked() handlers in transport.rs, saw {count}"
+        );
     }
 
     #[test]
@@ -3113,7 +3173,10 @@ mod tests {
         assert!(!m.pause.enabled);
         assert!(!m.fast_forward.enabled);
         assert!(m.fast_forward.tooltip.contains("Mutation Gate"));
-        assert!(m.step.tooltip.contains("Approve and run once: write_memory"));
+        assert!(m
+            .step
+            .tooltip
+            .contains("Approve and run once: write_memory"));
         assert!(m.play.tooltip.contains("Approve and continue"));
 
         // Paused in Semantic Step: Play, Step, FF, Stop, Reset all enabled.
@@ -3521,9 +3584,8 @@ mod tests {
 
     #[test]
     fn paused_round_end_with_null_intrusive_parses_cleanly_as_paused() {
-        let view = parse_status_fixture(include_str!(
-            "../fixtures/bottom_bar/paused_round_end.json"
-        ));
+        let view =
+            parse_status_fixture(include_str!("../fixtures/bottom_bar/paused_round_end.json"));
         let HostRunView::Live(run) = view else {
             panic!("round_end pause with null intrusive must parse as Live, got {view:?}");
         };
