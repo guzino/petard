@@ -317,7 +317,6 @@ pub fn show(
                 for i in render_range.clone() {
                     let msg = &messages[i];
                     if is_ready_banner(msg) {
-                        // The dock paints it above the composer.
                         state.measured_heights.insert(msg_key(i, msg), 0.0);
                         continue;
                     }

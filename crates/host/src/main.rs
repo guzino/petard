@@ -2451,18 +2451,6 @@ async fn activate_created_project(state: &Arc<Mutex<HostState>>, project: Projec
     }
     st.persist_active_chat();
     st.chat.clear();
-    if check_chat_project_ready(Some(&project)).is_ok() {
-        let mode = if st.model.ready() {
-            "model provider tool loop"
-        } else {
-            "stub host turn"
-        };
-        let text = format!(
-            "Project {} ({}) ready at {}. Send a message to run a {mode}.",
-            project.name, project.id, project.workspace_path
-        );
-        st.push_chat_msg("system", text, Some("system"), None);
-    }
     st.bump_chat_rev();
     st.bump_project_rev();
     let ok = project.mount_status == "ready" || project.mount_status == "sandbox_ready";
