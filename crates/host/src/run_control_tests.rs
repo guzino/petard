@@ -217,9 +217,12 @@ async fn rig(reply: Reply, gated: bool, older_control: bool) -> Rig {
         kind: "chat".into(),
         toolchain: "none".into(),
         source: None,
+        git_branch: None,
         workspace_path: dir.display().to_string(),
         mount_status: "ready".into(),
         mount_note: String::new(),
+        created_at_ms: 0,
+        last_opened_at_ms: 0,
     });
     Rig {
         state: Arc::new(Mutex::new(st)),
@@ -1844,9 +1847,12 @@ async fn d_m16_chat_mid_turn_returns_409_busy_without_dropping_or_orphaning_plac
         kind: "chat".into(),
         toolchain: "none".into(),
         source: None,
+        git_branch: None,
         workspace_path: std::env::temp_dir().display().to_string(),
         mount_status: "ready".into(),
         mount_note: String::new(),
+        created_at_ms: 0,
+        last_opened_at_ms: 0,
     });
     let state = Arc::new(Mutex::new(st));
     let turn_id = {
@@ -1939,9 +1945,12 @@ fn c0_chat_project(tag: &str) -> Project {
         kind: "chat".into(),
         toolchain: "none".into(),
         source: None,
+        git_branch: None,
         workspace_path: dir.display().to_string(),
         mount_status: "ready".into(),
         mount_note: String::new(),
+        created_at_ms: 0,
+        last_opened_at_ms: 0,
     }
 }
 

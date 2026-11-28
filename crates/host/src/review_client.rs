@@ -201,6 +201,21 @@ pub async fn register_session(base: &str, payload: &Value) -> Result<Value> {
     )
 }
 
+pub async fn clear_session(base: &str, token: Option<&str>) -> Result<Value> {
+    let empty = json!({});
+    expect_ok(
+        request_json(
+            base,
+            "POST",
+            "/api/review/session/clear",
+            Some(&empty),
+            REQUEST_TIMEOUT,
+            token,
+        )
+        .await?,
+    )
+}
+
 pub async fn touch(base: &str, payload: &Value) -> Result<Value> {
     expect_ok(
         request_json(

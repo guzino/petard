@@ -68,8 +68,10 @@ impl HostRoutes {
                 path,
                 "/api/debug/interrupt"
                     | "/api/debug/reset"
+                    | "/api/review/session/clear"
                     | "/events/agent_state"
                     | "/events/chat_state"
+                    | "/events/project_state"
             )
     }
 
@@ -106,8 +108,10 @@ impl HostRoutes {
         match path {
             "/api/debug/interrupt" => self.interrupt(&body, bus),
             "/api/debug/reset" => self.reset(&body, bus, state).await,
+            "/api/review/session/clear" => clear_review_session(bus, state).await,
             "/events/agent_state" => agent_state(&body, bus),
             "/events/chat_state" => chat_state(&body, bus),
+            "/events/project_state" => project_state(&body, bus),
             _ => HostReply::json(404, json!({ "error": "not_found" })),
         }
     }
@@ -208,6 +212,45 @@ fn chat_state(body: &Value, bus: &EventBus) -> HostReply {
     }
 }
 
+async fn clear_review_session(bus: &EventBus, state: &Arc<Mutex<AppState>>) -> HostReply {
+    let summary = {
+        let mut app = state.lock().await;
+        app.review.clear_session()
+    };
+    bus.emit_projection_cleared();
+    HostReply::json(200, summary)
+}
+
+fn project_state(body: &Value, bus: &EventBus) -> HostReply {
+    let Some(rev) = body.get("rev").and_then(Value::as_u64) else {
+        return HostReply::bad("rev integer required");
+    };
+    let session_id = body
+        .get("session_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let reason = body
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("updated")
+        .to_string();
+    let project = body.get("project").cloned().unwrap_or(Value::Null);
+    let normalized = json!({
+        "rev": rev,
+        "session_id": session_id,
+        "reason": reason,
+        "project": project,
+    });
+    bus.emit_project_state(normalized);
+    HostReply {
+        status: 204,
+        body: None,
+    }
+}
+
 fn reason_of<'a>(body: &Value, allowed: &[&'a str]) -> Result<&'a str, HostReply> {
     let given = body.get("reason").and_then(Value::as_str).unwrap_or("");
     allowed
@@ -254,8 +297,10 @@ mod tests {
         for path in [
             "/api/debug/interrupt",
             "/api/debug/reset",
+            "/api/review/session/clear",
             "/events/agent_state",
             "/events/chat_state",
+            "/events/project_state",
         ] {
             for presented in [None, Some("wrong"), Some("s3cre"), Some("")] {
                 let reply = r.handle(path, presented, body, &bus, &state).await;
@@ -474,6 +519,89 @@ mod tests {
             !ring.iter().any(|e| e["type"] == "agent_state"),
             "agent_state must not evict op events from the recent ring"
         );
+    }
+
+    #[tokio::test]
+    async fn project_state_broadcasts_and_never_evicts_recent_ops() {
+        let r = routes(Some("tok"));
+        let state = app();
+        let bus = state.lock().await.events.clone();
+        let mut rx = bus.subscribe();
+
+        let reply = r
+            .handle(
+                "/events/project_state",
+                Some("tok"),
+                br#"{"rev":1,"session_id":"s-1","reason":"closed","project":null}"#,
+                &bus,
+                &state,
+            )
+            .await;
+        assert_eq!(reply.status, 204);
+
+        let raw = rx.try_recv().expect("project_state broadcast");
+        let evt: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(evt["type"], "project_state");
+        assert_eq!(evt["rev"], 1);
+        assert_eq!(evt["reason"], "closed");
+        assert!(evt["project"].is_null());
+
+        // Stale rev for same session_id is dropped.
+        let _ = r
+            .handle(
+                "/events/project_state",
+                Some("tok"),
+                br#"{"rev":1,"session_id":"s-1","reason":"closed","project":null}"#,
+                &bus,
+                &state,
+            )
+            .await;
+        assert!(rx.try_recv().is_err(), "duplicate/stale rev must be dropped");
+
+        let snap = bus.recent_snapshot();
+        assert_eq!(snap["event_count"], 0);
+        assert_eq!(snap["project_state"]["rev"], 1);
+        assert_eq!(snap["project_state"]["reason"], "closed");
+    }
+
+    #[tokio::test]
+    async fn clear_review_session_resets_store_and_emits_projection_updated() {
+        let r = routes(Some("tok"));
+        let base = scratch("host-routes-clear");
+        let ws = base.join("workspace");
+        let state = Arc::new(Mutex::new(AppState::new(
+            ws.clone(),
+            base.join("review"),
+        )));
+        let bus = state.lock().await.events.clone();
+        let mut rx = bus.subscribe();
+        {
+            let mut st = state.lock().await;
+            let root = ws.join("projects").join("p-clear");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("a.c"), "int x = 1;\n").unwrap();
+            let ir = st.session.ir.clone();
+            st.review
+                .register_session("p-clear", &root, None, &ir)
+                .unwrap();
+            assert_eq!(st.review.active_project_id(), Some("p-clear"));
+        }
+
+        let reply = r
+            .handle("/api/review/session/clear", Some("tok"), b"{}", &bus, &state)
+            .await;
+        assert_eq!(reply.status, 200);
+        let body = reply.body.unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["cleared"], true);
+        assert_eq!(body["previous_project_id"], "p-clear");
+        assert!(state.lock().await.review.active_project_id().is_none());
+
+        let raw = rx.try_recv().expect("projection_updated broadcast");
+        let evt: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(evt["type"], "projection_updated");
+        assert_eq!(evt["status"], "idle");
+        assert!(evt["project_id"].is_null());
     }
 
     #[test]

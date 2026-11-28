@@ -2611,6 +2611,7 @@ async fn finish_turn(
     st.cancel.store(false, Ordering::SeqCst);
     st.run.end_turn(run_end);
     st.bump_chat_rev();
+    st.persist_active_chat();
     publish_run(&mut st, None);
     publish_chat_state(&mut st);
     if stopping || !completed {
