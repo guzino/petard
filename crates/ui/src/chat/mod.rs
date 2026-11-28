@@ -196,14 +196,14 @@ pub fn draw_agents_page(
         ),
         target_label: page.target_label.clone(),
         reachable: chat.reachable,
-        has_project: chat.has_chat_project(),
+        has_project: chat.has_active_project(),
         busy,
         has_messages: chat.has_conversation(),
     };
     let header_action = region(ui, reg.header, 0.0, |ui| header::show(ui, t, &hm).0);
     match header_action {
         Some(header::HeaderAction::InitChat) | Some(header::HeaderAction::New) => {
-            client::ensure_chat_project(Arc::clone(slot));
+            client::start_new_chat(Arc::clone(slot));
             view.stream = stream::StreamState::default();
         }
         Some(header::HeaderAction::Export) => {
@@ -242,7 +242,7 @@ pub fn draw_agents_page(
                 if !chat.has_conversation() {
                     let wm = welcome::WelcomeModel {
                         reachable: chat.reachable,
-                        has_project: chat.has_chat_project(),
+                        has_project: chat.has_active_project(),
                         provider_ready: chat.provider_ready,
                         model_label: page.model_label.clone(),
                         surface_label: page.surface_label.clone(),
@@ -264,7 +264,7 @@ pub fn draw_agents_page(
                             }
                         }
                         Some(welcome::WelcomeAction::InitChat) => {
-                            client::ensure_chat_project(Arc::clone(slot));
+                            client::start_new_chat(Arc::clone(slot));
                         }
                         Some(welcome::WelcomeAction::OpenConnectionSettings) => {
                             actions.push(ChatAction::OpenConnectionSettings);
@@ -456,7 +456,7 @@ fn run_slash_command(
             view.notice = Some("A new session can start once the turn ends.".into());
         }
         C::New => {
-            client::ensure_chat_project(Arc::clone(slot));
+            client::start_new_chat(Arc::clone(slot));
             view.stream = stream::StreamState::default();
         }
         C::Stop if busy && page.stop_enabled => {
@@ -722,6 +722,95 @@ mod tests {
             });
         });
         (actions, used)
+    }
+
+    fn painted_text(chat: &ChatState) -> String {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let slot = Arc::new(Mutex::new(chat.clone()));
+        let mut view = ChatViewState::default();
+        let mut draft = String::new();
+        let mut painted = String::new();
+        for _ in 0..2 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(1152.0, 760.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let page = ChatPage {
+                            chat,
+                            run: None,
+                            mode_enabled: true,
+                            mode_tooltip: String::new(),
+                            stop_enabled: true,
+                            model_label: "grok-4".into(),
+                            model_tooltip: String::new(),
+                            target_label: None,
+                            surface_label: "127.0.0.1:7410".into(),
+                            mentions: Vec::new(),
+                        };
+                        draw_agents_page(ui, &t, &page, &mut view, &mut draft, &slot, false);
+                    });
+                },
+            );
+            painted = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        painted
+    }
+
+    #[test]
+    fn opened_workspace_projects_enable_the_composer_and_hide_init_chat() {
+        for kind in ["upload", "local", "clone", "github", "chat"] {
+            for with_conversation in [true, false] {
+                let mut chat = ready_chat(false);
+                chat.project = Some(client::ChatProject {
+                    id: format!("p-{kind}"),
+                    name: "petard-mem-challenge".into(),
+                    kind: kind.into(),
+                    mount_status: "ready".into(),
+                });
+                if !with_conversation {
+                    chat.messages.clear();
+                }
+                let painted = painted_text(&chat);
+                assert!(!painted.contains("Init Chat"), "{kind}: {painted}");
+                assert!(
+                    painted.contains("Message Petard..."),
+                    "{kind}: composer enabled: {painted}"
+                );
+                assert!(!painted.contains("Start a chat session"), "{kind}");
+            }
+        }
+
+        let mut none = ready_chat(false);
+        none.project = None;
+        none.messages.clear();
+        let painted = painted_text(&none);
+        assert!(painted.contains("Init Chat"), "{painted}");
+        assert!(painted.contains("Start a chat session"));
+
+        let mut mounting = ready_chat(false);
+        mounting.project.as_mut().unwrap().kind = "upload".into();
+        mounting.project.as_mut().unwrap().mount_status = "pending".into();
+        let painted = painted_text(&mounting);
+        assert!(
+            !painted.contains("Init Chat"),
+            "a mounting project is never replaced by a sandbox"
+        );
+        assert!(painted.contains("Start a chat session"));
     }
 
     fn ready_chat(busy: bool) -> ChatState {

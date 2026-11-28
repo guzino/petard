@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 static PROJECT_CREATES: Mutex<(u64, Option<Instant>)> = Mutex::new((0, None));
 
-/// Count and time of the latest `ensure_chat_project` call, so the shell can tell a project
+/// Count and time of the latest `sandbox` create from `start_new_chat`, so the shell can tell a project
 /// switch this client asked for from one made elsewhere.
 pub fn project_create_marker() -> Option<(u64, Instant)> {
     PROJECT_CREATES
@@ -226,6 +226,8 @@ impl ChatMessage {
 
 const SENDING_PLACEHOLDER: &str = "Sending...";
 
+const CHAT_PROJECT_KINDS: [&str; 6] = ["chat", "local", "upload", "clone", "git", "github"];
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ChatProject {
     #[serde(default)]
@@ -235,7 +237,6 @@ pub struct ChatProject {
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
-    #[allow(dead_code)]
     pub mount_status: String,
 }
 
@@ -280,10 +281,20 @@ impl ChatState {
             .or(self.last_error.as_ref())
     }
 
+    /// True when the host has any project open, ready or not. `Init Chat` only shows (and only
+    /// ever creates a `sandbox` project) when this is false.
+    pub fn has_active_project(&self) -> bool {
+        self.project.as_ref().is_some_and(|p| !p.id.is_empty())
+    }
+
+    /// True when the open project can take a chat turn. Mirrors the host's
+    /// `check_chat_project_ready`: every workspace kind, mounted.
     pub fn has_chat_project(&self) -> bool {
-        self.project
-            .as_ref()
-            .is_some_and(|p| p.kind == "chat" && !p.id.is_empty())
+        self.project.as_ref().is_some_and(|p| {
+            !p.id.is_empty()
+                && CHAT_PROJECT_KINDS.contains(&p.kind.as_str())
+                && matches!(p.mount_status.as_str(), "ready" | "sandbox_ready")
+        })
     }
 
     /// True once the transcript holds a user or assistant message. The host seeds every new
@@ -502,33 +513,70 @@ pub fn refresh_chat(slot: &Arc<Mutex<ChatState>>) {
     }
 }
 
-/// Creates a fresh chat project on the host (header `Init Chat` / `New`).
-pub fn ensure_chat_project(slot: Arc<Mutex<ChatState>>) {
-    note_project_create();
+/// What header `Init Chat` / `New` and `/new` ask the host for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NewChat {
+    /// `POST /chat/clear`: a fresh thread in the open project, which stays open.
+    ClearThread,
+    /// `POST /project` for an empty `sandbox` chat project; only when nothing is open.
+    CreateSandbox,
+}
+
+impl NewChat {
+    pub fn for_state(state: &ChatState) -> Self {
+        if state.has_active_project() {
+            Self::ClearThread
+        } else {
+            Self::CreateSandbox
+        }
+    }
+
+    /// `(surface path, host path, body)` of the request.
+    pub fn request(&self) -> (&'static str, &'static str, Value) {
+        match self {
+            Self::ClearThread => ("/api/chat/clear", "/chat/clear", json!({})),
+            Self::CreateSandbox => (
+                "/api/project",
+                "/project",
+                json!({ "name": "sandbox", "kind": "chat", "toolchain": "none" }),
+            ),
+        }
+    }
+}
+
+/// Header `Init Chat` / `New` and `/new`: clears the thread of the open project, or creates a
+/// `sandbox` chat project when none is open.
+pub fn start_new_chat(slot: Arc<Mutex<ChatState>>) {
+    let plan = match slot.lock() {
+        Ok(g) => NewChat::for_state(&g),
+        Err(_) => return,
+    };
+    if plan == NewChat::CreateSandbox {
+        note_project_create();
+    }
     std::thread::Builder::new()
-        .name("petard-chat-project".into())
+        .name("petard-chat-new".into())
         .spawn(move || {
             if let Ok(mut g) = slot.lock() {
                 g.busy = true;
                 g.action_error = None;
             }
-            let body = json!({
-                "name": "sandbox",
-                "kind": "chat",
-                "toolchain": "none",
-            });
-            let result = post_once("/api/project", "/project", Some(body));
+            let (surface, host, body) = plan.request();
+            let result = post_once(surface, host, Some(body));
             if let Ok(mut g) = slot.lock() {
                 g.busy = false;
                 match result {
                     Ok((code, value)) => {
+                        let cleared = plan == NewChat::ClearThread && code < 400;
                         apply_action(&mut g, code, value);
+                        if cleared {
+                            g.messages.clear();
+                        }
                         g.rev = None;
-                        // Project create clears/seeds chat on the host; pull history.
                         drop(g);
                         refresh_chat(&slot);
                     }
-                    Err(e) => g.action_error = Some(format!("project failed: {e}")),
+                    Err(e) => g.action_error = Some(format!("new chat failed: {e}")),
                 }
             }
         })
@@ -1131,7 +1179,7 @@ mod tests {
 
     #[test]
     fn chat_recovers_after_control_restart() {
-        let status = || json!({"status": "idle", "project": {"id": "c1", "name": "sandbox", "kind": "chat"}});
+        let status = || json!({"status": "idle", "project": {"id": "c1", "name": "sandbox", "kind": "chat", "mount_status": "ready"}});
         let mut s = ChatState::default();
         apply_status_json(&mut s, status());
         s.rev = Some(9);
@@ -1270,6 +1318,75 @@ mod tests {
             e.message,
             "Could not open the project: the agent is still running a turn."
         );
+    }
+
+    fn with_project(kind: &str, id: &str, mount_status: &str) -> ChatState {
+        let mut st = ChatState::default();
+        apply_status_json(
+            &mut st,
+            json!({
+                "status": "idle",
+                "project": {
+                    "id": id, "name": "petard-mem-challenge", "kind": kind,
+                    "mount_status": mount_status,
+                },
+            }),
+        );
+        st
+    }
+
+    #[test]
+    fn every_ready_workspace_kind_is_chat_ready_and_new_never_creates_a_sandbox() {
+        for kind in ["upload", "local", "clone", "git", "github", "chat"] {
+            for mount in ["ready", "sandbox_ready"] {
+                let st = with_project(kind, "p-1", mount);
+                assert!(st.has_active_project(), "{kind}/{mount}");
+                assert!(st.has_chat_project(), "{kind}/{mount}");
+                assert_eq!(NewChat::for_state(&st), NewChat::ClearThread, "{kind}");
+            }
+            let mounting = with_project(kind, "p-1", "pending");
+            assert!(mounting.has_active_project());
+            assert!(!mounting.has_chat_project(), "{kind}: not mounted yet");
+            assert_eq!(NewChat::for_state(&mounting), NewChat::ClearThread);
+        }
+        let odd = with_project("unknown", "p-1", "ready");
+        assert!(!odd.has_chat_project(), "the host refuses unknown kinds");
+        assert_eq!(NewChat::for_state(&odd), NewChat::ClearThread);
+
+        for st in [ChatState::default(), with_project("chat", "", "ready")] {
+            assert!(!st.has_active_project());
+            assert!(!st.has_chat_project());
+            assert_eq!(NewChat::for_state(&st), NewChat::CreateSandbox);
+        }
+
+        let (surface, host, body) = NewChat::ClearThread.request();
+        assert_eq!(
+            (surface, host, body),
+            ("/api/chat/clear", "/chat/clear", json!({}))
+        );
+        let (surface, host, body) = NewChat::CreateSandbox.request();
+        assert_eq!((surface, host), ("/api/project", "/project"));
+        assert_eq!(body["kind"], "chat");
+        assert_eq!(body["name"], "sandbox");
+    }
+
+    #[test]
+    fn clear_reply_keeps_the_open_project_and_provider_ready() {
+        let mut st = with_project("upload", "p-up", "ready");
+        st.provider_ready = true;
+        apply_action(
+            &mut st,
+            200,
+            json!({
+                "ok": true, "rev": 7, "session_id": "s1",
+                "project": { "id": "p-up", "name": "petard-mem-challenge", "kind": "upload", "mount_status": "ready" },
+                "provider": "xai", "provider_ready": true,
+            }),
+        );
+        let p = st.project.as_ref().unwrap();
+        assert_eq!((p.id.as_str(), p.kind.as_str()), ("p-up", "upload"));
+        assert!(st.provider_ready && st.has_chat_project());
+        assert_eq!(st.action_error, None);
     }
 
     #[test]

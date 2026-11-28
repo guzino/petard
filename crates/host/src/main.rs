@@ -1651,6 +1651,41 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
     (200, out)
 }
 
+/// `POST /chat/clear`: starts a fresh thread in the active project (composer `New` / `/new`).
+/// The project, its files and its mount stay as they are.
+async fn handle_chat_clear(state: &Arc<Mutex<HostState>>) -> (u16, Value) {
+    let mut st = state.lock().await;
+    if st.project.is_none() {
+        return (409, json!({ "ok": false, "error": "no_project" }));
+    }
+    if st.is_turn_busy() {
+        return (
+            409,
+            json!({
+                "ok": false,
+                "error": "turn_busy",
+                "status": st.status,
+                "run": st.run_json(),
+            }),
+        );
+    }
+    st.chat.clear();
+    st.bump_chat_rev();
+    st.persist_active_chat();
+    publish_chat_state(&mut st);
+    (
+        200,
+        json!({
+            "ok": true,
+            "rev": st.chat_rev,
+            "session_id": st.session_id,
+            "project": st.project,
+            "provider": st.model.label(),
+            "provider_ready": st.model.ready(),
+        }),
+    )
+}
+
 /// Native `POST /chat/steer`: queues a mid-turn user nudge into `turn_inbox` so the model
 /// receives it before its next round. Never writes to `Constraints` or `IntentNote`.
 async fn handle_chat_steer(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
@@ -3609,6 +3644,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         }
         ("POST", "/chat") => handle_chat_post(&state, &body_json).await,
         ("POST", "/chat/steer") => handle_chat_steer(&state, &body_json).await,
+        ("POST", "/chat/clear") => handle_chat_clear(&state).await,
         (m, p) if facts::is_route(p) => facts::handle(&state, m, p, &query, &body_json).await,
         ("GET", "/workspace/list") => {
             let rel = query_param(&query, "path").unwrap_or_else(|| ".".into());
@@ -3892,7 +3928,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 "paths": [
                     "/health", "/status", "/start", "/stop", "/last_error",
                     "/run/control", "/run/mode", "/run/policy",
-                    "/projects", "/project", "/project/open", "/project/close", "/chat",
+                    "/projects", "/project", "/project/open", "/project/close", "/chat", "/chat/clear",
                     "/workspace/list", "/workspace/read", "/workspace/write",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",
                     "/test/script"
@@ -4929,5 +4965,50 @@ pub(crate) mod tests {
             ..not_ready
         };
         assert!(check_chat_project_ready(Some(&unknown_kind)).is_err());
+    }
+
+    #[tokio::test]
+    async fn chat_clear_starts_a_fresh_thread_and_keeps_the_open_project() {
+        let state = test_state("http://127.0.0.1:1");
+        let (code, body) = handle_chat_clear(&state).await;
+        assert_eq!((code, body["error"].as_str()), (409, Some("no_project")));
+
+        let root = project_dir("chat-clear");
+        for kind in ["upload", "local", "clone", "github", "chat"] {
+            let rev0 = {
+                let mut st = state.lock().await;
+                st.project = Some(Project {
+                    kind: kind.into(),
+                    ..project(&format!("p-{kind}"), &root)
+                });
+                st.push_chat_msg("user", "hello".into(), None, None);
+                st.push_chat_msg("assistant", "hi".into(), None, None);
+                st.status = HostStatus::Running;
+                st.chat_rev
+            };
+            let (code, body) = handle_chat_clear(&state).await;
+            assert_eq!((code, body["error"].as_str()), (409, Some("turn_busy")));
+            assert_eq!(
+                state.lock().await.chat.len(),
+                2,
+                "busy turn keeps the thread"
+            );
+
+            state.lock().await.status = HostStatus::Idle;
+            let (code, body) = handle_chat_clear(&state).await;
+            assert_eq!(code, 200, "{body}");
+            assert_eq!(body["project"]["id"], format!("p-{kind}"));
+            assert_eq!(body["project"]["kind"], kind);
+            let st = state.lock().await;
+            assert!(st.chat.is_empty());
+            assert!(st.chat_rev > rev0);
+            let p = st.project.as_ref().unwrap();
+            assert_eq!(
+                (p.id.as_str(), p.kind.as_str()),
+                (format!("p-{kind}").as_str(), kind)
+            );
+            assert!(check_chat_project_ready(Some(p)).is_ok());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

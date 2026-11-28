@@ -70,7 +70,7 @@ fn buttons(m: &HeaderModel, tier: Tier) -> Vec<ButtonSpec> {
         tooltip: if m.busy {
             "Wait for the running turn to finish (or stop it) before starting a new chat"
         } else {
-            "Start a new chat project"
+            "Start a new chat in the open project"
         },
     });
     out.push(ButtonSpec {
