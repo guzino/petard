@@ -5,7 +5,7 @@
 //! Every column body opens with explicit `ui.vertical`, reserves badge widths first,
 //! and truncates long labels so narrow/150% DPI widths never wrap into vertical columns.
 //! Region group rows encode activity on a full-height left edge bar and log-scaled size
-//! on a neutral bottom underline.
+//! on a bottom underline (neutral when untouched, activity-tinted when touched).
 
 use super::feed::{
     format_addr_compact, format_bytes, MemoryModel, MemoryOpItem, MemoryOpKind, MemoryRegionItem,
@@ -260,13 +260,8 @@ fn draw_regions_section(
                 }
 
                 // Per-row full-height activity bar on the left edge (color = activity).
-                let bar_color = match RegionActivity::from_group(group) {
-                    RegionActivity::Rwx => t.danger,
-                    RegionActivity::Write => t.amber,
-                    RegionActivity::Breakpoint => t.purple,
-                    RegionActivity::Read => t.cyan,
-                    RegionActivity::Untouched => t.border.gamma_multiply(0.85),
-                };
+                let activity = RegionActivity::from_group(group);
+                let bar_color = activity_bar_color(t, activity);
                 let bar_rect = Rect::from_min_size(
                     Pos2::new(row_rect.left(), row_rect.top()),
                     Vec2::new(4.0, row_rect.height()),
@@ -336,7 +331,8 @@ fn draw_regions_section(
                     if group.rwx { t.danger } else { t.ink },
                 );
 
-                // Per-row log-scaled size underline along the bottom (length = size, neutral fill).
+                // Per-row log-scaled size underline along the bottom (length = size;
+                // neutral when untouched, activity-tinted when touched).
                 let line_left = row_rect.left() + 8.0;
                 let line_right = (row_rect.right() - 4.0).max(line_left + 4.0);
                 let line_top = row_rect.bottom() - 1.5;
@@ -356,7 +352,7 @@ fn draw_regions_section(
                     ui.painter().rect_filled(
                         fill,
                         CornerRadius::ZERO,
-                        t.muted.gamma_multiply(0.55),
+                        underline_fill_color(t, activity),
                     );
                 }
             }
@@ -464,8 +460,11 @@ fn draw_region_segment_row(
                 Pos2::new(line_left, line_top),
                 Pos2::new(line_left + fill_w, rect.bottom()),
             );
-            ui.painter()
-                .rect_filled(fill, CornerRadius::ZERO, t.muted.gamma_multiply(0.45));
+            ui.painter().rect_filled(
+                fill,
+                CornerRadius::ZERO,
+                underline_fill_color(t, segment_activity(seg)),
+            );
         }
     }
     let tip = format!(
@@ -1022,4 +1021,100 @@ fn paint_mini_tag(ui: &Ui, cy: f32, right_x: f32, text: &str, color: Color32) ->
         color,
     );
     tag_rect.left() - 4.0
+}
+
+fn segment_activity(seg: &MemoryRegionItem) -> RegionActivity {
+    if seg.rwx {
+        RegionActivity::Rwx
+    } else if seg.write_count > 0 {
+        RegionActivity::Write
+    } else if seg.bp_count > 0 {
+        RegionActivity::Breakpoint
+    } else if seg.read_count > 0 {
+        RegionActivity::Read
+    } else {
+        RegionActivity::Untouched
+    }
+}
+
+fn activity_bar_color(t: &Tokens, activity: RegionActivity) -> Color32 {
+    match activity {
+        RegionActivity::Rwx => t.danger,
+        RegionActivity::Write => t.amber,
+        RegionActivity::Breakpoint => t.purple,
+        RegionActivity::Read => t.cyan,
+        RegionActivity::Untouched => t.border.gamma_multiply(0.85),
+    }
+}
+
+/// Size underline fill: neutral muted on untouched rows, and dimmed activity color on
+/// touched rows so the 4 px left bar remains the stronger mark.
+fn underline_fill_color(t: &Tokens, activity: RegionActivity) -> Color32 {
+    match activity {
+        RegionActivity::Untouched => t.muted.gamma_multiply(0.55),
+        touched => activity_bar_color(t, touched).gamma_multiply(0.75),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn underline_fill_is_neutral_when_untouched_and_activity_tinted_when_touched() {
+        let t = Tokens::default();
+        assert_eq!(
+            underline_fill_color(&t, RegionActivity::Untouched),
+            t.muted.gamma_multiply(0.55)
+        );
+        assert_eq!(
+            underline_fill_color(&t, RegionActivity::Rwx),
+            t.danger.gamma_multiply(0.75)
+        );
+        assert_eq!(
+            underline_fill_color(&t, RegionActivity::Write),
+            t.amber.gamma_multiply(0.75)
+        );
+        assert_eq!(
+            underline_fill_color(&t, RegionActivity::Breakpoint),
+            t.purple.gamma_multiply(0.75)
+        );
+        assert_eq!(
+            underline_fill_color(&t, RegionActivity::Read),
+            t.cyan.gamma_multiply(0.75)
+        );
+    }
+
+    #[test]
+    fn segment_activity_matches_group_priority_order() {
+        let base = MemoryRegionItem {
+            id: "r0".to_string(),
+            start: 0x400000,
+            end: 0x401000,
+            size: 0x1000,
+            perms: "r--p".to_string(),
+            path: "bin".to_string(),
+            offset: 0,
+            group: "bin".to_string(),
+            rwx: false,
+            jit_like: false,
+            read_count: 0,
+            write_count: 0,
+            bp_count: 0,
+        };
+        assert_eq!(segment_activity(&base), RegionActivity::Untouched);
+
+        let mut s = base.clone();
+        s.read_count = 1;
+        assert_eq!(segment_activity(&s), RegionActivity::Read);
+
+        s.bp_count = 1;
+        assert_eq!(segment_activity(&s), RegionActivity::Breakpoint);
+
+        s.write_count = 1;
+        assert_eq!(segment_activity(&s), RegionActivity::Write);
+
+        s.rwx = true;
+        assert_eq!(segment_activity(&s), RegionActivity::Rwx);
+    }
 }
