@@ -108,6 +108,7 @@ pub fn show_drift_banner(ctx: &egui::Context, t: &Tokens, banner: &Banner) -> Op
     let mut action = None;
     let _resp = egui::TopBottomPanel::top("workspace_drift_banner")
         .exact_height(DRIFT_BANNER_H + crate::shell::SHELL_GUTTER_Y)
+        .show_separator_line(false)
         .frame(
             Frame::NONE
                 .fill(egui::Color32::TRANSPARENT)

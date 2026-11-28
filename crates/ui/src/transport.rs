@@ -1626,6 +1626,7 @@ pub fn show_bottom_bar(
 
     let panel_resp = egui::TopBottomPanel::bottom("footer")
         .exact_height(FOOTER_HEIGHT)
+        .show_separator_line(false)
         .frame(
             Frame::NONE
                 .fill(Color32::TRANSPARENT)

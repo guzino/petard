@@ -116,25 +116,27 @@ pub fn show_review_panel(
     let panel_w = ctx.animate_value_with_time(Id::new("review_panel_width"), target_w, anim_secs);
 
     let outer_r = crate::shell::outer_right_bezel(window_w) as i8;
+    let outer_y = crate::shell::SHELL_OUTER_Y as i8;
     let margin = if state.mode == ReviewMode::Collapsed {
         egui::Margin {
             left: 6,
             right: 6,
-            top: 0,
-            bottom: 0,
+            top: outer_y,
+            bottom: outer_y,
         }
     } else {
         egui::Margin {
             left: crate::shell::SHELL_GUTTER_X as i8,
             right: outer_r,
-            top: 0,
-            bottom: 0,
+            top: outer_y,
+            bottom: outer_y,
         }
     };
 
     let resp = egui::SidePanel::right("review")
         .exact_width(panel_w)
         .resizable(false)
+        .show_separator_line(false)
         .frame(Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(margin))
         .show(ctx, |ui| {
             if state.mode == ReviewMode::Collapsed {
@@ -245,9 +247,13 @@ fn handle_splitter(
     state: &mut ReviewViewState,
 ) {
     let gutter_w = crate::shell::SHELL_GUTTER_X;
+    let outer_y = crate::shell::SHELL_OUTER_Y;
     let splitter_rect = Rect::from_min_max(
-        Pos2::new(panel_rect.left(), panel_rect.top()),
-        Pos2::new(panel_rect.left() + gutter_w, panel_rect.bottom()),
+        Pos2::new(panel_rect.left(), panel_rect.top() + outer_y),
+        Pos2::new(
+            panel_rect.left() + gutter_w,
+            (panel_rect.bottom() - outer_y).max(panel_rect.top() + outer_y + 1.0),
+        ),
     );
     let resp = egui::Area::new(Id::new("review_splitter_overlay"))
         .order(Order::Foreground)
