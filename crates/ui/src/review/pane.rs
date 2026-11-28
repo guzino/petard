@@ -13,8 +13,8 @@ use crate::review::feed::{
 };
 use crate::review::layout::{
     build_change_units, is_drawer_mode, max_side_panel_width, resolve_diff_layout,
-    target_panel_width, CHANGE_STORY_EXPANDED_WIDTH, COLLAPSED_WIDTH, DOCKED_MAX_WIDTH,
-    DOCKED_MIN_WIDTH, MODE_ANIMATION_SECS,
+    target_panel_width, CHANGE_STORY_EXPANDED_WIDTH, DOCKED_MAX_WIDTH, DOCKED_MIN_WIDTH,
+    MODE_ANIMATION_SECS,
 };
 use crate::review::navigator::draw_change_story;
 use crate::review::steer::{
@@ -115,48 +115,55 @@ pub fn show_review_panel(
     };
     let panel_w = ctx.animate_value_with_time(Id::new("review_panel_width"), target_w, anim_secs);
 
-    let bg = if state.mode == ReviewMode::Collapsed {
-        t.bg_panel
-    } else {
-        t.bg_deep
-    };
+    let outer_r = crate::shell::outer_right_bezel(window_w) as i8;
     let margin = if state.mode == ReviewMode::Collapsed {
-        egui::Margin::same(0)
+        egui::Margin {
+            left: 6,
+            right: 6,
+            top: 0,
+            bottom: 0,
+        }
     } else {
-        egui::Margin::symmetric(10, 8)
+        egui::Margin {
+            left: crate::shell::SHELL_GUTTER_X as i8,
+            right: outer_r,
+            top: 0,
+            bottom: 0,
+        }
     };
 
     let resp = egui::SidePanel::right("review")
         .exact_width(panel_w)
         .resizable(false)
-        .frame(Frame::NONE.fill(bg).inner_margin(margin))
+        .frame(Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(margin))
         .show(ctx, |ui| {
             if state.mode == ReviewMode::Collapsed {
-                draw_collapsed_strip(ui, ctx, t, state, projection.as_ref());
+                crate::shell::island_frame(t, egui::Margin::same(0)).show(ui, |ui| {
+                    draw_collapsed_strip(ui, ctx, t, state, projection.as_ref());
+                });
             } else {
-                draw_open_review_body(
-                    ui,
-                    t,
-                    live_target_attached,
-                    state,
-                    feed_slot,
-                    projection.as_ref(),
-                    &mut actions,
-                );
+                let inner_margin = egui::Margin::symmetric(10, 8);
+                let avail = ui.available_size();
+                let inner_w = (avail.x - inner_margin.sum().x).max(1.0);
+                let inner_h = (avail.y - inner_margin.sum().y).max(1.0);
+                crate::shell::island_frame(t, inner_margin).show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(inner_w, inner_h));
+                    ui.set_max_width(inner_w);
+                    draw_open_review_body(
+                        ui,
+                        t,
+                        live_target_attached,
+                        state,
+                        feed_slot,
+                        projection.as_ref(),
+                        &mut actions,
+                    );
+                });
             }
         });
 
     let rect = resp.response.rect;
     state.pane_hovered = ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p));
-
-    // Quiet 1 px left hairline separating Human Review from the center canvas.
-    ctx.layer_painter(resp.response.layer_id).line_segment(
-        [
-            Pos2::new(rect.left() + 0.5, rect.top()),
-            Pos2::new(rect.left() + 0.5, rect.bottom()),
-        ],
-        Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
-    );
 
     if state.mode != ReviewMode::Collapsed {
         handle_splitter(ctx, rect, window_w, nav_width, state);
@@ -211,32 +218,22 @@ fn draw_drawer_overlay(
         .order(Order::Foreground)
         .fixed_pos(drawer_pos)
         .show(ctx, |ui| {
-            Frame::NONE
-                .fill(t.bg_deep)
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.set_width((drawer_w - 20.0).max(200.0));
-                    ui.set_height((body_h - 16.0).max(120.0));
-                    draw_open_review_body(
-                        ui,
-                        t,
-                        live_target_attached,
-                        state,
-                        feed_slot,
-                        projection,
-                        actions,
-                    );
-                });
+            crate::shell::island_frame(t, egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width((drawer_w - 20.0).max(200.0));
+                ui.set_height((body_h - 16.0).max(120.0));
+                draw_open_review_body(
+                    ui,
+                    t,
+                    live_target_attached,
+                    state,
+                    feed_slot,
+                    projection,
+                    actions,
+                );
+            });
         });
 
     let rect = area_resp.response.rect;
-    ctx.layer_painter(area_resp.response.layer_id).line_segment(
-        [
-            Pos2::new(rect.left() + 0.5, rect.top()),
-            Pos2::new(rect.left() + 0.5, rect.bottom()),
-        ],
-        Stroke::new(1.0_f32, t.border.gamma_multiply(0.65)),
-    );
     state.pane_hovered = ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p));
 }
 
@@ -247,9 +244,10 @@ fn handle_splitter(
     nav_width: f32,
     state: &mut ReviewViewState,
 ) {
+    let gutter_w = crate::shell::SHELL_GUTTER_X;
     let splitter_rect = Rect::from_min_max(
-        Pos2::new(panel_rect.left() - 3.0, panel_rect.top()),
-        Pos2::new(panel_rect.left() + 3.0, panel_rect.bottom()),
+        Pos2::new(panel_rect.left(), panel_rect.top()),
+        Pos2::new(panel_rect.left() + gutter_w, panel_rect.bottom()),
     );
     let resp = egui::Area::new(Id::new("review_splitter_overlay"))
         .order(Order::Foreground)
@@ -263,17 +261,15 @@ fn handle_splitter(
 
     if resp.hovered() || resp.dragged() {
         ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+        let cx = panel_rect.left() + gutter_w * 0.5;
+        let top = (panel_rect.top() + 12.0).min(panel_rect.center().y);
+        let bottom = (panel_rect.bottom() - 12.0).max(panel_rect.center().y);
+        let pill = Rect::from_min_max(Pos2::new(cx - 1.0, top), Pos2::new(cx + 1.0, bottom));
         ctx.layer_painter(egui::LayerId::new(
             Order::Foreground,
             Id::new("review_splitter_paint"),
         ))
-        .line_segment(
-            [
-                Pos2::new(panel_rect.left() + 0.5, panel_rect.top()),
-                Pos2::new(panel_rect.left() + 0.5, panel_rect.bottom()),
-            ],
-            Stroke::new(2.0_f32, t_purple_subtle()),
-        );
+        .rect_filled(pill, CornerRadius::same(1), t_purple_subtle());
     }
 
     if resp.double_clicked() {
@@ -319,13 +315,17 @@ fn draw_collapsed_strip(
 ) {
     let avail = ui.available_size();
     let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(COLLAPSED_WIDTH, avail.y.max(80.0)),
+        Vec2::new(avail.x.max(24.0), avail.y.max(80.0)),
         Sense::click(),
     );
     let painter = ui.painter();
 
     if resp.hovered() {
-        painter.rect_filled(rect, 0.0, t.bg_elevated.gamma_multiply(0.7));
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(crate::shell::ISLAND_RADIUS),
+            t.bg_elevated.gamma_multiply(0.7),
+        );
         ctx.set_cursor_icon(CursorIcon::PointingHand);
     }
 

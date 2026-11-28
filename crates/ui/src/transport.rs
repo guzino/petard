@@ -21,8 +21,6 @@ const PRESSED_FLASH_MS: u128 = 150;
 const ROUND_METER_TOOLTIP: &str = "Model rounds used of this turn's budget. Turns usually finish before the budget; this is not a time or completion estimate.";
 
 // Section 2 exact visual palette constants.
-const COLOR_BG_BAR: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x11);
-const COLOR_TOP_STROKE: Color32 = Color32::from_rgb(0x1E, 0x24, 0x30);
 const COLOR_ZONE_DIVIDER: Color32 = Color32::from_rgb(0x1F, 0x26, 0x33);
 const COLOR_HAIRLINE: Color32 = Color32::from_rgb(0x26, 0x2D, 0x3B);
 const COLOR_ICON_HOVER_FILL: Color32 = Color32::from_rgb(0x1A, 0x20, 0x30);
@@ -1630,7 +1628,7 @@ pub fn show_bottom_bar(
         .exact_height(FOOTER_HEIGHT)
         .frame(
             Frame::NONE
-                .fill(COLOR_BG_BAR)
+                .fill(Color32::TRANSPARENT)
                 .inner_margin(Margin::symmetric(14, 0)),
         )
         .show(ctx, |ui| {
@@ -1640,18 +1638,7 @@ pub fn show_bottom_bar(
             report = rep;
         });
 
-    let footer_rect = panel_resp.response.rect;
-    report.footer_rect = footer_rect;
-
-    // 1 px top stroke `#1E2430` across the flat footer.
-    ctx.layer_painter(panel_resp.response.layer_id)
-        .line_segment(
-            [
-                Pos2::new(footer_rect.left(), footer_rect.top() + 0.5),
-                Pos2::new(footer_rect.right(), footer_rect.top() + 0.5),
-            ],
-            Stroke::new(1.0_f32, COLOR_TOP_STROKE),
-        );
+    report.footer_rect = panel_resp.response.rect;
 
     // Keep pressed highlight crisp for 150 ms.
     if let Some((_, at)) = bar.pressed {
