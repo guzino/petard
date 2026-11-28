@@ -12,16 +12,19 @@ RUN apt-get update \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-# Pin toolchain so clap/tokio pins stay compatible.
+# Pin Rust toolchain for both build and sandbox runtime (rustfmt + clippy included).
+ARG RUST_VERSION=1.91.1
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
-    PATH=/usr/local/cargo/bin:$PATH \
-    RUST_VERSION=1.88.0
+    PATH=/usr/local/cargo/bin:$PATH
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal \
+    | sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal --component rustfmt,clippy \
+    && chmod -R a+rX /usr/local/rustup /usr/local/cargo/bin \
     && rustc --version \
-    && cargo --version
+    && cargo --version \
+    && cargo fmt --version \
+    && cargo clippy --version
 
 WORKDIR /src
 COPY Cargo.toml ./
@@ -58,8 +61,10 @@ RUN gcc -O0 -g -fno-omit-frame-pointer -o hello hello.c \
 
 # --- runtime sandbox ---
 # Root stays read-only at compose time; compilers live in the image.
-# Build artifacts + cargo/npm/pip caches go under writable /workspace (T0).
+# Build artifacts + cargo/npm/pip caches + build tmp go under writable /workspace (T0).
 FROM debian:bookworm-slim
+
+ARG PETARD_RUST_NATIVE_DEPS=1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -75,12 +80,20 @@ RUN apt-get update \
         npm \
         procps \
         python3 \
-        rustc \
-        cargo \
         unzip \
+    && if [ "${PETARD_RUST_NATIVE_DEPS}" = "1" ]; then \
+        apt-get install -y --no-install-recommends \
+            cmake \
+            libdbus-1-dev \
+            perl \
+            pkg-config \
+            protobuf-compiler; \
+    fi \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 --shell /bin/bash petard
 
+COPY --from=build /usr/local/rustup /usr/local/rustup
+COPY --from=build /usr/local/cargo/bin /usr/local/cargo/bin
 COPY --from=build /usr/local/bin/petard-control /usr/local/bin/petard-control
 COPY --from=build /usr/local/bin/petard-host /usr/local/bin/petard-host
 COPY --from=hello-build /build/hello /usr/local/bin/hello
@@ -90,7 +103,8 @@ COPY targets/memfixture/memfixture.c /opt/petard/memfixture.c
 COPY targets/bugsum/bugsum.c /opt/petard/bugsum.c
 COPY scripts/entrypoint.sh /usr/local/bin/petard-entrypoint.sh
 RUN chmod +x /usr/local/bin/petard-entrypoint.sh \
-    && mkdir -p /workspace /review \
+    && chmod -R a+rX /usr/local/rustup /usr/local/cargo/bin \
+    && mkdir -p /workspace/.cargo /workspace/.petard/tmp /review \
     && chown -R petard:petard /workspace /review
 
 USER petard
@@ -102,8 +116,13 @@ ENV PETARD_SANDBOX=docker
 ENV PETARD_HOST_URL=http://127.0.0.1:7420
 ENV PETARD_HOST_BIND=127.0.0.1:7420
 ENV PETARD_CONTROL=127.0.0.1:7400
+ENV RUSTUP_HOME=/usr/local/rustup
 ENV CARGO_HOME=/workspace/.cargo
+ENV TMPDIR=/workspace/.petard/tmp
+ENV PATH=/usr/local/cargo/bin:$PATH
 ENV NPM_CONFIG_CACHE=/workspace/.npm
 ENV PIP_CACHE_DIR=/workspace/.pip
+ENV PETARD_BUILD_TIMEOUT_SECS=600
+ENV PETARD_TEST_TIMEOUT_SECS=900
 
-ENTRYPOINT ["/usr/local/bin/petard-entrypoint.sh"]
+ENTRYPOINT ["/bin/bash", "-c", "mkdir -p /workspace/.cargo /workspace/.petard/tmp && exec /usr/local/bin/petard-entrypoint.sh \"$@\"", "--"]
