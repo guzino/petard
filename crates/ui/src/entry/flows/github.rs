@@ -1,0 +1,765 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Connect GitHub: the local `gh` sign-in, a searchable repository picker, and `Clone and
+//! open`, which hands the URL to the Clone sheet. A private repository's `gh auth token` is
+//! read only for that one request; a masked one-shot token is the fallback without `gh`.
+
+use super::clone::{parse_clone_url, validate_branch, AuthSource};
+use super::{FlowAction, FlowEnv};
+use crate::entry::sheet::{self, Job, JobEvent};
+use crate::github::{self, GhAuthStatus, GithubRepo, RepoFilter, RepoScope, TransientToken};
+use crate::theme::Tokens;
+use eframe::egui::{self, RichText, Ui};
+
+pub const LIST_STEP: usize = 100;
+pub const LIST_MAX: usize = 1000;
+const PAT_ID: &str = "petard_github_pat";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Mine,
+    Org,
+}
+
+/// Overwrites a text buffer that held a secret, then empties it.
+fn wipe(s: &mut String) {
+    drop(TransientToken::new(std::mem::take(s)));
+}
+
+/// `owner/repo` or a GitHub HTTPS URL, as a credential-free clone URL.
+pub fn normalize_repo_input(raw: &str) -> Result<String, String> {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return Err("Enter owner/repo or a GitHub URL.".into());
+    }
+    let url = if s.contains("://") {
+        s.to_string()
+    } else {
+        let mut parts = s.split('/');
+        let ok_part = |p: &str| {
+            !p.is_empty()
+                && p.len() <= 100
+                && !p.starts_with(['-', '.'])
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(o), Some(r), None) if ok_part(o) && ok_part(r) => {
+                format!("https://github.com/{o}/{r}")
+            }
+            _ => return Err("Enter owner/repo or a GitHub URL.".into()),
+        }
+    };
+    let parsed = parse_clone_url(&url)?;
+    if parsed.has_credentials {
+        return Err("Leave credentials out of the URL; use the token field instead.".into());
+    }
+    if !parsed.github {
+        return Err("That is not a github.com repository. Use Clone Repo for other hosts.".into());
+    }
+    Ok(parsed.clean)
+}
+
+pub struct GithubFlow {
+    pub job: Job,
+    /// `None` while `gh auth status` runs.
+    pub status: Option<GhAuthStatus>,
+    pub repos: Vec<GithubRepo>,
+    pub loading: bool,
+    pub list_error: Option<String>,
+    pub query: String,
+    pub scope: Scope,
+    pub private_only: bool,
+    pub org: String,
+    pub limit: usize,
+    pub selected: Option<String>,
+    pub branch: String,
+    /// Not signed in: `owner/repo` or URL, plus a masked one-shot token.
+    pub manual: String,
+    pat: String,
+    wipe_editor: bool,
+    handoff: Option<AuthSource>,
+}
+
+impl Drop for GithubFlow {
+    fn drop(&mut self) {
+        wipe(&mut self.pat);
+    }
+}
+
+impl Default for GithubFlow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GithubFlow {
+    pub fn new() -> Self {
+        Self {
+            job: Job::default(),
+            status: None,
+            repos: Vec::new(),
+            loading: false,
+            list_error: None,
+            query: String::new(),
+            scope: Scope::Mine,
+            private_only: false,
+            org: String::new(),
+            limit: LIST_STEP,
+            selected: None,
+            branch: String::new(),
+            manual: String::new(),
+            pat: String::new(),
+            wipe_editor: false,
+            handoff: None,
+        }
+    }
+
+    pub fn login(&self) -> Option<&str> {
+        match &self.status {
+            Some(GhAuthStatus::Authenticated { login, .. }) => Some(login),
+            _ => None,
+        }
+    }
+
+    fn list_action(&mut self) -> Option<FlowAction> {
+        let owner = match self.scope {
+            Scope::Mine => None,
+            Scope::Org => {
+                let o = self.org.trim();
+                if o.is_empty() {
+                    self.list_error =
+                        Some("Enter an organization to list its repositories.".into());
+                    return None;
+                }
+                Some(o.to_string())
+            }
+        };
+        self.loading = true;
+        self.list_error = None;
+        Some(FlowAction::GhList {
+            owner,
+            limit: self.limit,
+        })
+    }
+
+    /// `gh auth status` finished; signed in starts the repository list.
+    pub fn on_status(&mut self, status: GhAuthStatus) -> Option<FlowAction> {
+        let signed_in = matches!(status, GhAuthStatus::Authenticated { .. });
+        self.status = Some(status);
+        if signed_in {
+            self.list_action()
+        } else {
+            None
+        }
+    }
+
+    pub fn on_repos(&mut self, result: Result<Vec<GithubRepo>, String>) {
+        self.loading = false;
+        match result {
+            Ok(r) => {
+                self.repos = r;
+                self.list_error = None;
+            }
+            Err(e) => self.list_error = Some(e),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_pat(&mut self, value: &str) {
+        wipe(&mut self.pat);
+        self.pat.push_str(value);
+    }
+
+    #[cfg(test)]
+    pub fn pat_is_empty(&self) -> bool {
+        self.pat.is_empty()
+    }
+
+    pub fn visible(&self) -> Vec<GithubRepo> {
+        github::filter_repos(
+            &self.repos,
+            &RepoFilter {
+                query: self.query.clone(),
+                scope: match self.scope {
+                    Scope::Mine => RepoScope::Mine,
+                    Scope::Org => RepoScope::Org,
+                },
+                private_only: self.private_only,
+                current_login: self.login().map(str::to_string),
+            },
+        )
+    }
+
+    fn fail(&mut self, msg: String) -> Option<FlowAction> {
+        self.job.apply(JobEvent::Validate);
+        self.job.apply(JobEvent::Invalid(msg));
+        None
+    }
+
+    /// `Clone and open` on the selected repository. A private one reads `gh auth token`
+    /// for that single request; a public one sends no credential.
+    pub fn clone_selected(&mut self) -> Option<FlowAction> {
+        let name = self.selected.clone()?;
+        let repo = self
+            .repos
+            .iter()
+            .find(|r| r.name_with_owner == name)?
+            .clone();
+        let branch = match validate_branch(&self.branch) {
+            Ok(b) => b.or_else(|| repo.default_branch.clone()),
+            Err(e) => return self.fail(e),
+        };
+        let url = match normalize_repo_input(&repo.url) {
+            Ok(u) => u,
+            Err(e) => return self.fail(e),
+        };
+        self.handoff = repo.is_private.then(|| AuthSource::Gh(repo));
+        Some(FlowAction::OpenClone { url, branch })
+    }
+
+    /// Not signed in: `owner/repo` with an optional one-shot token. The token field is wiped
+    /// as soon as it is read.
+    pub fn clone_manual(&mut self) -> Option<FlowAction> {
+        let url = match normalize_repo_input(&self.manual) {
+            Ok(u) => u,
+            Err(e) => return self.fail(e),
+        };
+        let branch = match validate_branch(&self.branch) {
+            Ok(b) => b,
+            Err(e) => return self.fail(e),
+        };
+        let token = if self.pat.trim().is_empty() {
+            None
+        } else {
+            let t = github::validate_one_shot_pat(&self.pat);
+            wipe(&mut self.pat);
+            self.wipe_editor = true;
+            match t {
+                Ok(t) => Some(t),
+                Err(e) => return self.fail(e),
+            }
+        };
+        self.handoff = token.map(AuthSource::Pat);
+        Some(FlowAction::OpenClone { url, branch })
+    }
+
+    /// Public URL shortcut: straight to Clone Repo, never with a token.
+    pub fn public_shortcut(&mut self) -> FlowAction {
+        wipe(&mut self.pat);
+        self.wipe_editor = true;
+        self.handoff = None;
+        FlowAction::OpenClone {
+            url: normalize_repo_input(&self.manual).unwrap_or_default(),
+            branch: validate_branch(&self.branch).ok().flatten(),
+        }
+    }
+
+    /// The credential for the clone this flow just handed off, if any.
+    pub fn take_auth(&mut self) -> Option<AuthSource> {
+        self.handoff.take()
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, t: &Tokens, env: &FlowEnv<'_>) -> Vec<FlowAction> {
+        let mut out = Vec::new();
+        ui.spacing_mut().item_spacing.y = 6.0;
+        match self.status.clone() {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0).color(t.purple));
+                    ui.label(
+                        RichText::new("Checking the GitHub CLI sign-in...")
+                            .size(12.5)
+                            .color(t.muted),
+                    );
+                });
+            }
+            Some(GhAuthStatus::Authenticated { login, .. }) => {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Signed in as {login} via gh"))
+                            .size(13.0)
+                            .color(t.ink),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.loading,
+                            egui::Button::new(RichText::new("Refresh").color(t.cyan)).frame(false),
+                        )
+                        .clicked()
+                    {
+                        out.extend(self.list_action());
+                    }
+                });
+                self.show_picker(ui, t, env, &mut out);
+            }
+            Some(GhAuthStatus::NotAuthenticated { .. }) => {
+                ui.label(RichText::new("Not signed in").size(13.0).color(t.ink));
+                ui.label(
+                    RichText::new(
+                        "Run gh auth login in a terminal, then press Check again. Or clone one repository below with a token that is used once and not saved.",
+                    )
+                    .size(12.0)
+                    .color(t.muted),
+                );
+                self.show_manual(ui, t, env, &mut out);
+            }
+            Some(GhAuthStatus::GhNotInstalled) => {
+                ui.label(
+                    RichText::new("The GitHub CLI (gh) is not installed")
+                        .size(13.0)
+                        .color(t.ink),
+                );
+                ui.label(
+                    RichText::new(
+                        "Install it from cli.github.com and run gh auth login to browse your repositories. Or clone one repository below with a token that is used once and not saved.",
+                    )
+                    .size(12.0)
+                    .color(t.muted),
+                );
+                self.show_manual(ui, t, env, &mut out);
+            }
+        }
+        out
+    }
+
+    fn show_picker(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        env: &FlowEnv<'_>,
+        out: &mut Vec<FlowAction>,
+    ) {
+        let busy = self.job.busy();
+        ui.add(
+            egui::TextEdit::singleline(&mut self.query)
+                .hint_text("Search repositories")
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal(|ui| {
+            let changed = sheet::segmented(
+                ui,
+                t,
+                &mut self.scope,
+                &[(Scope::Mine, "Mine"), (Scope::Org, "Org")],
+                !busy,
+            );
+            ui.checkbox(&mut self.private_only, "Private");
+            if changed {
+                self.selected = None;
+                self.repos.clear();
+                if self.scope == Scope::Mine {
+                    out.extend(self.list_action());
+                }
+            }
+        });
+        if self.scope == Scope::Org {
+            ui.horizontal(|ui| {
+                let enter = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.org)
+                            .hint_text("Organization, e.g. rust-lang")
+                            .desired_width((ui.available_width() - 60.0).max(80.0)),
+                    )
+                    .lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("List").clicked() || enter) && !self.loading {
+                    out.extend(self.list_action());
+                }
+            });
+        }
+        if let Some(e) = &self.list_error {
+            ui.add(egui::Label::new(RichText::new(e).size(12.0).color(t.danger)).wrap());
+        }
+        let rows = self.visible();
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if self.loading {
+                    ui.add(egui::Spinner::new().size(12.0).color(t.purple));
+                } else if rows.is_empty() {
+                    ui.label(
+                        RichText::new("No repositories match.")
+                            .size(12.0)
+                            .color(t.muted),
+                    );
+                }
+                for r in &rows {
+                    let sel = self.selected.as_deref() == Some(r.name_with_owner.as_str());
+                    let mut text = r.name_with_owner.clone();
+                    if r.is_private {
+                        text.push_str("   private");
+                    }
+                    let resp = ui
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(RichText::new(text).size(12.5).color(if sel {
+                                t.ink
+                            } else {
+                                t.muted
+                            }))
+                            .fill(if sel {
+                                crate::entry::SELECTED_FILL
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .stroke(egui::Stroke::NONE),
+                        )
+                        .on_hover_text(r.description.clone().unwrap_or_default());
+                    if resp.clicked() {
+                        self.selected = Some(r.name_with_owner.clone());
+                        self.branch.clear();
+                    }
+                }
+                if !self.loading
+                    && self.repos.len() >= self.limit
+                    && self.limit < LIST_MAX
+                    && ui
+                        .button(RichText::new("Load more").color(t.cyan))
+                        .clicked()
+                {
+                    self.limit = (self.limit + LIST_STEP).min(LIST_MAX);
+                    out.extend(self.list_action());
+                }
+            });
+        sheet::field_label(ui, t, "BRANCH (OPTIONAL)");
+        let default_branch = self
+            .selected
+            .as_deref()
+            .and_then(|s| self.repos.iter().find(|r| r.name_with_owner == s))
+            .and_then(|r| r.default_branch.clone())
+            .unwrap_or_else(|| "Default branch".into());
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut self.branch)
+                    .hint_text(default_branch)
+                    .desired_width(f32::INFINITY),
+            )
+            .changed()
+        {
+            self.job.apply(JobEvent::Edit);
+        }
+        if let Some(e) = self.job.error() {
+            ui.label(RichText::new(e).size(12.0).color(t.danger));
+        }
+        if !env.can_submit {
+            ui.label(RichText::new(env.blocked_reason).size(12.0).color(t.amber));
+        }
+        let (go, back) = sheet::footer_buttons(
+            ui,
+            t,
+            "Clone and open",
+            env.can_submit && self.selected.is_some(),
+            "Cancel",
+            true,
+        );
+        if go {
+            out.extend(self.clone_selected());
+        }
+        if back {
+            out.push(FlowAction::Close);
+        }
+    }
+
+    fn show_manual(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        env: &FlowEnv<'_>,
+        out: &mut Vec<FlowAction>,
+    ) {
+        if ui
+            .button(RichText::new("Check again").color(t.cyan))
+            .clicked()
+        {
+            self.status = None;
+            out.push(FlowAction::GhStatus);
+        }
+        ui.add_space(4.0);
+        sheet::field_label(ui, t, "REPOSITORY");
+        let mut edited = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.manual)
+                    .hint_text("owner/repo or https://github.com/owner/repo")
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+        sheet::field_label(ui, t, "BRANCH (OPTIONAL)");
+        edited |= ui
+            .add(
+                egui::TextEdit::singleline(&mut self.branch)
+                    .hint_text("Default branch")
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+        sheet::field_label(ui, t, "TOKEN (PRIVATE REPOSITORIES ONLY)");
+        let pat_id = egui::Id::new(PAT_ID);
+        if std::mem::take(&mut self.wipe_editor) {
+            egui::text_edit::TextEditState::default().store(ui.ctx(), pat_id);
+        }
+        edited |= ui
+            .add(
+                egui::TextEdit::singleline(&mut self.pat)
+                    .id(pat_id)
+                    .password(true)
+                    .hint_text("Used for this clone only, then wiped")
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+        if edited {
+            self.job.apply(JobEvent::Edit);
+        }
+        if let Some(e) = self.job.error() {
+            ui.label(RichText::new(e).size(12.0).color(t.danger));
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Clone a public URL instead").color(t.cyan))
+                    .frame(false),
+            )
+            .clicked()
+        {
+            out.push(self.public_shortcut());
+        }
+        if !env.can_submit {
+            ui.label(RichText::new(env.blocked_reason).size(12.0).color(t.amber));
+        }
+        let (go, back) = sheet::footer_buttons(
+            ui,
+            t,
+            "Clone and open",
+            env.can_submit && !self.manual.trim().is_empty(),
+            "Cancel",
+            true,
+        );
+        if go {
+            out.extend(self.clone_manual());
+        }
+        if back {
+            out.push(FlowAction::Close);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo(nwo: &str, private: bool, owner: &str, org: bool) -> GithubRepo {
+        GithubRepo {
+            name: nwo.rsplit('/').next().unwrap().into(),
+            name_with_owner: nwo.into(),
+            url: format!("https://github.com/{nwo}"),
+            is_private: private,
+            default_branch: Some("main".into()),
+            description: Some(format!("about {nwo}")),
+            updated_at: None,
+            owner_login: owner.into(),
+            is_org: org,
+        }
+    }
+
+    fn signed_in() -> GhAuthStatus {
+        GhAuthStatus::Authenticated {
+            login: "alice".into(),
+            host: "github.com".into(),
+            scopes: vec!["repo".into()],
+        }
+    }
+
+    fn render(f: &mut GithubFlow) -> Vec<FlowAction> {
+        let ctx = egui::Context::default();
+        let env = FlowEnv::test();
+        let mut actions = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                actions = f.show(ui, &Tokens::default(), &env);
+            });
+        });
+        actions
+    }
+
+    #[test]
+    fn f16_header_states_and_listing() {
+        let mut f = GithubFlow::new();
+        assert!(render(&mut f).is_empty(), "checking state renders");
+        assert_eq!(
+            f.on_status(signed_in()),
+            Some(FlowAction::GhList {
+                owner: None,
+                limit: LIST_STEP
+            })
+        );
+        assert_eq!(f.login(), Some("alice"));
+        assert!(f.loading);
+        f.on_repos(Err("gh repo list failed: boom".into()));
+        assert!(!f.loading);
+        assert_eq!(f.list_error.as_deref(), Some("gh repo list failed: boom"));
+        render(&mut f);
+
+        for s in [
+            GhAuthStatus::NotAuthenticated {
+                detail: "not logged in".into(),
+            },
+            GhAuthStatus::GhNotInstalled,
+        ] {
+            let mut g = GithubFlow::new();
+            assert_eq!(g.on_status(s), None);
+            assert_eq!(g.login(), None);
+            assert!(render(&mut g).is_empty());
+        }
+
+        let mut o = GithubFlow::new();
+        o.on_status(signed_in());
+        o.scope = Scope::Org;
+        assert_eq!(o.list_action(), None, "Org needs an organization");
+        o.org = "rust-lang".into();
+        assert_eq!(
+            o.list_action(),
+            Some(FlowAction::GhList {
+                owner: Some("rust-lang".into()),
+                limit: LIST_STEP
+            })
+        );
+    }
+
+    #[test]
+    fn f17_picker_filters_mine_org_private_and_search() {
+        let mut f = GithubFlow::new();
+        f.on_status(signed_in());
+        f.on_repos(Ok(vec![
+            repo("alice/notes", true, "alice", false),
+            repo("alice/site", false, "alice", false),
+            repo("acme/engine", true, "acme", true),
+        ]));
+        let names = |f: &GithubFlow| {
+            f.visible()
+                .into_iter()
+                .map(|r| r.name_with_owner)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&f), ["alice/notes", "alice/site"]);
+        f.private_only = true;
+        assert_eq!(names(&f), ["alice/notes"]);
+        f.private_only = false;
+        f.query = "SITE".into();
+        assert_eq!(names(&f), ["alice/site"]);
+        f.query.clear();
+        f.scope = Scope::Org;
+        assert_eq!(names(&f), ["acme/engine"]);
+        render(&mut f);
+    }
+
+    #[test]
+    fn f18_private_repo_uses_gh_token_public_sends_none() {
+        let mut f = GithubFlow::new();
+        f.on_status(signed_in());
+        f.on_repos(Ok(vec![
+            repo("alice/notes", true, "alice", false),
+            repo("alice/site", false, "alice", false),
+        ]));
+        assert_eq!(f.clone_selected(), None, "nothing selected");
+
+        f.selected = Some("alice/notes".into());
+        assert_eq!(
+            f.clone_selected(),
+            Some(FlowAction::OpenClone {
+                url: "https://github.com/alice/notes".into(),
+                branch: Some("main".into()),
+            })
+        );
+        assert!(
+            matches!(f.take_auth(), Some(AuthSource::Gh(r)) if r.name_with_owner == "alice/notes")
+        );
+        assert!(f.take_auth().is_none(), "handed off once");
+
+        f.selected = Some("alice/site".into());
+        f.branch = "dev".into();
+        assert_eq!(
+            f.clone_selected(),
+            Some(FlowAction::OpenClone {
+                url: "https://github.com/alice/site".into(),
+                branch: Some("dev".into()),
+            })
+        );
+        assert!(
+            f.take_auth().is_none(),
+            "public repositories never read gh auth token"
+        );
+
+        f.branch = "bad..branch".into();
+        assert_eq!(f.clone_selected(), None);
+        assert!(f.job.error().is_some());
+    }
+
+    #[test]
+    fn f19_one_shot_token_is_wiped_when_read() {
+        let mut f = GithubFlow::new();
+        f.on_status(GhAuthStatus::GhNotInstalled);
+        f.manual = "alice/notes".into();
+        f.set_pat("ghp_secret123");
+        let action = f.clone_manual();
+        assert_eq!(
+            action,
+            Some(FlowAction::OpenClone {
+                url: "https://github.com/alice/notes".into(),
+                branch: None,
+            })
+        );
+        assert!(f.pat_is_empty(), "field wiped as soon as the token is read");
+        let auth = f.take_auth();
+        assert!(matches!(&auth, Some(AuthSource::Pat(t)) if t.as_str() == "ghp_secret123"));
+        let dbg = format!("{auth:?} {action:?}");
+        assert!(!dbg.contains("ghp_secret123"), "{dbg}");
+
+        f.set_pat("bad token");
+        assert_eq!(f.clone_manual(), None);
+        assert!(f.pat_is_empty(), "wiped even when rejected");
+        assert!(f.take_auth().is_none());
+
+        f.manual = "https://gitlab.com/a/b".into();
+        assert_eq!(f.clone_manual(), None);
+        assert!(f.job.error().unwrap().contains("Clone Repo"));
+    }
+
+    #[test]
+    fn f20_public_url_shortcut_and_repo_input_normalization() {
+        assert_eq!(
+            normalize_repo_input(" alice/notes/ ").unwrap(),
+            "https://github.com/alice/notes"
+        );
+        assert_eq!(
+            normalize_repo_input("https://github.com/alice/notes.git").unwrap(),
+            "https://github.com/alice/notes.git"
+        );
+        assert!(normalize_repo_input("https://u:p@github.com/a/b").is_err());
+        assert!(normalize_repo_input("a/b/c").is_err());
+        assert!(normalize_repo_input("-x/y").is_err());
+
+        let mut f = GithubFlow::new();
+        f.on_status(GhAuthStatus::NotAuthenticated {
+            detail: String::new(),
+        });
+        f.manual = "alice/site".into();
+        f.set_pat("ghp_unused");
+        assert_eq!(
+            f.public_shortcut(),
+            FlowAction::OpenClone {
+                url: "https://github.com/alice/site".into(),
+                branch: None,
+            }
+        );
+        assert!(f.pat_is_empty());
+        assert!(f.take_auth().is_none());
+        f.manual.clear();
+        assert_eq!(
+            f.public_shortcut(),
+            FlowAction::OpenClone {
+                url: String::new(),
+                branch: None,
+            }
+        );
+    }
+}

@@ -9,6 +9,8 @@
 //! the whole transcript.
 
 use crate::endpoints;
+use crate::entry::flows::clone::{AuthSource, CloneAuth, JobProgress};
+use crate::github::TransientToken;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
@@ -556,10 +558,19 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 pub fn create_project_blocking(
     spec: &crate::app_state::ProjectSpec,
     cancel: &std::sync::atomic::AtomicBool,
+    auth: Option<AuthSource>,
+    progress: &Mutex<Option<JobProgress>>,
 ) -> Result<(), String> {
     use crate::app_state::ProjectSpec;
     note_project_create();
     let (code, value) = match spec {
+        ProjectSpec::Clone { .. } => {
+            let res = clone_blocking(spec, cancel, auth, progress);
+            if res.is_ok() {
+                note_project_create();
+            }
+            return res;
+        }
         ProjectSpec::Chat { name, toolchain } => post_once(
             "/api/project",
             "/project",
@@ -607,6 +618,152 @@ pub fn create_project_blocking(
         note_project_create();
     }
     res
+}
+
+const JOB_POLL: Duration = Duration::from_millis(400);
+/// Consecutive failed job polls before the clone is reported as lost.
+const JOB_POLL_FAILURES: u32 = 25;
+
+/// Resolves the credentials for one clone request. `gh auth token` is read only here, right
+/// before the request, and only for private repositories.
+fn resolve_auth(auth: Option<AuthSource>) -> Result<Option<CloneAuth>, String> {
+    Ok(match auth {
+        None => None,
+        Some(AuthSource::Inline(a)) => Some(a),
+        Some(AuthSource::Pat(token)) => Some(CloneAuth {
+            username: "x-access-token".into(),
+            token,
+        }),
+        Some(AuthSource::Gh(repo)) => crate::github::fetch_transient_token_for_private_repo(&repo)
+            .map_err(|e| format!("Could not read the GitHub token from gh: {e}"))?
+            .map(|token| CloneAuth {
+                username: "x-access-token".into(),
+                token,
+            }),
+    })
+}
+
+/// `POST /api/project` body for an async clone. `source` is always credential-free.
+pub fn clone_request_body(spec: &crate::app_state::ProjectSpec, auth: Option<&CloneAuth>) -> Value {
+    let crate::app_state::ProjectSpec::Clone {
+        kind,
+        name,
+        source,
+        branch,
+        depth,
+        toolchain,
+    } = spec
+    else {
+        return Value::Null;
+    };
+    let mut body = json!({
+        "kind": kind,
+        "async": true,
+        "name": name,
+        "source": crate::entry::recents::strip_userinfo(source),
+        "depth": depth,
+        "toolchain": toolchain,
+    });
+    if let Some(b) = branch {
+        body["branch"] = json!(b);
+    }
+    if let Some(a) = auth.filter(|a| !a.token.is_empty()) {
+        body["auth"] = json!({ "username": a.username, "token": a.token.as_str() });
+    }
+    body
+}
+
+/// Overwrites the token copy inside a request body once the request has been sent.
+fn wipe_body_token(body: &mut Value) {
+    if let Some(Value::String(s)) = body.pointer_mut("/auth/token") {
+        drop(TransientToken::new(std::mem::take(s)));
+    }
+}
+
+/// `post_once` for a body that may carry a token: the serialized bytes and the token inside
+/// `body` are zeroed as soon as the request returns, whatever the outcome.
+fn post_secret_json(
+    path_surface: &str,
+    path_host: &str,
+    body: &mut Value,
+) -> Result<(u16, Value), String> {
+    let bytes = serde_json::to_vec(&*body).map_err(|e| e.to_string());
+    wipe_body_token(body);
+    let bytes = TransientToken::from_bytes(bytes?);
+    let url = post_target(endpoints::current().candidates(path_surface, path_host))
+        .ok_or_else(|| "no endpoint configured".to_string())?;
+    let result = ureq::post(&url)
+        .timeout(POST_TIMEOUT)
+        .set("Content-Type", "application/json")
+        .send_bytes(bytes.as_bytes());
+    drop(bytes);
+    match result {
+        Ok(resp) => {
+            let code = resp.status();
+            Ok((code, resp.into_json::<Value>().unwrap_or(Value::Null)))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            Ok((code, resp.into_json::<Value>().unwrap_or(Value::Null)))
+        }
+        Err(e) => Err(format!("Could not reach the sandbox: {e}")),
+    }
+}
+
+fn clone_blocking(
+    spec: &crate::app_state::ProjectSpec,
+    cancel: &std::sync::atomic::AtomicBool,
+    auth: Option<AuthSource>,
+    progress: &Mutex<Option<JobProgress>>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let auth = resolve_auth(auth)?;
+    let mut body = clone_request_body(spec, auth.as_ref());
+    drop(auth);
+    let (code, value) = post_secret_json("/api/project", "/project", &mut body)?;
+    if code == 409 && value.get("error").and_then(Value::as_str) == Some("job_busy") {
+        return Err("Another clone is already running in the sandbox.".into());
+    }
+    let Some(mut job) = (code == 202)
+        .then(|| JobProgress::from_json(&value))
+        .flatten()
+    else {
+        return create_result(code, &value);
+    };
+    let path = format!("/project/jobs/{}", job.job_id);
+    let mut cancel_sent = false;
+    let mut failures = 0;
+    loop {
+        if let Ok(mut g) = progress.lock() {
+            *g = Some(job.clone());
+        }
+        if let Some(outcome) = job.outcome() {
+            return outcome;
+        }
+        std::thread::sleep(JOB_POLL);
+        if cancel.load(Ordering::Acquire) && !cancel_sent {
+            cancel_sent = post_once(
+                &format!("/api{path}/cancel"),
+                &format!("{path}/cancel"),
+                Some(json!({})),
+            )
+            .is_ok();
+        }
+        match get_json(&format!("/api{path}"), &path)
+            .ok()
+            .and_then(|v| JobProgress::from_json(&v))
+        {
+            Some(next) => {
+                failures = 0;
+                job = next;
+            }
+            None => {
+                failures += 1;
+                if failures >= JOB_POLL_FAILURES {
+                    return Err("Lost contact with the sandbox during the clone.".into());
+                }
+            }
+        }
+    }
 }
 
 fn post_zip(path_surface: &str, path_host: &str, zip: &[u8]) -> Result<(u16, Value), String> {
@@ -885,6 +1042,96 @@ pub fn export_markdown(messages: &[ChatMessage]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn clone_spec(source: &str) -> crate::app_state::ProjectSpec {
+        crate::app_state::ProjectSpec::Clone {
+            kind: "clone".into(),
+            name: "demo".into(),
+            source: source.into(),
+            branch: Some("dev".into()),
+            depth: 1,
+            toolchain: "auto".into(),
+        }
+    }
+
+    #[test]
+    fn f09_clone_body_is_async_credential_free_and_token_is_wiped() {
+        let spec = clone_spec("https://user:leak@git.example.com/o/r.git");
+        let body = clone_request_body(&spec, None);
+        assert_eq!(
+            body,
+            json!({"kind": "clone", "async": true, "name": "demo",
+                "source": "https://git.example.com/o/r.git", "branch": "dev",
+                "depth": 1, "toolchain": "auto"})
+        );
+        assert!(!body.to_string().contains("leak"));
+
+        let auth = CloneAuth {
+            username: "x-access-token".into(),
+            token: TransientToken::new("ghp_onceonly".into()),
+        };
+        let mut body = clone_request_body(&spec, Some(&auth));
+        assert_eq!(body["auth"]["token"], "ghp_onceonly");
+        assert_eq!(body["auth"]["username"], "x-access-token");
+        wipe_body_token(&mut body);
+        assert_eq!(body["auth"]["token"], "");
+        assert!(!format!("{auth:?}").contains("ghp_onceonly"));
+
+        let empty = CloneAuth {
+            username: "u".into(),
+            token: TransientToken::new(String::new()),
+        };
+        assert!(clone_request_body(&spec, Some(&empty))
+            .get("auth")
+            .is_none());
+        let chat = crate::app_state::ProjectSpec::Chat {
+            name: "c".into(),
+            toolchain: "none".into(),
+        };
+        assert_eq!(clone_request_body(&chat, None), Value::Null);
+    }
+
+    #[test]
+    fn f10_auth_sources_resolve_once_and_public_repos_skip_gh() {
+        let pat = resolve_auth(Some(AuthSource::Pat(TransientToken::new("ghp_x".into()))))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pat.username, "x-access-token");
+        assert_eq!(pat.token.as_str(), "ghp_x");
+        let public = crate::github::GithubRepo {
+            name: "site".into(),
+            name_with_owner: "alice/site".into(),
+            url: "https://github.com/alice/site".into(),
+            is_private: false,
+            default_branch: None,
+            description: None,
+            updated_at: None,
+            owner_login: "alice".into(),
+            is_org: false,
+        };
+        assert!(
+            resolve_auth(Some(AuthSource::Gh(public)))
+                .unwrap()
+                .is_none(),
+            "public repositories never run gh auth token"
+        );
+        assert!(resolve_auth(None).unwrap().is_none());
+        let inline =
+            crate::entry::flows::clone::credentials_in_url("https://bob:tok@git.example.com/o/r")
+                .unwrap();
+        let got = resolve_auth(Some(AuthSource::Inline(inline)))
+            .unwrap()
+            .unwrap();
+        assert_eq!((got.username.as_str(), got.token.as_str()), ("bob", "tok"));
+
+        let mut secret = json!({"auth": {"token": "abc"}});
+        let bytes = serde_json::to_vec(&secret).unwrap();
+        wipe_body_token(&mut secret);
+        let mut buf = TransientToken::from_bytes(bytes);
+        assert!(buf.as_str().contains("abc"));
+        buf.clear();
+        assert!(buf.as_bytes().is_empty());
+    }
 
     #[test]
     fn close_result_maps_b1_replies() {

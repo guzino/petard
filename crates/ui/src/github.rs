@@ -4,8 +4,6 @@
 //! B5: Local desktop `gh` CLI bridge for GitHub repository discovery and transient in-RAM token
 //! handoff for private clones, plus masked one-shot PAT fallback. Zero tokens are persisted.
 
-#![allow(dead_code)]
-
 use serde_json::{json, Value};
 use std::fmt;
 use std::process::{Command, Stdio};
@@ -24,8 +22,17 @@ impl TransientToken {
         }
     }
 
+    /// Takes ownership of an already-built secret buffer (for example a serialized request).
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self { bytes }
+    }
+
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.bytes).unwrap_or("")
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     pub fn is_empty(&self) -> bool {
@@ -396,6 +403,9 @@ pub fn validate_one_shot_pat(raw: &str) -> Result<TransientToken, String> {
 /// Builds the `POST /api/project` B4 async clone payload for a selected `GithubRepo`.
 /// Always keeps `source` credential-free (`https://github.com/owner/repo.git`) and attaches
 /// ephemeral `auth` only when a `TransientToken` is supplied.
+/// The shell sends the equivalent body from `chat::client::clone_request_body`, which also
+/// covers non-GitHub hosts; this stays as the B5 payload contract its tests pin.
+#[allow(dead_code)]
 pub fn build_clone_request_body(
     repo: &GithubRepo,
     branch: Option<&str>,

@@ -4,18 +4,25 @@
 //! Project flows shown in the shared `FlowSheet`. Each flow owns its form and `Job`, and
 //! returns `FlowAction`s; `main.rs` runs the requests on worker threads.
 
+pub mod clone;
+pub mod github;
 pub mod local;
 pub mod new_project;
 pub mod open_project;
+pub mod ssh;
 
 use crate::app_state::ProjectSpec;
 use crate::entry::sheet::{self, Job};
+use crate::ssh_tunnel::SshProfile;
 use crate::theme::Tokens;
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
+pub use clone::{CloneFlow, JobProgress};
+pub use github::GithubFlow;
 pub use new_project::NewProjectFlow;
 pub use open_project::{OpenProjectFlow, OpenTab};
+pub use ssh::SshFlow;
 
 /// Toolchain profiles the host accepts; `auto` only for folders it can inspect.
 pub const TOOLCHAINS: &[(&str, &str)] = &[
@@ -34,7 +41,30 @@ pub enum FlowAction {
     Browse,
     Classify(PathBuf),
     RefreshSandbox,
-    CancelImport,
+    /// Cancel the running import or clone job.
+    CancelJob,
+    /// Open the sandbox project list (after an SSH connect).
+    OpenSandboxList,
+    SshTest(SshProfile),
+    SshTrust {
+        profile: SshProfile,
+        raw_key_line: String,
+        connect: bool,
+    },
+    SshConnect(SshProfile),
+    SshDisconnect,
+    SshRemoveProfile(String),
+    PickKeyFile,
+    GhStatus,
+    GhList {
+        owner: Option<String>,
+        limit: usize,
+    },
+    /// Open the Clone sheet prefilled; any credential is taken from the GitHub flow.
+    OpenClone {
+        url: String,
+        branch: Option<String>,
+    },
 }
 
 /// What the flows need to know about the app this frame.
@@ -46,11 +76,33 @@ pub struct FlowEnv<'a> {
     pub now_unix: u64,
     /// Files are being dragged over the window.
     pub hovering_files: bool,
+    /// Latest state of the running clone job, if any.
+    pub job_progress: Option<&'a JobProgress>,
+    /// A project is open, so the sandbox must not change underneath it.
+    pub in_workspace: bool,
+}
+
+#[cfg(test)]
+impl FlowEnv<'static> {
+    pub fn test() -> Self {
+        Self {
+            can_submit: true,
+            blocked_reason: "",
+            workspace_root: None,
+            now_unix: 0,
+            hovering_files: false,
+            job_progress: None,
+            in_workspace: false,
+        }
+    }
 }
 
 pub enum Flow {
     New(NewProjectFlow),
     Open(OpenProjectFlow),
+    Clone(CloneFlow),
+    Ssh(SshFlow),
+    Github(GithubFlow),
 }
 
 impl Flow {
@@ -58,6 +110,9 @@ impl Flow {
         match self {
             Self::New(f) => &f.job,
             Self::Open(f) => &f.job,
+            Self::Clone(f) => &f.job,
+            Self::Ssh(f) => &f.job,
+            Self::Github(f) => &f.job,
         }
     }
 
@@ -65,6 +120,9 @@ impl Flow {
         match self {
             Self::New(f) => &mut f.job,
             Self::Open(f) => &mut f.job,
+            Self::Clone(f) => &mut f.job,
+            Self::Ssh(f) => &mut f.job,
+            Self::Github(f) => &mut f.job,
         }
     }
 
@@ -72,7 +130,16 @@ impl Flow {
         match self {
             Self::New(_) => "New Project",
             Self::Open(_) => "Open Project",
+            Self::Clone(_) => "Clone Repo",
+            Self::Ssh(_) => "Connect via SSH",
+            Self::Github(_) => "Connect GitHub",
         }
+    }
+
+    /// The job follows a project request through the app state machine (create, import, open,
+    /// clone). SSH and GitHub jobs run their own workers instead.
+    pub fn tracks_project_request(&self) -> bool {
+        matches!(self, Self::New(_) | Self::Open(_) | Self::Clone(_))
     }
 
     /// `true` when Esc should close the sheet; a running request keeps it open.
@@ -86,6 +153,9 @@ impl Flow {
         let out = sheet::show(ctx, t, title, title, busy, |ui| match self {
             Self::New(f) => f.show(ui, t, env),
             Self::Open(f) => f.show(ui, t, env),
+            Self::Clone(f) => f.show(ui, t, env),
+            Self::Ssh(f) => f.show(ui, t, env),
+            Self::Github(f) => f.show(ui, t, env),
         });
         let mut actions = out.inner;
         if out.dismiss {

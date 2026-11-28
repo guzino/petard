@@ -28,6 +28,7 @@ pub struct UiSettings {
     pub run: RunSettings,
     pub display: DisplaySettings,
     pub layout: LayoutSettings,
+    pub projects: ProjectsSettings,
 }
 
 impl Default for UiSettings {
@@ -38,6 +39,31 @@ impl Default for UiSettings {
             run: RunSettings::default(),
             display: DisplaySettings::default(),
             layout: LayoutSettings::default(),
+            projects: ProjectsSettings::default(),
+        }
+    }
+}
+
+/// Toolchains New Project offers; anything else in `settings.json` falls back to `none`.
+pub const PROJECT_TOOLCHAINS: &[&str] = &["none", "c-gnu", "python3", "node22", "rust-stable"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectsSettings {
+    /// Preselected in New Project.
+    pub default_toolchain: String,
+    /// On launch with no open project, reopen the most recent sandbox project.
+    pub reopen_last_on_startup: bool,
+    /// Keep unsent composer drafts (up to 8 KB) with Recent projects.
+    pub keep_drafts_in_recents: bool,
+}
+
+impl Default for ProjectsSettings {
+    fn default() -> Self {
+        Self {
+            default_toolchain: "none".into(),
+            reopen_last_on_startup: false,
+            keep_drafts_in_recents: true,
         }
     }
 }
@@ -163,6 +189,9 @@ impl UiSettings {
         c.host_url = endpoints::validate(&c.host_url)
             .map(|v| v.base)
             .unwrap_or_else(|_| endpoints::DEFAULT_HOST.into());
+        if !PROJECT_TOOLCHAINS.contains(&self.projects.default_toolchain.as_str()) {
+            self.projects.default_toolchain = "none".into();
+        }
         self
     }
 }
@@ -432,6 +461,46 @@ mod tests {
         assert_eq!(c.display.ui_scale, UI_SCALE_MIN);
         assert_eq!(c.display.code_font_size, CODE_FONT_MIN);
         assert_eq!(clamp_ui_scale(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn f21_projects_defaults_and_old_files_without_the_section() {
+        let p = ProjectsSettings::default();
+        assert_eq!(p.default_toolchain, "none");
+        assert!(!p.reopen_last_on_startup, "reopen is opt-in");
+        assert!(p.keep_drafts_in_recents);
+        let old: UiSettings = serde_json::from_str(r#"{"version": 1}"#).unwrap();
+        assert_eq!(old.projects, ProjectsSettings::default());
+        let partial: UiSettings =
+            serde_json::from_str(r#"{"projects": {"reopen_last_on_startup": true}}"#).unwrap();
+        assert!(partial.projects.reopen_last_on_startup);
+        assert!(partial.projects.keep_drafts_in_recents);
+        let mut s = UiSettings::default();
+        s.projects.keep_drafts_in_recents = false;
+        let back: UiSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.projects, s.projects);
+    }
+
+    #[test]
+    fn f23_unknown_default_toolchain_clamps_to_none() {
+        let ids: Vec<_> = crate::entry::flows::TOOLCHAINS
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(
+            ids, PROJECT_TOOLCHAINS,
+            "Settings offers what New Project accepts"
+        );
+        for id in PROJECT_TOOLCHAINS {
+            let mut s = UiSettings::default();
+            s.projects.default_toolchain = (*id).into();
+            assert_eq!(s.clamp().projects.default_toolchain, *id);
+        }
+        for bad in ["auto", "", "cobol"] {
+            let mut s = UiSettings::default();
+            s.projects.default_toolchain = bad.into();
+            assert_eq!(s.clamp().projects.default_toolchain, "none", "{bad}");
+        }
     }
 
     #[test]

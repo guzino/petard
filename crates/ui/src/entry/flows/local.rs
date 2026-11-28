@@ -328,6 +328,44 @@ pub fn spawn_pick_folder(
     }
 }
 
+/// Native file picker (starting in `~/.ssh` when it exists); only the chosen path comes back.
+#[cfg(windows)]
+pub fn spawn_pick_file(
+    ctx: &eframe::egui::Context,
+    title: &'static str,
+    slot: std::sync::Arc<std::sync::Mutex<Option<Option<PathBuf>>>>,
+) {
+    let ctx = ctx.clone();
+    std::thread::Builder::new()
+        .name("petard-file-picker".into())
+        .spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title(title);
+            if let Some(dir) = std::env::var_os("USERPROFILE")
+                .map(|h| PathBuf::from(h).join(".ssh"))
+                .filter(|d| d.is_dir())
+            {
+                dialog = dialog.set_directory(dir);
+            }
+            let picked = dialog.pick_file();
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(picked);
+            }
+            ctx.request_repaint();
+        })
+        .ok();
+}
+
+#[cfg(not(windows))]
+pub fn spawn_pick_file(
+    _ctx: &eframe::egui::Context,
+    _title: &'static str,
+    slot: std::sync::Arc<std::sync::Mutex<Option<Option<PathBuf>>>>,
+) {
+    if let Ok(mut g) = slot.lock() {
+        *g = Some(None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

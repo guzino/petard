@@ -33,7 +33,6 @@ pub const SELECTED_FILL: Color32 = Color32::from_rgb(0x23, 0x1E, 0x4A);
 pub const EMPTY_TITLE: &str = "No recent projects yet.";
 pub const EMPTY_BODY: &str =
     "Open a folder, clone a repository, or start a New Project. Projects you open appear here.";
-pub const SOON_TIP: &str = "Arrives with the project flows in a coming update.";
 const ACTION_ROW_H: f32 = 52.0;
 const COMPACT_CELL_H: f32 = 40.0;
 const GUTTER: f32 = 28.0;
@@ -43,8 +42,6 @@ pub struct ActionSpec {
     pub title: &'static str,
     pub description: &'static str,
     pub shortcut: Option<&'static str>,
-    /// Shown with a `Soon` tag and inert until its flow lands.
-    pub soon: bool,
 }
 
 pub const ACTIONS: [ActionSpec; 4] = [
@@ -53,28 +50,24 @@ pub const ACTIONS: [ActionSpec; 4] = [
         title: "Open Project...",
         description: "A folder on this computer or a project in the sandbox",
         shortcut: Some("Ctrl+O"),
-        soon: false,
     },
     ActionSpec {
         icon: ICON_FORK_RIGHT,
         title: "Clone Repo...",
         description: "Clone a Git repository into the sandbox",
         shortcut: None,
-        soon: true,
     },
     ActionSpec {
         icon: ICON_TERMINAL,
         title: "Connect via SSH...",
         description: "Work on a remote machine over SSH",
         shortcut: None,
-        soon: true,
     },
     ActionSpec {
         icon: ICON_HUB,
         title: "Connect GitHub...",
         description: "Browse and clone your GitHub repositories",
         shortcut: None,
-        soon: true,
     },
 ];
 
@@ -126,6 +119,9 @@ pub enum EntryAction {
     OpenActive,
     NewProject,
     OpenProject,
+    CloneRepo,
+    ConnectSsh,
+    ConnectGithub,
     OpenConnectionSettings,
     OpenRecent(String),
     SetPinned(String, bool),
@@ -454,53 +450,31 @@ fn actions_column(
             .enumerate()
             .find_map(|(i, a)| action_row(ui, t, a, w).then_some(i))
     };
-    if clicked == Some(0) {
-        out.push(EntryAction::OpenProject);
-    }
+    out.extend(clicked.and_then(action_for));
 }
 
-fn soon_tag(p: &egui::Painter, t: &Tokens, right: Pos2) -> f32 {
-    let r = p.text(
-        right,
-        Align2::RIGHT_CENTER,
-        "Soon",
-        FontId::proportional(10.0),
-        t.amber,
-    );
-    r.min.x
+/// The Entry action behind the `OPEN` row at `index`.
+pub fn action_for(index: usize) -> Option<EntryAction> {
+    Some(match index {
+        0 => EntryAction::OpenProject,
+        1 => EntryAction::CloneRepo,
+        2 => EntryAction::ConnectSsh,
+        3 => EntryAction::ConnectGithub,
+        _ => return None,
+    })
 }
 
-fn action_tip(a: &ActionSpec) -> String {
-    if a.soon {
-        format!("{}\n{SOON_TIP}", a.description)
-    } else {
-        a.description.to_string()
-    }
-}
-
-/// Returns `true` when a live (not `Soon`) row is clicked.
+/// Returns `true` when the row is clicked.
 fn action_row(ui: &mut Ui, t: &Tokens, a: &ActionSpec, w: f32) -> bool {
-    let sense = if a.soon {
-        Sense::hover()
-    } else {
-        Sense::click()
-    };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ACTION_ROW_H), sense);
-    let resp = resp.on_hover_text(action_tip(a));
-    let resp = if a.soon {
-        resp
-    } else {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ACTION_ROW_H), Sense::click());
+    let resp = resp
+        .on_hover_text(a.description)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
     if resp.hovered() {
         p.rect_filled(rect, CornerRadius::same(4), HOVER_FILL);
     }
-    let (icon_color, title_color) = if a.soon {
-        (t.muted, t.ink.gamma_multiply(0.75))
-    } else {
-        (t.cyan, t.ink)
-    };
+    let (icon_color, title_color) = (t.cyan, t.ink);
     p.text(
         Pos2::new(rect.min.x + 12.0, rect.center().y),
         Align2::CENTER_CENTER,
@@ -509,9 +483,6 @@ fn action_row(ui: &mut Ui, t: &Tokens, a: &ActionSpec, w: f32) -> bool {
         icon_color,
     );
     let mut title_right = rect.max.x - 8.0;
-    if a.soon {
-        title_right = soon_tag(p, t, Pos2::new(title_right, rect.min.y + 17.0)) - 8.0;
-    }
     if let Some(sc) = a.shortcut {
         let r = p.text(
             Pos2::new(title_right, rect.min.y + 17.0),
@@ -547,10 +518,10 @@ fn action_row(ui: &mut Ui, t: &Tokens, a: &ActionSpec, w: f32) -> bool {
         desc_font,
         t.muted,
     );
-    !a.soon && resp.clicked()
+    resp.clicked()
 }
 
-/// Returns the index of a clicked live cell.
+/// Returns the index of a clicked cell.
 fn compact_action_grid(ui: &mut Ui, t: &Tokens, w: f32) -> Option<usize> {
     let gap = 8.0;
     let cell_w = ((w - gap) * 0.5).max(0.0);
@@ -562,14 +533,14 @@ fn compact_action_grid(ui: &mut Ui, t: &Tokens, w: f32) -> Option<usize> {
                 Pos2::new(row.min.x + i as f32 * (cell_w + gap), row.min.y),
                 Vec2::new(cell_w, COMPACT_CELL_H),
             );
-            let sense = if a.soon {
-                Sense::hover()
-            } else {
-                Sense::click()
-            };
             let resp = ui
-                .interact(cell, ui.id().with(("entry_action_cell", a.title)), sense)
-                .on_hover_text(action_tip(a));
+                .interact(
+                    cell,
+                    ui.id().with(("entry_action_cell", a.title)),
+                    Sense::click(),
+                )
+                .on_hover_text(a.description)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             let p = ui.painter();
             if resp.hovered() {
                 p.rect_filled(cell, CornerRadius::same(4), HOVER_FILL);
@@ -579,13 +550,9 @@ fn compact_action_grid(ui: &mut Ui, t: &Tokens, w: f32) -> Option<usize> {
                 Align2::CENTER_CENTER,
                 a.icon,
                 FontId::proportional(16.0),
-                if a.soon { t.muted } else { t.cyan },
+                t.cyan,
             );
-            let title_right = if a.soon {
-                soon_tag(p, t, Pos2::new(cell.max.x - 6.0, cell.center().y)) - 6.0
-            } else {
-                cell.max.x - 6.0
-            };
+            let title_right = cell.max.x - 6.0;
             let x = cell.min.x + GUTTER;
             let font = FontId::proportional(13.0);
             let title = fit_text(ui.ctx(), a.title, &font, title_right - x, Elide::End);
@@ -594,13 +561,9 @@ fn compact_action_grid(ui: &mut Ui, t: &Tokens, w: f32) -> Option<usize> {
                 Align2::LEFT_CENTER,
                 title,
                 font,
-                if a.soon {
-                    t.ink.gamma_multiply(0.75)
-                } else {
-                    t.ink
-                },
+                t.ink,
             );
-            if !a.soon && resp.clicked() {
+            if resp.clicked() {
                 clicked = Some(row_i * 2 + i);
             }
         }
@@ -799,20 +762,16 @@ fn recent_row(
     let w = ui.available_width();
     let missing = m.recents.is_missing(&r.id);
     let expanded = st.expanded.as_deref() == Some(r.id.as_str());
-    let local = matches!(r.locator, recents::Locator::Local { .. });
-    let can_open = m.can_act() && (r.host_project_id.is_some() || local) && !missing;
+    let reopenable =
+        r.host_project_id.is_some() || !matches!(r.locator, recents::Locator::Sandbox { .. });
+    let can_open = m.can_act() && reopenable && !missing;
     let subtitle = recents::subtitle(r, m.home);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
     let tip = format!(
-        "{}\n{}\nOpened {}{}",
+        "{}\n{}\nOpened {}",
         r.name,
         subtitle,
         recents::abs_time(r.last_opened_unix),
-        if r.host_project_id.is_none() && !local && !missing {
-            format!("\n{SOON_TIP}")
-        } else {
-            String::new()
-        }
     );
     let resp = resp.on_hover_text(tip);
     resp.context_menu(|ui| row_menu(ui, r, can_open, out));
@@ -1366,7 +1325,7 @@ mod tests {
             assert!(s.is_ascii(), "{s:?}");
             assert!(!s.contains("Petard I"), "{s}");
         }
-        for s in [TAGLINE, EMPTY_TITLE, EMPTY_BODY, SOON_TIP]
+        for s in [TAGLINE, EMPTY_TITLE, EMPTY_BODY]
             .into_iter()
             .chain(ACTIONS.iter().flat_map(|a| [a.title, a.description]))
         {
@@ -1375,14 +1334,36 @@ mod tests {
     }
 
     #[test]
-    fn e15_open_project_is_live_and_the_rest_stay_soon() {
-        assert_eq!(ACTIONS[0].title, "Open Project...");
-        assert!(!ACTIONS[0].soon);
-        assert!(!action_tip(&ACTIONS[0]).contains(SOON_TIP));
-        for a in &ACTIONS[1..] {
-            assert!(a.soon, "{}", a.title);
-            assert!(action_tip(a).contains(SOON_TIP));
+    fn f24_every_open_row_is_live_with_no_soon_tags() {
+        let titles: Vec<_> = ACTIONS.iter().map(|a| a.title).collect();
+        assert_eq!(
+            titles,
+            [
+                "Open Project...",
+                "Clone Repo...",
+                "Connect via SSH...",
+                "Connect GitHub..."
+            ]
+        );
+        assert_eq!(
+            (0..ACTIONS.len()).map(action_for).collect::<Vec<_>>(),
+            [
+                Some(EntryAction::OpenProject),
+                Some(EntryAction::CloneRepo),
+                Some(EntryAction::ConnectSsh),
+                Some(EntryAction::ConnectGithub),
+            ]
+        );
+        assert_eq!(action_for(ACTIONS.len()), None);
+        let word = ["So", "on"].concat();
+        for a in &ACTIONS {
+            assert!(!a.description.contains(&word) && !a.title.contains(&word));
         }
+        let src = include_str!("mod.rs");
+        assert!(
+            !src.contains(&format!("\"{word}\"")),
+            "no Soon tag is painted on Entry"
+        );
     }
 
     #[test]

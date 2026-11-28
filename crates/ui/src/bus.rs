@@ -62,6 +62,8 @@ pub struct BusState {
     pub latest_chat_rev: u64,
     /// Most recent `chat_state` WS pulse payload.
     pub latest_chat_state: Option<ChatStatePulse>,
+    /// Latest `project_job` (async clone) payload, from a WS pulse or the snapshot.
+    pub latest_project_job: Option<Value>,
     pub updated_at: Instant,
 }
 
@@ -87,6 +89,7 @@ impl Default for BusState {
             chat_dirty: false,
             latest_chat_rev: 0,
             latest_chat_state: None,
+            latest_project_job: None,
             updated_at: Instant::now(),
         }
     }
@@ -455,6 +458,15 @@ fn apply_chat_state_value(
     }
 }
 
+fn apply_project_job(v: &Value, slot: &Arc<Mutex<BusState>>, egui_ctx: Option<&egui::Context>) {
+    if let Ok(mut g) = slot.lock() {
+        g.latest_project_job = Some(v.clone());
+    }
+    if let Some(ctx) = egui_ctx {
+        ctx.request_repaint();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ingest_value(
     v: &Value,
@@ -479,6 +491,7 @@ fn ingest_value(
         "chat_state" => {
             apply_chat_state_value(v, slot, chat_dirty, egui_ctx);
         }
+        "project_job" => apply_project_job(v, slot, egui_ctx),
         "agent_state" => {
             if let Some(run_val) = v.get("run") {
                 apply_agent_state_value(run_val, run_store, egui_ctx);
@@ -497,6 +510,9 @@ fn ingest_value(
             }
             if let Some(chat_state) = v.get("chat_state") {
                 apply_chat_state_value(chat_state, slot, chat_dirty, egui_ctx);
+            }
+            if let Some(job) = v.get("project_job").filter(|j| j.is_object()) {
+                apply_project_job(job, slot, egui_ctx);
             }
             if let Ok(mut g) = slot.lock() {
                 g.connected = true;

@@ -7,6 +7,7 @@
 //! and nothing here ever holds a token, password or key passphrase.
 
 use crate::menu::RecentMenuEntry;
+use crate::ssh_tunnel::SshProfile;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ pub const FILE_NAME: &str = "recents.json";
 pub const VERSION: u32 = 1;
 pub const MAX_PINNED: usize = 12;
 pub const MAX_UNPINNED: usize = 20;
+pub const MAX_SSH_PROFILES: usize = 20;
 /// Longest unsent composer draft kept per entry, in bytes.
 pub const DRAFT_MAX: usize = 8 * 1024;
 
@@ -131,6 +133,9 @@ struct RecentsFile {
     version: u32,
     #[serde(default)]
     recent_projects: Vec<RecentProject>,
+    /// Saved Connect via SSH profiles: coordinates and an optional key path, never key material.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ssh_profiles: Vec<SshProfile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +150,7 @@ enum Undo {
 #[derive(Debug, Clone, Default)]
 pub struct Recents {
     items: Vec<RecentProject>,
+    ssh_profiles: Vec<SshProfile>,
     missing: HashSet<String>,
     undo: Option<Undo>,
     path: Option<PathBuf>,
@@ -174,8 +180,9 @@ impl Recents {
             Err(e) => return (out, Some(format!("Recent projects not loaded: {e}"))),
         };
         match parse(&raw) {
-            Some(items) => {
+            Some((items, profiles)) => {
                 out.items = items.into_iter().map(sanitize).collect();
+                out.ssh_profiles = profiles.into_iter().filter(valid_profile).collect();
                 (out, None)
             }
             None => {
@@ -210,6 +217,12 @@ impl Recents {
         let file = RecentsFile {
             version: VERSION,
             recent_projects: self.items.iter().cloned().map(sanitize).collect(),
+            ssh_profiles: self
+                .ssh_profiles
+                .iter()
+                .filter(|p| valid_profile(p))
+                .cloned()
+                .collect(),
         };
         serde_json::to_string_pretty(&file).unwrap_or_else(|_| "{}".into())
     }
@@ -399,15 +412,39 @@ impl Recents {
     pub fn mark_missing(&mut self, id: &str) {
         self.missing.insert(id.to_string());
     }
+
+    pub fn ssh_profiles(&self) -> &[SshProfile] {
+        &self.ssh_profiles
+    }
+
+    /// Adds or replaces the profile with the same id, most recent first. Invalid ones are dropped.
+    pub fn upsert_ssh_profile(&mut self, profile: SshProfile) {
+        if !valid_profile(&profile) {
+            return;
+        }
+        self.ssh_profiles.retain(|p| p.id != profile.id);
+        self.ssh_profiles.insert(0, profile);
+        self.ssh_profiles.truncate(MAX_SSH_PROFILES);
+    }
+
+    pub fn remove_ssh_profile(&mut self, id: &str) -> bool {
+        let before = self.ssh_profiles.len();
+        self.ssh_profiles.retain(|p| p.id != id);
+        self.ssh_profiles.len() != before
+    }
 }
 
-fn parse(raw: &str) -> Option<Vec<RecentProject>> {
+fn parse(raw: &str) -> Option<(Vec<RecentProject>, Vec<SshProfile>)> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     if value.is_array() {
-        return serde_json::from_value(value).ok();
+        return serde_json::from_value(value).ok().map(|v| (v, Vec::new()));
     }
     let file: RecentsFile = serde_json::from_value(value).ok()?;
-    Some(file.recent_projects)
+    Some((file.recent_projects, file.ssh_profiles))
+}
+
+fn valid_profile(p: &SshProfile) -> bool {
+    !p.id.is_empty() && p.validate().is_ok()
 }
 
 fn sanitize(mut r: RecentProject) -> RecentProject {
@@ -580,15 +617,19 @@ pub struct ProjectList {
 }
 
 /// Ids of entries whose project is gone. Entries with a host id are judged by the sandbox list
-/// (skipped when it could not be read); other local entries by `exists` on their path.
+/// of `surface` (skipped when it could not be read, or when they belong to another sandbox);
+/// other local entries by `exists` on their path.
 pub fn compute_missing(
     entries: &[RecentProject],
+    surface: &str,
     sandbox: Option<&[SandboxProject]>,
     exists: impl Fn(&Path) -> bool,
 ) -> HashSet<String> {
+    let surface = strip_userinfo(surface);
     entries
         .iter()
         .filter(|r| match (&r.host_project_id, &r.locator) {
+            (Some(_), _) if !r.surface_url.is_empty() && r.surface_url != surface => false,
             (Some(hid), _) => {
                 sandbox.is_some_and(|list| !list.iter().any(|p| &p.id == hid && p.exists_on_disk))
             }
@@ -907,9 +948,10 @@ mod tests {
             },
         ];
         let exists = |p: &Path| p == Path::new("C:\\src\\here");
-        let missing = compute_missing(&items, Some(&list), exists);
+        const SURFACE: &str = "http://127.0.0.1:7410";
+        let missing = compute_missing(&items, SURFACE, Some(&list), exists);
         assert_eq!(missing, HashSet::from(["g".to_string(), "d".to_string()]));
-        let offline = compute_missing(&items, None, exists);
+        let offline = compute_missing(&items, SURFACE, None, exists);
         assert_eq!(
             offline,
             HashSet::from(["g".to_string()]),
@@ -952,5 +994,95 @@ mod tests {
         r.set_draft(&id, "keep");
         assert_eq!(r.take_draft(&id).as_deref(), Some("keep"));
         assert_eq!(r.take_draft(&id), None);
+    }
+
+    fn profile(host: &str) -> SshProfile {
+        SshProfile {
+            id: format!("ssh-alice-{host}-22"),
+            label: format!("alice@{host}"),
+            host: host.into(),
+            port: 22,
+            user: "alice".into(),
+            remote_surface_port: 7410,
+            identity_file_path: Some("C:\\keys\\id_ed25519".into()),
+        }
+    }
+
+    #[test]
+    fn f15_ssh_profiles_persist_without_key_material() {
+        let dir = std::env::temp_dir().join(format!("petard-f15-{}", std::process::id()));
+        let path = dir.join(FILE_NAME);
+        let (mut r, _) = Recents::load(Some(path.clone()));
+        r.upsert_ssh_profile(profile("a.example"));
+        r.upsert_ssh_profile(profile("b.example"));
+        r.upsert_ssh_profile(profile("a.example"));
+        let mut bad = profile("x");
+        bad.host = "-oProxyCommand=calc".into();
+        r.upsert_ssh_profile(bad);
+        let mut no_id = profile("y");
+        no_id.id.clear();
+        r.upsert_ssh_profile(no_id);
+        let ids: Vec<_> = r.ssh_profiles().iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["ssh-alice-a.example-22", "ssh-alice-b.example-22"]);
+        r.save().unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"ssh_profiles\""));
+        assert!(raw.contains("id_ed25519"), "the key path is kept");
+        for word in ["PRIVATE KEY", "passphrase", "password", "token"] {
+            assert!(!raw.contains(word), "{word}");
+        }
+        let (back, notice) = Recents::load(Some(path.clone()));
+        assert_eq!(notice, None);
+        assert_eq!(back.ssh_profiles(), r.ssh_profiles());
+
+        assert!(r.remove_ssh_profile("ssh-alice-a.example-22"));
+        assert!(!r.remove_ssh_profile("ssh-alice-a.example-22"));
+        r.clear();
+        assert_eq!(
+            r.ssh_profiles().len(),
+            1,
+            "Clear recents keeps saved profiles"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        assert!(!Recents::default().to_json().contains("ssh_profiles"));
+    }
+
+    #[test]
+    fn f25_entries_from_another_sandbox_are_not_marked_missing() {
+        let local_entry = entry("p-local", NOW);
+        let mut remote = entry("p-remote", NOW);
+        remote.surface_url = "ssh://dev.example.com:22/7410".into();
+        remote.locator = Locator::Ssh {
+            user: "alice".into(),
+            host: "dev.example.com".into(),
+            port: 22,
+            path: "/work/p-remote".into(),
+        };
+        let mut r = Recents::default();
+        let lid = r.upsert(local_entry);
+        let rid = r.upsert(remote);
+        let items = r.all().to_vec();
+        let empty: Vec<SandboxProject> = Vec::new();
+
+        let on_local = compute_missing(&items, "http://127.0.0.1:7410", Some(&empty), |_| true);
+        assert_eq!(on_local, HashSet::from([lid.clone()]));
+        let on_ssh = compute_missing(
+            &items,
+            "ssh://dev.example.com:22/7410",
+            Some(&empty),
+            |_| true,
+        );
+        assert_eq!(on_ssh, HashSet::from([rid.clone()]));
+        assert_eq!(
+            r.find_host("p-remote", "ssh://dev.example.com:22/7410")
+                .map(|e| e.id.clone()),
+            Some(rid.clone())
+        );
+        assert_eq!(
+            subtitle(r.get(&rid).unwrap(), None),
+            "alice@dev.example.com:22 /work/p-remote"
+        );
     }
 }

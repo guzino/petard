@@ -36,6 +36,7 @@ pub enum SettingsCategory {
     Run,
     Display,
     Layout,
+    Projects,
     Shortcuts,
     About,
 }
@@ -46,6 +47,7 @@ impl SettingsCategory {
         (SettingsCategory::Run, icons::TUNE, "Run"),
         (SettingsCategory::Display, icons::PALETTE, "Display"),
         (SettingsCategory::Layout, icons::VIEW_SIDEBAR, "Layout"),
+        (SettingsCategory::Projects, icons::FOLDER, "Projects"),
         (SettingsCategory::Shortcuts, icons::KEYBOARD, "Shortcuts"),
         (SettingsCategory::About, icons::INFO, "About"),
     ];
@@ -503,6 +505,9 @@ pub fn show_modal(
                                                     }
                                                     SettingsCategory::Layout => {
                                                         draw_layout_page(ui, mctx, &mut effect);
+                                                    }
+                                                    SettingsCategory::Projects => {
+                                                        draw_projects_page(ui, mctx, &mut effect);
                                                     }
                                                     SettingsCategory::Shortcuts => {
                                                         draw_shortcuts_page(ui, mctx.t);
@@ -1226,6 +1231,71 @@ fn draw_display_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Sett
     }
 }
 
+fn draw_projects_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut SettingsModalEffect) {
+    let t = mctx.t;
+    let prefs = mctx.store.get();
+
+    setting_row(
+        ui,
+        t,
+        "Default toolchain",
+        SourceTag::Local,
+        "Preselected in New Project. Clone Repo detects the toolchain from the repository.",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (id, label) in crate::entry::flows::TOOLCHAINS {
+                    if ui
+                        .selectable_label(prefs.projects.default_toolchain == *id, *label)
+                        .clicked()
+                    {
+                        mctx.store
+                            .update(|s| s.projects.default_toolchain = (*id).to_string());
+                        effect.settings_changed = true;
+                    }
+                }
+            });
+        },
+    );
+
+    let mut reopen = prefs.projects.reopen_last_on_startup;
+    setting_row(
+        ui,
+        t,
+        "Reopen last project on startup",
+        SourceTag::Local,
+        "Skips Entry and opens the most recent project of this sandbox. --entry still shows Entry.",
+        |ui| {
+            if ui.checkbox(&mut reopen, "Enabled").changed() {
+                mctx.store
+                    .update(|s| s.projects.reopen_last_on_startup = reopen);
+                effect.settings_changed = true;
+            }
+        },
+    );
+
+    let mut drafts = prefs.projects.keep_drafts_in_recents;
+    setting_row(
+        ui,
+        t,
+        "Keep unsent composer drafts in Recents",
+        SourceTag::Local,
+        "Saves an unsent Agents message with the project in recents.json and restores it on reopen.",
+        |ui| {
+            if ui.checkbox(&mut drafts, "Enabled").changed() {
+                mctx.store
+                    .update(|s| s.projects.keep_drafts_in_recents = drafts);
+                effect.settings_changed = true;
+            }
+        },
+    );
+
+    if ui.button("Reset section to defaults").clicked() {
+        mctx.store
+            .update(|s| s.projects = crate::settings::ProjectsSettings::default());
+        effect.settings_changed = true;
+    }
+}
+
 fn draw_layout_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut SettingsModalEffect) {
     let t = mctx.t;
     let prefs = mctx.store.get();
@@ -1701,6 +1771,62 @@ mod tests {
     }
 
     #[test]
+    fn f22_projects_tab_renders_its_three_settings_and_resets() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let snap = StatusSnapshot::default();
+        let ir = IrFeedState::default();
+        let bus = BusState::default();
+        let run_store = Arc::new(Mutex::new(RunControlStore::default()));
+        let (mut store, _) = SettingsStore::open(None);
+        store.update(|s| {
+            s.projects.default_toolchain = "rust-stable".into();
+            s.projects.reopen_last_on_startup = true;
+        });
+        let mut state = SettingsModalState::default();
+        state.open_to(SettingsCategory::Projects, &store.get());
+        assert!(SettingsCategory::ALL
+            .iter()
+            .any(|(c, _, name)| *c == SettingsCategory::Projects && *name == "Projects"));
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                let mut mctx = ModalContext {
+                    t: &t,
+                    snap: &snap,
+                    ir_feed: &ir,
+                    bus: &bus,
+                    run_store: &run_store,
+                    store: &mut store,
+                };
+                let _ = show_modal(ctx, &mut state, &mut mctx);
+            });
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        for label in [
+            "Default toolchain",
+            "Reopen last project on startup",
+            "Keep unsent composer drafts in Recents",
+            "Rust",
+            "Reset section to defaults",
+        ] {
+            assert!(texts.iter().any(|s| s == label), "{label} in {texts:?}");
+        }
+        assert_eq!(store.get().projects.default_toolchain, "rust-stable");
+    }
+
+    #[test]
     fn diagnostics_json_never_contains_token_keys() {
         let diag = build_diagnostics_json(
             &StatusSnapshot::default(),
@@ -1740,7 +1866,7 @@ mod tests {
     }
 
     #[test]
-    fn all_six_categories_fit_within_viewport_and_stack_vertically_at_1280_and_760() {
+    fn all_categories_fit_within_viewport_and_stack_vertically_at_1280_and_760() {
         let t = Tokens::default();
         let snap = StatusSnapshot::default();
         let ir = IrFeedState::default();
