@@ -2448,5 +2448,187 @@ async fn c0_get_chat_since_rev_short_circuits_and_d10_defaults_agent_id() {
     assert_eq!(legacy.id, 0);
     assert!(legacy.thinking.is_empty());
     assert!(legacy.tool_steps.is_empty());
+    assert!(legacy.gate_resolutions.is_empty());
     assert!(legacy.usage.is_none());
+}
+
+#[tokio::test]
+async fn cc5_mutation_gate_approve_records_gate_resolution_on_chat_message() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (409, json!({ "reason": "running" }))).await;
+    let steps = vec![
+        provider::ScriptStep {
+            text: None,
+            tool_calls: vec![provider::ScriptToolCall {
+                id: Some("call-write-ok".into()),
+                name: "write_memory".into(),
+                arguments: json!({ "addr": "0x401000", "data": "9090" }),
+            }],
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("Patched cleanly.".into()),
+            tool_calls: vec![],
+            ..Default::default()
+        },
+    ];
+    let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(steps));
+    st.surface_url = surface_url;
+    st.debugger.attached = true;
+    st.debugger.pid = Some(6162);
+    st.run.default_mode = Mode::MutationGate;
+    let state = Arc::new(Mutex::new(st));
+    let turn_id = {
+        let mut st = state.lock().await;
+        st.push_chat_msg("user", "apply patch".into(), None, None);
+        let aid = push_turn_placeholder(&mut st, true);
+        assert!(spawn_chat_turn_locked(
+            &mut st,
+            &state,
+            "apply patch".into(),
+            Some(aid)
+        ));
+        st.run.turn_id.clone().unwrap()
+    };
+
+    let pause_id = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let run = state.lock().await.run_json();
+            if run["state"] == "paused" && run["pause"]["memory_preview"].is_object() {
+                break run["pause_id"].as_u64().unwrap();
+            }
+            assert!(Instant::now() < deadline, "did not pause at gate: {run}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    let (code, out) = handle_run_control(
+        &state,
+        &json!({
+            "action": "resume",
+            "request_id": rid(),
+            "turn_id": turn_id,
+            "pause_id": pause_id,
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+
+    // Wait for turn completion.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if state.lock().await.status == HostStatus::Idle {
+            break;
+        }
+        assert!(Instant::now() < deadline, "turn did not complete");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (c_get, chat_body) = http_roundtrip(&state, "GET", "/chat", None).await;
+    assert_eq!(c_get, 200, "{chat_body}");
+    let asst = chat_body["chat"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "assistant")
+        .expect("assistant msg");
+    let grs = asst["gate_resolutions"]
+        .as_array()
+        .expect("gate_resolutions array");
+    assert_eq!(grs.len(), 1, "{asst}");
+    assert_eq!(grs[0]["pause_id"], pause_id);
+    assert_eq!(grs[0]["tool"], "write_memory");
+    assert_eq!(grs[0]["decision"], "approved");
+    assert_eq!(grs[0]["addr"], "0x401000");
+    assert_eq!(grs[0]["len"], 2);
+}
+
+#[tokio::test]
+async fn cc5_cc9_mutation_gate_reject_records_rejected_resolution_and_stops_tool_step() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (409, json!({ "reason": "running" }))).await;
+    let steps = vec![
+        provider::ScriptStep {
+            text: None,
+            tool_calls: vec![provider::ScriptToolCall {
+                id: Some("call-write-rej".into()),
+                name: "write_memory".into(),
+                arguments: json!({ "addr": "0x401000", "data": "9090" }),
+            }],
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("unreachable".into()),
+            tool_calls: vec![],
+            ..Default::default()
+        },
+    ];
+    let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(steps));
+    st.surface_url = surface_url;
+    st.debugger.attached = true;
+    st.debugger.pid = Some(6163);
+    st.run.default_mode = Mode::MutationGate;
+    let state = Arc::new(Mutex::new(st));
+    let turn_id = {
+        let mut st = state.lock().await;
+        st.push_chat_msg("user", "reject patch".into(), None, None);
+        let aid = push_turn_placeholder(&mut st, true);
+        assert!(spawn_chat_turn_locked(
+            &mut st,
+            &state,
+            "reject patch".into(),
+            Some(aid)
+        ));
+        st.run.turn_id.clone().unwrap()
+    };
+
+    let pause_id = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let run = state.lock().await.run_json();
+            if run["state"] == "paused" && run["pause"]["memory_preview"].is_object() {
+                break run["pause_id"].as_u64().unwrap();
+            }
+            assert!(Instant::now() < deadline, "did not pause at gate: {run}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    let (code, out) = handle_run_control(
+        &state,
+        &json!({
+            "action": "stop",
+            "request_id": rid(),
+            "turn_id": turn_id,
+            "pause_id": pause_id,
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+
+    let (c_get, chat_body) = http_roundtrip(&state, "GET", "/chat", None).await;
+    assert_eq!(c_get, 200, "{chat_body}");
+    let asst = chat_body["chat"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "assistant")
+        .expect("assistant msg");
+    let grs = asst["gate_resolutions"]
+        .as_array()
+        .expect("gate_resolutions array");
+    assert_eq!(grs.len(), 1, "{asst}");
+    assert_eq!(grs[0]["pause_id"], pause_id);
+    assert_eq!(grs[0]["tool"], "write_memory");
+    assert_eq!(grs[0]["decision"], "rejected");
+    assert_eq!(grs[0]["addr"], "0x401000");
+    assert_eq!(grs[0]["len"], 2);
+
+    // CC-9: stopped tool step must not remain "running".
+    let steps_json = asst["tool_steps"].as_array().expect("tool_steps");
+    assert_eq!(steps_json.len(), 1, "{asst}");
+    assert_eq!(steps_json[0]["status"], "stopped");
 }

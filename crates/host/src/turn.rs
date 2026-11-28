@@ -132,8 +132,16 @@ async fn record_tool_step_update(
             if let Some(ms) = duration_ms {
                 step.duration_ms = Some(ms);
             }
-            if op_id.is_some() {
-                step.op_id = op_id;
+            if let Some(ref oid) = op_id {
+                step.op_id = Some(oid.clone());
+                let tool_name = step.name.clone();
+                if let Some(gr) =
+                    msg.gate_resolutions.iter_mut().rev().find(|g| {
+                        g.op_id.is_none() && g.tool.as_deref() == Some(tool_name.as_str())
+                    })
+                {
+                    gr.op_id = Some(oid.clone());
+                }
             }
             if output_preview.is_some() {
                 step.output_preview = output_preview;
@@ -2575,6 +2583,11 @@ async fn finish_turn(
                     placeholder.text = "Turn stopped.".into();
                     placeholder.status = Some("stopped".into());
                     placeholder.duration_ms = Some(elapsed_ms);
+                    for step in &mut placeholder.tool_steps {
+                        if step.status == "running" || step.status == "gated" {
+                            step.status = "stopped".into();
+                        }
+                    }
                 }
                 tracing::info!(kind, "turn cancelled");
             } else {
@@ -2585,6 +2598,11 @@ async fn finish_turn(
                     placeholder.text = format!("Turn failed: {e}");
                     placeholder.status = Some("error".into());
                     placeholder.duration_ms = Some(elapsed_ms);
+                    for step in &mut placeholder.tool_steps {
+                        if step.status == "running" || step.status == "gated" {
+                            step.status = "error".into();
+                        }
+                    }
                 }
             }
         }

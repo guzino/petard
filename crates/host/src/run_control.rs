@@ -647,15 +647,23 @@ impl RunControl {
     }
 
     fn gate_event(&self, p: &Pause, decision: &str) -> Value {
-        json!({
+        let mut obj = json!({
             "turn_id": self.turn_id,
             "pause_id": p.id,
             "boundary": p.boundary.as_str(),
+            "reason": p.reason.as_str(),
             "decision": decision,
             "tool": p.tool,
             "summary": p.summary,
             "actor": "human",
-        })
+        });
+        if let Some(ref mp) = p.memory_preview {
+            obj["addr"] = json!(mp.addr_hex);
+            obj["len"] = json!(mp.len as u64);
+        } else if let Some(addr_hex) = extract_hex_addr(&p.summary) {
+            obj["addr"] = json!(addr_hex);
+        }
+        obj
     }
 
     #[cfg(test)]
@@ -842,6 +850,18 @@ impl RunControl {
             "final": self.rounds.final_,
         })
     }
+}
+
+fn extract_hex_addr(s: &str) -> Option<String> {
+    for tok in s.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '`')) {
+        let w = tok.trim_matches(|c: char| matches!(c, '.' | ':' | '[' | ']'));
+        if let Some(hex) = w.strip_prefix("0x").or_else(|| w.strip_prefix("0X")) {
+            if (4..=16).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(w.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn truncate(s: &str, max: usize) -> String {
