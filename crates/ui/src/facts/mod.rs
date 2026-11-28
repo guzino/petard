@@ -129,11 +129,7 @@ pub enum FactsAction {
     LinkDetected(String),
     CopyDetected(String),
     IgnoreDetected(String, bool),
-    ToggleItemEnabled {
-        id: String,
-        enabled: bool,
-        etag: String,
-    },
+    ToggleItemEnabled { id: String, enabled: bool },
 }
 
 /// Geometry report emitted by `draw_facts_panel` for deterministic headless layout tests.
@@ -455,10 +451,10 @@ pub fn draw_facts_panel_live(
                 FactsAction::Rescan => feed.rescan(),
                 FactsAction::TrustRepo => feed.trust_repo(),
                 FactsAction::LinkDetected(p) => feed.link_detected(&p),
-                FactsAction::CopyDetected(p) => feed.link_detected(&p),
+                FactsAction::CopyDetected(p) => feed.copy_detected(&p),
                 FactsAction::IgnoreDetected(p, ignored) => feed.ignore_detected(&p, ignored),
-                FactsAction::ToggleItemEnabled { id, enabled, etag } => {
-                    feed.toggle_item_enabled(&id, enabled, &etag);
+                FactsAction::ToggleItemEnabled { id, enabled } => {
+                    feed.toggle_item_enabled(&id, enabled);
                 }
                 other => forwarded.push(other),
             }
@@ -878,7 +874,7 @@ mod tests {
     #[derive(Default)]
     struct MockFactsApi {
         replies: Mutex<Vec<(String, u16, String)>>,
-        calls: Mutex<Vec<(String, String)>>,
+        calls: Mutex<Vec<(String, String, Option<Value>)>>,
     }
 
     impl MockFactsApi {
@@ -889,11 +885,16 @@ mod tests {
                 .push((prefix.into(), status, body.into()));
         }
 
-        fn answer(&self, method: &str, path: &str) -> Result<(u16, String), String> {
+        fn answer(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<Value>,
+        ) -> Result<(u16, String), String> {
             self.calls
                 .lock()
                 .unwrap()
-                .push((method.into(), path.into()));
+                .push((method.into(), path.into(), body));
             let mut replies = self.replies.lock().unwrap();
             match replies
                 .iter()
@@ -910,15 +911,15 @@ mod tests {
 
     impl FactsApi for MockFactsApi {
         fn get(&self, path: &str) -> Result<(u16, String), String> {
-            self.answer("GET", path)
+            self.answer("GET", path, None)
         }
 
-        fn post(&self, path: &str, _body: &Value) -> Result<(u16, String), String> {
-            self.answer("POST", path)
+        fn post(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
+            self.answer("POST", path, Some(body.clone()))
         }
 
-        fn patch(&self, path: &str, _body: &Value) -> Result<(u16, String), String> {
-            self.answer("PATCH", path)
+        fn put(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
+            self.answer("PUT", path, Some(body.clone()))
         }
     }
 
@@ -1277,9 +1278,15 @@ mod tests {
         assert_eq!(feed.with(|s| s.current_epoch()), 4);
 
         let calls = mock.calls.lock().unwrap().clone();
-        assert_eq!(calls[0], ("GET".into(), "/api/facts".into()));
-        assert_eq!(calls[1], ("GET".into(), "/api/facts?since_epoch=3".into()));
-        assert_eq!(calls[2], ("GET".into(), "/api/facts?since_epoch=3".into()));
+        assert_eq!(calls[0], ("GET".into(), "/api/facts".into(), None));
+        assert_eq!(
+            calls[1],
+            ("GET".into(), "/api/facts?since_epoch=3".into(), None)
+        );
+        assert_eq!(
+            calls[2],
+            ("GET".into(), "/api/facts?since_epoch=3".into(), None)
+        );
     }
 
     #[test]
@@ -1326,8 +1333,28 @@ mod tests {
     }
 
     #[test]
-    fn h2_write_endpoints_handle_404_405_gracefully_with_toast() {
+    fn h2_write_endpoints_match_section_6_contract_and_handle_404_405_gracefully() {
         let mock = Arc::new(MockFactsApi::default());
+        mock.reply(
+            "/api/facts/trust",
+            404,
+            r#"{"ok":false,"error":"not_found","message":"POST /facts/trust"}"#,
+        );
+        mock.reply(
+            "/api/facts/import",
+            404,
+            r#"{"ok":false,"error":"not_found","message":"POST /facts/import"}"#,
+        );
+        mock.reply(
+            "/api/facts/import",
+            404,
+            r#"{"ok":false,"error":"not_found","message":"POST /facts/import"}"#,
+        );
+        mock.reply(
+            "/api/facts/import",
+            404,
+            r#"{"ok":false,"error":"not_found","message":"POST /facts/import"}"#,
+        );
         mock.reply(
             "/api/facts/import",
             404,
@@ -1336,19 +1363,78 @@ mod tests {
         mock.reply(
             "/api/facts/items/",
             405,
-            r#"{"ok":false,"error":"method_not_allowed","message":"PATCH /facts/items/..."}"#,
+            r#"{"ok":false,"error":"method_not_allowed","message":"PUT /facts/items/..."}"#,
         );
 
-        let feed = FactsLiveFeed::new(mock, Spawner::Inline, None, "proj-h1".into());
+        let feed = FactsLiveFeed::new(mock.clone(), Spawner::Inline, None, "proj-h1".into());
         feed.trust_repo();
         let (msg, is_err) = feed.take_toast().expect("trust toast");
         assert!(!is_err);
         assert!(msg.contains("H2"), "unexpected toast: {msg}");
 
-        feed.toggle_item_enabled("rule:cursor:.cursor/rules/solid.mdc", false, "fnv64:abc");
+        feed.link_detected(".cursor/rules/solid.mdc");
+        assert!(!feed.take_toast().expect("link toast").1);
+        feed.copy_detected(".cursor/rules/solid.mdc");
+        assert!(!feed.take_toast().expect("copy toast").1);
+        feed.ignore_detected(".github/copilot-instructions.md", true);
+        assert!(!feed.take_toast().expect("ignore toast").1);
+        feed.ignore_detected(".github/copilot-instructions.md", false);
+        assert!(!feed.take_toast().expect("unignore toast").1);
+
+        feed.toggle_item_enabled("rule:cursor:.cursor/rules/solid.mdc", false);
         let (msg, is_err) = feed.take_toast().expect("toggle toast");
         assert!(!is_err);
         assert!(msg.contains("H2"), "unexpected toast: {msg}");
+
+        let calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls[0],
+            (
+                "POST".into(),
+                "/api/facts/trust".into(),
+                Some(json!({ "trusted": true }))
+            )
+        );
+        assert_eq!(
+            calls[1],
+            (
+                "POST".into(),
+                "/api/facts/import".into(),
+                Some(json!({ "paths": [".cursor/rules/solid.mdc"], "mode": "link" }))
+            )
+        );
+        assert_eq!(
+            calls[2],
+            (
+                "POST".into(),
+                "/api/facts/import".into(),
+                Some(json!({ "paths": [".cursor/rules/solid.mdc"], "mode": "copy" }))
+            )
+        );
+        assert_eq!(
+            calls[3],
+            (
+                "POST".into(),
+                "/api/facts/import".into(),
+                Some(json!({ "paths": [".github/copilot-instructions.md"], "mode": "ignore" }))
+            )
+        );
+        assert_eq!(
+            calls[4],
+            (
+                "POST".into(),
+                "/api/facts/import".into(),
+                Some(json!({ "paths": [".github/copilot-instructions.md"], "mode": "unignore" }))
+            )
+        );
+        assert_eq!(
+            calls[5],
+            (
+                "PUT".into(),
+                "/api/facts/items/rule%3Acursor%3A.cursor%2Frules%2Fsolid.mdc".into(),
+                Some(json!({ "enabled": false }))
+            )
+        );
     }
 
     #[test]

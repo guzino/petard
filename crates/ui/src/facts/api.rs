@@ -56,7 +56,7 @@ impl FactsApiError {
 pub trait FactsApi: Send + Sync + 'static {
     fn get(&self, path: &str) -> Result<(u16, String), String>;
     fn post(&self, path: &str, body: &Value) -> Result<(u16, String), String>;
-    fn patch(&self, path: &str, body: &Value) -> Result<(u16, String), String>;
+    fn put(&self, path: &str, body: &Value) -> Result<(u16, String), String>;
 }
 
 /// Production transport talking to the configured control surface (`endpoints::surface`).
@@ -73,8 +73,8 @@ impl FactsApi for UreqFactsApi {
         finish(req.send_json(body.clone()))
     }
 
-    fn patch(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
-        let req = ureq::request("PATCH", &crate::endpoints::surface(path)).timeout(REQUEST_TIMEOUT);
+    fn put(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
+        let req = ureq::put(&crate::endpoints::surface(path)).timeout(REQUEST_TIMEOUT);
         finish(req.send_json(body.clone()))
     }
 }
@@ -174,15 +174,17 @@ pub fn fetch_item(api: &dyn FactsApi, id: &str) -> Result<FactItemReply, FactsAp
     serde_json::from_str(&body).map_err(|e| FactsApiError::Parse(e.to_string()))
 }
 
-/// `POST /api/facts/import` (trust repo, link detected file, or ignore detected file).
+/// `POST /api/facts/import` with Section 6 payload `{ "paths": [string], "mode": "link"|"copy"|"ignore"|"unignore" }`.
 /// Returns `Ok(Some(idx))` if the server returned an updated index, `Ok(None)` if it returned a
 /// minimal ack, or `Err(FactsApiError::Unsupported(_))` before H2 write routes merge.
 pub fn post_import(
     api: &dyn FactsApi,
-    payload: &Value,
+    paths: &[String],
+    mode: &str,
 ) -> Result<Option<FactsIndexDto>, FactsApiError> {
+    let payload = serde_json::json!({ "paths": paths, "mode": mode });
     let (status, body) = api
-        .post("/api/facts/import", payload)
+        .post("/api/facts/import", &payload)
         .map_err(FactsApiError::Offline)?;
     if !(200..300).contains(&status) {
         return Err(classify_error(status, &body));
@@ -195,15 +197,37 @@ pub fn post_import(
     Ok(None)
 }
 
-/// `PATCH /api/facts/items/{percent_encoded_id}` (enable/disable toggle per Section 6).
+/// `POST /api/facts/trust` for repository trust boundary (D2; handled cleanly on 404/405 before H2).
+pub fn post_trust_repo(
+    api: &dyn FactsApi,
+    trusted: bool,
+) -> Result<Option<FactsIndexDto>, FactsApiError> {
+    let payload = serde_json::json!({ "trusted": trusted });
+    let (status, body) = api
+        .post("/api/facts/trust", &payload)
+        .map_err(FactsApiError::Offline)?;
+    if !(200..300).contains(&status) {
+        return Err(classify_error(status, &body));
+    }
+    if let Ok(idx) = serde_json::from_str::<FactsIndexDto>(&body) {
+        if !idx.project_id.is_empty() || !idx.items.is_empty() || idx.scan_epoch > 0 {
+            return Ok(Some(idx));
+        }
+    }
+    Ok(None)
+}
+
+/// Override-only `PUT /api/facts/items/{percent_encoded_id}` per Section 6 (`{ "enabled": bool }`,
+/// no `expected_etag` required for override-only updates).
 /// Returns `Err(FactsApiError::Unsupported(_))` cleanly if H2 write routes are not mounted yet.
-pub fn patch_item(
+pub fn put_item_override(
     api: &dyn FactsApi,
     id: &str,
-    payload: &Value,
+    enabled: bool,
 ) -> Result<Option<FactItemDto>, FactsApiError> {
     let path = format!("/api/facts/items/{}", percent_encode_segment(id));
-    let (status, body) = api.patch(&path, payload).map_err(FactsApiError::Offline)?;
+    let payload = serde_json::json!({ "enabled": enabled });
+    let (status, body) = api.put(&path, &payload).map_err(FactsApiError::Offline)?;
     if !(200..300).contains(&status) {
         return Err(classify_error(status, &body));
     }

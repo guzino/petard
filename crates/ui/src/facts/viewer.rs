@@ -220,7 +220,6 @@ fn draw_item_detail(
             actions.push(FactsAction::ToggleItemEnabled {
                 id: item.id.clone(),
                 enabled: !item.enabled,
-                etag: item.etag.clone(),
             });
         }
 

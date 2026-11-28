@@ -9,7 +9,6 @@
 use super::api::{self, FactsApi, FactsApiError, UreqFactsApi};
 use super::model::{FactItemDto, FactsIndexDto, FactsIndexReply, FactsWsEvent};
 use eframe::egui;
-use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -405,36 +404,72 @@ impl FactsLiveFeed {
         );
     }
 
-    /// Wires untrusted-repo Trust CTA to `POST /api/facts/import` (handles 404/405 cleanly before H2).
+    /// Wires untrusted-repo Trust CTA to `POST /api/facts/trust` (handles 404/405 cleanly before H2).
     pub fn trust_repo(&self) {
-        self.run_import_mutation(
+        let api = Arc::clone(&self.api);
+        let shared = Arc::clone(&self.shared);
+        let repaint = self.repaint.clone();
+        self.spawn(
             "trust",
-            json!({ "action": "trust_repo", "trusted": true }),
-            "Repository rules trusted",
-            "Trust repo requires host write API (H2)",
+            Box::new(move || {
+                let res = api::post_trust_repo(api.as_ref(), true);
+                if let Ok(mut s) = shared.lock() {
+                    match res {
+                        Ok(Some(idx)) => {
+                            s.apply_index(idx);
+                            s.pending_toast = Some(("Repository rules trusted".into(), false));
+                        }
+                        Ok(None) => {
+                            s.pending_refresh = true;
+                            s.pending_toast = Some(("Repository rules trusted".into(), false));
+                        }
+                        Err(FactsApiError::Unsupported(_)) => {
+                            s.pending_toast =
+                                Some(("Trust repo requires host write API (H2)".into(), false));
+                        }
+                        Err(e) => {
+                            s.pending_toast = Some((e.message(), true));
+                        }
+                    }
+                }
+                Self::wake(&repaint);
+            }),
         );
     }
 
-    /// Wires Detected file Link CTA to `POST /api/facts/import` (handles 404/405 cleanly before H2).
+    /// Wires Detected file Link CTA to `POST /api/facts/import` (`{ paths, mode: "link" }`).
     pub fn link_detected(&self, rel_path: &str) {
         self.run_import_mutation(
             "link",
-            json!({ "rel_path": rel_path, "mode": "link" }),
+            vec![rel_path.to_string()],
+            "link",
             &format!("Linked {rel_path}"),
             "Link detected file requires host write API (H2)",
         );
     }
 
-    /// Wires Detected file Ignore CTA to `POST /api/facts/import` (handles 404/405 cleanly before H2).
+    /// Wires Detected file Copy CTA to `POST /api/facts/import` (`{ paths, mode: "copy" }`).
+    pub fn copy_detected(&self, rel_path: &str) {
+        self.run_import_mutation(
+            "copy",
+            vec![rel_path.to_string()],
+            "copy",
+            &format!("Imported copy of {rel_path}"),
+            "Copy detected file requires host write API (H2)",
+        );
+    }
+
+    /// Wires Detected file Ignore/Restore CTA to `POST /api/facts/import` (`mode: "ignore"|"unignore"`).
     pub fn ignore_detected(&self, rel_path: &str, ignored: bool) {
-        let ok_msg = if ignored {
-            format!("Ignored {rel_path}")
+        let (mode, ok_msg) = if ignored {
+            ("ignore", format!("Ignored {rel_path}"))
         } else {
-            format!("Restored {rel_path}")
+            ("unignore", format!("Restored {rel_path}"))
         };
         self.run_import_mutation(
-            "ignore",
-            json!({ "rel_path": rel_path, "action": "ignore", "ignored": ignored }),
+            mode,
+            vec![rel_path.to_string()],
+            mode,
             &ok_msg,
             "Ignore detected file requires host write API (H2)",
         );
@@ -443,7 +478,8 @@ impl FactsLiveFeed {
     fn run_import_mutation(
         &self,
         job_name: &str,
-        payload: serde_json::Value,
+        paths: Vec<String>,
+        mode: &'static str,
         ok_msg: &str,
         unsupported_msg: &str,
     ) {
@@ -455,7 +491,7 @@ impl FactsLiveFeed {
         self.spawn(
             job_name,
             Box::new(move || {
-                let res = api::post_import(api.as_ref(), &payload);
+                let res = api::post_import(api.as_ref(), &paths, mode);
                 if let Ok(mut s) = shared.lock() {
                     match res {
                         Ok(Some(idx)) => {
@@ -479,17 +515,17 @@ impl FactsLiveFeed {
         );
     }
 
-    /// Wires Enable/Disable toggle to `PATCH /api/facts/items/{id}` (handles 404/405 cleanly before H2).
-    pub fn toggle_item_enabled(&self, id: &str, enabled: bool, etag: &str) {
+    /// Wires override-only Enable/Disable toggle to `PUT /api/facts/items/{id}` (`{ "enabled": bool }`,
+    /// no `expected_etag` per Section 6; handles 404/405 cleanly before H2).
+    pub fn toggle_item_enabled(&self, id: &str, enabled: bool) {
         let item_id = id.to_string();
-        let payload = json!({ "enabled": enabled, "etag": etag });
         let api = Arc::clone(&self.api);
         let shared = Arc::clone(&self.shared);
         let repaint = self.repaint.clone();
         self.spawn(
             "toggle",
             Box::new(move || {
-                let res = api::patch_item(api.as_ref(), &item_id, &payload);
+                let res = api::put_item_override(api.as_ref(), &item_id, enabled);
                 if let Ok(mut s) = shared.lock() {
                     match res {
                         Ok(Some(updated)) => {
