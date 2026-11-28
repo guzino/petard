@@ -1985,6 +1985,53 @@ impl PetardApp {
                     }),
             )
             .show(ctx, |ui| {
+                if ws.nav == NavId::Memory {
+                    // Memory renders its own borderless multi-island layout directly over the
+                    // transparent CentralPanel so the unified silk backdrop flows through its
+                    // internal 6 pt / 8 pt gutters.
+                    let review_snap = self
+                        .review_feed
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let run_snap = self.run_store.lock().map(|g| g.clone()).unwrap_or_default();
+                    let mut mem_model = memory::feed::MemoryModel::from_sources(
+                        ir_feed,
+                        bus,
+                        &review_snap,
+                        &run_snap,
+                        snap,
+                    );
+                    ws.memory_live.drain_ws_inbox();
+                    let agent_pid = mem_model.active_pid.clone();
+                    let chosen = ws.memory_view.chosen_target.clone();
+                    let probe = memory::feed::LiveView::capture(
+                        &ws.memory_live,
+                        chosen.as_deref(),
+                        agent_pid.as_deref(),
+                    );
+                    ws.memory_live.tick(probe.target_id());
+                    mem_model.apply_live(memory::feed::LiveView::capture(
+                        &ws.memory_live,
+                        chosen.as_deref(),
+                        agent_pid.as_deref(),
+                    ));
+                    let code_font = self.settings.get().display.code_font_size;
+                    let (acts, _) = memory::draw_memory_panel_live(
+                        ui,
+                        t,
+                        &mem_model,
+                        &mut ws.memory_view,
+                        code_font,
+                        Some(&ws.memory_live),
+                    );
+                    memory_actions = acts;
+                    if ws.memory_live.take_review_refresh() {
+                        self.review_dirty
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return;
+                }
                 let inner_margin = egui::Margin::same(12);
                 let avail = ui.available_size();
                 let inner_w = (avail.x - inner_margin.sum().x).max(1.0);
@@ -2078,50 +2125,7 @@ impl PetardApp {
                                 &mut ws.ir_view,
                             );
                         }
-                        NavId::Memory => {
-                            let review_snap = self
-                                .review_feed
-                                .lock()
-                                .map(|g| g.clone())
-                                .unwrap_or_default();
-                            let run_snap =
-                                self.run_store.lock().map(|g| g.clone()).unwrap_or_default();
-                            let mut mem_model = memory::feed::MemoryModel::from_sources(
-                                ir_feed,
-                                bus,
-                                &review_snap,
-                                &run_snap,
-                                snap,
-                            );
-                            ws.memory_live.drain_ws_inbox();
-                            let agent_pid = mem_model.active_pid.clone();
-                            let chosen = ws.memory_view.chosen_target.clone();
-                            let probe = memory::feed::LiveView::capture(
-                                &ws.memory_live,
-                                chosen.as_deref(),
-                                agent_pid.as_deref(),
-                            );
-                            ws.memory_live.tick(probe.target_id());
-                            mem_model.apply_live(memory::feed::LiveView::capture(
-                                &ws.memory_live,
-                                chosen.as_deref(),
-                                agent_pid.as_deref(),
-                            ));
-                            let code_font = self.settings.get().display.code_font_size;
-                            let (acts, _) = memory::draw_memory_panel_live(
-                                ui,
-                                t,
-                                &mem_model,
-                                &mut ws.memory_view,
-                                code_font,
-                                Some(&ws.memory_live),
-                            );
-                            memory_actions = acts;
-                            if ws.memory_live.take_review_refresh() {
-                                self.review_dirty
-                                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
+                        NavId::Memory => {}
                         NavId::Console => draw_console(ui, t, bus, &mut ws.console_flash),
                         other => draw_nav_stub(ui, t, other),
                     }

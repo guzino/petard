@@ -22,8 +22,8 @@ pub const MEDIUM_RAIL_WIDTH: f32 = 196.0;
 pub const MEDIUM_BOTTOM_DRAWER_HEIGHT: f32 = 132.0;
 pub const COMPACT_BOTTOM_DRAWER_HEIGHT: f32 = 112.0;
 pub const MIN_CANVAS_WIDTH: f32 = 220.0;
-/// Canvas padding (10 px each side) that the hex viewer's scrollbar sits inside.
-pub const CANVAS_INNER_PAD: f32 = 20.0;
+/// Canvas horizontal padding (10 px island margin each side + 4 px hex left inset).
+pub const CANVAS_INNER_PAD: f32 = 24.0;
 /// Canonical 12-hex-digit user-space address (`0x7a4a7390cb70`).
 pub const ADDR_CHARS: usize = 14;
 /// Full 16-hex-digit address for regions above 48 bits (e.g. `[vsyscall]`).
@@ -174,9 +174,10 @@ pub fn compute_layout_measured(
         }
     };
 
-    let dividers =
-        (if show_left_rail { 1.0 } else { 0.0 }) + (if show_right_drawer { 1.0 } else { 0.0 });
-    let canvas_w = (avail_w - rail_w - right_drawer_w - dividers).max(MIN_CANVAS_WIDTH);
+    let gutter_x = crate::shell::SHELL_GUTTER_X;
+    let gutters = (if show_left_rail { gutter_x } else { 0.0 })
+        + (if show_right_drawer { gutter_x } else { 0.0 });
+    let canvas_w = (avail_w - rail_w - right_drawer_w - gutters).max(MIN_CANVAS_WIDTH);
     let inner_canvas_w = (canvas_w - CANVAS_INNER_PAD).max(160.0);
     let (bytes_per_row, show_ascii) =
         resolve_hex_density_for(inner_canvas_w, char_w, row_pref, addr_chars);
@@ -302,6 +303,7 @@ pub struct MemoryLayoutReport {
     pub tier: Option<MemoryTier>,
     pub bytes_per_row: usize,
     pub show_ascii: bool,
+    pub header_rect: Option<Rect>,
     pub rail_rect: Option<Rect>,
     pub canvas_rect: Option<Rect>,
     pub drawer_rect: Option<Rect>,
