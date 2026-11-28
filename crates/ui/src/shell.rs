@@ -11,9 +11,11 @@
 
 use eframe::egui::epaint::{Mesh, Shape, Vertex};
 use eframe::egui::{
-    self, Color32, CornerRadius, Frame, LayerId, Margin, Pos2, Rect, Stroke, Ui, Vec2,
+    self, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, LayerId, Layout, Margin,
+    Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 
+use crate::icons;
 use crate::theme::Tokens;
 
 /// Horizontal transparent gutter between the main workspace island and the Human Review island.
@@ -34,6 +36,16 @@ pub const SHELL_OUTER_Y: f32 = 6.0;
 /// Standard height for a split top sub-header island.
 #[allow(dead_code)]
 pub const SUBHEADER_ISLAND_H: f32 = 38.0;
+
+/// Soft dark tonal fill for reusable themed search fields, subtly lifted above `#09090C` islands
+/// (matches the Chat composer idle dark pill aesthetic).
+pub const SEARCH_INPUT_BG: Color32 = Color32::from_rgb(0x11, 0x15, 0x1E);
+/// Subtle hover lift for the themed search field when idle.
+pub const SEARCH_INPUT_HOVER_BG: Color32 = Color32::from_rgb(0x15, 0x1A, 0x25);
+/// Rounded pill corner radius for themed search fields.
+pub const SEARCH_INPUT_RADIUS: u8 = 8;
+/// Comfortable single-line height for themed search fields.
+pub const SEARCH_INPUT_HEIGHT: f32 = 28.0;
 
 /// Subdivided grid columns for the cached obsidian-silk backdrop mesh.
 pub const BACKDROP_COLS: usize = 32;
@@ -260,6 +272,150 @@ pub fn show_split_islands<R1, R2>(
         (r1, r2)
     })
     .inner
+}
+
+/// Output from [`themed_search_input`] exposing layout rects and clear state.
+#[derive(Debug)]
+pub struct SearchInputResponse {
+    #[allow(dead_code)]
+    pub rect: Rect,
+    pub text_response: Response,
+    #[allow(dead_code)]
+    pub clear_rect: Option<Rect>,
+    #[allow(dead_code)]
+    pub cleared: bool,
+}
+
+/// Reusable islands-themed single-line search field shared by Opening, Memory, and Facts.
+///
+/// Renders a soft `#11151E` rounded pill with zero border at rest, a subtle hover lift, a crisp
+/// purple accent ring ONLY when focused, a leading geometric magnifying-glass icon, vertically
+/// centered frameless text input, and a trailing icon-only clear (`x`) button when non-empty.
+pub fn themed_search_input(
+    ui: &mut Ui,
+    t: &Tokens,
+    id_salt: impl std::hash::Hash,
+    query: &mut String,
+    placeholder: &str,
+    width: f32,
+) -> SearchInputResponse {
+    let w = width.max(88.0);
+    let (rect, outer_resp) =
+        ui.allocate_exact_size(Vec2::new(w, SEARCH_INPUT_HEIGHT), Sense::click());
+    let bg_idx = ui.painter().add(Shape::Noop);
+
+    let icon_center = Pos2::new(rect.left() + 14.0, rect.center().y);
+    let has_text = !query.is_empty();
+    let right_pad = if has_text { 26.0 } else { 10.0 };
+    let left_pad = 26.0;
+    let edit_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + left_pad, rect.top() + 2.0),
+        Pos2::new(
+            (rect.right() - right_pad).max(rect.left() + left_pad + 16.0),
+            rect.bottom() - 2.0,
+        ),
+    );
+
+    let edit_id = ui.make_persistent_id(id_salt);
+    let mut edit_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(edit_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    edit_ui.set_clip_rect(edit_rect);
+    let text_response = edit_ui.add_sized(
+        edit_rect.size(),
+        egui::TextEdit::singleline(query)
+            .id(edit_id)
+            .frame(false)
+            .font(FontId::proportional(12.5))
+            .text_color(t.ink)
+            .hint_text(
+                RichText::new(placeholder)
+                    .size(12.5)
+                    .color(t.muted.gamma_multiply(0.85)),
+            ),
+    );
+
+    let mut cleared = false;
+    let mut clear_rect = None;
+    if has_text {
+        let cr = Rect::from_center_size(
+            Pos2::new(rect.right() - 13.0, rect.center().y),
+            Vec2::splat(18.0),
+        );
+        clear_rect = Some(cr);
+        let clear_resp = ui
+            .interact(cr, edit_id.with("clear"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Clear search");
+        if clear_resp.hovered() {
+            ui.painter()
+                .rect_filled(cr, CornerRadius::same(5), t.bg_elevated);
+        }
+        icons::paint_clear_x_icon(
+            ui.painter(),
+            cr.center(),
+            3.2,
+            if clear_resp.hovered() { t.ink } else { t.muted },
+        );
+        if clear_resp.clicked() {
+            query.clear();
+            cleared = true;
+            ui.memory_mut(|m| m.request_focus(edit_id));
+        }
+    }
+
+    // Clicking the empty pill padding outside the clear button focuses the input.
+    if outer_resp.clicked() && !cleared {
+        ui.memory_mut(|m| m.request_focus(edit_id));
+    }
+
+    // Escape clears a non-empty query or blurs cleanly.
+    if (text_response.has_focus() || text_response.lost_focus())
+        && ui.input(|i| i.key_pressed(Key::Escape))
+    {
+        if !query.is_empty() {
+            query.clear();
+            cleared = true;
+        }
+        ui.memory_mut(|m| m.surrender_focus(edit_id));
+    }
+
+    let has_focus = ui.memory(|m| m.has_focus(edit_id));
+    let hovered = outer_resp.hovered() || text_response.hovered() || ui.rect_contains_pointer(rect);
+    let fill = if has_focus {
+        SEARCH_INPUT_BG
+    } else if hovered {
+        SEARCH_INPUT_HOVER_BG
+    } else {
+        SEARCH_INPUT_BG
+    };
+    let radius = CornerRadius::same(SEARCH_INPUT_RADIUS);
+    ui.painter()
+        .set(bg_idx, Shape::rect_filled(rect, radius, fill));
+    if has_focus {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
+            StrokeKind::Inside,
+        );
+    }
+
+    let icon_color = if has_focus {
+        t.ink.gamma_multiply(0.88)
+    } else {
+        t.muted
+    };
+    icons::paint_search_icon(ui.painter(), icon_center, 4.0, icon_color);
+
+    SearchInputResponse {
+        rect,
+        text_response,
+        clear_rect,
+        cleared,
+    }
 }
 
 #[cfg(test)]
@@ -501,5 +657,142 @@ mod tests {
                 "unexpected center island rect in {mode:?}: {center_island_rect:?}"
             );
         }
+    }
+
+    #[test]
+    fn themed_search_input_paints_borderless_tonal_pill_icon_focus_ring_and_clear_button() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 120.0));
+        let input = RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        // 1. Idle + empty: rounded tonal fill, zero border stroke, leading magnifying-glass icon,
+        //    and no clear button.
+        let mut query = String::new();
+        let mut pill_rect = Rect::NOTHING;
+        let mut edit_id = egui::Id::NULL;
+        let mut clear_rect = None;
+        let out_idle = ctx.run(input.clone(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(t.bg_island))
+                .show(ctx, |ui| {
+                    let resp = themed_search_input(
+                        ui,
+                        &t,
+                        "test_themed_search",
+                        &mut query,
+                        "Search",
+                        220.0,
+                    );
+                    pill_rect = resp.rect;
+                    edit_id = resp.text_response.id;
+                    clear_rect = resp.clear_rect;
+                });
+        });
+        assert!(
+            clear_rect.is_none(),
+            "empty query must not render clear button"
+        );
+        assert!(
+            (pill_rect.width() - 220.0).abs() < 0.5
+                && (pill_rect.height() - SEARCH_INPUT_HEIGHT).abs() < 0.5,
+            "unexpected pill rect: {pill_rect:?}"
+        );
+        let radius = CornerRadius::same(SEARCH_INPUT_RADIUS);
+        let has_fill = out_idle.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Rect(r)
+                    if r.fill == SEARCH_INPUT_BG
+                        && r.corner_radius == radius
+                        && r.stroke == Stroke::NONE
+                        && (r.rect.min - pill_rect.min).length() < 0.5
+                        && (r.rect.max - pill_rect.max).length() < 0.5
+            )
+        });
+        assert!(has_fill, "expected borderless tonal search fill at rest");
+        let has_idle_stroke = out_idle.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Rect(r)
+                    if r.corner_radius == radius
+                        && r.stroke.width > 0.0
+                        && (r.rect.min - pill_rect.min).length() < 0.5
+            )
+        });
+        assert!(
+            !has_idle_stroke,
+            "idle search field must not paint a border"
+        );
+        let has_lens = out_idle.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Circle(c) if pill_rect.contains(c.center) && c.stroke.width > 0.0
+            )
+        });
+        assert!(
+            has_lens,
+            "expected leading magnifying-glass lens inside pill"
+        );
+
+        // 2. Focused + non-empty: crisp purple focus ring and trailing clear (`x`) button.
+        query = "petard".into();
+        ctx.memory_mut(|m| m.request_focus(edit_id));
+        let mut focused_clear = None;
+        let out_focused = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(t.bg_island))
+                .show(ctx, |ui| {
+                    let resp = themed_search_input(
+                        ui,
+                        &t,
+                        "test_themed_search",
+                        &mut query,
+                        "Search",
+                        220.0,
+                    );
+                    focused_clear = resp.clear_rect;
+                });
+        });
+        let cr = focused_clear.expect("non-empty query must render clear button");
+        assert!(
+            pill_rect.contains_rect(cr),
+            "clear button {cr:?} must sit inside pill {pill_rect:?}"
+        );
+        let expected_focus_color = t.purple.gamma_multiply(0.85);
+        let has_focus_ring = out_focused.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Rect(r)
+                    if r.corner_radius == radius
+                        && r.stroke.width > 0.5
+                        && r.stroke.color == expected_focus_color
+                        && (r.rect.min - pill_rect.min).length() < 0.5
+            )
+        });
+        assert!(
+            has_focus_ring,
+            "focused search field must paint purple focus ring"
+        );
+        let clear_lines = out_focused
+            .shapes
+            .iter()
+            .filter(|cs| {
+                matches!(
+                    &cs.shape,
+                    Shape::LineSegment { points, stroke }
+                        if stroke.width > 0.0
+                            && cr.contains(points[0])
+                            && cr.contains(points[1])
+                )
+            })
+            .count();
+        assert!(
+            clear_lines >= 2,
+            "expected geometric clear (x) strokes inside {cr:?}, got {clear_lines}"
+        );
     }
 }
