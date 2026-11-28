@@ -58,6 +58,8 @@ pub struct EventBus {
     /// Latest host project state (`rev`, `session_id`, `reason`, `project`). Kept out of
     /// the recent ring so project lifecycle events never evict op events.
     project_state: std::sync::Arc<Mutex<Option<Value>>>,
+    /// Latest host async project job progress (`job_id`, `state`, `phase`, `progress_pct`, ...).
+    project_job: std::sync::Arc<Mutex<Option<Value>>>,
     next_id: std::sync::Arc<AtomicU64>,
 }
 
@@ -76,6 +78,7 @@ impl EventBus {
             agent_state: std::sync::Arc::new(Mutex::new(None)),
             chat_state: std::sync::Arc::new(Mutex::new(None)),
             project_state: std::sync::Arc::new(Mutex::new(None)),
+            project_job: std::sync::Arc::new(Mutex::new(None)),
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
         }
     }
@@ -138,11 +141,17 @@ impl EventBus {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let project_job = self
+            .project_job
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         json!({
             "type": "snapshot",
             "agent_state": agent_state,
             "chat_state": chat_state,
             "project_state": project_state,
+            "project_job": project_job,
             "events": recent.iter().cloned().collect::<Vec<_>>(),
             "target": {
                 "pid": target.pid,
@@ -367,6 +376,23 @@ impl EventBus {
             obj.insert("ts_ms".into(), json!(now_ms()));
         } else {
             payload = json!({ "type": "project_state", "ts_ms": now_ms() });
+        }
+        let _ = self.tx.send(payload.to_string());
+        true
+    }
+
+    /// Broadcasts a host `project_job` async clone progress update on `/ws` without pushing
+    /// into the 256-entry `recent` op ring.
+    pub fn emit_project_job(&self, job: Value) -> bool {
+        if let Ok(mut slot) = self.project_job.lock() {
+            *slot = Some(job.clone());
+        }
+        let mut payload = job;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("type".into(), json!("project_job"));
+            obj.insert("ts_ms".into(), json!(now_ms()));
+        } else {
+            payload = json!({ "type": "project_job", "ts_ms": now_ms() });
         }
         let _ = self.tx.send(payload.to_string());
         true

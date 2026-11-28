@@ -72,6 +72,7 @@ impl HostRoutes {
                     | "/events/agent_state"
                     | "/events/chat_state"
                     | "/events/project_state"
+                    | "/events/project_job"
             )
     }
 
@@ -112,6 +113,7 @@ impl HostRoutes {
             "/events/agent_state" => agent_state(&body, bus),
             "/events/chat_state" => chat_state(&body, bus),
             "/events/project_state" => project_state(&body, bus),
+            "/events/project_job" => project_job(&body, bus),
             _ => HostReply::json(404, json!({ "error": "not_found" })),
         }
     }
@@ -245,6 +247,52 @@ fn project_state(body: &Value, bus: &EventBus) -> HostReply {
         "project": project,
     });
     bus.emit_project_state(normalized);
+    HostReply {
+        status: 204,
+        body: None,
+    }
+}
+
+fn project_job(body: &Value, bus: &EventBus) -> HostReply {
+    let Some(job_id) = body
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HostReply::bad("job_id string required");
+    };
+    let Some(state) = body
+        .get("state")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            matches!(
+                *s,
+                "queued" | "running" | "succeeded" | "failed" | "cancelled"
+            )
+        })
+    else {
+        return HostReply::bad("state must be queued, running, succeeded, failed, or cancelled");
+    };
+    let normalized = json!({
+        "job_id": job_id,
+        "kind": body.get("kind").and_then(Value::as_str).unwrap_or("clone"),
+        "name": body.get("name").and_then(Value::as_str).unwrap_or(""),
+        "source": body.get("source").and_then(Value::as_str).unwrap_or(""),
+        "branch": body.get("branch").cloned().unwrap_or(Value::Null),
+        "depth": body.get("depth").and_then(Value::as_u64).unwrap_or(1),
+        "toolchain": body.get("toolchain").and_then(Value::as_str).unwrap_or("auto"),
+        "state": state,
+        "phase": body.get("phase").and_then(Value::as_str).unwrap_or(state),
+        "progress_pct": body.get("progress_pct").cloned().unwrap_or(Value::Null),
+        "message": body.get("message").and_then(Value::as_str).unwrap_or(""),
+        "error": body.get("error").cloned().unwrap_or(Value::Null),
+        "project": body.get("project").cloned().unwrap_or(Value::Null),
+        "created_at_ms": body.get("created_at_ms").and_then(Value::as_u64).unwrap_or(0),
+        "updated_at_ms": body.get("updated_at_ms").and_then(Value::as_u64).unwrap_or(0),
+    });
+    bus.emit_project_job(normalized);
     HostReply {
         status: 204,
         body: None,
@@ -602,6 +650,49 @@ mod tests {
         assert_eq!(evt["type"], "projection_updated");
         assert_eq!(evt["status"], "idle");
         assert!(evt["project_id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn project_job_broadcasts_and_never_evicts_recent_ops() {
+        let r = routes(Some("tok"));
+        let state = app();
+        let bus = state.lock().await.events.clone();
+        let mut rx = bus.subscribe();
+
+        assert!(HostRoutes::is_host_route("POST", "/events/project_job"));
+        let bad = r
+            .handle(
+                "/events/project_job",
+                Some("tok"),
+                br#"{"job_id":"job-1","state":"bogus"}"#,
+                &bus,
+                &state,
+            )
+            .await;
+        assert_eq!(bad.status, 400);
+
+        let reply = r
+            .handle(
+                "/events/project_job",
+                Some("tok"),
+                br#"{"job_id":"job-1","kind":"clone","name":"demo","source":"https://github.com/org/repo.git","state":"running","phase":"receiving","progress_pct":60,"message":"Receiving objects: 50%"}"#,
+                &bus,
+                &state,
+            )
+            .await;
+        assert_eq!(reply.status, 204);
+
+        let raw = rx.try_recv().expect("project_job broadcast");
+        let evt: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(evt["type"], "project_job");
+        assert_eq!(evt["job_id"], "job-1");
+        assert_eq!(evt["state"], "running");
+        assert_eq!(evt["phase"], "receiving");
+        assert_eq!(evt["progress_pct"], 60);
+
+        let snap = bus.recent_snapshot();
+        assert_eq!(snap["project_job"]["job_id"], "job-1");
+        assert_eq!(snap["events"].as_array().unwrap().len(), 0);
     }
 
     #[test]

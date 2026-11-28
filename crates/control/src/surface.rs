@@ -1348,6 +1348,7 @@ async fn write_http(
 ) -> Result<()> {
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
         204 => "No Content",
         304 => "Not Modified",
         400 => "Bad Request",
