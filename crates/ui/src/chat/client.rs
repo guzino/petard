@@ -177,6 +177,11 @@ impl Default for ChatMessage {
     }
 }
 
+/// The host seeds each opened project with `Project <name> (<id>) ready at <path>. ...`.
+pub fn is_ready_banner(msg: &ChatMessage) -> bool {
+    msg.role == "system" && msg.text.starts_with("Project ") && msg.text.contains(" ready at ")
+}
+
 impl ChatMessage {
     pub fn local(role: &str, text: &str) -> Self {
         Self {
@@ -286,6 +291,15 @@ impl ChatState {
         self.messages
             .iter()
             .any(|m| m.role != "system" && m.status.as_deref() != Some("system"))
+    }
+
+    /// Text of the host's latest "Project ... ready at ..." line, shown above the composer.
+    pub fn ready_banner(&self) -> Option<&str> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| is_ready_banner(m))
+            .map(|m| m.text.as_str())
     }
 
     pub fn turn_busy(&self) -> bool {

@@ -32,6 +32,8 @@ pub const PAGE_PAD: f32 = 12.0;
 pub const DOCK_GAP: f32 = 8.0;
 /// One-line notice under the composer (declined queue/steer, export copied).
 pub const NOTICE_H: f32 = 18.0;
+/// One-line host "Project ... ready at ..." banner directly above the composer.
+pub const BANNER_H: f32 = 22.0;
 
 /// Within this many points of the end, the stream counts as pinned to the bottom.
 pub const STICKY_SLACK: f32 = 48.0;
@@ -106,7 +108,8 @@ pub struct ChatRegions {
     pub header: Rect,
     /// Alert strip plus the message stream or welcome view.
     pub stream: Rect,
-    /// `DOCK_GAP`, then gate band, queued follow-ups, context chips, composer and notice.
+    /// `DOCK_GAP`, then gate band, queued follow-ups, context chips, ready banner, composer
+    /// and notice.
     pub dock: Rect,
 }
 
