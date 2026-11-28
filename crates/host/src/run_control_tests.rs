@@ -2240,6 +2240,7 @@ async fn c0_chat_steer_delivers_user_steer_and_records_thinking_steps_usage_and_
                 prompt_tokens: 100,
                 completion_tokens: 20,
                 total_tokens: 120,
+                reasoning_tokens: None,
             }),
             tool_calls: vec![provider::ScriptToolCall {
                 id: Some("call-steer-wm".into()),
@@ -2255,6 +2256,7 @@ async fn c0_chat_steer_delivers_user_steer_and_records_thinking_steps_usage_and_
                 prompt_tokens: 150,
                 completion_tokens: 30,
                 total_tokens: 180,
+                reasoning_tokens: None,
             }),
             ..Default::default()
         },
@@ -2360,6 +2362,7 @@ async fn c0_chat_steer_delivers_user_steer_and_records_thinking_steps_usage_and_
             prompt_tokens: 250,
             completion_tokens: 50,
             total_tokens: 300,
+            reasoning_tokens: None,
         })
     );
 }
@@ -2824,4 +2827,217 @@ async fn cc5_cc9_mutation_gate_reject_records_rejected_resolution_and_stops_tool
     let steps_json = asst["tool_steps"].as_array().expect("tool_steps");
     assert_eq!(steps_json.len(), 1, "{asst}");
     assert_eq!(steps_json[0]["status"], "stopped");
+}
+
+fn empty_reply(reasoning_tokens: u32) -> Value {
+    json!({
+        "choices": [{
+            "message": { "role": "assistant", "content": "" },
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": 9986,
+            "completion_tokens": 0,
+            "total_tokens": 9986 + reasoning_tokens,
+            "completion_tokens_details": { "reasoning_tokens": reasoning_tokens }
+        }
+    })
+}
+
+/// Wraps `reply` and keeps every request body the fake model received, in order.
+fn capture(reply: Reply) -> (Reply, Arc<StdMutex<Vec<Value>>>) {
+    let bodies = Arc::new(StdMutex::new(Vec::new()));
+    let seen = Arc::clone(&bodies);
+    let wrapped: Reply = Arc::new(move |idx, raw: &str| {
+        let body = raw.split_once("\r\n\r\n").map_or(raw, |(_, b)| b);
+        seen.lock()
+            .unwrap()
+            .push(serde_json::from_str(body).unwrap_or(Value::Null));
+        reply(idx, raw)
+    });
+    (wrapped, bodies)
+}
+
+fn message_texts(body: &Value) -> Vec<(String, String)> {
+    body["messages"]
+        .as_array()
+        .map(|msgs| {
+            msgs.iter()
+                .map(|m| {
+                    (
+                        m["role"].as_str().unwrap_or("").to_string(),
+                        m["content"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn last_assistant(r: &Rig) -> (String, Option<String>) {
+    let st = r.state.lock().await;
+    let m = st
+        .chat
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .expect("assistant message");
+    (m.text.clone(), m.status.clone())
+}
+
+// #139: one empty reply is retried with the same messages and the retry's answer wins.
+#[tokio::test]
+async fn empty_model_reply_is_retried_once_and_the_retry_recovers() {
+    let (reply, bodies) = capture(script(vec![empty_reply(27), text_reply("Here you go.")]));
+    let r = rig(reply, false, false).await;
+    r.start("read the registers").await;
+    r.finished().await;
+    assert_eq!(
+        last_assistant(&r).await,
+        ("Here you go.".into(), Some("final".into()))
+    );
+    let bodies = bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "one retry, no summary call");
+    assert_eq!(
+        message_texts(&bodies[0]),
+        message_texts(&bodies[1]),
+        "the retry resends the same conversation without a nudge"
+    );
+}
+
+// #139: a second empty reply gets the nudge; a tool call after it resumes the normal loop.
+#[tokio::test]
+async fn second_empty_reply_is_nudged_and_tools_after_the_nudge_resume_the_turn() {
+    let (reply, bodies) = capture(script(vec![
+        empty_reply(9),
+        empty_reply(17),
+        tools(&["get_regs"]),
+        text_reply("Registers read."),
+    ]));
+    let r = rig(reply, false, false).await;
+    r.start("read the registers").await;
+    r.finished().await;
+    let (text, status) = last_assistant(&r).await;
+    assert_eq!(status.as_deref(), Some("final"), "{text}");
+    assert!(!text.contains("empty reply"), "{text}");
+    assert_eq!(r.executed(), vec!["get_regs".to_string()]);
+    let bodies = bodies.lock().unwrap().clone();
+    let third = message_texts(&bodies[2]);
+    assert_eq!(
+        third.last(),
+        Some(&("user".to_string(), provider::EMPTY_REPLY_NUDGE.to_string()))
+    );
+    assert_eq!(
+        third
+            .iter()
+            .filter(|(_, c)| c == provider::EMPTY_REPLY_NUDGE)
+            .count(),
+        1
+    );
+}
+
+// #139: three empty replies end the turn as an error naming finish_reason and reasoning tokens.
+#[tokio::test]
+async fn third_empty_reply_fails_the_turn_instead_of_completed_zero_tool_calls() {
+    let (reply, bodies) = capture(Arc::new(|_, _| empty_reply(27)));
+    let r = rig(reply, false, false).await;
+    r.start("read the registers").await;
+    r.finished().await;
+    let (text, status) = last_assistant(&r).await;
+    assert_eq!(status.as_deref(), Some("error"), "{text}");
+    assert!(
+        text.contains("Model returned an empty reply (finish_reason=stop, reasoning_tokens=27)"),
+        "{text}"
+    );
+    assert!(!text.contains("Completed 0 tool call(s)."), "{text}");
+    assert_eq!(bodies.lock().unwrap().len(), 3, "retry, nudge, then stop");
+    let st = r.state.lock().await;
+    assert!(matches!(st.status, HostStatus::Error));
+    assert!(st
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.contains("empty reply")));
+    let usage = st
+        .chat
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .and_then(|m| m.usage.clone())
+        .expect("usage recorded");
+    assert_eq!(usage.reasoning_tokens, Some(81));
+    assert_eq!(usage.completion_tokens, 0);
+}
+
+// #140: the tool-less summary call sends neither `tools` nor `tool_choice`.
+#[tokio::test]
+async fn summary_call_omits_tools_and_tool_choice() {
+    let (reply, bodies) = capture(Arc::new(|idx, raw: &str| {
+        if idx == 0 {
+            tools(&["get_regs"])
+        } else if raw.contains("\"tools\"") {
+            empty_reply(0)
+        } else {
+            text_reply("Summary after tools.")
+        }
+    }));
+    let r = rig(reply, false, false).await;
+    r.start("read the registers").await;
+    r.finished().await;
+    assert_eq!(last_assistant(&r).await.0, "Summary after tools.");
+    let bodies = bodies.lock().unwrap().clone();
+    let summary = bodies.last().unwrap();
+    assert!(summary.get("tools").is_none(), "{summary}");
+    assert!(summary.get("tool_choice").is_none(), "{summary}");
+    for b in &bodies[..bodies.len() - 1] {
+        assert_eq!(b["tool_choice"], "auto");
+        assert!(b["tools"].as_array().is_some_and(|t| !t.is_empty()));
+    }
+}
+
+// #141: host-written tool-count fallbacks are not replayed to the model as its own answers.
+#[tokio::test]
+async fn history_replay_skips_host_synthesized_assistant_texts() {
+    let (reply, bodies) = capture(script(vec![text_reply("ok")]));
+    let r = rig(reply, false, false).await;
+    {
+        let mut st = r.state.lock().await;
+        for (role, text, status) in [
+            ("user", "first ask", None),
+            ("assistant", "Completed 0 tool call(s).", Some("final")),
+            ("user", "second ask", None),
+            (
+                "assistant",
+                "Turn complete (3 tool call(s)).",
+                Some("final"),
+            ),
+            ("user", "third ask", None),
+            (
+                "assistant",
+                "Completed 18 tool call(s) and patched db.rs.",
+                Some("final"),
+            ),
+        ] {
+            st.push_chat_msg(role, text.into(), status, None);
+        }
+    }
+    r.start("now").await;
+    r.finished().await;
+    let bodies = bodies.lock().unwrap().clone();
+    let replay = message_texts(&bodies[0]);
+    let assistant: Vec<&str> = replay
+        .iter()
+        .filter(|(role, _)| role == "assistant")
+        .map(|(_, c)| c.as_str())
+        .collect();
+    assert_eq!(
+        assistant,
+        vec!["Completed 18 tool call(s) and patched db.rs."],
+        "{replay:?}"
+    );
+    for ask in ["first ask", "second ask", "third ask", "now"] {
+        assert!(
+            replay.iter().any(|(_, c)| c == ask),
+            "{ask} kept: {replay:?}"
+        );
+    }
 }

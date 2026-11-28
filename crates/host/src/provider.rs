@@ -58,6 +58,11 @@ pub struct TokenUsage {
     pub completion_tokens: u32,
     #[serde(default)]
     pub total_tokens: u32,
+    /// Hidden reasoning tokens (`completion_tokens_details.reasoning_tokens` on the wire).
+    /// Reasoning models such as grok-4 count them in `total_tokens` but not in
+    /// `completion_tokens`; absent when the provider does not report them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u32>,
 }
 
 impl TokenUsage {
@@ -67,6 +72,23 @@ impl TokenUsage {
             .completion_tokens
             .saturating_add(other.completion_tokens);
         self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.reasoning_tokens = match (self.reasoning_tokens, other.reasoning_tokens) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
+        };
+    }
+
+    /// Reads an OpenAI-compatible `usage` object, including the nested
+    /// `completion_tokens_details.reasoning_tokens`.
+    pub fn from_wire(usage: &Value) -> Option<Self> {
+        let mut out = serde_json::from_value::<TokenUsage>(usage.clone()).ok()?;
+        if out.reasoning_tokens.is_none() {
+            out.reasoning_tokens = usage
+                .pointer("/completion_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64)
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        }
+        Some(out)
     }
 }
 
@@ -462,9 +484,7 @@ pub fn parse_completion_response(parsed: &Value) -> Result<CompletionOutcome> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let tool_calls = message.get("tool_calls").cloned().filter(|v| !v.is_null());
-    let usage = parsed
-        .get("usage")
-        .and_then(|u| serde_json::from_value::<TokenUsage>(u.clone()).ok());
+    let usage = parsed.get("usage").and_then(TokenUsage::from_wire);
 
     Ok(CompletionOutcome {
         message: ChatMsg {
@@ -478,6 +498,20 @@ pub fn parse_completion_response(parsed: &Value) -> Result<CompletionOutcome> {
         reasoning,
         usage,
     })
+}
+
+/// Chat completions request body. `tools` and `tool_choice` are left out when there are
+/// no tools: OpenAI-compatible APIs reject `tool_choice` without `tools`.
+pub fn completion_request_body(model: &str, messages: &[ChatMsg], tools: &[Value]) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+    });
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+        body["tool_choice"] = json!("auto");
+    }
+    body
 }
 
 pub async fn chat_completions(
@@ -558,12 +592,7 @@ pub async fn chat_completions(
             )
         })?;
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let body = json!({
-        "model": cfg.model,
-        "messages": messages,
-        "tools": tools,
-        "tool_choice": "auto",
-    });
+    let body = completion_request_body(&cfg.model, messages, tools);
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
@@ -1020,6 +1049,15 @@ pub fn hot_path_after_live_proof(tools: &[String]) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Host nudge after the model answered a fresh turn with no text and no tool calls twice.
+pub const EMPTY_REPLY_NUDGE: &str = "Call the tools requested above; do not reply empty.";
+
+/// Turn error once the model keeps answering with no text and no tool calls.
+pub fn empty_reply_error(finish_reason: &str, reasoning_tokens: Option<u32>) -> String {
+    let reasoning = reasoning_tokens.map_or_else(|| "unknown".to_string(), |n| n.to_string());
+    format!("Model returned an empty reply (finish_reason={finish_reason}, reasoning_tokens={reasoning})")
 }
 
 /// If the turn used live tools without closing the human-review loop, return a
@@ -1965,6 +2003,74 @@ mod tests {
     }
 
     #[test]
+    fn parse_completion_reads_nested_reasoning_tokens_and_keeps_wire_shape() {
+        let grok_empty = serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "role": "assistant", "content": "" }
+            }],
+            "usage": {
+                "prompt_tokens": 9986,
+                "completion_tokens": 0,
+                "total_tokens": 10013,
+                "completion_tokens_details": { "reasoning_tokens": 27 }
+            }
+        });
+        let out = super::parse_completion_response(&grok_empty).unwrap();
+        let usage = out.usage.clone().unwrap();
+        assert_eq!(usage.reasoning_tokens, Some(27));
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (9986, 0));
+        assert_eq!(out.message.content.as_deref(), Some(""));
+        assert_eq!(
+            serde_json::to_value(&usage).unwrap()["reasoning_tokens"],
+            serde_json::json!(27)
+        );
+
+        let plain = super::TokenUsage::from_wire(&serde_json::json!({
+            "prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3
+        }))
+        .unwrap();
+        assert_eq!(plain.reasoning_tokens, None);
+        let wire = serde_json::to_value(&plain).unwrap();
+        assert!(wire.get("reasoning_tokens").is_none(), "{wire}");
+
+        let mut sum = plain.clone();
+        sum.accumulate(&plain);
+        assert_eq!(sum.reasoning_tokens, None);
+        sum.accumulate(&usage);
+        assert_eq!(sum.reasoning_tokens, Some(27));
+        assert_eq!(sum.total_tokens, 3 + 3 + 10013);
+    }
+
+    #[test]
+    fn request_body_omits_tools_and_tool_choice_without_tools() {
+        let msgs = vec![super::ChatMsg::user("hi".to_string())];
+        let bare = super::completion_request_body("grok-4", &msgs, &[]);
+        assert!(bare.get("tools").is_none(), "{bare}");
+        assert!(bare.get("tool_choice").is_none(), "{bare}");
+        assert_eq!(bare["model"], "grok-4");
+        assert_eq!(bare["messages"].as_array().map(Vec::len), Some(1));
+
+        let tool = serde_json::json!({ "type": "function", "function": { "name": "launch" } });
+        let with = super::completion_request_body("grok-4", &msgs, &[tool]);
+        assert_eq!(with["tool_choice"], "auto");
+        assert_eq!(with["tools"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn empty_reply_error_names_finish_reason_and_reasoning_tokens() {
+        assert_eq!(
+            super::empty_reply_error("stop", Some(27)),
+            "Model returned an empty reply (finish_reason=stop, reasoning_tokens=27)"
+        );
+        assert_eq!(
+            super::empty_reply_error("length", None),
+            "Model returned an empty reply (finish_reason=length, reasoning_tokens=unknown)"
+        );
+        assert!(super::EMPTY_REPLY_NUDGE.is_ascii());
+    }
+
+    #[test]
     fn parse_completion_extracts_reasoning_content_fallback_and_usage() {
         let with_reasoning_content = serde_json::json!({
             "choices": [{
@@ -1989,7 +2095,8 @@ mod tests {
             Some(super::TokenUsage {
                 prompt_tokens: 120,
                 completion_tokens: 45,
-                total_tokens: 165
+                total_tokens: 165,
+                reasoning_tokens: None,
             })
         );
 
