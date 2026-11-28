@@ -1,0 +1,923 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Always-editable, auto-growing chat composer with an explicit left-to-right toolbar.
+//!
+//! The editor is never disabled while a turn runs; only what `Enter` and the primary button
+//! mean changes (`ComposerIntent`). Key handling is specific to egui 0.31.1: a multiline
+//! `TextEdit` inserts a newline for `Enter` and `Shift+Enter` (its return key ignores Shift and
+//! Alt) and leaves `Ctrl+Enter` alone, so plain and Ctrl/Cmd `Enter` are taken out of the
+//! input queue before the editor runs, and `Shift+Enter` is left for it.
+
+use super::layout::{self, ComposerMetrics, Tier};
+use super::ComposerIntent;
+use crate::icons::{self, ChevronDir};
+use crate::theme::Tokens;
+use crate::transport::StepMode;
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, ImeEvent, Layout,
+    Modifiers, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+};
+
+/// Composer box fill (matches the bottom bar control fill).
+pub const COMPOSER_BG: Color32 = Color32::from_rgb(0x11, 0x15, 0x1E);
+const STOP_FILL: Color32 = Color32::from_rgb(0x1D, 0x13, 0x18);
+const SEND_DISABLED_FILL: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x28);
+pub const TEXT_SIZE: f32 = 13.0;
+const BTN: f32 = 28.0;
+const PILL_H: f32 = 26.0;
+const GAP: f32 = 6.0;
+const MENU_W: f32 = 280.0;
+const MENU_ROW_H: f32 = 46.0;
+
+/// Stable widget id of the composer `TextEdit`, independent of where the page is nested.
+pub fn draft_id() -> egui::Id {
+    egui::Id::new(super::client::COMPOSER_DRAFT_ID)
+}
+
+pub fn text_font() -> FontId {
+    FontId::proportional(TEXT_SIZE)
+}
+
+#[derive(Debug, Clone)]
+pub struct ComposerState {
+    /// Laid-out rows of the draft last frame (drives auto-grow).
+    pub rows: usize,
+    /// True while an IME preedit is non-empty.
+    pub ime_composing: bool,
+    pub mode_menu_open: bool,
+}
+
+impl Default for ComposerState {
+    fn default() -> Self {
+        Self {
+            rows: 1,
+            ime_composing: false,
+            mode_menu_open: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ComposerModel {
+    /// A turn is running or paused; `Enter` queues and `Ctrl+Enter` steers.
+    pub busy: bool,
+    /// Host reachable with an active chat project.
+    pub ready: bool,
+    pub mode: Option<StepMode>,
+    pub mode_enabled: bool,
+    pub mode_tooltip: String,
+    pub model_label: String,
+    pub model_tooltip: String,
+    /// `(used, budget)` model rounds for the ring; hidden when budget is 0.
+    pub rounds: Option<(u32, u32)>,
+    pub stop_enabled: bool,
+    pub tier: Tier,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ComposerOutput {
+    pub intent: Option<ComposerIntent>,
+    pub stop: bool,
+    pub set_mode: Option<StepMode>,
+    pub open_run_settings: bool,
+    /// Toolbar control rects in paint order: left cluster then right cluster.
+    pub left_rects: Vec<Rect>,
+    pub right_rects: Vec<Rect>,
+    pub editor: Option<Response>,
+}
+
+/// What `Enter` with `mods` means, or `None` to leave the key to the editor.
+pub fn enter_intent(mods: Modifiers, busy: bool) -> Option<ComposerIntent> {
+    if mods.shift || mods.alt {
+        return None;
+    }
+    if mods.ctrl || mods.command || mods.mac_cmd {
+        return Some(if busy {
+            ComposerIntent::Steer
+        } else {
+            ComposerIntent::Send
+        });
+    }
+    Some(if busy {
+        ComposerIntent::Queue
+    } else {
+        ComposerIntent::Send
+    })
+}
+
+/// Tracks IME composition from this frame's events. Returns true when `Enter` must be left
+/// alone: a preedit is open, or a commit landed this frame (its `Enter` confirms the text).
+pub fn ime_blocks_enter(composing: &mut bool, events: &[Event]) -> bool {
+    let mut committed = false;
+    for e in events {
+        if let Event::Ime(ime) = e {
+            match ime {
+                ImeEvent::Enabled => {}
+                ImeEvent::Preedit(s) => *composing = !s.is_empty(),
+                ImeEvent::Commit(_) => {
+                    *composing = false;
+                    committed = true;
+                }
+                ImeEvent::Disabled => *composing = false,
+            }
+        }
+    }
+    *composing || committed
+}
+
+/// Removes the `Enter` presses that carry an intent and returns the first intent.
+pub fn take_enter_intent(events: &mut Vec<Event>, busy: bool) -> Option<ComposerIntent> {
+    let mut intent = None;
+    events.retain(|e| match e {
+        Event::Key {
+            key: egui::Key::Enter,
+            pressed: true,
+            modifiers,
+            ..
+        } => match enter_intent(*modifiers, busy) {
+            Some(i) => {
+                intent.get_or_insert(i);
+                false
+            }
+            None => true,
+        },
+        _ => true,
+    });
+    intent
+}
+
+/// Puts the caret after the last character of `text` in the `TextEdit` `id`, so a prefilled
+/// draft (Ask Agent) is typed into at its end.
+pub fn caret_to_end(ctx: &egui::Context, id: egui::Id, text: &str) {
+    let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    let end = egui::text::CCursor::new(text.chars().count());
+    st.cursor
+        .set_char_range(Some(egui::text_selection::CCursorRange::one(end)));
+    st.store(ctx, id);
+}
+
+pub fn mode_short_label(mode: StepMode, tier: Tier) -> &'static str {
+    match (tier, mode) {
+        (Tier::Wide, m) => m.label(),
+        (Tier::Medium, StepMode::SemanticStep) => "Semantic",
+        (Tier::Compact, StepMode::SemanticStep) => "Sem",
+        (_, StepMode::ToolStep) => "Tool",
+        (_, StepMode::MutationGate) => "Gate",
+    }
+}
+
+fn mode_color(t: &Tokens, mode: StepMode) -> Color32 {
+    match mode {
+        StepMode::SemanticStep => t.purple,
+        StepMode::ToolStep => t.cyan,
+        StepMode::MutationGate => t.amber,
+    }
+}
+
+fn round_color(t: &Tokens, ratio: f32) -> Color32 {
+    if ratio >= 1.0 {
+        t.danger
+    } else if ratio >= 0.75 {
+        t.amber
+    } else {
+        t.purple
+    }
+}
+
+fn text_w(ui: &Ui, text: &str, size: f32) -> f32 {
+    ui.fonts(|f| {
+        f.layout_no_wrap(text.to_string(), FontId::proportional(size), Color32::WHITE)
+            .size()
+            .x
+    })
+}
+
+/// `text` cut with a trailing `...` so it fits in `max_w` at `size`.
+pub fn truncate_to_width(ui: &Ui, text: &str, size: f32, max_w: f32) -> String {
+    if text_w(ui, text, size) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for n in (0..chars.len()).rev() {
+        let candidate: String = chars[..n].iter().collect::<String>() + "...";
+        if text_w(ui, &candidate, size) <= max_w {
+            return candidate;
+        }
+    }
+    "...".into()
+}
+
+fn hint_text(m: &ComposerModel) -> &'static str {
+    if !m.ready {
+        "Start a chat session to message the agent"
+    } else if m.busy {
+        "Type a follow-up (Enter queues, Ctrl+Enter steers now)"
+    } else {
+        "Message Petard... (Shift+Enter for a newline)"
+    }
+}
+
+/// Draws the composer box `box_w` wide at the cursor, sized by `metrics`.
+#[allow(clippy::too_many_arguments)]
+pub fn show(
+    ui: &mut Ui,
+    t: &Tokens,
+    m: &ComposerModel,
+    state: &mut ComposerState,
+    draft: &mut String,
+    request_focus: bool,
+    metrics: ComposerMetrics,
+    box_w: f32,
+) -> ComposerOutput {
+    let mut out = ComposerOutput::default();
+    let id = draft_id();
+    if request_focus {
+        ui.memory_mut(|mem| mem.request_focus(id));
+        caret_to_end(ui.ctx(), id, draft);
+    }
+
+    if state.mode_menu_open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape)) {
+        state.mode_menu_open = false;
+    }
+    let focused = ui.memory(|mem| mem.has_focus(id));
+    let ime_block = ui.input(|i| ime_blocks_enter(&mut state.ime_composing, &i.events));
+    if focused && !ime_block {
+        out.intent = ui.input_mut(|i| take_enter_intent(&mut i.events, m.busy));
+    }
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(box_w, metrics.box_h), Sense::hover());
+    let bg = ui.painter().add(Shape::Noop);
+
+    let text_rect = Rect::from_min_size(
+        rect.min + Vec2::new(12.0, layout::COMPOSER_PAD_TOP),
+        Vec2::new((box_w - 24.0).max(1.0), metrics.text_h),
+    );
+    let mut text_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    text_ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
+    let edit_out = egui::ScrollArea::vertical()
+        .id_salt("agents_composer_text_scroll")
+        .auto_shrink([false, false])
+        .max_height(metrics.text_h)
+        .show(&mut text_ui, |ui| {
+            egui::TextEdit::multiline(draft)
+                .id(id)
+                .frame(false)
+                .font(text_font())
+                .text_color(t.ink)
+                .hint_text(egui::RichText::new(hint_text(m)).color(t.muted))
+                .desired_width(f32::INFINITY)
+                .desired_rows(1)
+                .min_size(Vec2::new(text_rect.width(), metrics.text_h))
+                .show(ui)
+        })
+        .inner;
+    state.rows = edit_out.galley.rows.len().max(1);
+    let has_focus = edit_out.response.has_focus();
+    out.editor = Some(edit_out.response);
+
+    let toolbar = Rect::from_min_max(
+        Pos2::new(
+            rect.left() + 10.0,
+            rect.bottom() - layout::COMPOSER_PAD_BOTTOM - layout::COMPOSER_TOOLBAR_H,
+        ),
+        Pos2::new(
+            rect.right() - 10.0,
+            rect.bottom() - layout::COMPOSER_PAD_BOTTOM,
+        ),
+    );
+    toolbar_ui(ui, t, m, state, draft, toolbar, &mut out);
+
+    let border = if has_focus {
+        t.purple.gamma_multiply(0.85)
+    } else {
+        t.border
+    };
+    ui.painter().set(
+        bg,
+        Shape::rect_filled(rect, CornerRadius::same(12), COMPOSER_BG),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    out
+}
+
+fn toolbar_ui(
+    ui: &mut Ui,
+    t: &Tokens,
+    m: &ComposerModel,
+    state: &mut ComposerState,
+    draft: &str,
+    bar: Rect,
+    out: &mut ComposerOutput,
+) {
+    let cy = bar.center().y;
+    let compact = m.tier == Tier::Compact;
+    let has_text = !draft.trim().is_empty();
+
+    // Right cluster widths first so the left cluster can be clipped against it.
+    let ring_label = m
+        .rounds
+        .filter(|(_, b)| *b > 0)
+        .map(|(u, b)| format!("{u}/{b}"));
+    let ring_w = ring_label.as_ref().map(|l| {
+        20.0 + if compact {
+            0.0
+        } else {
+            4.0 + text_w(ui, l, 11.0)
+        }
+    });
+    let show_stop = m.busy;
+    let show_queue = m.busy && has_text;
+    let show_send = !m.busy;
+    let mut widths = Vec::new();
+    if let Some(w) = ring_w {
+        widths.push(w);
+    }
+    for show in [show_stop, show_queue, show_send] {
+        if show {
+            widths.push(BTN);
+        }
+    }
+    let right_w = widths.iter().sum::<f32>() + GAP * widths.len().saturating_sub(1) as f32;
+    let right_left = bar.right() - right_w;
+    let left_clip = Rect::from_min_max(bar.min, Pos2::new(right_left - GAP, bar.max.y));
+
+    // Left cluster: mode pill, then read-only model label.
+    let mut x = bar.left();
+    if let Some(mode) = m.mode {
+        let label = mode_short_label(mode, m.tier);
+        let w = 10.0 + 6.0 + text_w(ui, label, 11.5) + 6.0 + 10.0 + 12.0;
+        let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(w, PILL_H));
+        let resp = pill_button(
+            ui,
+            r.intersect(left_clip),
+            "agents_mode_pill",
+            m.mode_enabled,
+        )
+        .on_hover_text(&m.mode_tooltip);
+        let p = ui.painter().with_clip_rect(left_clip);
+        if resp.hovered() || state.mode_menu_open {
+            p.rect_filled(r, CornerRadius::same(6), t.bg_elevated);
+        }
+        let ink = if m.mode_enabled { t.ink } else { t.muted };
+        p.circle_filled(Pos2::new(r.left() + 10.0, cy), 3.5, mode_color(t, mode));
+        p.text(
+            Pos2::new(r.left() + 20.0, cy),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(11.5),
+            ink,
+        );
+        icons::paint_chevron(
+            &p,
+            Pos2::new(r.right() - 12.0, cy),
+            ChevronDir::Up,
+            7.0,
+            t.muted,
+        );
+        if resp.clicked() && m.mode_enabled {
+            state.mode_menu_open = !state.mode_menu_open;
+        }
+        if state.mode_menu_open {
+            if let Some(picked) = mode_menu(ui, t, mode, r) {
+                out.set_mode = Some(picked);
+                state.mode_menu_open = false;
+            } else if !m.mode_enabled
+                || (ui.input(|i| i.pointer.any_click()) && !resp.clicked() && !menu_hovered(ui))
+            {
+                state.mode_menu_open = false;
+            }
+        }
+        out.left_rects.push(r);
+        x = r.right() + GAP;
+    }
+    if !m.model_label.is_empty() {
+        let max_label = if compact { 72.0 } else { 120.0 };
+        let label = truncate_to_width(ui, &m.model_label, 11.5, max_label);
+        let w = text_w(ui, &label, 11.5) + 16.0;
+        let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(w, PILL_H));
+        let resp = pill_button(ui, r.intersect(left_clip), "agents_model_pill", true)
+            .on_hover_text(&m.model_tooltip);
+        let p = ui.painter().with_clip_rect(left_clip);
+        if resp.hovered() {
+            p.rect_filled(r, CornerRadius::same(6), t.bg_elevated);
+        }
+        p.text(
+            Pos2::new(r.left() + 8.0, cy),
+            Align2::LEFT_CENTER,
+            &label,
+            FontId::proportional(11.5),
+            t.muted,
+        );
+        if resp.clicked() {
+            out.open_run_settings = true;
+        }
+        out.left_rects.push(r);
+    }
+
+    // Right cluster, laid out left to right inside its reserved rect.
+    let mut x = right_left;
+    if let (Some(w), Some(label)) = (ring_w, ring_label.as_ref()) {
+        let (used, budget) = m.rounds.unwrap_or_default();
+        let ratio = used as f32 / budget.max(1) as f32;
+        let r = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(w, 20.0));
+        ui.interact(r, ui.id().with("agents_round_ring"), Sense::hover())
+            .on_hover_text(format!("Model rounds this turn: {used} of {budget}"));
+        let p = ui.painter();
+        icons::paint_context_ring(
+            p,
+            Pos2::new(r.left() + 10.0, cy),
+            ratio,
+            Color32::from_rgb(0x22, 0x27, 0x36),
+            round_color(t, ratio),
+        );
+        if !compact {
+            p.text(
+                Pos2::new(r.left() + 24.0, cy),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(11.0),
+                t.muted,
+            );
+        }
+        out.right_rects.push(r);
+        x = r.right() + GAP;
+    }
+    if show_stop {
+        let r = Rect::from_min_size(Pos2::new(x, cy - BTN * 0.5), Vec2::splat(BTN));
+        let resp =
+            square_button(ui, r, "agents_stop", m.stop_enabled).on_hover_text(if m.stop_enabled {
+                "Stop the turn (Shift+F5)"
+            } else {
+                "Stop is not available in this run state"
+            });
+        let p = ui.painter();
+        let border = if m.stop_enabled {
+            t.danger
+        } else {
+            t.danger.gamma_multiply(0.4)
+        };
+        p.rect(
+            r,
+            CornerRadius::same(6),
+            STOP_FILL,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        icons::paint_stop_square(p, r.center(), border);
+        if resp.clicked() && m.stop_enabled {
+            out.stop = true;
+        }
+        out.right_rects.push(r);
+        x = r.right() + GAP;
+    }
+    if show_queue {
+        let r = Rect::from_min_size(Pos2::new(x, cy - BTN * 0.5), Vec2::splat(BTN));
+        let resp = square_button(ui, r, "agents_queue", true)
+            .on_hover_text("Queue as the next message (Enter). Ctrl+Enter steers now.");
+        let p = ui.painter();
+        let fill = if resp.hovered() {
+            t.bg_elevated.gamma_multiply(1.25)
+        } else {
+            t.bg_elevated
+        };
+        p.rect(
+            r,
+            CornerRadius::same(6),
+            fill,
+            Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.7)),
+            StrokeKind::Inside,
+        );
+        icons::paint_queue_icon(p, r.center(), t.cyan);
+        if resp.clicked() {
+            out.intent = Some(ComposerIntent::Queue);
+        }
+        out.right_rects.push(r);
+    }
+    if show_send {
+        let enabled = m.ready && has_text;
+        let r = Rect::from_min_size(Pos2::new(x, cy - BTN * 0.5), Vec2::splat(BTN));
+        let resp = square_button(ui, r, "agents_send", enabled).on_hover_text(if enabled {
+            "Send (Enter)"
+        } else if !m.ready {
+            "Start a chat session first"
+        } else {
+            "Type a message to send"
+        });
+        let p = ui.painter();
+        let (fill, border, ink) = if enabled {
+            (
+                if resp.hovered() {
+                    t.purple
+                } else {
+                    t.purple_deep
+                },
+                t.purple,
+                Color32::WHITE,
+            )
+        } else {
+            (SEND_DISABLED_FILL, t.border, t.muted.gamma_multiply(0.45))
+        };
+        p.rect(
+            r,
+            CornerRadius::same(6),
+            fill,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        icons::paint_send_arrow(p, r.center(), ink);
+        if resp.clicked() && enabled {
+            out.intent = Some(ComposerIntent::Send);
+        }
+        out.right_rects.push(r);
+    }
+}
+
+fn pill_button(ui: &mut Ui, r: Rect, salt: &str, enabled: bool) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let resp = ui.interact(r, ui.id().with(salt), sense);
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn square_button(ui: &mut Ui, r: Rect, salt: &str, enabled: bool) -> Response {
+    pill_button(ui, r, salt, enabled)
+}
+
+fn menu_id() -> egui::Id {
+    egui::Id::new("agents_mode_menu")
+}
+
+fn menu_hovered(ui: &Ui) -> bool {
+    let rect = ui.ctx().memory(|m| m.area_rect(menu_id()));
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    matches!((rect, pointer), (Some(r), Some(p)) if r.contains(p))
+}
+
+/// Upward mode menu anchored on the pill; returns the picked mode.
+fn mode_menu(ui: &Ui, t: &Tokens, current: StepMode, anchor: Rect) -> Option<StepMode> {
+    let mut picked = None;
+    egui::Area::new(menu_id())
+        .order(egui::Order::Foreground)
+        .pivot(Align2::LEFT_BOTTOM)
+        .fixed_pos(anchor.left_top() - Vec2::new(0.0, 4.0))
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            let size = Vec2::new(MENU_W, MENU_ROW_H * StepMode::ALL.len() as f32 + 8.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(8),
+                t.bg_elevated,
+                Stroke::new(1.0_f32, t.border),
+                StrokeKind::Inside,
+            );
+            for (i, mode) in StepMode::ALL.into_iter().enumerate() {
+                let row = Rect::from_min_size(
+                    rect.min + Vec2::new(4.0, 4.0 + MENU_ROW_H * i as f32),
+                    Vec2::new(MENU_W - 8.0, MENU_ROW_H),
+                );
+                let resp = ui
+                    .interact(row, ui.id().with(("mode_row", i)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let p = ui.painter();
+                if resp.hovered() || mode == current {
+                    p.rect_filled(row, CornerRadius::same(6), t.bg_panel);
+                }
+                p.circle_filled(
+                    Pos2::new(row.left() + 12.0, row.top() + 15.0),
+                    3.5,
+                    mode_color(t, mode),
+                );
+                p.text(
+                    Pos2::new(row.left() + 24.0, row.top() + 15.0),
+                    Align2::LEFT_CENTER,
+                    mode.label(),
+                    FontId::proportional(12.5),
+                    t.ink,
+                );
+                p.text(
+                    Pos2::new(row.left() + 24.0, row.top() + 32.0),
+                    Align2::LEFT_CENTER,
+                    mode.description(),
+                    FontId::proportional(11.0),
+                    t.muted,
+                );
+                if resp.clicked() {
+                    picked = Some(mode);
+                }
+            }
+        });
+    picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(key: egui::Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn enter_chords_map_to_d2_intents() {
+        use ComposerIntent::*;
+        assert_eq!(enter_intent(Modifiers::NONE, false), Some(Send));
+        assert_eq!(enter_intent(Modifiers::NONE, true), Some(Queue));
+        assert_eq!(enter_intent(Modifiers::CTRL, true), Some(Steer));
+        assert_eq!(enter_intent(Modifiers::COMMAND, true), Some(Steer));
+        assert_eq!(enter_intent(Modifiers::CTRL, false), Some(Send));
+        assert_eq!(enter_intent(Modifiers::SHIFT, false), None);
+        assert_eq!(enter_intent(Modifiers::SHIFT, true), None);
+        assert_eq!(enter_intent(Modifiers::ALT, true), None);
+    }
+
+    #[test]
+    fn take_enter_intent_removes_only_intent_keys() {
+        let mut events = vec![
+            Event::Text("a".into()),
+            key(egui::Key::Enter, Modifiers::SHIFT),
+            key(egui::Key::Enter, Modifiers::CTRL),
+            key(egui::Key::Enter, Modifiers::NONE),
+        ];
+        assert_eq!(
+            take_enter_intent(&mut events, true),
+            Some(ComposerIntent::Steer)
+        );
+        assert_eq!(events.len(), 2, "text and Shift+Enter stay: {events:?}");
+        assert!(matches!(
+            events[1],
+            Event::Key {
+                modifiers: Modifiers { shift: true, .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ime_preedit_and_commit_frame_block_enter() {
+        let mut composing = false;
+        assert!(!ime_blocks_enter(&mut composing, &[]));
+        assert!(ime_blocks_enter(
+            &mut composing,
+            &[Event::Ime(ImeEvent::Preedit("ni".into()))]
+        ));
+        assert!(composing);
+        assert!(ime_blocks_enter(&mut composing, &[]), "still composing");
+        assert!(ime_blocks_enter(
+            &mut composing,
+            &[Event::Ime(ImeEvent::Commit("ni".into()))]
+        ));
+        assert!(!composing);
+        assert!(!ime_blocks_enter(&mut composing, &[]), "next frame is free");
+        ime_blocks_enter(&mut composing, &[Event::Ime(ImeEvent::Preedit("x".into()))]);
+        ime_blocks_enter(
+            &mut composing,
+            &[Event::Ime(ImeEvent::Preedit(String::new()))],
+        );
+        assert!(!composing, "empty preedit ends composition");
+    }
+
+    #[test]
+    fn mode_labels_follow_run_control_vocabulary() {
+        assert_eq!(
+            mode_short_label(StepMode::SemanticStep, Tier::Wide),
+            "Semantic Step"
+        );
+        assert_eq!(
+            mode_short_label(StepMode::MutationGate, Tier::Wide),
+            "Mutation Gate"
+        );
+        assert_eq!(
+            mode_short_label(StepMode::SemanticStep, Tier::Medium),
+            "Semantic"
+        );
+        assert_eq!(
+            mode_short_label(StepMode::SemanticStep, Tier::Compact),
+            "Sem"
+        );
+        assert_eq!(mode_short_label(StepMode::ToolStep, Tier::Compact), "Tool");
+        assert_eq!(
+            mode_short_label(StepMode::MutationGate, Tier::Medium),
+            "Gate"
+        );
+    }
+
+    fn model(busy: bool, tier: Tier) -> ComposerModel {
+        ComposerModel {
+            busy,
+            ready: true,
+            mode: Some(StepMode::MutationGate),
+            mode_enabled: true,
+            mode_tooltip: String::new(),
+            model_label: "grok-4-0709-very-long-model-name".into(),
+            model_tooltip: String::new(),
+            rounds: Some((3, 8)),
+            stop_enabled: true,
+            tier,
+        }
+    }
+
+    struct Harness {
+        ctx: egui::Context,
+        state: ComposerState,
+        draft: String,
+        width: f32,
+    }
+
+    impl Harness {
+        fn new(width: f32) -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                state: ComposerState::default(),
+                draft: String::new(),
+                width,
+            }
+        }
+
+        fn frame(&mut self, m: &ComposerModel, events: Vec<Event>, focus: bool) -> ComposerOutput {
+            let t = Tokens::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(self.width, 700.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut result = ComposerOutput::default();
+            let (state, draft) = (&mut self.state, &mut self.draft);
+            let _ = self.ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let row_h = ui.fonts(|f| f.row_height(&text_font()));
+                    let metrics = layout::composer_metrics(state.rows, row_h, 700.0);
+                    let w = layout::column_width(ui.available_width());
+                    result = show(ui, &t, m, state, draft, focus, metrics, w);
+                });
+            });
+            result
+        }
+    }
+
+    #[test]
+    fn busy_editor_stays_enabled_focusable_and_typeable() {
+        let mut h = Harness::new(900.0);
+        let busy = model(true, Tier::Wide);
+        let out = h.frame(&busy, vec![], true);
+        assert!(out.editor.as_ref().unwrap().enabled(), "never disabled");
+        h.frame(&busy, vec![], false);
+        assert!(
+            h.ctx.memory(|m| m.has_focus(draft_id())),
+            "focus lands while busy"
+        );
+        assert!(crate::shortcuts::text_input_focused(&h.ctx));
+        h.frame(&busy, vec![Event::Text("next step".into())], false);
+        assert_eq!(h.draft, "next step");
+    }
+
+    #[test]
+    fn enter_variants_emit_intents_and_shift_enter_inserts_newline() {
+        let mut h = Harness::new(900.0);
+        let idle = model(false, Tier::Wide);
+        let busy = model(true, Tier::Wide);
+        h.frame(&idle, vec![], true);
+        h.frame(&idle, vec![Event::Text("abc".into())], false);
+
+        let out = h.frame(&idle, vec![key(egui::Key::Enter, Modifiers::NONE)], false);
+        assert_eq!(out.intent, Some(ComposerIntent::Send));
+        assert_eq!(h.draft, "abc", "Enter never reaches the editor");
+
+        let out = h.frame(&busy, vec![key(egui::Key::Enter, Modifiers::NONE)], false);
+        assert_eq!(out.intent, Some(ComposerIntent::Queue));
+        let out = h.frame(&busy, vec![key(egui::Key::Enter, Modifiers::CTRL)], false);
+        assert_eq!(out.intent, Some(ComposerIntent::Steer));
+        let out = h.frame(&idle, vec![key(egui::Key::Enter, Modifiers::CTRL)], false);
+        assert_eq!(out.intent, Some(ComposerIntent::Send));
+        assert_eq!(h.draft, "abc");
+
+        let out = h.frame(&idle, vec![key(egui::Key::Enter, Modifiers::SHIFT)], false);
+        assert_eq!(out.intent, None);
+        assert_eq!(h.draft, "abc\n", "Shift+Enter inserts a newline");
+    }
+
+    #[test]
+    fn ime_composition_leaves_enter_alone() {
+        let mut h = Harness::new(900.0);
+        let idle = model(false, Tier::Wide);
+        h.frame(&idle, vec![], true);
+        let out = h.frame(
+            &idle,
+            vec![
+                Event::Ime(ImeEvent::Enabled),
+                Event::Ime(ImeEvent::Preedit("ka".into())),
+                key(egui::Key::Enter, Modifiers::NONE),
+            ],
+            false,
+        );
+        assert_eq!(out.intent, None);
+        let out = h.frame(
+            &idle,
+            vec![
+                Event::Ime(ImeEvent::Commit("ka".into())),
+                key(egui::Key::Enter, Modifiers::NONE),
+            ],
+            false,
+        );
+        assert_eq!(out.intent, None, "commit frame Enter confirms the IME text");
+    }
+
+    #[test]
+    fn unfocused_composer_does_not_eat_enter() {
+        let mut h = Harness::new(900.0);
+        let idle = model(false, Tier::Wide);
+        let out = h.frame(&idle, vec![key(egui::Key::Enter, Modifiers::NONE)], false);
+        assert_eq!(out.intent, None);
+    }
+
+    #[test]
+    fn draft_grows_rows_for_auto_grow() {
+        let mut h = Harness::new(900.0);
+        let idle = model(false, Tier::Wide);
+        h.frame(&idle, vec![], true);
+        h.frame(&idle, vec![], false);
+        assert_eq!(h.state.rows, 1);
+        h.draft = "1\n2\n3\n4\n5".into();
+        h.frame(&idle, vec![], false);
+        assert_eq!(h.state.rows, 5);
+        h.draft = (0..12)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        h.frame(&idle, vec![], false);
+        assert_eq!(h.state.rows, 12);
+    }
+
+    #[test]
+    fn toolbar_clusters_are_ltr_and_inside_the_box_at_every_tier() {
+        for (width, tier) in [
+            (1152.0, Tier::Wide),
+            (686.0, Tier::Medium),
+            (422.0, Tier::Compact),
+            (375.0, Tier::Compact),
+            (336.0, Tier::Compact),
+        ] {
+            for busy in [false, true] {
+                let mut h = Harness::new(width);
+                h.draft = "queued text".into();
+                let out = h.frame(&model(busy, tier), vec![], false);
+                let all: Vec<Rect> = out
+                    .left_rects
+                    .iter()
+                    .chain(out.right_rects.iter())
+                    .copied()
+                    .collect();
+                for pair in all.windows(2) {
+                    assert!(
+                        pair[0].left() < pair[1].left(),
+                        "ascending at {width} busy={busy}: {all:?}"
+                    );
+                }
+                for r in out.right_rects.iter() {
+                    assert!(r.right() <= width, "{r:?} inside {width}");
+                }
+                let expected_right = if busy { 3 } else { 2 };
+                assert_eq!(out.right_rects.len(), expected_right, "ring + buttons");
+            }
+        }
+    }
+
+    #[test]
+    fn long_model_names_are_truncated_with_ascii_ellipsis() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let s = truncate_to_width(ui, "grok-4-0709-very-long-model-name", 11.5, 72.0);
+                assert!(s.ends_with("...") && s.is_ascii(), "{s}");
+                assert!(text_w(ui, &s, 11.5) <= 72.0);
+                assert_eq!(truncate_to_width(ui, "grok-4", 11.5, 120.0), "grok-4");
+            });
+        });
+    }
+}

@@ -1,0 +1,190 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure geometry for the Agents page: width tiers, the centered column, composer growth, and
+//! the stick-to-bottom test. No egui state, so every rule is unit-tested directly.
+
+/// Readable column cap in Wide and Medium tiers.
+pub const COL_MAX: f32 = 760.0;
+pub const WIDE_MIN: f32 = 960.0;
+pub const MEDIUM_MIN: f32 = 620.0;
+
+pub const HEADER_H: f32 = 34.0;
+pub const ALERT_H: f32 = 26.0;
+/// Smallest stream height kept above the composer on short windows.
+pub const STREAM_MIN_H: f32 = 80.0;
+
+pub const COMPOSER_MIN_ROWS: usize = 2;
+pub const COMPOSER_MAX_ROWS: usize = 8;
+/// Composer never takes more than this share of the page height.
+pub const COMPOSER_MAX_FRAC: f32 = 0.45;
+pub const COMPOSER_PAD_TOP: f32 = 10.0;
+pub const COMPOSER_TEXT_GAP: f32 = 6.0;
+pub const COMPOSER_TOOLBAR_H: f32 = 28.0;
+pub const COMPOSER_PAD_BOTTOM: f32 = 8.0;
+/// Gap between the composer and the bottom of the page.
+pub const COMPOSER_OUTER_GAP: f32 = 8.0;
+
+/// Within this many points of the end, the stream counts as pinned to the bottom.
+pub const STICKY_SLACK: f32 = 48.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    Wide,
+    Medium,
+    Compact,
+}
+
+pub fn tier(avail_w: f32) -> Tier {
+    if avail_w >= WIDE_MIN {
+        Tier::Wide
+    } else if avail_w >= MEDIUM_MIN {
+        Tier::Medium
+    } else {
+        Tier::Compact
+    }
+}
+
+/// Width of the centered content column for a page `avail_w` wide.
+pub fn column_width(avail_w: f32) -> f32 {
+    let w = match tier(avail_w) {
+        Tier::Wide => COL_MAX,
+        Tier::Medium => COL_MAX.min(avail_w - 24.0),
+        Tier::Compact => avail_w - 16.0,
+    };
+    w.clamp(0.0, avail_w.max(0.0))
+}
+
+/// Left inset that centers the column inside a full-width strip.
+pub fn side_pad(avail_w: f32) -> f32 {
+    ((avail_w - column_width(avail_w)) * 0.5).max(0.0)
+}
+
+/// Chrome around the composer text: paddings, the gap above the toolbar, and the toolbar.
+pub const COMPOSER_CHROME_H: f32 =
+    COMPOSER_PAD_TOP + COMPOSER_TEXT_GAP + COMPOSER_TOOLBAR_H + COMPOSER_PAD_BOTTOM;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComposerMetrics {
+    /// Visible rows of the text area.
+    pub visible_rows: usize,
+    /// Height of the text area.
+    pub text_h: f32,
+    /// Height of the composer box (excluding the outer gap).
+    pub box_h: f32,
+    /// True when the draft has more rows than are visible and the text area scrolls.
+    pub scrolls: bool,
+}
+
+/// Composer size for a draft of `rows` laid-out rows on a page `page_h` tall.
+pub fn composer_metrics(rows: usize, row_h: f32, page_h: f32) -> ComposerMetrics {
+    let want = rows.clamp(COMPOSER_MIN_ROWS, COMPOSER_MAX_ROWS);
+    let cap_text = (page_h * COMPOSER_MAX_FRAC - COMPOSER_CHROME_H).max(row_h);
+    let fit = ((cap_text / row_h).floor() as usize).max(1);
+    let visible_rows = want.min(fit);
+    let text_h = visible_rows as f32 * row_h;
+    ComposerMetrics {
+        visible_rows,
+        text_h,
+        box_h: text_h + COMPOSER_CHROME_H,
+        scrolls: rows > visible_rows,
+    }
+}
+
+/// Height left for the message stream once header, alert strip and composer are placed.
+pub fn stream_height(page_h: f32, alert_h: f32, composer_box_h: f32) -> f32 {
+    (page_h - HEADER_H - alert_h - composer_box_h - COMPOSER_OUTER_GAP).max(STREAM_MIN_H)
+}
+
+/// True when a scroll view at `offset_y` showing `viewport_h` of `content_h` is at the end.
+pub fn is_at_bottom(offset_y: f32, viewport_h: f32, content_h: f32) -> bool {
+    content_h <= viewport_h || offset_y + viewport_h >= content_h - STICKY_SLACK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiers_follow_the_center_width_thresholds() {
+        assert_eq!(tier(1152.0), Tier::Wide);
+        assert_eq!(tier(960.0), Tier::Wide);
+        assert_eq!(tier(959.0), Tier::Medium);
+        assert_eq!(tier(686.0), Tier::Medium);
+        assert_eq!(tier(620.0), Tier::Medium);
+        assert_eq!(tier(619.0), Tier::Compact);
+        assert_eq!(tier(375.0), Tier::Compact);
+    }
+
+    #[test]
+    fn column_is_760_centered_in_wide_and_inset_below() {
+        assert_eq!(column_width(1152.0), 760.0);
+        assert_eq!(side_pad(1152.0), 196.0);
+        assert_eq!(column_width(1036.0), 760.0);
+        assert_eq!(column_width(802.0), 760.0);
+        assert_eq!(column_width(686.0), 662.0);
+        assert_eq!(side_pad(686.0), 12.0);
+        assert_eq!(column_width(422.0), 406.0);
+        assert_eq!(column_width(375.0), 359.0);
+        assert_eq!(column_width(336.0), 320.0);
+        assert_eq!(side_pad(375.0), 8.0);
+    }
+
+    #[test]
+    fn column_never_exceeds_the_page_at_any_tested_width() {
+        for w in [
+            1152.0, 1036.0, 960.0, 802.0, 686.0, 620.0, 506.0, 422.0, 375.0, 336.0, 10.0, 0.0,
+        ] {
+            let col = column_width(w);
+            assert!(col >= 0.0 && col <= w.max(0.0), "w={w} col={col}");
+            assert!(side_pad(w) * 2.0 + col <= w.max(0.0) + 0.01, "w={w}");
+        }
+    }
+
+    #[test]
+    fn composer_grows_from_two_to_eight_rows_then_scrolls() {
+        let row_h = 18.0;
+        let tall = 2000.0;
+        let m1 = composer_metrics(1, row_h, tall);
+        assert_eq!((m1.visible_rows, m1.scrolls), (2, false));
+        let m5 = composer_metrics(5, row_h, tall);
+        assert_eq!(m5.visible_rows, 5);
+        assert!(m5.box_h > m1.box_h);
+        let m8 = composer_metrics(8, row_h, tall);
+        assert_eq!((m8.visible_rows, m8.scrolls), (8, false));
+        let m12 = composer_metrics(12, row_h, tall);
+        assert_eq!((m12.visible_rows, m12.scrolls), (8, true));
+        assert_eq!(m12.box_h, m8.box_h);
+    }
+
+    #[test]
+    fn composer_is_capped_at_45_percent_of_short_pages() {
+        let row_h = 18.0;
+        for page_h in [400.0_f32, 533.0, 600.0] {
+            let m = composer_metrics(8, row_h, page_h);
+            assert!(
+                m.box_h <= page_h * COMPOSER_MAX_FRAC + 0.01,
+                "page_h={page_h} box_h={}",
+                m.box_h
+            );
+            assert!(m.scrolls || m.visible_rows == 8);
+        }
+        // Even a tiny page keeps one visible row.
+        assert_eq!(composer_metrics(4, row_h, 50.0).visible_rows, 1);
+    }
+
+    #[test]
+    fn stream_keeps_a_minimum_height() {
+        assert_eq!(stream_height(800.0, 0.0, 100.0), 800.0 - 34.0 - 100.0 - 8.0);
+        assert_eq!(stream_height(100.0, 26.0, 100.0), STREAM_MIN_H);
+    }
+
+    #[test]
+    fn sticky_bottom_detects_end_and_scrolled_up_reading() {
+        assert!(is_at_bottom(0.0, 500.0, 300.0));
+        assert!(is_at_bottom(500.0, 500.0, 1000.0));
+        assert!(is_at_bottom(460.0, 500.0, 1000.0));
+        assert!(!is_at_bottom(200.0, 500.0, 1000.0));
+        assert!(!is_at_bottom(0.0, 500.0, 1000.0));
+    }
+}

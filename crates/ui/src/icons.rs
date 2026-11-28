@@ -59,7 +59,6 @@ pub enum ChevronDir {
     Right,
     Down,
     Left,
-    #[allow(dead_code)]
     Up,
 }
 
@@ -389,6 +388,134 @@ pub fn paint_settings_gear(p: &Painter, c: Pos2, color: Color32) {
     p.circle_stroke(c, GEAR_HUB_R, stroke);
 }
 
+fn snap_center(p: &Painter, c: Pos2) -> Pos2 {
+    let ppp = p.pixels_per_point();
+    Pos2::new(
+        ((c.x * ppp).floor() + 0.5) / ppp,
+        ((c.y * ppp).floor() + 0.5) / ppp,
+    )
+}
+
+/// Chat Send: vertical shaft with a V head pointing up (14x14 box).
+pub fn paint_send_arrow(p: &Painter, c: Pos2, color: Color32) {
+    let c = snap_center(p, c);
+    let stroke = Stroke::new(1.65_f32, color);
+    p.line_segment([c + Vec2::new(0.0, 4.5), c + Vec2::new(0.0, -4.5)], stroke);
+    p.add(Shape::line(
+        vec![
+            c + Vec2::new(-4.0, -0.5),
+            c + Vec2::new(0.0, -4.5),
+            c + Vec2::new(4.0, -0.5),
+        ],
+        stroke,
+    ));
+}
+
+/// Chat Stop: filled 9x9 rounded square.
+pub fn paint_stop_square(p: &Painter, c: Pos2, color: Color32) {
+    let c = snap_center(p, c);
+    p.rect_filled(
+        Rect::from_center_size(c, Vec2::splat(9.0)),
+        CornerRadius::same(2),
+        color,
+    );
+}
+
+/// Chat Queue: three left-aligned bars and a small down-right enter arrow.
+pub fn paint_queue_icon(p: &Painter, c: Pos2, color: Color32) {
+    let c = snap_center(p, c);
+    let stroke = Stroke::new(1.5_f32, color);
+    for (dy, len) in [(-3.5, 9.0), (0.0, 6.0), (3.5, 4.0)] {
+        p.line_segment(
+            [c + Vec2::new(-5.0, dy), c + Vec2::new(-5.0 + len, dy)],
+            stroke,
+        );
+    }
+    p.add(Shape::line(
+        vec![
+            c + Vec2::new(4.5, -1.0),
+            c + Vec2::new(4.5, 3.0),
+            c + Vec2::new(1.5, 3.0),
+        ],
+        stroke,
+    ));
+    p.add(Shape::line(
+        vec![
+            c + Vec2::new(2.8, 1.7),
+            c + Vec2::new(1.5, 3.0),
+            c + Vec2::new(2.8, 4.3),
+        ],
+        stroke,
+    ));
+}
+
+/// Plus (New / attach): snapped orthogonal cross.
+pub fn paint_plus(p: &Painter, c: Pos2, color: Color32) {
+    let c = snap_center(p, c);
+    let stroke = Stroke::new(1.6_f32, color);
+    p.line_segment([c + Vec2::new(-4.5, 0.0), c + Vec2::new(4.5, 0.0)], stroke);
+    p.line_segment([c + Vec2::new(0.0, -4.5), c + Vec2::new(0.0, 4.5)], stroke);
+}
+
+/// Copy / Export: two offset hollow rects, the front one knocked out to `fill`.
+pub fn paint_copy_icon(p: &Painter, c: Pos2, color: Color32, fill: Color32) {
+    let c = snap_center(p, c);
+    let stroke = Stroke::new(1.4_f32, color);
+    let size = Vec2::new(7.5, 8.5);
+    let back = Rect::from_center_size(c + Vec2::new(1.5, -1.5), size);
+    let front = Rect::from_center_size(c + Vec2::new(-1.5, 1.5), size);
+    p.rect_stroke(back, CornerRadius::same(1), stroke, StrokeKind::Middle);
+    p.rect(
+        front,
+        CornerRadius::same(1),
+        fill,
+        stroke,
+        StrokeKind::Middle,
+    );
+}
+
+/// Jump to latest: shaft with a downward chevron.
+pub fn paint_scroll_down(p: &Painter, c: Pos2, color: Color32) {
+    let c = snap_center(p, c);
+    let stroke = Stroke::new(1.5_f32, color);
+    p.line_segment([c + Vec2::new(0.0, -3.5), c + Vec2::new(0.0, 3.5)], stroke);
+    p.add(Shape::line(
+        vec![
+            c + Vec2::new(-3.5, 0.5),
+            c + Vec2::new(0.0, 3.5),
+            c + Vec2::new(3.5, 0.5),
+        ],
+        stroke,
+    ));
+}
+
+/// Number of segments in a full `paint_context_ring` sweep.
+pub const RING_SEGMENTS: usize = 24;
+
+/// Points of the round-budget arc: clockwise from 12 o'clock, `ratio` of a full turn.
+pub fn context_ring_arc(c: Pos2, r: f32, ratio: f32) -> Vec<Pos2> {
+    let ratio = ratio.clamp(0.0, 1.0);
+    let steps = ((RING_SEGMENTS as f32 * ratio).ceil() as usize).max(1);
+    (0..=steps)
+        .map(|i| {
+            let a = -PI / 2.0 + TAU * ratio * i as f32 / steps as f32;
+            c + Vec2::new(a.cos(), a.sin()) * r
+        })
+        .collect()
+}
+
+/// Round-budget ring: muted full track plus a foreground arc for `ratio` (0..=1).
+pub fn paint_context_ring(p: &Painter, c: Pos2, ratio: f32, track: Color32, color: Color32) {
+    let c = snap_center(p, c);
+    p.circle_stroke(c, 6.0, Stroke::new(2.0_f32, track));
+    if ratio > 0.0 {
+        p.add(Shape::line(
+            context_ring_arc(c, 6.0, ratio),
+            Stroke::new(2.0_f32, color),
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,5 +667,43 @@ mod tests {
         assert!(strokes[1].points[1].y > strokes[1].points[0].y);
         assert!(strokes[2].points[1].x < strokes[2].points[0].x);
         assert!(strokes[3].points[1].y < strokes[3].points[0].y);
+    }
+
+    #[test]
+    fn context_ring_arc_sweeps_clockwise_from_twelve_oclock() {
+        let c = Pos2::new(50.0, 50.0);
+        let quarter = context_ring_arc(c, 6.0, 0.25);
+        let first = quarter[0];
+        let last = *quarter.last().unwrap();
+        assert!((first - Pos2::new(50.0, 44.0)).length() < 1e-3, "{first:?}");
+        assert!((last - Pos2::new(56.0, 50.0)).length() < 1e-3, "{last:?}");
+        assert_eq!(context_ring_arc(c, 6.0, 1.0).len(), RING_SEGMENTS + 1);
+        assert_eq!(context_ring_arc(c, 6.0, 3.0).len(), RING_SEGMENTS + 1);
+        for pt in context_ring_arc(c, 6.0, 0.6) {
+            assert!(((pt - c).length() - 6.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn chat_painters_stay_inside_their_14px_box() {
+        use eframe::egui::{Context, LayerId, RawInput};
+        let ctx = Context::default();
+        let c = Pos2::new(40.0, 40.0);
+        let out = ctx.run(RawInput::default(), |ctx| {
+            let p = ctx.layer_painter(LayerId::background());
+            paint_send_arrow(&p, c, Color32::WHITE);
+            paint_stop_square(&p, c, Color32::WHITE);
+            paint_queue_icon(&p, c, Color32::WHITE);
+            paint_plus(&p, c, Color32::WHITE);
+            paint_copy_icon(&p, c, Color32::WHITE, Color32::BLACK);
+            paint_scroll_down(&p, c, Color32::WHITE);
+            paint_context_ring(&p, c, 0.5, Color32::GRAY, Color32::WHITE);
+        });
+        let bounds = Rect::from_center_size(c, Vec2::splat(16.0));
+        assert!(out.shapes.len() >= 14);
+        for s in out.shapes {
+            let r = s.shape.visual_bounding_rect();
+            assert!(bounds.contains_rect(r), "{r:?} escapes {bounds:?}");
+        }
     }
 }

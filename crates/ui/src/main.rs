@@ -255,6 +255,7 @@ struct PetardApp {
     settings_modal: SettingsModalState,
     console_flash: Option<ConsoleFlash>,
     chat_draft: String,
+    chat_view: chat::ChatViewState,
     last_poll: Option<Instant>,
 }
 
@@ -326,6 +327,7 @@ impl PetardApp {
             settings_modal: SettingsModalState::default(),
             console_flash: None,
             chat_draft: String::new(),
+            chat_view: chat::ChatViewState::default(),
             last_poll: None,
         };
         app.apply_settings(&cc.egui_ctx, &prefs);
@@ -668,34 +670,6 @@ impl eframe::App for PetardApp {
             }
         }
 
-        // Dock composer above the footer as its own panel so egui reserves height and
-        // the rounded frame cannot be clipped by the CentralPanel/footer boundary.
-        if self.nav == NavId::Agents {
-            egui::TopBottomPanel::bottom("agents_composer")
-                .exact_height(128.0)
-                .frame(
-                    Frame::NONE
-                        .fill(t.bg_deep)
-                        .inner_margin(egui::Margin {
-                            left: 12,
-                            right: 12,
-                            top: 8,
-                            bottom: 16,
-                        }),
-                )
-                .show(ctx, |ui| {
-                    let focus_now = std::mem::take(&mut self.focus_chat_composer);
-                    draw_agents_composer(
-                        ui,
-                        t,
-                        &chat,
-                        &mut self.chat_draft,
-                        Arc::clone(&self.chat),
-                        focus_now,
-                    );
-                });
-        }
-
         if self.nav == NavId::Memory {
             let review_drawer_open = review::layout::is_drawer_mode(
                 ctx.screen_rect().width(),
@@ -713,13 +687,47 @@ impl eframe::App for PetardApp {
 
         let mut memory_actions: Vec<MemoryAction> = Vec::new();
         let mut ir_memory_link: Option<MemoryDeepLink> = None;
+        let mut chat_actions: Vec<chat::ChatAction> = Vec::new();
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(t.bg_deep).inner_margin(egui::Margin::same(12)))
             .show(ctx, |ui| {
                 // Pages sit flush on --bg-deep (no nested panel card).
                 match self.nav {
-                    NavId::Agents => draw_agents_chat(ui, t, &chat, Arc::clone(&self.chat)),
+                    NavId::Agents => {
+                        let run_view = self
+                            .run_store
+                            .lock()
+                            .map(|g| g.view.clone())
+                            .unwrap_or_default();
+                        let matrix = transport::compute_control_matrix(&run_view);
+                        let run = match &run_view {
+                            transport::HostRunView::Live(r) => Some(r.as_ref()),
+                            _ => None,
+                        };
+                        let host = snap.host.as_ref();
+                        let page = chat::ChatPage {
+                            chat: &chat,
+                            run,
+                            mode_enabled: matrix.mode_dropdown.enabled,
+                            mode_tooltip: matrix.mode_dropdown.tooltip.clone(),
+                            stop_enabled: matrix.stop.enabled,
+                            model_label: chat_model_label(host, &chat),
+                            model_tooltip: chat_model_tooltip(host, &chat),
+                            target_label: extract_live_target_labels(&ir_feed).into_iter().next(),
+                            surface_label: endpoints::current().surface_authority().to_string(),
+                        };
+                        let focus_now = std::mem::take(&mut self.focus_chat_composer);
+                        chat_actions = chat::draw_agents_page(
+                            ui,
+                            t,
+                            &page,
+                            &mut self.chat_view,
+                            &mut self.chat_draft,
+                            &self.chat,
+                            focus_now,
+                        );
+                    }
                     NavId::IrGraph => {
                         ir_memory_link = ir_graph::draw_ir_panel(
                             ui,
@@ -785,6 +793,36 @@ impl eframe::App for PetardApp {
             self.memory_view.queue_deep_link(link);
             self.nav = NavId::Memory;
         }
+        for act in chat_actions {
+            match act {
+                chat::ChatAction::Stop => {
+                    if !transport::request_stop(
+                        ctx,
+                        &mut self.transport_ui,
+                        &self.run_store,
+                        &self.review_dirty,
+                    ) {
+                        self.toast = Some((
+                            "Stop is not available in the current run state".into(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                chat::ChatAction::SetMode(mode) => {
+                    transport::dispatch_mode_async(Arc::clone(&self.run_store), mode, ctx.clone());
+                }
+                chat::ChatAction::OpenRunSettings => {
+                    let cur = self.settings.get();
+                    self.settings_modal.open_to(SettingsCategory::Run, &cur);
+                }
+                chat::ChatAction::OpenConnectionSettings => {
+                    let cur = self.settings.get();
+                    self.settings_modal
+                        .open_to(SettingsCategory::Connection, &cur);
+                }
+                chat::ChatAction::OpenMemory => self.nav = NavId::Memory,
+            }
+        }
         for act in memory_actions {
             match act {
                 MemoryAction::RevealIrNode(id) => {
@@ -844,7 +882,7 @@ impl eframe::App for PetardApp {
                     }
                 }
                 MemoryAction::AskAgent(text) => {
-                    apply_ask_agent(&mut self.chat_draft, &text);
+                    chat::apply_ask_agent(&mut self.chat_draft, &text);
                     self.nav = NavId::Agents;
                     self.focus_chat_composer = true;
                 }
@@ -1203,348 +1241,7 @@ fn draw_nav_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
     });
 }
 
-fn draw_agents_chat(
-    ui: &mut Ui,
-    t: &Tokens,
-    chat: &ChatState,
-    chat_slot: Arc<Mutex<ChatState>>,
-) {
-    // Header
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.label(
-            RichText::new("AGENT CHAT")
-                .strong()
-                .color(t.ink)
-                .size(13.0),
-        );
-        let (dot, label) = if !chat.reachable {
-            (t.danger, "Offline")
-        } else if chat.turn_busy() {
-            (t.cyan, "Busy")
-        } else if chat.has_chat_project() {
-            (t.ok, "Ready")
-        } else {
-            (t.muted, "Idle")
-        };
-        icons::status_dot(ui, dot);
-        ui.label(RichText::new(label).color(dot).size(12.0));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let provider = if chat.provider.is_empty() {
-                "provider -".to_string()
-            } else if chat.provider_ready {
-                format!("{} ready", chat.provider)
-            } else {
-                format!("{} (key needed)", chat.provider)
-            };
-            ui.label(RichText::new(provider).color(t.muted).size(11.0));
-            if !chat.session_id.is_empty() {
-                ui.label(RichText::new("·").color(t.muted));
-                ui.label(
-                    RichText::new(&chat.session_id)
-                        .color(t.muted)
-                        .monospace()
-                        .size(11.0),
-                );
-            }
-        });
-    });
-
-    // Toolbar - matching outline buttons
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let btn_h = 30.0;
-        let attach = egui::Button::new(RichText::new("Attach host").size(12.0).color(t.ink))
-            .fill(t.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.7)))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(112.0, btn_h));
-        if ui
-            .add_enabled(chat.reachable && !chat.turn_busy(), attach)
-            .on_hover_text("POST /api/host/start")
-            .clicked()
-        {
-            chat::attach(Arc::clone(&chat_slot));
-        }
-
-        let project = egui::Button::new(RichText::new("New chat project").size(12.0).color(t.ink))
-            .fill(t.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.7)))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(136.0, btn_h));
-        if ui
-            .add_enabled(chat.reachable && !chat.turn_busy(), project)
-            .on_hover_text("POST /api/project kind=chat")
-            .clicked()
-        {
-            chat::ensure_chat_project(Arc::clone(&chat_slot));
-        }
-
-        if let Some(p) = &chat.project {
-            framed_chip(
-                ui,
-                &format!("{} · {} · {}", p.name, p.kind, p.mount_status),
-                t.border,
-                t.bg_elevated,
-                t.muted,
-                None,
-            );
-        }
-    });
-
-    if let Some(err) = chat.action_error.as_ref().or(chat.last_error.as_ref()) {
-        ui.add_space(6.0);
-        Frame::NONE
-            .fill(t.danger.gamma_multiply(0.12))
-            .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.45)))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.label(RichText::new(err).color(t.danger).size(11.0));
-            });
-    }
-
-    // Message log fills the central page; composer is docked in its own bottom panel.
-    ui.add_space(8.0);
-    let log_h = ui.available_height().max(1.0);
-    ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), log_h),
-        Layout::top_down(Align::Min),
-        |ui| {
-            ui.set_min_height(log_h);
-            ui.set_max_height(log_h);
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .stick_to_bottom(true)
-                .id_salt("agents_chat_log")
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    if !chat.reachable {
-                        chat_empty_hint(
-                            ui,
-                            t,
-                            &format!(
-                                "Host unreachable - start the stack (surface {}), then Attach.",
-                                endpoints::current().surface_authority()
-                            ),
-                        );
-                    } else if chat.messages.is_empty() {
-                        chat_empty_hint(
-                            ui,
-                            t,
-                            if chat.has_chat_project() {
-                                "No messages yet - ask the host to run a turn."
-                            } else {
-                                "Attach the host, create a chat project, then send a message."
-                            },
-                        );
-                    }
-                    for msg in &chat.messages {
-                        ui.add_space(8.0);
-                        chat_bubble(ui, t, &msg.role, &msg.text);
-                    }
-                });
-        },
-    );
-}
-
-/// Pre-fills the Chat composer from Memory "Ask Agent": replaces an empty draft, else
-/// appends after a blank line so nothing the user typed is lost.
-fn apply_ask_agent(draft: &mut String, text: &str) {
-    if draft.trim().is_empty() {
-        *draft = text.to_string();
-    } else {
-        draft.push_str("\n\n");
-        draft.push_str(text);
-    }
-}
-
-/// Puts the caret after the last character of `text` in the `TextEdit` `id`, so a prefilled
-/// draft (Ask Agent) is typed into at its end.
-fn caret_to_end(ctx: &egui::Context, id: egui::Id, text: &str) {
-    let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-    let end = egui::text::CCursor::new(text.chars().count());
-    st.cursor
-        .set_char_range(Some(egui::text_selection::CCursorRange::one(end)));
-    st.store(ctx, id);
-}
-
-fn draw_agents_composer(
-    ui: &mut Ui,
-    t: &Tokens,
-    chat: &ChatState,
-    draft: &mut String,
-    chat_slot: Arc<Mutex<ChatState>>,
-    request_focus: bool,
-) {
-    let can_send = chat.reachable && chat.has_chat_project() && !chat.turn_busy();
-    let draft_id = ui.make_persistent_id(chat::COMPOSER_DRAFT_ID);
-    if request_focus {
-        ui.memory_mut(|m| m.request_focus(draft_id));
-        caret_to_end(ui.ctx(), draft_id, draft);
-    }
-    let draft_focused = ui.memory(|m| m.has_focus(draft_id));
-    let mut send_on_enter = false;
-    if draft_focused && can_send {
-        ui.input_mut(|i| {
-            i.events.retain(|e| match e {
-                egui::Event::Key {
-                    key: egui::Key::Enter,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if !modifiers.shift => {
-                    send_on_enter = true;
-                    false
-                }
-                _ => true,
-            });
-        });
-    }
-
-    // Use less than available height so the panel's deep-bg margin below stays visible
-    // (that gap is what keeps the bottom stroke/rounding from looking cut off).
-    let h = (ui.available_height() - 2.0).max(72.0);
-    let w = ui.available_width();
-    ui.allocate_ui_with_layout(Vec2::new(w, h), Layout::top_down(Align::Min), |ui| {
-        ui.set_min_size(Vec2::new(w, h));
-        ui.set_max_size(Vec2::new(w, h));
-        Frame::NONE
-            .fill(t.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.35)))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                let inner_h = ui.available_height().max(36.0);
-                ui.set_max_height(inner_h);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    let send_w = 88.0;
-                    let edit_w = (ui.available_width() - send_w - 12.0).max(120.0);
-                    let hint_h = 14.0_f32;
-                    let edit_h = (ui.available_height() - hint_h - 4.0).max(24.0);
-                    ui.vertical(|ui| {
-                        let edit = egui::TextEdit::multiline(draft)
-                            .id(draft_id)
-                            .desired_width(edit_w)
-                            .desired_rows(2)
-                            .hint_text("Message the host agent...")
-                            .font(egui::TextStyle::Body)
-                            .frame(false);
-                        ui.add_enabled_ui(can_send, |ui| {
-                            ui.set_min_height(edit_h);
-                            ui.set_max_height(edit_h);
-                            ui.add(edit);
-                        });
-                        ui.label(
-                            RichText::new("Enter to send / Shift+Enter for newline")
-                                .color(t.muted)
-                                .size(10.0),
-                        );
-                    });
-
-                    ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                        ui.add_space((edit_h - 36.0).max(0.0) * 0.35);
-                        let send = egui::Button::new(
-                            RichText::new("Send").size(13.0).color(Color32::WHITE),
-                        )
-                        .fill(t.purple_deep)
-                        .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(send_w, 36.0));
-                        let send_clicked = ui
-                            .add_enabled(can_send && !draft.trim().is_empty(), send)
-                            .clicked();
-                        if (send_clicked || send_on_enter) && can_send {
-                            let text = draft.trim().to_string();
-                            if !text.is_empty() {
-                                draft.clear();
-                                chat::send_message(Arc::clone(&chat_slot), text);
-                            }
-                        }
-                    });
-                });
-            });
-    });
-}
-
-fn chat_empty_hint(ui: &mut Ui, t: &Tokens, text: &str) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(24.0);
-        ui.label(RichText::new(text).color(t.muted).size(13.0));
-    });
-}
-
-fn chat_bubble(ui: &mut Ui, t: &Tokens, role: &str, text: &str) {
-    let (who, accent, fill, align_right, width_frac) = match role {
-        "user" => (
-            "You",
-            t.cyan,
-            Color32::from_rgba_unmultiplied(0x2E, 0xE6, 0xD6, 42),
-            true,
-            0.62,
-        ),
-        "system" => (
-            "System",
-            t.muted,
-            Color32::from_rgb(0x16, 0x1A, 0x24),
-            false,
-            0.88,
-        ),
-        _ => (
-            "Agent",
-            t.purple,
-            Color32::from_rgba_unmultiplied(0x7C, 0x5C, 0xFF, 48),
-            false,
-            0.62,
-        ),
-    };
-
-    let max_w = (ui.available_width() * width_frac).max(200.0);
-    ui.horizontal(|ui| {
-        let avail = ui.available_width();
-        let bubble_w = max_w.min(avail);
-        if align_right {
-            ui.add_space((avail - bubble_w).max(0.0));
-        }
-        ui.allocate_ui_with_layout(
-            Vec2::new(bubble_w, 0.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                Frame::NONE
-                    .fill(fill)
-                    .stroke(Stroke::new(1.25_f32, accent.gamma_multiply(0.65)))
-                    .corner_radius(CornerRadius {
-                        nw: if align_right { 12 } else { 4 },
-                        ne: if align_right { 4 } else { 12 },
-                        sw: 12,
-                        se: 12,
-                    })
-                    .inner_margin(egui::Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        ui.set_max_width(bubble_w - 8.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            icons::status_dot(ui, accent);
-                            ui.label(RichText::new(who).color(accent).strong().size(11.0));
-                        });
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(text).color(t.ink).size(13.0));
-                    });
-            },
-        );
-    });
-}
-
-fn draw_console(
-    ui: &mut Ui,
-    t: &Tokens,
-    bus: &BusState,
-    console_flash: &mut Option<ConsoleFlash>,
-) {
+fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState, console_flash: &mut Option<ConsoleFlash>) {
     let flash_intensity = console_flash.as_ref().map(|f| f.intensity()).unwrap_or(0.0);
     if flash_intensity <= 0.0 {
         *console_flash = None;
@@ -1702,6 +1399,32 @@ fn extract_latest_snapshot(review_feed: &Arc<Mutex<ReviewFeedState>>) -> Option<
     })
 }
 
+/// Read-only composer pill text: the host's model, else its provider, else a dash.
+fn chat_model_label(host: Option<&HostStatus>, chat: &ChatState) -> String {
+    let model = host.map(|h| h.model.trim()).unwrap_or("");
+    if !model.is_empty() {
+        return model.to_string();
+    }
+    if chat.provider.is_empty() {
+        "model -".into()
+    } else {
+        chat.provider.clone()
+    }
+}
+
+fn chat_model_tooltip(host: Option<&HostStatus>, chat: &ChatState) -> String {
+    let provider = host
+        .map(|h| h.provider.as_str())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(chat.provider.as_str());
+    let key = if chat.provider_ready {
+        "key ready"
+    } else {
+        "key needed"
+    };
+    format!("Provider {provider} ({key}). Change it in Settings > Run.")
+}
+
 fn extract_live_target_labels(ir_feed: &IrFeedState) -> Vec<String> {
     let Some(graph) = ir_feed.graph.as_ref() else {
         return Vec::new();
@@ -1745,29 +1468,6 @@ fn extract_live_target_labels(ir_feed: &IrFeedState) -> Vec<String> {
             }
         })
         .collect()
-}
-
-fn framed_chip(
-    ui: &mut Ui,
-    text: &str,
-    border: Color32,
-    fill: Color32,
-    ink: Color32,
-    dot: Option<Color32>,
-) {
-    Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(c) = dot {
-                    icons::status_dot(ui, c);
-                }
-                ui.label(RichText::new(text).color(ink).size(12.0));
-            });
-        });
 }
 
 fn spawn_status_poller(
@@ -2026,16 +1726,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ask_agent_prefills_an_empty_composer_and_appends_to_a_draft() {
-        let mut draft = String::new();
-        apply_ask_agent(&mut draft, "[Memory] About pid 40\nQuestion: ");
-        assert_eq!(draft, "[Memory] About pid 40\nQuestion: ");
-        let mut typed = "why is this 42?".to_string();
-        apply_ask_agent(&mut typed, "[Memory] About pid 40");
-        assert_eq!(typed, "why is this 42?\n\n[Memory] About pid 40");
-    }
-
-    #[test]
     fn nav_auto_collapses_below_threshold() {
         assert!(!is_nav_collapsed(None, 1280.0));
         assert!(!is_nav_collapsed(None, NAV_AUTO_COLLAPSE_WIDTH));
@@ -2144,18 +1834,6 @@ mod tests {
         });
         assert!(!fired_while_typing);
         assert_eq!(pref, Some(true));
-    }
-
-    #[test]
-    fn caret_to_end_places_the_composer_caret_after_the_prefilled_draft() {
-        let ctx = egui::Context::default();
-        let id = egui::Id::new("composer_caret_test");
-        let draft = "Explain 0x404000.\nQuestion: ";
-        caret_to_end(&ctx, id, draft);
-        let st = egui::text_edit::TextEditState::load(&ctx, id).expect("state stored");
-        let range = st.cursor.char_range().expect("caret set");
-        assert_eq!(range.primary.index, draft.chars().count());
-        assert_eq!(range.secondary.index, draft.chars().count());
     }
 
     #[test]
