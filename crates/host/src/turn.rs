@@ -20,7 +20,132 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::{publish_run, ChatMessage, HostState, HostStatus};
+use crate::{
+    publish_chat_state, publish_run, ChatMessage, ChatToolStep, HostState, HostStatus, InboxKind,
+    ThinkingSegment,
+};
+
+const PREVIEW_CAP: usize = 512;
+
+fn preview_cap(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out: String = trimmed.chars().take(PREVIEW_CAP).collect();
+    if trimmed.chars().count() > PREVIEW_CAP {
+        out.push_str("...");
+    }
+    Some(out)
+}
+
+fn active_assistant_mut(st: &mut HostState, msg_id: Option<u64>) -> Option<&mut ChatMessage> {
+    if let Some(id) = msg_id {
+        if st.chat.iter().any(|m| m.id == id) {
+            return st.chat_msg_mut(id);
+        }
+    }
+    crate::last_turn_placeholder(&mut st.chat)
+}
+
+async fn record_round_outcome(
+    state: &Arc<Mutex<HostState>>,
+    assistant_msg_id: Option<u64>,
+    round: u32,
+    outcome: &CompletionOutcome,
+    round_ms: u64,
+) {
+    if outcome.reasoning.is_none() && outcome.usage.is_none() {
+        return;
+    }
+    let mut st = state.lock().await;
+    let mut changed = false;
+    if let Some(msg) = active_assistant_mut(&mut st, assistant_msg_id) {
+        if let Some(text) = outcome.reasoning.as_ref() {
+            msg.thinking.push(ThinkingSegment {
+                round,
+                text: text.clone(),
+                duration_ms: Some(round_ms),
+            });
+            changed = true;
+        }
+        if let Some(u) = outcome.usage.as_ref() {
+            match msg.usage.as_mut() {
+                Some(existing) => existing.accumulate(u),
+                None => msg.usage = Some(u.clone()),
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        st.bump_chat_rev();
+        publish_chat_state(&mut st);
+    }
+}
+
+async fn record_tool_step_start(
+    state: &Arc<Mutex<HostState>>,
+    assistant_msg_id: Option<u64>,
+    round: u32,
+    call_id: &str,
+    name: &str,
+    args: &Value,
+) {
+    let args_preview = serde_json::to_string(args)
+        .ok()
+        .and_then(|s| preview_cap(&s));
+    let mut st = state.lock().await;
+    let mut changed = false;
+    if let Some(msg) = active_assistant_mut(&mut st, assistant_msg_id) {
+        msg.tool_steps.push(ChatToolStep {
+            id: call_id.to_string(),
+            op_id: None,
+            round,
+            name: name.to_string(),
+            status: "running".into(),
+            duration_ms: None,
+            args_preview,
+            output_preview: None,
+        });
+        changed = true;
+    }
+    if changed {
+        st.bump_chat_rev();
+        publish_chat_state(&mut st);
+    }
+}
+
+async fn record_tool_step_update(
+    state: &Arc<Mutex<HostState>>,
+    assistant_msg_id: Option<u64>,
+    call_id: &str,
+    status: &str,
+    duration_ms: Option<u64>,
+    op_id: Option<String>,
+    output_preview: Option<String>,
+) {
+    let mut st = state.lock().await;
+    let mut changed = false;
+    if let Some(msg) = active_assistant_mut(&mut st, assistant_msg_id) {
+        if let Some(step) = msg.tool_steps.iter_mut().rev().find(|s| s.id == call_id) {
+            step.status = status.to_string();
+            if let Some(ms) = duration_ms {
+                step.duration_ms = Some(ms);
+            }
+            if op_id.is_some() {
+                step.op_id = op_id;
+            }
+            if output_preview.is_some() {
+                step.output_preview = output_preview;
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        st.bump_chat_rev();
+        publish_chat_state(&mut st);
+    }
+}
 
 /// How often a cancellable wait re-checks the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(20);
@@ -170,10 +295,17 @@ async fn model_round(
     cfg: &ModelConfig,
     messages: &[ChatMsg],
     tools: &[Value],
+    assistant_msg_id: Option<u64>,
+    round: u32,
 ) -> Result<CompletionOutcome> {
     set_substate(state, Some(Substate::WaitingModel)).await;
+    let t0 = std::time::Instant::now();
     let out = cancellable(cancel, provider::chat_completions(cfg, messages, tools)).await;
+    let round_ms = t0.elapsed().as_millis() as u64;
     set_substate(state, None).await;
+    if let Ok(ref outcome) = out {
+        record_round_outcome(state, assistant_msg_id, round, outcome, round_ms).await;
+    }
     out
 }
 
@@ -380,14 +512,28 @@ fn build_args_equivalent(a: &Value, b: &Value) -> bool {
     sa == sb
 }
 
-pub async fn run_stub_turn(control: String, cancel: Arc<AtomicBool>, state: Arc<Mutex<HostState>>) {
+pub async fn run_stub_turn(
+    control: String,
+    cancel: Arc<AtomicBool>,
+    state: Arc<Mutex<HostState>>,
+    assistant_msg_id: Option<u64>,
+) {
+    let started_at = std::time::Instant::now();
     let result = stub_turn_inner(&control, &cancel, &state)
         .await
         .map(|ops| TurnStats {
             ops,
             ..TurnStats::default()
         });
-    finish_turn(&state, &cancel, result, "stub").await;
+    finish_turn(
+        &state,
+        &cancel,
+        result,
+        "stub",
+        assistant_msg_id,
+        started_at,
+    )
+    .await;
 }
 
 async fn stub_turn_inner(
@@ -458,9 +604,27 @@ pub async fn run_model_turn(
     state: Arc<Mutex<HostState>>,
     cfg: ModelConfig,
     user_text: String,
+    assistant_msg_id: Option<u64>,
 ) {
-    let result = model_turn_inner(&control, &cancel, &state, &cfg, &user_text).await;
-    finish_turn(&state, &cancel, result, "model").await;
+    let started_at = std::time::Instant::now();
+    let result = model_turn_inner(
+        &control,
+        &cancel,
+        &state,
+        &cfg,
+        &user_text,
+        assistant_msg_id,
+    )
+    .await;
+    finish_turn(
+        &state,
+        &cancel,
+        result,
+        "model",
+        assistant_msg_id,
+        started_at,
+    )
+    .await;
 }
 
 #[derive(Debug, Default)]
@@ -476,6 +640,7 @@ async fn model_turn_inner(
     state: &Arc<Mutex<HostState>>,
     cfg: &ModelConfig,
     user_text: &str,
+    assistant_msg_id: Option<u64>,
 ) -> Result<TurnStats> {
     {
         let mut st = state.lock().await;
@@ -809,7 +974,16 @@ async fn model_turn_inner(
         }
         stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
         note_rounds(state, &stats).await;
-        let outcome = model_round(state, cancel, &active_cfg, &messages, &openai_tools).await?;
+        let outcome = model_round(
+            state,
+            cancel,
+            &active_cfg,
+            &messages,
+            &openai_tools,
+            assistant_msg_id,
+            stats.model_rounds,
+        )
+        .await?;
         let tool_calls = provider::extract_tool_calls(&outcome.message);
 
         if tool_calls.is_empty() {
@@ -927,6 +1101,8 @@ async fn model_turn_inner(
                     name,
                     args,
                     inspect_ref,
+                    assistant_msg_id,
+                    stats.model_rounds,
                 )
                 .await?;
             if skipped {
@@ -1208,7 +1384,16 @@ async fn model_turn_inner(
             }
             stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
             note_rounds(state, &stats).await;
-            let outcome = model_round(state, cancel, &active_cfg, &messages, &openai_tools).await?;
+            let outcome = model_round(
+                state,
+                cancel,
+                &active_cfg,
+                &messages,
+                &openai_tools,
+                assistant_msg_id,
+                stats.model_rounds,
+            )
+            .await?;
             let tool_calls = provider::extract_tool_calls(&outcome.message);
             if tool_calls.is_empty() {
                 gate(state, cancel, Boundary::RoundEnd, None, None).await?;
@@ -1245,6 +1430,8 @@ async fn model_turn_inner(
                         name,
                         args,
                         &inspect,
+                        assistant_msg_id,
+                        stats.model_rounds,
                     )
                     .await?;
                 if skipped {
@@ -1334,7 +1521,16 @@ async fn model_turn_inner(
                 } else {
                     cfg.clone()
                 };
-            let outcome = model_round(state, cancel, &summary_cfg, &messages, &[]).await;
+            let outcome = model_round(
+                state,
+                cancel,
+                &summary_cfg,
+                &messages,
+                &[],
+                assistant_msg_id,
+                stats.model_rounds,
+            )
+            .await;
             if cancel.load(Ordering::SeqCst) {
                 return Err(anyhow!("cancelled"));
             }
@@ -1372,14 +1568,14 @@ async fn model_turn_inner(
 
     {
         let mut st = state.lock().await;
-        if let Some(placeholder) = crate::last_turn_placeholder(&mut st.chat) {
+        if let Some(placeholder) = active_assistant_mut(&mut st, assistant_msg_id) {
             placeholder.text = final_text;
         } else {
-            st.chat.push(ChatMessage {
-                role: "assistant".into(),
-                text: final_text,
-            });
+            let turn_id = st.run.turn_id.clone();
+            st.push_chat_msg("assistant", final_text, Some("final"), turn_id);
         }
+        st.bump_chat_rev();
+        publish_chat_state(&mut st);
     }
 
     Ok(stats)
@@ -1398,6 +1594,7 @@ async fn take_review_approval(state: &Arc<Mutex<HostState>>) -> Option<u32> {
 #[derive(Debug, Default)]
 struct ReviewRound {
     rejections: Vec<String>,
+    steers: Vec<String>,
     constraint_nudge: Option<String>,
 }
 
@@ -1405,20 +1602,30 @@ impl ReviewRound {
     fn into_messages(self) -> impl Iterator<Item = ChatMsg> {
         self.rejections
             .into_iter()
+            .chain(self.steers.into_iter().map(|s| format!("[User steer] {s}")))
             .chain(self.constraint_nudge)
             .map(ChatMsg::user)
     }
 }
 
-/// Drains rejections queued by `/review/feedback` and re-checks the constraints hash.
-/// Call only right before a model round so nothing is drained that the model will not see;
-/// anything still queued when the turn ends starts a revision turn in `finish_turn`.
+/// Drains rejections and native steer nudges queued in `turn_inbox` and re-checks the
+/// constraints hash. Call only right before a model round so nothing is drained that the
+/// model will not see; anything still queued when the turn ends starts a follow-up turn
+/// in `finish_turn` (unless the turn was stopped).
 async fn review_round(
     state: &Arc<Mutex<HostState>>,
     surface: &str,
     seen: &mut Option<ConstraintSet>,
 ) -> ReviewRound {
-    let rejections = std::mem::take(&mut state.lock().await.review_inbox);
+    let items = std::mem::take(&mut state.lock().await.turn_inbox);
+    let mut rejections = Vec::new();
+    let mut steers = Vec::new();
+    for item in items {
+        match item.kind {
+            InboxKind::Review => rejections.push(item.text),
+            InboxKind::Steer => steers.push(item.text),
+        }
+    }
     let constraint_nudge = match review_client::fetch_constraints(surface).await {
         Ok(now) => {
             let nudge = provider::constraint_change_nudge(seen.as_ref(), &now);
@@ -1432,6 +1639,7 @@ async fn review_round(
     };
     ReviewRound {
         rejections,
+        steers,
         constraint_nudge,
     }
 }
@@ -1683,6 +1891,8 @@ async fn host_local_exec_one(
         name.to_string(),
         args.clone(),
         &inspect,
+        None,
+        stats.model_rounds,
     )
     .await?;
     turn_tools.push(name.clone());
@@ -1972,9 +2182,15 @@ async fn execute_one_tool(
     name: String,
     args: Value,
     inspect: &InspectFreshness,
+    assistant_msg_id: Option<u64>,
+    round: u32,
 ) -> Result<(String, String, Value, bool, Option<String>, String, bool)> {
     if cancel.load(Ordering::SeqCst) {
         return Err(anyhow!("cancelled"));
+    }
+
+    if assistant_msg_id.is_some() {
+        record_tool_step_start(state, assistant_msg_id, round, &call_id, &name, &args).await;
     }
 
     // Skip redundant launch/inspect when live context is already fresh.
@@ -2003,12 +2219,36 @@ async fn execute_one_tool(
                 "reason": "inspect context fresh; reuse prior payload unless golden fails",
                 "tool": name,
             });
+            if assistant_msg_id.is_some() {
+                record_tool_step_update(
+                    state,
+                    assistant_msg_id,
+                    &call_id,
+                    "skipped",
+                    Some(0),
+                    None,
+                    Some("inspect context fresh".into()),
+                )
+                .await;
+            }
             end_call(state, &name, None).await;
             return Ok((call_id, name, result, true, None, summary, true));
         }
     }
 
     if gate(state, cancel, Boundary::Pre, Some(&name), Some(&args)).await? == GatePass::Skip {
+        if assistant_msg_id.is_some() {
+            record_tool_step_update(
+                state,
+                assistant_msg_id,
+                &call_id,
+                "skipped",
+                Some(0),
+                None,
+                Some("human approved proposal".into()),
+            )
+            .await;
+        }
         end_call(state, &name, None).await;
         let result = json!({
             "ok": false,
@@ -2067,8 +2307,26 @@ async fn execute_one_tool(
             }
         }
     };
-    let _duration_ms = t0.elapsed().as_millis() as u64;
-    let _ = _duration_ms;
+    let duration_ms = t0.elapsed().as_millis() as u64;
+    if assistant_msg_id.is_some() {
+        let op_id = result
+            .get("op_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let output_preview = serde_json::to_string(&result)
+            .ok()
+            .and_then(|s| preview_cap(&s));
+        record_tool_step_update(
+            state,
+            assistant_msg_id,
+            &call_id,
+            if board_ok { "ok" } else { "error" },
+            Some(duration_ms),
+            op_id,
+            output_preview,
+        )
+        .await;
+    }
     end_call(state, &name, Some((&result, board_ok))).await;
     gate(state, cancel, Boundary::Post, Some(&name), None).await?;
     Ok((
@@ -2235,13 +2493,19 @@ async fn finish_turn(
     cancel: &AtomicBool,
     result: Result<TurnStats>,
     kind: &str,
+    assistant_msg_id: Option<u64>,
+    started_at: std::time::Instant,
 ) {
     let mut st = state.lock().await;
+    // Capture before mutating `st.status`: if `run_stop` is in flight, never spawn a follow-up.
+    let stopping = cancel.load(Ordering::SeqCst) || st.status == HostStatus::Stopping;
     let completed = result.is_ok();
+    let elapsed_ms = started_at.elapsed().as_millis() as u64;
     let run_end = match &result {
+        Ok(_) if stopping => RunState::Idle,
         Ok(_) if st.run.proposed => RunState::AwaitingReview,
         Ok(_) => RunState::Idle,
-        Err(_) if cancel.load(Ordering::SeqCst) => RunState::Idle,
+        Err(_) if stopping => RunState::Idle,
         Err(_) => RunState::Error,
     };
     if let Ok(stats) = &result {
@@ -2267,15 +2531,23 @@ async fn finish_turn(
             st.rebuilds_this_turn = stats.rebuilds_this_turn;
             st.status = HostStatus::Idle;
             st.last_error = None;
-            if kind == "stub" {
-                if let Some(placeholder) = crate::last_turn_placeholder(&mut st.chat) {
+            if let Some(placeholder) = active_assistant_mut(&mut st, assistant_msg_id) {
+                if kind == "stub"
+                    && (placeholder.text.starts_with("Running stub")
+                        || placeholder.text.starts_with("Running model"))
+                {
                     placeholder.text = format!(
                         "Stub turn complete ({} tool calls: reset/launch/get_regs/project/reset).",
                         stats.ops
                     );
+                } else if placeholder.text.starts_with("Running stub")
+                    || placeholder.text.starts_with("Running model")
+                {
+                    placeholder.text = format!("Turn complete ({} tool call(s)).", stats.ops);
                 }
-            } else if let Some(placeholder) = crate::last_turn_placeholder(&mut st.chat) {
-                placeholder.text = format!("Turn complete ({} tool call(s)).", stats.ops);
+                placeholder.status = Some(if stopping { "stopped" } else { "final" }.into());
+                placeholder.rounds = Some(stats.model_rounds);
+                placeholder.duration_ms = Some(elapsed_ms);
             }
             tracing::info!(
                 ops = stats.ops,
@@ -2296,19 +2568,23 @@ async fn finish_turn(
             );
         }
         Err(e) => {
-            if cancel.load(Ordering::SeqCst) {
+            if stopping {
                 st.status = HostStatus::Idle;
                 st.last_error = None;
-                if let Some(placeholder) = crate::last_turn_placeholder(&mut st.chat) {
+                if let Some(placeholder) = active_assistant_mut(&mut st, assistant_msg_id) {
                     placeholder.text = "Turn stopped.".into();
+                    placeholder.status = Some("stopped".into());
+                    placeholder.duration_ms = Some(elapsed_ms);
                 }
                 tracing::info!(kind, "turn cancelled");
             } else {
                 st.status = HostStatus::Error;
                 st.last_error = Some(e.to_string());
                 tracing::error!(kind, "turn failed: {e:#}");
-                if let Some(placeholder) = crate::last_turn_placeholder(&mut st.chat) {
+                if let Some(placeholder) = active_assistant_mut(&mut st, assistant_msg_id) {
                     placeholder.text = format!("Turn failed: {e}");
+                    placeholder.status = Some("error".into());
+                    placeholder.duration_ms = Some(elapsed_ms);
                 }
             }
         }
@@ -2316,28 +2592,73 @@ async fn finish_turn(
     st.turn = None;
     st.cancel.store(false, Ordering::SeqCst);
     st.run.end_turn(run_end);
+    st.bump_chat_rev();
     publish_run(&mut st, None);
-    if completed {
-        resume_pending_review(&mut st, state);
+    publish_chat_state(&mut st);
+    if stopping || !completed {
+        let marked = st.drain_undelivered_steers();
+        if marked > 0 {
+            st.bump_chat_rev();
+            publish_chat_state(&mut st);
+        }
+    } else {
+        resume_pending_inbox(&mut st, state);
     }
 }
 
-/// Rejections that arrived after the turn's last model round start a revision turn.
-/// The feedback is already in chat, so without a model or project it is left there.
-fn resume_pending_review(st: &mut HostState, state: &Arc<Mutex<HostState>>) {
-    if st.status != HostStatus::Idle || st.review_inbox.is_empty() {
+/// Rejections or native steers that arrived after the turn's last model round start a
+/// follow-up turn. Without a model or project, late steers are marked `steer_undelivered`.
+fn resume_pending_inbox(st: &mut HostState, state: &Arc<Mutex<HostState>>) {
+    if st.status != HostStatus::Idle || st.turn_inbox.is_empty() {
         return;
     }
-    let pending = std::mem::take(&mut st.review_inbox);
     if !st.model.ready() || workspace_fs::require_project_root(st.project.as_ref()).is_err() {
+        let marked = st.drain_undelivered_steers();
+        if marked > 0 {
+            st.bump_chat_rev();
+            publish_chat_state(st);
+        }
         return;
     }
+    let pending = std::mem::take(&mut st.turn_inbox);
+    let combined = pending
+        .iter()
+        .map(|item| match item.kind {
+            InboxKind::Review => item.text.clone(),
+            InboxKind::Steer => format!("[User steer] {}", item.text),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
     tracing::info!(
         n = pending.len(),
-        "review feedback arrived late; starting revision turn"
+        "inbox item(s) arrived late; starting follow-up turn"
     );
-    st.chat.push(crate::turn_placeholder(true));
-    crate::spawn_chat_turn_locked(st, state, pending.join("\n\n"));
+    let assistant_id = crate::push_turn_placeholder(st, true);
+    if crate::spawn_chat_turn_locked(st, state, combined, Some(assistant_id)) {
+        let tid = st.run.turn_id.clone();
+        for item in &pending {
+            if let Some(id) = item.msg_id {
+                if let Some(msg) = st.chat_msg_mut(id) {
+                    msg.turn_id = tid.clone();
+                }
+            }
+        }
+        st.bump_chat_rev();
+        publish_chat_state(st);
+    } else {
+        st.chat.retain(|m| m.id != assistant_id);
+        for item in pending {
+            if item.kind == InboxKind::Steer {
+                if let Some(id) = item.msg_id {
+                    if let Some(msg) = st.chat_msg_mut(id) {
+                        msg.status = Some("steer_undelivered".into());
+                    }
+                }
+            }
+        }
+        st.bump_chat_rev();
+        publish_chat_state(st);
+    }
 }
 
 #[cfg(test)]
@@ -2381,8 +2702,7 @@ mod tests {
         state
             .lock()
             .await
-            .review_inbox
-            .push("[Human Review - Rejected rev 2]".into());
+            .push_review_inbox("[Human Review - Rejected rev 2]".into(), None);
         *hash.lock().unwrap() = "h2".into();
         let round = review_round(&state, &base, &mut seen).await;
         assert_eq!(
@@ -2395,7 +2715,7 @@ mod tests {
             "{nudge}"
         );
         assert_eq!(seen.as_ref().unwrap().hash, "h2");
-        assert!(state.lock().await.review_inbox.is_empty());
+        assert!(state.lock().await.turn_inbox.is_empty());
         let msgs: Vec<ChatMsg> = round.into_messages().collect();
         assert_eq!(msgs.len(), 2);
 
@@ -2407,7 +2727,7 @@ mod tests {
     async fn review_round_survives_unreachable_surface() {
         let base = closed_surface().await;
         let state = crate::tests::test_state(&base);
-        state.lock().await.review_inbox.push("reject".into());
+        state.lock().await.push_review_inbox("reject".into(), None);
         let mut seen = None;
         let round = review_round(&state, &base, &mut seen).await;
         assert_eq!(round.rejections, vec!["reject".to_string()]);
@@ -2449,10 +2769,9 @@ mod tests {
         let state = crate::tests::test_state("http://127.0.0.1:9");
         {
             let mut st = state.lock().await;
-            st.review_inbox
-                .push("[Human Review - Rejected rev 1]".into());
-            resume_pending_review(&mut st, &state);
-            assert!(st.review_inbox.is_empty());
+            st.push_review_inbox("[Human Review - Rejected rev 1]".into(), None);
+            resume_pending_inbox(&mut st, &state);
+            assert!(st.turn_inbox.is_empty());
             assert_eq!(st.status, HostStatus::Idle);
             assert!(st.turn.is_none());
         }

@@ -35,6 +35,28 @@ pub enum ProviderKind {
     Scripted,
 }
 
+const MAX_SCRIPT_DELAY_MS: u64 = 30_000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TokenUsage {
+    #[serde(default)]
+    pub prompt_tokens: u32,
+    #[serde(default)]
+    pub completion_tokens: u32,
+    #[serde(default)]
+    pub total_tokens: u32,
+}
+
+impl TokenUsage {
+    pub fn accumulate(&mut self, other: &TokenUsage) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(other.completion_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ScriptToolCall {
     #[serde(default)]
@@ -49,10 +71,17 @@ pub struct ScriptStep {
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
+    pub thinking: Option<String>,
+    #[serde(default)]
+    pub delay_ms: Option<u64>,
+    #[serde(default)]
+    pub usage: Option<TokenUsage>,
+    #[serde(default)]
     pub tool_calls: Vec<ScriptToolCall>,
 }
 
 pub type ScriptQueue = Arc<Mutex<VecDeque<ScriptStep>>>;
+pub type ScriptLog = Arc<Mutex<Vec<Vec<ChatMsg>>>>;
 
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
@@ -70,6 +99,8 @@ pub struct ModelConfig {
     pub scripted_opt_in: bool,
     /// Deterministic script queue consumed when `kind == ProviderKind::Scripted`.
     pub script_queue: ScriptQueue,
+    /// Recorded model-round inputs when `kind == ProviderKind::Scripted` (test assertions).
+    pub script_log: ScriptLog,
 }
 
 fn env_flag(name: &str) -> bool {
@@ -206,6 +237,7 @@ impl ModelConfig {
             max_rounds,
             scripted_opt_in: scripted_opt_in || kind == ProviderKind::Scripted,
             script_queue,
+            script_log: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -221,7 +253,16 @@ impl ModelConfig {
             max_rounds: DEFAULT_MAX_ROUNDS,
             scripted_opt_in: true,
             script_queue: Arc::new(Mutex::new(VecDeque::from(steps))),
+            script_log: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    #[cfg(test)]
+    pub fn script_log_snapshot(&self) -> Vec<Vec<ChatMsg>> {
+        self.script_log
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn label(&self) -> &str {
@@ -368,6 +409,62 @@ pub fn mcp_tools_to_openai(tools: &Value) -> Vec<Value> {
 pub struct CompletionOutcome {
     pub message: ChatMsg,
     pub finish_reason: String,
+    pub reasoning: Option<String>,
+    pub usage: Option<TokenUsage>,
+}
+
+pub fn parse_completion_response(parsed: &Value) -> Result<CompletionOutcome> {
+    let choice = parsed
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .ok_or_else(|| anyhow!("completions response missing choices"))?;
+    let message = choice
+        .get("message")
+        .cloned()
+        .ok_or_else(|| anyhow!("completions choice missing message"))?;
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("stop")
+        .to_string();
+
+    let role = message
+        .get("role")
+        .and_then(|r| r.as_str())
+        .unwrap_or("assistant")
+        .to_string();
+    let content = message.get("content").and_then(|c| {
+        if c.is_null() {
+            None
+        } else {
+            c.as_str().map(str::to_string)
+        }
+    });
+    let reasoning = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
+        .and_then(|r| r.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let tool_calls = message.get("tool_calls").cloned().filter(|v| !v.is_null());
+    let usage = parsed
+        .get("usage")
+        .and_then(|u| serde_json::from_value::<TokenUsage>(u.clone()).ok());
+
+    Ok(CompletionOutcome {
+        message: ChatMsg {
+            role,
+            content,
+            tool_calls,
+            tool_call_id: None,
+            name: None,
+        },
+        finish_reason,
+        reasoning,
+        usage,
+    })
 }
 
 pub async fn chat_completions(
@@ -376,7 +473,16 @@ pub async fn chat_completions(
     tools: &[Value],
 ) -> Result<CompletionOutcome> {
     if cfg.kind == ProviderKind::Scripted {
+        if let Ok(mut log) = cfg.script_log.lock() {
+            log.push(messages.to_vec());
+        }
         let next = cfg.script_queue.lock().ok().and_then(|mut q| q.pop_front());
+        if let Some(ms) = next.as_ref().and_then(|s| s.delay_ms) {
+            let capped = ms.min(MAX_SCRIPT_DELAY_MS);
+            if capped > 0 {
+                tokio::time::sleep(Duration::from_millis(capped)).await;
+            }
+        }
         return match next {
             Some(step) if !step.tool_calls.is_empty() => {
                 let calls: Vec<Value> =
@@ -408,6 +514,8 @@ pub async fn chat_completions(
                         name: None,
                     },
                     finish_reason: "tool_calls".into(),
+                    reasoning: step.thinking.filter(|s| !s.trim().is_empty()),
+                    usage: step.usage,
                 })
             }
             Some(step) => Ok(CompletionOutcome {
@@ -416,10 +524,14 @@ pub async fn chat_completions(
                         .unwrap_or_else(|| "scripted provider: step complete".into()),
                 ),
                 finish_reason: "stop".into(),
+                reasoning: step.thinking.filter(|s| !s.trim().is_empty()),
+                usage: step.usage,
             }),
             None => Ok(CompletionOutcome {
                 message: ChatMsg::assistant_text("scripted provider: script complete"),
                 finish_reason: "stop".into(),
+                reasoning: None,
+                usage: None,
             }),
         };
     }
@@ -461,45 +573,7 @@ pub async fn chat_completions(
         return Err(anyhow!("chat completions HTTP {status}: {snippet}"));
     }
     let parsed: Value = serde_json::from_str(&text).context("parse completions JSON")?;
-    let choice = parsed
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|a| a.first())
-        .ok_or_else(|| anyhow!("completions response missing choices"))?;
-    let message = choice
-        .get("message")
-        .cloned()
-        .ok_or_else(|| anyhow!("completions choice missing message"))?;
-    let finish_reason = choice
-        .get("finish_reason")
-        .and_then(|v| v.as_str())
-        .unwrap_or("stop")
-        .to_string();
-
-    let role = message
-        .get("role")
-        .and_then(|r| r.as_str())
-        .unwrap_or("assistant")
-        .to_string();
-    let content = message.get("content").and_then(|c| {
-        if c.is_null() {
-            None
-        } else {
-            c.as_str().map(str::to_string)
-        }
-    });
-    let tool_calls = message.get("tool_calls").cloned().filter(|v| !v.is_null());
-
-    Ok(CompletionOutcome {
-        message: ChatMsg {
-            role,
-            content,
-            tool_calls,
-            tool_call_id: None,
-            name: None,
-        },
-        finish_reason,
-    })
+    parse_completion_response(&parsed)
 }
 
 pub fn workspace_tool_schemas() -> Vec<Value> {
@@ -1563,5 +1637,56 @@ mod tests {
             review_feedback_message(&fb, d),
             "[Human Review - Approved rev 4] approved rev 4; stop editing. Note: ship it"
         );
+    }
+
+    #[test]
+    fn parse_completion_extracts_reasoning_content_fallback_and_usage() {
+        let with_reasoning_content = serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "fixed the loop",
+                    "reasoning_content": "checked bounds first"
+                }
+            }],
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 45,
+                "total_tokens": 165
+            }
+        });
+        let out = super::parse_completion_response(&with_reasoning_content).unwrap();
+        assert_eq!(out.message.content.as_deref(), Some("fixed the loop"));
+        assert_eq!(out.reasoning.as_deref(), Some("checked bounds first"));
+        assert_eq!(
+            out.usage,
+            Some(super::TokenUsage {
+                prompt_tokens: 120,
+                completion_tokens: 45,
+                total_tokens: 165
+            })
+        );
+
+        let with_reasoning_alias = serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "done",
+                    "reasoning": "fallback field"
+                }
+            }]
+        });
+        let out2 = super::parse_completion_response(&with_reasoning_alias).unwrap();
+        assert_eq!(out2.reasoning.as_deref(), Some("fallback field"));
+        assert_eq!(out2.usage, None);
+
+        let legacy_step: super::ScriptStep =
+            serde_json::from_value(serde_json::json!({ "text": "hello" })).unwrap();
+        assert_eq!(legacy_step.text.as_deref(), Some("hello"));
+        assert_eq!(legacy_step.thinking, None);
+        assert_eq!(legacy_step.delay_ms, None);
+        assert_eq!(legacy_step.usage, None);
     }
 }

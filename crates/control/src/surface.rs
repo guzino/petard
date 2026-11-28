@@ -1963,4 +1963,49 @@ mod tests {
             "Project A constraint must not appear in Project B"
         );
     }
+
+    #[tokio::test]
+    async fn chat_steer_route_maps_and_forwards_status_and_body() {
+        let path = "/api/chat/steer";
+        assert!(path == "/api/chat" || path.starts_with("/api/chat/"));
+        let sub = path.trim_start_matches("/api");
+        assert_eq!(sub, "/chat/steer");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for (code, resp_body) in [
+                (
+                    200u16,
+                    json!({ "ok": true, "accepted": "steer", "turn_id": "t-1", "agent_id": "primary" }),
+                ),
+                (409u16, json!({ "ok": false, "error": "stale_turn" })),
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let raw = read_http_message(&mut sock, 64 * 1024).await.unwrap();
+                let req = String::from_utf8_lossy(&raw);
+                assert!(req.starts_with("POST /chat/steer HTTP/1.1"), "{req}");
+                let bytes = resp_body.to_string().into_bytes();
+                write_http(&mut sock, code, "application/json", &bytes)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let payload = br#"{"message":"focus on 0x401000","turn_id":"t-1"}"#;
+        let (code, body) = forward_http(&addr.to_string(), "POST", sub, payload)
+            .await
+            .unwrap();
+        assert_eq!(code, 200);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["accepted"], "steer");
+        assert_eq!(parsed["agent_id"], "primary");
+
+        let (code2, body2) = forward_http(&addr.to_string(), "POST", sub, payload)
+            .await
+            .unwrap();
+        assert_eq!(code2, 409);
+        let parsed2: Value = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(parsed2["error"], "stale_turn");
+    }
 }

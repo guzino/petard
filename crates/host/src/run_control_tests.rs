@@ -206,6 +206,7 @@ async fn rig(reply: Reply, gated: bool, older_control: bool) -> Rig {
         max_rounds: 8,
         scripted_opt_in: false,
         script_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        script_log: Arc::new(std::sync::Mutex::new(Vec::new())),
     };
     let mut st = HostState::new(control, std::env::temp_dir(), cfg);
     st.surface_url = surface_url;
@@ -231,12 +232,14 @@ async fn rig(reply: Reply, gated: bool, older_control: bool) -> Rig {
 impl Rig {
     async fn start(&self, text: &str) {
         let mut st = self.state.lock().await;
-        st.chat.push(ChatMessage {
-            role: "user".into(),
-            text: text.into(),
-        });
-        st.chat.push(turn_placeholder(true));
-        assert!(spawn_chat_turn_locked(&mut st, &self.state, text.into()));
+        st.push_chat_msg("user", text.into(), None, None);
+        let aid = push_turn_placeholder(&mut st, true);
+        assert!(spawn_chat_turn_locked(
+            &mut st,
+            &self.state,
+            text.into(),
+            Some(aid)
+        ));
     }
 
     fn executed(&self) -> Vec<String> {
@@ -1077,6 +1080,7 @@ async fn guard_refresh_retries_until_control_listens() {
         max_rounds: 8,
         scripted_opt_in: false,
         script_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        script_log: Arc::new(std::sync::Mutex::new(Vec::new())),
     };
     let state = Arc::new(Mutex::new(HostState::new(
         "127.0.0.1:1".into(),
@@ -1519,15 +1523,13 @@ async fn m1_4_scripted_turn_forwards_meta_pauses_with_memory_preview_and_execute
     // Start the real turn loop.
     let (turn_id, session_id) = {
         let mut st = state.lock().await;
-        st.chat.push(ChatMessage {
-            role: "user".into(),
-            text: "run scripted memory patch".into(),
-        });
-        st.chat.push(turn_placeholder(true));
+        st.push_chat_msg("user", "run scripted memory patch".into(), None, None);
+        let aid = push_turn_placeholder(&mut st, true);
         assert!(spawn_chat_turn_locked(
             &mut st,
             &state,
-            "run scripted memory patch".into()
+            "run scripted memory patch".into(),
+            Some(aid)
         ));
         (st.run.turn_id.clone().unwrap(), st.session_id.clone())
     };
@@ -1615,10 +1617,12 @@ async fn m1_4_scripted_turn_reject_at_mutation_gate_never_executes_write_memory(
                 name: "write_memory".into(),
                 arguments: json!({ "addr": "0x401000", "data": "9090" }),
             }],
+            ..Default::default()
         },
         provider::ScriptStep {
             text: Some("unreachable".into()),
             tool_calls: vec![],
+            ..Default::default()
         },
     ];
     let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(steps));
@@ -1629,15 +1633,13 @@ async fn m1_4_scripted_turn_reject_at_mutation_gate_never_executes_write_memory(
     let state = Arc::new(Mutex::new(st));
     let turn_id = {
         let mut st = state.lock().await;
-        st.chat.push(ChatMessage {
-            role: "user".into(),
-            text: "blocked write".into(),
-        });
-        st.chat.push(turn_placeholder(true));
+        st.push_chat_msg("user", "blocked write".into(), None, None);
+        let aid = push_turn_placeholder(&mut st, true);
         assert!(spawn_chat_turn_locked(
             &mut st,
             &state,
-            "blocked write".into()
+            "blocked write".into(),
+            Some(aid)
         ));
         st.run.turn_id.clone().unwrap()
     };
@@ -1716,10 +1718,12 @@ async fn d_m6_mcp_tools_never_emit_duplicate_host_op_and_multi_read_runs_all_rea
                     arguments: json!({ "addr": "0x404158", "len": 8 }),
                 },
             ],
+            ..Default::default()
         },
         provider::ScriptStep {
             text: Some("two reads completed".into()),
             tool_calls: vec![],
+            ..Default::default()
         },
     ];
     let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(steps));
@@ -1730,15 +1734,13 @@ async fn d_m6_mcp_tools_never_emit_duplicate_host_op_and_multi_read_runs_all_rea
     let state = Arc::new(Mutex::new(st));
     {
         let mut st = state.lock().await;
-        st.chat.push(ChatMessage {
-            role: "user".into(),
-            text: "read two globals".into(),
-        });
-        st.chat.push(turn_placeholder(true));
+        st.push_chat_msg("user", "read two globals".into(), None, None);
+        let aid = push_turn_placeholder(&mut st, true);
         assert!(spawn_chat_turn_locked(
             &mut st,
             &state,
-            "read two globals".into()
+            "read two globals".into(),
+            Some(aid)
         ));
     }
 
@@ -1823,10 +1825,12 @@ async fn d_m16_chat_mid_turn_returns_409_busy_without_dropping_or_orphaning_plac
                 name: "write_memory".into(),
                 arguments: json!({ "addr": "0x401000", "data": "90" }),
             }],
+            ..Default::default()
         },
         provider::ScriptStep {
             text: Some("done".into()),
             tool_calls: vec![],
+            ..Default::default()
         },
     ];
     let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(steps));
@@ -1847,12 +1851,14 @@ async fn d_m16_chat_mid_turn_returns_409_busy_without_dropping_or_orphaning_plac
     let state = Arc::new(Mutex::new(st));
     let turn_id = {
         let mut st = state.lock().await;
-        st.chat.push(ChatMessage {
-            role: "user".into(),
-            text: "first".into(),
-        });
-        st.chat.push(turn_placeholder(true));
-        assert!(spawn_chat_turn_locked(&mut st, &state, "first".into()));
+        st.push_chat_msg("user", "first".into(), None, None);
+        let aid = push_turn_placeholder(&mut st, true);
+        assert!(spawn_chat_turn_locked(
+            &mut st,
+            &state,
+            "first".into(),
+            Some(aid)
+        ));
         st.run.turn_id.clone().unwrap()
     };
 
@@ -1917,4 +1923,530 @@ async fn d_m16_chat_mid_turn_returns_409_busy_without_dropping_or_orphaning_plac
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+fn c0_chat_project(tag: &str) -> Project {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "petard-c0-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    Project {
+        id: format!("proj-{tag}"),
+        name: tag.into(),
+        kind: "chat".into(),
+        toolchain: "none".into(),
+        source: None,
+        workspace_path: dir.display().to_string(),
+        mount_status: "ready".into(),
+        mount_note: String::new(),
+    }
+}
+
+async fn http_roundtrip(
+    state: &Arc<Mutex<HostState>>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st_http = Arc::clone(state);
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        handle_http(&mut sock, st_http).await.unwrap();
+    });
+    let payload = body.map(|b| b.to_string()).unwrap_or_default();
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    sock.read_to_string(&mut raw).await.unwrap();
+    let code = raw
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let json_body = raw
+        .split_once("\r\n\r\n")
+        .and_then(|(_, b)| serde_json::from_str::<Value>(b).ok())
+        .unwrap_or(Value::Null);
+    (code, json_body)
+}
+
+#[tokio::test]
+async fn c0_concurrent_chat_posts_are_atomic_one_200_one_409_no_orphan_placeholder() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let steps = vec![provider::ScriptStep {
+        text: Some("only one turn".into()),
+        delay_ms: Some(150),
+        ..Default::default()
+    }];
+    let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(steps));
+    st.surface_url = surface_url;
+    st.project = Some(c0_chat_project("atomic"));
+    let state = Arc::new(Mutex::new(st));
+
+    let a = json!({ "message": "alpha" });
+    let b = json!({ "message": "beta" });
+    let ((c1, b1), (c2, b2)) =
+        tokio::join!(handle_chat_post(&state, &a), handle_chat_post(&state, &b));
+    let mut codes = [c1, c2];
+    codes.sort();
+    assert_eq!(codes, [200, 409], "b1={b1}, b2={b2}");
+    let (ok_body, busy_body) = if c1 == 200 { (&b1, &b2) } else { (&b2, &b1) };
+    assert_eq!(ok_body["agent_id"], "primary");
+    assert!(ok_body["turn_id"].as_str().is_some());
+    assert!(ok_body["rev"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(busy_body["error"], "turn_busy");
+
+    // Wait for the winning turn to finish.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if state.lock().await.turn.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let st = state.lock().await;
+    assert_eq!(
+        st.chat.len(),
+        2,
+        "must have exactly 1 user + 1 assistant message, no orphan"
+    );
+    assert_eq!(st.chat[1].status.as_deref(), Some("final"));
+}
+
+#[tokio::test]
+async fn c0_chat_steer_delivers_user_steer_and_records_thinking_steps_usage_and_chat_state() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let recorded_paths: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rp = Arc::clone(&recorded_paths);
+    let surface_url = mock_memory_surface(move |method, path| {
+        rp.lock()
+            .unwrap()
+            .push((method.to_string(), path.to_string()));
+        (200, json!({ "ok": true }))
+    })
+    .await;
+
+    let steps = vec![
+        provider::ScriptStep {
+            text: None,
+            thinking: Some("inspecting target memory".into()),
+            usage: Some(provider::TokenUsage {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                total_tokens: 120,
+            }),
+            tool_calls: vec![provider::ScriptToolCall {
+                id: Some("call-steer-wm".into()),
+                name: "write_memory".into(),
+                arguments: json!({ "addr": "0x401000", "data": "90" }),
+            }],
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("done with steer".into()),
+            thinking: Some("incorporating user steer".into()),
+            usage: Some(provider::TokenUsage {
+                prompt_tokens: 150,
+                completion_tokens: 30,
+                total_tokens: 180,
+            }),
+            ..Default::default()
+        },
+    ];
+    let model_cfg = ModelConfig::scripted(steps);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.debugger.attached = true;
+    st.debugger.pid = Some(9090);
+    st.run.default_mode = Mode::MutationGate;
+    st.project = Some(c0_chat_project("steer"));
+    let state = Arc::new(Mutex::new(st));
+
+    let (code, start_body) =
+        handle_chat_post(&state, &json!({ "message": "patch 0x401000" })).await;
+    assert_eq!(code, 200, "{start_body}");
+    let turn_id = start_body["turn_id"].as_str().unwrap().to_string();
+    let assistant_id = start_body["assistant_message_id"].as_u64().unwrap();
+
+    // Wait for MutationGate pause on write_memory.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pause_id = loop {
+        let run = state.lock().await.run_json();
+        if run["state"] == "paused" {
+            break pause_id(&run);
+        }
+        assert!(Instant::now() < deadline, "never paused");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    // Send native steer while paused.
+    let (sc, sb) = handle_chat_steer(
+        &state,
+        &json!({ "message": "focus on 0x401000 only", "turn_id": turn_id }),
+    )
+    .await;
+    assert_eq!(sc, 200, "{sb}");
+    assert_eq!(sb["accepted"], "steer");
+    assert_eq!(sb["agent_id"], "primary");
+
+    // Release the MutationGate so round 2 runs and consumes the steer.
+    let (ac, ab) = handle_run_control(
+        &state,
+        &json!({
+            "action": "resume",
+            "request_id": rid(),
+            "turn_id": turn_id,
+            "pause_id": pause_id,
+        }),
+    )
+    .await;
+    assert_eq!(ac, 200, "{ab}");
+
+    // Wait for turn completion.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if state.lock().await.turn.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "turn never finished");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Verify model round 2 received `[User steer] ...` and Constraints were never written.
+    let log = model_cfg.script_log_snapshot();
+    assert_eq!(log.len(), 2, "expected 2 model rounds");
+    assert!(
+        log[1].iter().any(|m| m.role == "user"
+            && m.content.as_deref() == Some("[User steer] focus on 0x401000 only")),
+        "round 2 must contain [User steer]: {:?}",
+        log[1]
+    );
+    let seen = recorded_paths.lock().unwrap().clone();
+    assert!(
+        !seen
+            .iter()
+            .any(|(m, p)| m == "POST" && p == "/api/constraints"),
+        "steer must never write to Constraints: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|(m, p)| m == "POST" && p == "/events/chat_state"),
+        "expected /events/chat_state push: {seen:?}"
+    );
+
+    // Verify structured ChatMessage fields on the assistant message.
+    let st = state.lock().await;
+    let asst = st.chat.iter().find(|m| m.id == assistant_id).unwrap();
+    assert_eq!(asst.text, "done with steer");
+    assert_eq!(asst.status.as_deref(), Some("final"));
+    assert_eq!(asst.agent_id, "primary");
+    assert_eq!(asst.rounds, Some(2));
+    assert!(asst.duration_ms.is_some());
+    assert_eq!(asst.thinking.len(), 2);
+    assert_eq!(asst.thinking[0].text, "inspecting target memory");
+    assert_eq!(asst.thinking[1].text, "incorporating user steer");
+    assert_eq!(asst.tool_steps.len(), 1);
+    assert_eq!(asst.tool_steps[0].name, "write_memory");
+    assert_eq!(asst.tool_steps[0].status, "ok");
+    assert_eq!(
+        asst.usage,
+        Some(provider::TokenUsage {
+            prompt_tokens: 250,
+            completion_tokens: 50,
+            total_tokens: 300,
+        })
+    );
+}
+
+#[tokio::test]
+async fn c0_chat_steer_409_idle_and_stale_turn_and_400_unsupported_agent() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let steps = vec![provider::ScriptStep {
+        text: None,
+        tool_calls: vec![provider::ScriptToolCall {
+            id: Some("c-gate".into()),
+            name: "write_memory".into(),
+            arguments: json!({ "addr": "0x401000", "data": "90" }),
+        }],
+        ..Default::default()
+    }];
+    let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(steps));
+    st.surface_url = surface_url;
+    st.debugger.attached = true;
+    st.debugger.pid = Some(9191);
+    st.run.default_mode = Mode::MutationGate;
+    st.project = Some(c0_chat_project("steer-err"));
+    let state = Arc::new(Mutex::new(st));
+
+    // Idle -> 409 no_active_turn
+    let (c, b) = handle_chat_steer(&state, &json!({ "message": "nudge", "turn_id": "t-1" })).await;
+    assert_eq!(c, 409, "{b}");
+    assert_eq!(b["error"], "no_active_turn");
+
+    // Unsupported agent_id -> 400
+    let (c, b) = handle_chat_post(
+        &state,
+        &json!({ "message": "hi", "agent_id": "subagent-2" }),
+    )
+    .await;
+    assert_eq!(c, 400, "{b}");
+    assert_eq!(b["error"], "unsupported_agent_id");
+
+    // Start a turn and wait for pause.
+    let (c, sb) = handle_chat_post(&state, &json!({ "message": "start" })).await;
+    assert_eq!(c, 200, "{sb}");
+    let turn_id = sb["turn_id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if state.lock().await.run_json()["state"] == "paused" {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Wrong turn_id -> 409 stale_turn
+    let (c, b) = handle_chat_steer(
+        &state,
+        &json!({ "message": "nudge", "turn_id": "stale-id" }),
+    )
+    .await;
+    assert_eq!(c, 409, "{b}");
+    assert_eq!(b["error"], "stale_turn");
+    assert_eq!(b["active_turn_id"], turn_id);
+
+    run_stop(&state, false, false).await;
+}
+
+#[tokio::test]
+async fn c0_late_steer_after_last_model_round_triggers_followup_turn() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let steps = vec![
+        provider::ScriptStep {
+            text: Some("first finished".into()),
+            delay_ms: Some(180),
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("followup finished".into()),
+            ..Default::default()
+        },
+    ];
+    let model_cfg = ModelConfig::scripted(steps);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.project = Some(c0_chat_project("late-steer"));
+    let state = Arc::new(Mutex::new(st));
+
+    let (c, sb) = handle_chat_post(&state, &json!({ "message": "initial" })).await;
+    assert_eq!(c, 200, "{sb}");
+    let turn_id = sb["turn_id"].as_str().unwrap().to_string();
+
+    // Wait until round 1 has already started sleeping in chat_completions.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if !model_cfg.script_log_snapshot().is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (sc, steer_body) = handle_chat_steer(
+        &state,
+        &json!({ "message": "late nudge", "turn_id": turn_id }),
+    )
+    .await;
+    assert_eq!(sc, 200, "{steer_body}");
+
+    // Both turns should complete.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = {
+            let st = state.lock().await;
+            st.turns_completed >= 2 && st.turn.is_none()
+        };
+        if done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "follow-up turn never finished");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let log = model_cfg.script_log_snapshot();
+    assert_eq!(log.len(), 2);
+    assert!(
+        log[1].iter().any(|m| m
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("[User steer] late nudge")),
+        "follow-up turn should include late steer: {:?}",
+        log[1]
+    );
+}
+
+#[tokio::test]
+async fn c0_stop_drops_pending_steer_marks_undelivered_and_spawns_no_followup() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let steps = vec![
+        provider::ScriptStep {
+            text: None,
+            tool_calls: vec![provider::ScriptToolCall {
+                id: Some("c-stop-steer".into()),
+                name: "write_memory".into(),
+                arguments: json!({ "addr": "0x401000", "data": "90" }),
+            }],
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("must not run".into()),
+            ..Default::default()
+        },
+    ];
+    let model_cfg = ModelConfig::scripted(steps);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.debugger.attached = true;
+    st.debugger.pid = Some(9292);
+    st.run.default_mode = Mode::MutationGate;
+    st.project = Some(c0_chat_project("stop-steer"));
+    let state = Arc::new(Mutex::new(st));
+
+    let (c, sb) = handle_chat_post(&state, &json!({ "message": "start" })).await;
+    assert_eq!(c, 200, "{sb}");
+    let turn_id = sb["turn_id"].as_str().unwrap().to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if state.lock().await.run_json()["state"] == "paused" {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (sc, steer_body) = handle_chat_steer(
+        &state,
+        &json!({ "message": "queued before stop", "turn_id": turn_id }),
+    )
+    .await;
+    assert_eq!(sc, 200, "{steer_body}");
+    let steer_msg_id = steer_body["message_id"].as_u64().unwrap();
+
+    run_stop(&state, false, false).await;
+
+    let st = state.lock().await;
+    assert_eq!(st.status, HostStatus::Idle);
+    assert!(st.turn.is_none());
+    assert!(st.turn_inbox.is_empty());
+    let steer_msg = st.chat.iter().find(|m| m.id == steer_msg_id).unwrap();
+    assert_eq!(steer_msg.status.as_deref(), Some("steer_undelivered"));
+    assert_eq!(
+        model_cfg.script_log_snapshot().len(),
+        1,
+        "stop must not spawn a follow-up turn"
+    );
+}
+
+#[tokio::test]
+async fn c0_project_post_returns_409_mid_turn_without_clearing_chat() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let steps = vec![provider::ScriptStep {
+        text: None,
+        tool_calls: vec![provider::ScriptToolCall {
+            id: Some("c-proj".into()),
+            name: "write_memory".into(),
+            arguments: json!({ "addr": "0x401000", "data": "90" }),
+        }],
+        ..Default::default()
+    }];
+    let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(steps));
+    st.surface_url = surface_url;
+    st.debugger.attached = true;
+    st.debugger.pid = Some(9393);
+    st.run.default_mode = Mode::MutationGate;
+    st.project = Some(c0_chat_project("proj-guard"));
+    let state = Arc::new(Mutex::new(st));
+
+    let (c, sb) = handle_chat_post(&state, &json!({ "message": "work" })).await;
+    assert_eq!(c, 200, "{sb}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if state.lock().await.run_json()["state"] == "paused" {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (code, body) = http_roundtrip(
+        &state,
+        "POST",
+        "/project",
+        Some(json!({ "name": "new-proj", "kind": "chat" })),
+    )
+    .await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["error"], "turn_busy");
+    assert_eq!(
+        state.lock().await.chat.len(),
+        2,
+        "POST /project 409 must not clear chat"
+    );
+
+    run_stop(&state, false, false).await;
+}
+
+#[tokio::test]
+async fn c0_get_chat_since_rev_short_circuits_and_d10_defaults_agent_id() {
+    let state = crate::tests::test_state("http://127.0.0.1:9");
+    {
+        let mut st = state.lock().await;
+        st.push_chat_msg("user", "hello".into(), None, None);
+        st.bump_chat_rev();
+    }
+
+    let (c1, b1) = http_roundtrip(&state, "GET", "/chat", None).await;
+    assert_eq!(c1, 200, "{b1}");
+    assert_eq!(b1["unchanged"], false);
+    assert_eq!(b1["agent_id"], "primary");
+    assert_eq!(b1["chat"].as_array().unwrap().len(), 1);
+    let rev = b1["rev"].as_u64().unwrap();
+    assert!(rev >= 1);
+
+    let (c2, b2) = http_roundtrip(&state, "GET", &format!("/chat?since_rev={rev}"), None).await;
+    assert_eq!(c2, 200, "{b2}");
+    assert_eq!(b2["unchanged"], true);
+    assert_eq!(b2["rev"], rev);
+    assert_eq!(b2["agent_id"], "primary");
+    assert!(b2.get("chat").is_none());
+
+    // D10 backward compatibility: legacy ChatMessage JSON defaults agent_id to "primary".
+    let legacy: ChatMessage = serde_json::from_value(json!({
+        "role": "user",
+        "text": "legacy message"
+    }))
+    .unwrap();
+    assert_eq!(legacy.agent_id, "primary");
+    assert_eq!(legacy.id, 0);
+    assert!(legacy.thinking.is_empty());
+    assert!(legacy.tool_steps.is_empty());
+    assert!(legacy.usage.is_none());
 }
