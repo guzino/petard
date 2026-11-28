@@ -12,12 +12,12 @@
 #[path = "markdown.rs"]
 pub mod markdown;
 
-use super::client::{ChatMessage, GateResolution};
+use super::client::{ChatMessage, ChatToolStep, GateResolution};
 use super::layout;
 use super::timeline::{self, TimelineLink};
 use crate::icons;
 use crate::theme::Tokens;
-use crate::transport::{RunSnapshot, RunState, RunSubstate};
+use crate::transport::{PauseBoundary, PauseReason, RunSnapshot, RunState, RunSubstate};
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, Vec2,
@@ -85,6 +85,8 @@ pub struct StreamState {
     pub waiting_model_since: Option<Instant>,
     /// Host run state for the active turn's status line; `None` when the host is unknown.
     pub live_run: Option<LiveRun>,
+    /// The running tool step (`id` or name) and when the stream first saw it running.
+    running_step: Option<(String, Instant)>,
     /// User message text queued for composer reuse when the user clicks `Reuse`.
     pending_reuse: Option<String>,
     /// Deep links clicked during the current frame, drained by `main.rs`.
@@ -109,6 +111,7 @@ impl Default for StreamState {
             copied_feedback: None,
             waiting_model_since: None,
             live_run: None,
+            running_step: None,
             pending_reuse: None,
             pending_links: Vec::new(),
         }
@@ -159,6 +162,30 @@ impl StreamState {
             used: r.rounds.used,
             budget: r.rounds.budget,
             nudge: r.rounds.nudge,
+            pause: r
+                .pause
+                .as_ref()
+                .filter(|_| matches!(r.state, RunState::Paused | RunState::Pausing))
+                .map(|p| LivePause {
+                    reason: p.reason,
+                    boundary: p.boundary,
+                    tool: p.tool.clone().filter(|s| !s.is_empty()),
+                    target: p
+                        .memory_preview
+                        .as_ref()
+                        .map(|m| {
+                            let addr = if m.addr_hex.is_empty() {
+                                format!("0x{:x}", m.addr)
+                            } else {
+                                m.addr_hex.clone()
+                            };
+                            format!("{addr} +{} B", m.len)
+                        })
+                        .or_else(|| {
+                            Some(p.summary.split_whitespace().collect::<Vec<_>>().join(" "))
+                                .filter(|s| !s.is_empty())
+                        }),
+                }),
         });
     }
 
@@ -303,7 +330,7 @@ pub fn show(
             });
         });
     });
-    if state.waiting_model_since.is_some() {
+    if state.waiting_model_since.is_some() || state.running_step.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
     state.observe(
@@ -625,11 +652,22 @@ fn assistant_message(
     render_gate_resolutions(ui, t, &msg.gate_resolutions, &mut state.pending_links);
 
     if msg.is_placeholder() {
-        let live = is_active_assistant
-            .then_some(state.live_run.as_ref())
-            .flatten()
-            .and_then(|run| live_status_line(run, msg));
-        let text = live.as_deref().unwrap_or(&msg.text);
+        let live = if is_active_assistant {
+            let step_key =
+                running_step(msg).map(|s| s.id.clone().unwrap_or_else(|| s.name.clone()));
+            if state.running_step.as_ref().map(|(k, _)| k) != step_key.as_ref() {
+                state.running_step = step_key.map(|k| (k, Instant::now()));
+            }
+            let elapsed =
+                waiting_elapsed.or_else(|| state.running_step.as_ref().map(|(_, at)| at.elapsed()));
+            state
+                .live_run
+                .as_ref()
+                .and_then(|run| live_status_line(run, msg, elapsed))
+        } else {
+            None
+        };
+        let text = live.unwrap_or_else(|| placeholder_fallback(&msg.text).to_string());
         ui.add(Label::new(RichText::new(text).size(13.5).color(t.muted).italics()).wrap());
     } else {
         let md_out = markdown::render(
@@ -686,29 +724,94 @@ fn assistant_message(
 }
 
 /// Run fields behind the active turn's status line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveRun {
     pub state: RunState,
     pub substate: Option<RunSubstate>,
     pub used: u32,
     pub budget: u32,
     pub nudge: u32,
+    /// What the run is paused on; only set while pausing or paused.
+    pub pause: Option<LivePause>,
+}
+
+/// The pause behind a paused run, reduced to what one status line can show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePause {
+    pub reason: PauseReason,
+    pub boundary: PauseBoundary,
+    pub tool: Option<String>,
+    /// Gated write target such as `0x1000 +4 B`, else the host's one-line call summary.
+    pub target: Option<String>,
+}
+
+const STATUS_DETAIL_MAX: usize = 60;
+
+fn running_step(msg: &ChatMessage) -> Option<&ChatToolStep> {
+    msg.tool_steps
+        .iter()
+        .rev()
+        .find(|s| s.status.as_deref() == Some("running") && !s.name.is_empty())
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max.saturating_sub(3)).collect();
+        format!("{}...", head.trim_end())
+    }
+}
+
+/// Host placeholder text to show when there is no live run state. Host turn shells (including
+/// the older `Running model tool loop against control` copy) read as a neutral `Working...`.
+pub fn placeholder_fallback(text: &str) -> &str {
+    if text.starts_with("Running model") || text.starts_with("Running stub") {
+        "Working..."
+    } else {
+        text
+    }
 }
 
 /// What the active turn is doing right now, for the line under its timeline, for example
-/// `Running exec_test... (round 12 / 8 +4)`. `None` once the run is no longer in a turn, so
-/// the host's own placeholder text shows instead.
-pub fn live_status_line(run: &LiveRun, msg: &ChatMessage) -> Option<String> {
+/// `Running exec_test: filter=issue_98... (round 12 / 8 +4, 6s)` or
+/// `Waiting for your approval: write_memory 0x1000 +4 B... (round 3 / 8)`. `elapsed` is how
+/// long the current model wait or tool call has run. `None` once the run is no longer in a
+/// turn, so the placeholder fallback shows instead.
+pub fn live_status_line(
+    run: &LiveRun,
+    msg: &ChatMessage,
+    elapsed: Option<Duration>,
+) -> Option<String> {
     let running_tool = || {
-        msg.tool_steps
-            .iter()
-            .rev()
-            .find(|s| s.status.as_deref() == Some("running") && !s.name.is_empty())
-            .map(|s| format!("Running {}", s.name))
+        running_step(msg).map(|s| match timeline::step_inline_text(s) {
+            Some(detail) => format!("Running {}: {}", s.name, clip(&detail, STATUS_DETAIL_MAX)),
+            None => format!("Running {}", s.name),
+        })
+    };
+    let paused = |p: &LivePause| {
+        let call = [p.tool.as_deref(), p.target.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let call = clip(&call, STATUS_DETAIL_MAX);
+        match (p.reason, p.boundary) {
+            (PauseReason::MutationGate, _) if call.is_empty() => {
+                "Waiting for your approval".to_string()
+            }
+            (PauseReason::MutationGate, _) => format!("Waiting for your approval: {call}"),
+            (PauseReason::Proposal, _) => "Waiting for your review".to_string(),
+            (_, PauseBoundary::RoundEnd) => "Paused at round end".to_string(),
+            (_, b) => match p.tool.as_deref() {
+                Some(tool) => format!("Paused {} {tool}", b.prefix()),
+                None => "Paused".to_string(),
+            },
+        }
     };
     let activity = match (run.state, run.substate) {
         (RunState::Pausing, _) => "Pausing".to_string(),
-        (RunState::Paused, _) => "Paused".to_string(),
+        (RunState::Paused, _) => run.pause.as_ref().map_or_else(|| "Paused".into(), paused),
         (RunState::Stopping, _) => "Stopping".to_string(),
         (RunState::Running, Some(RunSubstate::WaitingModel)) => "Waiting for the model".into(),
         (RunState::Running, Some(RunSubstate::WaitingTool)) => {
@@ -719,12 +822,21 @@ pub fn live_status_line(run: &LiveRun, msg: &ChatMessage) -> Option<String> {
         (RunState::Running, _) => running_tool().unwrap_or_else(|| "Working".into()),
         (RunState::Idle | RunState::AwaitingReview | RunState::Error, _) => return None,
     };
-    let round = match (run.used, run.nudge) {
-        (0, _) => return Some(format!("{activity}...")),
-        (used, 0) => format!("round {used} / {}", run.budget),
-        (used, nudge) => format!("round {used} / {} +{nudge}", run.budget),
-    };
-    Some(format!("{activity}... ({round})"))
+    let timed = matches!(run.state, RunState::Running);
+    let mut meta = Vec::new();
+    match (run.used, run.nudge) {
+        (0, _) => {}
+        (used, 0) => meta.push(format!("round {used} / {}", run.budget)),
+        (used, nudge) => meta.push(format!("round {used} / {} +{nudge}", run.budget)),
+    }
+    if let Some(secs) = elapsed.map(|d| d.as_secs()).filter(|s| timed && *s >= 1) {
+        meta.push(format!("{secs}s"));
+    }
+    Some(if meta.is_empty() {
+        format!("{activity}...")
+    } else {
+        format!("{activity}... ({})", meta.join(", "))
+    })
 }
 
 /// Formats optional assistant footer metadata (`rounds`, `duration_ms`, token `usage`).
@@ -825,6 +937,7 @@ fn jump_pill(ui: &mut Ui, t: &Tokens, stream: Rect, new_output: bool) -> bool {
 mod tests {
     use super::*;
     use crate::chat::client::{ChatToolStep, ThinkingSegment, TokenUsage};
+    use crate::transport::{MemoryPreview, PauseInfo};
 
     fn live(state: RunState, substate: Option<RunSubstate>, used: u32, nudge: u32) -> LiveRun {
         LiveRun {
@@ -833,11 +946,12 @@ mod tests {
             used,
             budget: 8,
             nudge,
+            pause: None,
         }
     }
 
     fn running_placeholder(steps: &[(&str, &str)]) -> ChatMessage {
-        let mut msg = ChatMessage::local("assistant", "Running model tool loop against control...");
+        let mut msg = ChatMessage::local("assistant", "Running model turn...");
         msg.status = Some("running".into());
         msg.tool_steps = steps
             .iter()
@@ -854,43 +968,143 @@ mod tests {
     fn live_status_line_names_the_running_tool_and_round() {
         let msg = running_placeholder(&[("workspace_patch", "ok"), ("exec_test", "running")]);
         let run = |sub, used, nudge| live(RunState::Running, sub, used, nudge);
+        let line = |r: &LiveRun, m: &ChatMessage| live_status_line(r, m, None);
         assert_eq!(
-            live_status_line(&run(Some(RunSubstate::WaitingTool), 12, 4), &msg).as_deref(),
+            line(&run(Some(RunSubstate::WaitingTool), 12, 4), &msg).as_deref(),
             Some("Running exec_test... (round 12 / 8 +4)")
         );
         assert_eq!(
-            live_status_line(&run(Some(RunSubstate::WaitingModel), 5, 0), &msg).as_deref(),
+            line(&run(Some(RunSubstate::WaitingModel), 5, 0), &msg).as_deref(),
             Some("Waiting for the model... (round 5 / 8)")
         );
         assert_eq!(
-            live_status_line(&run(Some(RunSubstate::Starting), 0, 0), &msg).as_deref(),
+            line(&run(Some(RunSubstate::Starting), 0, 0), &msg).as_deref(),
             Some("Starting the turn...")
         );
         let idle_tools = running_placeholder(&[("exec_test", "ok")]);
         assert_eq!(
-            live_status_line(&run(Some(RunSubstate::WaitingTool), 3, 0), &idle_tools).as_deref(),
+            line(&run(Some(RunSubstate::WaitingTool), 3, 0), &idle_tools).as_deref(),
             Some("Running tools... (round 3 / 8)")
         );
         assert_eq!(
-            live_status_line(&run(None, 3, 0), &idle_tools).as_deref(),
+            line(&run(None, 3, 0), &idle_tools).as_deref(),
             Some("Working... (round 3 / 8)")
         );
         assert_eq!(
-            live_status_line(&live(RunState::Paused, None, 2, 0), &msg).as_deref(),
+            line(&live(RunState::Paused, None, 2, 0), &msg).as_deref(),
             Some("Paused... (round 2 / 8)")
         );
         for done in [RunState::Idle, RunState::AwaitingReview, RunState::Error] {
-            assert_eq!(
-                live_status_line(&live(done, None, 9, 1), &msg),
-                None,
-                "{done:?}"
-            );
+            assert_eq!(line(&live(done, None, 9, 1), &msg), None, "{done:?}");
         }
-        assert!(
-            live_status_line(&run(Some(RunSubstate::WaitingTool), 12, 4), &msg)
-                .unwrap()
-                .is_ascii()
+        assert!(line(&run(Some(RunSubstate::WaitingTool), 12, 4), &msg)
+            .unwrap()
+            .is_ascii());
+    }
+
+    #[test]
+    fn live_status_line_shows_tool_detail_and_elapsed_time() {
+        let mut msg = running_placeholder(&[("exec_test", "running")]);
+        msg.tool_steps[0].args_preview = Some(r#"{"filter":"issue_98_lib_"}"#.into());
+        let wait = live(RunState::Running, Some(RunSubstate::WaitingTool), 4, 0);
+        assert_eq!(
+            live_status_line(&wait, &msg, Some(Duration::from_millis(6400))).as_deref(),
+            Some(r#"Running exec_test: {"filter":"issue_98_lib_"}... (round 4 / 8, 6s)"#)
         );
+        msg.tool_steps[0].summary = Some(format!("cargo test {}", "x".repeat(200)));
+        let clipped = live_status_line(&wait, &msg, None).unwrap();
+        assert!(clipped.starts_with("Running exec_test: cargo test xxx"));
+        assert!(clipped.len() < 110, "{clipped}");
+
+        let model = live(RunState::Running, Some(RunSubstate::WaitingModel), 5, 0);
+        assert_eq!(
+            live_status_line(&model, &msg, Some(Duration::from_millis(300))).as_deref(),
+            Some("Waiting for the model... (round 5 / 8)")
+        );
+        assert_eq!(
+            live_status_line(&model, &msg, Some(Duration::from_secs(12))).as_deref(),
+            Some("Waiting for the model... (round 5 / 8, 12s)")
+        );
+        let paused = live(RunState::Paused, None, 5, 0);
+        assert_eq!(
+            live_status_line(&paused, &msg, Some(Duration::from_secs(40))).as_deref(),
+            Some("Paused... (round 5 / 8)")
+        );
+    }
+
+    #[test]
+    fn live_status_line_shows_gate_and_step_pause_context() {
+        let msg = running_placeholder(&[("write_memory", "gated")]);
+        let mut snap = RunSnapshot {
+            state: RunState::Paused,
+            pause: Some(PauseInfo {
+                reason: PauseReason::MutationGate,
+                boundary: PauseBoundary::Pre,
+                tool: Some("write_memory".into()),
+                class: None,
+                intrusive: true,
+                summary: "write 4 bytes".into(),
+                args_detail: None,
+                memory_preview: Some(MemoryPreview {
+                    addr: 0x1000,
+                    len: 4,
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        };
+        snap.rounds.used = 3;
+        let mut state = StreamState::default();
+        let line = |state: &StreamState| {
+            live_status_line(state.live_run.as_ref().unwrap(), &msg, None).unwrap()
+        };
+        state.sync_live_run(Some(&snap));
+        assert_eq!(
+            line(&state),
+            "Waiting for your approval: write_memory 0x1000 +4 B... (round 3 / 8)"
+        );
+
+        let pause = snap.pause.as_mut().unwrap();
+        pause.memory_preview = None;
+        pause.tool = Some("set_regs".into());
+        pause.summary = "  rip =\n 0x401000 ".into();
+        state.sync_live_run(Some(&snap));
+        assert_eq!(
+            line(&state),
+            "Waiting for your approval: set_regs rip = 0x401000... (round 3 / 8)"
+        );
+
+        let pause = snap.pause.as_mut().unwrap();
+        pause.reason = PauseReason::Step;
+        pause.boundary = PauseBoundary::Post;
+        pause.tool = Some("exec_test".into());
+        state.sync_live_run(Some(&snap));
+        assert_eq!(line(&state), "Paused after exec_test... (round 3 / 8)");
+
+        snap.pause.as_mut().unwrap().boundary = PauseBoundary::RoundEnd;
+        state.sync_live_run(Some(&snap));
+        assert_eq!(line(&state), "Paused at round end... (round 3 / 8)");
+
+        snap.pause.as_mut().unwrap().reason = PauseReason::Proposal;
+        state.sync_live_run(Some(&snap));
+        assert_eq!(line(&state), "Waiting for your review... (round 3 / 8)");
+
+        snap.state = RunState::Running;
+        state.sync_live_run(Some(&snap));
+        assert_eq!(state.live_run.as_ref().unwrap().pause, None);
+    }
+
+    #[test]
+    fn placeholder_fallback_hides_host_turn_shells() {
+        for old in [
+            "Running model turn...",
+            "Running stub turn...",
+            "Running model tool loop against control\u{2026}",
+            "Running stub host turn (launch / get_regs / project)...",
+        ] {
+            assert_eq!(placeholder_fallback(old), "Working...", "{old}");
+        }
+        assert_eq!(placeholder_fallback("Sending..."), "Sending...");
     }
 
     #[test]
@@ -937,7 +1151,8 @@ mod tests {
 
         let mut state = StreamState::default();
         let host = texts(&mut state);
-        assert!(host.iter().any(|s| s == &msg.text), "{host:?}");
+        assert!(host.iter().any(|s| s == "Working..."), "{host:?}");
+        assert!(!host.iter().any(|s| s == &msg.text), "{host:?}");
 
         let mut snap = RunSnapshot {
             state: RunState::Running,
@@ -961,7 +1176,7 @@ mod tests {
         );
 
         state.sync_live_run(None);
-        assert!(texts(&mut state).iter().any(|s| s == &msg.text));
+        assert!(texts(&mut state).iter().any(|s| s == "Working..."));
     }
 
     #[test]

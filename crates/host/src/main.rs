@@ -1315,8 +1315,8 @@ pub(crate) fn spawn_chat_turn_locked(
     true
 }
 
-const MODEL_TURN_PLACEHOLDER: &str = "Running model tool loop against control...";
-const STUB_TURN_PLACEHOLDER: &str = "Running stub host turn (launch / get_regs / project)...";
+const MODEL_TURN_PLACEHOLDER: &str = "Running model turn...";
+const STUB_TURN_PLACEHOLDER: &str = "Running stub turn...";
 
 #[cfg(test)]
 pub(crate) fn turn_placeholder(model_ready: bool) -> ChatMessage {
