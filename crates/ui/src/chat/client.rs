@@ -240,6 +240,8 @@ pub struct ChatState {
     pub rev: Option<u64>,
     pub last_error: Option<String>,
     pub action_error: Option<String>,
+    /// Why the last chat poll could not reach the sandbox; cleared by the next poll that does.
+    pub offline_error: Option<String>,
     pub busy: bool,
     pub sending: bool,
     /// Text of a send the host refused, so the composer can restore it.
@@ -249,6 +251,23 @@ pub struct ChatState {
 }
 
 impl ChatState {
+    /// The sandbox answered after being unreachable (for example a control container restart):
+    /// drop errors raised during the outage and the transcript revision so the next poll pulls a
+    /// full transcript from the restarted host. A rejected draft stays for the composer.
+    pub fn on_reconnect(&mut self) {
+        self.offline_error = None;
+        self.action_error = None;
+        self.rev = None;
+    }
+
+    /// The error line the Agents page shows, if any.
+    pub fn alert(&self) -> Option<&String> {
+        self.action_error
+            .as_ref()
+            .or(self.offline_error.as_ref().filter(|_| !self.reachable))
+            .or(self.last_error.as_ref())
+    }
+
     pub fn has_chat_project(&self) -> bool {
         self.project
             .as_ref()
@@ -334,6 +353,9 @@ struct ActionBody {
 pub fn apply_status_json(state: &mut ChatState, value: Value) {
     match serde_json::from_value::<StatusBody>(value) {
         Ok(body) => {
+            if !state.reachable {
+                state.on_reconnect();
+            }
             state.reachable = true;
             if !state.sending && !state.busy {
                 state.host_status = body.status;
@@ -365,7 +387,11 @@ pub fn mark_unreachable(state: &mut ChatState) {
 /// Merge a `GET /chat` body. Errors when the body could not be parsed.
 fn apply_chat_get(state: &mut ChatState, value: Value) -> Result<(), String> {
     let body = serde_json::from_value::<ChatGetBody>(value).map_err(|e| e.to_string())?;
+    if !state.reachable {
+        state.on_reconnect();
+    }
     state.reachable = true;
+    state.offline_error = None;
     if body.rev.is_some() {
         state.rev = body.rev;
     }
@@ -457,7 +483,7 @@ pub fn refresh_chat(slot: &Arc<Mutex<ChatState>>) {
         Err(e) => {
             if let Ok(mut g) = slot.lock() {
                 if !g.reachable {
-                    g.action_error = Some(e);
+                    g.offline_error = Some(e);
                 }
             }
         }
@@ -1089,6 +1115,44 @@ mod tests {
             toolchain: "none".into(),
         };
         assert_eq!(clone_request_body(&chat, None), Value::Null);
+    }
+
+    #[test]
+    fn chat_recovers_after_control_restart() {
+        let status = || json!({"status": "idle", "project": {"id": "c1", "name": "sandbox", "kind": "chat"}});
+        let mut s = ChatState::default();
+        apply_status_json(&mut s, status());
+        s.rev = Some(9);
+        assert!(s.reachable && s.has_chat_project());
+
+        mark_unreachable(&mut s);
+        s.offline_error = Some("http://127.0.0.1:7410/api/chat : Connection Failed".into());
+        s.action_error = Some("send failed: Connection Failed".into());
+        s.rejected_draft = Some("hello".into());
+        assert!(s.alert().is_some());
+
+        apply_status_json(&mut s, status());
+        assert!(s.reachable && s.has_chat_project());
+        assert_eq!(s.alert(), None);
+        assert_eq!(s.rev, None, "restart forces a full transcript pull");
+        assert_eq!(s.rejected_draft.as_deref(), Some("hello"));
+
+        mark_unreachable(&mut s);
+        s.rev = Some(3);
+        apply_chat_get(&mut s, json!({"chat": [], "rev": 1})).unwrap();
+        assert!(s.reachable);
+        assert_eq!(s.rev, Some(1));
+    }
+
+    #[test]
+    fn offline_error_only_shows_while_unreachable() {
+        let mut s = ChatState {
+            offline_error: Some("down".into()),
+            ..ChatState::default()
+        };
+        assert_eq!(s.alert().map(String::as_str), Some("down"));
+        s.reachable = true;
+        assert_eq!(s.alert(), None);
     }
 
     #[test]

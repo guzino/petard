@@ -549,30 +549,43 @@ pub fn show_modal(
     effect
 }
 
+/// One unbreakable chip: a wrapping row moves it to the next line whole instead of squeezing
+/// it into a column of single letters.
 fn source_tag(ui: &mut Ui, t: &Tokens, tag: SourceTag) {
-    match tag {
-        SourceTag::Local => {
-            Frame::NONE
-                .stroke(Stroke::new(1.0_f32, t.border))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::symmetric(5, 1))
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Local").size(10.5).color(t.muted));
-                });
-        }
-        SourceTag::Host => {
-            ui.label(RichText::new("Host").size(10.5).color(t.cyan));
-        }
-        SourceTag::ReadOnly => {
-            ui.label(
-                RichText::new("Read-only")
-                    .size(10.5)
-                    .italics()
-                    .color(t.muted),
-            );
-        }
+    let (text, color, framed) = match tag {
+        SourceTag::Local => (RichText::new("Local").color(t.muted), t.muted, true),
+        SourceTag::Host => (RichText::new("Host").color(t.cyan), t.cyan, false),
+        SourceTag::ReadOnly => (
+            RichText::new("Read-only").italics().color(t.muted),
+            t.muted,
+            false,
+        ),
+    };
+    let galley = egui::WidgetText::from(text.size(10.5)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let pad = if framed {
+        Vec2::new(5.0, 1.0)
+    } else {
+        Vec2::ZERO
+    };
+    let (rect, _) = ui.allocate_exact_size(galley.size() + 2.0 * pad, Sense::hover());
+    if framed {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, t.border),
+            egui::StrokeKind::Inside,
+        );
     }
+    ui.painter().galley(rect.min + pad, galley, color);
 }
+
+/// Below this text-column width the control moves under the text instead of beside it.
+const SETTING_TEXT_MIN_W: f32 = 180.0;
 
 fn setting_row(
     ui: &mut Ui,
@@ -582,12 +595,16 @@ fn setting_row(
     description: &str,
     control: impl FnOnce(&mut Ui),
 ) {
-    let total_w = ui.available_width().max(240.0);
+    const GAP: f32 = 12.0;
+    let total_w = ui.available_width().max(1.0);
     let control_w = 220.0_f32.min(total_w * 0.45);
-    let text_w = (total_w - control_w - 14.0).max(120.0);
-
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
+    let side_by_side = total_w - control_w - GAP >= SETTING_TEXT_MIN_W;
+    let text_w = if side_by_side {
+        total_w - control_w - GAP
+    } else {
+        total_w
+    };
+    let text = |ui: &mut Ui| {
         ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), Layout::top_down(Align::Min), |ui| {
             ui.set_width(text_w);
             ui.set_max_width(text_w);
@@ -600,17 +617,31 @@ fn setting_row(
                 ui.label(RichText::new(description).size(12.0).color(t.muted));
             }
         });
-        ui.add_space(12.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(control_w, 0.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                ui.set_width(control_w);
-                ui.set_max_width(control_w);
-                control(ui);
-            },
-        );
-    });
+    };
+    let control = |ui: &mut Ui| {
+        let w = if side_by_side {
+            control_w
+        } else {
+            total_w.min(220.0)
+        };
+        ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(w);
+            ui.set_max_width(w);
+            control(ui);
+        });
+    };
+    if side_by_side {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            text(ui);
+            ui.add_space(GAP);
+            control(ui);
+        });
+    } else {
+        text(ui);
+        ui.add_space(4.0);
+        control(ui);
+    }
     ui.add_space(2.0);
     let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 1.0), Sense::hover());
     ui.painter()
@@ -1231,6 +1262,13 @@ fn draw_display_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Sett
     }
 }
 
+fn toolchain_label(id: &str) -> &str {
+    crate::entry::flows::TOOLCHAINS
+        .iter()
+        .find(|(tid, _)| *tid == id)
+        .map_or(id, |(_, label)| *label)
+}
+
 fn draw_projects_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut SettingsModalEffect) {
     let t = mctx.t;
     let prefs = mctx.store.get();
@@ -1242,18 +1280,22 @@ fn draw_projects_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Set
         SourceTag::Local,
         "Preselected in New Project. Clone Repo detects the toolchain from the repository.",
         |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (id, label) in crate::entry::flows::TOOLCHAINS {
-                    if ui
-                        .selectable_label(prefs.projects.default_toolchain == *id, *label)
-                        .clicked()
-                    {
-                        mctx.store
-                            .update(|s| s.projects.default_toolchain = (*id).to_string());
-                        effect.settings_changed = true;
+            let current = toolchain_label(&prefs.projects.default_toolchain);
+            egui::ComboBox::from_id_salt("settings_default_toolchain")
+                .selected_text(current)
+                .width(ui.available_width().min(160.0))
+                .show_ui(ui, |ui| {
+                    for (id, label) in crate::entry::flows::TOOLCHAINS {
+                        if ui
+                            .selectable_label(prefs.projects.default_toolchain == *id, *label)
+                            .clicked()
+                        {
+                            mctx.store
+                                .update(|s| s.projects.default_toolchain = (*id).to_string());
+                            effect.settings_changed = true;
+                        }
                     }
-                }
-            });
+                });
         },
     );
 
@@ -1824,6 +1866,76 @@ mod tests {
             assert!(texts.iter().any(|s| s == label), "{label} in {texts:?}");
         }
         assert_eq!(store.get().projects.default_toolchain, "rust-stable");
+    }
+
+    fn projects_page_texts(size: Vec2) -> Vec<(String, usize, Rect)> {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let snap = StatusSnapshot::default();
+        let ir = IrFeedState::default();
+        let bus = BusState::default();
+        let run_store = Arc::new(Mutex::new(RunControlStore::default()));
+        let (mut store, _) = SettingsStore::open(None);
+        store.update(|s| s.projects.default_toolchain = "rust-stable".into());
+        let mut state = SettingsModalState::default();
+        state.open_to(SettingsCategory::Projects, &store.get());
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                let mut mctx = ModalContext {
+                    t: &t,
+                    snap: &snap,
+                    ir_feed: &ir,
+                    bus: &bus,
+                    run_store: &run_store,
+                    store: &mut store,
+                };
+                let _ = show_modal(ctx, &mut state, &mut mctx);
+            });
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(ts) => Some((
+                        ts.galley.text().to_string(),
+                        ts.galley.rows.len(),
+                        Rect::from_min_size(ts.pos, ts.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+        }
+        texts
+    }
+
+    #[test]
+    fn projects_page_tags_and_controls_do_not_overlap() {
+        for size in [
+            Vec2::new(1280.0, 800.0),
+            Vec2::new(1024.0, 720.0),
+            Vec2::new(760.0, 600.0),
+        ] {
+            let texts = projects_page_texts(size);
+            let locals: Vec<_> = texts.iter().filter(|(s, ..)| s == "Local").collect();
+            assert_eq!(locals.len(), 3, "{size:?}: {texts:?}");
+            for (_, rows, _) in &locals {
+                assert_eq!(*rows, 1, "{size:?}: Local tag wrapped");
+            }
+            let rust = texts.iter().filter(|(s, ..)| s == "Rust").count();
+            assert_eq!(rust, 1, "{size:?}: toolchain shows once: {texts:?}");
+            for (i, (a, _, ra)) in texts.iter().enumerate() {
+                for (b, _, rb) in texts[i + 1..].iter().filter(|(b, ..)| b != a) {
+                    assert!(
+                        !ra.shrink(1.0).intersects(rb.shrink(1.0)),
+                        "{size:?}: {a:?} {ra:?} overlaps {b:?} {rb:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -90,6 +90,9 @@ impl Locator {
                 url: strip_userinfo(&url),
                 branch,
             },
+            Self::Local { path } => Self::Local {
+                path: strip_extended_prefix(&path),
+            },
             other => other,
         }
     }
@@ -396,7 +399,7 @@ impl Recents {
         let Locator::Local { path: p } = &mut entry.locator else {
             return false;
         };
-        *p = path.trim().to_string();
+        *p = strip_extended_prefix(path.trim());
         self.missing.remove(id);
         true
     }
@@ -478,8 +481,24 @@ pub fn strip_userinfo(url: &str) -> String {
     }
 }
 
+/// Drops the Windows extended-length prefix (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share` -> `\\server\share`) that `canonicalize` adds.
+pub fn strip_extended_prefix(path: &str) -> String {
+    if let Some(rest) = path
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| path.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
 /// Paths under the home directory display as `~\...`, so no user name is shown.
 pub fn display_path(path: &str, home: Option<&str>) -> String {
+    let path = &strip_extended_prefix(path);
     if let Some(home) = home.map(|h| h.trim_end_matches(['\\', '/'])) {
         if !home.is_empty() && path.len() >= home.len() {
             let (head, tail) = path.split_at(home.len());
@@ -752,6 +771,46 @@ mod tests {
             host_project_id: None,
             ..entry(name, NOW)
         }
+    }
+
+    #[test]
+    fn extended_length_prefix_is_stripped_from_local_recents() {
+        assert_eq!(strip_extended_prefix(r"\\?\C:\Temp\p"), r"C:\Temp\p");
+        assert_eq!(
+            strip_extended_prefix(r"\\?\UNC\server\share\p"),
+            r"\\server\share\p"
+        );
+        assert_eq!(strip_extended_prefix(r"C:\Temp\p"), r"C:\Temp\p");
+        assert_eq!(strip_extended_prefix("/home/u/p"), "/home/u/p");
+
+        let mut r = Recents::default();
+        let id = r.upsert(local(
+            "petard-entry-import",
+            r"\\?\C:\Users\Public\AppData\Local\Temp\petard-entry-import",
+        ));
+        let stored = r.get(&id).unwrap();
+        assert_eq!(
+            stored.locator,
+            Locator::Local {
+                path: r"C:\Users\Public\AppData\Local\Temp\petard-entry-import".into()
+            }
+        );
+        assert_eq!(
+            subtitle(stored, None),
+            r"C:\Users\Public\AppData\Local\Temp\petard-entry-import"
+        );
+        assert_eq!(
+            display_path(r"\\?\C:\Users\me\code\p", Some(r"C:\Users\me")),
+            r"~\code\p"
+        );
+
+        assert!(r.set_local_path(&id, r"\\?\D:\moved"));
+        assert_eq!(
+            r.get(&id).unwrap().locator,
+            Locator::Local {
+                path: r"D:\moved".into()
+            }
+        );
     }
 
     #[test]

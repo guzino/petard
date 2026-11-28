@@ -187,6 +187,11 @@ pub enum Effect {
     SendClose,
     Stop(StopTargetOption),
     Toast(String),
+    /// The `Closed <name>.` toast, offering to reopen `project_id`.
+    ClosedToast {
+        message: String,
+        project_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -661,7 +666,10 @@ impl AppState {
                 self.start_new_project(spec, now)
             }
             (Ok(()), Some(AfterClose::Open(id))) if free => self.start_open(id, now),
-            (Ok(()), _) => vec![Effect::Toast(format!("Closed {}.", project.display_name()))],
+            (Ok(()), _) => vec![Effect::ClosedToast {
+                message: format!("Closed {}.", project.display_name()),
+                project_id: project.id,
+            }],
             (Err(e), _) => {
                 self.closed_id = None;
                 vec![Effect::Toast(format!(
@@ -848,7 +856,7 @@ mod tests {
             "no Open-it banner for the project being closed"
         );
         let fx = s.handle(Event::CloseFinished(Ok(())), t0, &idle());
-        assert_eq!(fx, vec![Effect::Toast("Closed p1-name.".into())]);
+        assert_eq!(fx, vec![closed_p1()]);
         poll(&mut s, host(None), t0);
         poll(&mut s, host(Some("p1")), t0);
         assert_eq!(
@@ -903,8 +911,9 @@ mod tests {
         s.handle(Event::GuardCancel, t0, &busy());
         s.handle(Event::CloseProject, t0, &idle());
         let fx = s.handle(Event::CloseFinished(Ok(())), t0, &idle());
-        assert!(
-            matches!(fx.as_slice(), [Effect::Toast(_)]),
+        assert_eq!(
+            fx,
+            vec![closed_p1()],
             "Cancel drops the pending New Project"
         );
     }
@@ -1199,10 +1208,25 @@ mod tests {
         assert!(s.is_workspace());
         s.handle(Event::CloseProject, t0, &idle());
         let fx = s.handle(Event::CloseFinished(Ok(())), t0, &idle());
-        assert_eq!(
-            fx,
-            vec![Effect::Toast("Closed p1-name.".into())],
-            "cancel dropped the open"
-        );
+        assert_eq!(fx, vec![closed_p1()], "cancel dropped the open");
+    }
+
+    fn closed_p1() -> Effect {
+        Effect::ClosedToast {
+            message: "Closed p1-name.".into(),
+            project_id: "p1".into(),
+        }
+    }
+
+    #[test]
+    fn idle_close_toast_offers_reopen_of_that_project() {
+        let (mut s, t0) = in_workspace();
+        s.handle(Event::CloseProject, t0, &idle());
+        let fx = s.handle(Event::CloseFinished(Ok(())), t0, &idle());
+        let Some(Effect::ClosedToast { project_id, .. }) = fx.first() else {
+            panic!("expected the closed toast, got {fx:?}");
+        };
+        let fx = s.handle(Event::OpenProject(project_id.clone()), t0, &idle());
+        assert_eq!(fx, vec![Effect::OpenProject("p1".into())]);
     }
 }

@@ -260,7 +260,10 @@ pub fn footer_buttons(
 ) -> (bool, bool) {
     let mut out = (false, false);
     ui.add_space(12.0);
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    // A bare right-to-left layout in the vertical body claims all remaining height and stretches
+    // the sheet; keep the buttons in one row.
+    let row = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
         out.0 = ui
             .add_enabled(
                 primary_enabled,
@@ -443,5 +446,43 @@ mod tests {
         for r in rects.iter().filter(|r| r.is_finite() && r.width() < 420.0) {
             assert!(r.max.x <= 420.0 + 0.5, "{r:?}");
         }
+    }
+
+    fn sheet_height(lines: usize) -> f32 {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let _ = ctx.run(input(), |ctx| {
+                show(ctx, &t, "fit", "Connect via SSH", false, |ui| {
+                    for i in 0..lines {
+                        ui.label(format!("Line {i}"));
+                    }
+                    footer_buttons(ui, &t, "Connect", true, "Test connection", true);
+                });
+            });
+        }
+        let id = Id::new(("flow_sheet", "fit"));
+        ctx.memory(|m| m.area_rect(id))
+            .expect("sheet drawn")
+            .height()
+    }
+
+    #[test]
+    fn flow_sheet_wraps_short_content_and_caps_long_content() {
+        let short = sheet_height(4);
+        assert!(
+            short < 300.0,
+            "short sheet is {short} tall in an 800 px window"
+        );
+        let long = sheet_height(200);
+        assert!(
+            long <= 800.0 - 2.0 * SHEET_MARGIN + 1.0,
+            "long sheet {long} stays inside the window and scrolls"
+        );
+        assert!(long > short);
     }
 }
