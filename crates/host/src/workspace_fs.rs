@@ -8,9 +8,10 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-const MAX_READ_BYTES: u64 = 256 * 1024;
-const MAX_WRITE_BYTES: usize = 256 * 1024;
+const MAX_READ_BYTES: u64 = 512 * 1024;
+const MAX_WRITE_BYTES: usize = 512 * 1024;
 const MAX_LIST_ENTRIES: usize = 500;
+pub const MAX_READ_LINES: usize = 400;
 
 fn safe_rel(path: &str) -> Result<PathBuf> {
     let p = Path::new(path);
@@ -113,6 +114,21 @@ pub fn list_dir(project_root: &Path, rel: &str) -> Result<Value> {
 }
 
 pub fn read_file(project_root: &Path, rel: &str) -> Result<Value> {
+    read_file_range(project_root, rel, None, None)
+}
+
+pub fn read_file_range(
+    project_root: &Path,
+    rel: &str,
+    start_line: Option<usize>,
+    max_lines: Option<usize>,
+) -> Result<Value> {
+    if start_line == Some(0) {
+        bail!("start_line must be >= 1");
+    }
+    if max_lines == Some(0) {
+        bail!("max_lines must be >= 1");
+    }
     let (full, clean) = resolve_under_project(project_root, rel)?;
     if clean.as_os_str().is_empty() {
         bail!("path required for read");
@@ -129,14 +145,101 @@ pub fn read_file(project_root: &Path, rel: &str) -> Result<Value> {
         );
     }
     let bytes = fs::read(&full).with_context(|| format!("read {}", full.display()))?;
+    let utf8_lossy = bytes.iter().any(|b| *b > 0x7f) && String::from_utf8(bytes.clone()).is_err();
     let text = String::from_utf8_lossy(&bytes).to_string();
+    let all_lines: Vec<&str> = text.lines().collect();
+    let total_lines = all_lines.len();
+
+    let (content, out_start, out_end, truncated) = if start_line.is_none() && max_lines.is_none() {
+        let start = if total_lines == 0 { 0 } else { 1 };
+        (text, start, total_lines, false)
+    } else {
+        let start = start_line.unwrap_or(1);
+        let limit = max_lines.unwrap_or(MAX_READ_LINES).min(MAX_READ_LINES);
+        if total_lines == 0 || start > total_lines {
+            (String::new(), start, 0, false)
+        } else {
+            let start_idx = start - 1;
+            let end_idx = start_idx.saturating_add(limit).min(total_lines);
+            let slice = all_lines[start_idx..end_idx].join("\n");
+            (slice, start, end_idx, end_idx < total_lines)
+        }
+    };
+
     Ok(json!({
         "ok": true,
         "path": display_rel(&clean),
         "project_root": project_root.display().to_string(),
         "size": bytes.len(),
-        "content": text,
-        "utf8_lossy": bytes.iter().any(|b| *b > 0x7f) && String::from_utf8(bytes.clone()).is_err(),
+        "total_lines": total_lines,
+        "start_line": out_start,
+        "end_line": out_end,
+        "truncated": truncated,
+        "content": content,
+        "utf8_lossy": utf8_lossy,
+    }))
+}
+
+pub fn patch_file(
+    project_root: &Path,
+    rel: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Result<Value> {
+    let (full, clean) = resolve_under_project(project_root, rel)?;
+    if clean.as_os_str().is_empty() {
+        bail!("path required for patch");
+    }
+    if !full.is_file() {
+        bail!("not a file: {}", display_rel(&clean));
+    }
+    if old_string.is_empty() {
+        bail!("old_string must not be empty");
+    }
+    if old_string == new_string {
+        bail!("new_string must differ from old_string");
+    }
+    let meta = fs::metadata(&full)?;
+    if meta.len() > MAX_READ_BYTES {
+        bail!(
+            "file too large ({} bytes; max {})",
+            meta.len(),
+            MAX_READ_BYTES
+        );
+    }
+    let existing =
+        fs::read_to_string(&full).with_context(|| format!("read UTF-8 {}", full.display()))?;
+    let matches = existing.matches(old_string).count();
+    if matches == 0 {
+        bail!("old_string not found in {}", display_rel(&clean));
+    }
+    if !replace_all && matches > 1 {
+        bail!(
+            "old_string matched {} times in {}; provide more surrounding context or set replace_all=true",
+            matches,
+            display_rel(&clean)
+        );
+    }
+    let (updated, replacements) = if replace_all {
+        (existing.replace(old_string, new_string), matches)
+    } else {
+        (existing.replacen(old_string, new_string, 1), 1)
+    };
+    if updated.len() > MAX_WRITE_BYTES {
+        bail!(
+            "patched content too large ({} bytes; max {})",
+            updated.len(),
+            MAX_WRITE_BYTES
+        );
+    }
+    fs::write(&full, updated.as_bytes()).with_context(|| format!("write {}", full.display()))?;
+    Ok(json!({
+        "ok": true,
+        "path": display_rel(&clean),
+        "project_root": project_root.display().to_string(),
+        "replacements": replacements,
+        "bytes_written": updated.len(),
     }))
 }
 
@@ -249,5 +352,99 @@ mod tests {
         assert_eq!(git_head(&root), None);
         fs::write(root.join(".git/HEAD"), "not-a-sha\n").unwrap();
         assert_eq!(git_head(&root), None);
+    }
+
+    #[test]
+    fn read_file_range_slices_lines_and_reports_metadata() {
+        let root = scratch("read-range");
+        let body = (1..=10)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(root.join("sample.rs"), &body).unwrap();
+
+        // Backward-compatible default read returns full content and metadata.
+        let full = read_file(&root, "sample.rs").unwrap();
+        assert_eq!(full["ok"], true);
+        assert_eq!(full["content"], body);
+        assert_eq!(full["total_lines"], 10);
+        assert_eq!(full["start_line"], 1);
+        assert_eq!(full["end_line"], 10);
+        assert_eq!(full["truncated"], false);
+
+        // Middle slice reports exact bounds and truncated=true.
+        let mid = read_file_range(&root, "sample.rs", Some(4), Some(3)).unwrap();
+        assert_eq!(mid["content"], "line-4\nline-5\nline-6");
+        assert_eq!(mid["total_lines"], 10);
+        assert_eq!(mid["start_line"], 4);
+        assert_eq!(mid["end_line"], 6);
+        assert_eq!(mid["truncated"], true);
+
+        // Tail slice reaches EOF with truncated=false.
+        let tail = read_file_range(&root, "sample.rs", Some(9), Some(10)).unwrap();
+        assert_eq!(tail["content"], "line-9\nline-10");
+        assert_eq!(tail["start_line"], 9);
+        assert_eq!(tail["end_line"], 10);
+        assert_eq!(tail["truncated"], false);
+
+        // Past-EOF start_line returns empty content without error.
+        let past = read_file_range(&root, "sample.rs", Some(50), Some(5)).unwrap();
+        assert_eq!(past["content"], "");
+        assert_eq!(past["total_lines"], 10);
+        assert_eq!(past["start_line"], 50);
+        assert_eq!(past["end_line"], 0);
+        assert_eq!(past["truncated"], false);
+
+        // Zero start_line / max_lines are rejected.
+        assert!(read_file_range(&root, "sample.rs", Some(0), Some(5)).is_err());
+        assert!(read_file_range(&root, "sample.rs", Some(1), Some(0)).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patch_file_enforces_uniqueness_replace_all_and_path_jail() {
+        let root = scratch("patch-file");
+        fs::write(
+            root.join("lib.rs"),
+            "let a = foo();\nlet b = foo();\nlet c = bar();\n",
+        )
+        .unwrap();
+
+        // Unique match succeeds.
+        let ok = patch_file(&root, "lib.rs", "let c = bar();", "let c = baz();", false).unwrap();
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["replacements"], 1);
+        assert!(fs::read_to_string(root.join("lib.rs"))
+            .unwrap()
+            .contains("let c = baz();"));
+
+        // 0-match fails clearly.
+        let missing = patch_file(&root, "lib.rs", "does_not_exist", "x", false)
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("not found"), "{missing}");
+
+        // Ambiguous match (>1) fails with match count when replace_all=false.
+        let ambig = patch_file(&root, "lib.rs", "foo()", "qux()", false)
+            .unwrap_err()
+            .to_string();
+        assert!(ambig.contains("matched 2 times"), "{ambig}");
+
+        // replace_all=true replaces every occurrence.
+        let all = patch_file(&root, "lib.rs", "foo()", "qux()", true).unwrap();
+        assert_eq!(all["replacements"], 2);
+        let text = fs::read_to_string(root.join("lib.rs")).unwrap();
+        assert_eq!(text.matches("qux()").count(), 2);
+
+        // Empty old_string and identical new_string are rejected.
+        assert!(patch_file(&root, "lib.rs", "", "x", false).is_err());
+        assert!(patch_file(&root, "lib.rs", "qux()", "qux()", false).is_err());
+
+        // Path traversal is rejected.
+        assert!(patch_file(&root, "../escape.rs", "a", "b", false).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
