@@ -52,6 +52,9 @@ pub struct EventBus {
     /// Latest host run state. Kept out of the recent ring: it changes on every
     /// boundary and would evict the op events that projection evidence reads.
     agent_state: std::sync::Arc<Mutex<Option<Value>>>,
+    /// Latest host chat state (`rev`, `turn_id`, `session_id`, `agent_id`). Kept out of
+    /// the recent ring so chat refresh pulses never evict op events.
+    chat_state: std::sync::Arc<Mutex<Option<Value>>>,
     next_id: std::sync::Arc<AtomicU64>,
 }
 
@@ -68,6 +71,7 @@ impl EventBus {
                 ..TargetState::default()
             })),
             agent_state: std::sync::Arc::new(Mutex::new(None)),
+            chat_state: std::sync::Arc::new(Mutex::new(None)),
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
         }
     }
@@ -120,9 +124,15 @@ impl EventBus {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let chat_state = self
+            .chat_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         json!({
             "type": "snapshot",
             "agent_state": agent_state,
+            "chat_state": chat_state,
             "events": recent.iter().cloned().collect::<Vec<_>>(),
             "target": {
                 "pid": target.pid,
@@ -308,6 +318,28 @@ impl EventBus {
         "done".into()
     }
 
+    /// Broadcasts a host `chat_state` refresh pulse on `/ws` without pushing into the
+    /// 256-entry `recent` op ring. Drops stale `rev` for the same `session_id`.
+    pub fn emit_chat_state(&self, state: Value) -> bool {
+        if let Ok(mut slot) = self.chat_state.lock() {
+            if let Some(prev) = slot.as_ref() {
+                if !chat_state_is_newer(prev, &state) {
+                    return false;
+                }
+            }
+            *slot = Some(state.clone());
+        }
+        let mut payload = state;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("type".into(), json!("chat_state"));
+            obj.insert("ts_ms".into(), json!(now_ms()));
+        } else {
+            payload = json!({ "type": "chat_state", "ts_ms": now_ms() });
+        }
+        let _ = self.tx.send(payload.to_string());
+        true
+    }
+
     fn push_and_broadcast(&self, v: Value) {
         if let Ok(mut recent) = self.recent.lock() {
             recent.push_back(v.clone());
@@ -330,6 +362,12 @@ fn run_is_newer(prev: &Value, next: &Value) -> bool {
     let seq = |v: &Value| v.get("seq").and_then(Value::as_u64).unwrap_or(0);
     let epoch = |v: &Value| v.get("epoch").cloned().unwrap_or(Value::Null);
     epoch(prev) != epoch(next) || seq(next) > seq(prev)
+}
+
+fn chat_state_is_newer(prev: &Value, next: &Value) -> bool {
+    let rev = |v: &Value| v.get("rev").and_then(Value::as_u64).unwrap_or(0);
+    let session = |v: &Value| v.get("session_id").cloned().unwrap_or(Value::Null);
+    session(prev) != session(next) || rev(next) > rev(prev)
 }
 
 pub fn now_ms() -> u64 {

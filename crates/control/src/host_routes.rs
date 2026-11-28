@@ -66,7 +66,10 @@ impl HostRoutes {
         method == "POST"
             && matches!(
                 path,
-                "/api/debug/interrupt" | "/api/debug/reset" | "/events/agent_state"
+                "/api/debug/interrupt"
+                    | "/api/debug/reset"
+                    | "/events/agent_state"
+                    | "/events/chat_state"
             )
     }
 
@@ -104,6 +107,7 @@ impl HostRoutes {
             "/api/debug/interrupt" => self.interrupt(&body, bus),
             "/api/debug/reset" => self.reset(&body, bus, state).await,
             "/events/agent_state" => agent_state(&body, bus),
+            "/events/chat_state" => chat_state(&body, bus),
             _ => HostReply::json(404, json!({ "error": "not_found" })),
         }
     }
@@ -174,6 +178,36 @@ fn agent_state(body: &Value, bus: &EventBus) -> HostReply {
     }
 }
 
+fn chat_state(body: &Value, bus: &EventBus) -> HostReply {
+    let Some(rev) = body.get("rev").and_then(Value::as_u64) else {
+        return HostReply::bad("rev integer required");
+    };
+    let turn_id = body.get("turn_id").cloned().unwrap_or(Value::Null);
+    let session_id = body
+        .get("session_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let agent_id = body
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("primary")
+        .to_string();
+    let normalized = json!({
+        "rev": rev,
+        "turn_id": turn_id,
+        "session_id": session_id,
+        "agent_id": agent_id,
+    });
+    bus.emit_chat_state(normalized);
+    HostReply {
+        status: 204,
+        body: None,
+    }
+}
+
 fn reason_of<'a>(body: &Value, allowed: &[&'a str]) -> Result<&'a str, HostReply> {
     let given = body.get("reason").and_then(Value::as_str).unwrap_or("");
     allowed
@@ -216,11 +250,12 @@ mod tests {
         assert_eq!(r.guard_label(), "on");
         let state = app();
         let bus = state.lock().await.events.clone();
-        let body = br#"{"reason":"stop","run":{"seq":1}}"#;
+        let body = br#"{"reason":"stop","run":{"seq":1},"rev":1}"#;
         for path in [
             "/api/debug/interrupt",
             "/api/debug/reset",
             "/events/agent_state",
+            "/events/chat_state",
         ] {
             for presented in [None, Some("wrong"), Some("s3cre"), Some("")] {
                 let reply = r.handle(path, presented, body, &bus, &state).await;
@@ -284,6 +319,59 @@ mod tests {
         }
         assert!(!HostRoutes::is_host_route("GET", "/api/debug/reset"));
         assert!(HostRoutes::is_host_route("POST", "/events/agent_state"));
+        assert!(HostRoutes::is_host_route("POST", "/events/chat_state"));
+        let bad_chat = r
+            .handle("/events/chat_state", None, br#"{}"#, &bus, &state)
+            .await;
+        assert_eq!(bad_chat.status, 400);
+    }
+
+    #[tokio::test]
+    async fn chat_state_broadcasts_with_d10_default_and_never_evicts_recent_ops() {
+        let r = routes(Some("tok"));
+        let state = app();
+        let bus = state.lock().await.events.clone();
+        let mut rx = bus.subscribe();
+
+        let reply = r
+            .handle(
+                "/events/chat_state",
+                Some("tok"),
+                br#"{"rev":1,"turn_id":"t-1","session_id":"s-1"}"#,
+                &bus,
+                &state,
+            )
+            .await;
+        assert_eq!(reply.status, 204);
+
+        let raw = rx.try_recv().expect("chat_state broadcast");
+        let evt: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(evt["type"], "chat_state");
+        assert_eq!(evt["rev"], 1);
+        assert_eq!(evt["turn_id"], "t-1");
+        assert_eq!(evt["session_id"], "s-1");
+        assert_eq!(evt["agent_id"], "primary");
+
+        // Stale rev for same session_id is dropped.
+        let _ = r
+            .handle(
+                "/events/chat_state",
+                Some("tok"),
+                br#"{"rev":1,"turn_id":"t-1","session_id":"s-1"}"#,
+                &bus,
+                &state,
+            )
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate/stale rev must be dropped"
+        );
+
+        // Never pushed into the 256-entry recent op ring.
+        let snap = bus.recent_snapshot();
+        assert_eq!(snap["event_count"], 0);
+        assert_eq!(snap["chat_state"]["rev"], 1);
+        assert_eq!(snap["chat_state"]["agent_id"], "primary");
     }
 
     #[tokio::test]

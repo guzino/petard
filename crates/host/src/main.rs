@@ -18,7 +18,7 @@ use clap::Parser;
 use provider::ModelConfig;
 use review_client::{Decision, ReviewFeedback};
 use run_control::{Action, Mode, Rejection, Request, RunControl, RunState};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -74,10 +74,98 @@ struct Project {
     mount_note: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct ChatMessage {
-    role: String,
-    text: String,
+pub(crate) const DEFAULT_AGENT_ID: &str = "primary";
+
+fn default_agent_id() -> String {
+    DEFAULT_AGENT_ID.to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ThinkingSegment {
+    pub round: u32,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ChatToolStep {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+    pub round: u32,
+    pub name: String,
+    /// "running" | "gated" | "ok" | "error" | "skipped"
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ChatMessage {
+    #[serde(default)]
+    pub id: u64,
+    pub role: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    #[serde(default = "default_agent_id")]
+    pub agent_id: String,
+    /// "running" | "final" | "steer" | "steer_undelivered" | "review" | "system" | "stopped" | "error"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking: Vec<ThinkingSegment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_steps: Vec<ChatToolStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<provider::TokenUsage>,
+}
+
+#[cfg(test)]
+impl ChatMessage {
+    pub(crate) fn simple(role: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            id: 0,
+            role: role.into(),
+            text: text.into(),
+            turn_id: None,
+            session_id: String::new(),
+            agent_id: default_agent_id(),
+            status: None,
+            model: None,
+            rounds: None,
+            duration_ms: None,
+            thinking: Vec::new(),
+            tool_steps: Vec::new(),
+            usage: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InboxKind {
+    Review,
+    Steer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnInboxItem {
+    pub kind: InboxKind,
+    pub msg_id: Option<u64>,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,6 +219,12 @@ struct HostState {
     workspace: PathBuf,
     project: Option<Project>,
     chat: Vec<ChatMessage>,
+    /// Monotonic id generator for `ChatMessage::id`.
+    chat_seq: u64,
+    /// Monotonic revision bumped on every mutation to `chat`; drives `GET /chat?since_rev=`.
+    chat_rev: u64,
+    /// Incremented on every turn spawn; guards `run_stop` cleanup against finish-vs-stop races.
+    turn_epoch: u64,
     model: ModelConfig,
     /// Recent host_op / tool strips for context packing.
     recent_ops: Vec<BoardOpBrief>,
@@ -146,8 +240,8 @@ struct HostState {
     last_run_binary_args: Option<Value>,
     /// Control HTTP surface (review session, touch, constraints).
     surface_url: String,
-    /// Rejection feedback for the running turn, drained at the next tool round.
-    review_inbox: Vec<String>,
+    /// Mid-turn human review rejections and native steer nudges, drained before each model round.
+    turn_inbox: Vec<TurnInboxItem>,
     /// Revision the human approved mid-turn; the turn stops editing at the next round.
     review_stop: Option<u32>,
     last_review: Option<Value>,
@@ -160,15 +254,16 @@ struct HostState {
     run_notify: Arc<Notify>,
     /// `X-Petard-Host-Token` for control's guarded host routes.
     host_token: Option<String>,
-    /// Ordered `POST /events/agent_state` queue; started on first publish.
+    /// Ordered `POST /events/{agent_state,chat_state}` queue; started on first publish.
     publisher: Option<mpsc::UnboundedSender<Publish>>,
     /// Fires once the latest `run_gate` push has been answered by control. A released turn
     /// waits on it so `/events/recent` lists the approval before the call it released.
     gate_ack: Option<oneshot::Receiver<()>>,
 }
 
-/// One queued `POST /events/agent_state`. `ack` fires after the push completes (any outcome).
+/// One queued `POST /events/{agent_state,chat_state}`. `ack` fires after the push completes.
 pub(crate) struct Publish {
+    path: &'static str,
     body: Value,
     ack: Option<oneshot::Sender<()>>,
 }
@@ -200,6 +295,9 @@ impl HostState {
             workspace,
             project: None,
             chat: Vec::new(),
+            chat_seq: 0,
+            chat_rev: 0,
+            turn_epoch: 0,
             model,
             recent_ops: Vec::new(),
             debugger: DebuggerBrief::default(),
@@ -209,7 +307,7 @@ impl HostState {
             last_run_binary_path: None,
             last_run_binary_args: None,
             surface_url: review_client::surface_url_from_env(),
-            review_inbox: Vec::new(),
+            turn_inbox: Vec::new(),
             review_stop: None,
             last_review: None,
             review_session: None,
@@ -287,7 +385,7 @@ impl HostState {
             "review": {
                 "revision": revision,
                 "status": status,
-                "queued_rejections": self.review_inbox.len(),
+                "queued_rejections": self.review_pending_count(),
             },
             "live_targets": self.effective_live_targets(),
             "live_target_ids": self.effective_live_target_ids(),
@@ -348,10 +446,115 @@ impl HostState {
             "review": {
                 "session": self.review_session,
                 "last_feedback": self.last_review,
-                "pending_feedback": self.review_inbox.len(),
+                "pending_feedback": self.review_pending_count(),
             },
             "run": self.run_json(),
+            "chat_rev": self.chat_rev,
+            "agent_id": DEFAULT_AGENT_ID,
         })
+    }
+
+    pub(crate) fn next_chat_id(&mut self) -> u64 {
+        self.chat_seq = self.chat_seq.saturating_add(1);
+        self.chat_seq
+    }
+
+    pub(crate) fn bump_chat_rev(&mut self) -> u64 {
+        self.chat_rev = self.chat_rev.saturating_add(1);
+        self.chat_rev
+    }
+
+    pub(crate) fn push_chat_msg(
+        &mut self,
+        role: &str,
+        text: String,
+        status: Option<&str>,
+        turn_id: Option<String>,
+    ) -> u64 {
+        let id = self.next_chat_id();
+        self.chat.push(ChatMessage {
+            id,
+            role: role.to_string(),
+            text,
+            turn_id,
+            session_id: self.session_id.clone(),
+            agent_id: default_agent_id(),
+            status: status.map(str::to_string),
+            model: None,
+            rounds: None,
+            duration_ms: None,
+            thinking: Vec::new(),
+            tool_steps: Vec::new(),
+            usage: None,
+        });
+        id
+    }
+
+    pub(crate) fn chat_msg_mut(&mut self, id: u64) -> Option<&mut ChatMessage> {
+        if id == 0 {
+            return None;
+        }
+        self.chat.iter_mut().rev().find(|m| m.id == id)
+    }
+
+    pub(crate) fn review_pending_count(&self) -> usize {
+        self.turn_inbox
+            .iter()
+            .filter(|i| i.kind == InboxKind::Review)
+            .count()
+    }
+
+    pub(crate) fn push_review_inbox(&mut self, text: String, msg_id: Option<u64>) {
+        self.turn_inbox.push(TurnInboxItem {
+            kind: InboxKind::Review,
+            msg_id,
+            text,
+        });
+    }
+
+    pub(crate) fn push_steer_inbox(&mut self, text: String, msg_id: Option<u64>) {
+        self.turn_inbox.push(TurnInboxItem {
+            kind: InboxKind::Steer,
+            msg_id,
+            text,
+        });
+    }
+
+    pub(crate) fn drain_undelivered_steers(&mut self) -> usize {
+        let dropped = std::mem::take(&mut self.turn_inbox);
+        let mut marked = 0usize;
+        for item in dropped {
+            if item.kind == InboxKind::Steer {
+                if let Some(id) = item.msg_id {
+                    if let Some(msg) = self.chat_msg_mut(id) {
+                        msg.status = Some("steer_undelivered".into());
+                        marked += 1;
+                    }
+                }
+            }
+        }
+        marked
+    }
+
+    pub(crate) fn is_turn_busy(&self) -> bool {
+        self.turn.is_some()
+            || self.run.active()
+            || matches!(
+                self.status,
+                HostStatus::Starting | HostStatus::Running | HostStatus::Stopping
+            )
+    }
+}
+
+fn ensure_publisher(st: &mut HostState) {
+    if st.publisher.as_ref().is_none_or(|tx| tx.is_closed()) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(push_agent_state(
+            st.surface_url.clone(),
+            st.host_token.clone(),
+            rx,
+        ));
+        st.publisher = Some(tx);
     }
 }
 
@@ -367,21 +570,36 @@ pub(crate) fn publish_run(st: &mut HostState, gate: Option<Value>) {
         st.gate_ack = Some(rx);
         tx
     });
-    if st.publisher.as_ref().is_none_or(|tx| tx.is_closed()) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(push_agent_state(
-            st.surface_url.clone(),
-            st.host_token.clone(),
-            rx,
-        ));
-        st.publisher = Some(tx);
-    }
+    ensure_publisher(st);
     if let Some(tx) = &st.publisher {
-        let _ = tx.send(Publish { body, ack });
+        let _ = tx.send(Publish {
+            path: "/events/agent_state",
+            body,
+            ack,
+        });
     }
 }
 
-/// Sends every gate event, but only the newest `run` from a backlog: control keeps the latest.
+/// Queues `POST /events/chat_state {rev, turn_id, session_id, agent_id}` for control so
+/// `/ws` clients know to refresh `GET /api/chat?since_rev=...`.
+pub(crate) fn publish_chat_state(st: &mut HostState) {
+    let body = json!({
+        "rev": st.chat_rev,
+        "turn_id": st.run.turn_id,
+        "session_id": st.session_id,
+        "agent_id": DEFAULT_AGENT_ID,
+    });
+    ensure_publisher(st);
+    if let Some(tx) = &st.publisher {
+        let _ = tx.send(Publish {
+            path: "/events/chat_state",
+            body,
+            ack: None,
+        });
+    }
+}
+
+/// Sends every gate event, but only the newest `agent_state` / `chat_state` from a backlog.
 async fn push_agent_state(
     surface: String,
     token: Option<String>,
@@ -392,23 +610,22 @@ async fn push_agent_state(
         while let Ok(more) = rx.try_recv() {
             batch.push(more);
         }
-        let last = batch.len() - 1;
-        for (i, Publish { body, ack }) in batch.into_iter().enumerate() {
-            if i != last && body.get("gate").is_none() {
+        let last_agent = batch.iter().rposition(|p| p.path == "/events/agent_state");
+        let last_chat = batch.iter().rposition(|p| p.path == "/events/chat_state");
+        for (i, Publish { path, body, ack }) in batch.into_iter().enumerate() {
+            let keep = match path {
+                "/events/agent_state" => Some(i) == last_agent || body.get("gate").is_some(),
+                "/events/chat_state" => Some(i) == last_chat,
+                _ => true,
+            };
+            if !keep {
                 continue;
             }
-            match review_client::post_host_route(
-                &surface,
-                "/events/agent_state",
-                &body,
-                token.as_deref(),
-            )
-            .await
-            {
+            match review_client::post_host_route(&surface, path, &body, token.as_deref()).await {
                 Ok((s, _)) if (200..300).contains(&s) => {}
-                Ok((404, _)) => tracing::debug!("control has no /events/agent_state (older build)"),
-                Ok((s, b)) => tracing::warn!(status = s, %b, "control rejected agent_state"),
-                Err(e) => tracing::debug!("agent_state push failed: {e:#}"),
+                Ok((404, _)) => tracing::debug!(%path, "control lacks host route (older build)"),
+                Ok((s, b)) => tracing::warn!(status = s, %path, %b, "control rejected host event"),
+                Err(e) => tracing::debug!(%path, "host event push failed: {e:#}"),
             }
             if let Some(ack) = ack {
                 let _ = ack.send(());
@@ -676,6 +893,7 @@ async fn start_stub_turn(state: Arc<Mutex<HostState>>) -> Result<Value> {
     st.cancel.store(false, Ordering::SeqCst);
     st.last_error = None;
     st.session_id = new_session_id();
+    st.turn_epoch = st.turn_epoch.wrapping_add(1);
     st.status = HostStatus::Starting;
     st.run.begin_turn(0, "stub turn");
     publish_run(&mut st, None);
@@ -684,15 +902,9 @@ async fn start_stub_turn(state: Arc<Mutex<HostState>>) -> Result<Value> {
     let cancel = Arc::clone(&st.cancel);
     let state_bg = Arc::clone(&state);
     let handle = tokio::spawn(async move {
-        turn::run_stub_turn(control, cancel, state_bg).await;
+        turn::run_stub_turn(control, cancel, state_bg, None).await;
     });
     st.turn = Some(handle);
-    Ok(st.snapshot())
-}
-
-async fn start_chat_turn(state: Arc<Mutex<HostState>>, user_text: String) -> Result<Value> {
-    let mut st = state.lock().await;
-    spawn_chat_turn_locked(&mut st, &state, user_text);
     Ok(st.snapshot())
 }
 
@@ -702,6 +914,7 @@ pub(crate) fn spawn_chat_turn_locked(
     st: &mut HostState,
     state: &Arc<Mutex<HostState>>,
     user_text: String,
+    assistant_msg_id: Option<u64>,
 ) -> bool {
     match st.status {
         HostStatus::Starting | HostStatus::Running | HostStatus::Stopping => return false,
@@ -709,8 +922,9 @@ pub(crate) fn spawn_chat_turn_locked(
     }
     st.cancel.store(false, Ordering::SeqCst);
     st.last_error = None;
-    st.review_inbox.clear();
+    st.turn_inbox.clear();
     st.review_stop = None;
+    st.turn_epoch = st.turn_epoch.wrapping_add(1);
     st.status = HostStatus::Starting;
     let budget = if st.model.ready() {
         st.model.max_rounds
@@ -718,6 +932,12 @@ pub(crate) fn spawn_chat_turn_locked(
         0
     };
     st.run.begin_turn(budget, &user_text);
+    if let Some(id) = assistant_msg_id {
+        let tid = st.run.turn_id.clone();
+        if let Some(msg) = st.chat_msg_mut(id) {
+            msg.turn_id = tid;
+        }
+    }
     publish_run(st, None);
     spawn_guard_refresh(state, st.surface_url.clone());
     let control = st.control.clone();
@@ -727,11 +947,19 @@ pub(crate) fn spawn_chat_turn_locked(
     let state_bg = Arc::clone(state);
     let handle = if use_model {
         tokio::spawn(async move {
-            turn::run_model_turn(control, cancel, state_bg, model, user_text).await;
+            turn::run_model_turn(
+                control,
+                cancel,
+                state_bg,
+                model,
+                user_text,
+                assistant_msg_id,
+            )
+            .await;
         })
     } else {
         tokio::spawn(async move {
-            turn::run_stub_turn(control, cancel, state_bg).await;
+            turn::run_stub_turn(control, cancel, state_bg, assistant_msg_id).await;
         })
     };
     st.turn = Some(handle);
@@ -741,20 +969,36 @@ pub(crate) fn spawn_chat_turn_locked(
 const MODEL_TURN_PLACEHOLDER: &str = "Running model tool loop against control…";
 const STUB_TURN_PLACEHOLDER: &str = "Running stub host turn (launch / get_regs / project)…";
 
+#[cfg(test)]
 pub(crate) fn turn_placeholder(model_ready: bool) -> ChatMessage {
     let text = if model_ready {
         MODEL_TURN_PLACEHOLDER
     } else {
         STUB_TURN_PLACEHOLDER
     };
-    ChatMessage {
-        role: "assistant".into(),
-        text: text.into(),
-    }
+    let mut msg = ChatMessage::simple("assistant", text);
+    msg.status = Some("running".into());
+    msg
 }
 
-/// The in-flight turn's assistant placeholder. Review feedback can land after it,
-/// so it is not always the last message.
+pub(crate) fn push_turn_placeholder(st: &mut HostState, model_ready: bool) -> u64 {
+    let text = if model_ready {
+        MODEL_TURN_PLACEHOLDER
+    } else {
+        STUB_TURN_PLACEHOLDER
+    };
+    let id = st.push_chat_msg("assistant", text.into(), Some("running"), None);
+    if model_ready {
+        let model_name = st.model.model.clone();
+        if let Some(msg) = st.chat_msg_mut(id) {
+            msg.model = Some(model_name);
+        }
+    }
+    id
+}
+
+/// The in-flight turn's assistant placeholder. Review feedback or steer messages can land
+/// after it, so it is not always the last message.
 pub(crate) fn last_turn_placeholder(chat: &mut [ChatMessage]) -> Option<&mut ChatMessage> {
     chat.iter_mut().rev().find(|m| {
         m.role == "assistant"
@@ -795,6 +1039,185 @@ fn review_action(decision: Decision, status: HostStatus, can_revise: bool) -> Re
         Decision::Approve if running => ReviewAction::EndTurn,
         _ => ReviewAction::Record,
     }
+}
+
+fn validate_agent_id(body: &Value) -> std::result::Result<String, (u16, Value)> {
+    match body
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => Ok(DEFAULT_AGENT_ID.to_string()),
+        Some(id) if id == DEFAULT_AGENT_ID => Ok(id.to_string()),
+        Some(other) => Err((
+            400,
+            json!({
+                "ok": false,
+                "error": "unsupported_agent_id",
+                "agent_id": other,
+                "supported_agent_ids": [DEFAULT_AGENT_ID],
+            }),
+        )),
+    }
+}
+
+/// Atomic `POST /chat`: validates, appends user + running assistant placeholder, and spawns
+/// the turn under a single `HostState` lock so concurrent sends can never race or orphan.
+async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
+    let text = body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(text) = text else {
+        return (400, json!({ "ok": false, "error": "message required" }));
+    };
+    let agent_id = match validate_agent_id(body) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+
+    let mut st = state.lock().await;
+    if st.project.as_ref().map(|p| p.kind.as_str()) != Some("chat") {
+        return (
+            400,
+            json!({ "ok": false, "error": "active project kind must be chat" }),
+        );
+    }
+    if st.model.wants_live() && !st.model.ready() {
+        return (
+            400,
+            json!({
+                "ok": false,
+                "error": "live model provider selected but PETARD_MODEL_API_KEY (or OPENAI_API_KEY / XAI_API_KEY / OPENROUTER_API_KEY) is unset",
+                "provider": st.model.label(),
+                "provider_ready": false,
+            }),
+        );
+    }
+    if st.is_turn_busy() {
+        return (
+            409,
+            json!({
+                "ok": false,
+                "error": "turn_busy",
+                "status": st.status,
+                "run": st.run_json(),
+            }),
+        );
+    }
+
+    let model_ready = st.model.ready();
+    let user_msg_id = st.push_chat_msg("user", text.clone(), None, None);
+    let assistant_msg_id = push_turn_placeholder(&mut st, model_ready);
+    if !spawn_chat_turn_locked(&mut st, state, text.clone(), Some(assistant_msg_id)) {
+        st.chat
+            .retain(|m| m.id != user_msg_id && m.id != assistant_msg_id);
+        return (
+            409,
+            json!({
+                "ok": false,
+                "error": "turn_busy",
+                "status": st.status,
+                "run": st.run_json(),
+            }),
+        );
+    }
+    let turn_id = st.run.turn_id.clone();
+    if let Some(m) = st.chat_msg_mut(user_msg_id) {
+        m.turn_id = turn_id.clone();
+    }
+    let rev = st.bump_chat_rev();
+    publish_chat_state(&mut st);
+
+    let mut out = st.snapshot();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+        obj.insert("accepted_message".into(), json!(text));
+        obj.insert("message_id".into(), json!(user_msg_id));
+        obj.insert("assistant_message_id".into(), json!(assistant_msg_id));
+        obj.insert("turn_id".into(), json!(turn_id));
+        obj.insert("agent_id".into(), json!(agent_id));
+        obj.insert("rev".into(), json!(rev));
+    }
+    (200, out)
+}
+
+/// Native `POST /chat/steer`: queues a mid-turn user nudge into `turn_inbox` so the model
+/// receives it before its next round. Never writes to `Constraints` or `IntentNote`.
+async fn handle_chat_steer(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
+    let text = body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(text) = text else {
+        return (400, json!({ "ok": false, "error": "message required" }));
+    };
+    let req_turn_id = body
+        .get("turn_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(req_turn_id) = req_turn_id else {
+        return (400, json!({ "ok": false, "error": "turn_id required" }));
+    };
+    let agent_id = match validate_agent_id(body) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+
+    let mut st = state.lock().await;
+    let active = st.turn.is_some()
+        && st.run.active()
+        && matches!(st.status, HostStatus::Starting | HostStatus::Running);
+    if !active {
+        return (
+            409,
+            json!({
+                "ok": false,
+                "error": "no_active_turn",
+                "status": st.status,
+                "run": st.run_json(),
+            }),
+        );
+    }
+    if st.run.turn_id.as_deref() != Some(req_turn_id.as_str()) {
+        return (
+            409,
+            json!({
+                "ok": false,
+                "error": "stale_turn",
+                "active_turn_id": st.run.turn_id,
+                "run": st.run_json(),
+            }),
+        );
+    }
+    let msg_id = st.push_chat_msg(
+        "user",
+        text.clone(),
+        Some("steer"),
+        Some(req_turn_id.clone()),
+    );
+    st.push_steer_inbox(text, Some(msg_id));
+    let rev = st.bump_chat_rev();
+    publish_chat_state(&mut st);
+    (
+        200,
+        json!({
+            "ok": true,
+            "accepted": "steer",
+            "message_id": msg_id,
+            "turn_id": req_turn_id,
+            "session_id": st.session_id,
+            "agent_id": agent_id,
+            "rev": rev,
+        }),
+    )
 }
 
 /// `POST /review/feedback` from control. Never cancels a tool call or touches files:
@@ -846,29 +1269,36 @@ async fn handle_review_feedback(state: &Arc<Mutex<HostState>>, body: &Value) -> 
         Decision::Reject => "user",
         Decision::Approve => "system",
     };
-    st.chat.push(ChatMessage {
-        role: role.into(),
-        text: message.clone(),
-    });
+    let active_turn_id = st.run.turn_id.clone();
+    let fb_msg_id = st.push_chat_msg(role, message.clone(), Some("review"), active_turn_id);
     st.run.proposed = false;
     if st.run.state == RunState::AwaitingReview {
         st.run.state = RunState::Idle;
     }
     let mut gate = None;
     match action {
-        ReviewAction::InjectNextRound => st.review_inbox.push(message),
+        ReviewAction::InjectNextRound => st.push_review_inbox(message, Some(fb_msg_id)),
         ReviewAction::EndTurn => {
             st.review_stop = Some(fb.revision);
             gate = st.run.release_for_review_approval();
             st.run_notify.notify_waiters();
         }
         ReviewAction::StartRevisionTurn => {
-            st.chat.push(turn_placeholder(true));
-            spawn_chat_turn_locked(&mut st, state, message);
+            let assistant_id = push_turn_placeholder(&mut st, true);
+            if spawn_chat_turn_locked(&mut st, state, message, Some(assistant_id)) {
+                let tid = st.run.turn_id.clone();
+                if let Some(m) = st.chat_msg_mut(fb_msg_id) {
+                    m.turn_id = tid;
+                }
+            } else {
+                st.chat.retain(|m| m.id != assistant_id);
+            }
         }
         ReviewAction::Record => {}
     }
+    st.bump_chat_rev();
     publish_run(&mut st, gate);
+    publish_chat_state(&mut st);
     (
         200,
         json!({
@@ -952,7 +1382,7 @@ pub(crate) async fn review_touch(
 /// returns after the turn task has joined. Reset never starts a new turn.
 async fn run_stop(state: &Arc<Mutex<HostState>>, reset: bool, kill: bool) -> (u16, Value) {
     let reason = if reset { "reset" } else { "stop" };
-    let (handle, surface, token) = {
+    let (handle, surface, token, epoch) = {
         let mut st = state.lock().await;
         if st.turn.is_none() && !st.run.active() && !st.debugger.attached {
             return (
@@ -971,6 +1401,7 @@ async fn run_stop(state: &Arc<Mutex<HostState>>, reset: bool, kill: bool) -> (u1
             st.turn.take(),
             st.surface_url.clone(),
             st.host_token.clone(),
+            st.turn_epoch,
         )
     };
     let path = if kill {
@@ -989,17 +1420,24 @@ async fn run_stop(state: &Arc<Mutex<HostState>>, reset: bool, kill: bool) -> (u1
         }
     }
     let mut st = state.lock().await;
-    if st.status == HostStatus::Stopping {
-        st.status = HostStatus::Idle;
+    if st.turn_epoch == epoch {
+        if st.status == HostStatus::Stopping {
+            st.status = HostStatus::Idle;
+        }
+        st.turn = None;
+        st.cancel.store(false, Ordering::SeqCst);
+        st.run.end_turn(RunState::Idle);
+        let marked = st.drain_undelivered_steers();
+        if marked > 0 {
+            st.bump_chat_rev();
+            publish_chat_state(&mut st);
+        }
+        if reset {
+            st.run.reset_rounds();
+        }
     }
-    st.turn = None;
-    st.cancel.store(false, Ordering::SeqCst);
-    st.run.end_turn(RunState::Idle);
     if kill && control_ok {
         st.debugger = DebuggerBrief::default();
-    }
-    if reset {
-        st.run.reset_rounds();
     }
     publish_run(&mut st, None);
     (
@@ -1346,11 +1784,37 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         ("POST", "/project") => {
             let workspace = {
                 let st = state.lock().await;
+                if st.is_turn_busy() {
+                    return write_json(
+                        stream,
+                        409,
+                        &json!({
+                            "ok": false,
+                            "error": "turn_busy",
+                            "status": st.status,
+                            "run": st.run_json(),
+                        }),
+                    )
+                    .await;
+                }
                 st.workspace.clone()
             };
             match create_project(&workspace, &body_json) {
                 Ok(project) => {
                     let mut st = state.lock().await;
+                    if st.is_turn_busy() {
+                        return write_json(
+                            stream,
+                            409,
+                            &json!({
+                                "ok": false,
+                                "error": "turn_busy",
+                                "status": st.status,
+                                "run": st.run_json(),
+                            }),
+                        )
+                        .await;
+                    }
                     st.chat.clear();
                     if project.kind == "chat" && project.mount_status == "ready" {
                         let mode = if st.model.ready() {
@@ -1358,24 +1822,24 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                         } else {
                             "stub host turn"
                         };
-                        st.chat.push(ChatMessage {
-                            role: "system".into(),
-                            text: format!(
-                                "Project {} ({}) ready at {}. Send a message to run a {mode}.",
-                                project.name, project.id, project.workspace_path
-                            ),
-                        });
+                        let text = format!(
+                            "Project {} ({}) ready at {}. Send a message to run a {mode}.",
+                            project.name, project.id, project.workspace_path
+                        );
+                        st.push_chat_msg("system", text, Some("system"), None);
                     }
+                    st.bump_chat_rev();
                     let ok =
                         project.mount_status == "ready" || project.mount_status == "sandbox_ready";
                     st.project = Some(project.clone());
                     st.review_session = None;
                     if st.turn.is_none() && st.run.clear_for_project() {
                         st.last_review = None;
-                        st.review_inbox.clear();
+                        st.turn_inbox.clear();
                         st.review_stop = None;
                         publish_run(&mut st, None);
                     }
+                    publish_chat_state(&mut st);
                     if ok {
                         let (state_bg, mounted) = (Arc::clone(&state), project.clone());
                         tokio::spawn(async move {
@@ -1391,6 +1855,8 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                             "project": project,
                             "status": st.status,
                             "session_id": st.session_id,
+                            "agent_id": DEFAULT_AGENT_ID,
+                            "rev": st.chat_rev,
                             "provider": st.model.label(),
                             "provider_ready": st.model.ready(),
                         }),
@@ -1400,96 +1866,51 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
             }
         }
         ("GET", "/chat") => {
-            let st = state.lock().await;
-            (
-                200,
-                json!({
-                    "ok": true,
-                    "chat": st.chat,
-                    "project": st.project,
-                    "provider": st.model.label(),
-                    "provider_ready": st.model.ready(),
-                }),
-            )
-        }
-        ("POST", "/chat") => {
-            let text = body_json
-                .get("message")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let Some(text) = text else {
-                return write_json(
-                    stream,
-                    400,
-                    &json!({ "ok": false, "error": "message required" }),
-                )
-                .await;
-            };
-            let (assistant_placeholder, reject) = {
-                let mut st = state.lock().await;
-                if st.project.as_ref().map(|p| p.kind.as_str()) != Some("chat") {
-                    (
-                        String::new(),
-                        Some((
-                            400u16,
-                            json!({ "ok": false, "error": "active project kind must be chat" }),
-                        )),
-                    )
-                } else if st.model.wants_live() && !st.model.ready() {
-                    (
-                        String::new(),
-                        Some((
-                            400u16,
-                            json!({
-                                "ok": false,
-                                "error": "live model provider selected but PETARD_MODEL_API_KEY (or OPENAI_API_KEY / XAI_API_KEY / OPENROUTER_API_KEY) is unset",
-                                "provider": st.model.label(),
-                                "provider_ready": false,
-                            }),
-                        )),
-                    )
-                } else if st.turn.is_some() || st.run.active() {
-                    (
-                        String::new(),
-                        Some((
-                            409u16,
-                            json!({
-                                "ok": false,
-                                "error": "turn_busy",
-                                "status": st.status,
-                                "run": st.run_json(),
-                            }),
-                        )),
-                    )
+            let since_rev = query_param(&query, "since_rev").and_then(|s| s.parse::<u64>().ok());
+            let snap = {
+                let st = state.lock().await;
+                if since_rev == Some(st.chat_rev) {
+                    Err((st.chat_rev, st.session_id.clone()))
                 } else {
-                    let placeholder = turn_placeholder(st.model.ready());
-                    st.chat.push(ChatMessage {
-                        role: "user".into(),
-                        text: text.clone(),
-                    });
-                    let placeholder_text = placeholder.text.clone();
-                    st.chat.push(placeholder);
-                    (placeholder_text, None)
+                    Ok((
+                        st.chat_rev,
+                        st.session_id.clone(),
+                        st.chat.clone(),
+                        st.project.clone(),
+                        st.model.label().to_string(),
+                        st.model.ready(),
+                    ))
                 }
             };
-            if let Some((code, err)) = reject {
-                return write_json(stream, code, &err).await;
-            }
-            let _ = assistant_placeholder;
-            match start_chat_turn(Arc::clone(&state), text.clone()).await {
-                Ok(v) => {
-                    let mut out = v;
-                    if let Some(obj) = out.as_object_mut() {
-                        obj.insert("ok".into(), json!(true));
-                        obj.insert("accepted_message".into(), json!(text));
-                    }
-                    (200, out)
-                }
-                Err(e) => (500, json!({ "ok": false, "error": e.to_string() })),
+            match snap {
+                Err((rev, session_id)) => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "rev": rev,
+                        "unchanged": true,
+                        "session_id": session_id,
+                        "agent_id": DEFAULT_AGENT_ID,
+                    }),
+                ),
+                Ok((rev, session_id, chat, project, provider, provider_ready)) => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "rev": rev,
+                        "unchanged": false,
+                        "session_id": session_id,
+                        "agent_id": DEFAULT_AGENT_ID,
+                        "chat": chat,
+                        "project": project,
+                        "provider": provider,
+                        "provider_ready": provider_ready,
+                    }),
+                ),
             }
         }
+        ("POST", "/chat") => handle_chat_post(&state, &body_json).await,
+        ("POST", "/chat/steer") => handle_chat_steer(&state, &body_json).await,
         ("GET", "/workspace/list") => {
             let rel = query_param(&query, "path").unwrap_or_else(|| ".".into());
             let st = state.lock().await;
@@ -1848,6 +2269,7 @@ pub(crate) mod tests {
             script_queue: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::VecDeque::new(),
             )),
+            script_log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -1930,13 +2352,17 @@ pub(crate) mod tests {
         assert_eq!(code, 200);
         assert_eq!(out["action"], "inject_next_round");
         let st = state.lock().await;
-        assert_eq!(st.review_inbox.len(), 1);
-        assert!(st.review_inbox[0].starts_with("[Human Review - Rejected rev 3]"));
-        assert!(st.review_inbox[0].contains("Hunks flagged: a1b2c3d4e5f6"));
+        assert_eq!(st.turn_inbox.len(), 1);
+        assert!(st.turn_inbox[0]
+            .text
+            .starts_with("[Human Review - Rejected rev 3]"));
+        assert!(st.turn_inbox[0]
+            .text
+            .contains("Hunks flagged: a1b2c3d4e5f6"));
         let last = st.chat.last().unwrap();
         assert_eq!(
             (last.role.as_str(), &last.text),
-            ("user", &st.review_inbox[0])
+            ("user", &st.turn_inbox[0].text)
         );
         assert_eq!(st.review_stop, None);
         assert_eq!(st.status, HostStatus::Running);
@@ -1955,7 +2381,7 @@ pub(crate) mod tests {
         assert_eq!((code, out["action"].as_str()), (200, Some("end_turn")));
         let st = state.lock().await;
         assert_eq!(st.review_stop, Some(4));
-        assert!(st.review_inbox.is_empty());
+        assert!(st.turn_inbox.is_empty());
         assert!(!st.cancel.load(Ordering::SeqCst));
         assert_eq!(st.status, HostStatus::Running);
         let last = st.chat.last().unwrap();
@@ -1973,7 +2399,7 @@ pub(crate) mod tests {
         assert_eq!(out["action"], "record");
         let st = state.lock().await;
         assert_eq!(st.status, HostStatus::Idle);
-        assert!(st.turn.is_none() && st.review_inbox.is_empty() && st.review_stop.is_none());
+        assert!(st.turn.is_none() && st.turn_inbox.is_empty() && st.review_stop.is_none());
         assert_eq!(st.chat.len(), 2);
     }
 
@@ -2042,21 +2468,15 @@ pub(crate) mod tests {
         assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
         let json: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(json["action"], "inject_next_round");
-        assert_eq!(state.lock().await.review_inbox.len(), 1);
+        assert_eq!(state.lock().await.turn_inbox.len(), 1);
     }
 
     #[test]
     fn placeholder_is_found_behind_review_messages() {
         let mut chat = vec![
-            ChatMessage {
-                role: "user".into(),
-                text: "fix it".into(),
-            },
+            ChatMessage::simple("user", "fix it"),
             turn_placeholder(false),
-            ChatMessage {
-                role: "user".into(),
-                text: "[Human Review - Rejected rev 1]".into(),
-            },
+            ChatMessage::simple("user", "[Human Review - Rejected rev 1]"),
         ];
         last_turn_placeholder(&mut chat).unwrap().text = "done".into();
         assert_eq!(chat[1].text, "done");
