@@ -269,6 +269,9 @@ pub struct RunSnapshot {
     /// Host-wide default for projects without their own mode; absent on hosts before PR-S3.
     #[serde(default)]
     pub default_mode: Option<StepMode>,
+    /// Host turn policy; absent on hosts before `POST /run/policy`.
+    #[serde(default)]
+    pub hard_break_on_fix_loop_close: Option<bool>,
     #[serde(default)]
     pub pause_id: Option<u64>,
     #[serde(default)]
@@ -1026,6 +1029,75 @@ pub fn apply_default_mode_blocking(
         }
     }
     Ok(())
+}
+
+/// When the host reports a `run.hard_break_on_fix_loop_close` that differs from the saved
+/// preference, returns the host epoch to re-apply it for. Hosts without the field are never
+/// posted to. One attempt per (epoch, value).
+pub fn fix_loop_policy_resync(
+    status: &Value,
+    desired: bool,
+    last_attempt: Option<&(String, bool)>,
+) -> Option<String> {
+    let run = status.get("run")?;
+    if run.get("hard_break_on_fix_loop_close")?.as_bool()? == desired {
+        return None;
+    }
+    let epoch = run
+        .get("epoch")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if last_attempt.is_some_and(|(e, v)| *e == epoch && *v == desired) {
+        return None;
+    }
+    Some(epoch)
+}
+
+pub fn fix_loop_policy_payload(hard_break: bool, request_id: String) -> Value {
+    json!({
+        "hard_break_on_fix_loop_close": hard_break,
+        "request_id": request_id,
+    })
+}
+
+/// Sends the policy through `poster(payload) -> Result<(status_code, body), String>` and
+/// applies the returned run snapshot.
+pub fn apply_fix_loop_policy_with<F>(
+    store: &Arc<Mutex<RunControlStore>>,
+    hard_break: bool,
+    request_id: String,
+    poster: F,
+) -> Result<(), String>
+where
+    F: FnOnce(Value) -> Result<(u16, Value), String>,
+{
+    let (code, val) = poster(fix_loop_policy_payload(hard_break, request_id))?;
+    if !(200..300).contains(&code) {
+        let err = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("request rejected");
+        return Err(format!("HTTP {code}: {err}"));
+    }
+    if let Some(run_val) = val.get("run").filter(|v| !v.is_null()) {
+        if let Ok(run) = serde_json::from_value::<RunSnapshot>(run_val.clone()) {
+            if let Ok(mut g) = store.lock() {
+                g.apply_run_snapshot(run);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Blocking; call from a background thread such as the status poller.
+pub fn apply_fix_loop_policy_blocking(
+    store: &Arc<Mutex<RunControlStore>>,
+    hard_break: bool,
+) -> Result<(), String> {
+    apply_fix_loop_policy_with(store, hard_break, next_request_id(), |body| {
+        post_host_json("/api/host/run/policy", "/run/policy", body)
+    })
 }
 
 pub fn dispatch_reset_and_restore_async(
@@ -3571,6 +3643,72 @@ mod tests {
         assert_eq!(body["scope"], "default");
         assert_eq!(body["mode"], "mutation_gate");
         assert_eq!(body["request_id"], "req-9");
+    }
+
+    #[test]
+    fn fix_loop_policy_resync_only_for_hosts_that_report_a_differing_value() {
+        let status = |value: Option<bool>| {
+            let mut run = serde_json::json!({ "epoch": "e7", "mode": "tool_step" });
+            if let Some(v) = value {
+                run["hard_break_on_fix_loop_close"] = serde_json::json!(v);
+            }
+            serde_json::json!({ "run": run })
+        };
+        assert_eq!(fix_loop_policy_resync(&status(None), true, None), None);
+        assert_eq!(
+            fix_loop_policy_resync(&status(Some(true)), true, None),
+            None
+        );
+        assert_eq!(
+            fix_loop_policy_resync(&status(Some(false)), true, None).as_deref(),
+            Some("e7")
+        );
+        let tried = ("e7".to_string(), true);
+        assert_eq!(
+            fix_loop_policy_resync(&status(Some(false)), true, Some(&tried)),
+            None
+        );
+        let other_epoch = ("e6".to_string(), true);
+        assert!(fix_loop_policy_resync(&status(Some(false)), true, Some(&other_epoch)).is_some());
+        assert_eq!(
+            fix_loop_policy_resync(&status(Some(true)), false, None).as_deref(),
+            Some("e7")
+        );
+
+        let body = fix_loop_policy_payload(true, "req-9".into());
+        assert_eq!(body["hard_break_on_fix_loop_close"], true);
+        assert_eq!(body["request_id"], "req-9");
+    }
+
+    #[test]
+    fn fix_loop_policy_apply_posts_once_and_takes_the_host_run_snapshot() {
+        let store = Arc::new(Mutex::new(RunControlStore::default()));
+        let mut sent = Vec::new();
+        let ok = apply_fix_loop_policy_with(&store, true, "req-1".into(), |body| {
+            sent.push(body);
+            Ok((
+                200,
+                json!({ "ok": true, "run": {
+                    "epoch": "e1", "seq": 3, "state": "idle", "mode": "semantic_step",
+                    "hard_break_on_fix_loop_close": true
+                }}),
+            ))
+        });
+        assert_eq!(ok, Ok(()));
+        assert_eq!(sent, vec![fix_loop_policy_payload(true, "req-1".into())]);
+        let applied = match &store.lock().unwrap().view {
+            HostRunView::Live(s) => s.hard_break_on_fix_loop_close,
+            other => panic!("expected a live run view, got {other:?}"),
+        };
+        assert_eq!(applied, Some(true));
+
+        let err = apply_fix_loop_policy_with(&store, false, "req-2".into(), |_| {
+            Ok((400, json!({ "ok": false, "error": "bad_request" })))
+        });
+        assert_eq!(err, Err("HTTP 400: bad_request".into()));
+        let unreachable =
+            apply_fix_loop_policy_with(&store, false, "req-3".into(), |_| Err("down".into()));
+        assert_eq!(unreachable, Err("down".into()));
     }
 
     #[test]

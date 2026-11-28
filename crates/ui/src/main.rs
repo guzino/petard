@@ -3166,6 +3166,7 @@ fn spawn_status_poller(
         .name("petard-status-ping".into())
         .spawn(move || {
             let mut default_mode_attempt: Option<(String, transport::StepMode)> = None;
+            let mut fix_loop_policy_attempt: Option<(String, bool)> = None;
             loop {
                 let generation = endpoints::generation();
                 let eps = endpoints::current();
@@ -3187,6 +3188,12 @@ fn spawn_status_poller(
                 }
                 if let Some(value) = raw.as_ref() {
                     sync_default_mode(value, &settings, &run_store, &mut default_mode_attempt);
+                    sync_fix_loop_policy(
+                        value,
+                        &settings,
+                        &run_store,
+                        &mut fix_loop_policy_attempt,
+                    );
                 }
                 if let Ok(mut g) = slot.lock() {
                     *g = next;
@@ -3262,6 +3269,29 @@ fn sync_default_mode(
     if let Err(e) = transport::apply_default_mode_blocking(run_store, desired) {
         if let Ok(mut g) = run_store.lock() {
             g.set_notice(format!("Default step mode not applied: {e}"), true);
+        }
+    }
+}
+
+/// Re-applies the saved fix-loop hard-break policy when the host's in-memory value differs
+/// (it resets to off whenever the host restarts).
+fn sync_fix_loop_policy(
+    status: &serde_json::Value,
+    settings: &Arc<Mutex<UiSettings>>,
+    run_store: &Arc<Mutex<RunControlStore>>,
+    last_attempt: &mut Option<(String, bool)>,
+) {
+    let Ok(desired) = settings.lock().map(|s| s.run.hard_break_on_fix_loop_close) else {
+        return;
+    };
+    let Some(epoch) = transport::fix_loop_policy_resync(status, desired, last_attempt.as_ref())
+    else {
+        return;
+    };
+    *last_attempt = Some((epoch, desired));
+    if let Err(e) = transport::apply_fix_loop_policy_blocking(run_store, desired) {
+        if let Ok(mut g) = run_store.lock() {
+            g.set_notice(format!("Fix-loop policy not applied: {e}"), true);
         }
     }
 }

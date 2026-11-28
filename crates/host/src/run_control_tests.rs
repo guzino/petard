@@ -456,6 +456,190 @@ async fn status_reports_the_host_version() {
     assert_eq!(snapshot["run"]["default_mode"], "semantic_step");
 }
 
+#[tokio::test]
+async fn run_policy_round_trips_hard_break_on_fix_loop_close() {
+    let r = rig(script(vec![]), false, false).await;
+    let snapshot = r.state.lock().await.snapshot();
+    assert_eq!(
+        snapshot["run"]["hard_break_on_fix_loop_close"], false,
+        "off by default"
+    );
+
+    let id = rid();
+    let body = json!({ "hard_break_on_fix_loop_close": true, "request_id": id });
+    let (code, out) = handle_run_policy(&r.state, &body).await;
+    assert_eq!(code, 200, "{out}");
+    assert_eq!(out["run"]["hard_break_on_fix_loop_close"], true);
+    assert!(r.state.lock().await.run.hard_break_on_fix_loop_close);
+    let (code, replay) = handle_run_policy(&r.state, &body).await;
+    assert_eq!((code, &replay), (200, &out), "same request_id replays");
+
+    for bad in [
+        json!({ "hard_break_on_fix_loop_close": false }),
+        json!({ "hard_break_on_fix_loop_close": "no", "request_id": rid() }),
+        json!({ "request_id": rid() }),
+    ] {
+        let (code, out) = handle_run_policy(&r.state, &bad).await;
+        assert_eq!(
+            (code, out["error"].as_str()),
+            (400, Some("bad_request")),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        r.state.lock().await.snapshot()["run"]["hard_break_on_fix_loop_close"],
+        true,
+        "a rejected body changes nothing"
+    );
+
+    let (_, out) = handle_run_policy(
+        &r.state,
+        &json!({ "hard_break_on_fix_loop_close": false, "request_id": rid() }),
+    )
+    .await;
+    assert_eq!(out["run"]["hard_break_on_fix_loop_close"], false);
+}
+
+const PASSING_RS: &str = "fn main() {}\n#[test]\nfn ok() {}\n";
+const HARD_BREAK_TEXT: &str = "Fix loop already closed; skipping further model rounds.";
+
+fn has_rustc() -> bool {
+    std::process::Command::new("rustc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A Rust single-file project whose model promotes `main.rs`, then runs `steps`.
+async fn rust_fix_loop_rig(steps: Vec<Value>, hard_break: bool) -> Rig {
+    let mut replies = vec![tool_reply(&[(
+        "workspace_write",
+        json!({ "path": "main.rs", "content": PASSING_RS }),
+    )])];
+    replies.extend(steps);
+    let r = rig(script(replies), false, false).await;
+    {
+        let mut st = r.state.lock().await;
+        st.project.as_mut().unwrap().toolchain = "rust-stable".into();
+        st.run.hard_break_on_fix_loop_close = hard_break;
+    }
+    r
+}
+
+impl Rig {
+    async fn final_text(&self) -> String {
+        let st = self.state.lock().await;
+        st.chat
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant" && m.status.as_deref() == Some("final"))
+            .map(|m| m.text.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[tokio::test]
+async fn closed_fix_loop_lets_the_model_finish_when_hard_break_is_off() {
+    if !has_rustc() {
+        return;
+    }
+    let r = rust_fix_loop_rig(
+        vec![
+            tool_reply(&[("exec_test", json!({ "kind": "test" }))]),
+            tools(&["project"]),
+            tool_reply(&[("workspace_read", json!({ "path": "main.rs" }))]),
+            text_reply("Regression test and fix are both in."),
+        ],
+        false,
+    )
+    .await;
+    r.start("fix it").await;
+    r.finished().await;
+    assert_eq!(r.final_text().await, "Regression test and fix are both in.");
+    assert_eq!(
+        r.model.requests.load(Ordering::SeqCst),
+        5,
+        "the model kept its remaining step after project and ended the turn itself"
+    );
+    assert!(r.executed().contains(&"project".to_string()));
+}
+
+#[tokio::test]
+async fn hard_break_on_fix_loop_close_stops_right_after_verified_project() {
+    if !has_rustc() {
+        return;
+    }
+    let r = rust_fix_loop_rig(
+        vec![
+            tool_reply(&[("exec_test", json!({ "kind": "test" }))]),
+            tools(&["project"]),
+            tool_reply(&[("workspace_read", json!({ "path": "main.rs" }))]),
+            text_reply("never reached"),
+        ],
+        true,
+    )
+    .await;
+    r.start("fix it").await;
+    r.finished().await;
+    assert_eq!(r.final_text().await, HARD_BREAK_TEXT);
+    assert_eq!(r.model.requests.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn hard_break_waits_for_project_after_a_passing_test() {
+    if !has_rustc() {
+        return;
+    }
+    // A mid-turn project before the test, then a passing test with no project after it.
+    let r = rust_fix_loop_rig(
+        vec![
+            tools(&["project"]),
+            tool_reply(&[("exec_test", json!({ "kind": "test" }))]),
+            text_reply("Tests pass; revision is up for review."),
+        ],
+        true,
+    )
+    .await;
+    r.start("fix it").await;
+    r.finished().await;
+    assert_ne!(r.final_text().await, HARD_BREAK_TEXT);
+    assert!(r.model.requests.load(Ordering::SeqCst) >= 4);
+}
+
+#[tokio::test]
+async fn passing_check_and_clippy_never_close_the_fix_loop() {
+    if !has_rustc() {
+        return;
+    }
+    let r = rust_fix_loop_rig(
+        vec![
+            tool_reply(&[("exec_test", json!({ "kind": "check" }))]),
+            tools(&["project"]),
+            text_reply("Compiles; stopping."),
+        ],
+        true,
+    )
+    .await;
+    r.start("fix it").await;
+    r.finished().await;
+    assert_ne!(r.final_text().await, HARD_BREAK_TEXT);
+    assert!(r.model.requests.load(Ordering::SeqCst) >= 4);
+    let st = r.state.lock().await;
+    let asst = st
+        .chat
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .unwrap();
+    assert!(
+        asst.tool_steps
+            .iter()
+            .any(|t| t.name == "exec_test" && t.status == "ok"),
+        "the check really ran and passed: {:?}",
+        asst.tool_steps
+    );
+}
+
 // Checks 9 and 14: Pause mid model call lands at pre(first) with all calls pending;
 // three Tool Steps run exactly three calls.
 #[tokio::test]

@@ -487,6 +487,7 @@ impl HostState {
             "substate": r.substate.map(|s| s.as_str()),
             "mode": self.run_mode().as_str(),
             "default_mode": r.default_mode.as_str(),
+            "hard_break_on_fix_loop_close": r.hard_break_on_fix_loop_close,
             "pause_id": r.pause.as_ref().map(|p| p.id),
             "pause": r.pause_json(),
             "pending_calls": r.pending_calls,
@@ -1937,6 +1938,38 @@ async fn handle_run_mode(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, V
     reply
 }
 
+/// `POST /run/policy`: host-wide turn policy; applies from the next fix-loop check.
+async fn handle_run_policy(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
+    let bad = |detail: &str| {
+        (
+            400,
+            json!({ "ok": false, "error": "bad_request", "detail": detail }),
+        )
+    };
+    let Some(request_id) = body
+        .get("request_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return bad("request_id required");
+    };
+    let Some(hard_break) = body
+        .get("hard_break_on_fix_loop_close")
+        .and_then(Value::as_bool)
+    else {
+        return bad("hard_break_on_fix_loop_close must be true or false");
+    };
+    let mut st = state.lock().await;
+    if let Some(reply) = st.run.cached_reply(request_id) {
+        return reply;
+    }
+    st.run.hard_break_on_fix_loop_close = hard_break;
+    publish_run(&mut st, None);
+    let reply = (200, json!({ "ok": true, "run": st.run_json() }));
+    st.run.remember_reply(request_id, reply.clone());
+    reply
+}
+
 fn parse_http_request(raw: &[u8]) -> Result<(String, String, String, Vec<u8>)> {
     let sep = raw
         .windows(4)
@@ -3376,6 +3409,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         }
         ("POST", "/run/control") => handle_run_control(&state, &body_json).await,
         ("POST", "/run/mode") => handle_run_mode(&state, &body_json).await,
+        ("POST", "/run/policy") => handle_run_policy(&state, &body_json).await,
         ("GET", "/projects") => handle_projects_list(&state).await,
         ("GET", "/project") => {
             let st = state.lock().await;
@@ -3732,7 +3766,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 "error": "not found",
                 "paths": [
                     "/health", "/status", "/start", "/stop", "/last_error",
-                    "/run/control", "/run/mode",
+                    "/run/control", "/run/mode", "/run/policy",
                     "/projects", "/project", "/project/open", "/project/close", "/chat",
                     "/workspace/list", "/workspace/read", "/workspace/write",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",

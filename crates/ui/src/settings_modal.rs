@@ -146,6 +146,7 @@ pub struct SettingsModalState {
     pub test_result: Arc<Mutex<Option<TestOutcome>>>,
     pub mode_op: Arc<Mutex<HostOpState>>,
     pub default_mode_op: Arc<Mutex<HostOpState>>,
+    pub fix_loop_op: Arc<Mutex<HostOpState>>,
     pub confirm_reset_all: bool,
     pub copied_notice_until: Option<Instant>,
 }
@@ -161,6 +162,7 @@ impl Default for SettingsModalState {
             test_result: Arc::new(Mutex::new(None)),
             mode_op: Arc::new(Mutex::new(HostOpState::Idle)),
             default_mode_op: Arc::new(Mutex::new(HostOpState::Idle)),
+            fix_loop_op: Arc::new(Mutex::new(HostOpState::Idle)),
             confirm_reset_all: false,
             copied_notice_until: None,
         }
@@ -1032,6 +1034,45 @@ fn draw_run_page(
         },
     );
 
+    // Fix-loop hard break (Host + Local).
+    let fix_loop_op = state
+        .fix_loop_op
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let mut hard_break = prefs.run.hard_break_on_fix_loop_close;
+    setting_row(
+        ui,
+        t,
+        "Hard break on fix-loop close",
+        SourceTag::Host,
+        HARD_BREAK_DESCRIPTION,
+        |ui| {
+            if ui.checkbox(&mut hard_break, "Enabled").changed()
+                && select_hard_break(mctx.store, hard_break, &state.fix_loop_op)
+            {
+                effect.settings_changed = true;
+                let store = Arc::clone(mctx.run_store);
+                let op_slot = Arc::clone(&state.fix_loop_op);
+                let ctx = ui.ctx().clone();
+                std::thread::Builder::new()
+                    .name("petard-fix-loop-policy".into())
+                    .spawn(move || {
+                        let res = transport::apply_fix_loop_policy_blocking(&store, hard_break);
+                        if let Ok(mut g) = op_slot.lock() {
+                            *g = match res {
+                                Ok(()) => HostOpState::Applied,
+                                Err(e) => HostOpState::Error(e),
+                            };
+                        }
+                        ctx.request_repaint();
+                    })
+                    .ok();
+            }
+            draw_host_op_status(ui, t, &fix_loop_op);
+        },
+    );
+
     // Stop behavior (Local).
     setting_row(
         ui,
@@ -1114,6 +1155,23 @@ fn draw_run_page(
         mctx.store.update(|s| s.run = RunSettings::default());
         effect.settings_changed = true;
     }
+}
+
+const HARD_BREAK_DESCRIPTION: &str = "Off (default): after a fix is verified and projected, the \
+     agent keeps working until it finishes on its own. On: the turn stops immediately once a \
+     fix is verified and projected.";
+
+/// Saves the fix-loop policy and marks the host op as applying; the caller posts it. Returns
+/// false when the saved value already matches.
+fn select_hard_break(store: &mut SettingsStore, on: bool, op: &Arc<Mutex<HostOpState>>) -> bool {
+    if store.get().run.hard_break_on_fix_loop_close == on {
+        return false;
+    }
+    store.update(|s| s.run.hard_break_on_fix_loop_close = on);
+    if let Ok(mut g) = op.lock() {
+        *g = HostOpState::Applying;
+    }
+    true
 }
 
 fn draw_host_op_status(ui: &mut Ui, t: &Tokens, op: &HostOpState) {
@@ -1866,6 +1924,90 @@ mod tests {
             assert!(texts.iter().any(|s| s == label), "{label} in {texts:?}");
         }
         assert_eq!(store.get().projects.default_toolchain, "rust-stable");
+    }
+
+    fn run_page_texts(store: &mut SettingsStore) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let snap = StatusSnapshot::default();
+        let ir = IrFeedState::default();
+        let bus = BusState::default();
+        let run_store = Arc::new(Mutex::new(RunControlStore::default()));
+        let mut state = SettingsModalState::default();
+        state.open_to(SettingsCategory::Run, &store.get());
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                let mut mctx = ModalContext {
+                    t: &t,
+                    snap: &snap,
+                    ir_feed: &ir,
+                    bus: &bus,
+                    run_store: &run_store,
+                    store,
+                };
+                let _ = show_modal(ctx, &mut state, &mut mctx);
+            });
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        texts
+    }
+
+    #[test]
+    fn run_page_shows_the_fix_loop_hard_break_toggle_as_a_host_setting() {
+        let (mut store, _) = SettingsStore::open(None);
+        let texts = run_page_texts(&mut store);
+        for label in [
+            "Hard break on fix-loop close",
+            HARD_BREAK_DESCRIPTION,
+            "Enabled",
+        ] {
+            assert!(texts.iter().any(|s| s == label), "{label} in {texts:?}");
+        }
+        assert!(HARD_BREAK_DESCRIPTION.is_ascii());
+        assert!(HARD_BREAK_DESCRIPTION.starts_with("Off (default)"));
+        assert!(
+            texts.iter().filter(|s| *s == "Host").count() >= 3,
+            "step mode, default step mode, and hard break are Host settings: {texts:?}"
+        );
+        assert!(
+            !store.get().run.hard_break_on_fix_loop_close,
+            "off by default"
+        );
+    }
+
+    #[test]
+    fn hard_break_toggle_saves_locally_and_marks_the_host_op_applying() {
+        let (mut store, _) = SettingsStore::open(None);
+        let op = Arc::new(Mutex::new(HostOpState::Idle));
+        assert!(!select_hard_break(&mut store, false, &op), "already off");
+        assert_eq!(*op.lock().unwrap(), HostOpState::Idle);
+
+        assert!(select_hard_break(&mut store, true, &op));
+        assert!(store.get().run.hard_break_on_fix_loop_close);
+        assert_eq!(*op.lock().unwrap(), HostOpState::Applying);
+        assert!(!select_hard_break(&mut store, true, &op), "no second post");
+
+        assert!(select_hard_break(&mut store, false, &op));
+        assert!(!store.get().run.hard_break_on_fix_loop_close);
+
+        store.update(|s| s.run.hard_break_on_fix_loop_close = true);
+        store.update(|s| s.run = RunSettings::default());
+        assert!(
+            !store.get().run.hard_break_on_fix_loop_close,
+            "Reset section returns to Off; the status poller re-applies it to the host"
+        );
     }
 
     fn projects_page_texts(size: Vec2) -> Vec<(String, usize, Rect)> {
