@@ -547,7 +547,36 @@ pub struct SandboxProject {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub toolchain: String,
+    #[serde(default)]
+    pub source_display: Option<String>,
+    #[serde(default)]
     pub exists_on_disk: bool,
+    #[serde(default)]
+    pub last_opened_at_ms: u64,
+}
+
+impl SandboxProject {
+    pub fn display_name(&self) -> &str {
+        if self.name.is_empty() {
+            &self.id
+        } else {
+            &self.name
+        }
+    }
+}
+
+/// `GET /api/projects`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ProjectList {
+    #[serde(default)]
+    pub active_project_id: Option<String>,
+    #[serde(default)]
+    pub projects: Vec<SandboxProject>,
 }
 
 /// Ids of entries whose project is gone. Entries with a host id are judged by the sandbox list
@@ -869,10 +898,12 @@ mod tests {
             SandboxProject {
                 id: "p-chat-1".into(),
                 exists_on_disk: true,
+                ..Default::default()
             },
             SandboxProject {
                 id: "p-chat-2".into(),
                 exists_on_disk: false,
+                ..Default::default()
             },
         ];
         let exists = |p: &Path| p == Path::new("C:\\src\\here");

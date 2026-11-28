@@ -541,13 +541,111 @@ fn open_result(code: u16, value: &Value) -> Result<(), OpenError> {
 }
 
 /// `GET /api/projects`, for the Recent Projects missing check.
-pub fn list_projects_blocking() -> Result<Vec<crate::entry::recents::SandboxProject>, String> {
+pub fn list_projects_blocking() -> Result<crate::entry::recents::ProjectList, String> {
     let value = get_json("/api/projects", "/projects")?;
-    let list = value
-        .get("projects")
-        .cloned()
-        .ok_or_else(|| "no projects field".to_string())?;
-    serde_json::from_value(list).map_err(|e| e.to_string())
+    if value.get("projects").is_none() {
+        return Err("no projects field".into());
+    }
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Creates the project `spec` describes: `POST /api/project` for chat and mapped local
+/// folders, or pack + `POST /api/project/upload` for imports. Blocking; call it from a worker.
+pub fn create_project_blocking(
+    spec: &crate::app_state::ProjectSpec,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    use crate::app_state::ProjectSpec;
+    note_project_create();
+    let (code, value) = match spec {
+        ProjectSpec::Chat { name, toolchain } => post_once(
+            "/api/project",
+            "/project",
+            Some(json!({ "kind": "chat", "name": name, "toolchain": toolchain })),
+        )?,
+        ProjectSpec::Local {
+            name,
+            source,
+            toolchain,
+        } => post_once(
+            "/api/project",
+            "/project",
+            Some(
+                json!({ "kind": "local", "name": name, "source": source, "toolchain": toolchain }),
+            ),
+        )?,
+        ProjectSpec::Import {
+            name,
+            path,
+            toolchain,
+        } => {
+            let zip = crate::entry::flows::local::pack_folder(
+                path,
+                crate::entry::flows::local::MAX_IMPORT_ZIP_BYTES,
+                cancel,
+            )?;
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(crate::entry::flows::local::CANCELLED.into());
+            }
+            let query = format!(
+                "?name={}&toolchain={}",
+                query_escape(name),
+                query_escape(toolchain)
+            );
+            post_zip(
+                &format!("/api/project/upload{query}"),
+                &format!("/project/upload{query}"),
+                &zip,
+            )?
+        }
+    };
+    let res = create_result(code, &value);
+    if res.is_ok() {
+        // An import can outlast the marker window; the host switches when the request returns.
+        note_project_create();
+    }
+    res
+}
+
+fn post_zip(path_surface: &str, path_host: &str, zip: &[u8]) -> Result<(u16, Value), String> {
+    let url = post_target(endpoints::current().candidates(path_surface, path_host))
+        .ok_or_else(|| "no endpoint configured".to_string())?;
+    let result = ureq::post(&url)
+        .timeout(UPLOAD_TIMEOUT)
+        .set("Content-Type", "application/zip")
+        .send_bytes(zip);
+    match result {
+        Ok(resp) => {
+            let code = resp.status();
+            Ok((code, resp.into_json::<Value>().unwrap_or(Value::Null)))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            Ok((code, resp.into_json::<Value>().unwrap_or(Value::Null)))
+        }
+        Err(e) => Err(format!("Upload failed: {e}")),
+    }
+}
+
+/// Percent-encodes a query value (unreserved ASCII passes through).
+fn query_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn create_result(code: u16, value: &Value) -> Result<(), String> {
+    if code == 413 {
+        return Err("The packed folder is over the 64 MiB upload limit.".into());
+    }
+    close_result(code, value).map_err(|e| format!("Could not create the project: {e}."))
 }
 
 fn close_result(code: u16, value: &Value) -> Result<(), String> {
@@ -817,6 +915,23 @@ mod tests {
             Err("HTTP 400: bad target".into())
         );
         assert_eq!(close_result(502, &Value::Null), Err("HTTP 502".into()));
+    }
+
+    #[test]
+    fn create_result_and_query_escape() {
+        assert_eq!(
+            create_result(200, &json!({ "ok": true, "project": {} })),
+            Ok(())
+        );
+        assert_eq!(
+            create_result(400, &json!({ "ok": false, "error": "local path escapes allowed workspace mount" })),
+            Err("Could not create the project: HTTP 400: local path escapes allowed workspace mount.".into())
+        );
+        assert!(create_result(413, &json!({ "error": "payload_too_large" }))
+            .unwrap_err()
+            .contains("64 MiB"));
+        assert_eq!(query_escape("my app/v2"), "my%20app%2Fv2");
+        assert_eq!(query_escape("rust-stable"), "rust-stable");
     }
 
     #[test]

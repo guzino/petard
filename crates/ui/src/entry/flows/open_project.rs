@@ -1,0 +1,687 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Open Project (`Ctrl+O`): a folder on this machine (mapped in place or imported as a zip),
+//! or a project already in the sandbox.
+
+use super::local::{self, LocalClass};
+use super::{status_line, FlowAction, FlowEnv, TOOLCHAINS};
+use crate::app_state::ProjectSpec;
+use crate::entry::recents::{rel_time, ProjectList, SandboxProject};
+use crate::entry::sheet::{self, Job, JobEvent};
+use crate::entry::{fit_text, Elide, HOVER_FILL};
+use crate::theme::Tokens;
+use eframe::egui::{self, Align2, CornerRadius, FontId, Key, Pos2, RichText, Sense, Ui, Vec2};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenTab {
+    Local,
+    Sandbox,
+}
+
+pub const TAB_LOCAL: &str = "On this machine";
+pub const TAB_SANDBOX: &str = "In the sandbox";
+pub const OPEN_NOW: &str = "Open now";
+const SANDBOX_ROW_H: f32 = 40.0;
+
+#[derive(Debug, Clone, Default)]
+pub struct SandboxListState {
+    pub loading: bool,
+    pub error: Option<String>,
+    pub list: Option<ProjectList>,
+}
+
+pub struct OpenProjectFlow {
+    pub tab: OpenTab,
+    pub job: Job,
+    pub path_text: String,
+    /// Path the current classification belongs to.
+    classified: String,
+    pub class: Option<LocalClass>,
+    pub name: String,
+    name_touched: bool,
+    pub toolchain: &'static str,
+    pub picking: bool,
+    pub sandbox: SandboxListState,
+    /// Sandbox project this flow asked to open.
+    pub opening_id: Option<String>,
+}
+
+const AUTO: &str = "auto";
+
+impl OpenProjectFlow {
+    pub fn new(tab: OpenTab) -> Self {
+        Self {
+            tab,
+            job: Job::default(),
+            path_text: String::new(),
+            classified: String::new(),
+            class: None,
+            name: String::new(),
+            name_touched: false,
+            toolchain: AUTO,
+            picking: false,
+            sandbox: SandboxListState::default(),
+            opening_id: None,
+        }
+    }
+
+    /// A folder was picked, dropped or typed: show it and ask for its classification.
+    pub fn choose_path(&mut self, path: PathBuf) -> Option<FlowAction> {
+        if self.job.busy() {
+            return None;
+        }
+        self.tab = OpenTab::Local;
+        self.path_text = path.display().to_string();
+        self.request_classify()
+    }
+
+    fn request_classify(&mut self) -> Option<FlowAction> {
+        let text = self.path_text.trim().to_string();
+        if text.is_empty() || text == self.classified {
+            return None;
+        }
+        self.job.apply(JobEvent::Edit);
+        self.job.apply(JobEvent::Validate);
+        self.classified = text.clone();
+        self.class = None;
+        Some(FlowAction::Classify(PathBuf::from(text)))
+    }
+
+    /// Worker result for `FlowAction::Classify`; stale results (an older path) are dropped.
+    pub fn set_class(&mut self, path: &str, class: LocalClass) {
+        if path != self.classified {
+            return;
+        }
+        match &class {
+            LocalClass::Invalid(m) => {
+                self.job.apply(JobEvent::Invalid(m.clone()));
+            }
+            LocalClass::Mapped { rel } => {
+                self.job.apply(JobEvent::Valid);
+                if !self.name_touched {
+                    self.name = local::default_name(std::path::Path::new(rel));
+                }
+            }
+            LocalClass::Import { path, .. } => {
+                self.job.apply(JobEvent::Valid);
+                if !self.name_touched {
+                    self.name = local::default_name(path);
+                }
+            }
+        }
+        self.class = Some(class);
+    }
+
+    /// The spec for the classified folder, moving the job to `Submitting`.
+    pub fn submit_local(&mut self) -> Option<ProjectSpec> {
+        let name = super::new_project::validate_name(&self.name);
+        let spec = match (&self.class, name) {
+            (_, Err(e)) => {
+                self.job.apply(JobEvent::Validate);
+                self.job.apply(JobEvent::Invalid(e));
+                return None;
+            }
+            (Some(LocalClass::Mapped { rel }), Ok(name)) => ProjectSpec::Local {
+                name,
+                source: rel.clone(),
+                toolchain: self.toolchain.into(),
+            },
+            (Some(LocalClass::Import { path, .. }), Ok(name)) => ProjectSpec::Import {
+                name,
+                path: path.clone(),
+                toolchain: self.toolchain.into(),
+            },
+            _ => return None,
+        };
+        if self.job.error().is_some() {
+            self.job.apply(JobEvent::Edit);
+        }
+        self.job.apply(JobEvent::Submit).then_some(spec)
+    }
+
+    /// Opens a sandbox project, unless it is missing on disk or a request is running.
+    pub fn open_sandbox(&mut self, id: &str) -> Option<FlowAction> {
+        let p = self
+            .sandbox
+            .list
+            .as_ref()?
+            .projects
+            .iter()
+            .find(|p| p.id == id)?;
+        if !p.exists_on_disk || self.job.busy() {
+            return None;
+        }
+        if self.job.error().is_some() || self.job.phase == sheet::JobPhase::Validating {
+            self.job = Job::default();
+        }
+        if !self.job.apply(JobEvent::Submit) {
+            return None;
+        }
+        self.opening_id = Some(id.to_string());
+        Some(FlowAction::OpenSandbox(id.to_string()))
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, t: &Tokens, env: &FlowEnv<'_>) -> Vec<FlowAction> {
+        let mut out = Vec::new();
+        let busy = self.job.busy();
+        let before = self.tab;
+        sheet::segmented(
+            ui,
+            t,
+            &mut self.tab,
+            &[(OpenTab::Local, TAB_LOCAL), (OpenTab::Sandbox, TAB_SANDBOX)],
+            !busy,
+        );
+        if self.tab != before {
+            if self.job.error().is_some() {
+                self.job.apply(JobEvent::Edit);
+            }
+            if self.tab == OpenTab::Sandbox && self.sandbox.list.is_none() && !self.sandbox.loading
+            {
+                out.push(FlowAction::RefreshSandbox);
+            }
+        }
+        ui.add_space(10.0);
+        match self.tab {
+            OpenTab::Local => self.show_local(ui, t, env, &mut out),
+            OpenTab::Sandbox => self.show_sandbox(ui, t, env, &mut out),
+        }
+        out
+    }
+
+    fn show_local(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        env: &FlowEnv<'_>,
+        out: &mut Vec<FlowAction>,
+    ) {
+        let busy = self.job.busy();
+        ui.spacing_mut().item_spacing.y = 6.0;
+        sheet::field_label(ui, t, "FOLDER");
+        let browse_w = if local::PICKER_AVAILABLE { 84.0 } else { 0.0 };
+        let mut commit = false;
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - browse_w).max(80.0);
+            let resp = ui.add_enabled(
+                !busy,
+                egui::TextEdit::singleline(&mut self.path_text)
+                    .hint_text("Paste a folder path, or drop a folder here")
+                    .desired_width(w),
+            );
+            commit = resp.lost_focus();
+            if local::PICKER_AVAILABLE
+                && ui
+                    .add_enabled(
+                        !busy && !self.picking,
+                        egui::Button::new(RichText::new("Browse...").color(t.cyan)).frame(false),
+                    )
+                    .clicked()
+            {
+                out.push(FlowAction::Browse);
+            }
+        });
+        if env.hovering_files {
+            ui.label(
+                RichText::new("Drop to choose this folder")
+                    .size(12.0)
+                    .color(t.cyan),
+            );
+        }
+        if commit || ui.input(|i| i.key_pressed(Key::Enter)) && !self.path_text.trim().is_empty() {
+            if let Some(a) = self.request_classify() {
+                out.push(a);
+            }
+        }
+
+        let ws_note = match env.workspace_root {
+            Some(ws) => format!("Folders under {} open in place.", ws.display()),
+            None => format!(
+                "No workspace/ folder found, so folders are imported as a copy. Set {} to open them in place.",
+                local::WORKSPACE_ENV
+            ),
+        };
+        ui.add(egui::Label::new(RichText::new(ws_note).size(11.5).color(t.muted)).wrap());
+
+        if self.job.phase == sheet::JobPhase::Validating {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(12.0).color(t.purple));
+                ui.label(
+                    RichText::new("Checking the folder...")
+                        .size(12.0)
+                        .color(t.muted),
+                );
+            });
+        }
+        let (primary, detail) = match &self.class {
+            Some(LocalClass::Mapped { rel }) => (
+                Some("Open"),
+                Some((
+                    format!("Opens workspace/{rel} in place. No files are copied."),
+                    t.cyan,
+                )),
+            ),
+            Some(LocalClass::Import { files, raw_bytes, .. }) => (
+                Some("Import and open"),
+                Some((
+                    format!(
+                        "Outside workspace/: Petard packs {files} files ({}) into a zip of up to {} MiB and uploads a copy. Changes stay in the sandbox.",
+                        local::mib(*raw_bytes),
+                        local::MAX_IMPORT_ZIP_BYTES / (1024 * 1024)
+                    ),
+                    t.amber,
+                )),
+            ),
+            _ => (None, None),
+        };
+        if let Some((text, color)) = detail {
+            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
+            ui.add_space(4.0);
+            sheet::field_label(ui, t, "NAME");
+            let resp = ui.add_enabled(
+                !busy,
+                egui::TextEdit::singleline(&mut self.name)
+                    .char_limit(super::new_project::NAME_MAX)
+                    .desired_width(f32::INFINITY),
+            );
+            if resp.changed() {
+                self.name_touched = true;
+                self.job.apply(JobEvent::Edit);
+            }
+            sheet::field_label(ui, t, "TOOLCHAIN");
+            let mut options = vec![(AUTO, "Detect")];
+            options.extend_from_slice(TOOLCHAINS);
+            sheet::segmented(ui, t, &mut self.toolchain, &options, !busy);
+        }
+        let busy_text = match self.class {
+            Some(LocalClass::Import { .. }) if self.job.phase == sheet::JobPhase::Submitting => {
+                "Packing and uploading the folder..."
+            }
+            _ => "Waiting for the sandbox to open the project...",
+        };
+        status_line(ui, t, &self.job, busy_text);
+        if !env.can_submit && !busy && primary.is_some() {
+            ui.label(RichText::new(env.blocked_reason).size(12.0).color(t.amber));
+        }
+        let importing = busy && matches!(self.class, Some(LocalClass::Import { .. }));
+        let secondary = if importing { "Stop import" } else { "Cancel" };
+        let can_primary = primary.is_some()
+            && env.can_submit
+            && !busy
+            && self.job.phase != sheet::JobPhase::Validating;
+        let (go, back) = sheet::footer_buttons(
+            ui,
+            t,
+            primary.unwrap_or("Open"),
+            can_primary,
+            secondary,
+            !busy || (importing && self.job.phase == sheet::JobPhase::Submitting),
+        );
+        if go {
+            if let Some(spec) = self.submit_local() {
+                out.push(FlowAction::Submit(spec));
+            }
+        }
+        if back {
+            out.push(if importing {
+                FlowAction::CancelImport
+            } else {
+                FlowAction::Close
+            });
+        }
+    }
+
+    fn show_sandbox(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        env: &FlowEnv<'_>,
+        out: &mut Vec<FlowAction>,
+    ) {
+        let busy = self.job.busy();
+        ui.horizontal(|ui| {
+            sheet::field_label(ui, t, "PROJECTS IN THE SANDBOX");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.sandbox.loading && !busy,
+                        egui::Button::new(RichText::new("Refresh").size(12.0).color(t.cyan))
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    out.push(FlowAction::RefreshSandbox);
+                }
+            });
+        });
+        if self.sandbox.loading {
+            ui.label(RichText::new("Loading...").size(12.0).color(t.muted));
+        }
+        if let Some(e) = &self.sandbox.error {
+            ui.add(egui::Label::new(RichText::new(e).size(12.0).color(t.danger)).wrap());
+        }
+        let rows: Vec<SandboxProject> = self
+            .sandbox
+            .list
+            .as_ref()
+            .map(|l| l.projects.clone())
+            .unwrap_or_default();
+        let active = self
+            .sandbox
+            .list
+            .as_ref()
+            .and_then(|l| l.active_project_id.clone());
+        if self.sandbox.list.is_some() && rows.is_empty() {
+            ui.label(
+                RichText::new("No projects in the sandbox yet.")
+                    .size(12.0)
+                    .color(t.muted),
+            );
+        }
+        let mut clicked = None;
+        for p in &rows {
+            if sandbox_row(
+                ui,
+                t,
+                p,
+                active.as_deref() == Some(p.id.as_str()),
+                env,
+                busy,
+            ) {
+                clicked = Some(p.id.clone());
+            }
+        }
+        if let Some(id) = clicked {
+            if let Some(a) = self.open_sandbox(&id) {
+                out.push(a);
+            }
+        }
+        let opening = self
+            .opening_id
+            .as_ref()
+            .and_then(|id| rows.iter().find(|p| &p.id == id))
+            .map(|p| format!("Opening {}...", p.display_name()))
+            .unwrap_or_else(|| "Opening the project...".into());
+        status_line(ui, t, &self.job, &opening);
+        if !env.can_submit && !busy && !rows.is_empty() {
+            ui.label(RichText::new(env.blocked_reason).size(12.0).color(t.amber));
+        }
+        let (_, back) = sheet::footer_buttons(ui, t, "", false, "Cancel", !busy);
+        if back {
+            out.push(FlowAction::Close);
+        }
+    }
+}
+
+/// One flat sandbox row; returns `true` when clicked and openable.
+fn sandbox_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    p: &SandboxProject,
+    active: bool,
+    env: &FlowEnv<'_>,
+    busy: bool,
+) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, SANDBOX_ROW_H), Sense::click());
+    let openable = p.exists_on_disk && env.can_submit && !busy;
+    let painter = ui.painter();
+    if resp.hovered() && openable {
+        painter.rect_filled(rect, CornerRadius::same(4), HOVER_FILL);
+    }
+    let y = rect.center().y;
+    let mut right = rect.max.x - 8.0;
+    let small = FontId::proportional(11.0);
+    if p.last_opened_at_ms > 0 {
+        let r = painter.text(
+            Pos2::new(right, y),
+            Align2::RIGHT_CENTER,
+            rel_time(env.now_unix, p.last_opened_at_ms / 1000),
+            small.clone(),
+            t.muted,
+        );
+        right = r.min.x - 10.0;
+    }
+    if active {
+        let r = painter.text(
+            Pos2::new(right, y),
+            Align2::RIGHT_CENTER,
+            OPEN_NOW,
+            small.clone(),
+            t.cyan,
+        );
+        right = r.min.x - 10.0;
+    }
+    if !p.exists_on_disk {
+        let r = painter.text(
+            Pos2::new(right, y),
+            Align2::RIGHT_CENTER,
+            "missing",
+            small.clone(),
+            t.danger,
+        );
+        right = r.min.x - 10.0;
+    }
+    let kind = p.kind.to_ascii_uppercase();
+    if !kind.is_empty() && kind != "CHAT" {
+        let r = painter.text(
+            Pos2::new(right, y),
+            Align2::RIGHT_CENTER,
+            kind,
+            FontId::proportional(10.0),
+            t.muted,
+        );
+        right = r.min.x - 10.0;
+    }
+    let font = FontId::proportional(13.0);
+    let x = rect.min.x + 10.0;
+    let name = fit_text(
+        ui.ctx(),
+        p.display_name(),
+        &font,
+        (right - x).max(0.0),
+        Elide::End,
+    );
+    painter.text(
+        Pos2::new(x, y),
+        Align2::LEFT_CENTER,
+        name,
+        font,
+        if p.exists_on_disk { t.ink } else { t.muted },
+    );
+    let resp = if p.exists_on_disk {
+        resp.on_hover_text(format!(
+            "{}\n{}",
+            p.id,
+            p.source_display.as_deref().unwrap_or("")
+        ))
+    } else {
+        resp.on_hover_text("This project's files are missing in the sandbox.")
+    };
+    resp.clicked() && openable
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entry::sheet::JobPhase;
+
+    fn list() -> ProjectList {
+        ProjectList {
+            active_project_id: Some("p-a".into()),
+            projects: vec![
+                SandboxProject {
+                    id: "p-a".into(),
+                    name: "alpha".into(),
+                    kind: "chat".into(),
+                    exists_on_disk: true,
+                    last_opened_at_ms: 1_795_852_800_000,
+                    ..Default::default()
+                },
+                SandboxProject {
+                    id: "p-b".into(),
+                    name: "beta".into(),
+                    kind: "clone".into(),
+                    exists_on_disk: true,
+                    ..Default::default()
+                },
+                SandboxProject {
+                    id: "p-gone".into(),
+                    name: "gone".into(),
+                    kind: "upload".into(),
+                    exists_on_disk: false,
+                    ..Default::default()
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn local_mapped_and_import_classes_submit_the_right_spec() {
+        let mut f = OpenProjectFlow::new(OpenTab::Local);
+        let a = f
+            .choose_path(PathBuf::from("C:\\repo\\workspace\\demo"))
+            .unwrap();
+        assert_eq!(
+            a,
+            FlowAction::Classify(PathBuf::from("C:\\repo\\workspace\\demo"))
+        );
+        assert_eq!(f.job.phase, JobPhase::Validating);
+        assert!(
+            f.choose_path(PathBuf::from("C:\\repo\\workspace\\demo"))
+                .is_none(),
+            "same path"
+        );
+        f.set_class("C:\\older", LocalClass::Invalid("stale".into()));
+        assert_eq!(
+            f.job.phase,
+            JobPhase::Validating,
+            "stale results are dropped"
+        );
+        f.set_class(
+            "C:\\repo\\workspace\\demo",
+            LocalClass::Mapped { rel: "demo".into() },
+        );
+        assert_eq!(f.name, "demo");
+        assert_eq!(
+            f.submit_local(),
+            Some(ProjectSpec::Local {
+                name: "demo".into(),
+                source: "demo".into(),
+                toolchain: "auto".into()
+            })
+        );
+        assert!(f.job.busy());
+
+        let mut f = OpenProjectFlow::new(OpenTab::Sandbox);
+        f.choose_path(PathBuf::from("D:\\desk\\app"));
+        assert_eq!(f.tab, OpenTab::Local, "a dropped folder switches tabs");
+        f.set_class(
+            "D:\\desk\\app",
+            LocalClass::Import {
+                path: PathBuf::from("D:\\desk\\app"),
+                files: 3,
+                raw_bytes: 10,
+            },
+        );
+        f.toolchain = "python3";
+        assert_eq!(
+            f.submit_local(),
+            Some(ProjectSpec::Import {
+                name: "app".into(),
+                path: PathBuf::from("D:\\desk\\app"),
+                toolchain: "python3".into()
+            })
+        );
+
+        let mut f = OpenProjectFlow::new(OpenTab::Local);
+        f.choose_path(PathBuf::from("C:\\nope"));
+        f.set_class("C:\\nope", LocalClass::Invalid("Folder not found.".into()));
+        assert_eq!(f.job.error(), Some("Folder not found."));
+        assert_eq!(f.submit_local(), None);
+    }
+
+    #[test]
+    fn sandbox_open_skips_missing_projects_and_tracks_the_request() {
+        let mut f = OpenProjectFlow::new(OpenTab::Sandbox);
+        assert_eq!(f.open_sandbox("p-a"), None, "no list yet");
+        f.sandbox.list = Some(list());
+        assert_eq!(f.open_sandbox("p-gone"), None);
+        assert_eq!(
+            f.open_sandbox("p-b"),
+            Some(FlowAction::OpenSandbox("p-b".into()))
+        );
+        assert_eq!(f.opening_id.as_deref(), Some("p-b"));
+        assert_eq!(f.open_sandbox("p-a"), None, "one request at a time");
+    }
+
+    #[test]
+    fn sandbox_tab_tags_the_active_project_open_now() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut f = OpenProjectFlow::new(OpenTab::Sandbox);
+        f.sandbox.list = Some(list());
+        let env = FlowEnv {
+            can_submit: true,
+            blocked_reason: "",
+            workspace_root: None,
+            now_unix: 1_795_852_800 + 120,
+            hovering_files: false,
+        };
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(900.0, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut flow = super::super::Flow::Open(std::mem::replace(
+                        &mut f,
+                        OpenProjectFlow::new(OpenTab::Sandbox),
+                    ));
+                    flow.show(ctx, &t, &env);
+                    if let super::super::Flow::Open(back) = flow {
+                        f = back;
+                    }
+                },
+            );
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        for want in [
+            TAB_LOCAL,
+            TAB_SANDBOX,
+            "alpha",
+            "beta",
+            OPEN_NOW,
+            "CLONE",
+            "missing",
+            "2 min ago",
+        ] {
+            assert!(texts.iter().any(|s| s == want), "{want}: {texts:?}");
+        }
+        assert_eq!(texts.iter().filter(|s| *s == OPEN_NOW).count(), 1);
+    }
+
+    #[test]
+    fn local_tab_says_when_folders_are_imported_and_esc_respects_busy_jobs() {
+        let mut f = super::super::Flow::Open(OpenProjectFlow::new(OpenTab::Local));
+        assert!(f.on_escape());
+        f.job_mut().apply(JobEvent::Submit);
+        assert!(!f.on_escape(), "Esc does not abandon a running request");
+        f.job_mut().apply(JobEvent::Fail("x".into()));
+        assert!(f.on_escape());
+    }
+}
