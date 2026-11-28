@@ -4,6 +4,7 @@
 //! Petard agent host: session, stub/model turns (H2), project mounts, chat → MCP tools.
 
 mod mount;
+mod project_store;
 mod provider;
 mod review_client;
 mod run_control;
@@ -61,17 +62,59 @@ enum HostStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Project {
     id: String,
     name: String,
     kind: String,
     /// Toolchain profile id: none | c-gnu | python3 | node22 | rust-stable
     toolchain: String,
+    /// Sanitized source display string (never contains embedded credentials).
     source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_branch: Option<String>,
     workspace_path: String,
     mount_status: String,
     mount_note: String,
+    #[serde(default)]
+    created_at_ms: u64,
+    #[serde(default)]
+    last_opened_at_ms: u64,
+}
+
+impl Project {
+    fn to_meta(&self, last_closed_at_ms: Option<u64>) -> project_store::ProjectMeta {
+        project_store::ProjectMeta {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            kind: self.kind.clone(),
+            toolchain: self.toolchain.clone(),
+            source_display: self.source.clone(),
+            git_branch: self.git_branch.clone(),
+            workspace_path: self.workspace_path.clone(),
+            mount_status: self.mount_status.clone(),
+            mount_note: self.mount_note.clone(),
+            created_at_ms: self.created_at_ms,
+            last_opened_at_ms: self.last_opened_at_ms,
+            last_closed_at_ms,
+        }
+    }
+
+    fn from_meta(m: project_store::ProjectMeta) -> Self {
+        Self {
+            id: m.id,
+            name: m.name,
+            kind: m.kind,
+            toolchain: m.toolchain,
+            source: m.source_display,
+            git_branch: m.git_branch,
+            workspace_path: m.workspace_path,
+            mount_status: m.mount_status,
+            mount_note: m.mount_note,
+            created_at_ms: m.created_at_ms,
+            last_opened_at_ms: m.last_opened_at_ms,
+        }
+    }
 }
 
 pub(crate) const DEFAULT_AGENT_ID: &str = "primary";
@@ -244,6 +287,8 @@ struct HostState {
     chat_seq: u64,
     /// Monotonic revision bumped on every mutation to `chat`; drives `GET /chat?since_rev=`.
     chat_rev: u64,
+    /// Monotonic revision bumped on every project create/open/close; drives WS `project_state`.
+    project_rev: u64,
     /// Incremented on every turn spawn; guards `run_stop` cleanup against finish-vs-stop races.
     turn_epoch: u64,
     model: ModelConfig,
@@ -318,6 +363,7 @@ impl HostState {
             chat: Vec::new(),
             chat_seq: 0,
             chat_rev: 0,
+            project_rev: 0,
             turn_epoch: 0,
             model,
             recent_ops: Vec::new(),
@@ -471,8 +517,21 @@ impl HostState {
             },
             "run": self.run_json(),
             "chat_rev": self.chat_rev,
+            "project_rev": self.project_rev,
             "agent_id": DEFAULT_AGENT_ID,
         })
+    }
+
+    pub(crate) fn persist_active_chat(&self) {
+        if let Some(proj) = &self.project {
+            let dir = Path::new(&proj.workspace_path);
+            let _ = project_store::save_project_chat(dir, &self.chat);
+        }
+    }
+
+    pub(crate) fn bump_project_rev(&mut self) -> u64 {
+        self.project_rev = self.project_rev.saturating_add(1);
+        self.project_rev
     }
 
     pub(crate) fn next_chat_id(&mut self) -> u64 {
@@ -690,7 +749,26 @@ pub(crate) fn publish_chat_state(st: &mut HostState) {
     }
 }
 
-/// Sends every gate event, but only the newest `agent_state` / `chat_state` from a backlog.
+/// Queues `POST /events/project_state {rev, session_id, reason, project}` for control so
+/// `/ws` clients synchronize Entry/Workspace transitions immediately.
+pub(crate) fn publish_project_state(st: &mut HostState, reason: &str) {
+    let body = json!({
+        "rev": st.project_rev,
+        "session_id": st.session_id,
+        "reason": reason,
+        "project": st.project,
+    });
+    ensure_publisher(st);
+    if let Some(tx) = &st.publisher {
+        let _ = tx.send(Publish {
+            path: "/events/project_state",
+            body,
+            ack: None,
+        });
+    }
+}
+
+/// Sends every gate event, but only the newest `agent_state` / `chat_state` / `project_state`.
 async fn push_agent_state(
     surface: String,
     token: Option<String>,
@@ -703,10 +781,12 @@ async fn push_agent_state(
         }
         let last_agent = batch.iter().rposition(|p| p.path == "/events/agent_state");
         let last_chat = batch.iter().rposition(|p| p.path == "/events/chat_state");
+        let last_project = batch.iter().rposition(|p| p.path == "/events/project_state");
         for (i, Publish { path, body, ack }) in batch.into_iter().enumerate() {
             let keep = match path {
                 "/events/agent_state" => Some(i) == last_agent || body.get("gate").is_some(),
                 "/events/chat_state" => Some(i) == last_chat,
+                "/events/project_state" => Some(i) == last_project,
                 _ => true,
             };
             if !keep {
@@ -787,47 +867,34 @@ fn new_session_id() -> String {
     format!("host-{}", N.fetch_add(1, Ordering::Relaxed))
 }
 
-fn new_project_id() -> String {
-    static N: AtomicU64 = AtomicU64::new(1);
-    format!("proj-{}", N.fetch_add(1, Ordering::Relaxed))
+fn parse_ephemeral_auth(body: &Value) -> Option<mount::CloneAuth> {
+    let auth = body.get("auth")?.as_object()?;
+    let token = auth
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let username = auth
+        .get("username")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("x-access-token");
+    Some(mount::CloneAuth {
+        username: username.to_string(),
+        token: token.to_string(),
+    })
 }
 
-fn write_project_marker(workspace: &Path, project: &Project) -> Result<()> {
-    std::fs::create_dir_all(workspace).ok();
-    let marker_dir = workspace.join(".petard");
-    std::fs::create_dir_all(&marker_dir)
-        .with_context(|| format!("mkdir {}", marker_dir.display()))?;
-    let json_path = marker_dir.join("project.json");
-    std::fs::write(
-        &json_path,
-        serde_json::to_string_pretty(project).unwrap_or_else(|_| "{}".into()),
-    )
-    .with_context(|| format!("write {}", json_path.display()))?;
-    let md = format!(
-        "# {}\n\n- id: `{}`\n- kind: `{}`\n- toolchain: `{}`\n- source: `{}`\n- workspace: `{}`\n- mount: `{}`\n- note: {}\n",
-        project.name,
-        project.id,
-        project.kind,
-        project.toolchain,
-        project.source.as_deref().unwrap_or("-"),
-        project.workspace_path,
-        project.mount_status,
-        project.mount_note,
-    );
-    std::fs::write(workspace.join("PROJECT.md"), md)
-        .with_context(|| format!("write {}/PROJECT.md", workspace.display()))?;
-    Ok(())
-}
-
-fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
+async fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
     let kind = body
         .get("kind")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !matches!(kind.as_str(), "chat" | "upload" | "github") {
-        return Err(anyhow!("kind must be chat, upload, or github"));
+    if !matches!(kind.as_str(), "chat" | "upload" | "clone" | "github") {
+        return Err(anyhow!("kind must be chat, upload, clone, or github"));
     }
     let name = body
         .get("name")
@@ -838,7 +905,7 @@ fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
         .chars()
         .take(64)
         .collect::<String>();
-    let source = body
+    let raw_source = body
         .get("source")
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -849,65 +916,108 @@ fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let branch = body
+        .get("branch")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let depth = body
+        .get("depth")
+        .and_then(Value::as_u64)
+        .map(|d| d.min(1000) as u32);
+    let explicit_auth = parse_ephemeral_auth(body);
 
-    if kind == "upload" && source.is_none() && zip_b64.is_none() {
+    if kind == "upload" && raw_source.is_none() && zip_b64.is_none() {
         return Err(anyhow!(
             "upload requires source (workspace-relative zip path) or zip_base64"
         ));
     }
-    if kind == "github" && source.is_none() {
-        return Err(anyhow!(
-            "github requires source (https://github.com/... URL)"
-        ));
+    if matches!(kind.as_str(), "clone" | "github") && raw_source.is_none() {
+        return Err(anyhow!("{kind} requires source (https://... repository URL)"));
     }
     let toolchain_raw = body
         .get("toolchain")
         .and_then(|v| v.as_str())
-        .unwrap_or("none");
-    let toolchain = toolchain::ToolchainProfile::parse(toolchain_raw)?
-        .as_str()
-        .to_string();
+        .unwrap_or("none")
+        .trim();
+    let auto_toolchain = toolchain_raw.eq_ignore_ascii_case("auto");
+    let mut toolchain = if auto_toolchain {
+        "none".to_string()
+    } else {
+        toolchain::ToolchainProfile::parse(toolchain_raw)?
+            .as_str()
+            .to_string()
+    };
 
-    let id = new_project_id();
+    let id = project_store::generate_project_id(&name);
     let dest = mount::project_dir(workspace, &id);
+    let now = project_store::now_ms();
 
-    let (mount_status, mount_note, workspace_path) = match kind.as_str() {
+    let (mount_status, mount_note, workspace_path, source_display) = match kind.as_str() {
         "chat" => {
             mount::prepare_project_dir(&dest)?;
             (
                 "ready".to_string(),
                 "Agent chat session; empty project dir under /workspace/projects.".to_string(),
                 dest.display().to_string(),
+                None,
             )
         }
-        "upload" => match mount_upload(workspace, &dest, source.as_deref(), zip_b64) {
-            Ok(note) => ("ready".to_string(), note, dest.display().to_string()),
+        "upload" => match mount_upload(workspace, &dest, raw_source.as_deref(), zip_b64) {
+            Ok(note) => (
+                "ready".to_string(),
+                note,
+                dest.display().to_string(),
+                raw_source.clone(),
+            ),
             Err(e) => {
                 let _ = std::fs::create_dir_all(&dest);
                 (
                     "failed".to_string(),
                     format!("Upload mount failed: {e:#}"),
                     dest.display().to_string(),
+                    raw_source.clone(),
                 )
             }
         },
-        "github" => {
-            let url = mount::validate_github_url(source.as_deref().unwrap_or(""))?;
-            match mount::shallow_clone(&url, &dest) {
+        "clone" | "github" => {
+            let parsed = if kind == "github" {
+                mount::validate_github_url(raw_source.as_deref().unwrap_or(""))?
+            } else {
+                mount::validate_clone_url(raw_source.as_deref().unwrap_or(""))?
+            };
+            let effective_auth = explicit_auth.or(parsed.inline_auth);
+            let clean_url = parsed.clean_url;
+            match mount::clone_repo(
+                &clean_url,
+                &dest,
+                branch.as_deref(),
+                depth,
+                effective_auth.as_ref(),
+            )
+            .await
+            {
                 Ok(()) => {
                     let n = mount::count_entries(&dest);
                     (
                         "ready".to_string(),
-                        format!("Shallow-cloned {url} ({n} files)."),
+                        format!("Cloned {clean_url} ({n} files)."),
                         dest.display().to_string(),
+                        Some(clean_url),
                     )
                 }
                 Err(e) => {
                     let _ = std::fs::create_dir_all(&dest);
+                    let scrubbed = mount::strip_secret(
+                        &format!("{e:#}"),
+                        effective_auth.as_ref().map(|a| a.token.as_str()),
+                    );
                     (
                         "failed".to_string(),
-                        format!("GitHub clone failed: {e:#}"),
+                        format!("Clone failed: {scrubbed}"),
                         dest.display().to_string(),
+                        Some(clean_url),
                     )
                 }
             }
@@ -915,31 +1025,28 @@ fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
         _ => unreachable!(),
     };
 
+    if auto_toolchain && dest.is_dir() {
+        toolchain = project_store::detect_toolchain(&dest).to_string();
+    }
+
     let project = Project {
         id,
         name,
         kind,
         toolchain,
-        source,
+        source: source_display,
+        git_branch: branch,
         workspace_path,
         mount_status,
         mount_note,
+        created_at_ms: now,
+        last_opened_at_ms: now,
     };
-    write_project_marker(workspace, &project)?;
+    let meta = project.to_meta(None);
     if dest.is_dir() {
-        let _ = std::fs::write(
-            dest.join("PROJECT.md"),
-            format!(
-                "# {}\n\n- id: `{}`\n- kind: `{}`\n- toolchain: `{}`\n- mount: `{}`\n- note: {}\n",
-                project.name,
-                project.id,
-                project.kind,
-                project.toolchain,
-                project.mount_status,
-                project.mount_note
-            ),
-        );
+        project_store::save_project_meta(&dest, &meta)?;
     }
+    let _ = project_store::sync_registry(workspace, Some(&meta), None);
     Ok(project)
 }
 
@@ -1827,6 +1934,456 @@ async fn read_http_message(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>
     Ok(buf)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetAction {
+    Ask,
+    KeepFrozen,
+    Kill,
+}
+
+fn parse_target_action(body: &Value) -> std::result::Result<TargetAction, (u16, Value)> {
+    let raw = body
+        .get("target_action")
+        .and_then(Value::as_str)
+        .unwrap_or("ask")
+        .trim()
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "" | "ask" => Ok(TargetAction::Ask),
+        "keep_frozen" | "keep" => Ok(TargetAction::KeepFrozen),
+        "kill" => Ok(TargetAction::Kill),
+        other => Err((
+            400,
+            json!({
+                "ok": false,
+                "error": "bad_request",
+                "detail": format!("target_action must be ask, keep_frozen, or kill (got {other:?})"),
+            }),
+        )),
+    }
+}
+
+async fn enforce_target_action(
+    state: &Arc<Mutex<HostState>>,
+    action: TargetAction,
+) -> std::result::Result<(), (u16, Value)> {
+    let (live_n, live_ids, surface, token) = {
+        let st = state.lock().await;
+        (
+            st.effective_live_targets(),
+            st.effective_live_target_ids(),
+            st.surface_url.clone(),
+            st.host_token.clone(),
+        )
+    };
+    if live_n == 0 {
+        return Ok(());
+    }
+    match action {
+        TargetAction::Ask => Err((
+            409,
+            json!({
+                "ok": false,
+                "error": "live_targets_active",
+                "live_targets": live_n,
+                "live_target_ids": live_ids,
+                "allowed_actions": ["keep_frozen", "kill"],
+            }),
+        )),
+        TargetAction::KeepFrozen => {
+            let _ = control_debug(&surface, token.as_deref(), "/api/debug/interrupt", "pause").await;
+            Ok(())
+        }
+        TargetAction::Kill => {
+            let ok = control_debug(&surface, token.as_deref(), "/api/debug/reset", "reset").await;
+            if ok {
+                let mut st = state.lock().await;
+                st.debugger = DebuggerBrief::default();
+                st.live_targets_count = Some(0);
+                st.live_target_ids.clear();
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn handle_projects_list(state: &Arc<Mutex<HostState>>) -> (u16, Value) {
+    let (workspace, active_id, project_rev) = {
+        let st = state.lock().await;
+        (
+            st.workspace.clone(),
+            st.project.as_ref().map(|p| p.id.clone()),
+            st.project_rev,
+        )
+    };
+    let projects = project_store::sync_registry(&workspace, None, None);
+    (
+        200,
+        json!({
+            "ok": true,
+            "project_rev": project_rev,
+            "active_project_id": active_id,
+            "projects": projects,
+        }),
+    )
+}
+
+async fn handle_project_create(state: &Arc<Mutex<HostState>>, body_json: &Value) -> (u16, Value) {
+    let target_action = match parse_target_action(body_json) {
+        Ok(a) => a,
+        Err(reply) => return reply,
+    };
+    let workspace = {
+        let st = state.lock().await;
+        if st.is_turn_busy() {
+            return (
+                409,
+                json!({
+                    "ok": false,
+                    "error": "turn_busy",
+                    "status": st.status,
+                    "run": st.run_json(),
+                }),
+            );
+        }
+        st.workspace.clone()
+    };
+    if let Err(reply) = enforce_target_action(state, target_action).await {
+        return reply;
+    }
+    match create_project(&workspace, body_json).await {
+        Ok(project) => {
+            let mut st = state.lock().await;
+            if st.is_turn_busy() {
+                return (
+                    409,
+                    json!({
+                        "ok": false,
+                        "error": "turn_busy",
+                        "status": st.status,
+                        "run": st.run_json(),
+                    }),
+                );
+            }
+            st.persist_active_chat();
+            st.chat.clear();
+            if project.kind == "chat" && project.mount_status == "ready" {
+                let mode = if st.model.ready() {
+                    "model provider tool loop"
+                } else {
+                    "stub host turn"
+                };
+                let text = format!(
+                    "Project {} ({}) ready at {}. Send a message to run a {mode}.",
+                    project.name, project.id, project.workspace_path
+                );
+                st.push_chat_msg("system", text, Some("system"), None);
+            }
+            st.bump_chat_rev();
+            st.bump_project_rev();
+            let ok = project.mount_status == "ready" || project.mount_status == "sandbox_ready";
+            st.project = Some(project.clone());
+            st.review_session = None;
+            if st.turn.is_none() && st.run.clear_for_project() {
+                st.last_review = None;
+                st.turn_inbox.clear();
+                st.review_stop = None;
+                publish_run(&mut st, None);
+            }
+            st.persist_active_chat();
+            publish_chat_state(&mut st);
+            publish_project_state(&mut st, "created");
+            if ok {
+                let (state_bg, mounted) = (Arc::clone(state), project.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = register_review_session(&state_bg, &mounted).await {
+                        tracing::warn!(project = %mounted.id, "review session not registered: {e:#}");
+                    }
+                });
+            }
+            (
+                200,
+                json!({
+                    "ok": ok,
+                    "project": project,
+                    "status": st.status,
+                    "session_id": st.session_id,
+                    "agent_id": DEFAULT_AGENT_ID,
+                    "rev": st.chat_rev,
+                    "project_rev": st.project_rev,
+                    "provider": st.model.label(),
+                    "provider_ready": st.model.ready(),
+                }),
+            )
+        }
+        Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+async fn handle_project_open(state: &Arc<Mutex<HostState>>, body_json: &Value) -> (u16, Value) {
+    let target_action = match parse_target_action(body_json) {
+        Ok(a) => a,
+        Err(reply) => return reply,
+    };
+    let Some(raw_id) = body_json
+        .get("project_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            400,
+            json!({ "ok": false, "error": "project_id required" }),
+        );
+    };
+    let restore_chat = body_json
+        .get("restore_chat")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let workspace = {
+        let st = state.lock().await;
+        if st.is_turn_busy() {
+            return (
+                409,
+                json!({
+                    "ok": false,
+                    "error": "turn_busy",
+                    "status": st.status,
+                    "run": st.run_json(),
+                }),
+            );
+        }
+        st.workspace.clone()
+    };
+    let found = match project_store::find_project(&workspace, raw_id) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            return (
+                404,
+                json!({ "ok": false, "error": "not_found", "project_id": raw_id }),
+            );
+        }
+        Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+    };
+    let (mut meta, exists_on_disk) = found;
+    if !exists_on_disk {
+        return (
+            410,
+            json!({
+                "ok": false,
+                "error": "missing_on_disk",
+                "project_id": meta.id,
+                "workspace_path": meta.workspace_path,
+            }),
+        );
+    }
+    if let Err(reply) = enforce_target_action(state, target_action).await {
+        return reply;
+    }
+
+    meta.last_opened_at_ms = project_store::now_ms();
+    let dir = match project_store::project_dir_for_meta(&meta) {
+        Ok(d) => d,
+        Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+    };
+    let _ = project_store::save_project_meta(&dir, &meta);
+    let _ = project_store::sync_registry(&workspace, Some(&meta), None);
+    let restored_chat = if restore_chat {
+        project_store::load_project_chat(&dir)
+    } else {
+        Vec::new()
+    };
+    let project = Project::from_meta(meta);
+
+    let mut st = state.lock().await;
+    if st.is_turn_busy() {
+        return (
+            409,
+            json!({
+                "ok": false,
+                "error": "turn_busy",
+                "status": st.status,
+                "run": st.run_json(),
+            }),
+        );
+    }
+    st.persist_active_chat();
+    st.chat = restored_chat;
+    let max_id = st.chat.iter().map(|m| m.id).max().unwrap_or(0);
+    if max_id > st.chat_seq {
+        st.chat_seq = max_id;
+    }
+    st.bump_chat_rev();
+    st.bump_project_rev();
+    st.project = Some(project.clone());
+    st.review_session = None;
+    if st.turn.is_none() && st.run.clear_for_project() {
+        st.last_review = None;
+        st.turn_inbox.clear();
+        st.review_stop = None;
+        publish_run(&mut st, None);
+    }
+    publish_chat_state(&mut st);
+    publish_project_state(&mut st, "opened");
+    let (state_bg, mounted) = (Arc::clone(state), project.clone());
+    tokio::spawn(async move {
+        if let Err(e) = register_review_session(&state_bg, &mounted).await {
+            tracing::warn!(project = %mounted.id, "review session not registered: {e:#}");
+        }
+    });
+    (
+        200,
+        json!({
+            "ok": true,
+            "project": project,
+            "status": st.status,
+            "session_id": st.session_id,
+            "agent_id": DEFAULT_AGENT_ID,
+            "rev": st.chat_rev,
+            "project_rev": st.project_rev,
+            "chat_restored": st.chat.len(),
+            "provider": st.model.label(),
+            "provider_ready": st.model.ready(),
+        }),
+    )
+}
+
+async fn handle_project_close(state: &Arc<Mutex<HostState>>, body_json: &Value) -> (u16, Value) {
+    let target_action = match parse_target_action(body_json) {
+        Ok(a) => a,
+        Err(reply) => return reply,
+    };
+    let force_stop_turn = body_json
+        .get("force_stop_turn")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let (has_project, turn_busy, project_rev, status, run_val) = {
+        let st = state.lock().await;
+        (
+            st.project.is_some(),
+            st.is_turn_busy(),
+            st.project_rev,
+            st.status,
+            st.run_json(),
+        )
+    };
+    if !has_project {
+        return (
+            200,
+            json!({
+                "ok": true,
+                "noop": true,
+                "project": Value::Null,
+                "project_rev": project_rev,
+                "run": run_val,
+            }),
+        );
+    }
+    if turn_busy {
+        if !force_stop_turn {
+            return (
+                409,
+                json!({
+                    "ok": false,
+                    "error": "turn_busy",
+                    "status": status,
+                    "run": run_val,
+                }),
+            );
+        }
+        let kill = target_action == TargetAction::Kill;
+        let _ = run_stop(state, false, kill).await;
+    }
+    if let Err(reply) = enforce_target_action(state, target_action).await {
+        return reply;
+    }
+
+    let (surface, token, closed_id, project_rev, run_val) = {
+        let mut st = state.lock().await;
+        st.persist_active_chat();
+        let closed_id = if let Some(proj) = st.project.take() {
+            let dir = PathBuf::from(&proj.workspace_path);
+            let meta = proj.to_meta(Some(project_store::now_ms()));
+            if dir.is_dir() {
+                let _ = project_store::save_project_meta(&dir, &meta);
+            }
+            let _ = project_store::sync_registry(&st.workspace, Some(&meta), None);
+            Some(proj.id)
+        } else {
+            None
+        };
+        st.chat.clear();
+        st.review_session = None;
+        st.last_review = None;
+        st.turn_inbox.clear();
+        st.review_stop = None;
+        st.last_build_args = None;
+        st.last_run_binary_path = None;
+        st.last_run_binary_args = None;
+        st.run.clear_for_project();
+        st.bump_chat_rev();
+        st.bump_project_rev();
+        publish_run(&mut st, None);
+        publish_chat_state(&mut st);
+        publish_project_state(&mut st, "closed");
+        (
+            st.surface_url.clone(),
+            st.host_token.clone(),
+            closed_id,
+            st.project_rev,
+            st.run_json(),
+        )
+    };
+
+    let review_cleared = match review_client::clear_session(&surface, token.as_deref()).await {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::debug!("review session clear failed (control unreachable or older build): {e:#}");
+            false
+        }
+    };
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "noop": false,
+            "closed_project_id": closed_id,
+            "project": Value::Null,
+            "project_rev": project_rev,
+            "review_cleared": review_cleared,
+            "run": run_val,
+        }),
+    )
+}
+
+async fn handle_project_delete(state: &Arc<Mutex<HostState>>, raw_id: &str) -> (u16, Value) {
+    let id = match project_store::validate_project_id(raw_id) {
+        Ok(id) => id,
+        Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+    };
+    let workspace = {
+        let st = state.lock().await;
+        if st.project.as_ref().map(|p| p.id.as_str()) == Some(id.as_str()) {
+            return (
+                409,
+                json!({
+                    "ok": false,
+                    "error": "project_active",
+                    "project_id": id,
+                }),
+            );
+        }
+        st.workspace.clone()
+    };
+    match project_store::delete_project(&workspace, &id) {
+        Ok(true) => (200, json!({ "ok": true, "deleted_project_id": id })),
+        Ok(false) => (404, json!({ "ok": false, "error": "not_found", "project_id": id })),
+        Err(e) => (500, json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
 async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Result<()> {
     let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
     let raw = read_http_message(stream, 4 * 1024 * 1024).await?;
@@ -1862,99 +2419,24 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         }
         ("POST", "/run/control") => handle_run_control(&state, &body_json).await,
         ("POST", "/run/mode") => handle_run_mode(&state, &body_json).await,
+        ("GET", "/projects") => handle_projects_list(&state).await,
         ("GET", "/project") => {
             let st = state.lock().await;
             (
                 200,
                 json!({
                     "project": st.project,
+                    "project_rev": st.project_rev,
                     "ok": true,
                 }),
             )
         }
-        ("POST", "/project") => {
-            let workspace = {
-                let st = state.lock().await;
-                if st.is_turn_busy() {
-                    return write_json(
-                        stream,
-                        409,
-                        &json!({
-                            "ok": false,
-                            "error": "turn_busy",
-                            "status": st.status,
-                            "run": st.run_json(),
-                        }),
-                    )
-                    .await;
-                }
-                st.workspace.clone()
-            };
-            match create_project(&workspace, &body_json) {
-                Ok(project) => {
-                    let mut st = state.lock().await;
-                    if st.is_turn_busy() {
-                        return write_json(
-                            stream,
-                            409,
-                            &json!({
-                                "ok": false,
-                                "error": "turn_busy",
-                                "status": st.status,
-                                "run": st.run_json(),
-                            }),
-                        )
-                        .await;
-                    }
-                    st.chat.clear();
-                    if project.kind == "chat" && project.mount_status == "ready" {
-                        let mode = if st.model.ready() {
-                            "model provider tool loop"
-                        } else {
-                            "stub host turn"
-                        };
-                        let text = format!(
-                            "Project {} ({}) ready at {}. Send a message to run a {mode}.",
-                            project.name, project.id, project.workspace_path
-                        );
-                        st.push_chat_msg("system", text, Some("system"), None);
-                    }
-                    st.bump_chat_rev();
-                    let ok =
-                        project.mount_status == "ready" || project.mount_status == "sandbox_ready";
-                    st.project = Some(project.clone());
-                    st.review_session = None;
-                    if st.turn.is_none() && st.run.clear_for_project() {
-                        st.last_review = None;
-                        st.turn_inbox.clear();
-                        st.review_stop = None;
-                        publish_run(&mut st, None);
-                    }
-                    publish_chat_state(&mut st);
-                    if ok {
-                        let (state_bg, mounted) = (Arc::clone(&state), project.clone());
-                        tokio::spawn(async move {
-                            if let Err(e) = register_review_session(&state_bg, &mounted).await {
-                                tracing::warn!(project = %mounted.id, "review session not registered: {e:#}");
-                            }
-                        });
-                    }
-                    (
-                        200,
-                        json!({
-                            "ok": ok,
-                            "project": project,
-                            "status": st.status,
-                            "session_id": st.session_id,
-                            "agent_id": DEFAULT_AGENT_ID,
-                            "rev": st.chat_rev,
-                            "provider": st.model.label(),
-                            "provider_ready": st.model.ready(),
-                        }),
-                    )
-                }
-                Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
-            }
+        ("POST", "/project") => handle_project_create(&state, &body_json).await,
+        ("POST", "/project/open") => handle_project_open(&state, &body_json).await,
+        ("POST", "/project/close") => handle_project_close(&state, &body_json).await,
+        ("DELETE", p) if p.starts_with("/projects/") => {
+            let id = p.trim_start_matches("/projects/");
+            handle_project_delete(&state, id).await
         }
         ("GET", "/chat") => {
             let since_rev = query_param(&query, "since_rev").and_then(|s| s.parse::<u64>().ok());
@@ -2247,7 +2729,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 "paths": [
                     "/health", "/status", "/start", "/stop", "/last_error",
                     "/run/control", "/run/mode",
-                    "/project", "/chat",
+                    "/projects", "/project", "/project/open", "/project/close", "/chat",
                     "/workspace/list", "/workspace/read", "/workspace/write",
                     "/toolchains", "/exec_build", "/run_binary", "/review/feedback",
                     "/test/script"
@@ -2268,6 +2750,7 @@ async fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> Result
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        410 => "Gone",
         _ => "Error",
     };
     let header = format!(
@@ -2377,9 +2860,12 @@ pub(crate) mod tests {
             kind: "chat".into(),
             toolchain: "none".into(),
             source: None,
+            git_branch: None,
             workspace_path: root.display().to_string(),
             mount_status: "ready".into(),
             mount_note: String::new(),
+            created_at_ms: 0,
+            last_opened_at_ms: 0,
         }
     }
 
@@ -2680,5 +3166,105 @@ pub(crate) mod tests {
         );
         let handle = state.lock().await.turn.take().unwrap();
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn b1_project_lifecycle_create_list_close_open_delete_and_guards() {
+        let ws = std::env::temp_dir().join(format!(
+            "petard-b1-lifecycle-{}-{}",
+            std::process::id(),
+            project_store::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let state = test_state(&closed_surface().await);
+        state.lock().await.workspace = ws.clone();
+
+        // 1. Create a chat project -> collision-free id, no PROJECT.md in project root.
+        let (code, created) = handle_project_create(
+            &state,
+            &json!({ "name": "bugsum", "kind": "chat", "toolchain": "c-gnu" }),
+        )
+        .await;
+        assert_eq!(code, 200, "{created}");
+        let pid = created["project"]["id"].as_str().unwrap().to_string();
+        assert!(pid.starts_with("p-bugsum-"), "{pid}");
+        let proj_dir = PathBuf::from(created["project"]["workspace_path"].as_str().unwrap());
+        assert!(
+            !proj_dir.join("PROJECT.md").exists(),
+            "must not pollute project root with PROJECT.md"
+        );
+        assert!(project_store::meta_path(&proj_dir).is_file());
+
+        // Add a user chat message so we can verify chat persistence across close + reopen.
+        {
+            let mut st = state.lock().await;
+            st.push_chat_msg("user", "inspect sum_array".into(), None, None);
+        }
+
+        // 2. List projects shows active project.
+        let (code, listed) = handle_projects_list(&state).await;
+        assert_eq!(code, 200);
+        assert_eq!(listed["active_project_id"], pid);
+        assert_eq!(listed["projects"].as_array().unwrap().len(), 1);
+
+        // 3. Delete active project is refused with 409 project_active.
+        let (code, del_err) = handle_project_delete(&state, &pid).await;
+        assert_eq!(code, 409, "{del_err}");
+        assert_eq!(del_err["error"], "project_active");
+
+        // 4. Close while turn is busy returns 409 turn_busy.
+        state.lock().await.status = HostStatus::Running;
+        let (code, busy) = handle_project_close(&state, &json!({})).await;
+        assert_eq!(code, 409, "{busy}");
+        assert_eq!(busy["error"], "turn_busy");
+        state.lock().await.status = HostStatus::Idle;
+
+        // 5. Close while live targets exist with target_action=ask returns 409 live_targets_active.
+        {
+            let mut st = state.lock().await;
+            st.debugger.attached = true;
+            st.debugger.pid = Some(4127);
+        }
+        let (code, live_err) =
+            handle_project_close(&state, &json!({ "target_action": "ask" })).await;
+        assert_eq!(code, 409, "{live_err}");
+        assert_eq!(live_err["error"], "live_targets_active");
+        assert_eq!(live_err["live_targets"], 1);
+
+        // 6. Close with target_action=keep_frozen succeeds and clears active project.
+        let (code, closed) =
+            handle_project_close(&state, &json!({ "target_action": "keep_frozen" })).await;
+        assert_eq!(code, 200, "{closed}");
+        assert_eq!(closed["noop"], false);
+        assert!(closed["project"].is_null());
+        assert!(state.lock().await.project.is_none());
+
+        // Clear simulated debugger attachment before reopening.
+        state.lock().await.debugger = DebuggerBrief::default();
+
+        // 7. Reopen restores chat history and reactivates project.
+        let (code, reopened) = handle_project_open(&state, &json!({ "project_id": pid })).await;
+        assert_eq!(code, 200, "{reopened}");
+        assert_eq!(reopened["project"]["id"], pid);
+        {
+            let st = state.lock().await;
+            assert!(
+                st.chat.iter().any(|m| m.text == "inspect sum_array"),
+                "reopen must restore persisted chat.json"
+            );
+        }
+
+        // 8. Close and delete removes workspace dir and registry entry.
+        let (code, _) = handle_project_close(&state, &json!({})).await;
+        assert_eq!(code, 200);
+        let (code, deleted) = handle_project_delete(&state, &pid).await;
+        assert_eq!(code, 200, "{deleted}");
+        assert!(!proj_dir.exists());
+        let (_, listed2) = handle_projects_list(&state).await;
+        assert!(listed2["projects"].as_array().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

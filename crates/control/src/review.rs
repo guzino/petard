@@ -399,11 +399,13 @@ pub struct ReviewStore {
 }
 
 impl ReviewStore {
-    /// Restores the last active session from `/review/projects/active.json` when present.
+    /// Starts with no active review session so cold container boots never split-brain
+    /// against `petard-host` (which boots with `project: None`). Existing per-project
+    /// sessions are loaded explicitly when `POST /api/review/session` is called.
     pub fn new(workspace: impl Into<PathBuf>, review: impl Into<PathBuf>) -> Self {
         let review = review.into();
         let projects = review.join("projects");
-        let mut store = Self {
+        Self {
             workspace: workspace.into(),
             review,
             projects,
@@ -411,24 +413,22 @@ impl ReviewStore {
             live: None,
             dirty: true,
             touch_gen: 0,
-        };
-        let active = fs::read_to_string(store.projects.join("active.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| {
-                v.get("project_id")
-                    .and_then(|p| p.as_str())
-                    .map(str::to_string)
-            });
-        if let Some(id) = active {
-            match store.load_session(&id) {
-                Ok(s) => store.session = Some(s),
-                Err(e) => {
-                    tracing::warn!(project_id = %id, "review session not restored: {:?}", e.body)
-                }
-            }
         }
-        store
+    }
+
+    /// Clears the active review session and removes `/review/projects/active.json`.
+    pub fn clear_session(&mut self) -> Value {
+        let previous = self.active_project_id().map(str::to_string);
+        self.session = None;
+        self.live = None;
+        self.dirty = true;
+        self.touch_gen += 1;
+        let _ = fs::remove_file(self.projects.join("active.json"));
+        json!({
+            "ok": true,
+            "cleared": previous.is_some(),
+            "previous_project_id": previous,
+        })
     }
 
     pub fn project_root(&self) -> Option<&Path> {
@@ -490,15 +490,22 @@ impl ReviewStore {
             validate_git_rev(head)?;
         }
         let dir = self.projects.join(&project_id);
-        let existing = dir.join("state.json").is_file() && dir.join("baseline.json").is_file();
-        let session = if existing {
+        let existing_same_root = dir.join("state.json").is_file()
+            && dir.join("baseline.json").is_file()
+            && self
+                .load_session(&project_id)
+                .ok()
+                .is_some_and(|s| s.state.root == root);
+        let session = if existing_same_root {
             let mut s = self.load_session(&project_id)?;
-            s.state.root = root.clone();
             if s.state.git_head.is_none() {
                 s.state.git_head = git_head.map(str::to_string);
             }
             s
         } else {
+            if dir.exists() {
+                let _ = fs::remove_dir_all(&dir);
+            }
             fs::create_dir_all(&dir)?;
             let (baseline, source) = capture_baseline(&dir, &root, git_head)?;
             write_json(&dir.join("baseline.json"), &baseline)?;
@@ -529,7 +536,7 @@ impl ReviewStore {
             "ok": true,
             "project_id": project_id,
             "root": root.display().to_string(),
-            "captured": !existing,
+            "captured": !existing_same_root,
             "baseline_files": session.baseline.len(),
             "baseline_source": session.state.baseline_source,
             "baseline_tree_hash": session.baseline_hash,
@@ -2284,17 +2291,28 @@ mod tests {
         env.write("src/a.c", "int a = 1;\n");
         store.propose(&ir, &[], &args("init a")).unwrap();
         let mut reloaded = env.store();
-        assert_eq!(reloaded.latest_rev(), 1);
+        assert!(
+            reloaded.active_project_id().is_none(),
+            "cold ReviewStore::new must not auto-restore active.json"
+        );
+        assert_eq!(reloaded.latest_rev(), 0);
         let again = reloaded
             .register_session("p1", &env.root, None, &ir)
             .unwrap();
         assert_eq!(again["captured"], false);
+        assert_eq!(reloaded.latest_rev(), 1);
         let view = reloaded.view(&ir, vec![], ViewQuery::default()).unwrap();
         assert_eq!(
             (view.revision, view.status),
             (1, ProjectionStatus::Proposed)
         );
         assert_eq!(view.files[0].hunks[0].lines[0].text, "int a;");
+
+        let cleared = reloaded.clear_session();
+        assert_eq!(cleared["cleared"], true);
+        assert_eq!(cleared["previous_project_id"], "p1");
+        assert!(reloaded.active_project_id().is_none());
+        assert!(!env.review.join("projects/active.json").exists());
     }
 
     #[test]

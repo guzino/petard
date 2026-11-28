@@ -181,12 +181,12 @@ async fn handle_conn(
         let sub = with_query(sub, query);
         return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
     }
-    if path == "/api/project" || path.starts_with("/api/project/") {
-        let sub = if path == "/api/project" {
-            "/project"
-        } else {
-            path.trim_start_matches("/api")
-        };
+    if path == "/api/project"
+        || path.starts_with("/api/project/")
+        || path == "/api/projects"
+        || path.starts_with("/api/projects/")
+    {
+        let sub = path.trim_start_matches("/api");
         let sub = with_query(sub, query);
         return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
     }

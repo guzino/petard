@@ -55,6 +55,9 @@ pub struct EventBus {
     /// Latest host chat state (`rev`, `turn_id`, `session_id`, `agent_id`). Kept out of
     /// the recent ring so chat refresh pulses never evict op events.
     chat_state: std::sync::Arc<Mutex<Option<Value>>>,
+    /// Latest host project state (`rev`, `session_id`, `reason`, `project`). Kept out of
+    /// the recent ring so project lifecycle events never evict op events.
+    project_state: std::sync::Arc<Mutex<Option<Value>>>,
     next_id: std::sync::Arc<AtomicU64>,
 }
 
@@ -72,6 +75,7 @@ impl EventBus {
             })),
             agent_state: std::sync::Arc::new(Mutex::new(None)),
             chat_state: std::sync::Arc::new(Mutex::new(None)),
+            project_state: std::sync::Arc::new(Mutex::new(None)),
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
         }
     }
@@ -129,10 +133,16 @@ impl EventBus {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let project_state = self
+            .project_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         json!({
             "type": "snapshot",
             "agent_state": agent_state,
             "chat_state": chat_state,
+            "project_state": project_state,
             "events": recent.iter().cloned().collect::<Vec<_>>(),
             "target": {
                 "pid": target.pid,
@@ -338,6 +348,41 @@ impl EventBus {
         }
         let _ = self.tx.send(payload.to_string());
         true
+    }
+
+    /// Broadcasts a host `project_state` lifecycle update on `/ws` without pushing into
+    /// the 256-entry `recent` op ring. Drops stale `rev` for the same `session_id`.
+    pub fn emit_project_state(&self, state: Value) -> bool {
+        if let Ok(mut slot) = self.project_state.lock() {
+            if let Some(prev) = slot.as_ref() {
+                if !chat_state_is_newer(prev, &state) {
+                    return false;
+                }
+            }
+            *slot = Some(state.clone());
+        }
+        let mut payload = state;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("type".into(), json!("project_state"));
+            obj.insert("ts_ms".into(), json!(now_ms()));
+        } else {
+            payload = json!({ "type": "project_state", "ts_ms": now_ms() });
+        }
+        let _ = self.tx.send(payload.to_string());
+        true
+    }
+
+    /// Broadcasts that the active review projection session was cleared (project closed).
+    pub fn emit_projection_cleared(&self) {
+        self.broadcast_only(
+            "projection_updated",
+            json!({
+                "project_id": Value::Null,
+                "status": "idle",
+                "revision": 0,
+                "ts_ms": now_ms(),
+            }),
+        );
     }
 
     fn push_and_broadcast(&self, v: Value) {
