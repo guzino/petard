@@ -184,15 +184,9 @@ pub fn draw_agents_page(
     } else {
         0.0
     };
-    let banner = chat.ready_banner();
-    let banner_h = if banner.is_some() {
-        layout::BANNER_H
-    } else {
-        0.0
-    };
     let reg = layout::regions(
         content,
-        gate_h + queue_h + chips_h + banner_h + metrics.box_h + notice_h,
+        gate_h + queue_h + chips_h + metrics.box_h + notice_h,
     );
 
     let hm = header::HeaderModel {
@@ -349,10 +343,6 @@ pub fn draw_agents_page(
             });
         }
 
-        if let Some(text) = banner {
-            centered(ui, &mut |ui| ready_banner(ui, t, text, col_w));
-        }
-
         let cm = composer::ComposerModel {
             busy,
             ready,
@@ -427,21 +417,6 @@ pub fn draw_agents_page(
     });
     ui.expand_to_include_rect(page_rect);
     actions
-}
-
-/// One muted line holding the host's ready banner; long paths truncate (full text on hover)
-/// so the reserved `BANNER_H` holds at every tier.
-fn ready_banner(ui: &mut Ui, t: &Tokens, text: &str, col_w: f32) {
-    ui.allocate_ui_with_layout(
-        Vec2::new(col_w, layout::BANNER_H),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.set_min_size(Vec2::new(col_w, layout::BANNER_H));
-            ui.add_space(12.0);
-            ui.add(egui::Label::new(RichText::new(text).color(t.muted).size(11.5)).truncate())
-                .on_hover_text(text);
-        },
-    );
 }
 
 /// Draws `add` in `rect` (a region from `layout::regions`) below a `top_gap` inset. Regions
@@ -1180,108 +1155,61 @@ mod tests {
         let painted = format!("{:?}", out.shapes);
         assert!(painted.contains("Map & Audit Memory"));
         assert!(painted.contains("Ready - grok-4"));
+        assert!(!painted.contains("ready at /workspace"));
     }
 
     #[test]
-    fn ready_banner_sits_directly_above_the_composer_not_atop_the_stream() {
-        const BANNER: &str = "Project sandbox (proj-2) ready at /workspace/projects/proj-2. Send a message to run a model provider tool loop.";
-        let mut greeting = client::ChatMessage::local("system", BANNER);
+    fn saved_project_ready_line_is_never_painted() {
+        let mut greeting = client::ChatMessage::local(
+            "system",
+            "Project sandbox (proj-2) ready at /workspace/projects/proj-2. Send a message to run a model provider tool loop.",
+        );
         greeting.status = Some("system".into());
         let t = Tokens::default();
-        for size in [
-            Vec2::new(1152.0, 760.0),
-            Vec2::new(686.0, 700.0),
-            Vec2::new(375.0, 533.0),
-            Vec2::new(336.0, 533.0),
-        ] {
-            for with_conversation in [true, false] {
-                let mut chat = ready_chat(false);
-                if !with_conversation {
-                    chat.messages.clear();
-                }
-                chat.messages.insert(0, greeting.clone());
-                assert_eq!(chat.ready_banner(), Some(BANNER));
-                let ctx = egui::Context::default();
-                let slot = Arc::new(Mutex::new(chat.clone()));
-                let mut view = ChatViewState::default();
-                let mut draft = String::new();
-                let mut out = None;
-                for _ in 0..2 {
-                    out = Some(ctx.run(
-                        egui::RawInput {
-                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                            ..Default::default()
-                        },
-                        |ctx| {
-                            egui::CentralPanel::default().frame(egui::Frame::NONE).show(
-                                ctx,
-                                |ui| {
-                                    let page = ChatPage {
-                                        chat: &chat,
-                                        run: None,
-                                        mode_enabled: true,
-                                        mode_tooltip: String::new(),
-                                        stop_enabled: true,
-                                        model_label: "grok-4".into(),
-                                        model_tooltip: String::new(),
-                                        target_label: None,
-                                        surface_label: "127.0.0.1:7410".into(),
-                                        mentions: Vec::new(),
-                                    };
-                                    draw_agents_page(
-                                        ui, &t, &page, &mut view, &mut draft, &slot, false,
-                                    );
-                                },
-                            );
-                        },
-                    ));
-                }
-                let shapes: Vec<egui::Shape> =
-                    out.unwrap().shapes.into_iter().map(|c| c.shape).collect();
-                let text_rects = |needle: &str| -> Vec<egui::Rect> {
-                    shapes
-                        .iter()
-                        .filter_map(|s| match s {
-                            egui::Shape::Text(ts) if ts.galley.text().contains(needle) => {
-                                Some(ts.galley.rect.translate(ts.pos.to_vec2()))
-                            }
-                            _ => None,
-                        })
-                        .collect()
-                };
-                let banners = text_rects("ready at /workspace/projects/proj-2");
-                assert_eq!(banners.len(), 1, "{size:?}: banner painted once");
-                let banner = banners[0];
-                let composer = shapes
+        for size in [Vec2::new(1152.0, 760.0), Vec2::new(336.0, 533.0)] {
+            let mut chat = ready_chat(false);
+            chat.messages.insert(0, greeting.clone());
+            let ctx = egui::Context::default();
+            let slot = Arc::new(Mutex::new(chat.clone()));
+            let mut view = ChatViewState::default();
+            let mut draft = String::new();
+            let mut painted = String::new();
+            for _ in 0..2 {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let page = ChatPage {
+                                chat: &chat,
+                                run: None,
+                                mode_enabled: true,
+                                mode_tooltip: String::new(),
+                                stop_enabled: true,
+                                model_label: "grok-4".into(),
+                                model_tooltip: String::new(),
+                                target_label: None,
+                                surface_label: "127.0.0.1:7410".into(),
+                                mentions: Vec::new(),
+                            };
+                            draw_agents_page(ui, &t, &page, &mut view, &mut draft, &slot, false);
+                        });
+                    },
+                );
+                painted = out
+                    .shapes
                     .iter()
-                    .find_map(|s| match s {
-                        egui::Shape::Rect(r)
-                            if r.fill == composer::COMPOSER_BG
-                                && r.corner_radius == egui::CornerRadius::same(12) =>
-                        {
-                            Some(r.rect)
-                        }
+                    .filter_map(|c| match &c.shape {
+                        egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
                         _ => None,
                     })
-                    .expect("composer box painted");
-                assert!(
-                    banner.bottom() <= composer.top() + 0.5,
-                    "{size:?}: banner {banner:?} above composer {composer:?}"
-                );
-                assert!(
-                    composer.top() - banner.top() <= layout::BANNER_H + 0.5,
-                    "{size:?}: banner {banner:?} hugs composer {composer:?}"
-                );
-                assert!(banner.right() <= size.x + 0.5, "{size:?}: no overflow");
-                if with_conversation {
-                    for msg in text_rects("SIGSEGV at 0x401000.") {
-                        assert!(
-                            msg.bottom() <= banner.top(),
-                            "{size:?}: stream messages sit above the banner"
-                        );
-                    }
-                }
+                    .collect::<Vec<_>>()
+                    .join("\n");
             }
+            assert!(painted.contains("why did it stop?"), "{size:?}: {painted}");
+            assert!(!painted.contains("ready at /workspace"), "{size:?}");
         }
     }
 
