@@ -487,6 +487,11 @@ fn ingest_value(
             ctx.request_repaint();
         }
     }
+    if kind == "facts_changed" && crate::facts::live::push_ws_event(v) {
+        if let Some(ctx) = egui_ctx {
+            ctx.request_repaint();
+        }
+    }
     match kind {
         "chat_state" => {
             apply_chat_state_value(v, slot, chat_dirty, egui_ctx);
@@ -534,6 +539,11 @@ fn ingest_value(
                         if ev_kind == "agent_state" {
                             if let Some(run_val) = ev.get("run") {
                                 apply_agent_state_value(run_val, run_store, egui_ctx);
+                            }
+                        }
+                        if ev_kind == "facts_changed" && crate::facts::live::push_ws_event(ev) {
+                            if let Some(ctx) = egui_ctx {
+                                ctx.request_repaint();
                             }
                         }
                     }

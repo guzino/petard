@@ -9,7 +9,7 @@
 //! stays on `PetardApp`.
 
 use crate::app_state::{Banner, ProjectRef};
-use crate::facts::FactsViewState;
+use crate::facts::{self, FactsViewState};
 use crate::ir_graph::IrViewState;
 use crate::memory::{self, MemoryViewState};
 use crate::settings::UiSettings;
@@ -25,6 +25,7 @@ pub struct WorkspaceUi {
     pub memory_view: MemoryViewState,
     pub memory_live: memory::live::LiveFeed,
     pub facts_view: FactsViewState,
+    pub facts_live: facts::live::FactsLiveFeed,
     pub transport_ui: BottomBarState,
     pub chat_view: chat::ChatViewState,
     pub chat_draft: String,
@@ -39,6 +40,12 @@ impl WorkspaceUi {
         memory_live: memory::live::LiveFeed,
         prefs: &UiSettings,
     ) -> Self {
+        let facts_live = facts::live::FactsLiveFeed::new(
+            std::sync::Arc::new(facts::api::UreqFactsApi),
+            facts::live::Spawner::Thread,
+            None,
+            project.id.clone(),
+        );
         let mut ws = Self {
             project,
             nav,
@@ -46,6 +53,7 @@ impl WorkspaceUi {
             memory_view: MemoryViewState::default(),
             memory_live,
             facts_view: FactsViewState::default(),
+            facts_live,
             transport_ui: BottomBarState::default(),
             chat_view: chat::ChatViewState::default(),
             chat_draft: String::new(),
@@ -62,12 +70,15 @@ impl WorkspaceUi {
         nav: NavId,
         prefs: &UiSettings,
     ) -> Self {
-        Self::new(
+        let project_id = project.id.clone();
+        let mut ws = Self::new(
             project,
             nav,
             memory::live::LiveFeed::production(ctx.clone()),
             prefs,
-        )
+        );
+        ws.facts_live = facts::live::FactsLiveFeed::production(ctx.clone(), project_id);
+        ws
     }
 
     pub fn apply_prefs(&mut self, prefs: &UiSettings) {
