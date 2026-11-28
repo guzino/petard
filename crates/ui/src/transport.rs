@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const FOOTER_HEIGHT: f32 = 50.0;
+const ROUND_RING_SIZE: f32 = 16.0;
+const ROUND_RING_RADIUS: f32 = 6.0;
 const PRESSED_FLASH_MS: u128 = 150;
 const ROUND_METER_TOOLTIP: &str = "Model rounds used of this turn's budget. Turns usually finish before the budget; this is not a time or completion estimate.";
 
@@ -1238,6 +1240,7 @@ pub enum TransportUiEffect {
 pub struct BottomBarLayoutReport {
     pub footer_rect: Rect,
     pub control_rects: Vec<Rect>,
+    pub status_rect: Option<Rect>,
     pub meter_rect: Option<Rect>,
     pub meter_ratio: f32,
     /// Always 0. The bar no longer paints zone dividers. Tests still read the count.
@@ -1252,6 +1255,7 @@ impl Default for BottomBarLayoutReport {
         Self {
             footer_rect: Rect::NOTHING,
             control_rects: Vec::new(),
+            status_rect: None,
             meter_rect: None,
             meter_ratio: 0.0,
             zone_dividers_drawn: 0,
@@ -1826,30 +1830,36 @@ fn draw_bottom_bar_inner(
                 bar.toggle_overlay(OpenOverlay::StepModeMenu);
             }
 
-            ui.add_space(ZONE_GAP);
-
-            // Status is a dot (plus an inspect button when a write is pending).
-            // The slot stays a fixed width so the round meter does not jump.
+            // Push agent status + circular rounds ring to the right edge of the bottom bar
+            // while keeping transport buttons and step mode selector anchored on the left.
+            // Fixed status slot width keeps the ring anchored when the inspect-write icon appears.
             let status_w = 44.0;
-            let meter_w = if show_meter { 72.0 } else { 0.0 };
+            let ring_gap = if show_meter { 8.0 } else { 0.0 };
+            let right_cluster_w = status_w
+                + if show_meter {
+                    ring_gap + ROUND_RING_SIZE
+                } else {
+                    0.0
+                };
+            let spacer = (ui.available_width() - right_cluster_w)
+                .max(ZONE_GAP.min((ui.available_width() - right_cluster_w).max(0.0)));
+            if spacer > 0.5 {
+                ui.add_space(spacer);
+            }
 
             let (status_rect, inspect_write) = draw_status_block(ui, view, notice, status_w);
             if inspect_write {
                 effect = TransportUiEffect::InspectPendingWrite;
             }
+            report.status_rect = Some(status_rect);
             report.control_rects.push(status_rect);
 
             if show_meter {
-                ui.add_space(6.0);
-                let (m_rect, ratio) = draw_round_meter(ui, view, meter_w);
+                ui.add_space(ring_gap);
+                let (m_rect, ratio) = draw_round_meter(ui, view, ROUND_RING_SIZE);
                 report.meter_rect = Some(m_rect);
                 report.meter_ratio = ratio;
                 report.control_rects.push(m_rect);
-            }
-
-            let leftover = ui.available_width().max(0.0);
-            if leftover > 0.5 {
-                ui.add_space(leftover);
             }
         },
     );
@@ -2312,7 +2322,7 @@ fn draw_status_block(
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(block_rect)
-            .layout(Layout::left_to_right(Align::Center)),
+            .layout(Layout::right_to_left(Align::Center)),
     );
     child.set_clip_rect(block_rect);
     child.spacing_mut().item_spacing.x = 4.0;
@@ -2375,7 +2385,7 @@ fn paint_status_indicator(ui: &mut Ui, color: Color32, spinning: bool) -> Respon
     resp
 }
 
-fn draw_round_meter(ui: &mut Ui, view: &HostRunView, width: f32) -> (Rect, f32) {
+fn draw_round_meter(ui: &mut Ui, view: &HostRunView, diameter: f32) -> (Rect, f32) {
     let (target_ratio, fill_color, host_local) = match view {
         HostRunView::Live(run) => (run.meter_ratio(), run.meter_color(), run.rounds.host_local),
         HostRunView::Offline { .. }
@@ -2390,19 +2400,34 @@ fn draw_round_meter(ui: &mut Ui, view: &HostRunView, width: f32) -> (Rect, f32) 
         0.16,
     );
 
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 14.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let bar = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 3.0));
-        ui.painter().rect_filled(
-            bar,
-            CornerRadius::same(2),
-            COLOR_METER_TRACK.gamma_multiply(0.55),
+        let c = rect.center();
+        let r = ROUND_RING_RADIUS.min((diameter * 0.5) - 1.5).max(3.0);
+        // Subtle muted circular track.
+        ui.painter().circle_stroke(
+            c,
+            r,
+            Stroke::new(1.6_f32, COLOR_METER_TRACK.gamma_multiply(0.65)),
         );
-        if animated > 0.001 {
-            let fill_w = (bar.width() * animated).max(2.0).min(bar.width());
-            let fill = Rect::from_min_size(bar.min, Vec2::new(fill_w, bar.height()));
+        // Subtle clockwise progress arc starting at 12 o'clock (-PI/2).
+        if animated >= 0.999 {
             ui.painter()
-                .rect_filled(fill, CornerRadius::same(2), fill_color.gamma_multiply(0.5));
+                .circle_stroke(c, r, Stroke::new(1.8_f32, fill_color.gamma_multiply(0.75)));
+        } else if animated > 0.001 {
+            let start = -std::f32::consts::FRAC_PI_2;
+            let sweep = std::f32::consts::TAU * animated;
+            let segs = ((animated * 28.0).ceil() as usize).clamp(4, 28);
+            let pts: Vec<Pos2> = (0..=segs)
+                .map(|k| {
+                    let a = start + sweep * (k as f32 / segs as f32);
+                    Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
+                })
+                .collect();
+            ui.painter().add(Shape::line(
+                pts,
+                Stroke::new(1.8_f32, fill_color.gamma_multiply(0.75)),
+            ));
         }
     }
 
@@ -3710,6 +3735,134 @@ mod tests {
             "meter width shifted: running={} paused={}",
             mr_run.width(),
             mr_paused.width()
+        );
+    }
+
+    #[test]
+    fn status_and_round_ring_are_right_aligned_without_overflow() {
+        let running = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
+        for w in [1280.0_f32, 900.0, 760.0, 740.0] {
+            let (rep, _) = render_fixture_at(running.clone(), w, 800.0);
+            let status_r = rep.status_rect.expect("status rect");
+            assert!(
+                status_r.left() > rep.footer_rect.center().x,
+                "status should sit on right half at width {w}: {status_r:?}"
+            );
+            assert!(
+                status_r.right() <= rep.footer_rect.right() + 0.5,
+                "status overflows right edge at width {w}: {status_r:?}"
+            );
+            // Transport icons + step mode stay on the left half.
+            let mode_rect = rep.control_rects[6];
+            assert!(
+                mode_rect.right() < status_r.left(),
+                "step mode should stay left of right-aligned status at width {w}"
+            );
+            if w >= 760.0 {
+                let mr = rep.meter_rect.expect("meter ring");
+                assert!(
+                    (mr.width() - ROUND_RING_SIZE).abs() < 0.5
+                        && (mr.height() - ROUND_RING_SIZE).abs() < 0.5,
+                    "round meter should be {ROUND_RING_SIZE}x{ROUND_RING_SIZE} ring: {mr:?}"
+                );
+                assert!(
+                    mr.left() > status_r.right(),
+                    "ring should sit to the right of status dot at width {w}: status={status_r:?} ring={mr:?}"
+                );
+                let inner_right = rep.footer_rect.right() - 14.0;
+                assert!(
+                    (mr.right() - inner_right).abs() < 1.5,
+                    "ring should align flush to right inner edge at width {w}: mr={mr:?} inner_right={inner_right}"
+                );
+            } else {
+                assert!(rep.meter_rect.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn round_progress_renders_circular_ring_track_and_clockwise_arc() {
+        let collect = |view: HostRunView| {
+            let ctx = egui::Context::default();
+            let t = Tokens::default();
+            let store = Arc::new(Mutex::new(RunControlStore {
+                view,
+                last_notice: None,
+            }));
+            let review_dirty = Arc::new(AtomicBool::new(false));
+            let mut bar = BottomBarState::default();
+            let mut rep = BottomBarLayoutReport::default();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let (_, r) = show_bottom_bar(
+                        ctx,
+                        &t,
+                        &mut bar,
+                        &store,
+                        &review_dirty,
+                        &BottomBarContext::default(),
+                    );
+                    rep = r;
+                },
+            );
+            (rep, out)
+        };
+
+        // Running fixture has rounds.used > 0 -> track circle + clockwise progress arc from 12 o'clock.
+        let running = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
+        let (rep_run, out_run) = collect(running);
+        let mr = rep_run.meter_rect.expect("running ring rect");
+        let c = mr.center();
+        let has_track = out_run.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Circle(circle)
+                    if (circle.center - c).length() < 0.75
+                        && (circle.radius - ROUND_RING_RADIUS).abs() < 0.5
+                        && circle.stroke.width > 0.0
+            )
+        });
+        assert!(has_track, "expected circular track stroke inside {mr:?}");
+
+        let progress_arc = out_run.shapes.iter().find_map(|cs| match &cs.shape {
+            Shape::Path(path)
+                if path.points.len() >= 4 && mr.expand(2.0).contains(path.points[0]) =>
+            {
+                Some(&path.points)
+            }
+            _ => None,
+        });
+        let pts = progress_arc.expect("expected clockwise progress arc path for active rounds");
+        // Starts at 12 o'clock (c.x, c.y - r) and sweeps clockwise (+x).
+        assert!(
+            (pts[0].x - c.x).abs() < 0.5 && (pts[0].y - (c.y - ROUND_RING_RADIUS)).abs() < 0.5,
+            "arc must start at 12 o'clock: start={:?} center={c:?}",
+            pts[0]
+        );
+        assert!(
+            pts[1].x > pts[0].x,
+            "arc must sweep clockwise from 12 o'clock: p0={:?} p1={:?}",
+            pts[0],
+            pts[1]
+        );
+
+        // Idle never-run snapshot has 0 rounds -> track circle only, no progress arc inside ring rect.
+        let idle = HostRunView::Live(Box::default());
+        let (rep_idle, out_idle) = collect(idle);
+        let mr_idle = rep_idle.meter_rect.expect("idle ring rect");
+        let has_idle_arc = out_idle.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                Shape::Path(path) if !path.points.is_empty() && mr_idle.expand(1.0).contains(path.points[0])
+            )
+        });
+        assert!(
+            !has_idle_arc,
+            "idle 0-round ring must not draw a progress arc"
         );
     }
 
