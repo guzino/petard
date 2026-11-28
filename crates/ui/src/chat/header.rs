@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Quiet 34 px thread header: session and live-target pills on the left, `Init Chat` / `New` /
-//! `Export` on the right. Both clusters are laid out left to right in reserved rects.
+//! `Export` on the right. Both clusters are laid out left to right in reserved rects. It sits in
+//! its own island, so it paints no divider; the gutter below separates it from the stream.
 
 use super::layout::{self, Tier};
 use crate::icons;
@@ -198,11 +199,6 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         bx += w + GAP;
     }
 
-    ui.painter().hline(
-        rect.x_range(),
-        rect.bottom() - 0.5,
-        Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
-    );
     (action, rects)
 }
 

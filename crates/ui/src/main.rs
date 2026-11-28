@@ -2032,11 +2032,17 @@ impl PetardApp {
                     }
                     return;
                 }
-                let inner_margin = egui::Margin::same(12);
+                // Agents lays out its own header / stream / dock islands.
+                let (page_frame, inner_margin) = if ws.nav == NavId::Agents {
+                    (Frame::NONE, egui::Margin::ZERO)
+                } else {
+                    let m = egui::Margin::same(12);
+                    (shell::island_frame(t, m), m)
+                };
                 let avail = ui.available_size();
                 let inner_w = (avail.x - inner_margin.sum().x).max(1.0);
                 let inner_h = (avail.y - inner_margin.sum().y).max(1.0);
-                shell::island_frame(t, inner_margin).show(ui, |ui| {
+                page_frame.show(ui, |ui| {
                     ui.set_min_size(Vec2::new(inner_w, inner_h));
                     ui.set_max_width(inner_w);
                     match ws.nav {
