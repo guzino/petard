@@ -15,8 +15,8 @@ use super::ledger::OpFilter;
 use super::{MemoryAction, MemorySelection, MemoryViewState, RegionFilter};
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Pos2, Rect, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
+    self, Align, Color32, CornerRadius, CursorIcon, Layout, Pos2, Rect, RichText, ScrollArea,
+    Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -36,47 +36,44 @@ pub fn draw_left_rail(
         |ui| {
             let col_rect = ui.max_rect();
             report.rail_rect = Some(col_rect);
-            Frame::NONE
-                .fill(t.bg_chrome)
-                .inner_margin(egui::Margin::symmetric(8, 8))
-                .show(ui, |ui| {
-                    let inner_w = (rail_w - 16.0).max(120.0);
-                    let inner_h = (body_h - 16.0).max(80.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(inner_w);
-                        ui.set_max_width(inner_w);
-                        ui.set_min_height(inner_h);
-                        ui.set_max_height(inner_h);
-                        ui.set_clip_rect(ui.max_rect());
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 6.0);
+            crate::shell::island_frame(t, egui::Margin::symmetric(8, 8)).show(ui, |ui| {
+                let inner_w = (rail_w - 16.0).max(120.0);
+                let inner_h = (body_h - 16.0).max(80.0);
+                ui.vertical(|ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.set_min_height(inner_h);
+                    ui.set_max_height(inner_h);
+                    ui.set_clip_rect(ui.max_rect());
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 6.0);
 
-                        ScrollArea::vertical()
-                            .id_salt("memory_rail_scroll")
-                            .max_width(inner_w)
-                            .max_height(inner_h)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let content_w = (inner_w - 8.0).max(110.0);
-                                ui.vertical(|ui| {
-                                    ui.set_width(content_w);
-                                    ui.set_max_width(content_w);
-                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    ScrollArea::vertical()
+                        .id_salt("memory_rail_scroll")
+                        .max_width(inner_w)
+                        .max_height(inner_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let content_w = (inner_w - 8.0).max(110.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(content_w);
+                                ui.set_max_width(content_w);
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
 
-                                    draw_regions_section(
-                                        ui, t, model, state, content_w, col_rect, report,
-                                    );
-                                    ui.add_space(6.0);
-                                    draw_activity_section(
-                                        ui, t, model, state, content_w, col_rect, report, actions,
-                                    );
-                                    ui.add_space(6.0);
-                                    draw_guards_section(
-                                        ui, t, model, state, content_w, col_rect, report,
-                                    );
-                                });
+                                draw_regions_section(
+                                    ui, t, model, state, content_w, col_rect, report,
+                                );
+                                ui.add_space(6.0);
+                                draw_activity_section(
+                                    ui, t, model, state, content_w, col_rect, report, actions,
+                                );
+                                ui.add_space(6.0);
+                                draw_guards_section(
+                                    ui, t, model, state, content_w, col_rect, report,
+                                );
                             });
-                    });
+                        });
                 });
+            });
         },
     );
     let _ = col_resp;

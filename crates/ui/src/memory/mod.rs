@@ -655,28 +655,46 @@ pub fn draw_memory_panel_live(
     ui.vertical(|ui| {
         ui.set_width(avail_w);
         ui.set_max_width(avail_w);
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-        draw_header_strip(ui, t, model, state, &layout, avail_w);
-        draw_target_picker(ui, t, model, state, avail_w);
-        view::draw_goto_bar(ui, t, model, state, &layout, avail_w, &lf, &mut report);
-        draw_lifecycle_banner(ui, t, model, state, avail_w, &lf, &mut actions);
+        let header_margin = egui::Margin::symmetric(10, 8);
+        let header_inner_w = (avail_w - header_margin.sum().x).max(200.0);
+        let header_resp = crate::shell::island_frame(t, header_margin).show(ui, |ui| {
+            ui.set_width(header_inner_w);
+            ui.set_max_width(header_inner_w);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
-        if layout.tier == MemoryTier::Compact {
-            draw_compact_selector(ui, t, model, state, avail_w);
-        }
+            draw_header_strip(ui, t, model, state, &layout, header_inner_w);
+            draw_target_picker(ui, t, model, state, header_inner_w);
+            view::draw_goto_bar(
+                ui,
+                t,
+                model,
+                state,
+                &layout,
+                header_inner_w,
+                &lf,
+                &mut report,
+            );
+            draw_lifecycle_banner(ui, t, model, state, header_inner_w, &lf, &mut actions);
 
-        // Subtle 1 px horizontal divider above main body.
-        paint_h_divider(ui, t, avail_w);
+            if layout.tier == MemoryTier::Compact {
+                draw_compact_selector(ui, t, model, state, header_inner_w);
+            }
+        });
+        report.header_rect = Some(header_resp.response.rect);
+
+        // Transparent vertical gutter revealing the unified obsidian-silk backdrop.
+        ui.add_space(crate::shell::SHELL_GUTTER_Y);
 
         let total_body_h = ui.available_height().max(120.0);
         let main_h = if layout.show_bottom_drawer {
-            (total_body_h - layout.bottom_drawer_h - 7.0).max(80.0)
+            (total_body_h - layout.bottom_drawer_h - crate::shell::SHELL_GUTTER_Y).max(80.0)
         } else {
             total_body_h
         };
 
-        // Main horizontal split (each column opens with explicit `ui.vertical`).
+        // Main horizontal split of borderless recessed islands separated by silk gutters.
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
 
@@ -691,7 +709,7 @@ pub fn draw_memory_panel_live(
                     &mut report,
                     &mut actions,
                 );
-                paint_v_divider(ui, t, main_h);
+                ui.add_space(crate::shell::SHELL_GUTTER_X);
             }
 
             draw_center_canvas(
@@ -708,7 +726,7 @@ pub fn draw_memory_panel_live(
             );
 
             if layout.show_right_drawer {
-                paint_v_divider(ui, t, main_h);
+                ui.add_space(crate::shell::SHELL_GUTTER_X);
                 draw_value_drawer(
                     ui,
                     t,
@@ -725,7 +743,7 @@ pub fn draw_memory_panel_live(
         });
 
         if layout.show_bottom_drawer {
-            paint_h_divider(ui, t, avail_w);
+            ui.add_space(crate::shell::SHELL_GUTTER_Y);
             draw_value_drawer(
                 ui,
                 t,
@@ -1467,41 +1485,38 @@ fn draw_center_canvas(
         |ui| {
             let col_rect = ui.max_rect();
             report.canvas_rect = Some(col_rect);
-            Frame::NONE
-                .fill(t.bg_deep)
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    let inner_w = (layout.canvas_w - 20.0).max(140.0);
-                    let inner_h = (body_h - 16.0).max(60.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(inner_w);
-                        ui.set_max_width(inner_w);
-                        ui.set_min_height(inner_h);
-                        ui.set_max_height(inner_h);
-                        ui.set_clip_rect(ui.max_rect());
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            crate::shell::island_frame(t, egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                let inner_w = (layout.canvas_w - 20.0).max(140.0);
+                let inner_h = (body_h - 16.0).max(60.0);
+                ui.vertical(|ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.set_min_height(inner_h);
+                    ui.set_max_height(inner_h);
+                    ui.set_clip_rect(ui.max_rect());
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
-                        match state.mode {
-                            MemoryViewMode::Hex => view::draw_hex_canvas(
-                                ui,
-                                t,
-                                model,
-                                state,
-                                layout,
-                                inner_w,
-                                inner_h,
-                                code_font_size,
-                                col_rect,
-                                lf,
-                                actions,
-                                report,
-                            ),
-                            MemoryViewMode::Regions => draw_regions_table(
-                                ui, t, model, state, inner_w, inner_h, col_rect, report,
-                            ),
-                        }
-                    });
+                    match state.mode {
+                        MemoryViewMode::Hex => view::draw_hex_canvas(
+                            ui,
+                            t,
+                            model,
+                            state,
+                            layout,
+                            inner_w,
+                            inner_h,
+                            code_font_size,
+                            col_rect,
+                            lf,
+                            actions,
+                            report,
+                        ),
+                        MemoryViewMode::Regions => draw_regions_table(
+                            ui, t, model, state, inner_w, inner_h, col_rect, report,
+                        ),
+                    }
                 });
+            });
         },
     );
 }
@@ -1681,96 +1696,93 @@ fn draw_value_drawer(
         |ui| {
             let col_rect = ui.max_rect();
             report.drawer_rect = Some(col_rect);
-            Frame::NONE
-                .fill(t.bg_chrome)
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    let inner_w = (width - 20.0).max(120.0);
-                    let inner_h = (height - 12.0).max(40.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(inner_w);
-                        ui.set_max_width(inner_w);
-                        ui.set_min_height(inner_h);
-                        ui.set_max_height(inner_h);
-                        ui.set_clip_rect(ui.max_rect());
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            crate::shell::island_frame(t, egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                let inner_w = (width - 20.0).max(120.0);
+                let inner_h = (height - 12.0).max(40.0);
+                ui.vertical(|ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.set_min_height(inner_h);
+                    ui.set_max_height(inner_h);
+                    ui.set_clip_rect(ui.max_rect());
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
-                        // The tab strip stays pinned above the scrolled body.
-                        let mut scroll_h = inner_h;
-                        if horizontal_strip {
-                            let top = ui.cursor().min;
-                            view::draw_drawer_tabs(ui, t, state, col_rect, report);
-                            let bottom = ui.cursor().min.y;
-                            report.drawer_tabs_rect =
-                                Some(Rect::from_min_max(top, Pos2::new(top.x + inner_w, bottom)));
-                            scroll_h = (inner_h - (bottom - top.y)).max(24.0);
-                        }
+                    // The tab strip stays pinned above the scrolled body.
+                    let mut scroll_h = inner_h;
+                    if horizontal_strip {
+                        let top = ui.cursor().min;
+                        view::draw_drawer_tabs(ui, t, state, col_rect, report);
+                        let bottom = ui.cursor().min.y;
+                        report.drawer_tabs_rect =
+                            Some(Rect::from_min_max(top, Pos2::new(top.x + inner_w, bottom)));
+                        scroll_h = (inner_h - (bottom - top.y)).max(24.0);
+                    }
 
-                        ScrollArea::vertical()
-                            .id_salt("memory_drawer_scroll")
-                            .max_width(inner_w)
-                            .max_height(scroll_h)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let cw = (inner_w - 6.0).max(110.0);
-                                ui.vertical(|ui| {
-                                    ui.set_width(cw);
-                                    ui.set_max_width(cw);
-                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ScrollArea::vertical()
+                        .id_salt("memory_drawer_scroll")
+                        .max_width(inner_w)
+                        .max_height(scroll_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let cw = (inner_w - 6.0).max(110.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(cw);
+                                ui.set_max_width(cw);
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
-                                    if horizontal_strip {
-                                        match state.drawer_tab {
-                                            DrawerTab::Value => view::draw_value_section(
-                                                ui, t, model, state, lf, cw, col_rect, report,
-                                            ),
-                                            DrawerTab::Stack => view::draw_stack_section(
-                                                ui, t, model, state, lf, cw, 6, col_rect, report,
-                                            ),
-                                            DrawerTab::Regs => view::draw_regs_section(
-                                                ui, t, state, lf, cw, col_rect, report,
-                                            ),
-                                            DrawerTab::Info => draw_drawer_content(
-                                                ui, t, model, state, lf, col_rect, actions, report,
-                                            ),
-                                        }
-                                        return;
+                                if horizontal_strip {
+                                    match state.drawer_tab {
+                                        DrawerTab::Value => view::draw_value_section(
+                                            ui, t, model, state, lf, cw, col_rect, report,
+                                        ),
+                                        DrawerTab::Stack => view::draw_stack_section(
+                                            ui, t, model, state, lf, cw, 6, col_rect, report,
+                                        ),
+                                        DrawerTab::Regs => view::draw_regs_section(
+                                            ui, t, state, lf, cw, col_rect, report,
+                                        ),
+                                        DrawerTab::Info => draw_drawer_content(
+                                            ui, t, model, state, lf, col_rect, actions, report,
+                                        ),
                                     }
-                                    inspector::section_label(
-                                        ui, t, "VALUE", "drawer", col_rect, report,
-                                    );
-                                    view::draw_value_section(
-                                        ui, t, model, state, lf, cw, col_rect, report,
-                                    );
-                                    inspector::section_label(
-                                        ui,
-                                        t,
-                                        "REGISTERS",
-                                        "drawer",
-                                        col_rect,
-                                        report,
-                                    );
-                                    view::draw_regs_section(ui, t, state, lf, cw, col_rect, report);
-                                    inspector::section_label(
-                                        ui, t, "STACK", "drawer", col_rect, report,
-                                    );
-                                    view::draw_stack_section(
-                                        ui, t, model, state, lf, cw, 8, col_rect, report,
-                                    );
-                                    inspector::section_label(
-                                        ui,
-                                        t,
-                                        "PROVENANCE",
-                                        "drawer",
-                                        col_rect,
-                                        report,
-                                    );
-                                    draw_drawer_content(
-                                        ui, t, model, state, lf, col_rect, actions, report,
-                                    );
-                                });
+                                    return;
+                                }
+                                inspector::section_label(
+                                    ui, t, "VALUE", "drawer", col_rect, report,
+                                );
+                                view::draw_value_section(
+                                    ui, t, model, state, lf, cw, col_rect, report,
+                                );
+                                inspector::section_label(
+                                    ui,
+                                    t,
+                                    "REGISTERS",
+                                    "drawer",
+                                    col_rect,
+                                    report,
+                                );
+                                view::draw_regs_section(ui, t, state, lf, cw, col_rect, report);
+                                inspector::section_label(
+                                    ui, t, "STACK", "drawer", col_rect, report,
+                                );
+                                view::draw_stack_section(
+                                    ui, t, model, state, lf, cw, 8, col_rect, report,
+                                );
+                                inspector::section_label(
+                                    ui,
+                                    t,
+                                    "PROVENANCE",
+                                    "drawer",
+                                    col_rect,
+                                    report,
+                                );
+                                draw_drawer_content(
+                                    ui, t, model, state, lf, col_rect, actions, report,
+                                );
                             });
-                    });
+                        });
                 });
+            });
         },
     );
 }
@@ -2084,22 +2096,6 @@ fn lifecycle_colors(t: &Tokens, lc: &MemoryLifecycle) -> (Color32, Color32) {
         MemoryLifecycle::Stopped { .. } => (t.ok, t.ok),
         MemoryLifecycle::GatePending { .. } => (t.amber, t.amber),
         MemoryLifecycle::Exited { .. } => (t.muted, t.muted),
-    }
-}
-
-fn paint_h_divider(ui: &mut Ui, t: &Tokens, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::ZERO, t.border.gamma_multiply(0.45));
-    }
-}
-
-fn paint_v_divider(ui: &mut Ui, t: &Tokens, height: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, height), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::ZERO, t.border.gamma_multiply(0.45));
     }
 }
 
@@ -4159,5 +4155,121 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.ends_with("Question: "), "{prompt}");
+    }
+
+    #[test]
+    fn memory_islands_use_transparent_gutters_across_wide_medium_and_compact_tiers() {
+        let (feed, _) = stopped_feed();
+        let gx = crate::shell::SHELL_GUTTER_X;
+        let gy = crate::shell::SHELL_GUTTER_Y;
+
+        // Wide tier: header island, left rail island, center hex island, right drawer island.
+        {
+            let ctx = egui::Context::default();
+            let mut state = MemoryViewState::default();
+            let mut report = MemoryLayoutReport::default();
+            for _ in 0..2 {
+                report = panel_frame(
+                    &ctx,
+                    1280.0,
+                    &feed,
+                    &mut state,
+                    12.0,
+                    vec![],
+                    Default::default(),
+                );
+            }
+            assert_layout(&report, "memory islands wide 1280");
+            let header = report.header_rect.expect("header island rect");
+            let rail = report.rail_rect.expect("left rail island rect");
+            let canvas = report.canvas_rect.expect("center canvas island rect");
+            let drawer = report.drawer_rect.expect("right drawer island rect");
+            assert!(
+                (canvas.top() - header.bottom() - gy).abs() <= 1.0,
+                "expected {gy} pt header->body gutter, got {}",
+                canvas.top() - header.bottom()
+            );
+            assert!(
+                (canvas.left() - rail.right() - gx).abs() <= 1.0,
+                "expected {gx} pt rail->canvas gutter, got {}",
+                canvas.left() - rail.right()
+            );
+            assert!(
+                (drawer.left() - canvas.right() - gx).abs() <= 1.0,
+                "expected {gx} pt canvas->drawer gutter, got {}",
+                drawer.left() - canvas.right()
+            );
+        }
+
+        // Medium tier: header island, rail + canvas row, and bottom drawer island with 6 pt gutter.
+        {
+            let ctx = egui::Context::default();
+            let mut state = MemoryViewState::default();
+            let mut report = MemoryLayoutReport::default();
+            for _ in 0..2 {
+                report = panel_frame(
+                    &ctx,
+                    720.0,
+                    &feed,
+                    &mut state,
+                    12.0,
+                    vec![],
+                    Default::default(),
+                );
+            }
+            assert_layout(&report, "memory islands medium 720");
+            let header = report.header_rect.expect("header island rect");
+            let rail = report.rail_rect.expect("left rail island rect");
+            let canvas = report.canvas_rect.expect("center canvas island rect");
+            let drawer = report.drawer_rect.expect("bottom drawer island rect");
+            assert!(
+                (canvas.top() - header.bottom() - gy).abs() <= 1.0,
+                "medium header->body gutter: {}",
+                canvas.top() - header.bottom()
+            );
+            assert!(
+                (canvas.left() - rail.right() - gx).abs() <= 1.0,
+                "medium rail->canvas gutter: {}",
+                canvas.left() - rail.right()
+            );
+            assert!(
+                (drawer.top() - canvas.bottom() - gy).abs() <= 1.0,
+                "medium canvas->bottom drawer gutter: {}",
+                drawer.top() - canvas.bottom()
+            );
+        }
+
+        // Compact tier: header island, canvas island, bottom drawer island with 6 pt gutters.
+        {
+            let ctx = egui::Context::default();
+            let mut state = MemoryViewState::default();
+            let mut report = MemoryLayoutReport::default();
+            for _ in 0..2 {
+                report = panel_frame(
+                    &ctx,
+                    400.0,
+                    &feed,
+                    &mut state,
+                    12.0,
+                    vec![],
+                    Default::default(),
+                );
+            }
+            assert_layout(&report, "memory islands compact 400");
+            let header = report.header_rect.expect("header island rect");
+            let canvas = report.canvas_rect.expect("center canvas island rect");
+            let drawer = report.drawer_rect.expect("bottom drawer island rect");
+            assert!(report.rail_rect.is_none());
+            assert!(
+                (canvas.top() - header.bottom() - gy).abs() <= 1.0,
+                "compact header->body gutter: {}",
+                canvas.top() - header.bottom()
+            );
+            assert!(
+                (drawer.top() - canvas.bottom() - gy).abs() <= 1.0,
+                "compact canvas->bottom drawer gutter: {}",
+                drawer.top() - canvas.bottom()
+            );
+        }
     }
 }
