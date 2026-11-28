@@ -1,230 +1,1371 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Entry screen, shown while no project is open.
+//! Entry page, shown while no project is open.
 //!
-//! This is the minimal flat placeholder: brand, sandbox readiness, the `Open it` banner when the
-//! sandbox already has a project, and a quick New Project. The full layout (Recent Projects and
-//! the Open / Clone / SSH / GitHub flows) replaces the body of `show`.
+//! Flat dark-neon layout: a brand band with the readiness pill, an actions column and the Recent
+//! Projects list. No card chrome: regions are separated by space and section labels only; rows
+//! get a fill on hover.
+
+pub mod layout;
+pub mod recents;
 
 use crate::app_state::Banner;
+use crate::brand::SizedLogo;
+use crate::readiness::{Readiness, ReadinessState};
 use crate::theme::Tokens;
-use eframe::egui::{self, Align, Layout, RichText, Ui, Vec2};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Pos2, Rect, RichText, Sense,
+    Ui, UiBuilder, Vec2,
+};
+use egui_material_icons::icons::{
+    ICON_ADD, ICON_FOLDER_OFF, ICON_FOLDER_OPEN, ICON_FORK_RIGHT, ICON_HUB, ICON_MORE_HORIZ,
+    ICON_PUSH_PIN, ICON_TERMINAL,
+};
+use layout::{EntryLayout, EntryTier};
+use recents::{MissingAction, RecentProject, Recents};
 
 pub const TAGLINE: &str = "Agent-native debugging, memory inspection, and verified patching.";
+pub const HOVER_FILL: Color32 = Color32::from_rgb(0x14, 0x18, 0x22);
+pub const SELECTED_FILL: Color32 = Color32::from_rgb(0x23, 0x1E, 0x4A);
+pub const EMPTY_TITLE: &str = "No recent projects yet.";
+pub const EMPTY_BODY: &str =
+    "Open a folder, clone a repository, or start a New Project. Projects you open appear here.";
+pub const SOON_TIP: &str = "Arrives with the project flows in a coming update.";
+const ACTION_ROW_H: f32 = 52.0;
+const COMPACT_CELL_H: f32 = 40.0;
+const GUTTER: f32 = 28.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Readiness {
-    Connecting,
-    Offline,
-    Ready,
+pub struct ActionSpec {
+    pub icon: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub shortcut: Option<&'static str>,
 }
 
+pub const ACTIONS: [ActionSpec; 4] = [
+    ActionSpec {
+        icon: ICON_FOLDER_OPEN,
+        title: "Open Project...",
+        description: "Open a folder on this computer",
+        shortcut: Some("Ctrl+O"),
+    },
+    ActionSpec {
+        icon: ICON_FORK_RIGHT,
+        title: "Clone Repo...",
+        description: "Clone a Git repository into the sandbox",
+        shortcut: None,
+    },
+    ActionSpec {
+        icon: ICON_TERMINAL,
+        title: "Connect via SSH...",
+        description: "Work on a remote machine over SSH",
+        shortcut: None,
+    },
+    ActionSpec {
+        icon: ICON_HUB,
+        title: "Connect GitHub...",
+        description: "Browse and clone your GitHub repositories",
+        shortcut: None,
+    },
+];
+
 pub struct EntryModel<'a> {
-    pub readiness: Readiness,
+    pub readiness: &'a Readiness,
     pub banner: Option<&'a Banner>,
     pub opening: bool,
     pub requested_open: Option<&'a str>,
+    pub recents: &'a Recents,
+    pub now_unix: u64,
+    /// Home directory, so paths under it display as `~`.
+    pub home: Option<&'a str>,
+    pub footer: &'a str,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl EntryModel<'_> {
+    fn reachable(&self) -> bool {
+        matches!(
+            self.readiness.state,
+            ReadinessState::Ready | ReadinessState::Degraded
+        )
+    }
+
+    fn can_act(&self) -> bool {
+        self.reachable() && !self.opening
+    }
+
+    fn busy_reason(&self) -> &'static str {
+        if self.opening {
+            "Waiting for the sandbox to open the project"
+        } else {
+            "Sandbox offline"
+        }
+    }
+}
+
+/// Per-window Entry interaction state that outlives a frame.
+#[derive(Debug, Clone, Default)]
+pub struct EntryUiState {
+    pub query: String,
+    /// Missing row whose inline `Folder not found.` panel is open.
+    pub expanded: Option<String>,
+    pub locating: bool,
+    pub locate_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryAction {
     OpenActive,
     NewProject,
     OpenConnectionSettings,
+    OpenRecent(String),
+    SetPinned(String, bool),
+    Remove(String),
+    Copy(String),
+    ShowInExplorer(String),
+    Locate { id: String, path: String },
 }
 
-const COLUMN_MAX_W: f32 = 560.0;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elide {
+    End,
+    Middle,
+}
 
-pub fn show(ui: &mut Ui, t: &Tokens, m: &EntryModel<'_>) -> Option<EntryAction> {
-    let mut action = None;
-    let avail = ui.available_width();
-    let col_w = avail.min(COLUMN_MAX_W);
-    let side = ((avail - col_w) * 0.5).max(0.0);
-    let top = (ui.available_height() * 0.18).clamp(16.0, 120.0);
-    ui.add_space(top);
-    ui.horizontal(|ui| {
-        ui.add_space(side);
-        ui.allocate_ui_with_layout(
-            Vec2::new(col_w, ui.available_height()),
-            Layout::top_down(Align::Min),
-            |ui| {
-                ui.set_width(col_w);
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                ui.label(RichText::new("Petard").size(26.0).strong().color(t.ink));
-                ui.add(egui::Label::new(RichText::new(TAGLINE).size(13.0).color(t.muted)).wrap());
-                ui.add_space(6.0);
-                if readiness_line(ui, t, m.readiness) {
-                    action = Some(EntryAction::OpenConnectionSettings);
-                }
-                ui.add_space(14.0);
+/// `text` shortened with `...` so it lays out within `max_w` at `font`.
+pub fn fit_text(ctx: &egui::Context, text: &str, font: &FontId, max_w: f32, mode: Elide) -> String {
+    let width = |s: &str| {
+        ctx.fonts(|f| {
+            f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    if width(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let make = |n: usize| -> String {
+        match mode {
+            Elide::End => chars[..n].iter().collect::<String>() + "...",
+            Elide::Middle => {
+                let head = n.div_ceil(2);
+                let tail = n / 2;
+                let mut s: String = chars[..head].iter().collect();
+                s.push_str("...");
+                s.extend(&chars[chars.len() - tail..]);
+                s
+            }
+        }
+    };
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if width(&make(mid)) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let out = make(lo);
+    if lo == 0 && width(&out) > max_w {
+        String::new()
+    } else {
+        out
+    }
+}
 
-                if let Some(Banner::HostHasProject(p)) = m.banner {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "The sandbox already has project {} open.",
-                                p.display_name()
-                            ))
-                            .size(13.0)
-                            .color(t.amber),
-                        )
-                        .wrap(),
-                    );
-                    if ui
-                        .add(egui::Button::new(RichText::new("Open it").color(t.cyan)).frame(false))
-                        .clicked()
-                    {
-                        action = Some(EntryAction::OpenActive);
-                    }
-                    ui.add_space(10.0);
-                }
+fn child_at(ui: &mut Ui, rect: Rect) -> Ui {
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child
+}
 
-                let can_create = m.readiness == Readiness::Ready && !m.opening;
-                let label = if m.opening {
-                    "Creating project..."
-                } else {
-                    "New Project"
-                };
-                let resp = ui
-                    .add_enabled(
-                        can_create,
-                        egui::Button::new(RichText::new(label).size(14.0).color(t.purple))
-                            .frame(false),
-                    )
-                    .on_disabled_hover_text(if m.opening {
-                        "Waiting for the sandbox to open the new project"
+fn section_label(ui: &mut Ui, t: &Tokens, text: &str) {
+    ui.label(RichText::new(text).size(11.0).color(t.muted).strong());
+}
+
+pub fn show(
+    ui: &mut Ui,
+    t: &Tokens,
+    m: &EntryModel<'_>,
+    st: &mut EntryUiState,
+    logo: Option<&mut SizedLogo>,
+) -> Vec<EntryAction> {
+    let mut out = Vec::new();
+    let l = layout::compute(ui.max_rect());
+    brand_band(ui, t, m, &l, logo, &mut out);
+    if let Some(footer) = l.footer {
+        let font = FontId::proportional(11.0);
+        let text = fit_text(ui.ctx(), m.footer, &font, l.content.width(), Elide::End);
+        ui.painter().text(
+            Pos2::new(l.content.min.x, footer.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            font,
+            t.muted,
+        );
+    }
+
+    if l.page_scroll {
+        let mut body = child_at(ui, l.content);
+        egui::ScrollArea::vertical()
+            .id_salt("entry_page_scroll")
+            .auto_shrink([false, false])
+            .show(&mut body, |ui| {
+                ui.set_width(l.content.width());
+                actions_column(ui, t, m, l.tier, &mut out);
+                ui.add_space(24.0);
+                recents_column(ui, t, m, st, l.tier, false, &mut out);
+            });
+    } else {
+        let mut left = child_at(ui, l.left);
+        actions_column(&mut left, t, m, l.tier, &mut out);
+        let mut right = child_at(ui, l.right);
+        recents_column(&mut right, t, m, st, l.tier, true, &mut out);
+    }
+    out
+}
+
+fn brand_band(
+    ui: &mut Ui,
+    t: &Tokens,
+    m: &EntryModel<'_>,
+    l: &EntryLayout,
+    logo: Option<&mut SizedLogo>,
+    out: &mut Vec<EntryAction>,
+) {
+    let painter = ui.painter().clone();
+    painter.rect_filled(l.band, 0.0, t.bg_chrome);
+    let inner = l.band_inner;
+    let mid_y = inner.center().y;
+
+    let mut x = inner.min.x;
+    if let Some(logo) = logo {
+        let tex = logo.texture(ui.ctx(), l.logo_h);
+        let size = Vec2::new(l.logo_h * tex.aspect_ratio(), l.logo_h);
+        let rect = Rect::from_min_size(Pos2::new(x, mid_y - size.y * 0.5), size);
+        painter.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        x = rect.max.x + 14.0;
+    }
+
+    let pill_left = readiness_pill(ui, t, m.readiness, l, out);
+
+    let word_font = FontId::proportional(26.0);
+    let tag_font = FontId::proportional(13.0);
+    let text_w = (pill_left - 16.0 - x).max(0.0);
+    let word_y = if l.show_tagline { mid_y - 10.0 } else { mid_y };
+    let word = fit_text(ui.ctx(), "Petard", &word_font, text_w, Elide::End);
+    painter.text(
+        Pos2::new(x, word_y),
+        Align2::LEFT_CENTER,
+        word,
+        word_font,
+        t.ink,
+    );
+    if l.show_tagline {
+        let tag = fit_text(ui.ctx(), TAGLINE, &tag_font, text_w, Elide::End);
+        painter.text(
+            Pos2::new(x, mid_y + 16.0),
+            Align2::LEFT_CENTER,
+            tag,
+            tag_font,
+            t.muted,
+        );
+    }
+}
+
+/// Paints the pill right-aligned in the band; returns its left edge.
+fn readiness_pill(
+    ui: &mut Ui,
+    t: &Tokens,
+    r: &Readiness,
+    l: &EntryLayout,
+    out: &mut Vec<EntryAction>,
+) -> f32 {
+    let font = FontId::proportional(12.0);
+    let width_of = |s: &str| {
+        ui.ctx().fonts(|f| {
+            f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    let room = l.band_inner.width() * 0.5;
+    let text = if l.tier == EntryTier::Compact || width_of(&r.full) + 34.0 > room {
+        r.compact.to_string()
+    } else {
+        r.full.clone()
+    };
+    let w = width_of(&text) + 34.0;
+    let rect = Rect::from_center_size(
+        Pos2::new(l.band_inner.max.x - w * 0.5, l.band_inner.center().y),
+        Vec2::new(w, 28.0),
+    );
+    let resp = ui
+        .interact(rect, ui.id().with("entry_readiness_pill"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(r.tooltip.as_str());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(14), HOVER_FILL);
+    }
+    let dot = match r.state {
+        ReadinessState::Offline => t.danger,
+        ReadinessState::Connecting => t.muted,
+        ReadinessState::Degraded => t.amber,
+        ReadinessState::Ready => t.ok,
+    };
+    p.circle_filled(Pos2::new(rect.min.x + 14.0, rect.center().y), 4.0, dot);
+    p.text(
+        Pos2::new(rect.min.x + 26.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        font,
+        t.ink,
+    );
+    if resp.clicked() {
+        out.push(EntryAction::OpenConnectionSettings);
+    }
+    rect.min.x
+}
+
+fn actions_column(
+    ui: &mut Ui,
+    t: &Tokens,
+    m: &EntryModel<'_>,
+    tier: EntryTier,
+    out: &mut Vec<EntryAction>,
+) {
+    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+    let w = ui.available_width();
+
+    if let Some(Banner::HostHasProject(p)) = m.banner {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "The sandbox already has project {} open.",
+                    p.display_name()
+                ))
+                .size(13.0)
+                .color(t.amber),
+            )
+            .wrap(),
+        );
+        if ui
+            .add(egui::Button::new(RichText::new("Open it").color(t.cyan)).frame(false))
+            .clicked()
+        {
+            out.push(EntryAction::OpenActive);
+        }
+        ui.add_space(8.0);
+    }
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::click());
+    let enabled = m.can_act();
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp.on_hover_text(m.busy_reason())
+    };
+    if enabled && resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), HOVER_FILL);
+    }
+    let color = if enabled {
+        t.purple
+    } else {
+        t.purple.gamma_multiply(0.45)
+    };
+    let p = ui.painter();
+    p.text(
+        Pos2::new(rect.min.x + 12.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        ICON_ADD,
+        FontId::proportional(18.0),
+        color,
+    );
+    let label = if m.opening {
+        "Opening project..."
+    } else {
+        "New Project"
+    };
+    p.text(
+        Pos2::new(rect.min.x + GUTTER, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(15.0),
+        color,
+    );
+    p.text(
+        Pos2::new(rect.max.x - 8.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        "Ctrl+N",
+        FontId::proportional(11.0),
+        t.muted,
+    );
+    if enabled && resp.clicked() {
+        out.push(EntryAction::NewProject);
+    }
+
+    if let Some(path) = m.requested_open {
+        let font = FontId::proportional(12.0);
+        let text = fit_text(
+            ui.ctx(),
+            &format!("Requested: {path}"),
+            &font,
+            w,
+            Elide::Middle,
+        );
+        ui.label(RichText::new(text).font(font).color(t.muted));
+    }
+
+    ui.add_space(14.0);
+    section_label(ui, t, "OPEN");
+    ui.add_space(2.0);
+    if tier == EntryTier::Compact {
+        compact_action_grid(ui, t, w);
+    } else {
+        for a in &ACTIONS {
+            action_row(ui, t, a, w);
+        }
+    }
+}
+
+fn soon_tag(p: &egui::Painter, t: &Tokens, right: Pos2) -> f32 {
+    let r = p.text(
+        right,
+        Align2::RIGHT_CENTER,
+        "Soon",
+        FontId::proportional(10.0),
+        t.amber,
+    );
+    r.min.x
+}
+
+fn action_row(ui: &mut Ui, t: &Tokens, a: &ActionSpec, w: f32) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ACTION_ROW_H), Sense::hover());
+    let resp = resp.on_hover_text(format!("{}\n{SOON_TIP}", a.description));
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(4), HOVER_FILL);
+    }
+    p.text(
+        Pos2::new(rect.min.x + 12.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        a.icon,
+        FontId::proportional(18.0),
+        t.muted,
+    );
+    let tag_left = soon_tag(p, t, Pos2::new(rect.max.x - 8.0, rect.min.y + 17.0));
+    let x = rect.min.x + GUTTER;
+    let title_font = FontId::proportional(13.0);
+    let desc_font = FontId::proportional(12.0);
+    let title = fit_text(
+        ui.ctx(),
+        a.title,
+        &title_font,
+        tag_left - 8.0 - x,
+        Elide::End,
+    );
+    p.text(
+        Pos2::new(x, rect.min.y + 17.0),
+        Align2::LEFT_CENTER,
+        title,
+        title_font,
+        t.ink.gamma_multiply(0.75),
+    );
+    let desc = fit_text(
+        ui.ctx(),
+        a.description,
+        &desc_font,
+        rect.max.x - 8.0 - x,
+        Elide::End,
+    );
+    p.text(
+        Pos2::new(x, rect.min.y + 36.0),
+        Align2::LEFT_CENTER,
+        desc,
+        desc_font,
+        t.muted,
+    );
+    if let Some(sc) = a.shortcut {
+        p.text(
+            Pos2::new(tag_left - 8.0, rect.min.y + 17.0),
+            Align2::RIGHT_CENTER,
+            sc,
+            FontId::proportional(11.0),
+            t.muted,
+        );
+    }
+}
+
+fn compact_action_grid(ui: &mut Ui, t: &Tokens, w: f32) {
+    let gap = 8.0;
+    let cell_w = ((w - gap) * 0.5).max(0.0);
+    for pair in ACTIONS.chunks(2) {
+        let (row, _) = ui.allocate_exact_size(Vec2::new(w, COMPACT_CELL_H), Sense::hover());
+        for (i, a) in pair.iter().enumerate() {
+            let cell = Rect::from_min_size(
+                Pos2::new(row.min.x + i as f32 * (cell_w + gap), row.min.y),
+                Vec2::new(cell_w, COMPACT_CELL_H),
+            );
+            let resp = ui
+                .interact(
+                    cell,
+                    ui.id().with(("entry_action_cell", a.title)),
+                    Sense::hover(),
+                )
+                .on_hover_text(format!("{}\n{SOON_TIP}", a.description));
+            let p = ui.painter();
+            if resp.hovered() {
+                p.rect_filled(cell, CornerRadius::same(4), HOVER_FILL);
+            }
+            p.text(
+                Pos2::new(cell.min.x + 12.0, cell.center().y),
+                Align2::CENTER_CENTER,
+                a.icon,
+                FontId::proportional(16.0),
+                t.muted,
+            );
+            let tag_left = soon_tag(p, t, Pos2::new(cell.max.x - 6.0, cell.center().y));
+            let x = cell.min.x + GUTTER;
+            let font = FontId::proportional(13.0);
+            let title = fit_text(ui.ctx(), a.title, &font, tag_left - 6.0 - x, Elide::End);
+            p.text(
+                Pos2::new(x, cell.center().y),
+                Align2::LEFT_CENTER,
+                title,
+                font,
+                t.ink.gamma_multiply(0.75),
+            );
+        }
+    }
+}
+
+fn recents_column(
+    ui: &mut Ui,
+    t: &Tokens,
+    m: &EntryModel<'_>,
+    st: &mut EntryUiState,
+    tier: EntryTier,
+    own_scroll: bool,
+    out: &mut Vec<EntryAction>,
+) {
+    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+    let w = ui.available_width();
+    let show_search = !m.recents.is_empty() && (m.recents.len() > 6 || tier == EntryTier::Wide);
+    ui.allocate_ui_with_layout(
+        Vec2::new(w, 26.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            section_label(ui, t, "RECENT PROJECTS");
+            if show_search && tier != EntryTier::Compact {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let sw = if tier == EntryTier::Wide {
+                        220.0
                     } else {
-                        "Sandbox offline"
-                    });
-                if resp.clicked() {
-                    action = Some(EntryAction::NewProject);
-                }
+                        180.0
+                    };
+                    search_box(ui, st, sw);
+                });
+            }
+        },
+    );
+    if show_search && tier == EntryTier::Compact {
+        search_box(ui, st, w);
+    }
+    ui.add_space(4.0);
 
-                if let Some(path) = m.requested_open {
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("Requested: {path}"))
-                                .size(12.0)
-                                .color(t.muted),
-                        )
-                        .truncate(),
-                    );
-                }
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "Open Project, Clone Repo, Connect via SSH and Connect GitHub are coming soon.",
-                        )
+    if m.recents.is_empty() {
+        empty_state(ui, t, m, out);
+        return;
+    }
+
+    let q = st.query.trim().to_ascii_lowercase();
+    let matches = |r: &&RecentProject| {
+        q.is_empty()
+            || r.name.to_ascii_lowercase().contains(&q)
+            || recents::subtitle(r, m.home)
+                .to_ascii_lowercase()
+                .contains(&q)
+    };
+    let (pinned, recent) = m.recents.sections();
+    let pinned: Vec<&RecentProject> = pinned.into_iter().filter(matches).collect();
+    let recent: Vec<&RecentProject> = recent.into_iter().filter(matches).collect();
+
+    let mut body = |ui: &mut Ui| {
+        ui.set_width(w);
+        if pinned.is_empty() && recent.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("No recent projects match \"{}\".", st.query.trim()))
                         .size(12.0)
                         .color(t.muted),
-                    )
-                    .wrap(),
-                );
-            },
-        );
-    });
-    action
+                )
+                .wrap(),
+            );
+            return;
+        }
+        for (label, rows) in [("PINNED", &pinned), ("RECENT", &recent)] {
+            if rows.is_empty() {
+                continue;
+            }
+            ui.add_space(6.0);
+            section_label(ui, t, label);
+            for r in rows.iter() {
+                recent_row(ui, t, m, st, r, tier.row_h(), out);
+            }
+        }
+    };
+    if own_scroll {
+        egui::ScrollArea::vertical()
+            .id_salt("entry_recents_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| body(ui));
+    } else {
+        body(ui);
+    }
 }
 
-/// Status dot plus text; returns `true` when clicked (opens Connection settings).
-fn readiness_line(ui: &mut Ui, t: &Tokens, r: Readiness) -> bool {
-    let (color, text) = match r {
-        Readiness::Connecting => (t.muted, "Connecting to sandbox"),
-        Readiness::Offline => (t.danger, "Sandbox offline - start the stack"),
-        Readiness::Ready => (t.ok, "Sandbox ready"),
+fn search_box(ui: &mut Ui, st: &mut EntryUiState, w: f32) {
+    let resp = ui.add_sized(
+        [w, 24.0],
+        egui::TextEdit::singleline(&mut st.query).hint_text("Search"),
+    );
+    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+        st.query.clear();
+    }
+}
+
+fn empty_state(ui: &mut Ui, t: &Tokens, m: &EntryModel<'_>, out: &mut Vec<EntryAction>) {
+    ui.add_space(8.0);
+    ui.label(RichText::new(EMPTY_TITLE).size(14.0).color(t.ink));
+    ui.add(egui::Label::new(RichText::new(EMPTY_BODY).size(12.0).color(t.muted)).wrap());
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.add_enabled(
+            false,
+            egui::Button::new(RichText::new("Open Project...").color(t.cyan)).frame(false),
+        )
+        .on_disabled_hover_text(SOON_TIP);
+        let resp = ui
+            .add_enabled(
+                m.can_act(),
+                egui::Button::new(RichText::new("New Project").color(t.purple)).frame(false),
+            )
+            .on_disabled_hover_text(m.busy_reason());
+        if resp.clicked() {
+            out.push(EntryAction::NewProject);
+        }
+    });
+}
+
+fn badge_color(t: &Tokens, source: recents::RecentSource) -> Color32 {
+    match source {
+        recents::RecentSource::Local | recents::RecentSource::Sandbox => t.muted,
+        recents::RecentSource::Git => t.cyan,
+        recents::RecentSource::Ssh => t.amber,
+        recents::RecentSource::Github => t.purple,
+    }
+}
+
+fn copy_text(r: &RecentProject) -> String {
+    match &r.locator {
+        recents::Locator::Local { path } => path.clone(),
+        recents::Locator::Git { url, .. } => recents::strip_userinfo(url),
+        recents::Locator::Github { owner, repo, .. } => {
+            format!("https://github.com/{owner}/{repo}")
+        }
+        recents::Locator::Ssh {
+            user, host, port, ..
+        } => format!("ssh://{user}@{host}:{port}"),
+        recents::Locator::Sandbox { workspace_path } => r
+            .host_project_id
+            .clone()
+            .unwrap_or_else(|| workspace_path.clone()),
+    }
+}
+
+fn row_menu(ui: &mut Ui, r: &RecentProject, can_open: bool, out: &mut Vec<EntryAction>) {
+    if ui
+        .add_enabled(can_open, egui::Button::new("Open"))
+        .clicked()
+    {
+        out.push(EntryAction::OpenRecent(r.id.clone()));
+        ui.close_menu();
+    }
+    let pin = if r.pinned { "Unpin" } else { "Pin" };
+    if ui.button(pin).clicked() {
+        out.push(EntryAction::SetPinned(r.id.clone(), !r.pinned));
+        ui.close_menu();
+    }
+    let copy = match r.locator {
+        recents::Locator::Local { .. } => "Copy path",
+        recents::Locator::Sandbox { .. } => "Copy project id",
+        _ => "Copy URL",
     };
-    let resp = ui
-        .horizontal(|ui| {
-            let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-            ui.painter().circle_filled(dot.center(), 3.5, color);
-            ui.label(RichText::new(text).size(12.0).color(t.ink));
+    if ui.button(copy).clicked() {
+        out.push(EntryAction::Copy(copy_text(r)));
+        ui.close_menu();
+    }
+    if let recents::Locator::Local { path } = &r.locator {
+        if ui.button("Show in Explorer").clicked() {
+            out.push(EntryAction::ShowInExplorer(path.clone()));
+            ui.close_menu();
+        }
+    }
+    ui.separator();
+    if ui.button("Remove from list").clicked() {
+        out.push(EntryAction::Remove(r.id.clone()));
+        ui.close_menu();
+    }
+}
+
+fn recent_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    m: &EntryModel<'_>,
+    st: &mut EntryUiState,
+    r: &RecentProject,
+    row_h: f32,
+    out: &mut Vec<EntryAction>,
+) {
+    let w = ui.available_width();
+    let missing = m.recents.is_missing(&r.id);
+    let expanded = st.expanded.as_deref() == Some(r.id.as_str());
+    let can_open = m.can_act() && r.host_project_id.is_some() && !missing;
+    let subtitle = recents::subtitle(r, m.home);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+    let tip = format!(
+        "{}\n{}\nOpened {}{}",
+        r.name,
+        subtitle,
+        recents::abs_time(r.last_opened_unix),
+        if r.host_project_id.is_none() && !missing {
+            format!("\n{SOON_TIP}")
+        } else {
+            String::new()
+        }
+    );
+    let resp = resp.on_hover_text(tip);
+    resp.context_menu(|ui| row_menu(ui, r, can_open, out));
+    let hovered = ui.rect_contains_pointer(rect);
+
+    let p = ui.painter().clone();
+    if expanded {
+        p.rect_filled(rect, CornerRadius::same(4), SELECTED_FILL);
+    } else if hovered {
+        p.rect_filled(rect, CornerRadius::same(4), HOVER_FILL);
+    }
+    let gutter_c = Pos2::new(rect.min.x + 14.0, rect.center().y);
+    if missing {
+        p.text(
+            gutter_c,
+            Align2::CENTER_CENTER,
+            ICON_FOLDER_OFF,
+            FontId::proportional(15.0),
+            t.danger,
+        );
+    } else if r.pinned {
+        p.text(
+            gutter_c,
+            Align2::CENTER_CENTER,
+            ICON_PUSH_PIN,
+            FontId::proportional(14.0),
+            t.purple,
+        );
+    }
+
+    // Right side: pin + more on hover, otherwise badge and relative time.
+    let line1_y = rect.min.y + row_h * 0.33;
+    let line2_y = rect.min.y + row_h * 0.72;
+    let mut right = rect.max.x - 8.0;
+    if hovered {
+        let more =
+            Rect::from_center_size(Pos2::new(right - 12.0, rect.center().y), Vec2::splat(24.0));
+        let pin = more.translate(Vec2::new(-28.0, 0.0));
+        let pin_resp = ui
+            .interact(pin, ui.id().with(("recent_pin", &r.id)), Sense::click())
+            .on_hover_text(if r.pinned { "Unpin" } else { "Pin" });
+        let more_resp = ui
+            .interact(more, ui.id().with(("recent_more", &r.id)), Sense::click())
+            .on_hover_text("More");
+        p.text(
+            pin.center(),
+            Align2::CENTER_CENTER,
+            ICON_PUSH_PIN,
+            FontId::proportional(15.0),
+            if r.pinned || pin_resp.hovered() {
+                t.purple
+            } else {
+                t.muted
+            },
+        );
+        p.text(
+            more.center(),
+            Align2::CENTER_CENTER,
+            ICON_MORE_HORIZ,
+            FontId::proportional(16.0),
+            if more_resp.hovered() { t.ink } else { t.muted },
+        );
+        if pin_resp.clicked() {
+            out.push(EntryAction::SetPinned(r.id.clone(), !r.pinned));
+        }
+        let popup = ui.id().with(("recent_menu", &r.id));
+        if more_resp.clicked() {
+            ui.memory_mut(|mem| mem.toggle_popup(popup));
+        }
+        egui::popup_below_widget(
+            ui,
+            popup,
+            &more_resp,
+            egui::PopupCloseBehavior::CloseOnClick,
+            |ui| {
+                ui.set_min_width(160.0);
+                row_menu(ui, r, can_open, out);
+            },
+        );
+        right = pin.min.x - 6.0;
+        if !ui.ctx().wants_keyboard_input() {
+            if ui.input(|i| i.key_pressed(Key::Delete)) {
+                out.push(EntryAction::Remove(r.id.clone()));
+            } else if ui.input(|i| i.key_pressed(Key::P) && i.modifiers.is_none()) {
+                out.push(EntryAction::SetPinned(r.id.clone(), !r.pinned));
+            }
+        }
+    } else {
+        let time = p.text(
+            Pos2::new(right, line1_y),
+            Align2::RIGHT_CENTER,
+            recents::rel_time(m.now_unix, r.last_opened_unix),
+            FontId::proportional(11.0),
+            t.muted,
+        );
+        right = time.min.x - 8.0;
+    }
+    if let Some(badge) = r.source().badge() {
+        let b = p.text(
+            Pos2::new(right, line1_y),
+            Align2::RIGHT_CENTER,
+            badge,
+            FontId::proportional(10.0),
+            badge_color(t, r.source()),
+        );
+        right = b.min.x - 8.0;
+    }
+
+    let x = rect.min.x + GUTTER;
+    let name_font = FontId::proportional(13.0);
+    let name = fit_text(
+        ui.ctx(),
+        &r.name,
+        &name_font,
+        (right - x).max(0.0),
+        Elide::End,
+    );
+    p.text(
+        Pos2::new(x, line1_y),
+        Align2::LEFT_CENTER,
+        name,
+        name_font,
+        if missing { t.muted } else { t.ink },
+    );
+    let sub_font = FontId::proportional(11.5);
+    let suffix = if missing { " - missing" } else { "" };
+    let suffix_w = if missing {
+        ui.ctx().fonts(|f| {
+            f.layout_no_wrap(suffix.to_owned(), sub_font.clone(), Color32::WHITE)
+                .size()
+                .x
         })
-        .response
-        .interact(egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Connection settings");
-    resp.clicked()
+    } else {
+        0.0
+    };
+    let sub = fit_text(
+        ui.ctx(),
+        &subtitle,
+        &sub_font,
+        (rect.max.x - 8.0 - x - suffix_w).max(0.0),
+        Elide::Middle,
+    );
+    let sub_rect = p.text(
+        Pos2::new(x, line2_y),
+        Align2::LEFT_CENTER,
+        sub,
+        sub_font.clone(),
+        t.muted,
+    );
+    if missing {
+        p.text(
+            Pos2::new(sub_rect.max.x, line2_y),
+            Align2::LEFT_CENTER,
+            suffix,
+            sub_font,
+            t.danger,
+        );
+    }
+
+    if resp.clicked() {
+        if missing {
+            st.expanded = if expanded { None } else { Some(r.id.clone()) };
+            st.locating = false;
+            st.locate_text.clear();
+        } else if can_open {
+            out.push(EntryAction::OpenRecent(r.id.clone()));
+        }
+    }
+    if missing && st.expanded.as_deref() == Some(r.id.as_str()) {
+        missing_panel(ui, t, st, r, out);
+    }
+}
+
+fn missing_panel(
+    ui: &mut Ui,
+    t: &Tokens,
+    st: &mut EntryUiState,
+    r: &RecentProject,
+    out: &mut Vec<EntryAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(GUTTER);
+        ui.label(
+            RichText::new(recents::missing_message(r))
+                .size(12.0)
+                .color(t.danger),
+        );
+        for a in recents::missing_actions(r) {
+            let (label, color) = match a {
+                MissingAction::Locate => ("Locate...", t.cyan),
+                MissingAction::Remove => ("Remove from list", t.ink),
+                MissingAction::Cancel => ("Cancel", t.muted),
+            };
+            if ui
+                .add(egui::Button::new(RichText::new(label).size(12.0).color(color)).frame(false))
+                .clicked()
+            {
+                match a {
+                    MissingAction::Locate => st.locating = true,
+                    MissingAction::Remove => {
+                        out.push(EntryAction::Remove(r.id.clone()));
+                        st.expanded = None;
+                    }
+                    MissingAction::Cancel => {
+                        st.expanded = None;
+                        st.locating = false;
+                    }
+                }
+            }
+        }
+    });
+    if st.locating {
+        ui.horizontal(|ui| {
+            ui.add_space(GUTTER);
+            let w = (ui.available_width() - 120.0).max(80.0);
+            let resp = ui.add_sized(
+                [w, 24.0],
+                egui::TextEdit::singleline(&mut st.locate_text).hint_text("Folder path"),
+            );
+            let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let use_it = ui
+                .add_enabled(
+                    !st.locate_text.trim().is_empty(),
+                    egui::Button::new(RichText::new("Use folder").size(12.0).color(t.cyan))
+                        .frame(false),
+                )
+                .clicked();
+            if (submit || use_it) && !st.locate_text.trim().is_empty() {
+                out.push(EntryAction::Locate {
+                    id: r.id.clone(),
+                    path: st.locate_text.trim().to_string(),
+                });
+                st.expanded = None;
+                st.locating = false;
+                st.locate_text.clear();
+            }
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app_state::ProjectRef;
-    use eframe::egui::{Pos2, Rect};
+    use recents::Locator;
 
-    fn render(w: f32, h: f32, m: &EntryModel<'_>) -> (Vec<String>, Vec<Rect>) {
-        let ctx = egui::Context::default();
-        let t = Tokens::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
-        let out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    show(ui, &t, m);
-                });
-            },
-        );
-        let mut texts = Vec::new();
-        let mut rects = Vec::new();
-        for clipped in &out.shapes {
-            if let egui::epaint::Shape::Text(ts) = &clipped.shape {
-                texts.push(ts.galley.text().to_string());
-                rects.push(ts.visual_bounding_rect());
-            }
+    const NOW: u64 = 1_795_852_800;
+
+    fn ready() -> Readiness {
+        crate::readiness::classify(
+            &crate::readiness::tests::snap("on", true),
+            &crate::ir_graph::IrFeedState::default(),
+        )
+    }
+
+    fn sample_recents(n: usize) -> Recents {
+        let mut r = Recents::default();
+        for i in 0..n {
+            r.upsert(RecentProject {
+                id: String::new(),
+                name: format!("project-{i}"),
+                locator: if i % 2 == 0 {
+                    Locator::Git {
+                        url: format!("https://example.org/acme/repo-{i}.git"),
+                        branch: Some("main".into()),
+                    }
+                } else {
+                    Locator::Sandbox {
+                        workspace_path: format!("/workspace/projects/p-{i}"),
+                    }
+                },
+                surface_url: "http://127.0.0.1:7410".into(),
+                host_project_id: Some(format!("p-{i}")),
+                toolchain: "none".into(),
+                last_opened_unix: NOW - 3600 * i as u64,
+                pinned: false,
+                draft: None,
+            });
         }
-        (texts, rects)
+        r
+    }
+
+    struct Frame {
+        texts: Vec<(String, Rect)>,
+        shapes: Vec<Rect>,
+    }
+
+    fn render_with(w: f32, h: f32, zoom: f32, m: &EntryModel<'_>, st: &mut EntryUiState) -> Frame {
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(zoom);
+        let t = Tokens::default();
+        // Integrations report the screen in points, so a zoomed window is narrower.
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w / zoom, h / zoom));
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            show(ui, &t, m, st, None);
+                        });
+                },
+            ));
+        }
+        let out = out.unwrap();
+        let mut texts = Vec::new();
+        let mut shapes = Vec::new();
+        for clipped in &out.shapes {
+            let r = clipped.shape.visual_bounding_rect();
+            if !r.is_finite() || !clipped.clip_rect.intersects(r) {
+                continue;
+            }
+            if let egui::epaint::Shape::Text(ts) = &clipped.shape {
+                texts.push((ts.galley.text().to_string(), r));
+            }
+            shapes.push(r);
+        }
+        Frame { texts, shapes }
+    }
+
+    fn render(w: f32, h: f32, m: &EntryModel<'_>) -> Frame {
+        render_with(w, h, 1.0, m, &mut EntryUiState::default())
+    }
+
+    fn model<'a>(r: &'a Readiness, recents: &'a Recents) -> EntryModel<'a> {
+        EntryModel {
+            readiness: r,
+            banner: None,
+            opening: false,
+            requested_open: None,
+            recents,
+            now_unix: NOW,
+            home: Some("C:\\Users\\sam"),
+            footer: "Petard 0.1.0 - surface http://127.0.0.1:7410",
+        }
+    }
+
+    fn is_icon(s: &str) -> bool {
+        !s.is_empty() && s.chars().all(|c| ('\u{e000}'..='\u{f8ff}').contains(&c))
     }
 
     #[test]
-    fn entry_stub_fits_without_overflow_at_target_sizes() {
-        let p = ProjectRef {
+    fn e2_no_shape_exceeds_viewport_at_target_sizes_and_no_horizontal_scroll() {
+        let r = ready();
+        let recents = sample_recents(14);
+        let banner = Banner::HostHasProject(ProjectRef {
             id: "proj-2".into(),
             name: "a-very-long-project-name-that-keeps-going-and-going-for-a-while".into(),
-        };
-        let banner = Banner::HostHasProject(p);
-        let m = EntryModel {
-            readiness: Readiness::Ready,
-            banner: Some(&banner),
-            opening: false,
-            requested_open: Some("C:/src/some/really/deep/folder/that/is/long/enough/to/truncate"),
-        };
+        });
+        let mut m = model(&r, &recents);
+        m.banner = Some(&banner);
+        m.requested_open = Some("C:/src/some/really/deep/folder/that/is/long/enough/to/truncate");
         for (w, h) in [
             (1280.0, 800.0),
             (900.0, 700.0),
             (760.0, 700.0),
             (760.0, 600.0),
         ] {
-            let (texts, rects) = render(w, h, &m);
-            assert!(texts.iter().any(|s| s == "Open it"), "{w}x{h}: {texts:?}");
-            for r in rects {
-                assert!(r.max.x <= w + 0.5, "{w}x{h}: text past right edge {r:?}");
+            let f = render(w, h, &m);
+            assert!(f.texts.iter().any(|(s, _)| s == "Open it"), "{w}x{h}");
+            for r in &f.shapes {
+                assert!(
+                    r.min.x >= -0.5 && r.max.x <= w + 0.5,
+                    "{w}x{h}: shape past edge {r:?}"
+                );
             }
         }
     }
 
     #[test]
-    fn entry_stub_copy_is_ascii_and_names_petard() {
-        let m = EntryModel {
-            readiness: Readiness::Offline,
-            banner: None,
-            opening: false,
-            requested_open: None,
-        };
-        let (texts, _) = render(1280.0, 800.0, &m);
-        assert!(texts.iter().any(|s| s == "Petard"));
-        assert!(texts
+    fn e3_zoom_150_at_760x700_has_no_clipping() {
+        let r = ready();
+        let recents = sample_recents(8);
+        let m = model(&r, &recents);
+        let f = render_with(760.0, 700.0, 1.5, &m, &mut EntryUiState::default());
+        let logical_w = 760.0 / 1.5;
+        assert!(f.texts.iter().any(|(s, _)| s == "Petard"));
+        assert!(
+            f.texts.iter().any(|(s, _)| s == "Ready"),
+            "compact pill text"
+        );
+        for r in &f.shapes {
+            assert!(
+                r.min.x >= -0.5 && r.max.x <= logical_w + 0.5,
+                "clipped at {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn e4_compact_actions_render_as_2x2_grid_titles_only() {
+        let r = ready();
+        let recents = Recents::default();
+        let m = model(&r, &recents);
+        let f = render(760.0, 700.0, &m);
+        let pos: Vec<Rect> = ACTIONS
             .iter()
-            .any(|s| s == "Sandbox offline - start the stack"));
-        assert!(!texts.iter().any(|s| s == "Open it"));
-        for s in &texts {
-            assert!(s.is_ascii(), "{s}");
+            .map(|a| {
+                f.texts
+                    .iter()
+                    .find(|(s, _)| s == a.title)
+                    .unwrap_or_else(|| panic!("{} missing: {:?}", a.title, f.texts))
+                    .1
+            })
+            .collect();
+        assert!((pos[0].center().y - pos[1].center().y).abs() < 1.0);
+        assert!((pos[2].center().y - pos[3].center().y).abs() < 1.0);
+        assert!(pos[2].center().y > pos[0].center().y + 30.0);
+        assert!((pos[0].min.x - pos[2].min.x).abs() < 1.0);
+        assert!(pos[1].min.x > pos[0].max.x);
+        for a in &ACTIONS {
+            assert!(
+                !f.texts.iter().any(|(s, _)| s == a.description),
+                "{}",
+                a.description
+            );
+        }
+        let wide = render(1280.0, 800.0, &m);
+        for a in &ACTIONS {
+            assert!(
+                wide.texts.iter().any(|(s, _)| s == a.description),
+                "{}",
+                a.description
+            );
+        }
+    }
+
+    #[test]
+    fn e12_empty_state_copy_and_buttons() {
+        let r = ready();
+        let recents = Recents::default();
+        let f = render(1280.0, 800.0, &model(&r, &recents));
+        for want in [
+            "RECENT PROJECTS",
+            EMPTY_TITLE,
+            EMPTY_BODY,
+            "Open Project...",
+            "New Project",
+        ] {
+            assert!(
+                f.texts.iter().any(|(s, _)| s == want),
+                "{want}: {:?}",
+                f.texts
+            );
+        }
+        assert!(
+            !f.texts.iter().any(|(s, _)| s == "Search"),
+            "no search with an empty list"
+        );
+    }
+
+    #[test]
+    fn e13_long_name_and_path_truncate_with_middle_ellipsis_inside_row() {
+        let r = ready();
+        let mut recents = Recents::default();
+        recents.upsert(RecentProject {
+            id: String::new(),
+            name: "an-extremely-long-project-name-that-would-never-fit-in-a-compact-row-at-all"
+                .repeat(2),
+            locator: Locator::Local {
+                path: format!(
+                    "C:\\Users\\sam\\src{}\\final-folder",
+                    "\\clients\\acme\\deeply\\nested\\folders".repeat(4)
+                ),
+            },
+            surface_url: String::new(),
+            host_project_id: None,
+            toolchain: String::new(),
+            last_opened_unix: NOW - 120,
+            pinned: true,
+            draft: None,
+        });
+        let m = model(&r, &recents);
+        let f = render(760.0, 700.0, &m);
+        let sub = f
+            .texts
+            .iter()
+            .find(|(s, _)| s.starts_with("~\\src") && s.contains("..."))
+            .unwrap_or_else(|| panic!("{:?}", f.texts));
+        assert!(
+            sub.0.ends_with("final-folder"),
+            "middle ellipsis keeps the tail: {}",
+            sub.0
+        );
+        let name = f
+            .texts
+            .iter()
+            .find(|(s, _)| s.starts_with("an-extremely") && s.ends_with("..."))
+            .unwrap_or_else(|| panic!("{:?}", f.texts));
+        let row_right = 760.0 - layout::EntryTier::Compact.side_pad();
+        assert!(sub.1.max.x <= row_right + 0.5 && name.1.max.x <= row_right + 0.5);
+        assert!(f.texts.iter().any(|(s, _)| s == "LOCAL"));
+        assert!(f.texts.iter().any(|(s, _)| s == "2 min ago"));
+        assert!(f.texts.iter().any(|(s, _)| s == "PINNED"));
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let font = FontId::proportional(12.0);
+        assert_eq!(
+            fit_text(&ctx, "short", &font, 500.0, Elide::Middle),
+            "short"
+        );
+        let mid = fit_text(
+            &ctx,
+            "abcdefghijklmnopqrstuvwxyz0123456789",
+            &font,
+            60.0,
+            Elide::Middle,
+        );
+        assert!(
+            mid.starts_with('a') && mid.contains("...") && mid.ends_with('9'),
+            "{mid}"
+        );
+    }
+
+    #[test]
+    fn e14_all_strings_ascii_and_named_petard() {
+        let r = ready();
+        let recents = sample_recents(9);
+        let mut m = model(&r, &recents);
+        let f = render(1280.0, 800.0, &m);
+        assert!(f.texts.iter().any(|(s, _)| s == "Petard"));
+        assert!(
+            f.texts.iter().any(|(s, _)| s == "Search"),
+            "search shows past 6 entries"
+        );
+        let offline = Readiness {
+            state: ReadinessState::Offline,
+            full: "Sandbox offline - start the stack".into(),
+            compact: "Offline",
+            tooltip: String::new(),
+        };
+        m.readiness = &offline;
+        let f2 = render(1280.0, 800.0, &m);
+        assert!(f2
+            .texts
+            .iter()
+            .any(|(s, _)| s == "Sandbox offline - start the stack"));
+        for (s, _) in f.texts.iter().chain(&f2.texts) {
+            if is_icon(s) {
+                continue;
+            }
+            assert!(s.is_ascii(), "{s:?}");
             assert!(!s.contains("Petard I"), "{s}");
         }
+        for s in [TAGLINE, EMPTY_TITLE, EMPTY_BODY, SOON_TIP]
+            .into_iter()
+            .chain(ACTIONS.iter().flat_map(|a| [a.title, a.description]))
+        {
+            assert!(s.is_ascii(), "{s}");
+        }
+    }
+
+    #[test]
+    fn e11_missing_row_shows_suffix_and_inline_locate_remove() {
+        let r = ready();
+        let mut recents = Recents::default();
+        let id = recents.upsert(RecentProject {
+            id: String::new(),
+            name: "gone".into(),
+            locator: Locator::Local {
+                path: "C:\\nowhere\\gone".into(),
+            },
+            surface_url: String::new(),
+            host_project_id: None,
+            toolchain: String::new(),
+            last_opened_unix: NOW - 7200,
+            pinned: false,
+            draft: None,
+        });
+        recents.mark_missing(&id);
+        let m = model(&r, &recents);
+        let mut st = EntryUiState {
+            expanded: Some(id.clone()),
+            ..Default::default()
+        };
+        let f = render_with(1280.0, 800.0, 1.0, &m, &mut st);
+        for want in [
+            " - missing",
+            "Folder not found.",
+            "Locate...",
+            "Remove from list",
+            "Cancel",
+        ] {
+            assert!(
+                f.texts.iter().any(|(s, _)| s == want),
+                "{want}: {:?}",
+                f.texts
+            );
+        }
+    }
+
+    #[test]
+    fn search_with_no_match_says_so() {
+        let r = ready();
+        let recents = sample_recents(8);
+        let m = model(&r, &recents);
+        let mut st = EntryUiState {
+            query: "zzz".into(),
+            ..Default::default()
+        };
+        let f = render_with(1280.0, 800.0, 1.0, &m, &mut st);
+        assert!(f
+            .texts
+            .iter()
+            .any(|(s, _)| s == "No recent projects match \"zzz\"."));
     }
 }

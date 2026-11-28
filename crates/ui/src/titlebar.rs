@@ -200,33 +200,15 @@ impl TitlebarModel {
                 )
             };
 
-        // Sandbox & host guard.
-        let backend_raw = ir_feed
-            .graph
-            .as_ref()
-            .map(|g| g.sandbox_backend.trim())
-            .filter(|s| !s.is_empty())
-            .or(snap.health_sandbox_backend.as_deref());
-        let backend_label = backend_raw.unwrap_or("sandbox");
-
-        let health_guard = snap
-            .health_host_guard
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let run_guard = host
-            .and_then(|h| h.run.as_ref())
-            .and_then(|r| r.guard.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let guard_mismatch = match (health_guard, run_guard) {
-            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
-            _ => false,
-        };
-        let effective_guard = health_guard.or(run_guard);
-        let guard_is_on = effective_guard
-            .map(|g| g.eq_ignore_ascii_case("on") || g.eq_ignore_ascii_case("enabled"))
-            .unwrap_or(false);
+        // Sandbox & host guard (same facts as the Entry readiness pill).
+        let guard = crate::readiness::guard_info(snap, ir_feed);
+        let backend_raw = guard.backend.as_deref();
+        let backend_label = guard.backend_label();
+        let health_guard = guard.health_guard.as_deref();
+        let run_guard = guard.run_guard.as_deref();
+        let guard_mismatch = guard.guard_mismatch;
+        let effective_guard = guard.effective_guard.as_deref();
+        let guard_is_on = guard.guard_on;
 
         let (sandbox_state, sandbox_icon, sandbox_label_full, sandbox_label_compact) = if !reachable
         {
@@ -1285,6 +1267,7 @@ mod tests {
                     toolchain: "c-gnu".into(),
                     workspace_path: "/workspace/projects/proj-1".into(),
                     mount_status: "ready".into(),
+                    ..Default::default()
                 }),
                 run: Some(HostRunInfo {
                     guard: guard.map(str::to_string),
@@ -1430,6 +1413,45 @@ mod tests {
         );
         assert!(m_mis.guard_mismatch);
         assert!(m_mis.sandbox_tooltip.contains("Warning:"));
+    }
+
+    #[test]
+    fn titlebar_and_entry_share_readiness() {
+        use crate::readiness::{classify, ReadinessState};
+        let bus = BusState::default();
+        let ir = ir_with_backend("docker");
+        let offline = StatusSnapshot {
+            error: Some("connection refused".into()),
+            host: None,
+            ..sample_status(Some("on"), Some("on"), "demo")
+        };
+        let cases = [
+            (offline, SandboxState::Unreachable, ReadinessState::Offline),
+            (
+                sample_status(Some("off"), Some("off"), "demo"),
+                SandboxState::GuardOff,
+                ReadinessState::Degraded,
+            ),
+            (
+                sample_status(Some("off"), Some("on"), "demo"),
+                SandboxState::GuardOn,
+                ReadinessState::Degraded,
+            ),
+            (
+                sample_status(Some("on"), Some("on"), "demo"),
+                SandboxState::GuardOn,
+                ReadinessState::Ready,
+            ),
+        ];
+        for (snap, chip, pill) in cases {
+            let m = TitlebarModel::from_state(&snap, &ir, &bus, ReviewMode::Docked, false, false);
+            let r = classify(&snap, &ir);
+            assert_eq!((m.sandbox_state, r.state), (chip, pill));
+            if pill != ReadinessState::Offline {
+                assert!(r.full.contains("docker") || pill == ReadinessState::Degraded);
+                assert_eq!(m.guard_mismatch, r.full.ends_with("guard mismatch"));
+            }
+        }
     }
 
     fn run_titlebar_frame(
