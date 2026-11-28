@@ -1831,6 +1831,7 @@ impl PetardApp {
         let bar_ctx = BottomBarContext {
             latest_snapshot: extract_latest_snapshot(&self.review_feed),
             live_target_labels: extract_live_target_labels(ir_feed),
+            project: Some(build_bottom_bar_project_info(&ws.project, snap)),
         };
         let (bar_effect, _bar_report) = transport::show_bottom_bar(
             ctx,
@@ -2385,8 +2386,11 @@ impl eframe::App for PetardApp {
         }
         let app_blocked =
             self.settings_modal.open || self.state.modal_overlay() || self.flow.is_some();
-        let facts_active =
-            !app_blocked && self.workspace.as_ref().is_some_and(|w| w.nav == NavId::Facts);
+        let facts_active = !app_blocked
+            && self
+                .workspace
+                .as_ref()
+                .is_some_and(|w| w.nav == NavId::Facts);
         let shortcut_action = match shortcuts::handle_app_shortcuts(ctx, app_blocked) {
             shortcuts::AppShortcut::NewProject if facts_active => {
                 if let Some(ws) = &mut self.workspace {
@@ -3064,6 +3068,38 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState, console_flash: &mut Opt
                 });
         },
     );
+}
+
+fn build_bottom_bar_project_info(
+    project: &app_state::ProjectRef,
+    snap: &StatusSnapshot,
+) -> transport::BottomBarProjectInfo {
+    let host_match = snap
+        .host
+        .as_ref()
+        .and_then(|h| h.project.as_ref())
+        .filter(|hp| hp.id == project.id);
+    let name = if !project.name.is_empty() {
+        project.name.clone()
+    } else if let Some(hp) = host_match.filter(|hp| !hp.name.is_empty()) {
+        hp.name.clone()
+    } else {
+        project.id.clone()
+    };
+    let workspace_path = host_match
+        .map(|hp| hp.workspace_path.trim())
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    let origin = host_match
+        .map(|hp| hp.kind.trim())
+        .filter(|k| !k.is_empty())
+        .map(str::to_string);
+    transport::BottomBarProjectInfo {
+        name,
+        id: project.id.clone(),
+        workspace_path,
+        origin,
+    }
 }
 
 fn extract_latest_snapshot(

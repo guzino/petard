@@ -54,6 +54,41 @@ pub fn status_dot(ui: &mut Ui, color: Color32) {
     }
 }
 
+/// Paints a crisp 13x10 pt hollow geometric folder outline centered at `center` (1.25 pt stroke,
+/// small top-left folder tab matching Petard's minimal hollow icon family).
+pub fn paint_folder_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let left = center.x - 6.5;
+    let right = center.x + 6.5;
+    let top = center.y - 5.0;
+    let bottom = center.y + 5.0;
+    let tab_right = left + 4.8;
+    let shoulder_y = top + 2.2;
+    let pts = vec![
+        Pos2::new(left + 1.0, top),
+        Pos2::new(tab_right - 0.6, top),
+        Pos2::new(tab_right + 1.2, shoulder_y),
+        Pos2::new(right - 1.0, shoulder_y),
+        Pos2::new(right, shoulder_y + 1.0),
+        Pos2::new(right, bottom - 1.0),
+        Pos2::new(right - 1.0, bottom),
+        Pos2::new(left + 1.0, bottom),
+        Pos2::new(left, bottom - 1.0),
+        Pos2::new(left, top + 1.0),
+    ];
+    painter.add(Shape::closed_line(pts, Stroke::new(1.25_f32, color)));
+}
+
+/// Paints a crisp hollow geometric checkmark centered at `center` (1.5 pt stroke) for brief
+/// in-place copy confirmation.
+pub fn paint_check_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let pts = vec![
+        center + Vec2::new(-4.5, 0.2),
+        center + Vec2::new(-1.3, 3.4),
+        center + Vec2::new(4.8, -3.4),
+    ];
+    painter.add(Shape::line(pts, Stroke::new(1.5_f32, color)));
+}
+
 /// Direction for crisp geometric vector chevrons (`paint_chevron`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChevronDir {
