@@ -152,7 +152,8 @@ pub fn show<R>(
     let id = Id::new(("flow_sheet", id_salt));
     let screen = ctx.screen_rect();
     egui::Area::new(id.with("scrim"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
+        .movable(false)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
@@ -165,6 +166,7 @@ pub fn show<R>(
     let mut dismiss = false;
     let inner = egui::Area::new(id)
         .order(egui::Order::Foreground)
+        .movable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             egui::Frame::NONE
@@ -484,5 +486,172 @@ mod tests {
             "long sheet {long} stays inside the window and scrolls"
         );
         assert!(long > short);
+    }
+
+    #[test]
+    fn open_project_sheet_stays_above_scrim_and_interactive_after_scrim_click() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 720.0));
+        let mut bg_clicked = false;
+        let mut sheet_btn_rect = Rect::NOTHING;
+        let mut sheet_btn_clicked = false;
+
+        let run_frame = |events: Vec<egui::Event>,
+                         bg_clicked: &mut bool,
+                         sheet_btn_rect: &mut Rect,
+                         sheet_btn_clicked: &mut bool| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = ui.add_sized(Vec2::new(120.0, 32.0), egui::Button::new("BG"));
+                        if resp.clicked() {
+                            *bg_clicked = true;
+                        }
+                    });
+                    show(ctx, &t, "Open Project", "Open Project", false, |ui| {
+                        let resp = ui.button("Open Folder");
+                        *sheet_btn_rect = resp.rect;
+                        if resp.clicked() {
+                            *sheet_btn_clicked = true;
+                        }
+                    });
+                },
+            )
+        };
+
+        // Warm up layout so both scrim and sheet rects are placed.
+        let _ = run_frame(
+            vec![],
+            &mut bg_clicked,
+            &mut sheet_btn_rect,
+            &mut sheet_btn_clicked,
+        );
+        let _ = run_frame(
+            vec![],
+            &mut bg_clicked,
+            &mut sheet_btn_rect,
+            &mut sheet_btn_clicked,
+        );
+
+        // Click on the scrim outside the sheet (top-left, also over the background BG button).
+        let scrim_pos = Pos2::new(20.0, 20.0);
+        let _ = run_frame(
+            vec![
+                egui::Event::PointerMoved(scrim_pos),
+                egui::Event::PointerButton {
+                    pos: scrim_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut bg_clicked,
+            &mut sheet_btn_rect,
+            &mut sheet_btn_clicked,
+        );
+        let out_after_scrim_click = run_frame(
+            vec![
+                egui::Event::PointerMoved(scrim_pos),
+                egui::Event::PointerButton {
+                    pos: scrim_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut bg_clicked,
+            &mut sheet_btn_rect,
+            &mut sheet_btn_clicked,
+        );
+        assert!(
+            !bg_clicked,
+            "scrim must block clicks to background widgets behind the sheet"
+        );
+
+        // Verify paint order: scrim rect must paint BEFORE the sheet card (bg_panel).
+        let mut flat_rects = Vec::new();
+        fn collect_rects(shape: &egui::Shape, out: &mut Vec<(Rect, Color32)>) {
+            match shape {
+                egui::Shape::Rect(rs) => out.push((rs.rect, rs.fill)),
+                egui::Shape::Vec(vs) => {
+                    for s in vs {
+                        collect_rects(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out_after_scrim_click.shapes {
+            collect_rects(&clipped.shape, &mut flat_rects);
+        }
+        let mut last_scrim_idx = None;
+        let mut first_sheet_idx = None;
+        for (idx, (rect, fill)) in flat_rects.iter().enumerate() {
+            if fill.r() == 0
+                && fill.g() == 0
+                && fill.b() == 0
+                && fill.a() > 0
+                && rect.width() >= screen.width() - 1.0
+            {
+                last_scrim_idx = Some(idx);
+            }
+            if rect.width() >= 200.0
+                && rect.width() < screen.width() - 1.0
+                && rect.contains(sheet_btn_rect.center())
+                && fill.a() > 0
+                && first_sheet_idx.is_none()
+            {
+                first_sheet_idx = Some(idx);
+            }
+        }
+        let scrim_idx =
+            last_scrim_idx.unwrap_or_else(|| panic!("scrim rect painted; rects={flat_rects:?}"));
+        let sheet_idx = first_sheet_idx
+            .unwrap_or_else(|| panic!("sheet card rect painted; rects={flat_rects:?}"));
+        assert!(
+            scrim_idx < sheet_idx,
+            "scrim (shape {scrim_idx}) must paint behind sheet card (shape {sheet_idx})"
+        );
+
+        // Click the button inside the Open Project sheet: it must remain interactive.
+        let btn_center = sheet_btn_rect.center();
+        let _ = run_frame(
+            vec![
+                egui::Event::PointerMoved(btn_center),
+                egui::Event::PointerButton {
+                    pos: btn_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut bg_clicked,
+            &mut sheet_btn_rect,
+            &mut sheet_btn_clicked,
+        );
+        let _ = run_frame(
+            vec![
+                egui::Event::PointerMoved(btn_center),
+                egui::Event::PointerButton {
+                    pos: btn_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut bg_clicked,
+            &mut sheet_btn_rect,
+            &mut sheet_btn_clicked,
+        );
+        assert!(
+            sheet_btn_clicked,
+            "button inside Open Project sheet must stay clickable after scrim interaction"
+        );
     }
 }
