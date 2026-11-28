@@ -11,13 +11,14 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, RichText, Sense, Stroke, Ui,
     Vec2,
 };
+use serde_json::Value;
 use std::collections::HashSet;
 use std::time::Duration;
 
 const DETAIL_BG: Color32 = Color32::from_rgb(0x0E, 0x11, 0x17);
 const ROW_BG: Color32 = Color32::from_rgb(0x12, 0x15, 0x1C);
-/// Room kept on a tool row for the right-aligned status and duration.
-const STEP_META_W: f32 = 104.0;
+/// Width a link chip adds around its label (inner margin, stroke, item spacing).
+const CHIP_CHROME_W: f32 = 16.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimelineLink {
@@ -71,12 +72,60 @@ pub fn step_inline_text(step: &ChatToolStep) -> Option<String> {
         .summary
         .as_deref()
         .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
         .or_else(|| {
             step.args_preview
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
+                .map(format_preview)
         })?;
     Some(src.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Readable form of a host args / output preview. JSON is re-serialized compactly with
+/// integer `addr` / `address` values shown as `0x...`, and a raw MCP result envelope
+/// (`{"content":[{"text":...}]}`) is unwrapped to its text. Anything else (including a
+/// preview the host cut mid-JSON) is returned unchanged.
+pub fn format_preview(raw: &str) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(raw.trim()) else {
+        return raw.to_string();
+    };
+    if let Some(text) = mcp_envelope_text(&v) {
+        return match serde_json::from_str::<Value>(text.trim()) {
+            Ok(mut inner) if inner.is_object() || inner.is_array() => {
+                hexify_addrs(&mut inner);
+                inner.to_string()
+            }
+            _ => text,
+        };
+    }
+    hexify_addrs(&mut v);
+    v.to_string()
+}
+
+fn mcp_envelope_text(v: &Value) -> Option<String> {
+    let parts: Vec<&str> = v
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter_map(|c| c.get("text").and_then(Value::as_str))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn hexify_addrs(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                match (k.as_str(), val.as_u64()) {
+                    ("addr" | "address", Some(n)) => *val = Value::String(format!("0x{n:x}")),
+                    _ => hexify_addrs(val),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(hexify_addrs),
+        _ => {}
+    }
 }
 
 /// Status shown for a step. A step the host left `running` / `gated` on a message that has
@@ -91,8 +140,8 @@ pub fn step_display_status<'a>(msg: &ChatMessage, step: &'a ChatToolStep) -> &'a
     }
 }
 
-/// Extracts the first `0x...` address (4..=16 hex digits) from a tool step's summary, args
-/// preview, or output preview.
+/// Extracts the first address from a tool step's summary, args preview, or output preview:
+/// `0x...` text (4..=16 hex digits) or a decimal JSON `"addr"` / `"address"` value.
 pub fn extract_step_addr(step: &ChatToolStep) -> Option<(String, u64)> {
     for src in [
         step.summary.as_deref(),
@@ -102,8 +151,32 @@ pub fn extract_step_addr(step: &ChatToolStep) -> Option<(String, u64)> {
     .into_iter()
     .flatten()
     {
-        if let Some(found) = find_first_hex_addr(src) {
+        if let Some(found) = find_first_hex_addr(src).or_else(|| find_json_decimal_addr(src)) {
             return Some(found);
+        }
+    }
+    None
+}
+
+/// First `"addr": <u64>` or `"address": <u64>` in `s` (the host sends JSON integers).
+fn find_json_decimal_addr(s: &str) -> Option<(String, u64)> {
+    for key in ["\"addr\"", "\"address\""] {
+        let mut rest = s;
+        while let Some(pos) = rest.find(key) {
+            let after = rest[pos + key.len()..].trim_start();
+            if let Some(value) = after.strip_prefix(':') {
+                let digits: String = value
+                    .trim_start()
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                if let Ok(n) = digits.parse::<u64>() {
+                    if n > 0 {
+                        return Some((format!("0x{n:x}"), n));
+                    }
+                }
+            }
+            rest = &rest[pos + key.len()..];
         }
     }
     None
@@ -316,6 +389,18 @@ fn render_tool_step(
         step.name.as_str()
     };
 
+    let duration = step.duration_ms.map(|ms| format!("{ms} ms"));
+    let meta_w = {
+        let mut w = 8.0;
+        if let Some(d) = duration.as_deref() {
+            w += mono_w(ui, d, 10.5) + 6.0;
+        }
+        if status != "ok" {
+            w += mono_w(ui, status, 10.5) + 6.0;
+        }
+        w
+    };
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
@@ -347,13 +432,22 @@ fn render_tool_step(
             );
         }
 
-        if let Some((raw, addr)) = extract_step_addr(step) {
+        // Chips only go in while they leave room for the right-aligned status / duration, so
+        // the row never runs past the column edge.
+        let chip_fits = |ui: &Ui, label: &str| {
+            ui.available_width() - (mono_w(ui, label, 10.5) + CHIP_CHROME_W) >= meta_w
+        };
+        if let Some((raw, addr)) = extract_step_addr(step).filter(|(raw, _)| chip_fits(ui, raw)) {
             if link_chip(ui, &raw, t.cyan, "Inspect address in Memory") {
                 links.push(TimelineLink::MemoryAddr { raw, addr });
             }
         }
 
-        if let Some(op_id) = step.op_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(op_id) = step
+            .op_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty() && chip_fits(ui, s))
+        {
             if link_chip(ui, op_id, t.purple, "Reveal op in Console") {
                 links.push(TimelineLink::ConsoleOp {
                     op_id: op_id.to_string(),
@@ -363,7 +457,7 @@ fn render_tool_step(
         }
 
         if let Some(inline) = step_inline_text(step) {
-            let w = ui.available_width() - STEP_META_W;
+            let w = ui.available_width() - meta_w;
             if w > 24.0 {
                 let h = ui.spacing().interact_size.y;
                 ui.allocate_ui_with_layout(
@@ -384,9 +478,9 @@ fn render_tool_step(
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(ms) = step.duration_ms {
+            if let Some(d) = duration {
                 ui.label(
-                    RichText::new(format!("{ms} ms"))
+                    RichText::new(d)
                         .font(FontId::monospace(10.5))
                         .color(t.muted),
                 );
@@ -419,7 +513,7 @@ fn render_tool_step(
                         ui.label(RichText::new("args").color(t.muted).size(10.0));
                         ui.add(
                             Label::new(
-                                RichText::new(args)
+                                RichText::new(format_preview(args))
                                     .font(FontId::monospace(11.0))
                                     .color(t.ink),
                             )
@@ -434,7 +528,7 @@ fn render_tool_step(
                         ui.label(RichText::new("output").color(t.muted).size(10.0));
                         ui.add(
                             Label::new(
-                                RichText::new(out)
+                                RichText::new(format_preview(out))
                                     .font(FontId::monospace(11.0))
                                     .color(t.muted),
                             )
@@ -444,6 +538,14 @@ fn render_tool_step(
                 });
             });
     }
+}
+
+fn mono_w(ui: &Ui, text: &str, size: f32) -> f32 {
+    ui.fonts(|f| {
+        f.layout_no_wrap(text.to_string(), FontId::monospace(size), Color32::WHITE)
+            .size()
+            .x
+    })
 }
 
 fn link_chip(ui: &mut Ui, label: &str, accent: Color32, tip: &str) -> bool {
@@ -529,6 +631,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn extracts_decimal_json_addr_as_hex_chip() {
+        let mut step = ChatToolStep {
+            name: "write_memory".into(),
+            args_preview: Some(r#"{"addr":4210880,"data":"2a00000000000000","pid":36}"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_step_addr(&step),
+            Some(("0x4040c0".to_string(), 0x4040c0))
+        );
+        step.args_preview = Some(r#"{"pid": 36, "address": 4198400}"#.into());
+        assert_eq!(
+            extract_step_addr(&step),
+            Some(("0x401000".to_string(), 0x401000))
+        );
+        step.args_preview = Some(r#"{"pid":36}"#.into());
+        step.output_preview = Some(r#"{"addr":4210880}"#.into());
+        assert_eq!(
+            extract_step_addr(&step),
+            Some(("0x4040c0".to_string(), 0x4040c0))
+        );
+        step.output_preview = Some(r#"{"len":4210880,"addr":0}"#.into());
+        assert_eq!(extract_step_addr(&step), None);
+    }
+
+    #[test]
+    fn previews_hexify_addrs_and_unwrap_mcp_envelopes() {
+        assert_eq!(
+            format_preview(r#"{"addr":4210880,"data":"2a","pid":36}"#),
+            r#"{"addr":"0x4040c0","data":"2a","pid":36}"#
+        );
+        assert_eq!(
+            format_preview(
+                r#"{"content":[{"type":"text","text":"{\"address\":4198400,\"bytes\":\"9090\"}"}],"isError":false}"#
+            ),
+            r#"{"address":"0x401000","bytes":"9090"}"#
+        );
+        assert_eq!(
+            format_preview(r#"{"content":[{"type":"text","text":"wrote 8 bytes"}]}"#),
+            "wrote 8 bytes"
+        );
+        assert_eq!(
+            format_preview(r#"{"addr":4210880,"data":"2a00"#),
+            r#"{"addr":4210880,"data":"2a00"#
+        );
+    }
+
     fn host_step(status: &str) -> ChatToolStep {
         serde_json::from_value(serde_json::json!({
             "id": "call_1", "op_id": "op-0009", "round": 1, "name": "read_memory",
@@ -548,7 +698,7 @@ mod tests {
         msg.tool_steps = vec![host_step("ok")];
         assert_eq!(
             step_inline_text(&msg.tool_steps[0]).as_deref(),
-            Some("{\"addr\": \"0x4040c0\", \"len\": 8}")
+            Some("{\"addr\":\"0x4040c0\",\"len\":8}")
         );
         let mut exp_t = HashSet::new();
         let mut exp_g = HashSet::from(["tools:m1".to_string()]);

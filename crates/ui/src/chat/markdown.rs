@@ -1245,6 +1245,31 @@ fn render_table(
         });
 }
 
+/// Extra width a chip frame adds around its label (inner margin, stroke, item spacing).
+const CHIP_CHROME_W: f32 = 16.0;
+
+/// Moves a non-wrapping chip of label width `label_w` to a new wrapped row when it would run
+/// past the column edge. Returns `false` when it is wider than a whole row, so the caller
+/// lets it wrap instead.
+fn make_room_for_chip(ui: &mut Ui, label_w: f32) -> bool {
+    let w = label_w + CHIP_CHROME_W;
+    if w > ui.max_rect().width() {
+        return false;
+    }
+    if w > ui.available_size_before_wrap().x {
+        ui.end_row();
+    }
+    true
+}
+
+fn chip_label_w(ui: &Ui, text: &str, size: f32) -> f32 {
+    ui.fonts(|f| {
+        f.layout_no_wrap(text.to_string(), FontId::monospace(size), Color32::WHITE)
+            .size()
+            .x
+    })
+}
+
 fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput) {
     let tokens = parse_inlines(text);
     // Fast path: plain text with no rich spans wraps cleanly as one Label.
@@ -1270,6 +1295,7 @@ fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput)
                     ui.label(RichText::new(s).size(13.5).italics().color(t.ink));
                 }
                 Inline::Code(s) => {
+                    let fits = make_room_for_chip(ui, chip_label_w(ui, &s, 12.0));
                     Frame::NONE
                         .fill(INLINE_CODE_BG)
                         .corner_radius(CornerRadius::same(4))
@@ -1279,7 +1305,11 @@ fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput)
                                 Label::new(
                                     RichText::new(s).font(FontId::monospace(12.0)).color(t.cyan),
                                 )
-                                .extend(),
+                                .wrap_mode(if fits {
+                                    egui::TextWrapMode::Extend
+                                } else {
+                                    egui::TextWrapMode::Wrap
+                                }),
                             );
                         });
                 }
@@ -1305,6 +1335,7 @@ fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput)
                             (raw.as_str(), t.amber, "Open Review revision")
                         }
                     };
+                    make_room_for_chip(ui, chip_label_w(ui, label, 12.0));
                     let resp = Frame::NONE
                         .fill(accent.gamma_multiply(0.14))
                         .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.35)))

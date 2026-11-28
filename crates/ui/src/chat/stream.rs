@@ -346,7 +346,16 @@ fn user_message(
         .fonts(|f| f.layout(msg.text.clone(), font.clone(), t.ink, max_w - 24.0))
         .size()
         .x;
-    let pill_w = (text_w + 24.0).clamp(48.0, max_w);
+    let badge = user_status_badge(msg, t);
+    let badge_w = badge.map_or(0.0, |(label, _)| {
+        ui.fonts(|f| {
+            f.layout_no_wrap(label.to_string(), FontId::monospace(10.0), t.ink)
+                .size()
+                .x
+        }) + 12.0
+    });
+    let pill_w = (text_w.max(badge_w) + 24.0).clamp(48.0, max_w);
+    let inner_w = pill_w - 24.0;
     let left_gap = (col_w - pill_w).max(0.0);
 
     ui.horizontal_top(|ui| {
@@ -361,15 +370,16 @@ fn user_message(
             })
             .inner_margin(egui::Margin::symmetric(12, 9))
             .show(ui, |ui| {
-                ui.set_max_width(pill_w - 24.0);
-                if let Some((badge, color)) = user_status_badge(msg, t) {
-                    ui.label(
-                        RichText::new(badge)
-                            .font(FontId::monospace(10.0))
-                            .color(color),
-                    );
-                }
-                ui.add(Label::new(RichText::new(&msg.text).font(font).color(t.ink)).wrap());
+                // Stacked, not side by side: the parent row is horizontal, and a pill beside
+                // the text would squeeze the text to a few characters per line.
+                ui.vertical(|ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    if let Some((label, color)) = badge {
+                        steer_pill(ui, label, color);
+                    }
+                    ui.add(Label::new(RichText::new(&msg.text).font(font).color(t.ink)).wrap());
+                });
             });
     });
 
@@ -404,6 +414,24 @@ fn user_message(
     );
 }
 
+fn steer_pill(ui: &mut Ui, label: &str, color: Color32) {
+    Frame::NONE
+        .fill(color.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.38)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.add(
+                Label::new(
+                    RichText::new(label)
+                        .font(FontId::monospace(10.0))
+                        .color(color),
+                )
+                .extend(),
+            );
+        });
+}
+
 fn user_status_badge(msg: &ChatMessage, t: &Tokens) -> Option<(&'static str, Color32)> {
     match msg.status.as_deref() {
         Some("steer") => Some(("Steer", t.cyan)),
@@ -414,13 +442,14 @@ fn user_status_badge(msg: &ChatMessage, t: &Tokens) -> Option<(&'static str, Col
 }
 
 /// Formats one host `GateResolution` into a compact 1-line audit pill label + tone.
+/// The host only records Mutation Gate resolutions, where F10 (Step) releases the gated
+/// write exactly like Approve, so `stepped` reads as `Approved`.
 pub fn format_gate_resolution(gr: &GateResolution) -> (String, GateDecisionTone) {
     let raw_decision = gr.decision.as_deref().unwrap_or("resolved");
     let lower = raw_decision.to_ascii_lowercase();
     let (verb, tone) = match lower.as_str() {
-        "approve" | "approved" => ("Approved", GateDecisionTone::Approved),
+        "approve" | "approved" | "step" | "stepped" => ("Approved", GateDecisionTone::Approved),
         "reject" | "rejected" | "deny" | "denied" => ("Rejected", GateDecisionTone::Rejected),
-        "step" | "stepped" => ("Stepped", GateDecisionTone::Other),
         "resume" | "resumed" => ("Resumed", GateDecisionTone::Approved),
         _ => (raw_decision, GateDecisionTone::Other),
     };
@@ -953,6 +982,131 @@ mod tests {
         format!("{:?}", out.shapes)
     }
 
+    fn galley_rect(out: &egui::FullOutput, text: &str) -> Option<Rect> {
+        out.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Text(ts) if ts.galley.text() == text => {
+                Some(Rect::from_min_size(ts.pos, ts.galley.size()))
+            }
+            _ => None,
+        })
+    }
+
+    fn run_stream_docked(
+        ctx: &egui::Context,
+        page_w: f32,
+        msgs: &[ChatMessage],
+        state: &mut StreamState,
+    ) -> (egui::FullOutput, f32) {
+        let t = Tokens::default();
+        let col_w = layout::column_width(page_w);
+        let side_pad = layout::side_pad(page_w);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(page_w, 6000.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        show(ui, &t, "s", msgs, StreamGeom { col_w, side_pad }, state);
+                    });
+            },
+        );
+        (out, side_pad + col_w)
+    }
+
+    #[test]
+    fn steer_pill_sits_above_text_that_wraps_across_the_bubble() {
+        for (status, pill) in [
+            ("steer", "Steer"),
+            ("steer_undelivered", "Steer (undelivered)"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut state = StreamState::default();
+            let mut m = ChatMessage::local("user", "steer that never lands");
+            m.id = 3;
+            m.status = Some(status.into());
+            let msgs = [m];
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(run_stream_docked(&ctx, 686.0, &msgs, &mut state).0);
+            }
+            let out = out.unwrap();
+            let pill_r = galley_rect(&out, pill).expect("pill painted");
+            let text_r = galley_rect(&out, "steer that never lands").expect("text painted");
+            assert!(
+                text_r.top() >= pill_r.bottom() + 2.0,
+                "{status}: text starts below the pill with a gap"
+            );
+            assert!(
+                text_r.height() < 24.0,
+                "{status}: text stays on one line, got {} px",
+                text_r.height()
+            );
+        }
+    }
+
+    #[test]
+    fn docked_686_stream_never_runs_past_the_column_edge() {
+        let mut body: String = (0..40)
+            .map(|k| {
+                format!(
+                    "{}see `g_counter` at 0x4040c0, op-0001 and Rev #9.\n\n",
+                    "ab ".repeat(k)
+                )
+            })
+            .collect();
+        body.push_str("```c\nint g_counter = 42; /* a fairly long line of C that keeps going past the column */\n```");
+        let mut asst = ChatMessage::local("assistant", &body);
+        asst.id = 2;
+        asst.status = Some("stopped".into());
+        let step = |name: &str, status: &str| -> ChatToolStep {
+            serde_json::from_value(serde_json::json!({
+                "id": name, "op_id": "op-0001", "name": name, "status": status,
+                "duration_ms": 12345,
+                "args_preview": "{\"addr\":4210880,\"data\":\"2a00000000000000\",\"pid\":36}"
+            }))
+            .unwrap()
+        };
+        asst.tool_steps = vec![
+            step("write_memory", "running"),
+            step("read_memory", "error"),
+        ];
+        let mut steer = ChatMessage::local("user", "steer that never lands");
+        steer.id = 1;
+        steer.status = Some("steer_undelivered".into());
+        let msgs = [steer, asst];
+        for page_w in (600..=760).step_by(8) {
+            let ctx = egui::Context::default();
+            let mut state = StreamState::default();
+            state.expanded_groups.insert("tools:id:2".into());
+            let mut res = None;
+            for _ in 0..2 {
+                res = Some(run_stream_docked(&ctx, page_w as f32, &msgs, &mut state));
+            }
+            let (out, col_right) = res.unwrap();
+            let shapes = format!("{:?}", out.shapes);
+            for want in ["Rev #9", "Copy", "stopped", "0x4040c0"] {
+                assert!(shapes.contains(want), "{page_w}: {want} painted");
+            }
+            for c in &out.shapes {
+                let r = c.shape.visual_bounding_rect();
+                if r.is_positive() && r.left() < col_right {
+                    assert!(
+                        r.right() <= col_right + 1.0,
+                        "{page_w}: shape ends at {} past column edge {col_right}: {:?}",
+                        r.right(),
+                        c.shape
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn host_steer_status_renders_the_steer_pill() {
         let ctx = egui::Context::default();
@@ -1086,6 +1240,23 @@ mod tests {
         let (rej_label, rej_tone) = format_gate_resolution(&rejected);
         assert_eq!(rej_label, "Rejected write_memory 0x402000 out of bounds");
         assert_eq!(rej_tone, GateDecisionTone::Rejected);
+
+        // F10 at a Mutation Gate: the host records `stepped`, which is an approval.
+        for decision in ["stepped", "approved"] {
+            let gr = GateResolution {
+                decision: Some(decision.into()),
+                addr: Some(serde_json::json!(4210880u64)),
+                len: Some(8),
+                ..approved.clone()
+            };
+            assert_eq!(
+                format_gate_resolution(&gr),
+                (
+                    "Approved write_memory 0x4040c0 (8B)".to_string(),
+                    GateDecisionTone::Approved
+                )
+            );
+        }
 
         let ctx = egui::Context::default();
         let t = Tokens::default();
