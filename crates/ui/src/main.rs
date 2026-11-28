@@ -2025,7 +2025,7 @@ impl PetardApp {
                     }
                     return;
                 }
-                // Agents lays out its own header / stream / dock islands.
+                // Agents paints its own page island (see chat::draw_agents_page).
                 let (page_frame, inner_margin) = if ws.nav == NavId::Agents {
                     (Frame::NONE, egui::Margin::ZERO)
                 } else {
