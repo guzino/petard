@@ -244,6 +244,26 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         scope: ShortcutScope::Chat,
+        chord: "/",
+        action: "Slash commands (start of the draft)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
+        chord: "@",
+        action: "Mention live context: target, region, symbol, IR node, file",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
+        chord: "Up / Down",
+        action: "Move the popover selection",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
+        chord: "Tab",
+        action: "Insert the highlighted popover item (Enter too)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
         chord: "F10",
         action: "Approve the inline Mutation Gate, even while typing (once per pause)",
     },
@@ -357,6 +377,10 @@ mod tests {
                 "Shift+Enter",
                 "Ctrl+Enter",
                 "Esc",
+                "/",
+                "@",
+                "Up / Down",
+                "Tab",
                 "F10",
                 "Shift+F5"
             ]

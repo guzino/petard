@@ -1304,7 +1304,7 @@ pub fn request_stop(
 // ---------------------------------------------------------------------------
 
 /// Foreground `Area` ids of chat popovers that handle their own `Esc`.
-pub const CHAT_POPOVER_AREA_IDS: &[&str] = &["agents_mode_menu"];
+pub const CHAT_POPOVER_AREA_IDS: &[&str] = &["agents_mode_menu", "agents_composer_popover"];
 
 /// Whether any chat popover was shown last frame (shortcuts run before the page draws).
 pub fn chat_popover_open(ctx: &egui::Context) -> bool {

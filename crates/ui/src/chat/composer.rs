@@ -10,6 +10,7 @@
 //! input queue before the editor runs, and `Shift+Enter` is left for it.
 
 use super::layout::{self, ComposerMetrics, Tier};
+use super::popover::{self, Mention, PopoverKey, PopoverState, SlashCommand};
 use super::ComposerIntent;
 use crate::icons::{self, ChevronDir};
 use crate::theme::Tokens;
@@ -46,6 +47,9 @@ pub struct ComposerState {
     /// True while an IME preedit is non-empty.
     pub ime_composing: bool,
     pub mode_menu_open: bool,
+    pub popover: PopoverState,
+    /// Screen rect of the caret last frame (popover anchor).
+    pub caret_rect: Option<Rect>,
 }
 
 impl Default for ComposerState {
@@ -54,12 +58,14 @@ impl Default for ComposerState {
             rows: 1,
             ime_composing: false,
             mode_menu_open: false,
+            popover: PopoverState::default(),
+            caret_rect: None,
         }
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct ComposerModel {
+pub struct ComposerModel<'a> {
     /// A turn is running or paused; `Enter` queues and `Ctrl+Enter` steers.
     pub busy: bool,
     /// Host reachable with an active chat project.
@@ -73,11 +79,16 @@ pub struct ComposerModel {
     pub rounds: Option<(u32, u32)>,
     pub stop_enabled: bool,
     pub tier: Tier,
+    /// `@` candidates from the live UI snapshots.
+    pub mentions: &'a [Mention],
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ComposerOutput {
     pub intent: Option<ComposerIntent>,
+    /// A `/` command picked from the popover (its token is already removed from the draft).
+    pub command: Option<SlashCommand>,
+    pub popover_rect: Option<Rect>,
     pub stop: bool,
     pub set_mode: Option<StepMode>,
     pub open_run_settings: bool,
@@ -150,10 +161,16 @@ pub fn take_enter_intent(events: &mut Vec<Event>, busy: bool) -> Option<Composer
 /// Puts the caret after the last character of `text` in the `TextEdit` `id`, so a prefilled
 /// draft (Ask Agent) is typed into at its end.
 pub fn caret_to_end(ctx: &egui::Context, id: egui::Id, text: &str) {
+    set_caret(ctx, id, text.chars().count());
+}
+
+/// Puts the caret at char index `at` in the `TextEdit` `id`.
+pub fn set_caret(ctx: &egui::Context, id: egui::Id, at: usize) {
     let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-    let end = egui::text::CCursor::new(text.chars().count());
     st.cursor
-        .set_char_range(Some(egui::text_selection::CCursorRange::one(end)));
+        .set_char_range(Some(egui::text_selection::CCursorRange::one(
+            egui::text::CCursor::new(at),
+        )));
     st.store(ctx, id);
 }
 
@@ -208,7 +225,7 @@ pub fn truncate_to_width(ui: &Ui, text: &str, size: f32, max_w: f32) -> String {
     "...".into()
 }
 
-fn hint_text(m: &ComposerModel) -> &'static str {
+fn hint_text(m: &ComposerModel<'_>) -> &'static str {
     if !m.ready {
         "Start a chat session to message the agent"
     } else if m.busy {
@@ -223,7 +240,7 @@ fn hint_text(m: &ComposerModel) -> &'static str {
 pub fn show(
     ui: &mut Ui,
     t: &Tokens,
-    m: &ComposerModel,
+    m: &ComposerModel<'_>,
     state: &mut ComposerState,
     draft: &mut String,
     request_focus: bool,
@@ -237,10 +254,37 @@ pub fn show(
         caret_to_end(ui.ctx(), id, draft);
     }
 
+    let ctx = ui.ctx().clone();
+    let focused = ui.memory(|mem| mem.has_focus(id));
+    if let (true, Some(trigger)) = (focused, state.popover.trigger.clone()) {
+        let keys = ui.input_mut(|i| popover::take_popover_keys(&mut i.events));
+        let rows = popover::filter_rows(&trigger, m.mentions);
+        for k in keys {
+            match k {
+                PopoverKey::Up => state.popover.step(-1, rows.len()),
+                PopoverKey::Down => state.popover.step(1, rows.len()),
+                PopoverKey::Close => {
+                    state.popover.dismiss();
+                    break;
+                }
+                PopoverKey::Commit => {
+                    match rows.get(state.popover.selected.min(rows.len().saturating_sub(1))) {
+                        Some(row) => {
+                            let (cmd, caret) = popover::apply_pick(draft, &trigger, &row.pick);
+                            set_caret(&ctx, id, caret);
+                            out.command = cmd;
+                            state.popover.close();
+                        }
+                        None => state.popover.dismiss(),
+                    }
+                    break;
+                }
+            }
+        }
+    }
     if state.mode_menu_open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape)) {
         state.mode_menu_open = false;
     }
-    let focused = ui.memory(|mem| mem.has_focus(id));
     let ime_block = ui.input(|i| ime_blocks_enter(&mut state.ime_composing, &i.events));
     if focused && !ime_block {
         out.intent = ui.input_mut(|i| take_enter_intent(&mut i.events, m.busy));
@@ -278,6 +322,27 @@ pub fn show(
         .inner;
     state.rows = edit_out.galley.rows.len().max(1);
     let has_focus = edit_out.response.has_focus();
+    if has_focus {
+        let caret = edit_out
+            .state
+            .cursor
+            .char_range()
+            .map(|r| r.primary.index)
+            .unwrap_or_else(|| draft.chars().count());
+        state.caret_rect = Some(
+            edit_out
+                .galley
+                .pos_from_ccursor(egui::text::CCursor::new(caret))
+                .translate(edit_out.galley_pos.to_vec2()),
+        );
+        state.popover.sync(popover::detect_trigger(draft, caret));
+    } else if !popover::pointer_over(&ctx) {
+        state.popover.sync(None);
+    }
+    if has_focus && (state.popover.is_open() || state.mode_menu_open) {
+        // Set after the editor, which installs its own filter every frame.
+        ui.memory_mut(|mem| mem.set_focus_lock_filter(id, popover::focus_lock_filter()));
+    }
     out.editor = Some(edit_out.response);
 
     let toolbar = Rect::from_min_max(
@@ -291,6 +356,30 @@ pub fn show(
         ),
     );
     toolbar_ui(ui, t, m, state, draft, toolbar, &mut out);
+    if let Some(trigger) = state.popover.trigger.clone() {
+        let rows = popover::filter_rows(&trigger, m.mentions);
+        state.popover.selected = state.popover.selected.min(rows.len().saturating_sub(1));
+        let caret = state.caret_rect.unwrap_or(text_rect);
+        let width = box_w.min(popover::MAX_W);
+        let x = (caret.left() - 10.0).clamp(rect.left(), (rect.right() - width).max(rect.left()));
+        let (clicked, prect) = popover::show(
+            &ctx,
+            t,
+            trigger.kind,
+            Pos2::new(x, caret.top() - 6.0),
+            width,
+            &rows,
+            state.popover.selected,
+        );
+        out.popover_rect = Some(prect);
+        if let Some(row) = clicked.and_then(|i| rows.get(i)) {
+            let (cmd, caret) = popover::apply_pick(draft, &trigger, &row.pick);
+            set_caret(&ctx, id, caret);
+            ui.memory_mut(|mem| mem.request_focus(id));
+            out.command = cmd.or(out.command);
+            state.popover.close();
+        }
+    }
 
     let border = if has_focus {
         t.purple.gamma_multiply(0.85)
@@ -313,7 +402,7 @@ pub fn show(
 fn toolbar_ui(
     ui: &mut Ui,
     t: &Tokens,
-    m: &ComposerModel,
+    m: &ComposerModel<'_>,
     state: &mut ComposerState,
     draft: &str,
     bar: Rect,
@@ -725,7 +814,7 @@ mod tests {
         );
     }
 
-    fn model(busy: bool, tier: Tier) -> ComposerModel {
+    fn model(busy: bool, tier: Tier) -> ComposerModel<'static> {
         ComposerModel {
             busy,
             ready: true,
@@ -737,6 +826,7 @@ mod tests {
             rounds: Some((3, 8)),
             stop_enabled: true,
             tier,
+            mentions: &[],
         }
     }
 
@@ -757,7 +847,12 @@ mod tests {
             }
         }
 
-        fn frame(&mut self, m: &ComposerModel, events: Vec<Event>, focus: bool) -> ComposerOutput {
+        fn frame(
+            &mut self,
+            m: &ComposerModel<'_>,
+            events: Vec<Event>,
+            focus: bool,
+        ) -> ComposerOutput {
             let t = Tokens::default();
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(

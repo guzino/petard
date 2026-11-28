@@ -704,6 +704,16 @@ impl eframe::App for PetardApp {
                             model_tooltip: chat_model_tooltip(host, &chat),
                             target_label: extract_live_target_labels(&ir_feed).into_iter().next(),
                             surface_label: endpoints::current().surface_authority().to_string(),
+                            mentions: if self.chat_draft.contains('@') {
+                                build_chat_mentions(
+                                    &ir_feed,
+                                    &self.memory_live,
+                                    self.memory_view.chosen_target.as_deref(),
+                                    &self.review_feed,
+                                )
+                            } else {
+                                Vec::new()
+                            },
                         };
                         let focus_now = std::mem::take(&mut self.focus_chat_composer);
                         chat_actions = chat::draw_agents_page(
@@ -1456,6 +1466,39 @@ fn chat_model_tooltip(host: Option<&HostStatus>, chat: &ChatState) -> String {
         "key needed"
     };
     format!("Provider {provider} ({key}). Change it in Settings > Run.")
+}
+
+/// `@` mention candidates: live targets, the selected target's regions, IR nodes, and the files
+/// in the current Review projection.
+fn build_chat_mentions(
+    ir_feed: &IrFeedState,
+    live: &memory::live::LiveFeed,
+    chosen_target: Option<&str>,
+    review_feed: &Arc<Mutex<ReviewFeedState>>,
+) -> Vec<chat::popover::Mention> {
+    let targets = extract_live_target_labels(ir_feed);
+    let regions = live.with(|s| {
+        chosen_target
+            .and_then(|k| s.maps.get(k))
+            .or_else(|| s.maps.values().next())
+            .map(|m| m.regions.clone())
+            .unwrap_or_default()
+    });
+    let nodes = ir_feed
+        .graph
+        .as_ref()
+        .map(|g| g.nodes.as_slice())
+        .unwrap_or(&[]);
+    let files: Vec<String> = review_feed
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.projection
+                .as_ref()
+                .map(|p| p.files.iter().map(|f| f.path.clone()).collect())
+        })
+        .unwrap_or_default();
+    chat::popover::build_mentions(&targets, &regions, nodes, &files)
 }
 
 fn extract_live_target_labels(ir_feed: &IrFeedState) -> Vec<String> {
