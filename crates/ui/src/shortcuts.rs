@@ -15,6 +15,7 @@ pub enum ShortcutScope {
     IrGraph,
     Memory,
     Review,
+    Chat,
     Window,
 }
 
@@ -25,6 +26,7 @@ impl ShortcutScope {
         ShortcutScope::IrGraph,
         ShortcutScope::Memory,
         ShortcutScope::Review,
+        ShortcutScope::Chat,
         ShortcutScope::Window,
     ];
 
@@ -35,6 +37,7 @@ impl ShortcutScope {
             Self::IrGraph => "IR Graph (canvas, no text focus)",
             Self::Memory => "Memory (pane focused, no text focus)",
             Self::Review => "Review (pane hovered or focused)",
+            Self::Chat => "Agents chat (composer focused)",
             Self::Window => "Window",
         }
     }
@@ -218,6 +221,37 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         chord: "Esc",
         action: "Step down Review pane mode",
     },
+    // Agents chat (implemented chords only)
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
+        chord: "Enter",
+        action: "Send (idle) or queue as the next follow-up (turn running)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
+        chord: "Shift+Enter",
+        action: "Insert a newline",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
+        chord: "Ctrl+Enter",
+        action: "Steer the running turn now (sends when idle)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
+        chord: "Esc",
+        action: "Close the open chat popover, else leave the composer (never stops a turn)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
+        chord: "F10",
+        action: "Approve the inline Mutation Gate, even while typing (once per pause)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
+        chord: "Shift+F5",
+        action: "Stop the running turn, even while typing",
+    },
     // Window
     ShortcutEntry {
         scope: ShortcutScope::Window,
@@ -310,6 +344,35 @@ mod tests {
     }
 
     #[test]
+    fn chat_scope_registers_only_implemented_chords() {
+        let chat: Vec<&str> = SHORTCUTS
+            .iter()
+            .filter(|e| e.scope == ShortcutScope::Chat)
+            .map(|e| e.chord)
+            .collect();
+        assert_eq!(
+            chat,
+            [
+                "Enter",
+                "Shift+Enter",
+                "Ctrl+Enter",
+                "Esc",
+                "F10",
+                "Shift+F5"
+            ]
+        );
+        assert!(ShortcutScope::ALL.contains(&ShortcutScope::Chat));
+        let esc = SHORTCUTS
+            .iter()
+            .find(|e| e.scope == ShortcutScope::Chat && e.chord == "Esc")
+            .expect("chat Esc");
+        assert!(
+            esc.action.contains("never stops a turn"),
+            "D3: Stop stays explicit"
+        );
+    }
+
+    #[test]
     fn ctrl_comma_toggles_even_while_text_edit_has_focus() {
         let ctx = egui::Context::default();
         let mut draft = String::new();
@@ -357,7 +420,10 @@ mod tests {
             },
         );
         assert_eq!(act, ModalShortcutAction::ToggleSettings);
-        assert!(draft.is_empty(), "TextEdit must not receive consumed Ctrl+,");
+        assert!(
+            draft.is_empty(),
+            "TextEdit must not receive consumed Ctrl+,"
+        );
     }
 
     #[test]

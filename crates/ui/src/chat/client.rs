@@ -216,6 +216,8 @@ pub struct ChatState {
     pub sending: bool,
     /// Text of a send the host refused, so the composer can restore it.
     pub rejected_draft: Option<String>,
+    /// One-line outcome of a steer the composer should show (taken once).
+    pub steer_notice: Option<String>,
 }
 
 impl ChatState {
@@ -502,6 +504,104 @@ pub fn send_message(slot: Arc<Mutex<ChatState>>, message: String) {
         .ok();
 }
 
+/// How the host answered `POST /chat/steer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerResult {
+    /// Delivered at the running turn's next model round.
+    Accepted,
+    /// The turn already ended; the text should go out as a normal message.
+    NoActiveTurn,
+    /// A different turn is running now; the steer was meant for an older one.
+    StaleTurn,
+    Rejected(String),
+    Failed(String),
+}
+
+pub fn steer_body(message: &str, turn_id: &str) -> Value {
+    json!({
+        "message": message,
+        "turn_id": turn_id,
+        "session_id": PRIMARY_ID,
+        "agent_id": PRIMARY_ID,
+    })
+}
+
+pub fn classify_steer(result: Result<(u16, Value), String>) -> SteerResult {
+    let (code, value) = match result {
+        Ok(r) => r,
+        Err(e) => return SteerResult::Failed(e),
+    };
+    let error = value.get("error").and_then(Value::as_str).unwrap_or("");
+    match (code, error) {
+        (200..=299, _) if value.get("ok").and_then(Value::as_bool) != Some(false) => {
+            SteerResult::Accepted
+        }
+        (409, "no_active_turn") => SteerResult::NoActiveTurn,
+        (409, "stale_turn") => SteerResult::StaleTurn,
+        (_, "") => SteerResult::Rejected(format!("steer rejected (HTTP {code})")),
+        (_, e) => SteerResult::Rejected(rejection_text(e)),
+    }
+}
+
+/// Folds a steer outcome into chat state. Returns `true` when the text should be sent as a
+/// normal message instead (the turn ended before the steer arrived).
+pub fn apply_steer_result(state: &mut ChatState, result: SteerResult, message: &str) -> bool {
+    match result {
+        SteerResult::Accepted => {
+            state.action_error = None;
+            state.steer_notice = None;
+            false
+        }
+        SteerResult::NoActiveTurn => {
+            state.steer_notice = None;
+            true
+        }
+        SteerResult::StaleTurn => {
+            state.rejected_draft = Some(message.to_string());
+            state.steer_notice =
+                Some("A newer turn started before the steer landed; draft kept.".into());
+            false
+        }
+        SteerResult::Rejected(e) => {
+            state.rejected_draft = Some(message.to_string());
+            state.steer_notice = Some(e);
+            false
+        }
+        SteerResult::Failed(e) => {
+            state.rejected_draft = Some(message.to_string());
+            state.steer_notice = Some(format!("Steer failed: {e}; draft kept."));
+            false
+        }
+    }
+}
+
+/// Native mid-turn steer (`POST /chat/steer`, one target, never retried on a fallback URL).
+pub fn steer(slot: Arc<Mutex<ChatState>>, message: String, turn_id: String) {
+    let message = message.trim().to_string();
+    if message.is_empty() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("petard-chat-steer".into())
+        .spawn(move || {
+            let result = classify_steer(post_once(
+                "/api/chat/steer",
+                "/chat/steer",
+                Some(steer_body(&message, &turn_id)),
+            ));
+            let fall_back = match slot.lock() {
+                Ok(mut g) => apply_steer_result(&mut g, result, &message),
+                Err(_) => false,
+            };
+            if fall_back {
+                send_message(slot, message);
+            } else {
+                refresh_chat(&slot);
+            }
+        })
+        .ok();
+}
+
 fn rejection_text(error: &str) -> String {
     match error {
         "turn_busy" => "The agent is busy with a turn; message not sent.".into(),
@@ -676,6 +776,58 @@ mod tests {
         );
         assert!(st.provider_ready);
         assert_eq!(st.host_status, "running");
+    }
+
+    #[test]
+    fn steer_body_carries_turn_and_primary_ids() {
+        assert_eq!(
+            steer_body("check rsp", "t-9"),
+            json!({
+                "message": "check rsp",
+                "turn_id": "t-9",
+                "session_id": "primary",
+                "agent_id": "primary",
+            })
+        );
+    }
+
+    #[test]
+    fn steer_200_and_409_outcomes() {
+        let ok = classify_steer(Ok((
+            200,
+            json!({ "ok": true, "accepted": "steer", "deliver": "next_round" }),
+        )));
+        assert_eq!(ok, SteerResult::Accepted);
+        let mut st = ChatState {
+            steer_notice: Some("old".into()),
+            ..Default::default()
+        };
+        assert!(!apply_steer_result(&mut st, ok, "x"));
+        assert!(st.steer_notice.is_none() && st.rejected_draft.is_none());
+
+        let idle = classify_steer(Ok((409, json!({ "ok": false, "error": "no_active_turn" }))));
+        assert_eq!(idle, SteerResult::NoActiveTurn);
+        assert!(
+            apply_steer_result(&mut st, idle, "x"),
+            "falls back to a normal send"
+        );
+        assert!(st.rejected_draft.is_none());
+
+        let stale = classify_steer(Ok((409, json!({ "ok": false, "error": "stale_turn" }))));
+        assert_eq!(stale, SteerResult::StaleTurn);
+        assert!(!apply_steer_result(&mut st, stale, "keep me"));
+        assert_eq!(st.rejected_draft.as_deref(), Some("keep me"));
+        assert!(st.steer_notice.is_some());
+
+        assert!(matches!(
+            classify_steer(Ok((404, Value::Null))),
+            SteerResult::Rejected(_)
+        ));
+        let failed = classify_steer(Err("connection refused".into()));
+        assert!(matches!(failed, SteerResult::Failed(_)));
+        let mut st = ChatState::default();
+        assert!(!apply_steer_result(&mut st, failed, "again"));
+        assert_eq!(st.rejected_draft.as_deref(), Some("again"));
     }
 
     #[test]
