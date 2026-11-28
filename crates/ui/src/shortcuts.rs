@@ -59,6 +59,21 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         scope: ShortcutScope::Global,
+        chord: "Ctrl+N",
+        action: "New Project",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
+        chord: "Ctrl+O",
+        action: "Open Project",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
+        chord: "Ctrl+Shift+W",
+        action: "Close Project (asks first when work would be lost)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
         chord: "Ctrl+B",
         action: "Toggle left sidebar",
     },
@@ -75,7 +90,7 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
         scope: ShortcutScope::Global,
         chord: "Esc",
-        action: "Close modal or popover",
+        action: "Close the menu, dialog, modal or popover",
     },
     // Transport
     ShortcutEntry {
@@ -290,8 +305,13 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         scope: ShortcutScope::Window,
+        chord: "Alt+F",
+        action: "Open / close the app menu",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Window,
         chord: "Alt+F4",
-        action: "Close window",
+        action: "Exit Petard (asks first when work would be lost)",
     },
 ];
 
@@ -343,10 +363,122 @@ pub fn handle_modal_shortcuts(ctx: &egui::Context, modal_open: bool) -> ModalSho
     ModalShortcutAction::None
 }
 
+const CTRL_N: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
+const CTRL_O: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+const CTRL_SHIFT_W: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::W);
+const ALT_F: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::F);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppShortcut {
+    None,
+    NewProject,
+    OpenProject,
+    CloseProject,
+    ToggleMenu,
+}
+
+/// Project and menu chords. Consumed before any widget runs, so they work from a focused
+/// `TextEdit`; `blocked` (Settings or a guard dialog open) leaves them untouched.
+/// `Ctrl+W` stays unbound.
+pub fn handle_app_shortcuts(ctx: &egui::Context, blocked: bool) -> AppShortcut {
+    if blocked {
+        return AppShortcut::None;
+    }
+    ctx.input_mut(|i| {
+        if i.consume_shortcut(&CTRL_SHIFT_W) {
+            AppShortcut::CloseProject
+        } else if i.consume_shortcut(&CTRL_N) {
+            AppShortcut::NewProject
+        } else if i.consume_shortcut(&CTRL_O) {
+            AppShortcut::OpenProject
+        } else if i.consume_shortcut(&ALT_F) {
+            AppShortcut::ToggleMenu
+        } else {
+            AppShortcut::None
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    fn chord_event(key: Key, modifiers: Modifiers) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1280.0, 800.0),
+            )),
+            modifiers,
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn t7_ctrl_n_ctrl_o_ctrl_shift_w_fire_from_textedit_focus_but_not_while_settings_open() {
+        let ctx = egui::Context::default();
+        let mut draft = String::new();
+        let _ = ctx.run(chord_event(Key::Escape, Modifiers::NONE), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_singleline(&mut draft).request_focus();
+            });
+        });
+        let shift_ctrl = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        for (key, mods, want) in [
+            (Key::N, Modifiers::COMMAND, AppShortcut::NewProject),
+            (Key::O, Modifiers::COMMAND, AppShortcut::OpenProject),
+            (Key::W, shift_ctrl, AppShortcut::CloseProject),
+            (Key::F, Modifiers::ALT, AppShortcut::ToggleMenu),
+            (Key::W, Modifiers::COMMAND, AppShortcut::None),
+        ] {
+            let mut got = AppShortcut::None;
+            let mut blocked = AppShortcut::NewProject;
+            let mut leaked = true;
+            let _ = ctx.run(chord_event(key, mods), |ctx| {
+                blocked = handle_app_shortcuts(ctx, true);
+                got = handle_app_shortcuts(ctx, false);
+                leaked = ctx.input(|i| i.key_pressed(key));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut draft);
+                });
+            });
+            assert!(text_input_focused(&ctx), "{key:?}: TextEdit keeps focus");
+            assert_eq!(got, want, "{key:?} {mods:?}");
+            assert_eq!(blocked, AppShortcut::None, "{key:?} blocked while modal");
+            if want != AppShortcut::None {
+                assert!(!leaked, "{key:?} must be consumed before widgets");
+            }
+        }
+        assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn t8_shortcut_registry_new_chords_only_in_global_or_window_scope() {
+        for chord in ["Ctrl+N", "Ctrl+O", "Ctrl+Shift+W", "Alt+F", "Alt+F4"] {
+            let rows: Vec<&ShortcutEntry> = SHORTCUTS.iter().filter(|e| e.chord == chord).collect();
+            assert_eq!(rows.len(), 1, "{chord} is registered exactly once");
+            assert!(
+                matches!(rows[0].scope, ShortcutScope::Global | ShortcutScope::Window),
+                "{chord} must be Global or Window"
+            );
+        }
+        assert!(
+            !SHORTCUTS.iter().any(|e| e.chord == "Ctrl+W"),
+            "Ctrl+W stays unbound"
+        );
+        for e in SHORTCUTS {
+            assert!(e.chord.is_ascii() && e.action.is_ascii(), "{e:?}");
+        }
+    }
 
     #[test]
     fn shortcut_table_has_no_duplicate_chords_within_same_scope() {

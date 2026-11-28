@@ -75,6 +75,46 @@ impl GuardChoice {
     }
 }
 
+/// `target_action` of `POST /api/project/close`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTargetAction {
+    /// The host refuses with `409 live_targets_active` if targets appeared since the check.
+    Ask,
+    KeepFrozen,
+    Kill,
+}
+
+impl CloseTargetAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CloseTargetAction::Ask => "ask",
+            CloseTargetAction::KeepFrozen => "keep_frozen",
+            CloseTargetAction::Kill => "kill",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloseRequest {
+    pub target_action: CloseTargetAction,
+    pub force_stop_turn: bool,
+}
+
+/// Body for `POST /api/project/close`. Only a choice the user confirmed may stop or kill;
+/// with no dialog (`None`) the host is asked and refuses rather than killing anything.
+pub fn close_request(choice: Option<GuardChoice>) -> CloseRequest {
+    let (target_action, force_stop_turn) = match choice {
+        Some(GuardChoice::StopKeep) => (CloseTargetAction::KeepFrozen, true),
+        Some(GuardChoice::StopKill) => (CloseTargetAction::Kill, true),
+        Some(GuardChoice::Leave) => (CloseTargetAction::KeepFrozen, false),
+        Some(GuardChoice::Proceed) | None => (CloseTargetAction::Ask, false),
+    };
+    CloseRequest {
+        target_action,
+        force_stop_turn,
+    }
+}
+
 /// Options offered for `kind`, in display order.
 pub fn options(kind: GuardKind, f: &GuardFacts) -> Vec<GuardChoice> {
     if !f.stoppable() {
@@ -475,6 +515,19 @@ mod tests {
             choice_label(GuardKind::Exit, &f, GuardChoice::StopKill),
             "Kill targets, then exit"
         );
+    }
+
+    #[test]
+    fn close_request_only_stops_or_kills_on_a_confirmed_choice() {
+        let req = |c| {
+            let r = close_request(c);
+            (r.target_action.as_str(), r.force_stop_turn)
+        };
+        assert_eq!(req(None), ("ask", false));
+        assert_eq!(req(Some(GuardChoice::Proceed)), ("ask", false));
+        assert_eq!(req(Some(GuardChoice::Leave)), ("keep_frozen", false));
+        assert_eq!(req(Some(GuardChoice::StopKeep)), ("keep_frozen", true));
+        assert_eq!(req(Some(GuardChoice::StopKill)), ("kill", true));
     }
 
     #[test]

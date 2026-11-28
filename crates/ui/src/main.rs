@@ -16,6 +16,7 @@ mod entry;
 mod icons;
 mod ir_graph;
 mod memory;
+mod menu;
 mod motion;
 mod review;
 mod settings;
@@ -265,6 +266,9 @@ struct PetardApp {
     seen_project_creates: u64,
     /// Close guard Stop result, written by its worker thread.
     stop_result: Arc<Mutex<Option<Result<(), String>>>>,
+    /// `POST /api/project/close` result, written by its worker thread.
+    close_result: Arc<Mutex<Option<Result<(), String>>>>,
+    app_menu: menu::AppMenuState,
 }
 
 impl PetardApp {
@@ -340,6 +344,8 @@ impl PetardApp {
             workspace: None,
             seen_project_creates: 0,
             stop_result: Arc::new(Mutex::new(None)),
+            close_result: Arc::new(Mutex::new(None)),
+            app_menu: menu::AppMenuState::default(),
         };
         app.apply_settings(&cc.egui_ctx, &prefs);
         app
@@ -501,6 +507,10 @@ impl PetardApp {
         if let Some(result) = stop {
             effects.extend(self.state.handle(Event::StopFinished(result), now, facts));
         }
+        let closed = self.close_result.lock().ok().and_then(|mut g| g.take());
+        if let Some(result) = closed {
+            effects.extend(self.state.handle(Event::CloseFinished(result), now, facts));
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F4)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -509,6 +519,7 @@ impl PetardApp {
         }
         if matches!(self.state.screen, app_state::Screen::Booting { .. })
             || self.state.overlay != Overlay::None
+            || self.state.closing()
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -542,6 +553,7 @@ impl PetardApp {
                     }
                     chat::client::ensure_chat_project(Arc::clone(&self.chat));
                 }
+                Effect::CloseRequest(req) => self.spawn_close_request(ctx, req),
                 Effect::CancelClose => ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose),
                 Effect::SendClose => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 Effect::Stop(target) => self.spawn_guard_stop(ctx, target),
@@ -578,6 +590,71 @@ impl PetardApp {
                 ctx.request_repaint();
             })
             .ok();
+    }
+
+    fn spawn_close_request(&self, ctx: &egui::Context, req: close_guard::CloseRequest) {
+        let slot = Arc::clone(&self.close_result);
+        let review_dirty = Arc::clone(&self.review_dirty);
+        let chat_dirty = Arc::clone(&self.chat_dirty);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("petard-project-close".into())
+            .spawn(move || {
+                let res = chat::client::close_project_blocking(&req);
+                if res.is_ok() {
+                    review_dirty.store(true, std::sync::atomic::Ordering::Release);
+                    chat_dirty.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(res);
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn menu_gates(&self, snap: &StatusSnapshot) -> menu::MenuGates {
+        menu::MenuGates {
+            workspace: self.state.is_workspace(),
+            host_reachable: host_view(snap).reachable,
+            idle: self.state.overlay == Overlay::None && !self.state.closing(),
+            has_recents: false,
+        }
+    }
+
+    fn toggle_settings(&mut self) {
+        if self.settings_modal.open {
+            self.settings_modal.close(&mut self.settings);
+        } else {
+            self.settings_modal
+                .open_preserving_category(&self.settings.get());
+        }
+    }
+
+    fn run_menu_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: menu::AppMenuAction,
+        facts: &GuardFacts,
+    ) {
+        match action {
+            menu::AppMenuAction::NewProject => self.dispatch(ctx, Event::NewProject, facts),
+            menu::AppMenuAction::CloseProject => self.dispatch(ctx, Event::CloseProject, facts),
+            menu::AppMenuAction::OpenProject
+            | menu::AppMenuAction::OpenRecent(_)
+            | menu::AppMenuAction::ClearRecents => {
+                self.toast = Some((
+                    "Open Project and Recent projects arrive with the Entry page.".into(),
+                    Instant::now(),
+                ));
+            }
+            menu::AppMenuAction::OpenSettings => {
+                if !self.settings_modal.open {
+                    self.toggle_settings();
+                }
+            }
+            menu::AppMenuAction::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
     }
 
     fn update_entry(&mut self, ctx: &egui::Context, snap: &StatusSnapshot, facts: &GuardFacts) {
@@ -1111,7 +1188,15 @@ impl eframe::App for PetardApp {
         let facts = self.guard_facts(&snap, &chat, &ir_feed);
         self.drive_state(ctx, &snap, &chat, &facts, now);
 
-        // The guard dialog owns Esc first, so nothing behind it reacts to the same press.
+        // Esc unwinds the open menu first, then the guard dialog, then Settings.
+        self.app_menu.sync(ctx);
+        if self.app_menu.open && (self.state.modal_overlay() || self.settings_modal.open) {
+            self.app_menu.close(ctx);
+        }
+        let menu_rows = menu::rows(&self.menu_gates(&snap));
+        let mut menu_action = menu::handle_keys(ctx, &mut self.app_menu, &menu_rows, &[]);
+
+        // The guard dialog owns Esc next, so nothing behind it reacts to the same press.
         if self.state.modal_overlay()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -1126,12 +1211,8 @@ impl eframe::App for PetardApp {
         if !self.state.modal_overlay() {
             match shortcuts::handle_modal_shortcuts(ctx, self.settings_modal.open) {
                 ModalShortcutAction::ToggleSettings => {
-                    if self.settings_modal.open {
-                        self.settings_modal.close(&mut self.settings);
-                    } else {
-                        self.settings_modal
-                            .open_preserving_category(&self.settings.get());
-                    }
+                    self.app_menu.close(ctx);
+                    self.toggle_settings();
                 }
                 ModalShortcutAction::CloseSettings => {
                     self.settings_modal.close(&mut self.settings);
@@ -1139,7 +1220,25 @@ impl eframe::App for PetardApp {
                 ModalShortcutAction::None => {}
             }
         }
-        shortcuts::set_modal_open(ctx, self.settings_modal.open || self.state.modal_overlay());
+        let app_blocked = self.settings_modal.open || self.state.modal_overlay();
+        let shortcut_action = match shortcuts::handle_app_shortcuts(ctx, app_blocked) {
+            shortcuts::AppShortcut::NewProject => Some(menu::AppMenuAction::NewProject),
+            shortcuts::AppShortcut::OpenProject => Some(menu::AppMenuAction::OpenProject),
+            shortcuts::AppShortcut::CloseProject => Some(menu::AppMenuAction::CloseProject),
+            shortcuts::AppShortcut::ToggleMenu => {
+                self.app_menu.toggle(ctx, &menu_rows, true);
+                None
+            }
+            shortcuts::AppShortcut::None => None,
+        };
+        if let Some(action) = shortcut_action {
+            self.app_menu.close(ctx);
+            menu_action = Some(action);
+        }
+        shortcuts::set_modal_open(
+            ctx,
+            self.settings_modal.open || self.state.modal_overlay() || self.app_menu.open,
+        );
 
         let collapsed = review::should_collapse_nav(
             self.nav_collapsed,
@@ -1153,7 +1252,7 @@ impl eframe::App for PetardApp {
             }
         }
 
-        let tb_model = TitlebarModel::from_state(
+        let mut tb_model = TitlebarModel::from_state(
             &snap,
             &ir_feed,
             &bus,
@@ -1161,16 +1260,27 @@ impl eframe::App for PetardApp {
             self.review_view.unseen_proposed_pulse,
             collapsed,
         );
+        if !self.state.is_workspace() {
+            tb_model = tb_model.on_entry();
+        }
+        tb_model.menu_open = self.app_menu.open;
         let mut tb_actions = Vec::new();
+        let mut bar_rect = egui::Rect::NOTHING;
         egui::TopBottomPanel::top("top_bar")
             .exact_height(theme::TITLEBAR_H)
             .frame(Frame::NONE.fill(t.bg_deep))
             .show(ctx, |ui| {
+                bar_rect = ui.max_rect();
                 let logo_tex = self.logo.texture(ctx);
                 tb_actions = titlebar::show(ui, t, &tb_model, logo_tex, self.settings_modal.open);
             });
         for action in tb_actions {
             match action {
+                TitlebarAction::ToggleAppMenu => {
+                    if !app_blocked {
+                        self.app_menu.toggle(ctx, &menu_rows, false);
+                    }
+                }
                 TitlebarAction::ToggleSidebar => {
                     self.nav_collapsed = Some(!collapsed);
                 }
@@ -1178,12 +1288,7 @@ impl eframe::App for PetardApp {
                     toggle_review_pane(&mut self.review_view);
                 }
                 TitlebarAction::OpenSettings => {
-                    if self.settings_modal.open {
-                        self.settings_modal.close(&mut self.settings);
-                    } else {
-                        self.settings_modal
-                            .open_preserving_category(&self.settings.get());
-                    }
+                    self.toggle_settings();
                     shortcuts::set_modal_open(ctx, self.settings_modal.open);
                 }
                 TitlebarAction::OpenConnectionSettings => {
@@ -1243,6 +1348,14 @@ impl eframe::App for PetardApp {
             }
         } else {
             self.update_entry(ctx, &snap, &facts);
+        }
+
+        let trigger = titlebar::menu_trigger_rect(bar_rect);
+        if let Some(action) = menu::show(ctx, t, &mut self.app_menu, trigger, &menu_rows, &[]) {
+            menu_action = Some(action);
+        }
+        if let Some(action) = menu_action {
+            self.run_menu_action(ctx, action, &facts);
         }
 
         self.show_guard_dialog(ctx, &facts);
