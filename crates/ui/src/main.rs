@@ -12,6 +12,7 @@ mod endpoints;
 mod icons;
 mod ir_graph;
 mod memory;
+mod motion;
 mod review;
 mod settings;
 mod settings_modal;
@@ -961,7 +962,11 @@ impl eframe::App for PetardApp {
                     }
                 }
                 MemoryAction::AskAgent(text) => {
-                    chat::apply_ask_agent(&mut self.chat_draft, &text);
+                    chat::apply_ask_agent_with_chips(
+                        &mut self.chat_draft,
+                        &mut self.chat_view.composer.chips,
+                        &text,
+                    );
                     self.nav = NavId::Agents;
                     self.focus_chat_composer = true;
                 }

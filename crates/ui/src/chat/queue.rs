@@ -129,7 +129,6 @@ impl QueueState {
         self.items.iter()
     }
 
-    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -139,7 +138,6 @@ impl QueueState {
         self.items.is_empty()
     }
 
-    #[cfg(test)]
     pub fn paused(&self) -> Option<PauseCause> {
         self.paused
     }

@@ -7,8 +7,10 @@
 //! Submodules own one region each; this file wires their outputs to sends, steers and shell
 //! actions.
 
+pub mod chips;
 pub mod client;
 pub mod composer;
+pub mod diag;
 pub mod gate_card;
 pub mod header;
 pub mod layout;
@@ -96,6 +98,15 @@ pub fn apply_ask_agent(draft: &mut String, text: &str) {
     } else {
         draft.push_str("\n\n");
         draft.push_str(text);
+    }
+}
+
+/// Same as `apply_ask_agent`, and also attaches a structured context chip when the prompt
+/// references a hex memory range/address or review revision.
+pub fn apply_ask_agent_with_chips(draft: &mut String, chips: &mut chips::ChipShelf, text: &str) {
+    apply_ask_agent(draft, text);
+    if let Some(chip) = chips::ContextChip::from_ask_agent_text(text) {
+        chips.push(chip);
     }
 }
 
@@ -195,7 +206,9 @@ pub fn draw_agents_page(
     let metrics = layout::composer_metrics(view.composer.rows, row_h, page_h);
     let gate_h = gate_card::reserved_height(page.run, col_w);
     let queue_h = view.queue.reserved_height();
-    let stream_h = layout::stream_height(page_h, alert_h, metrics.box_h + gate_h + queue_h);
+    let chips_h = view.composer.chips.reserved_height();
+    let stream_h =
+        layout::stream_height(page_h, alert_h, metrics.box_h + gate_h + queue_h + chips_h);
 
     let stream_rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(page_w, stream_h));
     ui.allocate_new_ui(
@@ -301,6 +314,12 @@ pub fn draw_agents_page(
         None => {}
     }
 
+    if chips_h > 0.0 {
+        centered(ui, &mut |ui| {
+            view.composer.chips.show(ui, t);
+        });
+    }
+
     let cm = composer::ComposerModel {
         busy,
         ready,
@@ -350,6 +369,28 @@ pub fn draw_agents_page(
             ui.label(RichText::new(note).color(t.muted).size(11.0));
         });
     }
+
+    let tier_label = match tier {
+        layout::Tier::Wide => "wide",
+        layout::Tier::Medium => "medium",
+        layout::Tier::Compact => "compact",
+    };
+    diag::publish(diag::ChatDiagnostics {
+        tier: tier_label.into(),
+        center_w: col_w,
+        composer_rows: view.composer.rows,
+        composer_focused: out.editor.as_ref().is_some_and(|r| r.has_focus()),
+        busy,
+        turn_id: turn_id.map(str::to_string),
+        chat_rev: chat.rev.unwrap_or(0),
+        message_count: chat.messages.len(),
+        queue_len: view.queue.len(),
+        queue_paused: view.queue.paused().is_some(),
+        popover_open: view.composer.popover.is_open(),
+        gate_visible: gate_h > 0.0,
+        chips_count: view.composer.chips.len(),
+        reduce_motion: crate::motion::reduce_motion(),
+    });
     actions
 }
 
@@ -412,7 +453,7 @@ fn submit(
     view: &mut ChatViewState,
     slot: &Arc<Mutex<ChatState>>,
 ) {
-    let text = draft.trim().to_string();
+    let text = view.composer.chips.format_for_prompt(draft);
     if text.is_empty() {
         return;
     }
@@ -420,6 +461,7 @@ fn submit(
         ComposerIntent::Send => {
             if ready && !busy {
                 draft.clear();
+                view.composer.chips.clear();
                 view.notice = None;
                 view.stream.request_jump();
                 client::send_message(Arc::clone(slot), text);
@@ -428,10 +470,12 @@ fn submit(
         busy_intent => match view.queue.offer(busy_intent, &text, turn_id) {
             queue::QueueOutcome::Queued => {
                 draft.clear();
+                view.composer.chips.clear();
                 view.notice = None;
             }
             queue::QueueOutcome::Steer(text) => {
                 draft.clear();
+                view.composer.chips.clear();
                 view.notice = None;
                 view.stream.request_jump();
                 if let Some(tid) = turn_id {
