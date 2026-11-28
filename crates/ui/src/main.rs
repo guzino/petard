@@ -280,7 +280,6 @@ struct PetardApp {
     app_menu: menu::AppMenuState,
     recents: entry::recents::Recents,
     entry_ui: entry::EntryUiState,
-    entry_logo: brand::SizedLogo,
     /// `POST /api/project/open` result with the project id it was for.
     open_result: OpenSlot,
     /// Missing-check worker output: ids of entries whose project is gone.
@@ -419,7 +418,6 @@ impl PetardApp {
             app_menu: menu::AppMenuState::default(),
             recents,
             entry_ui: entry::EntryUiState::default(),
-            entry_logo: brand::SizedLogo::default(),
             open_result: Arc::new(Mutex::new(None)),
             missing_result: Arc::new(Mutex::new(None)),
             missing_checked_at: None,
@@ -1712,11 +1710,10 @@ impl PetardApp {
         };
         let mut actions = Vec::new();
         let entry_ui = &mut self.entry_ui;
-        let logo = &mut self.entry_logo;
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
-                actions = entry::show(ui, t, &model, entry_ui, Some(logo));
+                actions = entry::show(ui, t, &model, entry_ui);
             });
         for action in actions {
             self.run_entry_action(ctx, action, facts);
@@ -1742,10 +1739,6 @@ impl PetardApp {
             A::ConnectSsh => self.open_ssh_sheet(ctx, None),
             A::ConnectGithub => self.open_github_sheet(ctx),
             A::LocateBrowse(id) => self.spawn_picker(ctx, Some(id)),
-            A::OpenConnectionSettings => {
-                self.settings_modal
-                    .open_to(SettingsCategory::Connection, &self.settings.get());
-            }
             A::OpenRecent(id) => self.open_recent(ctx, &id, facts),
             A::SetPinned(id, pinned) => match self.recents.set_pinned(&id, pinned) {
                 Ok(()) => self.save_recents(),

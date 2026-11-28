@@ -456,7 +456,7 @@ mod tests {
                         home: None,
                         footer: "Ready",
                     };
-                    let _ = entry::show(ui, &t, &model, &mut entry_ui, None);
+                    let _ = entry::show(ui, &t, &model, &mut entry_ui);
                 });
             paint_window_rim(ctx, &t);
         });
