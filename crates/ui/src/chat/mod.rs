@@ -12,6 +12,7 @@ pub mod composer;
 pub mod gate_card;
 pub mod header;
 pub mod layout;
+pub mod popover;
 pub mod queue;
 pub mod stream;
 pub mod timeline;
@@ -72,6 +73,8 @@ pub struct ChatPage<'a> {
     pub model_tooltip: String,
     pub target_label: Option<String>,
     pub surface_label: String,
+    /// `@` mention candidates (built only while the draft contains `@`).
+    pub mentions: Vec<popover::Mention>,
 }
 
 /// True while a turn is in flight from either the chat poll or the run-control snapshot.
@@ -309,6 +312,7 @@ pub fn draw_agents_page(
         rounds: page.run.map(|r| (r.rounds.used, r.rounds.budget)),
         stop_enabled: page.stop_enabled,
         tier,
+        mentions: &page.mentions,
     };
     let mut out = composer::ComposerOutput::default();
     centered(ui, &mut |ui| {
@@ -337,6 +341,9 @@ pub fn draw_agents_page(
     if let Some(intent) = out.intent {
         submit(intent, busy, ready, turn_id, draft, view, slot);
     }
+    if let Some(cmd) = out.command {
+        run_slash_command(cmd, page, busy, view, slot, ui.ctx(), &mut actions);
+    }
     if let Some(note) = view.notice.as_deref() {
         ui.horizontal(|ui| {
             ui.add_space(side_pad + 12.0);
@@ -344,6 +351,55 @@ pub fn draw_agents_page(
         });
     }
     actions
+}
+
+/// Executes a `/` command picked in the composer popover.
+fn run_slash_command(
+    cmd: popover::SlashCommand,
+    page: &ChatPage<'_>,
+    busy: bool,
+    view: &mut ChatViewState,
+    slot: &Arc<Mutex<ChatState>>,
+    ctx: &egui::Context,
+    actions: &mut Vec<ChatAction>,
+) {
+    use popover::SlashCommand as C;
+    view.notice = None;
+    match cmd {
+        C::New if busy => {
+            view.notice = Some("A new session can start once the turn ends.".into());
+        }
+        C::New => {
+            client::ensure_chat_project(Arc::clone(slot));
+            view.stream = stream::StreamState::default();
+        }
+        C::Stop if busy && page.stop_enabled => {
+            view.queue.note_stop();
+            actions.push(ChatAction::Stop);
+        }
+        C::Stop => view.notice = Some("No running turn to stop.".into()),
+        C::Mode(mode) if page.mode_enabled => actions.push(ChatAction::SetMode(mode)),
+        C::Mode(_) => view.notice = Some(page.mode_tooltip.clone()),
+        C::Export => {
+            ctx.copy_text(client::export_markdown(&page.chat.messages));
+            view.notice = Some("Conversation copied as Markdown.".into());
+        }
+        C::Clear => {
+            view.queue.clear();
+            view.notice = Some("Queued follow-ups cleared.".into());
+        }
+        C::Help => view.notice = Some(chat_help_text()),
+    }
+}
+
+/// One-line summary of the chat chords from the shortcut registry.
+pub fn chat_help_text() -> String {
+    crate::shortcuts::SHORTCUTS
+        .iter()
+        .filter(|e| e.scope == crate::shortcuts::ShortcutScope::Chat)
+        .map(|e| format!("{} {}", e.chord, e.action))
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 /// Routes a composer intent: idle sends go to the host, busy intents go to the queue.
@@ -568,6 +624,10 @@ mod tests {
                     model_tooltip: String::new(),
                     target_label: Some("pid 40 hello".into()),
                     surface_label: "127.0.0.1:7410".into(),
+                    mentions: vec![popover::Mention::new(
+                        popover::MentionKind::Target,
+                        "pid 40 hello",
+                    )],
                 };
                 actions = draw_agents_page(ui, &t, &page, view, draft, &slot, focus);
                 used = ui.min_rect();
@@ -633,6 +693,240 @@ mod tests {
         }
     }
 
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        popover::key_event(key, modifiers)
+    }
+
+    #[test]
+    fn ask_agent_while_busy_focuses_with_caret_at_end_and_enter_queues() {
+        let ctx = egui::Context::default();
+        let chat = ready_chat(true);
+        let run = RunSnapshot {
+            turn_id: Some("t-7".into()),
+            state: RunState::Running,
+            ..Default::default()
+        };
+        let mut view = ChatViewState::default();
+        let mut draft = "my note".to_string();
+        apply_ask_agent(&mut draft, "[Memory] About pid 40 0x401000\nQuestion: ");
+        let size = Vec2::new(1152.0, 760.0);
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            Some(&run),
+            &mut view,
+            &mut draft,
+            true,
+            vec![],
+        );
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            Some(&run),
+            &mut view,
+            &mut draft,
+            false,
+            vec![],
+        );
+        assert!(ctx.memory(|m| m.has_focus(composer::draft_id())));
+        let st = egui::text_edit::TextEditState::load(&ctx, composer::draft_id()).expect("state");
+        let caret = st.cursor.char_range().expect("caret").primary.index;
+        assert_eq!(caret, draft.chars().count(), "caret at end of the prefill");
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            Some(&run),
+            &mut view,
+            &mut draft,
+            false,
+            vec![
+                egui::Event::Text("why 42?".into()),
+                key(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        assert!(
+            draft.is_empty(),
+            "Enter while busy queued the prefilled prompt"
+        );
+        assert_eq!(view.queue.len(), 1);
+    }
+
+    #[test]
+    fn slash_clear_from_the_popover_empties_the_queue_without_sending() {
+        let ctx = egui::Context::default();
+        let chat = ready_chat(true);
+        let mut view = ChatViewState::default();
+        view.queue.push("one");
+        view.queue.push("two");
+        let mut draft = String::new();
+        let size = Vec2::new(1152.0, 760.0);
+        page_frame(&ctx, size, &chat, None, &mut view, &mut draft, true, vec![]);
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![egui::Event::Text("/cle".into())],
+        );
+        assert!(view.composer.popover.is_open());
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(view.queue.is_empty());
+        assert!(draft.is_empty(), "the command token is removed");
+        assert_eq!(view.notice.as_deref(), Some("Queued follow-ups cleared."));
+        assert!(chat_help_text().contains("Ctrl+Enter"));
+    }
+
+    #[test]
+    fn at_mention_inserts_a_live_target_reference_at_the_caret() {
+        let ctx = egui::Context::default();
+        let chat = ready_chat(false);
+        let mut view = ChatViewState::default();
+        let mut draft = String::new();
+        let size = Vec2::new(1152.0, 760.0);
+        page_frame(&ctx, size, &chat, None, &mut view, &mut draft, true, vec![]);
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![egui::Event::Text("inspect @pid".into())],
+        );
+        assert_eq!(
+            view.composer.popover.kind(),
+            Some(popover::PopoverKind::Mention)
+        );
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        assert_eq!(draft, "inspect [target pid 40 hello] ");
+        assert!(ctx.memory(|m| m.has_focus(composer::draft_id())));
+        assert!(!view.composer.popover.is_open());
+    }
+
+    #[test]
+    fn popover_keys_navigate_and_esc_closes_without_blurring_the_composer() {
+        let ctx = egui::Context::default();
+        let chat = ready_chat(false);
+        let mut view = ChatViewState::default();
+        let mut draft = String::new();
+        let size = Vec2::new(1152.0, 760.0);
+        let focused = |ctx: &egui::Context| ctx.memory(|m| m.has_focus(composer::draft_id()));
+        page_frame(&ctx, size, &chat, None, &mut view, &mut draft, true, vec![]);
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![egui::Event::Text("/".into())],
+        );
+        assert!(view.composer.popover.is_open());
+        for (k, want) in [
+            (egui::Key::ArrowDown, 1),
+            (egui::Key::ArrowDown, 2),
+            (egui::Key::ArrowUp, 1),
+        ] {
+            page_frame(
+                &ctx,
+                size,
+                &chat,
+                None,
+                &mut view,
+                &mut draft,
+                false,
+                vec![key(k, egui::Modifiers::NONE)],
+            );
+            assert_eq!(view.composer.popover.selected, want);
+            assert!(focused(&ctx), "arrow keys must not move focus");
+        }
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert!(!view.composer.popover.is_open());
+        assert!(focused(&ctx), "Esc closes the popover first");
+        assert_eq!(draft, "/");
+
+        view.composer.mode_menu_open = true;
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![],
+        );
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert!(!view.composer.mode_menu_open);
+        assert!(focused(&ctx), "Esc closes the mode menu first");
+
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![],
+        );
+        assert!(!focused(&ctx), "a later Esc leaves the composer");
+    }
+
     #[test]
     fn empty_transcript_shows_the_welcome_view() {
         let ctx = egui::Context::default();
@@ -662,6 +956,7 @@ mod tests {
                         model_tooltip: String::new(),
                         target_label: None,
                         surface_label: "127.0.0.1:7410".into(),
+                        mentions: Vec::new(),
                     };
                     draw_agents_page(ui, &t, &page, &mut view, &mut draft, &slot, false);
                 });
