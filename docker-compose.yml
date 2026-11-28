@@ -15,6 +15,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        RUST_VERSION: ${PETARD_RUST_VERSION:-1.91.1}
+        PETARD_RUST_NATIVE_DEPS: ${PETARD_RUST_NATIVE_DEPS:-1}
     image: petard-control:phase4
     container_name: petard-control
     ports:
@@ -39,6 +42,11 @@ services:
       PETARD_MODEL_FAST: ${PETARD_MODEL_FAST:-}
       PETARD_MODEL_MAX_ROUNDS: ${PETARD_MODEL_MAX_ROUNDS:-}
       PETARD_HOST_TOKEN: ${PETARD_HOST_TOKEN:-}
+      # Rust/Cargo build & test timeouts (seconds) and optional parallelism cap.
+      PETARD_BUILD_TIMEOUT_SECS: ${PETARD_BUILD_TIMEOUT_SECS:-600}
+      PETARD_TEST_TIMEOUT_SECS: ${PETARD_TEST_TIMEOUT_SECS:-900}
+      CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-}
+      TMPDIR: /workspace/.petard/tmp
     # Isolation defaults for Phase 0. ptrace requires SYS_PTRACE.
     # I2 git clone needs outbound HTTPS (default bridge NAT).
     cap_drop:
