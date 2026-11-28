@@ -1,0 +1,739 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Structured `exec_test` requests: strict argv tokens, per-toolchain command lines, and
+//! test summary parsing. Every command is an argv array for `Command::new`; nothing is
+//! ever handed to a shell.
+
+use anyhow::{bail, Result};
+use serde_json::Value;
+
+pub const MAX_LIST_ITEMS: usize = 16;
+pub const MAX_TOKEN_CHARS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestKind {
+    Test,
+    Fmt,
+    Clippy,
+    Check,
+}
+
+impl TestKind {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.unwrap_or("test") {
+            "" | "test" => Ok(Self::Test),
+            "fmt" => Ok(Self::Fmt),
+            "clippy" => Ok(Self::Clippy),
+            "check" => Ok(Self::Check),
+            other => bail!("kind must be test|fmt|clippy|check (got {other:?})"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Test => "test",
+            Self::Fmt => "fmt",
+            Self::Clippy => "clippy",
+            Self::Check => "check",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetScope {
+    Default,
+    Lib,
+    Bins,
+    AllTargets,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestRequest {
+    pub kind: TestKind,
+    pub targets: TargetScope,
+    pub package: Option<String>,
+    pub filter: Option<String>,
+    pub skip: Vec<String>,
+    pub features: Vec<String>,
+    pub locked: bool,
+    pub nocapture: bool,
+    pub no_default_features: bool,
+    pub deny_warnings: bool,
+    /// Single-file Rust (no Cargo.toml): the `.rs` file to test, format, or check.
+    pub source: Option<String>,
+}
+
+fn allowed_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.' | '/' | '+' | '@')
+}
+
+/// One argv token from the model: a package, filter, skip name, feature, or path. Rejects
+/// anything that could be read as a flag, escape the project, or mean something to a shell.
+pub fn validate_token(field: &str, s: &str) -> Result<()> {
+    if s.is_empty() {
+        bail!("{field} must not be empty");
+    }
+    if s.chars().count() > MAX_TOKEN_CHARS {
+        bail!("{field} is longer than {MAX_TOKEN_CHARS} characters");
+    }
+    if s.starts_with('-') {
+        bail!("{field} must not start with '-' (got {s:?})");
+    }
+    if s.contains("..") {
+        bail!("{field} must not contain '..' (got {s:?})");
+    }
+    if let Some(c) = s.chars().find(|c| !allowed_char(*c)) {
+        bail!("{field} contains {c:?}; allowed characters are letters, digits and _ - : . / + @");
+    }
+    Ok(())
+}
+
+fn opt_bool(args: &Value, key: &str, default: bool) -> Result<bool> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => bail!("{key} must be a boolean"),
+    }
+}
+
+pub fn opt_token(args: &Value, key: &str) -> Result<Option<String>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            validate_token(key, s)?;
+            Ok(Some(s.clone()))
+        }
+        Some(_) => bail!("{key} must be a string"),
+    }
+}
+
+pub fn token_list(args: &Value, key: &str) -> Result<Vec<String>> {
+    let items = match args.get(key) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => bail!("{key} must be an array of strings"),
+    };
+    if items.len() > MAX_LIST_ITEMS {
+        bail!("{key} has {} entries (max {MAX_LIST_ITEMS})", items.len());
+    }
+    items
+        .iter()
+        .map(|item| match item {
+            Value::String(s) => validate_token(key, s).map(|_| s.clone()),
+            _ => bail!("{key} must be an array of strings"),
+        })
+        .collect()
+}
+
+pub fn parse_request(args: &Value) -> Result<TestRequest> {
+    if !(args.is_object() || args.is_null()) {
+        bail!("exec_test arguments must be an object");
+    }
+    let kind = TestKind::parse(match args.get("kind") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => bail!("kind must be a string"),
+    })?;
+    let lib = opt_bool(args, "lib", false)?;
+    let bins = opt_bool(args, "bins", false)?;
+    let all_targets = opt_bool(args, "all_targets", false)?;
+    let targets = match (lib, bins, all_targets) {
+        (false, false, false) => TargetScope::Default,
+        (true, false, false) => TargetScope::Lib,
+        (false, true, false) => TargetScope::Bins,
+        (false, false, true) => TargetScope::AllTargets,
+        _ => bail!("pick at most one of lib, bins, all_targets"),
+    };
+    let req = TestRequest {
+        kind,
+        targets,
+        package: opt_token(args, "package")?,
+        filter: opt_token(args, "filter")?,
+        skip: token_list(args, "skip")?,
+        features: token_list(args, "features")?,
+        locked: opt_bool(args, "locked", false)?,
+        nocapture: opt_bool(args, "nocapture", false)?,
+        no_default_features: opt_bool(args, "no_default_features", false)?,
+        deny_warnings: opt_bool(args, "deny_warnings", true)?,
+        source: opt_token(args, "source")?,
+    };
+    if kind != TestKind::Test && (req.filter.is_some() || !req.skip.is_empty() || req.nocapture) {
+        bail!("filter, skip and nocapture only apply to kind=test");
+    }
+    if kind == TestKind::Fmt
+        && (targets != TargetScope::Default
+            || !req.features.is_empty()
+            || req.no_default_features
+            || req.locked)
+    {
+        bail!("kind=fmt takes no target, feature or locked options");
+    }
+    Ok(req)
+}
+
+/// Shared Cargo selection flags, in the order Cargo documents them.
+pub fn cargo_selection_args(
+    locked: bool,
+    package: Option<&str>,
+    targets: TargetScope,
+    no_default_features: bool,
+    features: &[String],
+) -> Vec<String> {
+    let mut v = Vec::new();
+    if locked {
+        v.push("--locked".to_string());
+    }
+    if let Some(p) = package {
+        v.push("-p".to_string());
+        v.push(p.to_string());
+    }
+    match targets {
+        TargetScope::Default => {}
+        TargetScope::Lib => v.push("--lib".to_string()),
+        TargetScope::Bins => v.push("--bins".to_string()),
+        TargetScope::AllTargets => v.push("--all-targets".to_string()),
+    }
+    if no_default_features {
+        v.push("--no-default-features".to_string());
+    }
+    if !features.is_empty() {
+        v.push("--features".to_string());
+        v.push(features.join(","));
+    }
+    v
+}
+
+/// Arguments after `--` for a libtest binary (Cargo or a single-file `rustc --test` build).
+pub fn libtest_args(req: &TestRequest) -> Vec<String> {
+    let mut v = Vec::new();
+    for s in &req.skip {
+        v.push("--skip".to_string());
+        v.push(s.clone());
+    }
+    if req.nocapture {
+        v.push("--nocapture".to_string());
+    }
+    v
+}
+
+/// Full argv for a Cargo project, starting with `cargo`.
+pub fn cargo_argv(req: &TestRequest) -> Vec<String> {
+    let mut v = vec!["cargo".to_string(), req.kind.as_str().to_string()];
+    if req.kind == TestKind::Fmt {
+        match &req.package {
+            Some(p) => v.extend(["-p".to_string(), p.clone()]),
+            None => v.push("--all".to_string()),
+        }
+        v.extend(["--".to_string(), "--check".to_string()]);
+        return v;
+    }
+    v.extend(cargo_selection_args(
+        req.locked,
+        req.package.as_deref(),
+        req.targets,
+        req.no_default_features,
+        &req.features,
+    ));
+    match req.kind {
+        TestKind::Test => {
+            if let Some(f) = &req.filter {
+                v.push(f.clone());
+            }
+            let rest = libtest_args(req);
+            if !rest.is_empty() {
+                v.push("--".to_string());
+                v.extend(rest);
+            }
+        }
+        TestKind::Clippy if req.deny_warnings => {
+            v.extend(["--".to_string(), "-D".to_string(), "warnings".to_string()]);
+        }
+        _ => {}
+    }
+    v
+}
+
+/// Python and Node accept only kind=test and a filter.
+pub fn reject_cargo_only(req: &TestRequest, toolchain: &str) -> Result<()> {
+    if req.kind != TestKind::Test {
+        bail!(
+            "{toolchain} supports kind=test only (got {})",
+            req.kind.as_str()
+        );
+    }
+    if req.targets != TargetScope::Default
+        || req.package.is_some()
+        || !req.skip.is_empty()
+        || !req.features.is_empty()
+        || req.no_default_features
+        || req.locked
+        || req.nocapture
+    {
+        bail!("{toolchain} exec_test takes only kind and filter");
+    }
+    Ok(())
+}
+
+pub fn python_argv(req: &TestRequest) -> Vec<String> {
+    let mut v = vec![
+        "python3".to_string(),
+        "-m".to_string(),
+        "unittest".to_string(),
+    ];
+    match &req.filter {
+        Some(f) => v.push(f.clone()),
+        None => v.push("discover".to_string()),
+    }
+    v
+}
+
+pub fn node_argv(req: &TestRequest) -> Vec<String> {
+    let mut v = vec!["node".to_string(), "--test".to_string()];
+    if let Some(f) = &req.filter {
+        v.push(format!("--test-name-pattern={f}"));
+    }
+    v
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TestSummary {
+    pub passed: Option<u32>,
+    pub failed: Option<u32>,
+    pub ignored: Option<u32>,
+    pub summary: String,
+    pub first_failure: Option<String>,
+}
+
+fn count_before(part: &str, word: &str) -> Option<u32> {
+    let mut it = part.split_whitespace();
+    let n = it.next()?.parse().ok()?;
+    (it.next()? == word).then_some(n)
+}
+
+/// Sums every libtest `test result:` line (Cargo prints one per unit, integration and doc
+/// test binary) and names the first failing test or compiler error.
+pub fn parse_cargo_summary(output: &str) -> TestSummary {
+    let (mut passed, mut failed, mut ignored) = (0u32, 0u32, 0u32);
+    let mut suites = 0u32;
+    let mut any_failed = false;
+    for line in output.lines() {
+        let Some(rest) = line.trim().strip_prefix("test result: ") else {
+            continue;
+        };
+        let Some((status, counts)) = rest.split_once('.') else {
+            continue;
+        };
+        suites += 1;
+        any_failed |= status.trim() != "ok";
+        for part in counts.split(';') {
+            if let Some(n) = count_before(part, "passed") {
+                passed = passed.saturating_add(n);
+            } else if let Some(n) = count_before(part, "failed") {
+                failed = failed.saturating_add(n);
+            } else if let Some(n) = count_before(part, "ignored") {
+                ignored = ignored.saturating_add(n);
+            }
+        }
+    }
+    let first_failure = first_problem(output);
+    if suites == 0 {
+        return TestSummary {
+            first_failure,
+            ..TestSummary::default()
+        };
+    }
+    let status = if any_failed || failed > 0 {
+        "FAILED"
+    } else {
+        "ok"
+    };
+    let mut summary = format!("{status}. {passed} passed; {failed} failed; {ignored} ignored");
+    if suites > 1 {
+        summary.push_str(&format!(" ({suites} test suites)"));
+    }
+    TestSummary {
+        passed: Some(passed),
+        failed: Some(failed),
+        ignored: Some(ignored),
+        summary,
+        first_failure,
+    }
+}
+
+/// First failing libtest name, else the first compiler / clippy error, else a rustfmt diff.
+pub fn first_problem(output: &str) -> Option<String> {
+    let failed_test = output.lines().find_map(|l| {
+        let l = l.trim();
+        l.strip_prefix("test ")
+            .and_then(|r| r.strip_suffix(" ... FAILED"))
+            .map(str::to_string)
+    });
+    failed_test
+        .or_else(|| {
+            output
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("error[") || l.starts_with("error:"))
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            output
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("Diff in "))
+                .map(str::to_string)
+        })
+}
+
+/// `python3 -m unittest`: `Ran N tests` then `OK (skipped=1)` or `FAILED (failures=1, ...)`.
+pub fn parse_unittest_summary(output: &str) -> TestSummary {
+    let ran = output.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix("Ran ")
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse::<u32>().ok())
+    });
+    let first_failure = output.lines().find_map(|l| {
+        let l = l.trim();
+        l.strip_prefix("FAIL: ")
+            .or_else(|| l.strip_prefix("ERROR: "))
+            .map(str::to_string)
+    });
+    let Some(ran) = ran else {
+        return TestSummary {
+            first_failure,
+            ..TestSummary::default()
+        };
+    };
+    let verdict = output
+        .lines()
+        .map(str::trim)
+        .find(|l| *l == "OK" || l.starts_with("OK (") || l.starts_with("FAILED"))
+        .unwrap_or("");
+    let field = |name: &str| -> u32 {
+        verdict
+            .split(['(', ')', ','])
+            .filter_map(|p| p.trim().strip_prefix(name)?.strip_prefix('='))
+            .find_map(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    let failed = field("failures").saturating_add(field("errors"));
+    let ignored = field("skipped");
+    let passed = ran.saturating_sub(failed).saturating_sub(ignored);
+    TestSummary {
+        passed: Some(passed),
+        failed: Some(failed),
+        ignored: Some(ignored),
+        summary: format!("Ran {ran} tests: {passed} passed; {failed} failed; {ignored} skipped"),
+        first_failure,
+    }
+}
+
+/// `node --test`: TAP `# pass N` / `# fail N` / `# skipped N` (the spec reporter prints the same
+/// words behind an info glyph).
+pub fn parse_node_summary(output: &str) -> TestSummary {
+    let mut found = false;
+    let (mut passed, mut failed, mut ignored) = (0u32, 0u32, 0u32);
+    for line in output.lines() {
+        let l = line.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        let mut it = l.split_whitespace();
+        let (Some(word), Some(n), None) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        let Ok(n) = n.parse::<u32>() else {
+            continue;
+        };
+        match word {
+            "pass" => passed = n,
+            "fail" => failed = n,
+            "skipped" => ignored = n,
+            _ => continue,
+        }
+        found = true;
+    }
+    let first_failure = output.lines().find_map(|l| {
+        let l = l.trim();
+        l.strip_prefix("not ok ")
+            .and_then(|r| r.split_once(" - "))
+            .map(|(_, name)| name.to_string())
+    });
+    if !found {
+        return TestSummary {
+            first_failure,
+            ..TestSummary::default()
+        };
+    }
+    TestSummary {
+        passed: Some(passed),
+        failed: Some(failed),
+        ignored: Some(ignored),
+        summary: format!("{passed} passed; {failed} failed; {ignored} skipped"),
+        first_failure,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn req(args: Value) -> TestRequest {
+        parse_request(&args).unwrap()
+    }
+
+    fn err(args: Value) -> String {
+        parse_request(&args).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn tokens_that_could_inject_flags_or_shell_syntax_are_rejected() {
+        for bad in [
+            "--config",
+            "-Zunstable-options",
+            "; rm -rf /",
+            "a;b",
+            "a|b",
+            "a&b",
+            "$(id)",
+            "`id`",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "nul\0byte",
+            "../outside",
+            "a/../b",
+            "x>y",
+            "x<y",
+            "*",
+            "q?",
+            "'quoted'",
+            "\"quoted\"",
+            "back\\slash",
+            "a,b",
+            "",
+        ] {
+            assert!(validate_token("filter", bad).is_err(), "{bad:?} accepted");
+        }
+        let long = "a".repeat(MAX_TOKEN_CHARS + 1);
+        assert!(validate_token("filter", &long).is_err());
+        for good in [
+            "modules::wake",
+            "bitkitcore",
+            "serde/derive",
+            "tokio-util",
+            "name@1.2.3",
+            "c++",
+            "tests/unit.rs",
+            "a.b_c",
+        ] {
+            validate_token("filter", good).unwrap();
+        }
+        validate_token("filter", &"a".repeat(MAX_TOKEN_CHARS)).unwrap();
+    }
+
+    #[test]
+    fn request_fields_are_type_checked_and_bounded() {
+        assert!(err(json!({ "kind": "bench" })).contains("kind must be"));
+        assert!(err(json!({ "kind": 3 })).contains("kind must be a string"));
+        assert!(err(json!({ "package": 5 })).contains("package must be a string"));
+        assert!(err(json!({ "skip": "one" })).contains("array of strings"));
+        assert!(err(json!({ "skip": [1] })).contains("array of strings"));
+        assert!(err(json!({ "features": ["--all-features"] })).contains("'-'"));
+        let too_many: Vec<String> = (0..=MAX_LIST_ITEMS).map(|i| format!("t{i}")).collect();
+        assert!(err(json!({ "skip": too_many })).contains("max 16"));
+        assert!(err(json!({ "features": too_many })).contains("max 16"));
+        let ok: Vec<String> = (0..MAX_LIST_ITEMS).map(|i| format!("t{i}")).collect();
+        assert_eq!(req(json!({ "skip": ok })).skip.len(), MAX_LIST_ITEMS);
+        assert!(err(json!({ "lib": true, "all_targets": true })).contains("at most one"));
+        assert!(err(json!({ "lib": "yes" })).contains("boolean"));
+        assert!(err(json!({ "kind": "clippy", "filter": "x" })).contains("only apply"));
+        assert!(err(json!({ "kind": "fmt", "lib": true })).contains("kind=fmt"));
+        assert!(err(json!([1, 2])).contains("must be an object"));
+    }
+
+    #[test]
+    fn cargo_command_lines_match_the_plan() {
+        let test = req(json!({
+            "lib": true,
+            "package": "bitkitcore",
+            "filter": "modules::wake",
+            "skip": ["modules::blocktank"],
+            "locked": true,
+            "nocapture": true,
+            "features": ["a", "b/c"],
+            "no_default_features": true
+        }));
+        assert_eq!(
+            cargo_argv(&test).join(" "),
+            "cargo test --locked -p bitkitcore --lib --no-default-features --features a,b/c \
+             modules::wake -- --skip modules::blocktank --nocapture"
+        );
+        assert_eq!(cargo_argv(&req(json!({}))).join(" "), "cargo test");
+        assert_eq!(
+            cargo_argv(&req(json!({ "kind": "fmt" }))).join(" "),
+            "cargo fmt --all -- --check"
+        );
+        assert_eq!(
+            cargo_argv(&req(json!({ "kind": "fmt", "package": "core" }))).join(" "),
+            "cargo fmt -p core -- --check"
+        );
+        assert_eq!(
+            cargo_argv(&req(json!({ "kind": "clippy", "all_targets": true }))).join(" "),
+            "cargo clippy --all-targets -- -D warnings"
+        );
+        assert_eq!(
+            cargo_argv(&req(json!({ "kind": "clippy", "deny_warnings": false }))).join(" "),
+            "cargo clippy"
+        );
+        assert_eq!(
+            cargo_argv(&req(
+                json!({ "kind": "check", "lib": true, "locked": true })
+            ))
+            .join(" "),
+            "cargo check --locked --lib"
+        );
+    }
+
+    #[test]
+    fn python_and_node_take_only_a_filter() {
+        let r = req(json!({ "filter": "tests.test_math" }));
+        assert_eq!(
+            python_argv(&r).join(" "),
+            "python3 -m unittest tests.test_math"
+        );
+        assert_eq!(
+            python_argv(&req(json!({}))).join(" "),
+            "python3 -m unittest discover"
+        );
+        assert_eq!(
+            node_argv(&r).join(" "),
+            "node --test --test-name-pattern=tests.test_math"
+        );
+        reject_cargo_only(&r, "python3").unwrap();
+        assert!(reject_cargo_only(&req(json!({ "kind": "fmt" })), "node22").is_err());
+        assert!(reject_cargo_only(&req(json!({ "lib": true })), "node22").is_err());
+    }
+
+    #[test]
+    fn cargo_summary_sums_every_test_binary() {
+        let out = "\
+running 3 tests
+test a ... ok
+test b ... ignored
+test c ... ok
+
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+running 2 tests
+test it::one ... ok
+test it::two ... FAILED
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+        let s = parse_cargo_summary(out);
+        assert_eq!((s.passed, s.failed, s.ignored), (Some(3), Some(1), Some(1)));
+        assert_eq!(
+            s.summary,
+            "FAILED. 3 passed; 1 failed; 1 ignored (2 test suites)"
+        );
+        assert_eq!(s.first_failure.as_deref(), Some("it::two"));
+
+        let one = parse_cargo_summary(
+            "test result: ok. 42 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out",
+        );
+        assert_eq!(one.summary, "ok. 42 passed; 0 failed; 3 ignored");
+        assert_eq!(one.first_failure, None);
+
+        let compile = parse_cargo_summary(
+            "   Compiling demo v0.1.0\nerror[E0425]: cannot find value `x` in this scope\n\
+             error: could not compile `demo`\n",
+        );
+        assert_eq!((compile.passed, compile.summary.as_str()), (None, ""));
+        assert_eq!(
+            compile.first_failure.as_deref(),
+            Some("error[E0425]: cannot find value `x` in this scope")
+        );
+        assert_eq!(
+            first_problem("Diff in /w/src/lib.rs at line 1:\n-fn a(){}\n").as_deref(),
+            Some("Diff in /w/src/lib.rs at line 1:")
+        );
+    }
+
+    #[test]
+    fn smoke_script_checks_and_injections_match_the_validator() {
+        let script = include_str!("../../../examples/smoke_toolchain_rust.py");
+        for needle in [
+            "/api/host/exec_test",
+            "\"/api/review\"",
+            "c.tool(\"project\")",
+            "--self-test",
+            "\"verified\"",
+        ] {
+            assert!(script.contains(needle), "smoke script lost {needle}");
+        }
+        for (fragment, body) in [
+            ("{\"kind\": \"fmt\"}", json!({ "kind": "fmt" })),
+            (
+                "{\"kind\": \"clippy\", \"lib\": True}",
+                json!({ "kind": "clippy", "lib": true }),
+            ),
+            (
+                "{\"kind\": \"test\", \"lib\": True, \"skip\": [\"tests::slow_network\"]}",
+                json!({ "kind": "test", "lib": true, "skip": ["tests::slow_network"] }),
+            ),
+        ] {
+            assert!(script.contains(fragment), "{fragment}");
+            parse_request(&body).unwrap();
+        }
+        for (fragment, body) in [
+            (
+                "\"; rm -rf /\"",
+                json!({ "kind": "test", "filter": "; rm -rf /" }),
+            ),
+            (
+                "\"--config=build.rustc='sh'\"",
+                json!({ "kind": "test", "filter": "--config=build.rustc='sh'" }),
+            ),
+            (
+                "[\"../etc\"]",
+                json!({ "kind": "test", "skip": ["../etc"] }),
+            ),
+            (
+                "\"package\": \"a b\"",
+                json!({ "kind": "test", "package": "a b" }),
+            ),
+        ] {
+            assert!(script.contains(fragment), "{fragment}");
+            assert!(parse_request(&body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn unittest_and_node_summaries() {
+        let py = parse_unittest_summary(
+            "F.s\n=====\nFAIL: test_add (tests.T.test_add)\n-----\nRan 3 tests in 0.001s\n\n\
+             FAILED (failures=1, skipped=1)\n",
+        );
+        assert_eq!(
+            (py.passed, py.failed, py.ignored),
+            (Some(1), Some(1), Some(1))
+        );
+        assert_eq!(
+            py.first_failure.as_deref(),
+            Some("test_add (tests.T.test_add)")
+        );
+        let ok = parse_unittest_summary("..\nRan 2 tests in 0.0s\n\nOK\n");
+        assert_eq!((ok.passed, ok.failed), (Some(2), Some(0)));
+
+        let node = parse_node_summary(
+            "TAP version 13\nnot ok 2 - adds\n# tests 3\n# pass 2\n# fail 1\n# skipped 0\n",
+        );
+        assert_eq!(
+            (node.passed, node.failed, node.ignored),
+            (Some(2), Some(1), Some(0))
+        );
+        assert_eq!(node.first_failure.as_deref(), Some("adds"));
+        assert_eq!(parse_node_summary("nothing here").passed, None);
+    }
+}

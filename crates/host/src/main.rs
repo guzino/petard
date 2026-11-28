@@ -3,6 +3,7 @@
 
 //! Petard agent host: session, stub/model turns (H2), project mounts, chat → MCP tools.
 
+mod exec_test;
 mod mount;
 mod project_store;
 mod provider;
@@ -858,7 +859,9 @@ async fn push_agent_state(
         }
         let last_agent = batch.iter().rposition(|p| p.path == "/events/agent_state");
         let last_chat = batch.iter().rposition(|p| p.path == "/events/chat_state");
-        let last_project = batch.iter().rposition(|p| p.path == "/events/project_state");
+        let last_project = batch
+            .iter()
+            .rposition(|p| p.path == "/events/project_state");
         let last_job = batch.iter().rposition(|p| p.path == "/events/project_job");
         for (i, Publish { path, body, ack }) in batch.into_iter().enumerate() {
             let keep = match path {
@@ -978,7 +981,10 @@ async fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !matches!(kind.as_str(), "chat" | "local" | "upload" | "clone" | "github") {
+    if !matches!(
+        kind.as_str(),
+        "chat" | "local" | "upload" | "clone" | "github"
+    ) {
         return Err(anyhow!(
             "kind must be chat, local, upload, clone, or github"
         ));
@@ -1023,7 +1029,9 @@ async fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
         ));
     }
     if matches!(kind.as_str(), "clone" | "github") && raw_source.is_none() {
-        return Err(anyhow!("{kind} requires source (https://... repository URL)"));
+        return Err(anyhow!(
+            "{kind} requires source (https://... repository URL)"
+        ));
     }
     let default_toolchain = if matches!(kind.as_str(), "local" | "upload" | "clone" | "github") {
         "auto"
@@ -1063,8 +1071,8 @@ async fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
                     }
                 }
                 let id = project_store::generate_project_id(&name);
-                let ws_canon = std::fs::canonicalize(workspace)
-                    .unwrap_or_else(|_| workspace.to_path_buf());
+                let ws_canon =
+                    std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
                 let rel_display = local_dir
                     .strip_prefix(&ws_canon)
                     .map(|p| p.display().to_string())
@@ -2205,7 +2213,8 @@ async fn enforce_target_action(
             }),
         )),
         TargetAction::KeepFrozen => {
-            let _ = control_debug(&surface, token.as_deref(), "/api/debug/interrupt", "pause").await;
+            let _ =
+                control_debug(&surface, token.as_deref(), "/api/debug/interrupt", "pause").await;
             Ok(())
         }
         TargetAction::Kill => {
@@ -2970,10 +2979,9 @@ async fn handle_project_upload(
     let dest = mount::project_dir(&workspace, &id);
     let tmp_clone = tmp_path.clone();
     let dest_clone = dest.clone();
-    let extract_res = tokio::task::spawn_blocking(move || {
-        mount::extract_zip_file_safe(&tmp_clone, &dest_clone)
-    })
-    .await;
+    let extract_res =
+        tokio::task::spawn_blocking(move || mount::extract_zip_file_safe(&tmp_clone, &dest_clone))
+            .await;
 
     let file_count = match extract_res {
         Ok(Ok(n)) => n,
@@ -3042,10 +3050,7 @@ async fn handle_project_open(state: &Arc<Mutex<HostState>>, body_json: &Value) -
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return (
-            400,
-            json!({ "ok": false, "error": "project_id required" }),
-        );
+        return (400, json!({ "ok": false, "error": "project_id required" }));
     };
     let restore_chat = body_json
         .get("restore_chat")
@@ -3250,7 +3255,9 @@ async fn handle_project_close(state: &Arc<Mutex<HostState>>, body_json: &Value) 
     let review_cleared = match review_client::clear_session(&surface, token.as_deref()).await {
         Ok(_) => true,
         Err(e) => {
-            tracing::debug!("review session clear failed (control unreachable or older build): {e:#}");
+            tracing::debug!(
+                "review session clear failed (control unreachable or older build): {e:#}"
+            );
             false
         }
     };
@@ -3290,7 +3297,10 @@ async fn handle_project_delete(state: &Arc<Mutex<HostState>>, raw_id: &str) -> (
     };
     match project_store::delete_project(&workspace, &id) {
         Ok(true) => (200, json!({ "ok": true, "deleted_project_id": id })),
-        Ok(false) => (404, json!({ "ok": false, "error": "not_found", "project_id": id })),
+        Ok(false) => (
+            404,
+            json!({ "ok": false, "error": "not_found", "project_id": id }),
+        ),
         Err(e) => (500, json!({ "ok": false, "error": e.to_string() })),
     }
 }
@@ -3560,6 +3570,43 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
             }
         }
+        ("POST", "/exec_test") => {
+            let prepared = {
+                let st = state.lock().await;
+                let control = st.control.clone();
+                st.project
+                    .clone()
+                    .ok_or_else(|| anyhow!("no active project"))
+                    .and_then(|p| {
+                        let root = workspace_fs::require_project_root(Some(&p))?;
+                        let profile = toolchain::ToolchainProfile::parse(&p.toolchain)?;
+                        Ok((root, profile, control))
+                    })
+            };
+            match prepared {
+                Ok((root, profile, control)) => {
+                    match toolchain::exec_test(&root, profile, &body_json).await {
+                        Ok(v) => {
+                            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let ms = v.get("duration_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let summary = turn::exec_test_args_summary(&body_json);
+                            turn::emit_host_op_pub("exec_test", &summary, ok, None, ms).await;
+                            turn::record_exec_test_via(&control, &body_json, &v).await;
+                            state.lock().await.push_board_op("exec_test", ok, ms);
+                            (200, v)
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let summary = turn::exec_test_args_summary(&body_json);
+                            turn::emit_host_op_pub("exec_test", &summary, false, Some(&msg), 0)
+                                .await;
+                            (400, json!({ "ok": false, "error": msg }))
+                        }
+                    }
+                }
+                Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
+            }
+        }
         ("POST", "/run_binary") => {
             let prepared = {
                 let st = state.lock().await;
@@ -3672,7 +3719,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     "/run/control", "/run/mode",
                     "/projects", "/project", "/project/open", "/project/close", "/chat",
                     "/workspace/list", "/workspace/read", "/workspace/write",
-                    "/toolchains", "/exec_build", "/run_binary", "/review/feedback",
+                    "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",
                     "/test/script"
                 ]
             }),
@@ -4232,16 +4279,17 @@ pub(crate) mod tests {
         let repo_dir = ws.join("repos").join("bitkit-demo");
         std::fs::create_dir_all(repo_dir.join("src")).unwrap();
         std::fs::write(repo_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
-        std::fs::write(repo_dir.join("src/lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            "pub fn ok() -> bool { true }\n",
+        )
+        .unwrap();
         state.lock().await.workspace = ws.clone();
 
         // Traversal and outside-mount paths must fail with 400 and leave project unset.
         for bad in ["../outside", "repos/../../outside", "/etc", ".petard", ""] {
-            let (code, err) = handle_project_create(
-                &state,
-                &json!({ "kind": "local", "source": bad }),
-            )
-            .await;
+            let (code, err) =
+                handle_project_create(&state, &json!({ "kind": "local", "source": bad })).await;
             assert_eq!(code, 400, "expected 400 for {bad:?}, got {err}");
             assert_eq!(err["ok"], false);
             assert!(state.lock().await.project.is_none());
@@ -4451,7 +4499,10 @@ pub(crate) mod tests {
         assert_eq!(code, 202, "{resp}");
         assert_eq!(resp["async"], true);
         let resp_str = resp.to_string();
-        assert!(!resp_str.contains(secret), "202 response leaked token: {resp_str}");
+        assert!(
+            !resp_str.contains(secret),
+            "202 response leaked token: {resp_str}"
+        );
         let job_id = resp["job"]["job_id"].as_str().unwrap().to_string();
 
         // Poll GET /project/jobs/:id
@@ -4561,9 +4612,8 @@ pub(crate) mod tests {
             assert_eq!(done["job"]["state"], "succeeded", "{done}");
             assert_eq!(done["job"]["progress_pct"], 100);
             assert_eq!(done["job"]["toolchain"], "rust-stable");
-            let proj_path = PathBuf::from(
-                done["job"]["project"]["workspace_path"].as_str().unwrap(),
-            );
+            let proj_path =
+                PathBuf::from(done["job"]["project"]["workspace_path"].as_str().unwrap());
             assert!(proj_path.join("Cargo.toml").is_file());
             assert!(proj_path.join(".petard/meta.json").is_file());
 

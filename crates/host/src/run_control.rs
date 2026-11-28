@@ -147,7 +147,9 @@ pub fn classify(tool: &str) -> ToolClass {
         "set_breakpoint" | "remove_breakpoint" => ("breakpoints", true, true),
         "write_memory" | "set_regs" => ("mutate-live", true, true),
         "workspace_write" => ("mutate-source", true, true),
-        "exec_build" | "run_binary" | "record_test" | "record_trace" => ("verify", true, false),
+        "exec_build" | "exec_test" | "run_binary" | "record_test" | "record_trace" => {
+            ("verify", true, false)
+        }
         "apply_constraint" | "snapshot_sandbox" | "restore_snapshot" => ("knowledge", true, false),
         "project" => ("propose", true, false),
         _ => ("unknown", true, true),
@@ -915,6 +917,7 @@ mod tests {
         "workspace_read",
         "workspace_write",
         "exec_build",
+        "exec_test",
         "run_binary",
     ];
 
@@ -945,6 +948,11 @@ mod tests {
         assert!(!classify("read_memory").checkpoint);
         assert!(classify("write_memory").intrusive);
         assert!(!classify("exec_build").intrusive && !classify("project").intrusive);
+        let exec_test = classify("exec_test");
+        assert_eq!(
+            (exec_test.class, exec_test.checkpoint, exec_test.intrusive),
+            ("verify", true, false)
+        );
         assert!(!classify("select_target").intrusive && classify("select_target").checkpoint);
     }
 

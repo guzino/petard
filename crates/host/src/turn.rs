@@ -858,6 +858,12 @@ async fn model_turn_inner(
                     inspect.inspect_done = false;
                 }
             }
+        } else if name == "exec_test" {
+            if *saw_ww {
+                if let Some(ok) = provider::exec_test_verdict(result) {
+                    *rb_ok = Some(ok);
+                }
+            }
         } else if name == "launch" || name == "attach" {
             let ok = result.get("error").is_none()
                 && result.get("skipped").and_then(|x| x.as_bool()) != Some(true);
@@ -1142,6 +1148,9 @@ async fn model_turn_inner(
             if name == "run_binary" {
                 record_run_outcome(&mut client, saw_workspace_write, &args_for_note, &result).await;
             }
+            if name == "exec_test" {
+                record_exec_test_outcome(&mut client, &args_for_note, &result).await;
+            }
             // P3: after live proof + promote, start background rebuild while other
             // tools in this batch (and any model think) continue.
             if name == "workspace_write"
@@ -1162,7 +1171,11 @@ async fn model_turn_inner(
                 }
             }
             update_debugger_from_tool(state, &name, &args_for_note, &result).await;
-            let duration_ms = result.get("build_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            let duration_ms = result
+                .get("build_ms")
+                .or_else(|| result.get("duration_ms"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             if provider::is_host_local_tool(&name) && !skipped {
                 emit_host_op(
                     &name,
@@ -1461,6 +1474,9 @@ async fn model_turn_inner(
                     record_run_outcome(&mut client, saw_workspace_write, &args_for_note, &result)
                         .await;
                 }
+                if name == "exec_test" {
+                    record_exec_test_outcome(&mut client, &args_for_note, &result).await;
+                }
                 update_debugger_from_tool(state, &name, &args_for_note, &result).await;
                 if provider::is_host_local_tool(&name) && !skipped {
                     emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), 0).await;
@@ -1682,6 +1698,30 @@ async fn record_run_outcome(
     }
 }
 
+/// Every `exec_test` that actually ran becomes a Test node. Control stamps the revision and
+/// tree hash, so a later workspace_write marks it stale until the check is re-run.
+async fn record_exec_test_outcome(client: &mut McpClient, args: &Value, result: &Value) {
+    if result.get("exit_code").is_none() {
+        return;
+    }
+    let rt = review_client::record_exec_test_args(args, result);
+    if let Err(e) = client.tool("record_test", rt).await {
+        tracing::debug!("record_test for exec_test skipped: {e:#}");
+    }
+}
+
+/// `record_exec_test_outcome` for `POST /exec_test`, outside a model turn.
+pub async fn record_exec_test_via(control: &str, args: &Value, result: &Value) {
+    if result.get("exit_code").is_none() {
+        return;
+    }
+    let cancel = AtomicBool::new(false);
+    match mcp_handshake(control, &cancel).await {
+        Ok((mut client, _)) => record_exec_test_outcome(&mut client, args, result).await,
+        Err(e) => tracing::debug!("record_test for exec_test skipped: {e:#}"),
+    }
+}
+
 async fn mcp_call_meta(state: &Arc<Mutex<HostState>>, call_id: &str) -> Value {
     let (turn_id, agent_id) = {
         let st = state.lock().await;
@@ -1806,6 +1846,7 @@ async fn maybe_spawn_speculative(
     tracing::info!("speculative rebuild started after promote");
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record_completed_build(
     state: &Arc<Mutex<HostState>>,
     args: &Value,
@@ -1978,6 +2019,7 @@ async fn verify_run_args(state: &Arc<Mutex<HostState>>, last_bin: &Option<String
     json!({ "path": last_bin.clone().unwrap_or_else(|| "a.out".into()) })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_host_local_mechanical(
     control: &str,
     state: &Arc<Mutex<HostState>>,
@@ -2155,7 +2197,7 @@ async fn run_host_local_mechanical(
                 control,
                 state,
                 cancel,
-                client.as_deref_mut(),
+                client,
                 "project",
                 json!({}),
                 turn_tools,
@@ -2274,7 +2316,7 @@ async fn execute_one_tool(
         let op_id = Some(call_id.as_str()).filter(|s| !s.is_empty());
         let work = run_host_local_tool(state, &name, &args, op_id);
         // Builds and runs die with their child; a workspace write always lands whole.
-        let outcome = if matches!(name.as_str(), "exec_build" | "run_binary") {
+        let outcome = if matches!(name.as_str(), "exec_build" | "exec_test" | "run_binary") {
             cancellable(cancel, work).await
         } else {
             work.await
@@ -2368,11 +2410,33 @@ fn host_local_args_summary(name: &str, args: &Value) -> String {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("-");
             format!("path={path}")
         }
+        "exec_test" => exec_test_args_summary(args),
         _ => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             format!("path={path}")
         }
     }
+}
+
+pub fn exec_test_args_summary(args: &Value) -> String {
+    let mut parts = vec![format!(
+        "kind={}",
+        args.get("kind").and_then(|v| v.as_str()).unwrap_or("test")
+    )];
+    for key in ["package", "filter"] {
+        if let Some(v) = args.get(key).and_then(|v| v.as_str()) {
+            parts.push(format!("{key}={v}"));
+        }
+    }
+    for key in ["lib", "bins", "all_targets"] {
+        if args.get(key).and_then(|v| v.as_bool()) == Some(true) {
+            parts.push(key.to_string());
+        }
+    }
+    if let Some(n) = args.get("skip").and_then(|v| v.as_array()).map(Vec::len) {
+        parts.push(format!("skip={n}"));
+    }
+    parts.join(", ")
 }
 
 async fn run_host_local_tool(
@@ -2411,7 +2475,7 @@ async fn run_host_local_tool(
             crate::review_touch(state, rel, op_id, rationale).await;
             Ok(written)
         }
-        "exec_build" | "run_binary" => {
+        "exec_build" | "exec_test" | "run_binary" => {
             let profile = toolchain::ToolchainProfile::parse(
                 st.project
                     .as_ref()
@@ -2421,6 +2485,7 @@ async fn run_host_local_tool(
             drop(st);
             match name {
                 "exec_build" => toolchain::exec_build(&root, profile, args).await,
+                "exec_test" => toolchain::exec_test(&root, profile, args).await,
                 _ => toolchain::run_binary(&root, profile, args).await,
             }
         }
@@ -2760,6 +2825,39 @@ mod tests {
         assert_eq!(take_review_approval(&state).await, Some(5));
         assert_eq!(take_review_approval(&state).await, None);
         assert_eq!(approved_text(5), "Human approved rev 5; stopping edits.");
+    }
+
+    #[test]
+    fn exec_test_summary_names_the_check() {
+        assert_eq!(exec_test_args_summary(&json!({})), "kind=test");
+        assert_eq!(
+            exec_test_args_summary(&json!({
+                "kind": "test", "package": "core", "filter": "wake", "lib": true,
+                "skip": ["a", "b"]
+            })),
+            "kind=test, package=core, filter=wake, lib, skip=2"
+        );
+        assert_eq!(
+            exec_test_args_summary(&json!({ "kind": "fmt" })),
+            "kind=fmt"
+        );
+    }
+
+    #[test]
+    fn reopen_fix_loop_drops_an_exec_test_verified_library_fix() {
+        let mut tools: Vec<String> = ["workspace_write", "exec_test", "project"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (mut saw_ww, mut rb_ok) = (
+            true,
+            provider::exec_test_verdict(&json!({
+                "ok": true, "kind": "test", "exit_code": 0
+            })),
+        );
+        assert!(provider::fix_loop_closed(&tools, rb_ok));
+        reopen_fix_loop(&mut tools, &mut saw_ww, &mut rb_ok);
+        assert!(!provider::fix_loop_closed(&tools, rb_ok));
     }
 
     #[test]
