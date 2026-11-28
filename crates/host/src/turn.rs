@@ -801,6 +801,8 @@ async fn model_turn_inner(
     if !pack.is_empty() {
         sys.push_str(&pack);
     }
+    let (mut turn_facts, facts_section) = crate::facts::turn_start(state).await;
+    sys.push_str(&facts_section);
     let surface = state.lock().await.surface_url.clone();
     let mut seen_constraints = match review_client::fetch_constraints(&surface).await {
         Ok(set) => {
@@ -994,6 +996,9 @@ async fn model_turn_inner(
             );
         }
         messages.extend(review.into_messages());
+        if let Some(nudge) = crate::facts::turn_checkpoint(state, &mut turn_facts).await {
+            messages.push(ChatMsg::user(nudge));
+        }
         let use_fast = provider::mechanical_phase(&turn_tools) && cfg.uses_distinct_fast_model();
         let active_cfg = if use_fast {
             cfg.with_mechanical_model()
@@ -1143,10 +1148,12 @@ async fn model_turn_inner(
         }
 
         set_pending_calls(state, tool_calls.len()).await;
+        let mut touched: Vec<String> = Vec::new();
         for (call_id, name, args) in tool_calls {
             if cancel.load(Ordering::SeqCst) {
                 return Err(anyhow!("cancelled"));
             }
+            touched.extend(crate::facts::compile::touched_paths(&name, &args));
             // Remember launch binary before execute consumes args.
             if name == "launch" {
                 if let Some(bin) = args.get("binary").and_then(|v| v.as_str()) {
@@ -1281,6 +1288,9 @@ async fn model_turn_inner(
                 call_id
             };
             messages.push(ChatMsg::tool_result(id, content));
+        }
+        if let Some(attached) = turn_facts.attach(&touched) {
+            messages.push(ChatMsg::user(attached));
         }
 
         if !is_scripted {
@@ -2528,6 +2538,10 @@ fn host_local_args_summary(name: &str, args: &Value) -> String {
             format!("path={path}")
         }
         "exec_test" => exec_test_args_summary(args),
+        "facts_read" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+            format!("id={id}")
+        }
         _ => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             format!("path={path}")
@@ -2562,6 +2576,9 @@ async fn run_host_local_tool(
     args: &Value,
     op_id: Option<&str>,
 ) -> Result<Value> {
+    if name == "facts_read" {
+        return crate::facts::read_tool(state, args).await;
+    }
     let st = state.lock().await;
     let root = workspace_fs::require_project_root(st.project.as_ref())?;
     match name {

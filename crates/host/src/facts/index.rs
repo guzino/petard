@@ -4,8 +4,10 @@
 //! Builds the Facts index from one walk: safe reads, frontmatter metadata, link / trust /
 //! override state, pointer and duplicate detection, and redacted MCP server configs.
 
+use super::compile;
 use super::detect::{self, Fnv64, Found, Spec, WalkOut};
 use super::frontmatter::{self, Frontmatter};
+use super::glob;
 use super::model::*;
 use super::store::{self, FactsOverrides};
 use serde_json::Value;
@@ -89,6 +91,14 @@ fn build(
         ))
     });
     detected_items.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    for meta in items
+        .iter_mut()
+        .chain(detected_items.iter_mut())
+        .filter_map(|i| i.rule_meta.as_mut())
+        .filter(|m| !m.globs.is_empty())
+    {
+        meta.matched_files_count = Some(glob::count_matches(&meta.globs, &walked.files));
+    }
     let detected = detected_items
         .iter()
         .map(|i| DetectedFile {
@@ -115,7 +125,8 @@ fn build(
         }
     }
 
-    let index_hash = index_hash(&items, trusted);
+    let budget = compile::compile(&items, compile::budget_chars(overrides.budget_chars)).report();
+    let index_hash = index_hash(&items, trusted, budget.cap_chars);
     FactsIndex {
         project_id: project.id.clone(),
         project_root: project.root.display().to_string(),
@@ -128,6 +139,7 @@ fn build(
         detected_items,
         tools: Vec::new(),
         mcp_servers,
+        budget,
         warnings,
     }
 }
@@ -137,9 +149,10 @@ fn depth(rel: &str) -> usize {
 }
 
 /// Hash of everything that changes the compiled prompt.
-fn index_hash(items: &[FactItem], trusted: bool) -> String {
+fn index_hash(items: &[FactItem], trusted: bool, budget_chars: u32) -> String {
     let mut h = Fnv64::new();
     h.write(&[trusted as u8]);
+    h.write(&budget_chars.to_le_bytes());
     for i in items {
         h.write(i.id.as_bytes());
         h.write(i.etag.as_bytes());

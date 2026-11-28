@@ -193,11 +193,14 @@ impl Found {
 pub struct WalkOut {
     pub facts: Vec<(Found, Spec)>,
     pub mcp: Vec<(Found, Origin)>,
+    /// Every file the walk saw outside `.petard/` (for glob `matched_files_count`).
+    pub files: Vec<String>,
     pub warnings: Vec<Diagnostic>,
 }
 
 impl WalkOut {
-    /// Stable hash of every candidate's `(rel_path, len, mtime, symlink)`.
+    /// Stable hash of every candidate's `(rel_path, len, mtime, symlink)` plus the names
+    /// of all walked files, so adding a file that a glob matches also re-indexes.
     pub fn fingerprint(&self) -> u64 {
         let mut rows: Vec<&Found> = self
             .facts
@@ -212,6 +215,11 @@ impl WalkOut {
             h.write(&[0, f.is_symlink as u8]);
             h.write(&f.len.to_le_bytes());
             h.write(&f.mtime_ns.to_le_bytes());
+        }
+        h.write(&[0xfe]);
+        for f in &self.files {
+            h.write(f.as_bytes());
+            h.write(&[0]);
         }
         h.finish()
     }
@@ -274,6 +282,9 @@ pub fn walk(root: &Path) -> WalkOut {
             } else {
                 continue;
             };
+            if !rel.starts_with(".petard/") {
+                out.files.push(rel.clone());
+            }
             let Some(cand) = classify(&rel) else {
                 if let Some(want) = case_near_miss(&name) {
                     out.warnings.push(Diagnostic::info(
@@ -322,6 +333,7 @@ pub fn walk(root: &Path) -> WalkOut {
     }
     out.facts.sort_by(|a, b| a.0.rel.cmp(&b.0.rel));
     out.mcp.sort_by(|a, b| a.0.rel.cmp(&b.0.rel));
+    out.files.sort();
     out
 }
 

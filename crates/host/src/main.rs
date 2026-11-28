@@ -3578,7 +3578,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         }
         ("POST", "/chat") => handle_chat_post(&state, &body_json).await,
         ("POST", "/chat/steer") => handle_chat_steer(&state, &body_json).await,
-        (m, p) if facts::is_route(p) => facts::handle(&state, m, p, &query).await,
+        (m, p) if facts::is_route(p) => facts::handle(&state, m, p, &query, &body_json).await,
         ("GET", "/workspace/list") => {
             let rel = query_param(&query, "path").unwrap_or_else(|| ".".into());
             let st = state.lock().await;

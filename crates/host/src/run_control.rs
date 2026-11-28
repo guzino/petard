@@ -136,11 +136,10 @@ pub struct ToolClass {
 /// Tool classes from the bottom bar plan. Unknown tools fail closed: checkpoint and intrusive.
 pub fn classify(tool: &str) -> ToolClass {
     let (class, checkpoint, intrusive) = match tool {
-        "workspace_list" | "workspace_read" | "get_regs" | "maps" | "read_memory"
-        | "runtime_info" | "breakpoint_limits" | "snapshot_ir" | "snapshot_ir_delta"
-        | "list_targets" | "list_threads" | "list_processes" | "list_snapshots" | "evaluate" => {
-            ("observe", false, false)
-        }
+        "workspace_list" | "workspace_read" | "facts_read" | "get_regs" | "maps"
+        | "read_memory" | "runtime_info" | "breakpoint_limits" | "snapshot_ir"
+        | "snapshot_ir_delta" | "list_targets" | "list_threads" | "list_processes"
+        | "list_snapshots" | "evaluate" => ("observe", false, false),
         "continue" | "step" | "step_over" | "stop" => ("execute", true, false),
         "launch" | "attach" | "detach" | "reset" => ("lifecycle", true, true),
         "select_target" => ("lifecycle", true, false),
