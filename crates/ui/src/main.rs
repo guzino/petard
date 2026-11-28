@@ -193,7 +193,7 @@ const NAV_ITEM_SELECTED_BORDER_LEFT: Color32 = Color32::from_rgb(0x5A, 0x44, 0x9
 const NAV_ITEM_SELECTED_BORDER_RIGHT: Color32 = Color32::from_rgb(0x24, 0x23, 0x40);
 const NAV_ITEM_SELECTED_ICON: Color32 = Color32::from_rgb(0x8E, 0x6B, 0xFF);
 const NAV_ITEM_SELECTED_TEXT: Color32 = Color32::from_rgb(0xF2, 0xF5, 0xFA);
-const NAV_ITEM_HOVER_FILL: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
+pub(crate) const NAV_ITEM_HOVER_FILL: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
 const NAV_ITEM_HOVER_BORDER: Color32 = Color32::from_rgb(0x23, 0x2A, 0x38);
 const NAV_ITEM_IDLE_INK: Color32 = Color32::from_rgb(0x9A, 0xA4, 0xB8);
 
@@ -2275,7 +2275,8 @@ impl eframe::App for PetardApp {
         self.settings.flush();
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        window_frame::enable_native_shadow(frame);
         self.backdrop.paint(ctx);
         // Keep console log lines live without busy-looping.
         if self
@@ -2940,15 +2941,6 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState, console_flash: &mut Opt
                     .color(t.cyan),
             );
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(icons::glyph(icons::EXPAND, 16.0, t.muted));
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Agent: SemanticStepper")
-                    .color(t.muted)
-                    .size(12.0),
-            );
-        });
     });
     ui.add_space(6.0);
 

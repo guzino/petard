@@ -28,3 +28,4 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # Native folder picker (Open Project, Locate...); other platforms fall back to a typed path.
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false }
+raw-window-handle = "0.6"

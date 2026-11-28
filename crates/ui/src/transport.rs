@@ -5,7 +5,7 @@
 //! `/api/host/run/*` HTTP client, Painter glyphs, inline popovers, shortcuts, and responsive bar.
 
 use crate::settings::StopBehavior;
-use crate::theme::Tokens;
+use crate::theme::{Tokens, ZONE_GAP};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout, Margin, Order,
     Painter, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
@@ -20,9 +20,13 @@ pub const FOOTER_HEIGHT: f32 = 50.0;
 const PRESSED_FLASH_MS: u128 = 150;
 const ROUND_METER_TOOLTIP: &str = "Model rounds used of this turn's budget. Turns usually finish before the budget; this is not a time or completion estimate.";
 
+/// Hit square shared by every bottom-bar transport button, Stop included.
+const TRANSPORT_BTN: f32 = 30.0;
+/// Stop square edge. Matches the 13 pt Play triangle height so the solid square reads at the
+/// same optical size as the Reset, Pause, Play, Step and Fast-Forward glyphs (12-14 pt extents).
+const STOP_GLYPH_SIDE: f32 = 13.0;
+
 // Section 2 exact visual palette constants.
-const COLOR_ZONE_DIVIDER: Color32 = Color32::from_rgb(0x1F, 0x26, 0x33);
-const COLOR_HAIRLINE: Color32 = Color32::from_rgb(0x26, 0x2D, 0x3B);
 const COLOR_ICON_HOVER_FILL: Color32 = Color32::from_rgb(0x1A, 0x20, 0x30);
 const COLOR_ICON_PRESSED_FILL: Color32 = Color32::from_rgb(0x24, 0x2C, 0x42);
 const COLOR_CONTROL_FILL: Color32 = Color32::from_rgb(0x11, 0x15, 0x1E);
@@ -1236,8 +1240,9 @@ pub struct BottomBarLayoutReport {
     pub control_rects: Vec<Rect>,
     pub meter_rect: Option<Rect>,
     pub meter_ratio: f32,
+    /// Always 0. The bar no longer paints zone dividers. Tests still read the count.
+    #[allow(dead_code)]
     pub zone_dividers_drawn: usize,
-    pub showed_mode_label: bool,
     pub showed_meter: bool,
     pub compact_stop: bool,
 }
@@ -1250,7 +1255,6 @@ impl Default for BottomBarLayoutReport {
             meter_rect: None,
             meter_ratio: 0.0,
             zone_dividers_drawn: 0,
-            showed_mode_label: false,
             showed_meter: false,
             compact_stop: false,
         }
@@ -1669,10 +1673,8 @@ fn draw_bottom_bar_inner(
     let mut report = BottomBarLayoutReport::default();
 
     let total_w = ui.ctx().screen_rect().width();
-    let show_mode_label = total_w >= 900.0;
     let show_meter = total_w >= 760.0;
     let compact_stop = total_w < 760.0;
-    report.showed_mode_label = show_mode_label;
     report.showed_meter = show_meter;
     report.compact_stop = compact_stop;
 
@@ -1689,7 +1691,7 @@ fn draw_bottom_bar_inner(
         |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
 
-            // --- Zone 1: Transport icon cluster (`[↻] | [⏸] | [▶] | [▶|] | [⏩]`) ---
+            // --- Zone 1: Transport icon buttons. No hairlines between them. ---
             let reset_resp = transport_icon_btn(
                 ui,
                 TransportButtonKind::Reset,
@@ -1704,8 +1706,7 @@ fn draw_bottom_bar_inner(
                 bar.flash_press(TransportButtonKind::Reset);
                 bar.toggle_overlay(OpenOverlay::ResetPopover);
             }
-
-            paint_hairline(ui);
+            ui.add_space(4.0);
 
             let pause_resp = transport_icon_btn(
                 ui,
@@ -1728,8 +1729,23 @@ fn draw_bottom_bar_inner(
                     );
                 }
             }
+            ui.add_space(4.0);
 
-            paint_hairline(ui);
+            let stop_resp = stop_session_button(
+                ui,
+                &matrix.stop,
+                bar.is_pressed(TransportButtonKind::Stop)
+                    || bar.open_overlay == Some(OpenOverlay::StopPopover),
+            );
+            bar.stop_anchor = Some(stop_resp.rect);
+            report.control_rects.push(stop_resp.rect);
+            if stop_resp.clicked() {
+                if let (true, Some(run)) = (matrix.stop.enabled, live_run) {
+                    bar.flash_press(TransportButtonKind::Stop);
+                    trigger_stop(ui.ctx(), bar, store, run, review_dirty);
+                }
+            }
+            ui.add_space(4.0);
 
             let play_resp = transport_icon_btn(
                 ui,
@@ -1745,8 +1761,7 @@ fn draw_bottom_bar_inner(
                     effect = trigger_play(ui.ctx(), bar, store, run, review_dirty);
                 }
             }
-
-            paint_hairline(ui);
+            ui.add_space(4.0);
 
             let step_resp = transport_icon_btn(
                 ui,
@@ -1764,8 +1779,7 @@ fn draw_bottom_bar_inner(
                     }
                 }
             }
-
-            paint_hairline(ui);
+            ui.add_space(4.0);
 
             let ff_resp = transport_icon_btn(
                 ui,
@@ -1789,22 +1803,9 @@ fn draw_bottom_bar_inner(
                 }
             }
 
-            // Divider 1 (Transport | Step Mode)
-            let div_pad = if total_w < 760.0 {
-                8.0
-            } else if total_w < 900.0 {
-                10.0
-            } else {
-                12.0
-            };
-            paint_zone_divider(ui, div_pad);
-            report.zone_dividers_drawn += 1;
+            ui.add_space(8.0);
 
-            // --- Zone 2: Step Mode label + upward dropdown ---
-            if show_mode_label {
-                ui.label(RichText::new("Step Mode").size(12.5).color(t.muted));
-                ui.add_space(10.0);
-            }
+            // --- Zone 2: upward Step Mode dropdown. No text label; the tooltip names it. ---
             let mode_w = if total_w < 760.0 { 134.0 } else { 148.0 };
             let active_mode = live_run.map(|r| r.mode).unwrap_or_default();
             let guard_off = live_run
@@ -1825,101 +1826,35 @@ fn draw_bottom_bar_inner(
                 bar.toggle_overlay(OpenOverlay::StepModeMenu);
             }
 
-            // Divider 2 (Step Mode | Status Block)
-            paint_zone_divider(ui, div_pad);
-            report.zone_dividers_drawn += 1;
+            ui.add_space(ZONE_GAP);
 
-            // --- Reserve right side for Divider 4 + Stop Session ---
-            let stop_w = if compact_stop { 86.0 } else { 134.0 };
-            let div_w = div_pad * 2.0 + 1.0;
-            let right_total = div_w + stop_w;
-            let middle_w = (ui.available_width() - right_total).max(120.0);
+            // Status is a dot (plus an inspect button when a write is pending).
+            // The slot stays a fixed width so the round meter does not jump.
+            let status_w = 44.0;
+            let meter_w = if show_meter { 72.0 } else { 0.0 };
 
-            // Fixed/viewport-only status block width so the 4th divider and progress meter
-            // left edge stay anchored regardless of line-2 pause summary length.
-            let (status_w, meter_w) = if show_meter {
-                let min_meter = if total_w >= 900.0 { 60.0 } else { 48.0 };
-                let min_status = if total_w >= 900.0 { 148.0 } else { 132.0 };
-                let sw = (middle_w - div_w - min_meter).clamp(min_status, 240.0);
-                let mw = (middle_w - sw - div_w).clamp(min_meter, 560.0);
-                (sw, mw)
-            } else {
-                (middle_w, 0.0)
-            };
-
-            // --- Zone 3: 2-line Stacked Status Block ---
-            let (status_rect, inspect_write) = draw_status_block(ui, t, view, notice, status_w);
+            let (status_rect, inspect_write) = draw_status_block(ui, view, notice, status_w);
             if inspect_write {
                 effect = TransportUiEffect::InspectPendingWrite;
             }
             report.control_rects.push(status_rect);
 
-            // --- Divider 3 (Status Block | Progress Meter) + Zone 4: Progress Meter ---
             if show_meter {
-                paint_zone_divider(ui, div_pad);
-                report.zone_dividers_drawn += 1;
+                ui.add_space(6.0);
                 let (m_rect, ratio) = draw_round_meter(ui, view, meter_w);
                 report.meter_rect = Some(m_rect);
                 report.meter_ratio = ratio;
                 report.control_rects.push(m_rect);
             }
 
-            // Absorb any leftover flex space above 560 px meter cap before right-aligned Stop.
-            let leftover = (ui.available_width() - right_total).max(0.0);
+            let leftover = ui.available_width().max(0.0);
             if leftover > 0.5 {
                 ui.add_space(leftover);
-            }
-
-            // Divider 4 (Progress Meter / Status | Stop Session)
-            paint_zone_divider(ui, div_pad);
-            report.zone_dividers_drawn += 1;
-
-            // --- Zone 5: Rightmost `[■ Stop Session]` ---
-            let stop_resp = stop_session_button(
-                ui,
-                t,
-                stop_w,
-                compact_stop,
-                &matrix.stop,
-                bar.is_pressed(TransportButtonKind::Stop)
-                    || bar.open_overlay == Some(OpenOverlay::StopPopover),
-            );
-            bar.stop_anchor = Some(stop_resp.rect);
-            report.control_rects.push(stop_resp.rect);
-            if stop_resp.clicked() {
-                if let (true, Some(run)) = (matrix.stop.enabled, live_run) {
-                    bar.flash_press(TransportButtonKind::Stop);
-                    trigger_stop(ui.ctx(), bar, store, run, review_dirty);
-                }
             }
         },
     );
 
     (effect, report)
-}
-
-fn paint_hairline(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(5.0, 30.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let x = rect.center().x.round() + 0.5;
-        let cy = rect.center().y;
-        ui.painter().line_segment(
-            [Pos2::new(x, cy - 7.0), Pos2::new(x, cy + 7.0)],
-            Stroke::new(1.0_f32, COLOR_HAIRLINE),
-        );
-    }
-}
-
-fn paint_zone_divider(ui: &mut Ui, side_pad: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(side_pad * 2.0 + 1.0, 34.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let x = rect.center().x.round() + 0.5;
-        let cy = rect.center().y;
-        ui.painter().line_segment(
-            [Pos2::new(x, cy - 14.0), Pos2::new(x, cy + 14.0)],
-            Stroke::new(1.0_f32, COLOR_ZONE_DIVIDER),
-        );
-    }
 }
 
 fn transport_icon_btn(
@@ -1934,7 +1869,7 @@ fn transport_icon_btn(
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(TRANSPORT_BTN), sense);
     let hovered = response.hovered();
 
     if ui.is_rect_visible(rect) {
@@ -2046,8 +1981,7 @@ fn paint_transport_glyph(p: &Painter, c: Pos2, kind: TransportButtonKind, color:
             p.add(Shape::convex_polygon(t2, color, Stroke::NONE));
         }
         TransportButtonKind::Stop => {
-            let sq = Rect::from_center_size(c, Vec2::splat(10.0));
-            p.rect_filled(sq, CornerRadius::same(1), color);
+            crate::icons::paint_stop_square_sized(p, c, STOP_GLYPH_SIDE, color);
         }
     }
 }
@@ -2123,66 +2057,48 @@ fn step_mode_button(
     } else {
         response
     };
-    response.on_hover_text(&slot.tooltip)
+    response.on_hover_text(step_mode_tooltip(slot))
 }
 
-fn stop_session_button(
-    ui: &mut Ui,
-    t: &Tokens,
-    width: f32,
-    compact: bool,
-    slot: &ControlSlot,
-    pressed: bool,
-) -> Response {
+/// The bar paints no "Step Mode" label, so the selector's tooltip always names it.
+fn step_mode_tooltip(slot: &ControlSlot) -> String {
+    if slot.tooltip.starts_with("Step Mode") {
+        slot.tooltip.clone()
+    } else {
+        format!("Step Mode\n{}", slot.tooltip)
+    }
+}
+
+fn stop_session_button(ui: &mut Ui, slot: &ControlSlot, pressed: bool) -> Response {
     let sense = if slot.enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(TRANSPORT_BTN), sense);
     let hovered = response.hovered();
 
     if ui.is_rect_visible(rect) {
         let fill = if (hovered || pressed) && slot.enabled {
             COLOR_STOP_HOVER_FILL
+        } else if hovered {
+            COLOR_ICON_HOVER_FILL
         } else {
-            COLOR_CONTROL_FILL
+            Color32::TRANSPARENT
         };
-        let border = if (hovered || pressed) && slot.enabled {
-            COLOR_DOT_RED
-        } else {
-            COLOR_CONTROL_BORDER
-        };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(6),
-            fill,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
-
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+        }
         let sq_color = if slot.enabled {
             COLOR_DOT_RED
         } else {
             COLOR_DOT_RED.gamma_multiply(0.38)
         };
-        let sq_x = rect.left() + if compact { 14.0 } else { 18.0 };
-        let sq_rect = Rect::from_center_size(Pos2::new(sq_x, rect.center().y), Vec2::splat(10.0));
-        ui.painter()
-            .rect_filled(sq_rect, CornerRadius::same(2), sq_color);
-
-        let label = if compact { "Stop" } else { "Stop Session" };
-        let text_color = if slot.enabled {
-            t.ink
-        } else {
-            t.muted.gamma_multiply(0.55)
-        };
-        ui.painter().text(
-            Pos2::new(sq_rect.right() + 9.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(12.5),
-            text_color,
+        crate::icons::paint_stop_square_sized(
+            ui.painter(),
+            rect.center(),
+            STOP_GLYPH_SIDE,
+            sq_color,
         );
     }
 
@@ -2191,7 +2107,12 @@ fn stop_session_button(
     } else {
         response
     };
-    response.on_hover_text(&slot.tooltip)
+    let tip = if slot.enabled {
+        "Stop session"
+    } else {
+        slot.tooltip.as_str()
+    };
+    response.on_hover_text(tip)
 }
 
 fn status_presentation(view: &HostRunView) -> (&'static str, Color32, bool, String) {
@@ -2365,7 +2286,6 @@ pub fn format_round_counter(view: &HostRunView) -> String {
 
 fn draw_status_block(
     ui: &mut Ui,
-    t: &Tokens,
     view: &HostRunView,
     notice: Option<&(String, bool)>,
     width: f32,
@@ -2374,108 +2294,65 @@ fn draw_status_block(
     if let Some((msg, _)) = notice {
         line1_tip.push_str(&format!("\n{msg}"));
     }
-
-    let (block_rect, _) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::hover());
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(block_rect)
-            .layout(Layout::top_down(Align::Min)),
-    );
-    child.set_clip_rect(block_rect);
-    child.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
-
-    // Line 1: `Agent Status: ● Running`
-    let line1 = child
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.label(RichText::new("Agent Status:").size(12.0).color(t.muted));
-            paint_status_indicator(ui, dot_color, spinning);
-            ui.add(egui::Label::new(RichText::new(state_text).size(12.0).color(t.ink)).truncate());
-        })
-        .response;
-    line1.on_hover_text(line1_tip);
-
-    // Line 2: `Round: 3 / 8` + optional amber paused-gate summary (+ Inspect write CTA)
-    let round_str = format_round_counter(view);
     let pause_info = match view {
         HostRunView::Live(r) if r.state == RunState::Paused => r.pause.as_ref(),
         _ => None,
     };
     let is_write_gate = pause_info.is_some_and(|p| p.tool.as_deref() == Some("write_memory"));
+    let mut tip = format!("{state_text}\n{line1_tip}");
+    if let Some(p) = pause_info {
+        tip.push_str(&format!("\n{}", format_pause_body(p)));
+        if let Some(detail) = p.args_detail.as_deref().filter(|s| !s.is_empty()) {
+            tip.push('\n');
+            tip.push_str(detail);
+        }
+    }
+
+    let (block_rect, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(block_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    child.set_clip_rect(block_rect);
+    child.spacing_mut().item_spacing.x = 4.0;
+    paint_status_indicator(&mut child, dot_color, spinning).on_hover_text(&tip);
+
     let mut inspect_write_clicked = false;
-
-    let line2 = child
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(RichText::new(&round_str).size(12.0).color(t.muted));
-            if let Some(p) = pause_info {
-                if is_write_gate {
-                    let btn = egui::Button::new(
-                        RichText::new("Inspect write")
-                            .size(10.0)
-                            .color(COLOR_DOT_AMBER),
-                    )
-                    .fill(COLOR_DOT_AMBER.gamma_multiply(0.14))
-                    .stroke(Stroke::new(1.0_f32, COLOR_DOT_AMBER.gamma_multiply(0.6)))
-                    .corner_radius(CornerRadius::same(4))
-                    .min_size(Vec2::new(0.0, 16.0));
-                    if ui
-                        .add(btn)
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Inspect pending write_memory in Memory tab")
-                        .clicked()
-                    {
-                        inspect_write_clicked = true;
-                    }
-                }
-                let gate_line = format!("- {}", format_pause_body(p));
-                ui.add(
-                    egui::Label::new(RichText::new(gate_line).size(11.5).color(COLOR_DOT_AMBER))
-                        .truncate(),
-                );
-            }
-        })
-        .response;
-
-    line2.on_hover_ui(|ui| {
-        if let Some(p) = pause_info {
-            ui.label(
-                RichText::new(format!("Paused {}", format_pause_body(p)))
-                    .size(11.5)
-                    .color(COLOR_DOT_AMBER),
+    if is_write_gate {
+        let (btn_rect, btn) = child.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+        if child.is_rect_visible(btn_rect) && btn.hovered() {
+            child.painter().rect_filled(
+                btn_rect,
+                CornerRadius::same(6),
+                COLOR_DOT_AMBER.gamma_multiply(0.18),
             );
-            if let Some(detail) = p.args_detail.as_deref().filter(|s| !s.is_empty()) {
-                ui.label(
-                    RichText::new(detail)
-                        .monospace()
-                        .size(11.5)
-                        .color(COLOR_DOT_AMBER),
-                );
-            }
-            ui.separator();
         }
-        ui.label(RichText::new(ROUND_METER_TOOLTIP).size(11.5).color(t.ink));
-        if let HostRunView::Live(r) = view {
-            if r.rounds.host_local > 0 {
-                ui.label(
-                    RichText::new(format!(
-                        "+{} host-local mechanical step(s)",
-                        r.rounds.host_local
-                    ))
-                    .size(11.0)
-                    .color(t.muted),
-                );
-            }
+        if child.is_rect_visible(btn_rect) {
+            let page = Rect::from_center_size(btn_rect.center(), Vec2::new(8.0, 10.0));
+            child.painter().rect_stroke(
+                page,
+                CornerRadius::same(1),
+                Stroke::new(1.2_f32, COLOR_DOT_AMBER),
+                StrokeKind::Inside,
+            );
         }
-    });
+        if btn
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Inspect pending write")
+            .clicked()
+        {
+            inspect_write_clicked = true;
+        }
+    }
 
     (block_rect, inspect_write_clicked)
 }
 
-fn paint_status_indicator(ui: &mut Ui, color: Color32, spinning: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+fn paint_status_indicator(ui: &mut Ui, color: Color32, spinning: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
-        return;
+        return resp;
     }
     let c = rect.center();
     if spinning {
@@ -2495,6 +2372,7 @@ fn paint_status_indicator(ui: &mut Ui, color: Color32, spinning: bool) {
     } else {
         ui.painter().circle_filled(c, 3.5, color);
     }
+    resp
 }
 
 fn draw_round_meter(ui: &mut Ui, view: &HostRunView, width: f32) -> (Rect, f32) {
@@ -2512,19 +2390,23 @@ fn draw_round_meter(ui: &mut Ui, view: &HostRunView, width: f32) -> (Rect, f32) 
         0.16,
     );
 
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 10.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 14.0), Sense::hover());
     if ui.is_rect_visible(rect) {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(5), COLOR_METER_TRACK);
+        let bar = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 3.0));
+        ui.painter().rect_filled(
+            bar,
+            CornerRadius::same(2),
+            COLOR_METER_TRACK.gamma_multiply(0.55),
+        );
         if animated > 0.001 {
-            let fill_w = (rect.width() * animated).max(6.0).min(rect.width());
-            let fill = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+            let fill_w = (bar.width() * animated).max(2.0).min(bar.width());
+            let fill = Rect::from_min_size(bar.min, Vec2::new(fill_w, bar.height()));
             ui.painter()
-                .rect_filled(fill, CornerRadius::same(5), fill_color);
+                .rect_filled(fill, CornerRadius::same(2), fill_color.gamma_multiply(0.5));
         }
     }
 
-    let mut tip = ROUND_METER_TOOLTIP.to_string();
+    let mut tip = format!("{}\n{ROUND_METER_TOOLTIP}", format_round_counter(view));
     if host_local > 0 {
         tip.push_str(&format!("\n+{host_local} host-local"));
     }
@@ -2704,19 +2586,16 @@ fn draw_open_overlay(
             let anchor = bar.stop_anchor;
             let pos = bar
                 .stop_anchor
-                .map(|r| Pos2::new(r.right(), r.top() - 8.0))
+                .map(|r| Pos2::new(r.left(), r.top() - 8.0))
                 .unwrap_or_else(|| {
-                    Pos2::new(
-                        ctx.screen_rect().right() - 14.0,
-                        ctx.screen_rect().bottom() - FOOTER_HEIGHT - 8.0,
-                    )
+                    Pos2::new(14.0, ctx.screen_rect().bottom() - FOOTER_HEIGHT - 8.0)
                 });
             let active_turn = run.has_active_turn();
             let target_summary =
                 format_live_targets_summary(run.live_targets, &bar_ctx.live_target_labels);
             let resp = egui::Area::new(egui::Id::new("bottom_bar_stop_popover"))
                 .order(Order::Foreground)
-                .pivot(egui::Align2::RIGHT_BOTTOM)
+                .pivot(egui::Align2::LEFT_BOTTOM)
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
                     popover_frame(t).show(ui, |ui| {
@@ -2947,6 +2826,58 @@ pub fn format_live_targets_summary(live_targets: u32, labels: &[String]) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn glyph_bounds(kind: TransportButtonKind) -> Rect {
+        let ctx = egui::Context::default();
+        let c = Pos2::new(40.0, 40.0);
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            paint_transport_glyph(&p, c, kind, Color32::WHITE);
+        });
+        out.shapes.iter().fold(Rect::NOTHING, |acc, s| {
+            acc.union(s.shape.visual_bounding_rect())
+        })
+    }
+
+    #[test]
+    fn stop_glyph_matches_the_other_transport_icons() {
+        use TransportButtonKind::*;
+        let extents: Vec<f32> = [Reset, Pause, Play, Step, FastForward]
+            .into_iter()
+            .map(|k| glyph_bounds(k).size().max_elem())
+            .collect();
+        let lo = extents.iter().copied().fold(f32::MAX, f32::min);
+        let hi = extents.iter().copied().fold(f32::MIN, f32::max);
+        let stop = glyph_bounds(Stop).size();
+        assert!((stop.x - stop.y).abs() < 0.01, "stop is a square: {stop:?}");
+        assert!(
+            stop.x >= lo && stop.x <= hi,
+            "stop {} pt should sit within the other glyphs' {lo}..{hi} pt extents",
+            stop.x
+        );
+        assert!(stop.x > 12.0, "stop glyph was sized up from 12 pt");
+    }
+
+    #[test]
+    fn stop_button_uses_the_transport_hit_square() {
+        let (rep, _) = render_fixture_at(
+            parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json")),
+            1280.0,
+            800.0,
+        );
+        // Reset, Pause, Stop, Play, Step, Fast-Forward.
+        for r in &rep.control_rects[..6] {
+            assert_eq!(r.size(), Vec2::splat(TRANSPORT_BTN), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn step_mode_tooltip_always_names_the_selector() {
+        let live = ControlSlot::on("Step Mode: Mutation Gate - pause before writes");
+        assert_eq!(step_mode_tooltip(&live), live.tooltip);
+        let off = ControlSlot::off("Host offline");
+        assert_eq!(step_mode_tooltip(&off), "Step Mode\nHost offline");
+    }
 
     const FIXTURES: &[(&str, &str)] = &[
         (
@@ -3279,13 +3210,15 @@ mod tests {
                     "fixture {name} @ {w}x{h} footer height {} != {FOOTER_HEIGHT}",
                     rep.footer_rect.height()
                 );
-                assert_eq!(rep.showed_mode_label, w >= 900.0, "{name} @ {w}");
+                assert!(
+                    !format!("{:?}", out.shapes).contains("Step Mode"),
+                    "{name} @ {w}: the bar paints no Step Mode label"
+                );
                 assert_eq!(rep.showed_meter, w >= 760.0, "{name} @ {w}");
                 assert_eq!(rep.compact_stop, w < 760.0, "{name} @ {w}");
                 assert_eq!(
-                    rep.zone_dividers_drawn,
-                    if w >= 760.0 { 4 } else { 3 },
-                    "{name} @ {w}: expected 4 zone dividers with meter (3 when meter hidden)"
+                    rep.zone_dividers_drawn, 0,
+                    "{name} @ {w}: the bottom bar draws no zone dividers"
                 );
                 if w >= 760.0 {
                     assert!(
