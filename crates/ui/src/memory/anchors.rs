@@ -3,7 +3,7 @@
 
 //! Go-to parsing, quick anchors, pointer chase, and Back/Forward navigation history.
 
-use super::feed::MemoryRegionItem;
+use super::feed::{format_addr_compact, MemoryRegionItem};
 use std::collections::BTreeMap;
 
 pub const HISTORY_CAP: usize = 128;
@@ -40,6 +40,21 @@ pub fn parse_goto(raw: &str) -> Option<GotoTarget> {
         return Some(GotoTarget::Expr(s.to_string()));
     }
     Some(GotoTarget::Search(s.to_string()))
+}
+
+/// Human-readable location caption for `addr` against `regions` (shown under the Go-to bar).
+/// Returns `(caption, is_unmapped)`.
+pub fn location_caption(regions: &[MemoryRegionItem], addr: u64) -> (String, bool) {
+    match find_region(regions, addr) {
+        Some(r) => (
+            format!("{} in {} {}", format_addr_compact(addr), r.group, r.perms),
+            false,
+        ),
+        None => (
+            format!("{} is not in any mapped region", format_addr_compact(addr)),
+            true,
+        ),
+    }
 }
 
 pub fn find_region(regions: &[MemoryRegionItem], addr: u64) -> Option<&MemoryRegionItem> {

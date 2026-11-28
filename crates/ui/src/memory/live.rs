@@ -25,6 +25,7 @@ const OPS_REFRESH: Duration = Duration::from_millis(3000);
 const OPS_REFRESH_GONE: Duration = Duration::from_millis(15_000);
 /// Our POST/DELETE reply wins over the Review feed this long, until it refreshes.
 const CONSTRAINTS_OVERRIDE_TTL: Duration = Duration::from_millis(4000);
+const GUARD_STATUS_TTL: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Availability {
@@ -106,6 +107,7 @@ pub struct LiveShared {
     pub constraints_override: Option<Vec<ConstraintItemDto>>,
     pub constraints_at: Option<Instant>,
     pub guard_status: Option<GuardStatus>,
+    pub guard_status_at: Option<Instant>,
     /// Set after a constraint changed, until the app marks Review dirty.
     pub review_refresh: bool,
 }
@@ -280,11 +282,15 @@ impl LiveShared {
                     Some(id) => GuardStatus::Removed(id.to_string()),
                     None => GuardStatus::Added(dto.id.unwrap_or_default()),
                 });
+                self.guard_status_at = Some(Instant::now());
                 self.constraints_override = Some(dto.constraints);
                 self.constraints_at = Some(Instant::now());
                 self.review_refresh = true;
             }
-            Err(e) => self.guard_status = Some(GuardStatus::Failed(e.message())),
+            Err(e) => {
+                self.guard_status = Some(GuardStatus::Failed(e.message()));
+                self.guard_status_at = None;
+            }
         }
     }
 
@@ -406,6 +412,13 @@ impl LiveFeed {
                 s.constraints_override = None;
                 s.constraints_at = None;
             }
+            if s.guard_status_at
+                .is_some_and(|t| t.elapsed() >= GUARD_STATUS_TTL)
+            {
+                s.guard_status = None;
+                s.guard_status_at = None;
+                s.generation += 1;
+            }
             let age_limit = if s.availability == Availability::Offline {
                 OFFLINE_RETRY
             } else {
@@ -506,6 +519,7 @@ impl LiveFeed {
     pub fn submit_constraint(&self, body: serde_json::Value) {
         self.with(|s| {
             s.guard_status = Some(GuardStatus::Sending);
+            s.guard_status_at = None;
             s.generation += 1;
         });
         let (api, shared, repaint) = self.parts();
@@ -523,6 +537,7 @@ impl LiveFeed {
     pub fn remove_constraint(&self, id: &str) {
         self.with(|s| {
             s.guard_status = Some(GuardStatus::Sending);
+            s.guard_status_at = None;
             s.generation += 1;
         });
         let (api, shared, repaint) = self.parts();
@@ -535,6 +550,15 @@ impl LiveFeed {
                 Self::done(&repaint);
             }),
         );
+    }
+
+    /// Clears the transient guard confirmation/error banner in the rail.
+    pub fn clear_guard_status(&self) {
+        self.with(|s| {
+            s.guard_status = None;
+            s.guard_status_at = None;
+            s.generation += 1;
+        });
     }
 
     /// `true` once after a constraint changed, so the app can refresh Review.
@@ -1036,5 +1060,29 @@ pub(crate) mod tests {
             "gone pid skipped"
         );
         assert!(resolve_target(&[], None, None).is_none());
+    }
+
+    #[test]
+    fn guard_status_can_be_dismissed_and_expires_after_ttl() {
+        let api = Arc::new(MockApi::default());
+        api.reply("/api/memory/targets", 200, &fixture("targets.json"));
+        let feed = inline_feed(Arc::clone(&api));
+
+        feed.with(|s| {
+            s.guard_status = Some(GuardStatus::Added("contract:c1".into()));
+            s.guard_status_at = Some(Instant::now());
+        });
+        feed.clear_guard_status();
+        assert!(feed.with(|s| s.guard_status.is_none()));
+
+        feed.with(|s| {
+            s.guard_status = Some(GuardStatus::Added("contract:c2".into()));
+            s.guard_status_at = Some(Instant::now() - GUARD_STATUS_TTL - Duration::from_millis(10));
+        });
+        feed.tick(None);
+        assert!(
+            feed.with(|s| s.guard_status.is_none()),
+            "expired guard confirmation clears on tick"
+        );
     }
 }

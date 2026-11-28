@@ -182,6 +182,8 @@ pub struct MemoryViewState {
     pub guard_requested: bool,
     /// Guard ids the rail asked to retire this frame.
     pub guard_removals: Vec<String>,
+    /// User clicked dismiss on the rail guard confirmation/error line.
+    pub dismiss_guard_status: bool,
     pub op_filter: ledger::OpFilter,
     /// A jump moved the cursor; the Go-to text follows it unless the field is being typed in.
     pub goto_sync: bool,
@@ -223,6 +225,7 @@ impl Default for MemoryViewState {
             guard: guard::GuardPopover::default(),
             guard_requested: false,
             guard_removals: Vec::new(),
+            dismiss_guard_status: false,
             op_filter: ledger::OpFilter::All,
             goto_sync: false,
             last_window: None,
@@ -271,6 +274,12 @@ impl MemoryViewState {
     pub fn set_feedback(&mut self, msg: String, error: bool) {
         self.goto_feedback = Some(msg);
         self.goto_error = error;
+    }
+
+    /// Updates the Go-to location caption to describe `addr` against `regions`.
+    pub fn set_location_caption(&mut self, regions: &[MemoryRegionItem], addr: u64) {
+        let (msg, unmapped) = anchors::location_caption(regions, addr);
+        self.set_feedback(msg, unmapped);
     }
 
     pub fn select_region(&mut self, region: &MemoryRegionItem) {
@@ -329,11 +338,13 @@ impl MemoryViewState {
                     self.selection = MemorySelection::None;
                     self.goto_input = format_addr_compact(a);
                     self.jump_to(a);
+                    self.set_location_caption(&model.regions, a);
                     return;
                 }
                 if let Some(a) = addr {
                     self.goto_input = format_addr_compact(a);
                     self.jump_to(a);
+                    self.set_location_caption(&model.regions, a);
                     if let Some(op) = model
                         .ops
                         .iter()
@@ -356,10 +367,12 @@ impl MemoryViewState {
                 if let Some(reg) = model.regions.iter().find(|r| r.id == ir_node_id) {
                     self.expanded_groups.insert(reg.group.clone());
                     self.select_region(reg);
+                    self.set_location_caption(&model.regions, reg.start);
                 } else if let Some(group) = model.groups.iter().find(|g| g.key == label) {
                     self.expanded_groups.insert(group.key.clone());
                     if let Some(first) = group.regions.first() {
                         self.select_region(first);
+                        self.set_location_caption(&model.regions, first.start);
                     }
                 }
             }
@@ -383,9 +396,13 @@ impl MemoryViewState {
                     })
                 {
                     self.select_op(op);
+                    if let Some(a) = op.addr {
+                        self.set_location_caption(&model.regions, a);
+                    }
                 } else if let Some(a) = extract_hex_addr(&summary) {
                     self.goto_input = format_addr_compact(a);
                     self.jump_to(a);
+                    self.set_location_caption(&model.regions, a);
                 }
             }
             MemoryDeepLink::PendingWrite {
@@ -401,6 +418,7 @@ impl MemoryViewState {
                 {
                     self.goto_input = format_addr_compact(a);
                     self.jump_to(a);
+                    self.set_location_caption(&model.regions, a);
                 }
             }
         }
@@ -739,6 +757,11 @@ pub fn draw_memory_panel_live(
         }
         guard::GuardOutcome::None => {}
     }
+    if std::mem::take(&mut state.dismiss_guard_status) {
+        if let Some(f) = feed {
+            f.clear_guard_status();
+        }
+    }
     for id in std::mem::take(&mut state.guard_removals) {
         match feed {
             Some(f) => f.remove_constraint(&id),
@@ -824,6 +847,25 @@ pub struct GateBannerText {
     pub warnings: Vec<String>,
 }
 
+/// Strips a leading `"completed"` word (case-insensitive) so post-step pause banners
+/// never duplicate `"completed"` when the host sends `summary: "completed"`.
+fn strip_leading_completed(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 9 && t[..9].eq_ignore_ascii_case("completed") {
+        let tail = &t[9..];
+        if tail.is_empty() {
+            return "";
+        }
+        if let Some(first) = tail.chars().next() {
+            if first.is_ascii_whitespace() || first == ':' || first == '-' {
+                return tail
+                    .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':' || c == '-');
+            }
+        }
+    }
+    t
+}
+
 /// `post` is a step pause after the call ran: it reads "STEP PAUSE - {tool} completed" and
 /// the diff shows what was written, so it never looks like a pending gate.
 pub fn gate_banner_text(
@@ -839,10 +881,18 @@ pub fn gate_banner_text(
         format!("MUTATION GATE - {tool}")
     };
     let Some(p) = preview else {
-        let rest = feed::strip_tool(tool, summary);
+        let mut rest = feed::strip_tool(tool, summary);
+        if post {
+            rest = strip_leading_completed(rest);
+        }
+        let head = if rest.is_empty() {
+            lead
+        } else {
+            format!("{lead} {rest}")
+        };
         return GateBannerText {
-            head: format!("{lead} {rest}").trim_end().to_string(),
-            diff: detail.map(str::to_string),
+            head,
+            diff: detail.filter(|d| !d.trim().is_empty()).map(str::to_string),
             warnings: Vec::new(),
         };
     };
@@ -990,11 +1040,11 @@ fn draw_header_strip(
                     (MemoryViewMode::Regions, "Regions"),
                 ] {
                     let active = state.mode == mode;
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(11.0)
-                            .color(if active { t.ink } else { t.muted }),
-                    )
+                    let btn = egui::Button::new(RichText::new(label).size(11.0).color(if active {
+                        t.ink
+                    } else {
+                        t.muted
+                    }))
                     .fill(if active {
                         t.purple.gamma_multiply(0.22)
                     } else {
@@ -1243,12 +1293,11 @@ fn draw_lifecycle_banner(
                     )
                     .truncate(),
                 );
-                let btn = egui::Button::new(
-                    RichText::new("Connection settings").size(10.5).color(t.ink),
-                )
-                .fill(t.bg_elevated)
-                .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.6)))
-                .corner_radius(CornerRadius::same(4));
+                let btn =
+                    egui::Button::new(RichText::new("Connection settings").size(10.5).color(t.ink))
+                        .fill(t.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.6)))
+                        .corner_radius(CornerRadius::same(4));
                 if ui.add(btn).clicked() {
                     actions.push(MemoryAction::OpenConnectionSettings);
                 }
@@ -1263,8 +1312,8 @@ fn draw_lifecycle_banner(
                 egui::Label::new(RichText::new(&notice).monospace().size(11.0).color(t.cyan))
                     .truncate(),
             );
-            let clear = egui::Button::new(RichText::new("x").size(10.5).color(t.muted))
-                .frame(false);
+            let clear =
+                egui::Button::new(RichText::new("x").size(10.5).color(t.muted)).frame(false);
             if ui.add(clear).on_hover_text("Dismiss (Esc)").clicked() {
                 state.deep_link_banner = None;
             }
@@ -1314,12 +1363,7 @@ fn banner_block(ui: &mut Ui, avail_w: f32, accent: Color32, content: impl FnOnce
         });
 }
 
-fn banner_strip(
-    ui: &mut Ui,
-    avail_w: f32,
-    accent: Color32,
-    content: impl FnOnce(&mut Ui),
-) {
+fn banner_strip(ui: &mut Ui, avail_w: f32, accent: Color32, content: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(accent.gamma_multiply(0.10))
         .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.45)))
@@ -1372,12 +1416,18 @@ fn draw_compact_selector(
         ui.set_width(avail_w);
         egui::ComboBox::from_id_salt("memory_compact_selector")
             .width((avail_w - 16.0).max(140.0))
-            .selected_text(RichText::new(selected_label).monospace().size(11.0).color(t.ink))
+            .selected_text(
+                RichText::new(selected_label)
+                    .monospace()
+                    .size(11.0)
+                    .color(t.ink),
+            )
             .show_ui(ui, |ui| {
                 ui.label(RichText::new("REGIONS").size(10.0).color(t.muted));
                 for r in &model.regions {
                     let lbl = format!("{} {} ({})", r.group, r.perms, format_bytes(r.size));
-                    let sel = matches!(&state.selection, MemorySelection::Region(id) if id == &r.id);
+                    let sel =
+                        matches!(&state.selection, MemorySelection::Region(id) if id == &r.id);
                     if ui.selectable_label(sel, lbl).clicked() {
                         state.select_region(r);
                     }
@@ -1387,7 +1437,8 @@ fn draw_compact_selector(
                     ui.label(RichText::new("AGENT OPS").size(10.0).color(t.muted));
                     for op in model.ops.iter().take(12) {
                         let lbl = format!("[{}] {}", op.kind.short_tag(), op.summary);
-                        let sel = matches!(&state.selection, MemorySelection::Op(k) if k == &op.key);
+                        let sel =
+                            matches!(&state.selection, MemorySelection::Op(k) if k == &op.key);
                         if ui.selectable_label(sel, lbl).clicked() {
                             state.select_op(op);
                         }
@@ -1446,14 +1497,7 @@ fn draw_center_canvas(
                                 report,
                             ),
                             MemoryViewMode::Regions => draw_regions_table(
-                                ui,
-                                t,
-                                model,
-                                state,
-                                inner_w,
-                                inner_h,
-                                col_rect,
-                                report,
+                                ui, t, model, state, inner_w, inner_h, col_rect, report,
                             ),
                         }
                     });
@@ -1535,11 +1579,8 @@ fn draw_regions_table(
                                 StrokeKind::Inside,
                             );
                         } else if resp.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::same(4),
-                                t.bg_elevated,
-                            );
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(4), t.bg_elevated);
                         }
 
                         // Fixed columns: address (106 px) | perms (38 px) | size (58 px) | path (remaining, clipped).
@@ -2142,7 +2183,9 @@ mod tests {
 
     #[test]
     fn no_widget_escapes_column_across_all_nine_required_widths_and_lifecycles() {
-        let widths = [1152.0_f32, 1036.0, 802.0, 686.0, 672.0, 506.0, 422.0, 375.0, 336.0];
+        let widths = [
+            1152.0_f32, 1036.0, 802.0, 686.0, 672.0, 506.0, 422.0, 375.0, 336.0,
+        ];
         let base_model = sample_live_model();
 
         let mut gate_model = base_model.clone();
@@ -2412,7 +2455,10 @@ mod tests {
         assert!(wide_12.rail_w + wide_12.canvas_w + wide_12.right_drawer_w <= 1036.0);
 
         let wide_16 = compute_layout(1036.0, true, true, RowWidthPref::Auto, 16.0);
-        assert_eq!(wide_16.bytes_per_row, 8, "16 pt font drops cleanly to 8 B/row");
+        assert_eq!(
+            wide_16.bytes_per_row, 8,
+            "16 pt font drops cleanly to 8 B/row"
+        );
 
         let compact_336 = compute_layout(336.0, true, true, RowWidthPref::Auto, 12.0);
         assert_eq!(compact_336.tier, MemoryTier::Compact);
@@ -3358,7 +3404,10 @@ mod tests {
             "pid 145 op hidden"
         );
         assert!(m.ops.iter().any(|o| o.key == "ir:cur"));
-        assert!(m.ops.iter().any(|o| o.key == "rev:x"));
+        assert!(
+            !m.ops.iter().any(|o| o.key == "rev:x"),
+            "unscoped op without target_pid must not leak onto active target"
+        );
         let r = m
             .regions
             .iter()
@@ -3693,6 +3742,149 @@ mod tests {
             "read read_memory x"
         );
         assert_eq!(feed::tool_summary("", "x"), "x");
+    }
+
+    #[test]
+    fn post_step_pause_without_preview_never_duplicates_completed() {
+        let g = gate_banner_text("write_memory", "completed", None, None, true);
+        assert_eq!(g.head, "STEP PAUSE - write_memory completed");
+        assert!(g.diff.is_none());
+
+        let g2 = gate_banner_text("write_memory", "write_memory completed", None, None, true);
+        assert_eq!(g2.head, "STEP PAUSE - write_memory completed");
+
+        let g3 = gate_banner_text(
+            "write_memory",
+            "completed pid:40 0x401000 <- 2a",
+            Some("before 00 -> written 2a"),
+            None,
+            true,
+        );
+        assert_eq!(
+            g3.head,
+            "STEP PAUSE - write_memory completed pid:40 0x401000 <- 2a"
+        );
+        assert_eq!(g3.diff.as_deref(), Some("before 00 -> written 2a"));
+    }
+
+    #[test]
+    fn gate_op_summary_formats_json_args_without_raw_payload() {
+        let raw = include_str!("../../fixtures/bottom_bar/paused_guard_write_memory.json");
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let mut run_snap: RunSnapshot = serde_json::from_value(parsed["run"].clone()).unwrap();
+        {
+            let p = run_snap.pause.as_mut().unwrap();
+            p.boundary = crate::transport::PauseBoundary::Pre;
+            p.tool = Some("write_memory".into());
+            p.summary = r#"{"addr":4211016,"data":"2a000000"}"#.into();
+            p.args_detail = None;
+            p.memory_preview = None;
+        }
+        let p_unknown_json = {
+            let mut p = run_snap.pause.as_ref().unwrap().clone();
+            p.summary = r#"{"foo":"bar"}"#.into();
+            p
+        };
+        let run = RunControlStore {
+            view: HostRunView::Live(Box::new(run_snap)),
+            ..Default::default()
+        };
+        let model = MemoryModel::from_sources(
+            &IrFeedState::default(),
+            &BusState::default(),
+            &ReviewFeedState::default(),
+            &run,
+            &StatusSnapshot::default(),
+        );
+        let gate = model
+            .ops
+            .iter()
+            .find(|o| o.kind == MemoryOpKind::Gate)
+            .expect("pending gate op");
+        assert_eq!(gate.addr, Some(0x404148));
+        assert_eq!(gate.len, Some(4));
+        assert_eq!(gate.summary, "write_memory 0x000000404148 +4 B");
+        assert!(!gate.summary.contains('{'), "no raw JSON: {}", gate.summary);
+
+        let fallback = feed::format_gate_op_summary(&p_unknown_json, None, None);
+        assert_eq!(fallback, "write_memory (pending)");
+        assert!(!fallback.contains('{'));
+    }
+
+    #[test]
+    fn deep_link_inspect_in_memory_refreshes_goto_location_caption() {
+        let (feed, _) = stopped_feed();
+        let model = live_model(&feed);
+        let mut state = MemoryViewState::default();
+        state.set_feedback("0x0000004040c0 in memfixture rw-p".into(), false);
+        state.queue_deep_link(MemoryDeepLink::Address {
+            addr: Some(0x401256),
+            label: "$rip".into(),
+            ir_node_id: "process:40".into(),
+        });
+        state.apply_pending_deep_link(&model);
+        let caption = state.goto_feedback.as_deref().unwrap_or("");
+        assert!(
+            !caption.contains("4040c0"),
+            "old location caption should be replaced: {caption}"
+        );
+        assert!(
+            caption.contains("memfixture") && caption.contains("r-xp"),
+            "caption should reflect new r-xp region: {caption}"
+        );
+        assert!(!state.goto_error);
+
+        // Explicit address deep link also refreshes caption immediately.
+        state.queue_deep_link(MemoryDeepLink::Address {
+            addr: Some(0x404008),
+            label: "0x404008".into(),
+            ir_node_id: "region:r1".into(),
+        });
+        state.apply_pending_deep_link(&model);
+        let caption2 = state.goto_feedback.as_deref().unwrap_or("");
+        assert!(
+            caption2.contains("0x000000404008") && caption2.contains("rw-p"),
+            "caption should reflect rw-p address: {caption2}"
+        );
+    }
+
+    #[test]
+    fn empty_targets_after_restart_clears_stale_exited_snapshot_and_ops() {
+        let (feed, _) = stopped_feed();
+        set_state(&feed, "exited");
+        let mut model = live_model(&feed);
+        assert!(matches!(model.lifecycle(), MemoryLifecycle::Exited { .. }));
+        assert!(!model.regions.is_empty());
+        model.ops.push(MemoryOpItem {
+            key: "ws:stale".into(),
+            kind: MemoryOpKind::Write,
+            op_id: None,
+            tool: "write_memory".into(),
+            addr: Some(0x404000),
+            len: Some(4),
+            region_label: "memfixture rw-p".into(),
+            summary: "write_memory addr,data".into(),
+            ir_node_id: None,
+            cited_in_rev: None,
+            prov: None,
+            target_pid: Some("40".into()),
+        });
+
+        // Simulate backend restart returning an empty targets list.
+        feed.with(|s| {
+            s.targets.clear();
+            s.availability = live::Availability::Available;
+        });
+        let empty_live = LiveView::capture(&feed, None, None);
+        assert_eq!(empty_live.availability, live::Availability::Available);
+        assert!(empty_live.target.is_none());
+
+        model.apply_live(empty_live);
+        assert_eq!(model.lifecycle(), MemoryLifecycle::NoTarget);
+        assert!(model.regions.is_empty(), "stale regions cleared");
+        assert!(model.groups.is_empty(), "stale groups cleared");
+        assert!(model.ops.is_empty(), "stale ops cleared");
+        assert!(model.active_pid.is_none(), "stale pid cleared");
     }
 
     #[test]

@@ -173,8 +173,10 @@ pub(super) fn draw_goto_bar(
             )
             .on_hover_text("Back (Alt+Left)");
             ltr.push(b.rect);
-            if b.clicked() {
-                state.history_back();
+            if b.clicked() && state.history_back() {
+                if let Some(a) = state.hex.cursor {
+                    state.set_location_caption(&model.regions, a);
+                }
             }
             let f = crate::icons::chevron_icon_button(
                 ui,
@@ -188,8 +190,10 @@ pub(super) fn draw_goto_bar(
             )
             .on_hover_text("Forward (Alt+Right)");
             ltr.push(f.rect);
-            if f.clicked() {
-                state.history_forward();
+            if f.clicked() && state.history_forward() {
+                if let Some(a) = state.hex.cursor {
+                    state.set_location_caption(&model.regions, a);
+                }
             }
 
             let goto_id = Id::new(GOTO_INPUT_ID);
@@ -244,6 +248,7 @@ pub(super) fn draw_goto_bar(
                     if clicked {
                         if let Some(addr) = a.addr {
                             state.jump_to(addr);
+                            state.set_location_caption(&model.regions, addr);
                         } else {
                             state.set_feedback(format!("{} is not available yet", a.label), true);
                         }
@@ -346,12 +351,7 @@ pub(super) fn resolve_goto(model: &MemoryModel, state: &mut MemoryViewState, lf:
         None => state.goto_feedback = None,
         Some(GotoTarget::Addr(a)) => {
             state.jump_to(a);
-            let msg = match anchors::find_region(&model.regions, a) {
-                Some(r) => format!("{} in {} {}", format_addr_compact(a), r.group, r.perms),
-                None => format!("{} is not in any mapped region", format_addr_compact(a)),
-            };
-            let unmapped = anchors::find_region(&model.regions, a).is_none();
-            state.set_feedback(msg, unmapped);
+            state.set_location_caption(&model.regions, a);
         }
         Some(GotoTarget::Expr(expr)) => match (lf.feed, lf.version.as_ref()) {
             (Some(feed), Some(v)) if lf.can_eval() => {
@@ -475,6 +475,11 @@ pub(super) fn draw_hex_canvas(
     actions: &mut Vec<MemoryAction>,
     report: &mut MemoryLayoutReport,
 ) {
+    if matches!(model.lifecycle(), MemoryLifecycle::NoTarget) && model.regions.is_empty() {
+        state.last_window = None;
+        state.hex.cursor = None;
+        state.hex.anchor = None;
+    }
     ensure_cursor(model, state, lf);
     let mut window = hex_window(model, state.hex.cursor);
     // Maps drop out while the target runs or refetches; keep the last region window so the
@@ -504,12 +509,12 @@ pub(super) fn draw_hex_canvas(
                 FetchMode::Stopped => None,
                 FetchMode::Unavailable => Some(("IR only", t.muted)),
             };
-            let density = format!(
-                "{} B{}",
+            let density = super::layout::density_label(
+                state.row_width_pref,
                 layout.bytes_per_row,
-                if layout.show_ascii { "+A" } else { "" }
+                layout.show_ascii,
             );
-            let reserve = 70.0 + badge.map_or(0.0, |_| 84.0);
+            let reserve = 84.0 + badge.map_or(0.0, |_| 84.0);
             let heading = match window.as_ref() {
                 Some((_, _, Some(r))) => {
                     format!("{} {} {}", r.group, r.perms, format_bytes(r.size))
@@ -531,7 +536,7 @@ pub(super) fn draw_hex_canvas(
             } else {
                 1.0
             };
-            let d = inspector::chip(ui, t, &density, t.muted.gamma_multiply(pulse), 64.0);
+            let d = inspector::chip(ui, t, &density, t.muted.gamma_multiply(pulse), 78.0);
             ltr.push(d.rect);
             if d.on_hover_text(format!(
                 "Row width {} (W cycles Auto/8/16)",

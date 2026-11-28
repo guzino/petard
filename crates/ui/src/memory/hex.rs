@@ -424,6 +424,12 @@ pub fn draw_hex(
             state.cursor = Some(a);
             state.dragging_select = resp.drag_started();
         }
+    } else if resp.secondary_clicked() {
+        let hit = resp
+            .interact_pointer_pos()
+            .or(pointer)
+            .and_then(|p| addr_at(&vp, p));
+        apply_secondary_click(state, hit);
     } else if resp.dragged() && state.dragging_select {
         if let Some(p) = pointer {
             if p.y < body.top() {
@@ -593,6 +599,20 @@ pub fn draw_hex(
         &mut out, pointer, &resp,
     );
     out
+}
+
+/// Retargets the selection to the right-clicked byte unless it already lies inside a
+/// multi-byte selection, so context-menu actions (`Copy`, `Guard`, `Ask Agent`) operate on
+/// the clicked byte rather than the previous cursor position.
+pub fn apply_secondary_click(state: &mut HexState, hit: Option<u64>) {
+    let Some(a) = hit else {
+        return;
+    };
+    let inside_existing = state.selection().is_some_and(|(lo, hi)| lo <= a && a <= hi);
+    if !inside_existing {
+        state.anchor = Some(a);
+        state.cursor = Some(a);
+    }
 }
 
 fn copy_selection(
@@ -1074,5 +1094,29 @@ mod tests {
         s.cursor = Some(0x10);
         assert_eq!(s.selection(), Some((0x10, 0x20)));
         assert_eq!(s.selection_len(), 0x11);
+    }
+
+    #[test]
+    fn secondary_click_retargets_cursor_outside_selection_and_preserves_range_inside() {
+        let mut s = HexState::default();
+        s.jump(0x4040c0);
+        // Right-clicking another byte retargets cursor and anchor to the clicked byte.
+        apply_secondary_click(&mut s, Some(0x4040c1));
+        assert_eq!(s.cursor, Some(0x4040c1));
+        assert_eq!(s.selection(), Some((0x4040c1, 0x4040c1)));
+
+        // Right-clicking inside an existing multi-byte selection preserves the range.
+        s.anchor = Some(0x4040c0);
+        s.cursor = Some(0x4040c3);
+        apply_secondary_click(&mut s, Some(0x4040c2));
+        assert_eq!(s.selection(), Some((0x4040c0, 0x4040c3)));
+
+        // Right-clicking outside the multi-byte selection retargets to the clicked byte.
+        apply_secondary_click(&mut s, Some(0x4040c8));
+        assert_eq!(s.selection(), Some((0x4040c8, 0x4040c8)));
+
+        // Miss (None) leaves the selection untouched.
+        apply_secondary_click(&mut s, None);
+        assert_eq!(s.selection(), Some((0x4040c8, 0x4040c8)));
     }
 }
