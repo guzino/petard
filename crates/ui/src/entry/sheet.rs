@@ -103,6 +103,30 @@ impl Job {
     }
 }
 
+/// Who takes `Esc` once the menu and the guard dialog have passed on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscTarget {
+    /// Close the sheet.
+    Sheet,
+    /// The sheet's request is running: swallow the press and keep the sheet.
+    Hold,
+    /// Leave it to Settings.
+    Settings,
+    /// Leave it to the page.
+    Page,
+}
+
+/// `Esc` unwinds the sheet before Settings. A sheet whose request is running stays open; the
+/// press then goes to Settings when it is open, so Settings can still be dismissed.
+pub fn escape_target(sheet_open: bool, sheet_busy: bool, settings_open: bool) -> EscTarget {
+    match (sheet_open, sheet_busy, settings_open) {
+        (true, false, _) => EscTarget::Sheet,
+        (true, true, false) => EscTarget::Hold,
+        (_, _, true) => EscTarget::Settings,
+        (false, _, false) => EscTarget::Page,
+    }
+}
+
 /// Consumes this frame's plain `Esc`; the caller unwinds one level per press.
 pub fn take_escape(ctx: &egui::Context) -> bool {
     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -361,6 +385,40 @@ mod tests {
             second = take_escape(ctx);
         });
         assert!(first && !second, "one Esc unwinds one level");
+    }
+
+    #[test]
+    fn esc_unwinds_the_flow_sheet_before_settings() {
+        assert_eq!(escape_target(true, false, true), EscTarget::Sheet);
+        assert_eq!(escape_target(true, false, false), EscTarget::Sheet);
+        assert_eq!(escape_target(true, true, false), EscTarget::Hold);
+        assert_eq!(escape_target(true, true, true), EscTarget::Settings);
+        assert_eq!(escape_target(false, false, true), EscTarget::Settings);
+        assert_eq!(escape_target(false, false, false), EscTarget::Page);
+
+        // Both open: the sheet takes the press and Settings, handled next, sees no Esc.
+        let ctx = egui::Context::default();
+        let esc = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let (mut sheet_closed, mut settings) = (false, shortcuts::ModalShortcutAction::None);
+        run(&ctx, vec![esc.clone()], |ctx| {
+            sheet_closed = escape_target(true, false, true) == EscTarget::Sheet && take_escape(ctx);
+            settings = shortcuts::handle_modal_shortcuts(ctx, true);
+        });
+        assert!(sheet_closed);
+        assert_eq!(settings, shortcuts::ModalShortcutAction::None);
+
+        // A second press, with the sheet gone, closes Settings.
+        run(&ctx, vec![esc], |ctx| {
+            assert_eq!(escape_target(false, false, true), EscTarget::Settings);
+            settings = shortcuts::handle_modal_shortcuts(ctx, true);
+        });
+        assert_eq!(settings, shortcuts::ModalShortcutAction::CloseSettings);
     }
 
     #[test]

@@ -1799,7 +1799,7 @@ impl eframe::App for PetardApp {
         }
         self.route_dropped_files(ctx);
 
-        // Esc unwinds the open menu first, then the guard dialog, then Settings, then the sheet.
+        // Esc unwinds the open menu first, then the guard dialog, then the sheet, then Settings.
         self.app_menu.sync(ctx);
         if self.app_menu.open && (self.state.modal_overlay() || self.settings_modal.open) {
             self.app_menu.close(ctx);
@@ -1818,6 +1818,21 @@ impl eframe::App for PetardApp {
         let tokens = self.tokens;
         let t = &tokens;
 
+        if !self.state.modal_overlay() && !self.app_menu.open {
+            let busy = self.flow.as_ref().is_some_and(|f| !f.on_escape());
+            match entry::sheet::escape_target(self.flow.is_some(), busy, self.settings_modal.open) {
+                entry::sheet::EscTarget::Sheet => {
+                    if entry::sheet::take_escape(ctx) {
+                        self.flow = None;
+                    }
+                }
+                entry::sheet::EscTarget::Hold => {
+                    entry::sheet::take_escape(ctx);
+                }
+                entry::sheet::EscTarget::Settings | entry::sheet::EscTarget::Page => {}
+            }
+        }
+
         // Highest-priority modal shortcuts: Ctrl+, (works even in TextEdit) and Esc (consumed
         // so transport, review, and IR graph never see it in the same frame).
         if !self.state.modal_overlay() {
@@ -1831,15 +1846,6 @@ impl eframe::App for PetardApp {
                 }
                 ModalShortcutAction::None => {}
             }
-        }
-        if self.flow.is_some()
-            && !self.settings_modal.open
-            && !self.state.modal_overlay()
-            && !self.app_menu.open
-            && entry::sheet::take_escape(ctx)
-            && self.flow.as_ref().is_some_and(|f| f.on_escape())
-        {
-            self.flow = None;
         }
         let app_blocked =
             self.settings_modal.open || self.state.modal_overlay() || self.flow.is_some();
