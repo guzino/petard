@@ -45,10 +45,13 @@ mod tests {
 }
 """
 
+# Run `test` first so Cargo generates Cargo.lock before `fmt` and `clippy`;
+# otherwise lockfile creation changes `tree_hash` mid-smoke and marks earlier
+# exec_test review items stale.
 CHECKS: list[dict[str, Any]] = [
+    {"kind": "test", "lib": True, "skip": ["tests::slow_network"]},
     {"kind": "fmt"},
     {"kind": "clippy", "lib": True},
-    {"kind": "test", "lib": True, "skip": ["tests::slow_network"]},
 ]
 
 INJECTIONS: list[dict[str, Any]] = [
@@ -169,6 +172,7 @@ def main() -> None:
         print("reject", json.dumps(body), code, (out or {}).get("error"))
         assert code == 400 and not (out or {}).get("ok"), out
 
+    test_out: dict[str, Any] = {}
     for body in CHECKS:
         code, out = req("POST", "/api/host/exec_test", body)
         out = out or {}
@@ -181,7 +185,13 @@ def main() -> None:
             " ".join(out.get("command") or []),
         )
         assert code == 200 and out.get("ok"), out
-    assert out.get("passed") == 1 and out.get("failed") == 0 and out.get("ignored") == 0, out
+        if body["kind"] == "test":
+            test_out = out
+    assert (
+        test_out.get("passed") == 1
+        and test_out.get("failed") == 0
+        and test_out.get("ignored") == 0
+    ), test_out
 
     c = McpClient()
     try:
