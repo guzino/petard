@@ -187,6 +187,100 @@ pub fn record_test_args(source: &str, run_args: &Value, result: &Value) -> Value
     })
 }
 
+/// Max chars of the `detail` line on an `exec_test` Test node.
+pub const EXEC_TEST_DETAIL_MAX: usize = 400;
+
+/// Stable per-check key: re-running the same check updates its Test node in place.
+fn exec_test_key(toolchain: &str, kind: &str, args: &Value) -> String {
+    let prefix = match toolchain {
+        "python3" => "python",
+        "node22" => "node",
+        _ => "cargo",
+    };
+    match kind {
+        "test" => {
+            let filter = args
+                .get("filter")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("all");
+            format!("{prefix}-test:{filter}")
+        }
+        other => format!("{prefix}-{other}"),
+    }
+}
+
+/// MCP `record_test` arguments for an `exec_test` run; control stamps `rev` and `tree_hash`.
+pub fn record_exec_test_args(args: &Value, result: &Value) -> Value {
+    let toolchain = result
+        .get("toolchain")
+        .and_then(|v| v.as_str())
+        .unwrap_or("rust-stable");
+    let kind = result
+        .get("kind")
+        .or_else(|| args.get("kind"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("test");
+    let name = result
+        .get("command")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("exec_test {kind}"));
+    let exit = result.get("exit_code").and_then(|v| v.as_i64());
+    let pass = exit == Some(0) && result.get("ok").and_then(|v| v.as_bool()) != Some(false);
+
+    let mut detail = if result.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
+        format!(
+            "timed out after {}s",
+            result
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        )
+    } else {
+        match exit {
+            Some(code) => format!("exit={code}"),
+            None => result
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(|e| format!("error={e}"))
+                .unwrap_or_else(|| "exit=?".into()),
+        }
+    };
+    let count = |k: &str| result.get(k).and_then(|v| v.as_u64());
+    if let (Some(p), Some(f), Some(i)) = (count("passed"), count("failed"), count("ignored")) {
+        detail.push_str(&format!(" ({p} passed, {f} failed, {i} ignored)"));
+    }
+    if let Some(ms) = count("duration_ms") {
+        detail.push_str(&format!(" in {:.1}s", ms as f64 / 1000.0));
+    }
+    if let Some(first) = result
+        .get("first_failure")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        detail.push_str(&format!("; {first}"));
+    }
+    if detail.chars().count() > EXEC_TEST_DETAIL_MAX {
+        detail = detail.chars().take(EXEC_TEST_DETAIL_MAX - 3).collect();
+        detail.push_str("...");
+    }
+    json!({
+        "key": exec_test_key(toolchain, kind, args),
+        "name": name,
+        "result": if pass { "pass" } else { "fail" },
+        "detail": detail,
+        "source": "exec_test",
+    })
+}
+
 pub async fn register_session(base: &str, payload: &Value) -> Result<Value> {
     expect_ok(
         request_json(
@@ -711,6 +805,81 @@ mod tests {
         assert_eq!(run["key"], "run-bugsum");
         assert_eq!(run["result"], "fail");
         assert_eq!(run["detail"], "exit=139 stderr: Segmentation fault");
+    }
+
+    #[test]
+    fn record_exec_test_args_keys_names_and_details() {
+        let pass = record_exec_test_args(
+            &json!({ "kind": "test", "lib": true, "skip": ["modules::blocktank"] }),
+            &json!({
+                "ok": true, "toolchain": "rust-stable", "kind": "test", "exit_code": 0,
+                "command": ["cargo", "test", "--lib", "--", "--skip", "modules::blocktank"],
+                "passed": 42, "failed": 0, "ignored": 3, "duration_ms": 18_400
+            }),
+        );
+        assert_eq!(
+            pass,
+            json!({
+                "key": "cargo-test:all",
+                "name": "cargo test --lib -- --skip modules::blocktank",
+                "result": "pass",
+                "detail": "exit=0 (42 passed, 0 failed, 3 ignored) in 18.4s",
+                "source": "exec_test"
+            })
+        );
+
+        let fail = record_exec_test_args(
+            &json!({ "filter": "modules::wake" }),
+            &json!({
+                "ok": false, "toolchain": "rust-stable", "kind": "test", "exit_code": 101,
+                "command": ["cargo", "test", "modules::wake"],
+                "passed": 3, "failed": 1, "ignored": 0, "duration_ms": 900,
+                "first_failure": "modules::wake::tests::times_out"
+            }),
+        );
+        assert_eq!(fail["key"], "cargo-test:modules::wake");
+        assert_eq!(fail["result"], "fail");
+        assert_eq!(
+            fail["detail"],
+            "exit=101 (3 passed, 1 failed, 0 ignored) in 0.9s; modules::wake::tests::times_out"
+        );
+
+        let fmt = record_exec_test_args(
+            &json!({ "kind": "fmt" }),
+            &json!({ "ok": true, "kind": "fmt", "exit_code": 0,
+                     "command": ["cargo", "fmt", "--all", "--", "--check"] }),
+        );
+        assert_eq!(
+            (
+                fmt["key"].as_str(),
+                fmt["name"].as_str(),
+                fmt["result"].as_str()
+            ),
+            (
+                Some("cargo-fmt"),
+                Some("cargo fmt --all -- --check"),
+                Some("pass")
+            )
+        );
+        let clippy = record_exec_test_args(
+            &json!({ "kind": "clippy" }),
+            &json!({ "ok": false, "kind": "clippy", "exit_code": 101, "command": [],
+                     "first_failure": format!("error: {}", "x".repeat(600)) }),
+        );
+        assert_eq!(clippy["key"], "cargo-clippy");
+        assert_eq!(clippy["name"], "exec_test clippy");
+        let detail = clippy["detail"].as_str().unwrap();
+        assert_eq!(detail.chars().count(), EXEC_TEST_DETAIL_MAX);
+        assert!(detail.starts_with("exit=101; error: x") && detail.ends_with("..."));
+
+        let timed_out = record_exec_test_args(
+            &json!({}),
+            &json!({ "ok": false, "toolchain": "python3", "kind": "test", "exit_code": -1,
+                     "timed_out": true, "timeout_secs": 900 }),
+        );
+        assert_eq!(timed_out["key"], "python-test:all");
+        assert_eq!(timed_out["result"], "fail");
+        assert_eq!(timed_out["detail"], "timed out after 900s");
     }
 
     #[tokio::test]

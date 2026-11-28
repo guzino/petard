@@ -1,9 +1,10 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Allowlisted project builds/runs (T1–T4). Artifacts stay under /workspace.
+//! Allowlisted project builds/runs/tests (T1-T4). Artifacts stay under /workspace.
 //! P3: fingerprint skip + per-TU object cache for c-gnu multi-TU builds.
 
+use crate::exec_test::{self, TestKind, TestRequest, TestSummary};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::hash_map::DefaultHasher;
@@ -14,9 +15,12 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-const MAX_STDOUT: usize = 32_000;
-const BUILD_TIMEOUT_SECS: u64 = 120;
-const RUN_TIMEOUT_SECS: u64 = 30;
+/// Output longer than this keeps its first `OUTPUT_HEAD_BYTES` and last `OUTPUT_TAIL_BYTES`,
+/// so compiler errors and the libtest `test result:` lines at the end survive.
+pub const MAX_OUTPUT_BYTES: usize = 48_000;
+const OUTPUT_HEAD_BYTES: usize = 8 * 1024;
+const OUTPUT_TAIL_BYTES: usize = 40 * 1024;
+const WORKSPACE_ROOT: &str = "/workspace";
 const C_FLAGS: &[&str] = &["-O0", "-g", "-fno-omit-frame-pointer"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,9 +40,9 @@ impl ToolchainProfile {
             "python" | "python3" | "py" => Ok(Self::Python3),
             "node" | "node22" | "nodejs" => Ok(Self::Node22),
             "rust" | "rust-stable" | "cargo" => Ok(Self::RustStable),
-            other => bail!(
-                "unknown toolchain '{other}' (use c-gnu|python3|node22|rust-stable|none)"
-            ),
+            other => {
+                bail!("unknown toolchain '{other}' (use c-gnu|python3|node22|rust-stable|none)")
+            }
         }
     }
 
@@ -82,7 +86,9 @@ fn resolve_in_project(root: &Path, rel: &str) -> Result<PathBuf> {
         full.canonicalize().unwrap_or(full.clone())
     } else if let Some(parent) = full.parent() {
         let pc = if parent.exists() {
-            parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf())
+            parent
+                .canonicalize()
+                .unwrap_or_else(|_| parent.to_path_buf())
         } else {
             parent.to_path_buf()
         };
@@ -96,28 +102,162 @@ fn resolve_in_project(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(full)
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}…(truncated)", &s[..max])
+fn floor_char_boundary(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// UTF-8-safe head+tail truncation; never splits a character.
+pub fn truncate_output(s: &str) -> String {
+    if s.len() <= MAX_OUTPUT_BYTES {
+        return s.to_string();
+    }
+    let head_end = floor_char_boundary(s, OUTPUT_HEAD_BYTES);
+    let tail_start = ceil_char_boundary(s, s.len().saturating_sub(OUTPUT_TAIL_BYTES));
+    if tail_start <= head_end {
+        return s.to_string();
+    }
+    format!(
+        "{}\n...(truncated {} bytes)...\n{}",
+        &s[..head_end],
+        tail_start - head_end,
+        &s[tail_start..]
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutKind {
+    Build,
+    Test,
+    Run,
+}
+
+impl TimeoutKind {
+    pub fn env_var(self) -> &'static str {
+        match self {
+            Self::Build => "PETARD_BUILD_TIMEOUT_SECS",
+            Self::Test => "PETARD_TEST_TIMEOUT_SECS",
+            Self::Run => "PETARD_RUN_TIMEOUT_SECS",
+        }
+    }
+
+    pub fn default_secs(self) -> u64 {
+        match self {
+            Self::Build => 600,
+            Self::Test => 900,
+            Self::Run => 30,
+        }
+    }
+
+    pub fn max_secs(self) -> u64 {
+        match self {
+            Self::Build | Self::Test => 3600,
+            Self::Run => 600,
+        }
     }
 }
 
-async fn run_cmd(mut cmd: Command, limit: Duration) -> Result<(i32, String, String)> {
+/// The env value (missing, zero or unparsable falls back to the default), replaced by a
+/// positive per-call override; the result never exceeds the kind's max.
+pub fn resolve_timeout_secs(kind: TimeoutKind, env: Option<&str>, per_call: Option<u64>) -> u64 {
+    let base = env
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| kind.default_secs());
+    per_call
+        .filter(|n| *n > 0)
+        .unwrap_or(base)
+        .min(kind.max_secs())
+}
+
+pub fn timeout_for(kind: TimeoutKind, args: &Value) -> Result<Duration> {
+    let per_call = match args.get("timeout_secs") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| anyhow!("timeout_secs must be a positive integer"))?,
+        ),
+    };
+    let env = std::env::var(kind.env_var()).ok();
+    Ok(Duration::from_secs(resolve_timeout_secs(
+        kind,
+        env.as_deref(),
+        per_call,
+    )))
+}
+
+/// Linkers and `cc` build scripts write temp files; under the sandbox they go to the
+/// writable workspace volume instead of the small `/tmp` tmpfs.
+pub fn tool_tmpdir(project_root: &Path) -> Option<PathBuf> {
+    project_root
+        .starts_with(WORKSPACE_ROOT)
+        .then(|| Path::new(WORKSPACE_ROOT).join(".petard").join("tmp"))
+}
+
+fn apply_tool_env(cmd: &mut Command, project_root: &Path) {
+    if let Some(dir) = tool_tmpdir(project_root) {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            cmd.env("TMPDIR", dir);
+        }
+    }
+}
+
+/// Untruncated output, so summaries parse from the whole run.
+struct CmdOutput {
+    code: i32,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+}
+
+async fn run_cmd_full(mut cmd: Command, limit: Duration) -> Result<CmdOutput> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let child = cmd.spawn().context("spawn toolchain command")?;
-    let out = timeout(limit, child.wait_with_output())
-        .await
-        .map_err(|_| anyhow!("toolchain command timed out after {}s", limit.as_secs()))?
-        .context("wait toolchain command")?;
-    let code = out.status.code().unwrap_or(1);
-    let stdout = truncate(&String::from_utf8_lossy(&out.stdout), MAX_STDOUT);
-    let stderr = truncate(&String::from_utf8_lossy(&out.stderr), MAX_STDOUT);
-    Ok((code, stdout, stderr))
+    let Ok(out) = timeout(limit, child.wait_with_output()).await else {
+        return Ok(CmdOutput {
+            code: -1,
+            stdout: String::new(),
+            stderr: format!(
+                "toolchain command timed out after {}s (pass a larger timeout_secs, up to the configured max)",
+                limit.as_secs()
+            ),
+            timed_out: true,
+        });
+    };
+    let out = out.context("wait toolchain command")?;
+    Ok(CmdOutput {
+        code: out.status.code().unwrap_or(1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        timed_out: false,
+    })
+}
+
+async fn run_cmd(cmd: Command, limit: Duration) -> Result<(i32, String, String)> {
+    let out = run_cmd_full(cmd, limit).await?;
+    if out.timed_out {
+        bail!("{}", out.stderr);
+    }
+    Ok((
+        out.code,
+        truncate_output(&out.stdout),
+        truncate_output(&out.stderr),
+    ))
 }
 
 fn file_digest(path: &Path) -> Result<String> {
@@ -170,9 +310,7 @@ fn save_build_cache(project_root: &Path, value: &Value) {
 }
 
 fn obj_stem(rel: &str) -> String {
-    rel.replace('\\', "/")
-        .replace('/', "_")
-        .replace('.', "_")
+    rel.replace('\\', "/").replace(['/', '.'], "_")
 }
 
 pub async fn exec_build(
@@ -193,10 +331,8 @@ pub async fn exec_build(
 
 async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
     let t0 = Instant::now();
-    let force = args
-        .get("force")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let limit = timeout_for(TimeoutKind::Build, args)?;
+    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
     let output = args
         .get("output")
         .and_then(|v| v.as_str())
@@ -236,10 +372,8 @@ async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
     let fingerprint = build_fingerprint("c-gnu", C_FLAGS, &sources, output, project_root)?;
     if !force && out.is_file() {
         if let Some(prev) = load_build_cache(project_root) {
-            let same_fp = prev
-                .get("fingerprint")
-                .and_then(|v| v.as_str())
-                == Some(fingerprint.as_str());
+            let same_fp =
+                prev.get("fingerprint").and_then(|v| v.as_str()) == Some(fingerprint.as_str());
             let same_out = prev.get("output").and_then(|v| v.as_str()) == Some(output);
             if same_fp && same_out {
                 let ms = t0.elapsed().as_millis() as u64;
@@ -286,10 +420,7 @@ async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
         let meta_path = obj_dir.join(format!("{stem}.o.meta"));
         let reuse = !force
             && obj_path.is_file()
-            && std::fs::read_to_string(&meta_path)
-                .ok()
-                .as_deref()
-                == Some(dig.as_str());
+            && std::fs::read_to_string(&meta_path).ok().as_deref() == Some(dig.as_str());
         if !reuse {
             let mut cmd = Command::new("gcc");
             cmd.current_dir(project_root)
@@ -297,8 +428,8 @@ async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
                 .args(["-c", "-o"])
                 .arg(&obj_path)
                 .arg(src_path);
-            let (code, stdout, stderr) =
-                run_cmd(cmd, Duration::from_secs(BUILD_TIMEOUT_SECS)).await?;
+            apply_tool_env(&mut cmd, project_root);
+            let (code, stdout, stderr) = run_cmd(cmd, limit).await?;
             compile_stdout.push_str(&stdout);
             compile_stderr.push_str(&stderr);
             if code != 0 {
@@ -334,8 +465,8 @@ async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
     for obj in &objects {
         link.arg(obj);
     }
-    let (code, stdout, stderr) =
-        run_cmd(link, Duration::from_secs(BUILD_TIMEOUT_SECS)).await?;
+    apply_tool_env(&mut link, project_root);
+    let (code, stdout, stderr) = run_cmd(link, limit).await?;
     compile_stdout.push_str(&stdout);
     compile_stderr.push_str(&stderr);
     let ms = t0.elapsed().as_millis() as u64;
@@ -390,6 +521,7 @@ async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
 
 async fn build_python(project_root: &Path, args: &Value) -> Result<Value> {
     let t0 = Instant::now();
+    let limit = timeout_for(TimeoutKind::Build, args)?;
     let source = args
         .get("source")
         .and_then(|v| v.as_str())
@@ -398,7 +530,13 @@ async fn build_python(project_root: &Path, args: &Value) -> Result<Value> {
     if !src.is_file() {
         bail!("source not found: {source}");
     }
-    let fingerprint = build_fingerprint("python3", &["py_compile"], &[source.to_string()], source, project_root)?;
+    let fingerprint = build_fingerprint(
+        "python3",
+        &["py_compile"],
+        &[source.to_string()],
+        source,
+        project_root,
+    )?;
     if let Some(prev) = load_build_cache(project_root) {
         if prev.get("fingerprint").and_then(|v| v.as_str()) == Some(fingerprint.as_str()) {
             let ms = t0.elapsed().as_millis() as u64;
@@ -420,8 +558,8 @@ async fn build_python(project_root: &Path, args: &Value) -> Result<Value> {
     cmd.current_dir(project_root)
         .args(["-m", "py_compile"])
         .arg(&src);
-    let (code, stdout, stderr) =
-        run_cmd(cmd, Duration::from_secs(BUILD_TIMEOUT_SECS)).await?;
+    apply_tool_env(&mut cmd, project_root);
+    let (code, stdout, stderr) = run_cmd(cmd, limit).await?;
     let ms = t0.elapsed().as_millis() as u64;
     if code == 0 {
         save_build_cache(
@@ -436,7 +574,7 @@ async fn build_python(project_root: &Path, args: &Value) -> Result<Value> {
     Ok(json!({
         "ok": code == 0,
         "toolchain": "python3",
-        "cache": if code == 0 { "miss" } else { "miss" },
+        "cache": "miss",
         "build_ms": ms,
         "command": ["python3", "-m", "py_compile", source],
         "exit_code": code,
@@ -449,6 +587,7 @@ async fn build_python(project_root: &Path, args: &Value) -> Result<Value> {
 
 async fn build_node(project_root: &Path, args: &Value) -> Result<Value> {
     let t0 = Instant::now();
+    let limit = timeout_for(TimeoutKind::Build, args)?;
     let source = args
         .get("source")
         .and_then(|v| v.as_str())
@@ -457,7 +596,13 @@ async fn build_node(project_root: &Path, args: &Value) -> Result<Value> {
     if !src.is_file() {
         bail!("source not found: {source}");
     }
-    let fingerprint = build_fingerprint("node22", &["--check"], &[source.to_string()], source, project_root)?;
+    let fingerprint = build_fingerprint(
+        "node22",
+        &["--check"],
+        &[source.to_string()],
+        source,
+        project_root,
+    )?;
     if let Some(prev) = load_build_cache(project_root) {
         if prev.get("fingerprint").and_then(|v| v.as_str()) == Some(fingerprint.as_str()) {
             let ms = t0.elapsed().as_millis() as u64;
@@ -477,8 +622,8 @@ async fn build_node(project_root: &Path, args: &Value) -> Result<Value> {
     }
     let mut cmd = Command::new("node");
     cmd.current_dir(project_root).args(["--check"]).arg(&src);
-    let (code, stdout, stderr) =
-        run_cmd(cmd, Duration::from_secs(BUILD_TIMEOUT_SECS)).await?;
+    apply_tool_env(&mut cmd, project_root);
+    let (code, stdout, stderr) = run_cmd(cmd, limit).await?;
     let ms = t0.elapsed().as_millis() as u64;
     if code == 0 {
         save_build_cache(
@@ -504,22 +649,52 @@ async fn build_node(project_root: &Path, args: &Value) -> Result<Value> {
     }))
 }
 
+/// `cargo build` argv from the optional `package`, `lib`, `locked`, `release`, `features`.
+fn cargo_build_argv(args: &Value) -> Result<Vec<String>> {
+    let flag = |key: &str| -> Result<bool> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => bail!("{key} must be a boolean"),
+        }
+    };
+    let targets = if flag("lib")? {
+        exec_test::TargetScope::Lib
+    } else {
+        exec_test::TargetScope::Default
+    };
+    let mut argv = vec!["cargo".to_string(), "build".to_string()];
+    argv.extend(exec_test::cargo_selection_args(
+        flag("locked")?,
+        exec_test::opt_token(args, "package")?.as_deref(),
+        targets,
+        false,
+        &exec_test::token_list(args, "features")?,
+    ));
+    if flag("release")? {
+        argv.push("--release".to_string());
+    }
+    Ok(argv)
+}
+
 async fn build_rust(project_root: &Path, args: &Value) -> Result<Value> {
     let t0 = Instant::now();
+    let limit = timeout_for(TimeoutKind::Build, args)?;
     if project_root.join("Cargo.toml").is_file() {
-        let mut cmd = Command::new("cargo");
+        let argv = cargo_build_argv(args)?;
+        let mut cmd = Command::new(&argv[0]);
         cmd.current_dir(project_root)
             .env("CARGO_HOME", workspace_cargo_home(project_root))
-            .args(["build"]);
-        let (code, stdout, stderr) =
-            run_cmd(cmd, Duration::from_secs(BUILD_TIMEOUT_SECS)).await?;
+            .args(&argv[1..]);
+        apply_tool_env(&mut cmd, project_root);
+        let (code, stdout, stderr) = run_cmd(cmd, limit).await?;
         let ms = t0.elapsed().as_millis() as u64;
         return Ok(json!({
             "ok": code == 0,
             "toolchain": "rust-stable",
             "cache": "miss",
             "build_ms": ms,
-            "command": ["cargo", "build"],
+            "command": argv,
             "exit_code": code,
             "stdout": stdout,
             "stderr": stderr,
@@ -571,8 +746,8 @@ async fn build_rust(project_root: &Path, args: &Value) -> Result<Value> {
         .args(["-g", "-o"])
         .arg(&out)
         .arg(&src);
-    let (code, stdout, stderr) =
-        run_cmd(cmd, Duration::from_secs(BUILD_TIMEOUT_SECS)).await?;
+    apply_tool_env(&mut cmd, project_root);
+    let (code, stdout, stderr) = run_cmd(cmd, limit).await?;
     let ms = t0.elapsed().as_millis() as u64;
     if code == 0 {
         save_build_cache(
@@ -663,7 +838,8 @@ pub async fn run_binary(
         }
     };
     cmd.current_dir(project_root).args(&argv);
-    let (code, stdout, stderr) = run_cmd(cmd, Duration::from_secs(RUN_TIMEOUT_SECS)).await?;
+    let limit = timeout_for(TimeoutKind::Run, args)?;
+    let (code, stdout, stderr) = run_cmd(cmd, limit).await?;
     Ok(json!({
         "ok": code == 0,
         "toolchain": profile.as_str(),
@@ -673,6 +849,229 @@ pub async fn run_binary(
         "stdout": stdout,
         "stderr": stderr,
     }))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SummaryParser {
+    Cargo,
+    Unittest,
+    Node,
+}
+
+impl SummaryParser {
+    fn parse(self, output: &str) -> TestSummary {
+        match self {
+            Self::Cargo => exec_test::parse_cargo_summary(output),
+            Self::Unittest => exec_test::parse_unittest_summary(output),
+            Self::Node => exec_test::parse_node_summary(output),
+        }
+    }
+}
+
+/// Structured verify step: `cargo test|fmt|clippy|check` for rust-stable, `unittest` for
+/// python3, `node --test` for node22. Argv only; arguments are validated tokens.
+pub async fn exec_test(
+    project_root: &Path,
+    profile: ToolchainProfile,
+    args: &Value,
+) -> Result<Value> {
+    let req = exec_test::parse_request(args)?;
+    let limit = timeout_for(TimeoutKind::Test, args)?;
+    match profile {
+        ToolchainProfile::None | ToolchainProfile::CGnu => bail!(
+            "exec_test is not available for the {} toolchain; build with exec_build and verify with run_binary",
+            profile.as_str()
+        ),
+        ToolchainProfile::RustStable if project_root.join("Cargo.toml").is_file() => {
+            let argv = exec_test::cargo_argv(&req);
+            run_test_step(project_root, profile, &req, argv, limit, SummaryParser::Cargo).await
+        }
+        ToolchainProfile::RustStable => rust_single_file_test(project_root, &req, limit).await,
+        ToolchainProfile::Python3 => {
+            exec_test::reject_cargo_only(&req, "python3")?;
+            let argv = exec_test::python_argv(&req);
+            run_test_step(project_root, profile, &req, argv, limit, SummaryParser::Unittest).await
+        }
+        ToolchainProfile::Node22 => {
+            exec_test::reject_cargo_only(&req, "node22")?;
+            let argv = exec_test::node_argv(&req);
+            run_test_step(project_root, profile, &req, argv, limit, SummaryParser::Node).await
+        }
+    }
+}
+
+fn test_command(project_root: &Path, profile: ToolchainProfile, argv: &[String]) -> Command {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.current_dir(project_root).args(&argv[1..]);
+    if profile == ToolchainProfile::RustStable {
+        cmd.env("CARGO_HOME", workspace_cargo_home(project_root));
+    }
+    apply_tool_env(&mut cmd, project_root);
+    cmd
+}
+
+async fn run_test_step(
+    project_root: &Path,
+    profile: ToolchainProfile,
+    req: &TestRequest,
+    argv: Vec<String>,
+    limit: Duration,
+    parser: SummaryParser,
+) -> Result<Value> {
+    let t0 = Instant::now();
+    let out = run_cmd_full(test_command(project_root, profile, &argv), limit).await?;
+    Ok(test_result_json(
+        profile,
+        req.kind,
+        &argv,
+        &out,
+        t0.elapsed(),
+        limit,
+        parser,
+    ))
+}
+
+fn test_result_json(
+    profile: ToolchainProfile,
+    kind: TestKind,
+    argv: &[String],
+    out: &CmdOutput,
+    elapsed: Duration,
+    limit: Duration,
+    parser: SummaryParser,
+) -> Value {
+    let parsed = parser.parse(&format!("{}\n{}", out.stdout, out.stderr));
+    let ok = !out.timed_out && out.code == 0;
+    let summary = if !parsed.summary.is_empty() {
+        parsed.summary.clone()
+    } else if out.timed_out {
+        format!("timed out after {}s", limit.as_secs())
+    } else if ok {
+        "passed (exit 0)".to_string()
+    } else {
+        format!("failed (exit {})", out.code)
+    };
+    json!({
+        "ok": ok,
+        "toolchain": profile.as_str(),
+        "kind": kind.as_str(),
+        "command": argv,
+        "exit_code": out.code,
+        "timed_out": out.timed_out,
+        "duration_ms": elapsed.as_millis() as u64,
+        "timeout_secs": limit.as_secs(),
+        "passed": parsed.passed,
+        "failed": parsed.failed,
+        "ignored": parsed.ignored,
+        "summary": summary,
+        "first_failure": parsed.first_failure,
+        "stdout": truncate_output(&out.stdout),
+        "stderr": truncate_output(&out.stderr),
+    })
+}
+
+/// No Cargo.toml: `rustc --test` builds a libtest binary from one file and runs it;
+/// `rustfmt --check` and `rustc --emit=metadata` cover fmt and check.
+async fn rust_single_file_test(
+    project_root: &Path,
+    req: &TestRequest,
+    limit: Duration,
+) -> Result<Value> {
+    let profile = ToolchainProfile::RustStable;
+    let source = req.source.clone().unwrap_or_else(|| "main.rs".to_string());
+    let src = resolve_in_project(project_root, &source)?;
+    if !src.is_file() {
+        bail!("source not found: {source} (and the project has no Cargo.toml)");
+    }
+    let out_dir = project_root.join(".petard").join("exec-test");
+    let stem = obj_stem(&source);
+    let edition = || ["--edition".to_string(), "2021".to_string()];
+    match req.kind {
+        TestKind::Clippy => {
+            bail!("kind=clippy needs a Cargo.toml; use kind=check for a single file")
+        }
+        TestKind::Fmt => {
+            let mut argv = vec!["rustfmt".to_string()];
+            argv.extend(edition());
+            argv.extend(["--check".to_string(), source]);
+            run_test_step(
+                project_root,
+                profile,
+                req,
+                argv,
+                limit,
+                SummaryParser::Cargo,
+            )
+            .await
+        }
+        TestKind::Check => {
+            std::fs::create_dir_all(&out_dir).context("create .petard/exec-test")?;
+            let mut argv = vec!["rustc".to_string()];
+            argv.extend(edition());
+            argv.extend([
+                "--emit=metadata".to_string(),
+                "-o".to_string(),
+                format!(".petard/exec-test/{stem}.rmeta"),
+                source,
+            ]);
+            run_test_step(
+                project_root,
+                profile,
+                req,
+                argv,
+                limit,
+                SummaryParser::Cargo,
+            )
+            .await
+        }
+        TestKind::Test => {
+            std::fs::create_dir_all(&out_dir).context("create .petard/exec-test")?;
+            let t0 = Instant::now();
+            let bin_rel = format!(".petard/exec-test/{stem}-tests");
+            let mut build = vec!["rustc".to_string()];
+            build.extend(edition());
+            build.extend([
+                "--test".to_string(),
+                "-g".to_string(),
+                "-o".to_string(),
+                bin_rel.clone(),
+                source,
+            ]);
+            let built = run_cmd_full(test_command(project_root, profile, &build), limit).await?;
+            if built.timed_out || built.code != 0 {
+                return Ok(test_result_json(
+                    profile,
+                    req.kind,
+                    &build,
+                    &built,
+                    t0.elapsed(),
+                    limit,
+                    SummaryParser::Cargo,
+                ));
+            }
+            let mut run = vec![bin_rel.clone()];
+            run.extend(req.filter.iter().cloned());
+            run.extend(exec_test::libtest_args(req));
+            let mut cmd = Command::new(project_root.join(&bin_rel));
+            cmd.current_dir(project_root).args(&run[1..]);
+            apply_tool_env(&mut cmd, project_root);
+            let remaining = limit
+                .saturating_sub(t0.elapsed())
+                .max(Duration::from_secs(1));
+            let out = run_cmd_full(cmd, remaining).await?;
+            let mut v = test_result_json(
+                profile,
+                req.kind,
+                &run,
+                &out,
+                t0.elapsed(),
+                limit,
+                SummaryParser::Cargo,
+            );
+            v["build_command"] = json!(build);
+            Ok(v)
+        }
+    }
 }
 
 pub fn profiles_json() -> Value {
@@ -716,11 +1115,7 @@ mod tests {
             return;
         }
         let root = temp_project();
-        fs::write(
-            root.join("a.c"),
-            "int a(void){return 1;}\n",
-        )
-        .unwrap();
+        fs::write(root.join("a.c"), "int a(void){return 1;}\n").unwrap();
         fs::write(
             root.join("b.c"),
             "int a(void); int main(void){return a();}\n",
@@ -744,11 +1139,7 @@ mod tests {
             "hit should be cheap: first={first_ms} second={second_ms}"
         );
 
-        fs::write(
-            root.join("a.c"),
-            "int a(void){return 2;}\n",
-        )
-        .unwrap();
+        fs::write(root.join("a.c"), "int a(void){return 2;}\n").unwrap();
         let third = build_c(&root, &args).await.unwrap();
         assert_eq!(third.get("ok"), Some(&json!(true)), "{third}");
         assert_ne!(third.get("cache"), Some(&json!("hit")), "{third}");
@@ -763,6 +1154,242 @@ mod tests {
     }
 
     #[test]
+    fn truncation_keeps_head_and_tail_on_char_boundaries() {
+        let short = "a".repeat(MAX_OUTPUT_BYTES);
+        assert_eq!(truncate_output(&short), short);
+
+        // Multi-byte characters straddle both cut points.
+        let body = "\u{e9}\u{4e2d}".repeat(30_000);
+        let s = format!("HEAD{body}test result: ok. 3 passed; 0 failed; 0 ignored");
+        let t = truncate_output(&s);
+        assert!(t.starts_with("HEAD"));
+        assert!(t.ends_with("test result: ok. 3 passed; 0 failed; 0 ignored"));
+        assert!(t.contains("\n...(truncated "));
+        let (head, rest) = t.split_once("\n...(truncated ").unwrap();
+        let (count, tail) = rest.split_once(" bytes)...\n").unwrap();
+        assert!(head.len() <= OUTPUT_HEAD_BYTES && head.len() > OUTPUT_HEAD_BYTES - 4);
+        assert!(tail.len() <= OUTPUT_TAIL_BYTES && tail.len() > OUTPUT_TAIL_BYTES - 4);
+        assert_eq!(
+            head.len() + count.parse::<usize>().unwrap() + tail.len(),
+            s.len()
+        );
+    }
+
+    #[test]
+    fn timeouts_default_from_env_and_clamp() {
+        use TimeoutKind::*;
+        assert_eq!(resolve_timeout_secs(Build, None, None), 600);
+        assert_eq!(resolve_timeout_secs(Test, None, None), 900);
+        assert_eq!(resolve_timeout_secs(Run, None, None), 30);
+        assert_eq!(resolve_timeout_secs(Build, Some("1200"), None), 1200);
+        assert_eq!(resolve_timeout_secs(Build, Some("99999"), None), 3600);
+        assert_eq!(resolve_timeout_secs(Test, Some("junk"), None), 900);
+        assert_eq!(resolve_timeout_secs(Test, Some("0"), None), 900);
+        assert_eq!(resolve_timeout_secs(Run, Some("5000"), None), 600);
+        assert_eq!(resolve_timeout_secs(Test, Some("100"), Some(1200)), 1200);
+        assert_eq!(resolve_timeout_secs(Test, None, Some(10)), 10);
+        assert_eq!(resolve_timeout_secs(Test, None, Some(7200)), 3600);
+        assert_eq!(resolve_timeout_secs(Run, None, Some(0)), 30);
+        assert!(timeout_for(Test, &json!({ "timeout_secs": "fast" })).is_err());
+        assert!(timeout_for(Test, &json!({ "timeout_secs": -5 })).is_err());
+        assert!(timeout_for(Test, &json!({ "timeout_secs": 0 })).is_err());
+        assert_eq!(
+            timeout_for(Test, &json!({ "timeout_secs": 7200 })).unwrap(),
+            Duration::from_secs(3600)
+        );
+    }
+
+    #[test]
+    fn tmpdir_moves_to_the_workspace_volume_only_inside_the_sandbox() {
+        assert_eq!(
+            tool_tmpdir(Path::new("/workspace/projects/demo")),
+            Some(Path::new("/workspace").join(".petard").join("tmp"))
+        );
+        assert_eq!(tool_tmpdir(Path::new("/home/me/demo")), None);
+        assert_eq!(tool_tmpdir(&std::env::temp_dir()), None);
+    }
+
+    #[test]
+    fn cargo_build_takes_the_optional_selection_flags() {
+        assert_eq!(cargo_build_argv(&json!({})).unwrap(), ["cargo", "build"]);
+        assert_eq!(
+            cargo_build_argv(&json!({
+                "package": "bitkitcore", "lib": true, "locked": true,
+                "release": true, "features": ["uniffi"]
+            }))
+            .unwrap()
+            .join(" "),
+            "cargo build --locked -p bitkitcore --lib --features uniffi --release"
+        );
+        assert!(cargo_build_argv(&json!({ "package": "--config=x" })).is_err());
+        assert!(cargo_build_argv(&json!({ "release": "yes" })).is_err());
+    }
+
+    #[tokio::test]
+    async fn exec_test_rejects_unsupported_toolchains_and_bad_args() {
+        let root = temp_project();
+        let e = exec_test(&root, ToolchainProfile::CGnu, &json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("run_binary"), "{e}");
+        assert!(exec_test(&root, ToolchainProfile::None, &json!({}))
+            .await
+            .is_err());
+        let e = exec_test(
+            &root,
+            ToolchainProfile::RustStable,
+            &json!({ "filter": "; rm -rf /" }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("filter"), "{e}");
+        let e = exec_test(
+            &root,
+            ToolchainProfile::Python3,
+            &json!({ "kind": "clippy" }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("kind=test only"), "{e}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn has_tool(program: &str, arg: &str) -> bool {
+        std::process::Command::new(program)
+            .arg(arg)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn exec_test_runs_cargo_fmt_test_and_clippy_on_a_temp_crate() {
+        if !has_tool("cargo", "--version") {
+            eprintln!("skip: cargo not available");
+            return;
+        }
+        // projects/<id> layout so CARGO_HOME lands inside the temp tree.
+        let ws = temp_project();
+        let root = ws.join("projects").join("demo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src").join("lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    \
+             #[test]\n    fn adds() {\n        assert_eq!(super::add(2, 2), 4);\n    }\n\n    \
+             #[test]\n    fn slow() {}\n}\n",
+        )
+        .unwrap();
+        let rust = ToolchainProfile::RustStable;
+
+        let t = exec_test(
+            &root,
+            rust,
+            &json!({ "lib": true, "skip": ["tests::slow"] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(t["ok"], json!(true), "{t}");
+        assert_eq!(
+            (t["passed"].as_u64(), t["failed"].as_u64()),
+            (Some(1), Some(0)),
+            "{t}"
+        );
+        assert_eq!(t["kind"], "test");
+        assert_eq!(
+            t["command"],
+            json!(["cargo", "test", "--lib", "--", "--skip", "tests::slow"])
+        );
+
+        if has_tool("rustfmt", "--version") {
+            let f = exec_test(&root, rust, &json!({ "kind": "fmt" }))
+                .await
+                .unwrap();
+            assert_eq!(f["ok"], json!(true), "{f}");
+            fs::write(
+                root.join("src").join("lib.rs"),
+                "pub fn add(a:i32,b:i32)->i32{a+b}\n",
+            )
+            .unwrap();
+            let f = exec_test(&root, rust, &json!({ "kind": "fmt" }))
+                .await
+                .unwrap();
+            assert_eq!(f["ok"], json!(false), "{f}");
+            assert!(
+                f["first_failure"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("Diff in"),
+                "{f}"
+            );
+        }
+
+        if has_tool("cargo-clippy", "--version") {
+            fs::write(
+                root.join("src").join("lib.rs"),
+                "pub fn add(a: i32, b: i32) -> i32 {\n    let x = a + b;\n    return x;\n}\n",
+            )
+            .unwrap();
+            let c = exec_test(&root, rust, &json!({ "kind": "clippy" }))
+                .await
+                .unwrap();
+            assert_eq!(
+                c["ok"],
+                json!(false),
+                "clippy -D warnings flags needless_return: {c}"
+            );
+            assert!(
+                c["first_failure"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("error"),
+                "{c}"
+            );
+        }
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn exec_test_runs_a_single_rust_file_through_rustc_test() {
+        if !has_tool("rustc", "--version") {
+            eprintln!("skip: rustc not available");
+            return;
+        }
+        let root = temp_project();
+        fs::write(
+            root.join("main.rs"),
+            "fn main() {}\n#[test]\nfn ok() {}\n#[test]\nfn bad() { panic!(\"no\"); }\n",
+        )
+        .unwrap();
+        let v = exec_test(&root, ToolchainProfile::RustStable, &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(v["ok"], json!(false), "{v}");
+        assert_eq!(
+            (v["passed"].as_u64(), v["failed"].as_u64()),
+            (Some(1), Some(1)),
+            "{v}"
+        );
+        assert_eq!(v["first_failure"], "bad");
+        let v = exec_test(
+            &root,
+            ToolchainProfile::RustStable,
+            &json!({ "skip": ["bad"] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["ok"], json!(true), "{v}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn obj_stem_flattens_paths() {
         assert_eq!(obj_stem("payloads/sum.c"), "payloads_sum_c");
         assert_eq!(obj_stem("kernel.c"), "kernel_c");
@@ -772,23 +1399,9 @@ mod tests {
     fn fingerprint_changes_with_content() {
         let root = temp_project();
         fs::write(root.join("x.c"), "int x;").unwrap();
-        let a = build_fingerprint(
-            "c-gnu",
-            C_FLAGS,
-            &["x.c".into()],
-            "out",
-            &root,
-        )
-        .unwrap();
+        let a = build_fingerprint("c-gnu", C_FLAGS, &["x.c".into()], "out", &root).unwrap();
         fs::write(root.join("x.c"), "int y;").unwrap();
-        let b = build_fingerprint(
-            "c-gnu",
-            C_FLAGS,
-            &["x.c".into()],
-            "out",
-            &root,
-        )
-        .unwrap();
+        let b = build_fingerprint("c-gnu", C_FLAGS, &["x.c".into()], "out", &root).unwrap();
         assert_ne!(a, b);
         let _ = fs::remove_dir_all(&root);
     }

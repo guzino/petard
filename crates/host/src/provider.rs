@@ -632,7 +632,7 @@ pub fn is_workspace_tool(name: &str) -> bool {
 }
 
 pub fn is_host_local_tool(name: &str) -> bool {
-    is_workspace_tool(name) || matches!(name, "exec_build" | "run_binary")
+    is_workspace_tool(name) || matches!(name, "exec_build" | "exec_test" | "run_binary")
 }
 
 pub fn host_local_tool_schemas() -> Vec<Value> {
@@ -652,7 +652,39 @@ pub fn host_local_tool_schemas() -> Vec<Value> {
                             "items": { "type": "string" },
                             "description": "c-gnu only: multiple relative .c files to link together (preferred over source when >1 TU)"
                         },
-                        "output": { "type": "string", "description": "Relative output binary name for c-gnu/rustc" }
+                        "output": { "type": "string", "description": "Relative output binary name for c-gnu/rustc" },
+                        "package": { "type": "string", "description": "rust-stable with Cargo.toml: cargo -p <package>" },
+                        "lib": { "type": "boolean", "description": "rust-stable with Cargo.toml: build only the library (--lib)" },
+                        "locked": { "type": "boolean", "description": "cargo --locked" },
+                        "release": { "type": "boolean", "description": "cargo --release" },
+                        "features": { "type": "array", "items": { "type": "string" }, "description": "cargo --features (max 16)" },
+                        "timeout_secs": { "type": "integer", "description": "Override the build timeout (default PETARD_BUILD_TIMEOUT_SECS=600, max 3600)" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "exec_test",
+                "description": "Allowlisted verify step, no raw shell. rust-stable: kind=test (cargo test), fmt (cargo fmt --check), clippy (cargo clippy -- -D warnings), check (cargo check); without Cargo.toml a single .rs file runs via rustc --test. python3: kind=test (python3 -m unittest). node22: kind=test (node --test). Returns ok, exit_code, passed/failed/ignored, summary, first_failure. Every run is recorded as a Test in Human Review.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["test", "fmt", "clippy", "check"], "description": "Default test" },
+                        "package": { "type": "string", "description": "cargo -p <package>" },
+                        "lib": { "type": "boolean", "description": "--lib (pick at most one of lib, bins, all_targets)" },
+                        "bins": { "type": "boolean", "description": "--bins" },
+                        "all_targets": { "type": "boolean", "description": "--all-targets" },
+                        "filter": { "type": "string", "description": "kind=test: test name filter (python3: unittest name; node22: --test-name-pattern)" },
+                        "skip": { "type": "array", "items": { "type": "string" }, "description": "kind=test: libtest --skip names (max 16)" },
+                        "nocapture": { "type": "boolean", "description": "kind=test: --nocapture" },
+                        "features": { "type": "array", "items": { "type": "string" }, "description": "cargo --features (max 16)" },
+                        "no_default_features": { "type": "boolean" },
+                        "locked": { "type": "boolean" },
+                        "deny_warnings": { "type": "boolean", "description": "kind=clippy: -D warnings (default true)" },
+                        "source": { "type": "string", "description": "rust-stable without Cargo.toml: the .rs file (default main.rs)" },
+                        "timeout_secs": { "type": "integer", "description": "Override the test timeout (default PETARD_TEST_TIMEOUT_SECS=900, max 3600)" }
                     }
                 }
             }
@@ -695,7 +727,8 @@ pub fn system_prompt(
          Review and approves or rejects it. Propose it with `project`.\n\
          \n\
          Capabilities:\n\
-         - Build/run: exec_build, run_binary; launch/attach/reset a target\n\
+         - Build/run/test: exec_build, run_binary, exec_test (cargo test/fmt/clippy/check); \
+         launch/attach/reset a target\n\
          - Control: set_breakpoint, continue, step/step_over, stop\n\
          - State: get_regs/set_regs, read_memory/write_memory, maps, evaluate\n\
          - Workspace: workspace_list/read/write (paths relative to project root)\n\
@@ -734,6 +767,13 @@ pub fn system_prompt(
          then call project.\n\
          - After debugger use on a fix task, call project before ending.\n\
          - Do not stop after diagnosing or after a live-only patch.\n\
+         \n\
+         Library / unit-test repos (no runnable target to launch, for example a Cargo \
+         library crate): do not force launch, write_memory or run_binary. Loop: \
+         workspace_read, workspace_write the fix (plus a unit test when useful), then \
+         exec_test kind=fmt, kind=clippy and kind=test until they pass, then project. \
+         A passing exec_test after workspace_write is valid verification and is recorded \
+         as Test evidence in Human Review.\n\
          Always reset first if a previous target may linger. Prefer short tool \
          sequences. Reply briefly in plain language after tools finish.",
     );
@@ -960,6 +1000,13 @@ pub fn close_loop_gap(
     let ww_i = tools.iter().position(|t| t == "workspace_write");
 
     if has_ww && run_binary_ok_after_write == Some(false) {
+        if tools.iter().any(|t| t == "exec_test") && !tools.iter().any(|t| t == "run_binary") {
+            return Some(
+                "Host check: exec_test still fails after workspace_write. Read the failing \
+                 test or compiler error, fix the source, re-run exec_test until it passes, \
+                 then call project. Do not stop.",
+            );
+        }
         return Some(
             "Host check: run_binary still fails after workspace_write. Fix the promoted \
              source (remove temporary debug traps like int3 if they block non-debugger \
@@ -1211,13 +1258,30 @@ pub fn mechanical_phase(tools: &[String]) -> bool {
 /// Max LLM rounds allowed after the first live write_memory (promote only).
 pub const POST_PROOF_MODEL_ROUND_CAP: u32 = 2;
 
-/// Fix loop is closed when promote verified and board evidence exists.
+/// Fix loop is closed when promote verified and board evidence exists. Evidence is live
+/// debugger use, or an `exec_test` run for library repos with no target to launch.
+/// `run_binary_ok_after_write` is the latest post-promote verify (run_binary or exec_test).
 pub fn fix_loop_closed(tools: &[String], run_binary_ok_after_write: Option<bool>) -> bool {
     let has_ww = tools.iter().any(|t| t == "workspace_write");
     let has_project = tools.iter().any(|t| t == "project");
     let live =
         tools.iter().any(|t| t == "write_memory") || tools.iter().any(|t| is_debugger_tool(t));
-    has_ww && has_project && live && run_binary_ok_after_write == Some(true)
+    let tested = tools.iter().any(|t| t == "exec_test");
+    has_ww && has_project && (live || tested) && run_binary_ok_after_write == Some(true)
+}
+
+/// What an `exec_test` result means for post-promote verification: a passing test, clippy
+/// or check run verifies the promote; any failure (fmt included) un-verifies it; a clean
+/// fmt alone proves nothing about behavior. Argument errors that never ran say nothing.
+pub fn exec_test_verdict(result: &Value) -> Option<bool> {
+    result.get("exit_code")?;
+    let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let fmt = result.get("kind").and_then(|v| v.as_str()) == Some("fmt");
+    match (ok, fmt) {
+        (false, _) => Some(false),
+        (true, true) => None,
+        (true, false) => Some(true),
+    }
 }
 
 /// Host-local policy: after live proof + promote, auto rebuild/golden and/or project.
@@ -1304,11 +1368,13 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
 mod tests {
     use super::{
         build_context_pack, close_loop_gap, constraint_change_nudge, constraints_section,
-        fix_loop_closed, host_local_mechanical_action, hot_path_after_live_proof,
-        is_parallel_safe_tool, mechanical_phase, pack_workspace_outline, review_feedback_message,
-        system_prompt, BoardOpBrief, Constraint, ConstraintSet, ContextPackInput, DebuggerBrief,
-        HostLocalAction, ReviewFeedback, CONTEXT_PACK_MAX_CHARS,
+        exec_test_verdict, fix_loop_closed, host_local_mechanical_action, host_local_tool_schemas,
+        hot_path_after_live_proof, is_host_local_tool, is_parallel_safe_tool, mechanical_phase,
+        pack_workspace_outline, review_feedback_message, system_prompt, BoardOpBrief, Constraint,
+        ConstraintSet, ContextPackInput, DebuggerBrief, HostLocalAction, ReviewFeedback,
+        CONTEXT_PACK_MAX_CHARS,
     };
+    use serde_json::json;
 
     #[test]
     fn system_prompt_playbook_covers_identity_and_loop() {
@@ -1472,6 +1538,93 @@ mod tests {
         assert!(pack.len() <= CONTEXT_PACK_MAX_CHARS + 32);
         assert!(mechanical_phase(&["launch".into(), "write_memory".into()]));
         assert!(!mechanical_phase(&["launch".into(), "get_regs".into()]));
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn passing_exec_test_after_promote_closes_the_library_fix_loop() {
+        let lib = names(&["workspace_read", "workspace_write", "exec_test", "project"]);
+        assert!(fix_loop_closed(&lib, Some(true)));
+        assert!(!fix_loop_closed(&lib, Some(false)));
+        assert!(!fix_loop_closed(&lib, None));
+        assert!(!fix_loop_closed(
+            &names(&["workspace_write", "exec_test"]),
+            Some(true)
+        ));
+        // No exec_test and no live use: still not closed by the host.
+        assert!(!fix_loop_closed(
+            &names(&["workspace_write", "run_binary", "project"]),
+            Some(true)
+        ));
+
+        let failing = names(&["workspace_write", "exec_test"]);
+        let gap = close_loop_gap(&failing, Some(false)).expect("gap");
+        assert!(gap.contains("exec_test still fails"), "{gap}");
+        let gap = close_loop_gap(&names(&["workspace_write", "exec_test"]), Some(true))
+            .expect("project still missing");
+        assert!(gap.contains("without project"), "{gap}");
+        assert!(close_loop_gap(&lib, Some(true)).is_none());
+    }
+
+    #[test]
+    fn exec_test_verdicts() {
+        let r = |ok: bool, kind: &str| json!({ "ok": ok, "kind": kind, "exit_code": 0 });
+        assert_eq!(exec_test_verdict(&r(true, "test")), Some(true));
+        assert_eq!(exec_test_verdict(&r(true, "clippy")), Some(true));
+        assert_eq!(exec_test_verdict(&r(true, "check")), Some(true));
+        assert_eq!(exec_test_verdict(&r(true, "fmt")), None);
+        assert_eq!(exec_test_verdict(&r(false, "fmt")), Some(false));
+        assert_eq!(exec_test_verdict(&r(false, "test")), Some(false));
+        assert_eq!(
+            exec_test_verdict(&json!({ "ok": false, "error": "filter must not start with '-'" })),
+            None
+        );
+    }
+
+    #[test]
+    fn exec_test_is_a_host_local_tool_with_a_schema_and_prompt_guidance() {
+        assert!(is_host_local_tool("exec_test"));
+        let schema = host_local_tool_schemas()
+            .into_iter()
+            .find(|t| t["function"]["name"] == "exec_test")
+            .expect("exec_test schema");
+        let props = &schema["function"]["parameters"]["properties"];
+        for key in [
+            "kind",
+            "lib",
+            "package",
+            "filter",
+            "skip",
+            "features",
+            "timeout_secs",
+        ] {
+            assert!(props.get(key).is_some(), "{key} missing");
+        }
+        let build = host_local_tool_schemas()
+            .into_iter()
+            .find(|t| t["function"]["name"] == "exec_build")
+            .unwrap();
+        for key in [
+            "package",
+            "lib",
+            "locked",
+            "release",
+            "features",
+            "timeout_secs",
+        ] {
+            assert!(
+                build["function"]["parameters"]["properties"]
+                    .get(key)
+                    .is_some(),
+                "exec_build {key} missing"
+            );
+        }
+        let prompt = system_prompt(None, None, Some("rust-stable"));
+        assert!(prompt.contains("Library / unit-test repos"));
+        assert!(prompt.contains("exec_test kind=fmt, kind=clippy and kind=test"));
     }
 
     #[test]

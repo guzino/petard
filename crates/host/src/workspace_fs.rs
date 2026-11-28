@@ -78,8 +78,8 @@ pub fn list_dir(project_root: &Path, rel: &str) -> Result<Value> {
         bail!("not a directory: {}", display_rel(&clean));
     }
     let mut entries = Vec::new();
-    let mut rd = fs::read_dir(&full).with_context(|| format!("read_dir {}", full.display()))?;
-    while let Some(ent) = rd.next() {
+    let rd = fs::read_dir(&full).with_context(|| format!("read_dir {}", full.display()))?;
+    for ent in rd {
         if entries.len() >= MAX_LIST_ENTRIES {
             break;
         }
