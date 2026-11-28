@@ -4,6 +4,7 @@
 //! Petard agent host: session, stub/model turns (H2), project mounts, chat → MCP tools.
 
 mod exec_test;
+mod facts;
 mod mount;
 mod project_store;
 mod provider;
@@ -325,13 +326,15 @@ struct HostState {
     run_notify: Arc<Notify>,
     /// `X-Petard-Host-Token` for control's guarded host routes.
     host_token: Option<String>,
-    /// Ordered `POST /events/{agent_state,chat_state,project_state,project_job}` queue; started on first publish.
+    /// Ordered `POST /events/{agent_state,chat_state,project_state,project_job,facts_changed}` queue; started on first publish.
     publisher: Option<mpsc::UnboundedSender<Publish>>,
     /// Fires once the latest `run_gate` push has been answered by control. A released turn
     /// waits on it so `/events/recent` lists the approval before the call it released.
     gate_ack: Option<oneshot::Receiver<()>>,
     /// B4: async project clone jobs (bounded history; active job carries a cancel channel).
     jobs: std::collections::BTreeMap<String, ProjectJobEntry>,
+    /// Last Facts index for the active project (`GET /facts`).
+    facts: facts::FactsCache,
 }
 
 const MAX_RETAINED_JOBS: usize = 32;
@@ -438,6 +441,7 @@ impl HostState {
             publisher: None,
             gate_ack: None,
             jobs: std::collections::BTreeMap::new(),
+            facts: facts::FactsCache::default(),
         }
     }
 
@@ -931,7 +935,7 @@ fn prune_finished_jobs(jobs: &mut std::collections::BTreeMap<String, ProjectJobE
 }
 
 /// Sends every gate event, but only the newest `agent_state` / `chat_state` / `project_state`
-/// and coalesces non-terminal `project_job` progress updates.
+/// / `facts_changed`, and coalesces non-terminal `project_job` progress updates.
 async fn push_agent_state(
     surface: String,
     token: Option<String>,
@@ -948,11 +952,15 @@ async fn push_agent_state(
             .iter()
             .rposition(|p| p.path == "/events/project_state");
         let last_job = batch.iter().rposition(|p| p.path == "/events/project_job");
+        let last_facts = batch
+            .iter()
+            .rposition(|p| p.path == "/events/facts_changed");
         for (i, Publish { path, body, ack }) in batch.into_iter().enumerate() {
             let keep = match path {
                 "/events/agent_state" => Some(i) == last_agent || body.get("gate").is_some(),
                 "/events/chat_state" => Some(i) == last_chat,
                 "/events/project_state" => Some(i) == last_project,
+                "/events/facts_changed" => Some(i) == last_facts,
                 "/events/project_job" => {
                     let terminal = matches!(
                         body.get("state").and_then(Value::as_str),
@@ -3570,6 +3578,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         }
         ("POST", "/chat") => handle_chat_post(&state, &body_json).await,
         ("POST", "/chat/steer") => handle_chat_steer(&state, &body_json).await,
+        (m, p) if facts::is_route(p) => facts::handle(&state, m, p, &query).await,
         ("GET", "/workspace/list") => {
             let rel = query_param(&query, "path").unwrap_or_else(|| ".".into());
             let st = state.lock().await;
@@ -3942,6 +3951,7 @@ async fn main() -> Result<()> {
     let state = Arc::new(Mutex::new(HostState::new(control, workspace, model)));
     let surface = state.lock().await.surface_url.clone();
     spawn_guard_refresh(&state, surface);
+    facts::spawn_ticker(Arc::clone(&state));
     serve_http(&bind, state).await
 }
 

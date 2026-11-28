@@ -73,6 +73,7 @@ impl HostRoutes {
                     | "/events/chat_state"
                     | "/events/project_state"
                     | "/events/project_job"
+                    | "/events/facts_changed"
             )
     }
 
@@ -114,6 +115,7 @@ impl HostRoutes {
             "/events/chat_state" => chat_state(&body, bus),
             "/events/project_state" => project_state(&body, bus),
             "/events/project_job" => project_job(&body, bus),
+            "/events/facts_changed" => facts_changed(&body, bus),
             _ => HostReply::json(404, json!({ "error": "not_found" })),
         }
     }
@@ -293,6 +295,24 @@ fn project_job(body: &Value, bus: &EventBus) -> HostReply {
         "updated_at_ms": body.get("updated_at_ms").and_then(Value::as_u64).unwrap_or(0),
     });
     bus.emit_project_job(normalized);
+    HostReply {
+        status: 204,
+        body: None,
+    }
+}
+
+fn facts_changed(body: &Value, bus: &EventBus) -> HostReply {
+    let Some(scan_epoch) = body.get("scan_epoch").and_then(Value::as_u64) else {
+        return HostReply::bad("scan_epoch integer required");
+    };
+    let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::trim);
+    let normalized = json!({
+        "project_id": text("project_id").map_or(Value::Null, |s| json!(s)),
+        "scan_epoch": scan_epoch,
+        "index_hash": text("index_hash").unwrap_or(""),
+        "reason": text("reason").filter(|s| !s.is_empty()).unwrap_or("updated"),
+    });
+    bus.emit_facts_changed(normalized);
     HostReply {
         status: 204,
         body: None,
@@ -693,6 +713,70 @@ mod tests {
         let snap = bus.recent_snapshot();
         assert_eq!(snap["project_job"]["job_id"], "job-1");
         assert_eq!(snap["events"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn facts_changed_broadcasts_and_never_evicts_recent_ops() {
+        let r = routes(Some("tok"));
+        let state = app();
+        let bus = state.lock().await.events.clone();
+        let mut rx = bus.subscribe();
+        assert!(HostRoutes::is_host_route("POST", "/events/facts_changed"));
+        assert!(!HostRoutes::is_host_route("GET", "/events/facts_changed"));
+
+        let unauth = r
+            .handle(
+                "/events/facts_changed",
+                None,
+                br#"{"scan_epoch":1}"#,
+                &bus,
+                &state,
+            )
+            .await;
+        assert_eq!(unauth.status, 401);
+        let bad = r
+            .handle(
+                "/events/facts_changed",
+                Some("tok"),
+                br#"{"scan_epoch":"x"}"#,
+                &bus,
+                &state,
+            )
+            .await;
+        assert_eq!(bad.status, 400);
+
+        let reply = r
+            .handle(
+                "/events/facts_changed",
+                Some("tok"),
+                br#"{"project_id":"p-1","scan_epoch":7,"index_hash":"fnv64:00ff","reason":"rescan"}"#,
+                &bus,
+                &state,
+            )
+            .await;
+        assert_eq!(reply.status, 204);
+        let evt: Value = serde_json::from_str(&rx.try_recv().expect("broadcast")).unwrap();
+        assert_eq!(evt["type"], "facts_changed");
+        assert_eq!(evt["scan_epoch"], 7);
+        assert_eq!(evt["project_id"], "p-1");
+        assert_eq!(evt["index_hash"], "fnv64:00ff");
+        assert_eq!(evt["reason"], "rescan");
+        assert!(evt["ts_ms"].as_u64().is_some());
+
+        let minimal = r
+            .handle(
+                "/events/facts_changed",
+                Some("tok"),
+                br#"{"scan_epoch":8}"#,
+                &bus,
+                &state,
+            )
+            .await;
+        assert_eq!(minimal.status, 204);
+        let evt: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(evt["reason"], "updated");
+        assert!(evt["project_id"].is_null());
+        assert_eq!(bus.recent_snapshot()["events"].as_array().unwrap().len(), 0);
     }
 
     #[test]

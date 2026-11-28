@@ -398,6 +398,15 @@ impl EventBus {
         true
     }
 
+    /// Broadcasts that the host's Facts index moved to a new `scan_epoch` so `/ws` clients
+    /// refetch `GET /api/facts?since_epoch=...`. Not kept in the `recent` op ring.
+    pub fn emit_facts_changed(&self, mut fields: Value) {
+        if let Some(obj) = fields.as_object_mut() {
+            obj.insert("ts_ms".into(), json!(now_ms()));
+        }
+        self.broadcast_only("facts_changed", fields);
+    }
+
     /// Broadcasts that the active review projection session was cleared (project closed).
     pub fn emit_projection_cleared(&self) {
         self.broadcast_only(
