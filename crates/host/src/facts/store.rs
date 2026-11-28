@@ -36,6 +36,23 @@ impl ItemOverride {
     }
 }
 
+/// Provenance of a `.petard/` copy made by `POST /facts/import { mode: "copy" }`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyRecord {
+    pub from: String,
+    pub from_etag: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
 /// Unknown keys round-trip through `extra` so newer Petard builds can add fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactsOverrides {
@@ -52,6 +69,12 @@ pub struct FactsOverrides {
     pub ignored: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub items: BTreeMap<String, ItemOverride>,
+    /// `.petard/` copy rel_path -> where it came from.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub copies: BTreeMap<String, CopyRecord>,
+    /// Tool name -> attach override (absent = attached).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, ToolOverride>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -109,6 +132,31 @@ impl FactsOverrides {
         if entry.is_empty() {
             self.items.remove(id);
         }
+    }
+
+    /// Detaching stores `attached: false`; re-attaching drops the override.
+    pub fn set_tool_attached(&mut self, name: &str, attached: bool) {
+        let entry = self.tools.entry(name.to_string()).or_default();
+        entry.attached = (!attached).then_some(false);
+        if entry.attached.is_none() && entry.extra.is_empty() {
+            self.tools.remove(name);
+        }
+    }
+
+    /// Tool names with `attached: false`, sorted.
+    pub fn detached_tools(&self) -> Vec<String> {
+        self.tools
+            .iter()
+            .filter(|(_, t)| t.attached == Some(false))
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    /// Drops every trace of a deleted file (link, overrides, copy provenance).
+    pub fn forget(&mut self, rel: &str, id: &str) {
+        self.linked.retain(|p| p != rel);
+        self.items.remove(id);
+        self.copies.remove(rel);
     }
 }
 
@@ -172,7 +220,6 @@ pub fn load(root: &Path) -> (FactsOverrides, Vec<u8>, Option<Diagnostic>) {
 /// Atomically replaces `.petard/facts.json` (temp file + rename). Refuses to write through
 /// a symlinked `.petard/` or `facts.json`.
 pub fn save(root: &Path, overrides: &FactsOverrides) -> io::Result<()> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = root.join(".petard");
     match fs::symlink_metadata(&dir) {
         Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
@@ -185,26 +232,78 @@ pub fn save(root: &Path, overrides: &FactsOverrides) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&dir)?,
         Err(e) => return Err(e),
     }
-    let path = overrides_path(root);
-    if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            ".petard/facts.json is not a regular file",
-        ));
-    }
     let mut o = overrides.clone();
     o.version = FORMAT_VERSION;
     let mut text = serde_json::to_string_pretty(&o).map_err(io::Error::other)?;
     text.push('\n');
+    write_atomic(&overrides_path(root), text.as_bytes())
+}
+
+fn denied(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, msg)
+}
+
+/// Replaces `path` via a temp file in the same directory, fsync and rename. Refuses a
+/// symlink or non-file at `path`; the caller vets the parent directories.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Err(denied(format!(
+            "{} is not a regular file",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )));
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| denied("no parent dir".into()))?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(
-        "facts.json.tmp-{}-{}",
+        ".{name}.tmp-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::write(&tmp, text.as_bytes())?;
-    fs::rename(&tmp, &path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
+    let written = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        io::Write::write_all(&mut f, bytes)?;
+        f.sync_all()
+    })();
+    written
+        .and_then(|_| fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+}
+
+/// Joins a repo-relative POSIX path under `root`, refusing `..`, absolute parts and any
+/// symlinked or non-directory ancestor. Missing ancestors are created when `create`.
+pub fn safe_path(root: &Path, rel: &str, create: bool) -> io::Result<PathBuf> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains('\\') || p.contains(':'))
+    {
+        return Err(denied(format!("{rel} is not a plain relative path")));
+    }
+    let mut cur = root.to_path_buf();
+    for dir in &parts[..parts.len() - 1] {
+        cur.push(dir);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(denied(format!("{} is a symlink", cur.display())))
+            }
+            Ok(m) if !m.is_dir() => {
+                return Err(denied(format!("{} is not a directory", cur.display())))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound && create => fs::create_dir(&cur)?,
+            Err(e) => return Err(e),
+        }
+    }
+    cur.push(parts[parts.len() - 1]);
+    if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(denied(format!("{rel} is a symlink")));
+    }
+    Ok(cur)
 }
 
 /// Adds `/.petard/` to `.git/info/exclude` when the project has a `.git` directory and no

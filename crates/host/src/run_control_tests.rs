@@ -207,6 +207,7 @@ async fn rig(reply: Reply, gated: bool, older_control: bool) -> Rig {
         scripted_opt_in: false,
         script_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         script_log: Arc::new(std::sync::Mutex::new(Vec::new())),
+        script_tools: Arc::new(std::sync::Mutex::new(Vec::new())),
     };
     let mut st = HostState::new(control, std::env::temp_dir(), cfg);
     st.surface_url = surface_url;
@@ -1268,6 +1269,7 @@ async fn guard_refresh_retries_until_control_listens() {
         scripted_opt_in: false,
         script_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         script_log: Arc::new(std::sync::Mutex::new(Vec::new())),
+        script_tools: Arc::new(std::sync::Mutex::new(Vec::new())),
     };
     let state = Arc::new(Mutex::new(HostState::new(
         "127.0.0.1:1".into(),
@@ -3384,4 +3386,202 @@ async fn facts_section_facts_read_scoped_attach_and_change_nudge_in_a_scripted_t
         .recent_ops
         .iter()
         .any(|o| o.tool == "facts_read" && o.ok));
+}
+
+fn facts_project(tag: &str, files: &[(&str, &str)]) -> Project {
+    let project = c0_chat_project(tag);
+    let root = std::path::PathBuf::from(&project.workspace_path);
+    for (rel, text) in files {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    project
+}
+
+async fn wait_turn_done(state: &Arc<Mutex<HostState>>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.lock().await.turn.is_some() {
+        assert!(Instant::now() < deadline, "turn never finished");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn facts_detached_tool_is_hidden_refused_and_noted_in_a_scripted_turn() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let project = facts_project(
+        "facts-tools",
+        &[(
+            ".petard/facts.json",
+            r#"{"tools":{"exec_build":{"attached":false},"workspace_read":{"attached":false}}}"#,
+        )],
+    );
+    let steps = vec![
+        provider::ScriptStep {
+            tool_calls: vec![provider::ScriptToolCall {
+                id: Some("d1".into()),
+                name: "exec_build".into(),
+                arguments: json!({ "source": "main.c" }),
+            }],
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("done".into()),
+            ..Default::default()
+        },
+    ];
+    let model_cfg = ModelConfig::scripted(steps);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.project = Some(project);
+    let state = Arc::new(Mutex::new(st));
+
+    let (c, body) = handle_chat_post(&state, &json!({ "message": "build it" })).await;
+    assert_eq!(c, 200, "{body}");
+    wait_turn_done(&state).await;
+
+    let tools = model_cfg.script_tools_snapshot();
+    assert_eq!(tools.len(), 2, "{tools:?}");
+    for round in &tools {
+        assert!(!round.iter().any(|t| t == "exec_build"), "{round:?}");
+        assert!(
+            round.iter().any(|t| t == "workspace_read"),
+            "locked tools stay"
+        );
+        assert!(round.iter().any(|t| t == "run_binary"));
+    }
+    let log = model_cfg.script_log_snapshot();
+    let sys = log[0][0].content.clone().unwrap_or_default();
+    assert!(sys.contains("Detached tools this turn: exec_build - do not call them."));
+    assert!(log[1].iter().any(|m| m.role == "tool"
+        && m.content
+            .as_deref()
+            .unwrap_or("")
+            .contains("detached in Facts")));
+    let st = state.lock().await;
+    let reply = st
+        .chat
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .unwrap();
+    assert_eq!(
+        reply
+            .tool_steps
+            .iter()
+            .map(|s| (s.id.as_str(), s.status.as_str()))
+            .collect::<Vec<_>>(),
+        [("d1", "error")]
+    );
+    assert!(st.last_build_args.is_none(), "a detached build never runs");
+}
+
+#[tokio::test]
+async fn slash_commands_expand_in_post_chat_and_history_keeps_the_typed_form() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let project = facts_project(
+        "facts-cmd",
+        &[
+            (
+                ".cursor/commands/review.md",
+                "---\ndescription: Review a change\n---\nReview $ARGUMENTS carefully.\n",
+            ),
+            (".claude/commands/help.md", "Claude help for {{input}}.\n"),
+            (".petard/commands/plan.md", "Plan the work.\n"),
+            (
+                ".petard/facts.json",
+                r#"{"linked":[".cursor/commands/review.md",".claude/commands/help.md"]}"#,
+            ),
+        ],
+    );
+    let steps = vec![
+        provider::ScriptStep {
+            text: Some("reviewed".into()),
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("helped".into()),
+            ..Default::default()
+        },
+    ];
+    let model_cfg = ModelConfig::scripted(steps);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.project = Some(project);
+    let state = Arc::new(Mutex::new(st));
+
+    let resolve = |m: &'static str| {
+        let state = Arc::clone(&state);
+        async move { crate::facts::resolve_command(&state, Some(m), None).await }
+    };
+    assert_eq!(resolve("/help me").await.unwrap(), None, "built-ins win");
+    assert_eq!(resolve("/nope x").await.unwrap(), None, "unknown: verbatim");
+    assert_eq!(resolve("review x").await.unwrap(), None);
+    let plan = resolve("/plan").await.unwrap().unwrap();
+    assert_eq!(plan.display, "/plan");
+    assert_eq!(
+        plan.prompt,
+        "[Facts command /plan from .petard/commands/plan.md]\nPlan the work."
+    );
+    let ns = resolve("/claude:help me").await.unwrap().unwrap();
+    assert_eq!(ns.invocation, "/claude:help");
+    let (c, b) = handle_chat_post(
+        &state,
+        &json!({ "message": "x", "command": { "id": "command:cursor:nope.md" } }),
+    )
+    .await;
+    assert_eq!((c, b["error"].as_str()), (404, Some("unknown_command")));
+
+    let (c, body) = handle_chat_post(&state, &json!({ "message": "/review src/a.rs" })).await;
+    assert_eq!(c, 200, "{body}");
+    assert_eq!(body["accepted_message"], "/review src/a.rs");
+    assert_eq!(
+        body["command"]["id"],
+        "command:cursor:.cursor/commands/review.md"
+    );
+    wait_turn_done(&state).await;
+
+    let (c, body) = handle_chat_post(
+        &state,
+        &json!({ "command": { "id": "command:claude:.claude/commands/help.md", "args": "the CLI" } }),
+    )
+    .await;
+    assert_eq!(c, 200, "{body}");
+    assert_eq!(body["accepted_message"], "/claude:help the CLI");
+    wait_turn_done(&state).await;
+
+    let log = model_cfg.script_log_snapshot();
+    assert_eq!(log.len(), 2, "{log:?}");
+    let users = |round: &[provider::ChatMsg]| -> Vec<String> {
+        round
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.content.clone().unwrap_or_default())
+            .collect()
+    };
+    let review_prompt =
+        "[Facts command /review from .cursor/commands/review.md]\nReview src/a.rs carefully.";
+    assert_eq!(users(&log[0]).last().unwrap(), review_prompt);
+    let second = users(&log[1]);
+    assert_eq!(
+        second.first().unwrap(),
+        review_prompt,
+        "history replays the expansion"
+    );
+    assert_eq!(
+        second.last().unwrap(),
+        "[Facts command /claude:help from .claude/commands/help.md]\nClaude help for the CLI."
+    );
+
+    let st = state.lock().await;
+    let sent: Vec<&ChatMessage> = st.chat.iter().filter(|m| m.role == "user").collect();
+    assert_eq!(sent[0].text, "/review src/a.rs");
+    assert_eq!(sent[0].expanded_text.as_deref(), Some(review_prompt));
+    assert_eq!(sent[0].command.as_ref().unwrap()["args"], "src/a.rs");
+    assert_eq!(sent[1].text, "/claude:help the CLI");
+    let wire = serde_json::to_value(sent[0]).unwrap();
+    assert_eq!(wire["command"]["invocation"], "/review");
 }

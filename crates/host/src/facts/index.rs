@@ -73,6 +73,7 @@ fn build(
         .iter()
         .map(|(f, s)| build_item(&root_canon, f, s, overrides, trusted))
         .collect();
+    mark_copies(&mut all, overrides);
     let known: HashMap<String, String> = all
         .iter()
         .filter(|i| i.link_mode != LinkMode::Detected)
@@ -138,6 +139,7 @@ fn build(
         detected,
         detected_items,
         tools: Vec::new(),
+        detached_tools: super::tools::effective_detached(&overrides.detached_tools()),
         mcp_servers,
         budget,
         warnings,
@@ -146,6 +148,36 @@ fn build(
 
 fn depth(rel: &str) -> usize {
     rel.matches('/').count()
+}
+
+/// `.petard/` copies recorded in `facts.json`: provenance plus whether the source file
+/// changed since the copy (or is gone).
+fn mark_copies(all: &mut [FactItem], overrides: &FactsOverrides) {
+    if overrides.copies.is_empty() {
+        return;
+    }
+    let etags: HashMap<String, String> = all
+        .iter()
+        .map(|i| (i.rel_path.clone(), i.etag.clone()))
+        .collect();
+    for item in all.iter_mut().filter(|i| i.link_mode == LinkMode::Petard) {
+        let Some(rec) = overrides.copies.get(&item.rel_path) else {
+            continue;
+        };
+        item.link_mode = LinkMode::Copied;
+        item.imported_from = Some(rec.from.clone());
+        item.source_diverged = match etags.get(&rec.from) {
+            Some(etag) => *etag != rec.from_etag,
+            None => {
+                item.warnings.push(Diagnostic::info(
+                    "copy_source_missing",
+                    format!("{} (the copied source) is no longer on disk", rec.from),
+                    None,
+                ));
+                true
+            }
+        };
+    }
 }
 
 /// Hash of everything that changes the compiled prompt.
@@ -435,18 +467,33 @@ fn metadata(
             };
             (mode, Some(meta), None)
         }
-        FactKind::Command => (
-            ApplyMode::OnInvoke,
-            None,
-            Some(CommandMeta {
-                invocation: format!("/{slug}"),
-                description: desc,
-                argument_hint: fm
-                    .and_then(|f| f.get_str("argument-hint"))
-                    .map(str::to_string),
-                extra_frontmatter: fm.map(|f| f.extra_raw(&COMMAND_KEYS)).unwrap_or_default(),
-            }),
-        ),
+        FactKind::Command => {
+            let collides = super::commands::is_builtin(slug);
+            if collides {
+                warnings.push(Diagnostic::warn(
+                    "collides_with_builtin",
+                    format!(
+                        "/{slug} is a built-in composer command; invoke this one as /{}:{slug}",
+                        spec.origin.as_str()
+                    ),
+                    None,
+                ));
+            }
+            (
+                ApplyMode::OnInvoke,
+                None,
+                Some(CommandMeta {
+                    invocation: format!("/{slug}"),
+                    namespaced_invocation: format!("/{}:{slug}", spec.origin.as_str()),
+                    collides_with_builtin: collides,
+                    description: desc,
+                    argument_hint: fm
+                        .and_then(|f| f.get_str("argument-hint"))
+                        .map(str::to_string),
+                    extra_frontmatter: fm.map(|f| f.extra_raw(&COMMAND_KEYS)).unwrap_or_default(),
+                }),
+            )
+        }
         FactKind::Skill => {
             if desc.is_none() {
                 warnings.push(Diagnostic::warn(
@@ -460,6 +507,8 @@ fn metadata(
                 None,
                 Some(CommandMeta {
                     invocation: format!("/{slug}"),
+                    namespaced_invocation: format!("/{}:{slug}", spec.origin.as_str()),
+                    collides_with_builtin: false,
                     description: desc,
                     argument_hint: None,
                     extra_frontmatter: fm.map(|f| f.extra_raw(&SKILL_KEYS)).unwrap_or_default(),
