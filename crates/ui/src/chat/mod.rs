@@ -1,0 +1,550 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Agents page: thread header, message stream (or welcome view), gate band, queued follow-up
+//! strip, and the docked composer, all inside one `CentralPanel` in a centered column.
+//!
+//! Submodules own one region each; `gate_card`, `queue`, `stream` and `timeline` expose stable
+//! interfaces so they can be filled in without editing this file.
+
+pub mod client;
+pub mod composer;
+pub mod gate_card;
+pub mod header;
+pub mod layout;
+pub mod queue;
+pub mod stream;
+pub mod timeline;
+pub mod welcome;
+
+pub use client::{apply_status_json, mark_unreachable, refresh_chat, ChatState};
+
+use crate::theme::Tokens;
+use crate::transport::{RunSnapshot, RunState, StepMode};
+use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, UiBuilder, Vec2};
+use std::sync::{Arc, Mutex};
+
+/// What a composer submit means, given the run state when it happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerIntent {
+    /// Start a turn with the draft (idle).
+    Send,
+    /// Hold the draft until the running turn finishes cleanly (`Enter` while busy).
+    Queue,
+    /// Deliver the draft into the running turn's next round (`Ctrl+Enter` while busy).
+    Steer,
+}
+
+/// Effects the shell applies outside the Agents page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatAction {
+    Stop,
+    SetMode(StepMode),
+    OpenRunSettings,
+    OpenConnectionSettings,
+    OpenMemory,
+}
+
+#[derive(Debug, Default)]
+pub struct ChatViewState {
+    pub composer: composer::ComposerState,
+    pub stream: stream::StreamState,
+    pub queue: queue::QueueState,
+    /// One-line note under the composer (declined queue/steer, export copied).
+    pub notice: Option<String>,
+}
+
+/// Read-only inputs for one frame of the Agents page.
+#[derive(Debug, Clone)]
+pub struct ChatPage<'a> {
+    pub chat: &'a ChatState,
+    pub run: Option<&'a RunSnapshot>,
+    pub mode_enabled: bool,
+    pub mode_tooltip: String,
+    pub stop_enabled: bool,
+    pub model_label: String,
+    pub model_tooltip: String,
+    pub target_label: Option<String>,
+    pub surface_label: String,
+}
+
+/// True while a turn is in flight from either the chat poll or the run-control snapshot.
+pub fn page_busy(chat: &ChatState, run: Option<&RunSnapshot>) -> bool {
+    chat.turn_busy()
+        || run.is_some_and(|r| {
+            matches!(
+                r.state,
+                RunState::Running | RunState::Pausing | RunState::Paused | RunState::Stopping
+            )
+        })
+}
+
+/// Pre-fills the composer from Memory "Ask Agent": replaces an empty draft, else appends
+/// after a blank line so nothing the user typed is lost.
+pub fn apply_ask_agent(draft: &mut String, text: &str) {
+    if draft.trim().is_empty() {
+        *draft = text.to_string();
+    } else {
+        draft.push_str("\n\n");
+        draft.push_str(text);
+    }
+}
+
+pub fn draw_agents_page(
+    ui: &mut Ui,
+    t: &Tokens,
+    page: &ChatPage<'_>,
+    view: &mut ChatViewState,
+    draft: &mut String,
+    slot: &Arc<Mutex<ChatState>>,
+    mut request_focus: bool,
+) -> Vec<ChatAction> {
+    let chat = page.chat;
+    let mut actions = Vec::new();
+    if chat.rejected_draft.is_some() {
+        if let Some(text) = slot.lock().ok().and_then(|mut g| g.rejected_draft.take()) {
+            if draft.trim().is_empty() {
+                *draft = text;
+            }
+        }
+    }
+    let busy = page_busy(chat, page.run);
+    let ready = chat.reachable && chat.has_chat_project();
+    let page_w = ui.available_width();
+    let page_h = ui.available_height();
+    let tier = layout::tier(page_w);
+    let col_w = layout::column_width(page_w);
+    let side_pad = layout::side_pad(page_w);
+
+    let hm = header::HeaderModel {
+        session_label: header::session_label(
+            chat.project.as_ref().map(|p| p.name.as_str()),
+            &chat.session_id,
+        ),
+        target_label: page.target_label.clone(),
+        reachable: chat.reachable,
+        has_project: chat.has_chat_project(),
+        busy,
+        has_messages: !chat.messages.is_empty(),
+    };
+    match header::show(ui, t, &hm).0 {
+        Some(header::HeaderAction::InitChat) | Some(header::HeaderAction::New) => {
+            client::ensure_chat_project(Arc::clone(slot));
+            view.stream = stream::StreamState::default();
+        }
+        Some(header::HeaderAction::Export) => {
+            ui.ctx().copy_text(client::export_markdown(&chat.messages));
+            view.notice = Some("Conversation copied as Markdown.".into());
+        }
+        Some(header::HeaderAction::OpenTarget) => actions.push(ChatAction::OpenMemory),
+        None => {}
+    }
+
+    let alert = chat.action_error.as_ref().or(chat.last_error.as_ref());
+    let alert_h = if alert.is_some() {
+        layout::ALERT_H
+    } else {
+        0.0
+    };
+    if let Some(err) = alert {
+        ui.allocate_ui_with_layout(
+            Vec2::new(page_w, alert_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add_space(side_pad);
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.5, t.danger);
+                ui.add(egui::Label::new(RichText::new(err).color(t.danger).size(11.5)).truncate());
+            },
+        );
+    }
+
+    let row_h = ui.fonts(|f| f.row_height(&composer::text_font()));
+    let metrics = layout::composer_metrics(view.composer.rows, row_h, page_h);
+    let gate_h = gate_card::reserved_height(page.run, col_w);
+    let queue_h = view.queue.reserved_height();
+    let stream_h = layout::stream_height(page_h, alert_h, metrics.box_h + gate_h + queue_h);
+
+    let stream_rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(page_w, stream_h));
+    ui.allocate_new_ui(
+        UiBuilder::new()
+            .max_rect(stream_rect)
+            .layout(Layout::top_down(Align::Min)),
+        |ui| {
+            ui.set_min_size(stream_rect.size());
+            if chat.messages.is_empty() {
+                let wm = welcome::WelcomeModel {
+                    reachable: chat.reachable,
+                    has_project: chat.has_chat_project(),
+                    provider_ready: chat.provider_ready,
+                    model_label: page.model_label.clone(),
+                    surface_label: page.surface_label.clone(),
+                    target_label: page.target_label.clone(),
+                };
+                let act = egui::ScrollArea::vertical()
+                    .id_salt("agents_welcome")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| welcome::show(ui, t, &wm, col_w))
+                    .inner;
+                match act {
+                    Some(welcome::WelcomeAction::Fill(text)) => {
+                        *draft = text;
+                        request_focus = true;
+                    }
+                    Some(welcome::WelcomeAction::Send(text)) => {
+                        if ready && !busy {
+                            client::send_message(Arc::clone(slot), text);
+                        }
+                    }
+                    Some(welcome::WelcomeAction::InitChat) => {
+                        client::ensure_chat_project(Arc::clone(slot));
+                    }
+                    Some(welcome::WelcomeAction::OpenConnectionSettings) => {
+                        actions.push(ChatAction::OpenConnectionSettings);
+                    }
+                    None => {}
+                }
+            } else {
+                stream::show(
+                    ui,
+                    t,
+                    &chat.session_id,
+                    &chat.messages,
+                    stream::StreamGeom { col_w, side_pad },
+                    &mut view.stream,
+                );
+            }
+        },
+    );
+
+    let centered = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(side_pad);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                add(ui);
+            });
+        });
+    };
+
+    if gate_h > 0.0 {
+        centered(ui, &mut |ui| {
+            if let Some(action) = gate_card::show(ui, t, page.run) {
+                match action {}
+            }
+        });
+    }
+    if queue_h > 0.0 {
+        centered(ui, &mut |ui| view.queue.show_strip(ui, t));
+    }
+
+    let cm = composer::ComposerModel {
+        busy,
+        ready,
+        mode: page.run.map(|r| r.mode),
+        mode_enabled: page.mode_enabled,
+        mode_tooltip: page.mode_tooltip.clone(),
+        model_label: page.model_label.clone(),
+        model_tooltip: page.model_tooltip.clone(),
+        rounds: page.run.map(|r| (r.rounds.used, r.rounds.budget)),
+        stop_enabled: page.stop_enabled,
+        tier,
+    };
+    let mut out = composer::ComposerOutput::default();
+    centered(ui, &mut |ui| {
+        out = composer::show(
+            ui,
+            t,
+            &cm,
+            &mut view.composer,
+            draft,
+            request_focus,
+            metrics,
+            col_w,
+        );
+    });
+
+    if out.stop {
+        actions.push(ChatAction::Stop);
+    }
+    if let Some(mode) = out.set_mode {
+        actions.push(ChatAction::SetMode(mode));
+    }
+    if out.open_run_settings {
+        actions.push(ChatAction::OpenRunSettings);
+    }
+    if let Some(intent) = out.intent {
+        submit(intent, busy, ready, draft, view, slot);
+    }
+    if let Some(note) = view.notice.as_deref() {
+        ui.horizontal(|ui| {
+            ui.add_space(side_pad + 12.0);
+            ui.label(RichText::new(note).color(t.muted).size(11.0));
+        });
+    }
+    actions
+}
+
+/// Routes a composer intent: idle sends go to the host, busy intents go to the queue.
+fn submit(
+    intent: ComposerIntent,
+    busy: bool,
+    ready: bool,
+    draft: &mut String,
+    view: &mut ChatViewState,
+    slot: &Arc<Mutex<ChatState>>,
+) {
+    let text = draft.trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    match resolve_intent(intent, busy) {
+        ComposerIntent::Send => {
+            if ready && !busy {
+                draft.clear();
+                view.notice = None;
+                view.stream.request_jump();
+                client::send_message(Arc::clone(slot), text);
+            }
+        }
+        busy_intent => match view.queue.offer(busy_intent, &text) {
+            queue::QueueOutcome::Accepted => {
+                draft.clear();
+                view.notice = None;
+            }
+            queue::QueueOutcome::Declined { reason } => view.notice = Some(reason.into()),
+        },
+    }
+}
+
+/// A `Send` that lands while busy (button raced the poll) becomes a `Queue`; `Queue` and
+/// `Steer` after the turn ended become a plain `Send`.
+pub fn resolve_intent(intent: ComposerIntent, busy: bool) -> ComposerIntent {
+    match (intent, busy) {
+        (ComposerIntent::Send, true) => ComposerIntent::Queue,
+        (_, false) => ComposerIntent::Send,
+        (other, true) => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::RunSnapshot;
+
+    #[test]
+    fn ask_agent_prefills_an_empty_composer_and_appends_to_a_draft() {
+        let mut draft = String::new();
+        apply_ask_agent(&mut draft, "[Memory] About pid 40\nQuestion: ");
+        assert_eq!(draft, "[Memory] About pid 40\nQuestion: ");
+        let mut typed = "why is this 42?".to_string();
+        apply_ask_agent(&mut typed, "[Memory] About pid 40");
+        assert_eq!(typed, "why is this 42?\n\n[Memory] About pid 40");
+    }
+
+    #[test]
+    fn caret_to_end_places_the_composer_caret_after_the_prefilled_draft() {
+        let ctx = egui::Context::default();
+        let id = composer::draft_id();
+        let draft = "Explain 0x404000.\nQuestion: ";
+        composer::caret_to_end(&ctx, id, draft);
+        let st = egui::text_edit::TextEditState::load(&ctx, id).expect("state stored");
+        let range = st.cursor.char_range().expect("caret set");
+        assert_eq!(range.primary.index, draft.chars().count());
+        assert_eq!(range.secondary.index, draft.chars().count());
+    }
+
+    #[test]
+    fn intents_resolve_against_the_current_run_state() {
+        use ComposerIntent::*;
+        assert_eq!(resolve_intent(Send, false), Send);
+        assert_eq!(resolve_intent(Send, true), Queue);
+        assert_eq!(resolve_intent(Queue, true), Queue);
+        assert_eq!(resolve_intent(Steer, true), Steer);
+        assert_eq!(resolve_intent(Queue, false), Send);
+        assert_eq!(resolve_intent(Steer, false), Send);
+    }
+
+    #[test]
+    fn busy_follows_chat_poll_or_run_snapshot() {
+        let idle = ChatState::default();
+        assert!(!page_busy(&idle, None));
+        let mut run = RunSnapshot {
+            state: RunState::Paused,
+            ..Default::default()
+        };
+        assert!(page_busy(&idle, Some(&run)));
+        run.state = RunState::AwaitingReview;
+        assert!(!page_busy(&idle, Some(&run)));
+        let running = ChatState {
+            host_status: "running".into(),
+            ..Default::default()
+        };
+        assert!(page_busy(&running, None));
+    }
+
+    #[test]
+    fn busy_intent_keeps_the_draft_and_explains_why() {
+        let slot = Arc::new(Mutex::new(ChatState::default()));
+        let mut view = ChatViewState::default();
+        let mut draft = "follow up".to_string();
+        submit(
+            ComposerIntent::Queue,
+            true,
+            true,
+            &mut draft,
+            &mut view,
+            &slot,
+        );
+        assert_eq!(draft, "follow up");
+        assert!(view.notice.is_some());
+        let mut empty = String::new();
+        view.notice = None;
+        submit(
+            ComposerIntent::Send,
+            false,
+            true,
+            &mut empty,
+            &mut view,
+            &slot,
+        );
+        assert!(view.notice.is_none(), "empty drafts are a no-op");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn page_frame(
+        ctx: &egui::Context,
+        size: Vec2,
+        chat: &ChatState,
+        run: Option<&RunSnapshot>,
+        view: &mut ChatViewState,
+        draft: &mut String,
+        focus: bool,
+        events: Vec<egui::Event>,
+    ) -> (Vec<ChatAction>, egui::Rect) {
+        let t = Tokens::default();
+        let slot = Arc::new(Mutex::new(chat.clone()));
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut used = egui::Rect::NOTHING;
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let page = ChatPage {
+                    chat,
+                    run,
+                    mode_enabled: true,
+                    mode_tooltip: String::new(),
+                    stop_enabled: true,
+                    model_label: "grok-4".into(),
+                    model_tooltip: String::new(),
+                    target_label: Some("pid 40 hello".into()),
+                    surface_label: "127.0.0.1:7410".into(),
+                };
+                actions = draw_agents_page(ui, &t, &page, view, draft, &slot, focus);
+                used = ui.min_rect();
+            });
+        });
+        (actions, used)
+    }
+
+    fn ready_chat(busy: bool) -> ChatState {
+        ChatState {
+            reachable: true,
+            host_status: if busy { "running" } else { "idle" }.into(),
+            provider: "xai".into(),
+            provider_ready: true,
+            project: Some(client::ChatProject {
+                id: "p1".into(),
+                name: "sandbox".into(),
+                kind: "chat".into(),
+                mount_status: "ready".into(),
+            }),
+            messages: vec![
+                client::ChatMessage::local("user", "why did it stop?"),
+                client::ChatMessage::local("assistant", "SIGSEGV at 0x401000."),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn page_fits_every_tier_and_keeps_the_busy_editor_typeable() {
+        for (w, h) in [
+            (1152.0, 760.0),
+            (686.0, 700.0),
+            (422.0, 600.0),
+            (375.0, 533.0),
+            (336.0, 533.0),
+        ] {
+            let ctx = egui::Context::default();
+            let chat = ready_chat(true);
+            let mut view = ChatViewState::default();
+            let mut draft = String::new();
+            let size = Vec2::new(w, h);
+            page_frame(&ctx, size, &chat, None, &mut view, &mut draft, true, vec![]);
+            let (_, used) = page_frame(
+                &ctx,
+                size,
+                &chat,
+                None,
+                &mut view,
+                &mut draft,
+                false,
+                vec![egui::Event::Text("steer this".into())],
+            );
+            assert_eq!(draft, "steer this", "typing works while busy at {w}");
+            assert!(
+                used.right() <= w + 0.5,
+                "no horizontal overflow at {w}: {used:?}"
+            );
+            assert!(
+                used.bottom() <= h + 0.5,
+                "no vertical overflow at {w}: {used:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_transcript_shows_the_welcome_view() {
+        let ctx = egui::Context::default();
+        let mut chat = ready_chat(false);
+        chat.messages.clear();
+        let t = Tokens::default();
+        let slot = Arc::new(Mutex::new(chat.clone()));
+        let mut view = ChatViewState::default();
+        let mut draft = String::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1152.0, 760.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let page = ChatPage {
+                        chat: &chat,
+                        run: None,
+                        mode_enabled: true,
+                        mode_tooltip: String::new(),
+                        stop_enabled: true,
+                        model_label: "grok-4".into(),
+                        model_tooltip: String::new(),
+                        target_label: None,
+                        surface_label: "127.0.0.1:7410".into(),
+                    };
+                    draw_agents_page(ui, &t, &page, &mut view, &mut draft, &slot, false);
+                });
+            },
+        );
+        let painted = format!("{:?}", out.shapes);
+        assert!(painted.contains("Map & Audit Memory"));
+        assert!(painted.contains("Ready - grok-4"));
+    }
+}

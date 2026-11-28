@@ -1,0 +1,693 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Host chat client for the Agents tab via the surface's `/api` proxies.
+//!
+//! Wire DTOs accept both the original `{ role, text }` transcript and the richer message
+//! shape (`id`, `turn_id`, `session_id`, `agent_id`, `tool_steps`, `thinking`, `usage`, `rev`).
+//! Every added field is optional, and malformed list entries are dropped instead of failing
+//! the whole transcript.
+
+use crate::endpoints;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Persistent egui widget ID for the Agents chat composer TextEdit (focused by bottom-bar Play when idle).
+pub const COMPOSER_DRAFT_ID: &str = "agents_chat_draft";
+
+/// Session and agent id used when the host omits them (single-agent hosts).
+pub const PRIMARY_ID: &str = "primary";
+
+const GET_TIMEOUT: Duration = Duration::from_millis(1200);
+const POST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn primary_id() -> String {
+    PRIMARY_ID.to_string()
+}
+
+fn lenient_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let raw = Option::<Vec<Value>>::deserialize(d)?.unwrap_or_default();
+    Ok(raw
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect())
+}
+
+fn lenient_opt<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let raw = Option::<Value>::deserialize(d)?;
+    Ok(raw.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ThinkingSegment {
+    #[serde(default)]
+    pub round: u32,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ChatToolStep {
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub op_id: Option<String>,
+    #[serde(default)]
+    pub tool: String,
+    #[serde(default)]
+    pub class: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub args_preview: Option<String>,
+    #[serde(default)]
+    pub output_preview: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub links: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct GateResolution {
+    #[serde(default)]
+    pub pause_id: Option<u64>,
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub decision: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub addr: Option<Value>,
+    #[serde(default)]
+    pub len: Option<u64>,
+    #[serde(default)]
+    pub op_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct TokenUsage {
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ChatMessage {
+    /// Monotonic host id; `0` on hosts that predate message ids and for local echoes.
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default = "primary_id")]
+    pub session_id: String,
+    #[serde(default = "primary_id")]
+    pub agent_id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub rounds: Option<u32>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub thinking: Vec<ThinkingSegment>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub tool_steps: Vec<ChatToolStep>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub gate_resolutions: Vec<GateResolution>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub usage: Option<TokenUsage>,
+}
+
+impl Default for ChatMessage {
+    fn default() -> Self {
+        Self::local("", "")
+    }
+}
+
+impl ChatMessage {
+    pub fn local(role: &str, text: &str) -> Self {
+        Self {
+            id: 0,
+            session_id: primary_id(),
+            agent_id: primary_id(),
+            role: role.into(),
+            text: text.into(),
+            turn_id: None,
+            kind: None,
+            model: None,
+            rounds: None,
+            duration_ms: None,
+            thinking: Vec::new(),
+            tool_steps: Vec::new(),
+            gate_resolutions: Vec::new(),
+            usage: None,
+        }
+    }
+
+    /// True for the in-flight assistant line a turn rewrites when it finishes.
+    pub fn is_placeholder(&self) -> bool {
+        match self.kind.as_deref() {
+            Some(kind) => kind == "placeholder",
+            None => {
+                self.role == "assistant"
+                    && (self.text.starts_with("Running model")
+                        || self.text.starts_with("Running stub")
+                        || self.text == SENDING_PLACEHOLDER)
+            }
+        }
+    }
+}
+
+const SENDING_PLACEHOLDER: &str = "Sending...";
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ChatProject {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub mount_status: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatState {
+    pub reachable: bool,
+    pub host_status: String,
+    pub session_id: String,
+    pub provider: String,
+    pub provider_ready: bool,
+    pub project: Option<ChatProject>,
+    pub messages: Vec<ChatMessage>,
+    /// Transcript revision from hosts that report one; enables `?since_rev=` polling.
+    pub rev: Option<u64>,
+    pub last_error: Option<String>,
+    pub action_error: Option<String>,
+    pub busy: bool,
+    pub sending: bool,
+    /// Text of a send the host refused, so the composer can restore it.
+    pub rejected_draft: Option<String>,
+}
+
+impl ChatState {
+    pub fn has_chat_project(&self) -> bool {
+        self.project
+            .as_ref()
+            .is_some_and(|p| p.kind == "chat" && !p.id.is_empty())
+    }
+
+    pub fn turn_busy(&self) -> bool {
+        matches!(
+            self.host_status.as_str(),
+            "starting" | "running" | "pausing" | "paused" | "stopping"
+        ) || self.busy
+            || self.sending
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusBody {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    provider_ready: bool,
+    #[serde(default)]
+    last_error: Option<String>,
+    #[serde(default)]
+    project: Option<ChatProject>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    chat: Vec<ChatMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatGetBody {
+    #[serde(default, deserialize_with = "lenient_vec")]
+    chat: Vec<ChatMessage>,
+    #[serde(default)]
+    project: Option<ChatProject>,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    provider_ready: bool,
+    #[serde(default)]
+    rev: Option<u64>,
+    #[serde(default)]
+    unchanged: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ActionBody {
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    last_error: Option<String>,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    provider_ready: bool,
+    #[serde(default)]
+    project: Option<ChatProject>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    chat: Vec<ChatMessage>,
+    #[serde(default)]
+    rev: Option<u64>,
+}
+
+/// Merge a successful `/api/host/status` (or host `/status`) payload into chat state.
+pub fn apply_status_json(state: &mut ChatState, value: Value) {
+    match serde_json::from_value::<StatusBody>(value) {
+        Ok(body) => {
+            state.reachable = true;
+            if !state.sending && !state.busy {
+                state.host_status = body.status;
+                state.session_id = body.session_id;
+                state.provider = body.provider;
+                state.provider_ready = body.provider_ready;
+                state.last_error = body.last_error;
+                state.project = body.project;
+                // Status chat can lag /api/chat; only adopt when it grows or matches.
+                if body.chat.len() >= state.messages.len() {
+                    state.messages = body.chat;
+                }
+            }
+        }
+        Err(e) => {
+            state.reachable = false;
+            state.action_error = Some(format!("bad status json: {e}"));
+        }
+    }
+}
+
+pub fn mark_unreachable(state: &mut ChatState) {
+    state.reachable = false;
+    if state.host_status.is_empty() {
+        state.host_status = "offline".into();
+    }
+}
+
+/// Merge a `GET /chat` body. Errors when the body could not be parsed.
+fn apply_chat_get(state: &mut ChatState, value: Value) -> Result<(), String> {
+    let body = serde_json::from_value::<ChatGetBody>(value).map_err(|e| e.to_string())?;
+    state.reachable = true;
+    if body.rev.is_some() {
+        state.rev = body.rev;
+    }
+    if body.unchanged {
+        return Ok(());
+    }
+    state.messages = body.chat;
+    state.project = body.project;
+    if !body.provider.is_empty() {
+        state.provider = body.provider;
+    }
+    state.provider_ready = body.provider_ready;
+    Ok(())
+}
+
+fn get_json(path_surface: &str, path_host: &str) -> Result<Value, String> {
+    let mut last = "unreachable".to_string();
+    for (_src, url) in endpoints::current().candidates(path_surface, path_host) {
+        match ureq::get(&url).timeout(GET_TIMEOUT).call() {
+            Ok(resp) => {
+                return resp
+                    .into_json::<Value>()
+                    .map_err(|e| format!("bad json: {e}"));
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
+
+/// The one URL a non-idempotent POST may go to: the first (active) endpoint candidate.
+/// A POST is never retried on a fallback URL, since the first request may already have landed.
+fn post_target(candidates: Vec<(String, String)>) -> Option<String> {
+    candidates.into_iter().next().map(|(_, url)| url)
+}
+
+/// Sends one POST and returns `(status, body)`; HTTP error statuses are returned, not retried.
+fn post_once(
+    path_surface: &str,
+    path_host: &str,
+    body: Option<Value>,
+) -> Result<(u16, Value), String> {
+    let url = post_target(endpoints::current().candidates(path_surface, path_host))
+        .ok_or_else(|| "no endpoint configured".to_string())?;
+    let req = ureq::post(&url).timeout(POST_TIMEOUT);
+    let result = match body {
+        Some(v) => req.send_json(v),
+        None => req.call(),
+    };
+    match result {
+        Ok(resp) => {
+            let code = resp.status();
+            let value = resp
+                .into_json::<Value>()
+                .map_err(|e| format!("bad json: {e}"))?;
+            Ok((code, value))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            Ok((code, resp.into_json::<Value>().unwrap_or(Value::Null)))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn chat_get_path(rev: Option<u64>) -> (String, String) {
+    match rev {
+        Some(r) => (
+            format!("/api/chat?since_rev={r}"),
+            format!("/chat?since_rev={r}"),
+        ),
+        None => ("/api/chat".into(), "/chat".into()),
+    }
+}
+
+pub fn refresh_chat(slot: &Arc<Mutex<ChatState>>) {
+    let rev = slot.lock().ok().and_then(|g| g.rev);
+    let (surface, host) = chat_get_path(rev);
+    match get_json(&surface, &host) {
+        Ok(value) => {
+            if let Ok(mut g) = slot.lock() {
+                if g.sending || g.busy {
+                    return;
+                }
+                if let Err(e) = apply_chat_get(&mut g, value) {
+                    g.action_error = Some(format!("bad chat json: {e}"));
+                }
+            }
+        }
+        Err(e) => {
+            if let Ok(mut g) = slot.lock() {
+                if !g.reachable {
+                    g.action_error = Some(e);
+                }
+            }
+        }
+    }
+}
+
+/// Creates a fresh chat project on the host (header `Init Chat` / `New`).
+pub fn ensure_chat_project(slot: Arc<Mutex<ChatState>>) {
+    std::thread::Builder::new()
+        .name("petard-chat-project".into())
+        .spawn(move || {
+            if let Ok(mut g) = slot.lock() {
+                g.busy = true;
+                g.action_error = None;
+            }
+            let body = json!({
+                "name": "sandbox",
+                "kind": "chat",
+                "toolchain": "none",
+            });
+            let result = post_once("/api/project", "/project", Some(body));
+            if let Ok(mut g) = slot.lock() {
+                g.busy = false;
+                match result {
+                    Ok((code, value)) => {
+                        apply_action(&mut g, code, value);
+                        g.rev = None;
+                        // Project create clears/seeds chat on the host; pull history.
+                        drop(g);
+                        refresh_chat(&slot);
+                    }
+                    Err(e) => g.action_error = Some(format!("project failed: {e}")),
+                }
+            }
+        })
+        .ok();
+}
+
+pub fn send_message(slot: Arc<Mutex<ChatState>>, message: String) {
+    let message = message.trim().to_string();
+    if message.is_empty() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("petard-chat-send".into())
+        .spawn(move || {
+            if let Ok(mut g) = slot.lock() {
+                g.sending = true;
+                g.action_error = None;
+                g.rejected_draft = None;
+                g.messages.push(ChatMessage::local("user", &message));
+                g.messages
+                    .push(ChatMessage::local("assistant", SENDING_PLACEHOLDER));
+            }
+            let body = json!({ "message": message });
+            let result = post_once("/api/chat", "/chat", Some(body));
+            if let Ok(mut g) = slot.lock() {
+                g.sending = false;
+                match result {
+                    Ok((code, value)) => {
+                        if code >= 400 {
+                            g.rejected_draft = Some(message.clone());
+                        }
+                        apply_action(&mut g, code, value);
+                        drop(g);
+                        refresh_chat(&slot);
+                    }
+                    Err(e) => {
+                        g.action_error = Some(format!("send failed: {e}"));
+                        g.rejected_draft = Some(message.clone());
+                        if let Some(last) = g.messages.last_mut() {
+                            if last.role == "assistant" {
+                                last.text = format!("Send failed: {e}");
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+fn rejection_text(error: &str) -> String {
+    match error {
+        "turn_busy" => "The agent is busy with a turn; message not sent.".into(),
+        other => other.to_string(),
+    }
+}
+
+fn apply_action(state: &mut ChatState, code: u16, value: Value) {
+    match serde_json::from_value::<ActionBody>(value.clone()) {
+        Ok(body) => {
+            state.reachable = true;
+            let rejected = code >= 400 || body.ok == Some(false);
+            let err = body.error.or(body.last_error);
+            state.action_error = if rejected {
+                Some(
+                    err.map(|e| rejection_text(&e))
+                        .unwrap_or_else(|| format!("request rejected (HTTP {code})")),
+                )
+            } else {
+                err
+            };
+            if !body.status.is_empty() {
+                state.host_status = body.status;
+            }
+            if !body.session_id.is_empty() {
+                state.session_id = body.session_id;
+            }
+            if !body.provider.is_empty() {
+                state.provider = body.provider;
+            }
+            if !rejected {
+                state.provider_ready = body.provider_ready;
+            }
+            if body.project.is_some() {
+                state.project = body.project;
+            }
+            if !body.chat.is_empty() {
+                state.messages = body.chat;
+                state.rev = body.rev;
+            }
+        }
+        Err(_) => {
+            // Status-shaped payloads still useful.
+            apply_status_json(state, value);
+        }
+    }
+}
+
+/// Clean Markdown export of the visible transcript (placeholders and tool dumps omitted).
+pub fn export_markdown(messages: &[ChatMessage]) -> String {
+    let mut out = String::from("# Petard chat\n");
+    for m in messages.iter().filter(|m| !m.is_placeholder()) {
+        let who = match m.role.as_str() {
+            "user" => "You",
+            "assistant" => "Petard",
+            "system" => "System",
+            other => other,
+        };
+        out.push_str(&format!("\n**{who}:**\n\n{}\n", m.text.trim_end()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_role_text_transcript_still_parses_with_primary_defaults() {
+        let mut st = ChatState::default();
+        let body = json!({
+            "ok": true,
+            "chat": [
+                { "role": "user", "text": "hi" },
+                { "role": "assistant", "text": "Running model tool loop against control..." }
+            ],
+            "project": { "id": "p1", "name": "sandbox", "kind": "chat", "mount_status": "ready" },
+            "provider": "xai",
+            "provider_ready": true
+        });
+        apply_chat_get(&mut st, body).unwrap();
+        assert_eq!(st.messages.len(), 2);
+        assert_eq!(st.messages[0].id, 0);
+        assert_eq!(st.messages[0].session_id, PRIMARY_ID);
+        assert_eq!(st.messages[0].agent_id, PRIMARY_ID);
+        assert!(st.messages[1].is_placeholder());
+        assert!(st.has_chat_project());
+        assert_eq!(st.rev, None);
+    }
+
+    #[test]
+    fn rich_message_fields_parse_and_malformed_entries_are_dropped() {
+        let mut st = ChatState::default();
+        let body = json!({
+            "ok": true,
+            "rev": 7,
+            "chat": [
+                {
+                    "id": 12, "session_id": "s-1", "agent_id": "primary", "role": "assistant",
+                    "text": "done", "turn_id": "t-3", "kind": "final", "model": "grok-4",
+                    "rounds": 2, "duration_ms": 900,
+                    "thinking": [{ "round": 1, "text": "look at rip", "duration_ms": 400 }, 5],
+                    "tool_steps": [
+                        { "tool": "get_regs", "op_id": "op-14", "status": "ok", "duration_ms": 12 },
+                        "garbage"
+                    ],
+                    "gate_resolutions": [{ "pause_id": 3, "decision": "approve", "addr": "0x401000" }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 },
+                    "future_field": { "nested": true }
+                },
+                { "id": 13, "role": "user", "text": "next", "usage": "not an object" }
+            ]
+        });
+        apply_chat_get(&mut st, body).unwrap();
+        assert_eq!(st.rev, Some(7));
+        let m = &st.messages[0];
+        assert_eq!((m.id, m.session_id.as_str()), (12, "s-1"));
+        assert_eq!(m.turn_id.as_deref(), Some("t-3"));
+        assert_eq!(m.thinking.len(), 1);
+        assert_eq!(m.tool_steps.len(), 1);
+        assert_eq!(m.tool_steps[0].op_id.as_deref(), Some("op-14"));
+        assert_eq!(m.gate_resolutions.len(), 1);
+        assert_eq!(m.usage.map(|u| u.total_tokens), Some(15));
+        assert!(!m.is_placeholder());
+        assert_eq!(st.messages[1].usage, None);
+    }
+
+    #[test]
+    fn unchanged_since_rev_keeps_the_transcript() {
+        let mut st = ChatState {
+            messages: vec![ChatMessage::local("user", "kept")],
+            rev: Some(4),
+            ..Default::default()
+        };
+        apply_chat_get(&mut st, json!({ "ok": true, "rev": 4, "unchanged": true })).unwrap();
+        assert_eq!(st.messages.len(), 1);
+        assert_eq!(st.rev, Some(4));
+        assert_eq!(chat_get_path(Some(4)).0, "/api/chat?since_rev=4");
+        assert_eq!(chat_get_path(None).1, "/chat");
+    }
+
+    #[test]
+    fn post_goes_to_exactly_one_url_even_with_a_host_fallback() {
+        let cands = vec![
+            (
+                "surface".to_string(),
+                "http://127.0.0.1:7410/api/chat".to_string(),
+            ),
+            ("host".to_string(), "http://127.0.0.1:7420/chat".to_string()),
+        ];
+        assert_eq!(
+            post_target(cands).as_deref(),
+            Some("http://127.0.0.1:7410/api/chat")
+        );
+        assert_eq!(post_target(Vec::new()), None);
+    }
+
+    #[test]
+    fn busy_rejection_is_reported_without_touching_provider_state() {
+        let mut st = ChatState {
+            provider_ready: true,
+            ..Default::default()
+        };
+        apply_action(
+            &mut st,
+            409,
+            json!({ "ok": false, "error": "turn_busy", "status": "running" }),
+        );
+        assert_eq!(
+            st.action_error.as_deref(),
+            Some("The agent is busy with a turn; message not sent.")
+        );
+        assert!(st.provider_ready);
+        assert_eq!(st.host_status, "running");
+    }
+
+    #[test]
+    fn export_skips_placeholders_and_labels_roles() {
+        let msgs = vec![
+            ChatMessage::local("user", "why?"),
+            ChatMessage::local("assistant", "Running model tool loop"),
+            ChatMessage::local("assistant", "because"),
+        ];
+        let md = export_markdown(&msgs);
+        assert!(md.contains("**You:**\n\nwhy?"));
+        assert!(md.contains("**Petard:**\n\nbecause"));
+        assert!(!md.contains("Running model"));
+    }
+}
