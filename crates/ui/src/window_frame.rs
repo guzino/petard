@@ -98,6 +98,149 @@ pub(crate) fn compute_bands(screen: Rect) -> [ResizeBand; 9] {
     ]
 }
 
+/// Ask Windows 11 DWM for a soft drop shadow around the frameless window, with no 1 px rim.
+///
+/// Margins of 1 on `DwmExtendFrameIntoClientArea` make DWM composite the shadow.
+/// `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE` (`0xFFFFFFFE`) keeps that shadow from painting a
+/// visible border. `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND` keeps native rounded corners.
+/// No-op after the first successful apply, and a no-op off Windows.
+pub fn enable_native_shadow(frame: &eframe::Frame) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static APPLIED: AtomicBool = AtomicBool::new(false);
+        if APPLIED.load(Ordering::Relaxed) {
+            return;
+        }
+        if apply_dwm_shadow(frame) {
+            APPLIED.store(true, Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = frame;
+    }
+}
+
+#[cfg(target_os = "windows")]
+const DWMWA_NCRENDERING_POLICY: u32 = 2;
+#[cfg(target_os = "windows")]
+const DWMNCRP_ENABLED: i32 = 2;
+#[cfg(target_os = "windows")]
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+#[cfg(target_os = "windows")]
+const DWMWCP_ROUND: i32 = 2;
+#[cfg(target_os = "windows")]
+const DWMWA_BORDER_COLOR: u32 = 34;
+/// `DWMWA_COLOR_NONE`: shadow stays, the 1 px border color is not drawn.
+#[cfg(target_os = "windows")]
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+#[cfg(target_os = "windows")]
+fn apply_dwm_shadow(frame: &eframe::Frame) -> bool {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    let Ok(handle) = frame.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(win) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = win.hwnd.get();
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { set_dwm_shadow(hwnd) }
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct DwmMargins {
+    cx_left_width: i32,
+    cx_right_width: i32,
+    cy_top_height: i32,
+    cy_bottom_height: i32,
+}
+
+#[cfg(target_os = "windows")]
+const SWP_NOSIZE: u32 = 0x0001;
+#[cfg(target_os = "windows")]
+const SWP_NOMOVE: u32 = 0x0002;
+#[cfg(target_os = "windows")]
+const SWP_NOZORDER: u32 = 0x0004;
+#[cfg(target_os = "windows")]
+const SWP_NOACTIVATE: u32 = 0x0010;
+#[cfg(target_os = "windows")]
+const SWP_FRAMECHANGED: u32 = 0x0020;
+
+#[cfg(target_os = "windows")]
+unsafe fn set_dwm_shadow(hwnd: isize) -> bool {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmExtendFrameIntoClientArea(hwnd: isize, margins: *const DwmMargins) -> i32;
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attribute: u32,
+            pv_attribute: *const core::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(
+            hwnd: isize,
+            hwnd_insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+    }
+
+    let margins = DwmMargins {
+        cx_left_width: 1,
+        cx_right_width: 1,
+        cy_top_height: 1,
+        cy_bottom_height: 1,
+    };
+    if DwmExtendFrameIntoClientArea(hwnd, &margins) != 0 {
+        return false;
+    }
+    let policy = DWMNCRP_ENABLED;
+    if DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_NCRENDERING_POLICY,
+        &policy as *const i32 as *const core::ffi::c_void,
+        core::mem::size_of::<i32>() as u32,
+    ) != 0
+    {
+        return false;
+    }
+    let round = DWMWCP_ROUND;
+    if DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &round as *const i32 as *const core::ffi::c_void,
+        core::mem::size_of::<i32>() as u32,
+    ) != 0
+    {
+        return false;
+    }
+    let none = DWMWA_COLOR_NONE;
+    if DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &none as *const u32 as *const core::ffi::c_void,
+        core::mem::size_of::<u32>() as u32,
+    ) != 0
+    {
+        return false;
+    }
+    let flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    SetWindowPos(hwnd, 0, 0, 0, 0, 0, flags);
+    true
+}
+
 /// Renders invisible foreground edge/corner resize bands when the window is neither maximized
 /// nor fullscreen. Sends `ViewportCommand::BeginResize` immediately on primary press.
 pub fn show_resize_handles(ctx: &egui::Context) {
@@ -154,10 +297,7 @@ mod tests {
     use super::*;
     use eframe::egui::{Event, Modifiers, PointerButton, RawInput, Vec2, ViewportId};
 
-    fn run_press(
-        pos: Pos2,
-        maximized: bool,
-    ) -> Vec<ViewportCommand> {
+    fn run_press(pos: Pos2, maximized: bool) -> Vec<ViewportCommand> {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
         let vp = egui::ViewportInfo {
@@ -228,6 +368,17 @@ mod tests {
                 .any(|c| matches!(c, ViewportCommand::BeginResize(_))),
             "maximized window must not emit BeginResize, got {cmds:?}"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dwm_shadow_uses_round_corners_and_no_border_color() {
+        assert_eq!(DWMWA_NCRENDERING_POLICY, 2);
+        assert_eq!(DWMNCRP_ENABLED, 2);
+        assert_eq!(DWMWA_WINDOW_CORNER_PREFERENCE, 33);
+        assert_eq!(DWMWCP_ROUND, 2);
+        assert_eq!(DWMWA_BORDER_COLOR, 34);
+        assert_eq!(DWMWA_COLOR_NONE, 0xFFFF_FFFE);
     }
 
     #[test]

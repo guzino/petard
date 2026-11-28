@@ -11,8 +11,7 @@
 
 use eframe::egui::epaint::{Mesh, Shape, Vertex};
 use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Id, LayerId, Margin, Order, Pos2, Rect, Stroke, StrokeKind,
-    Ui, Vec2,
+    self, Color32, CornerRadius, Frame, LayerId, Margin, Pos2, Rect, Stroke, Ui, Vec2,
 };
 
 use crate::theme::Tokens;
@@ -201,30 +200,11 @@ impl ShellBackdropCache {
     }
 }
 
-/// Paints a crisp 1 pt inset outer rim around the frameless window when not maximized or
-/// fullscreen so the dark shell separates cleanly from dark desktop wallpapers.
-pub fn paint_window_rim(ctx: &egui::Context, t: &Tokens) {
-    let (maximized, fullscreen) = ctx.input(|i| {
-        let vp = i.viewport();
-        (
-            vp.maximized.unwrap_or(false),
-            vp.fullscreen.unwrap_or(false),
-        )
-    });
-    if maximized || fullscreen {
-        return;
-    }
-    let screen = ctx.screen_rect();
-    if screen.width() <= 2.0 || screen.height() <= 2.0 {
-        return;
-    }
-    ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("shell_window_rim")))
-        .rect_stroke(
-            screen,
-            CornerRadius::ZERO,
-            Stroke::new(1.0_f32, t.window_rim),
-            StrokeKind::Inside,
-        );
+/// The frameless window has no painted outer stroke. A 1 pt rim read as a border on the
+/// desktop, so this stays a no-op. `window_rim` remains on the theme for callers that
+/// still pass tokens through.
+pub fn paint_window_rim(_ctx: &egui::Context, t: &Tokens) {
+    let _ = t.window_rim;
 }
 
 /// Standard matte-obsidian recessed island frame (`#09090C` fill, 8 pt corners, zero stroke).
@@ -412,6 +392,23 @@ mod tests {
         assert_eq!(outer_right_bezel(1280.0), SHELL_OUTER_RIGHT);
         assert_eq!(outer_right_bezel(900.0), SHELL_OUTER_RIGHT);
         assert_eq!(outer_right_bezel(899.0), SHELL_OUTER_RIGHT_COMPACT);
+    }
+
+    #[test]
+    fn frameless_window_has_no_outer_rim() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            paint_window_rim(ctx, &t);
+        });
+        assert!(
+            out.shapes.is_empty(),
+            "the frameless shell must not stroke an outer window border"
+        );
     }
 
     #[test]

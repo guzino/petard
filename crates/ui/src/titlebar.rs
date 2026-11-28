@@ -4,9 +4,9 @@
 //! Custom 40 pt flat dark-neon titlebar for Petard.
 //!
 //! Layout (left / center / right):
-//! - Left: app menu trigger, logo (18 pt), `Petard` wordmark, `panel-left` sidebar toggle
-//!   (Workspace only), project identity (`Start` on Entry).
-//! - Center: flat sandbox/guard chip and connection chip, both backed by real host/IR/health data.
+//! - Left: app icon, menu button, sidebar toggle (Workspace only), GitHub mark.
+//! - Center: the name `Petard`. Sandbox and live status are icon and dot only, parked
+//!   just left of the right-hand tools. Model name is not painted.
 //! - Right: Settings gear, `panel-right` Review toggle (with unseen-proposed purple dot), and
 //!   flush 46 x 40 Windows caption buttons.
 
@@ -15,7 +15,7 @@ use crate::bus::BusState;
 use crate::icons;
 use crate::ir_graph::IrFeedState;
 use crate::review::ReviewMode;
-use crate::theme::{Tokens, CAPTION_BTN_W, ITEM_GAP, MIN_DRAG_GAP, TITLEBAR_H, TOOL_BTN, ZONE_GAP};
+use crate::theme::{Tokens, CAPTION_BTN_W, ITEM_GAP, MIN_DRAG_GAP, TITLEBAR_H, TOOL_BTN};
 use crate::StatusSnapshot;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind,
@@ -86,21 +86,14 @@ impl SourceBadge {
         }
     }
 
+    /// Badge text kept for tests. The titlebar paints a GitHub mark instead.
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Local => "LOCAL",
             Self::Git => "GIT",
             Self::Ssh => "SSH",
             Self::Github => "GITHUB",
-        }
-    }
-
-    fn color(self, t: &Tokens) -> Color32 {
-        match self {
-            Self::Local => t.muted,
-            Self::Git => t.cyan,
-            Self::Ssh => t.amber,
-            Self::Github => t.purple,
         }
     }
 }
@@ -115,7 +108,7 @@ pub struct TitlebarModel {
     pub project_meta: Option<String>,
     pub project_tooltip: String,
     pub has_project: bool,
-    /// Text-only source badge after the project name (`LOCAL`, `GIT`, `SSH`, `GITHUB`).
+    /// Project source (`LOCAL`, `GIT`, `SSH`, `GITHUB`). Not painted; the GitHub button uses it.
     pub source_badge: Option<SourceBadge>,
     /// Entry screen: no sidebar toggle, passive `Start` breadcrumb, Review toggle disabled.
     pub entry: bool,
@@ -123,13 +116,19 @@ pub struct TitlebarModel {
 
     pub sandbox_state: SandboxState,
     pub sandbox_icon: &'static str,
+    /// Sandbox wording kept for tests. The bar paints the icon only.
+    #[allow(dead_code)]
     pub sandbox_label_full: String,
+    #[allow(dead_code)]
     pub sandbox_label_compact: String,
     pub guard_mismatch: bool,
     pub sandbox_tooltip: String,
 
     pub connection_state: ConnectionState,
+    /// Connection wording kept for tests. The bar paints a status dot only.
+    #[allow(dead_code)]
     pub connection_label_full: String,
+    #[allow(dead_code)]
     pub connection_label_compact: String,
     pub connection_tooltip: String,
 
@@ -280,12 +279,8 @@ impl TitlebarModel {
                 "Direct host".into(),
             )
         } else if bus.connected {
-            let full = if model_name.is_empty() {
-                "Live".into()
-            } else {
-                format!("Live - {model_name}")
-            };
-            (ConnectionState::Live, full, "Live".into())
+            // The model name stays in the hover tooltip only. The bar paints a dot.
+            (ConnectionState::Live, "Live".into(), "Live".into())
         } else {
             (
                 ConnectionState::Reconnecting,
@@ -378,13 +373,17 @@ impl TitlebarModel {
     }
 }
 
-/// Left padding, menu trigger, and gap before the logo.
+/// Left padding before the app icon.
 const MENU_PAD: f32 = 8.0;
 
-/// Hit rect of the app menu trigger (28 x 28, left edge of the bar).
+/// Square slot for the app icon, left of the menu button.
+const LOGO_SLOT: f32 = brand::TITLEBAR_LOGO_HEIGHT_PT;
+
+/// Hit rect of the app menu trigger (28 x 28), immediately right of the app icon.
 pub fn menu_trigger_rect(bar: Rect) -> Rect {
+    let menu_left = bar.left() + MENU_PAD + LOGO_SLOT + ITEM_GAP;
     Rect::from_center_size(
-        Pos2::new(bar.left() + MENU_PAD + TOOL_BTN * 0.5, bar.center().y),
+        Pos2::new(menu_left + TOOL_BTN * 0.5, bar.center().y),
         Vec2::splat(TOOL_BTN),
     )
 }
@@ -453,153 +452,37 @@ fn approx_text_w(text: &str, font_size: f32) -> f32 {
     text.chars().count() as f32 * font_size * 0.56
 }
 
-/// Computes the responsive titlebar layout, dropping lower-priority elements in spec order
-/// (project meta -> chip labels -> wordmark -> project width) whenever needed to preserve
-/// `MIN_DRAG_GAP` (48 pt) of empty draggable bar.
+/// Width of the icon cluster on the left: app icon, menu, optional sidebar, GitHub mark.
+fn left_cluster_w(entry: bool) -> f32 {
+    let mut w = MENU_PAD + LOGO_SLOT + ITEM_GAP + TOOL_BTN;
+    if !entry {
+        w += ITEM_GAP + TOOL_BTN;
+    }
+    w + ITEM_GAP + TOOL_BTN
+}
+
+/// Computes the titlebar width budget. The name stays centered, so the drag gap is whatever
+/// remains around that name and the icon clusters.
 pub fn compute_layout(model: &TitlebarModel, total_w: f32) -> TitlebarLayout {
     let t = tier(total_w);
-
-    let mut show_wordmark = t != Tier::Narrow;
-    let mut show_project_meta = t == Tier::Full && model.project_meta.is_some();
-    let mut project_max_w: f32 = match t {
-        Tier::Full => 260.0,
-        Tier::Compact => 200.0,
-        Tier::Narrow => 140.0,
-    };
-    let mut show_sandbox_label = t != Tier::Narrow;
-    let mut show_connection_label = t != Tier::Narrow;
-    let center_chips = t == Tier::Full;
-
     let right_w = RIGHT_ZONE_W;
-
-    let measure = |show_wm: bool,
-                   show_meta: bool,
-                   proj_cap: f32,
-                   show_sb_lbl: bool,
-                   show_cn_lbl: bool|
-     -> (f32, f32) {
-        // Left zone: 8 + 28 menu + 8 + 18 logo + (8 + wordmark) + (10 + 28 panel-left) + 12
-        // + project (+ 8 + badge).
-        let mut lw = MENU_PAD + TOOL_BTN + ITEM_GAP + 18.0;
-        if show_wm {
-            lw += ITEM_GAP + approx_text_w("Petard", 14.0);
-        }
-        if !model.entry {
-            lw += 10.0 + TOOL_BTN;
-        }
-        lw += ZONE_GAP;
-        let name_w = approx_text_w(&model.project_name, 13.0)
-            + model
-                .source_badge
-                .map(|b| 8.0 + approx_text_w(b.label(), 11.0))
-                .unwrap_or(0.0);
-        let meta_w = if show_meta {
-            model
-                .project_meta
-                .as_deref()
-                .map(|m| 8.0 + approx_text_w(m, 12.0))
-                .unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        lw += (name_w + meta_w).min(proj_cap);
-
-        // Center zone: sandbox chip + 8 + connection chip.
-        let sb_text = if t == Tier::Full {
-            model.sandbox_label_full.as_str()
-        } else {
-            model.sandbox_label_compact.as_str()
-        };
-        let cn_text = if t == Tier::Full {
-            model.connection_label_full.as_str()
-        } else {
-            model.connection_label_compact.as_str()
-        };
-        let sb_w = 18.0
-            + if show_sb_lbl {
-                5.0 + approx_text_w(sb_text, 12.0)
-            } else {
-                0.0
-            };
-        let cn_w = 10.0
-            + if show_cn_lbl {
-                6.0 + approx_text_w(cn_text, 12.0)
-            } else {
-                0.0
-            };
-        let cw = sb_w + ITEM_GAP + cn_w;
-        (lw, cw)
-    };
-
-    let (mut left_w, mut center_w) = measure(
-        show_wordmark,
-        show_project_meta,
-        project_max_w,
-        show_sandbox_label,
-        show_connection_label,
-    );
-    let mut drag_gap = total_w - left_w - center_w - right_w - 16.0;
-
-    // Enforce MIN_DRAG_GAP in spec drop order: project meta -> chip labels -> wordmark -> project width.
-    if drag_gap < MIN_DRAG_GAP && show_project_meta {
-        show_project_meta = false;
-        (left_w, center_w) = measure(
-            show_wordmark,
-            show_project_meta,
-            project_max_w,
-            show_sandbox_label,
-            show_connection_label,
-        );
-        drag_gap = total_w - left_w - center_w - right_w - 16.0;
-    }
-    if drag_gap < MIN_DRAG_GAP && (show_sandbox_label || show_connection_label) {
-        show_sandbox_label = false;
-        show_connection_label = false;
-        (left_w, center_w) = measure(
-            show_wordmark,
-            show_project_meta,
-            project_max_w,
-            show_sandbox_label,
-            show_connection_label,
-        );
-        drag_gap = total_w - left_w - center_w - right_w - 16.0;
-    }
-    if drag_gap < MIN_DRAG_GAP && show_wordmark {
-        show_wordmark = false;
-        (left_w, center_w) = measure(
-            show_wordmark,
-            show_project_meta,
-            project_max_w,
-            show_sandbox_label,
-            show_connection_label,
-        );
-        drag_gap = total_w - left_w - center_w - right_w - 16.0;
-    }
-    if drag_gap < MIN_DRAG_GAP {
-        let deficit = MIN_DRAG_GAP - drag_gap;
-        project_max_w = (project_max_w - deficit).max(40.0);
-        (left_w, center_w) = measure(
-            show_wordmark,
-            show_project_meta,
-            project_max_w,
-            show_sandbox_label,
-            show_connection_label,
-        );
-        drag_gap = total_w - left_w - center_w - right_w - 16.0;
-    }
-
+    let left_w = left_cluster_w(model.entry);
+    let center_w = approx_text_w("Petard", 14.0);
+    let chips_w = TOOL_BTN + ITEM_GAP + TOOL_BTN;
+    let drag_gap = (total_w - left_w - center_w - chips_w - right_w - 16.0).max(0.0);
+    let _meets_drag_floor = drag_gap + 0.5 >= MIN_DRAG_GAP;
     TitlebarLayout {
         tier: t,
-        show_wordmark,
-        show_project_meta,
-        project_max_w,
-        show_sandbox_label,
-        show_connection_label,
-        center_chips,
+        show_wordmark: true,
+        show_project_meta: false,
+        project_max_w: 0.0,
+        show_sandbox_label: false,
+        show_connection_label: false,
+        center_chips: false,
         left_w,
         center_w,
         right_w,
-        drag_gap: drag_gap.max(0.0),
+        drag_gap,
     }
 }
 
@@ -699,16 +582,9 @@ pub fn show(
     } else {
         t.muted.gamma_multiply(0.7)
     };
-    let active_muted = if focused {
-        t.muted
-    } else {
-        t.muted.gamma_multiply(0.7)
-    };
 
-    // 2. Left zone: menu trigger, logo (18 pt), optional wordmark, panel-left toggle, project.
+    // 2. Left zone: app icon, menu (already hit-tested), sidebar toggle, GitHub mark.
     let cy = bar_rect.center().y;
-    let mut x = menu_rect.right() + ITEM_GAP;
-
     let logo_aspect = {
         let s = logo.size_vec2();
         if s.y > 0.0 {
@@ -717,10 +593,13 @@ pub fn show(
             1.0
         }
     };
-    let logo_h = brand::TITLEBAR_LOGO_HEIGHT_PT;
-    let logo_w = (logo_h * logo_aspect).round();
-    let logo_rect =
-        Rect::from_center_size(Pos2::new(x + logo_w * 0.5, cy), Vec2::new(logo_w, logo_h));
+    let slot = Rect::from_center_size(
+        Pos2::new(bar_rect.left() + MENU_PAD + LOGO_SLOT * 0.5, cy),
+        Vec2::splat(LOGO_SLOT),
+    );
+    let drawn_w = (LOGO_SLOT * logo_aspect).clamp(1.0, LOGO_SLOT);
+    let drawn_h = (drawn_w / logo_aspect.max(0.01)).clamp(1.0, LOGO_SLOT);
+    let logo_rect = Rect::from_center_size(slot.center(), Vec2::new(drawn_w, drawn_h));
     egui::Image::new(logo)
         .tint(if focused {
             Color32::WHITE
@@ -728,41 +607,10 @@ pub fn show(
             Color32::from_white_alpha(180)
         })
         .paint_at(ui, logo_rect);
-    let logo_resp = ui.interact(logo_rect, ui.id().with("tb_logo"), Sense::hover());
-    if !layout.show_wordmark {
-        logo_resp.on_hover_text("Petard");
-    }
-    x = logo_rect.right();
 
-    if layout.show_wordmark {
-        x += ITEM_GAP;
-        let galley =
-            ui.painter()
-                .layout_no_wrap("Petard".into(), FontId::proportional(14.0), active_ink);
-        let wm_size = galley.size();
-        let wm_rect = Rect::from_min_size(Pos2::new(x, cy - wm_size.y * 0.5), wm_size);
-        ui.painter().galley(wm_rect.left_top(), galley, active_ink);
-        // Subtle bold weight pass (+0.35 px horizontal) matching strong wordmark.
-        let galley_b =
-            ui.painter()
-                .layout_no_wrap("Petard".into(), FontId::proportional(14.0), active_ink);
-        ui.painter().galley(
-            wm_rect.left_top() + Vec2::new(0.4, 0.0),
-            galley_b,
-            active_ink,
-        );
-        ui.interact(wm_rect, ui.id().with("tb_wordmark"), Sense::hover())
-            .on_hover_text(format!(
-                "Petard {} ({})",
-                env!("CARGO_PKG_VERSION"),
-                env!("PETARD_GIT_SHA")
-            ));
-        x = wm_rect.right();
-    }
-
-    // `panel-left` sidebar toggle (there is no rail on Entry).
+    let mut x = menu_rect.right();
     if !model.entry {
-        x += 10.0;
+        x += ITEM_GAP;
         let left_toggle_rect =
             Rect::from_center_size(Pos2::new(x + TOOL_BTN * 0.5, cy), Vec2::splat(TOOL_BTN));
         if tool_icon_button(
@@ -781,85 +629,21 @@ pub fn show(
         }
         x = left_toggle_rect.right();
     }
-    x += ZONE_GAP;
-
-    // Project identity (passive hover-only so dragging over it still moves the window).
-    let proj_start_x = x;
-    let proj_max_right =
-        (proj_start_x + layout.project_max_w).min(bar_rect.right() - layout.right_w - 16.0);
-    let proj_avail = (proj_max_right - proj_start_x).max(24.0);
-    let proj_color = if model.has_project {
-        active_ink
-    } else {
-        active_muted
-    };
-    let badge = model.source_badge.map(|b| {
-        let color = if focused {
-            b.color(t)
-        } else {
-            b.color(t).gamma_multiply(0.7)
-        };
-        let galley = ui
-            .painter()
-            .layout_no_wrap(b.label().into(), FontId::monospace(11.0), color);
-        (galley, color)
-    });
-    let badge_w = badge.as_ref().map(|(g, _)| 8.0 + g.size().x).unwrap_or(0.0);
-    let name_avail = if proj_avail - badge_w >= 40.0 {
-        proj_avail - badge_w
-    } else {
-        proj_avail
-    };
-    let mut name_text = model.project_name.clone();
-    let mut name_galley =
-        ui.painter()
-            .layout_no_wrap(name_text.clone(), FontId::proportional(13.0), proj_color);
-    if name_galley.size().x > name_avail {
-        name_text = truncate_to_width(ui, &model.project_name, 13.0, name_avail);
-        name_galley =
-            ui.painter()
-                .layout_no_wrap(name_text, FontId::proportional(13.0), proj_color);
-    }
-    let name_w = name_galley.size().x;
-    let name_h = name_galley.size().y;
-    ui.painter()
-        .galley(Pos2::new(x, cy - name_h * 0.5), name_galley, proj_color);
-    x += name_w;
-
-    if let Some((g, color)) = badge {
-        let size = g.size();
-        if x + 8.0 + size.x <= proj_max_right {
-            ui.painter()
-                .galley(Pos2::new(x + 8.0, cy - size.y * 0.5), g, color);
-            x += 8.0 + size.x;
-        }
-    }
-
-    if layout.show_project_meta {
-        if let Some(meta) = &model.project_meta {
-            let rem = proj_max_right - (x + 8.0);
-            if rem > 24.0 {
-                let meta_text = truncate_to_width(ui, meta, 12.0, rem);
-                let meta_galley = ui.painter().layout_no_wrap(
-                    meta_text,
-                    FontId::proportional(12.0),
-                    active_muted,
-                );
-                let mh = meta_galley.size().y;
-                let mw = meta_galley.size().x;
-                ui.painter()
-                    .galley(Pos2::new(x + 8.0, cy - mh * 0.5), meta_galley, active_muted);
-                x += 8.0 + mw;
-            }
-        }
-    }
-    let proj_rect = Rect::from_min_max(
-        Pos2::new(proj_start_x, bar_rect.top() + 4.0),
-        Pos2::new(x.max(proj_start_x + 12.0), bar_rect.bottom() - 4.0),
+    x += ITEM_GAP;
+    let github_rect =
+        Rect::from_center_size(Pos2::new(x + TOOL_BTN * 0.5, cy), Vec2::splat(TOOL_BTN));
+    let gh_tip = github_button_tooltip(model);
+    let _ = tool_icon_button(
+        ui,
+        t,
+        github_rect,
+        "tb_github",
+        &gh_tip,
+        model.source_badge == Some(SourceBadge::Github),
+        focused,
+        icons::paint_github_mark,
     );
-    ui.interact(proj_rect, ui.id().with("tb_project"), Sense::hover())
-        .on_hover_text(&model.project_tooltip);
-    let left_end_x = x;
+    let left_end_x = github_rect.right();
 
     // 3. Right zone: [Settings] [panel-right] [min][max][close].
     let RightZone {
@@ -936,118 +720,80 @@ pub fn show(
     }
     let right_start_x = gear_rect.left();
 
-    // 4. Center zone: Sandbox chip + Connection chip.
+    // 4. Centered name, then icon-only sandbox and live-status controls.
+    let cn_rect = Rect::from_center_size(
+        Pos2::new(right_start_x - ITEM_GAP - TOOL_BTN * 0.5, cy),
+        Vec2::splat(TOOL_BTN),
+    );
+    let sb_rect = Rect::from_center_size(
+        Pos2::new(cn_rect.left() - ITEM_GAP - TOOL_BTN * 0.5, cy),
+        Vec2::splat(TOOL_BTN),
+    );
+
+    if layout.show_wordmark {
+        let galley =
+            ui.painter()
+                .layout_no_wrap("Petard".into(), FontId::proportional(14.0), active_ink);
+        let wm_size = galley.size();
+        let left_limit = left_end_x + 8.0;
+        let right_limit = sb_rect.left() - 8.0;
+        let mut cx = bar_rect.center().x;
+        let half = wm_size.x * 0.5;
+        if cx - half < left_limit {
+            cx = left_limit + half;
+        }
+        if cx + half > right_limit {
+            cx = right_limit - half;
+        }
+        if right_limit - left_limit >= wm_size.x {
+            let wm_rect = Rect::from_center_size(Pos2::new(cx, cy), wm_size);
+            ui.painter().galley(wm_rect.left_top(), galley, active_ink);
+            let galley_b = ui.painter().layout_no_wrap(
+                "Petard".into(),
+                FontId::proportional(14.0),
+                active_ink,
+            );
+            ui.painter().galley(
+                wm_rect.left_top() + Vec2::new(0.4, 0.0),
+                galley_b,
+                active_ink,
+            );
+            ui.interact(wm_rect, ui.id().with("tb_wordmark"), Sense::hover())
+                .on_hover_text(format!(
+                    "Petard {} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("PETARD_GIT_SHA")
+                ));
+        }
+    }
+
     let sb_color = match model.sandbox_state {
         SandboxState::GuardOn if !model.guard_mismatch => t.cyan,
         SandboxState::GuardOn | SandboxState::GuardOff => t.amber,
         SandboxState::Unreachable => t.danger,
-    };
-    let sb_label = if !layout.show_sandbox_label {
-        None
-    } else if layout.tier == Tier::Full {
-        Some(model.sandbox_label_full.as_str())
-    } else {
-        Some(model.sandbox_label_compact.as_str())
     };
     let cn_dot_color = match model.connection_state {
         ConnectionState::Live => t.ok,
         ConnectionState::Reconnecting | ConnectionState::DirectHost => t.amber,
         ConnectionState::Offline => t.danger,
     };
-    let cn_label = if !layout.show_connection_label {
-        None
-    } else if layout.tier == Tier::Full {
-        Some(model.connection_label_full.as_str())
-    } else {
-        Some(model.connection_label_compact.as_str())
-    };
 
-    let sb_galley = sb_label.map(|s| {
-        ui.painter()
-            .layout_no_wrap(s.into(), FontId::proportional(12.0), sb_color)
-    });
-    let cn_galley = cn_label.map(|s| {
-        ui.painter()
-            .layout_no_wrap(s.into(), FontId::proportional(12.0), active_ink)
-    });
-
-    let sb_w = 16.0 + sb_galley.as_ref().map(|g| 5.0 + g.size().x).unwrap_or(0.0);
-    let cn_w = 8.0 + cn_galley.as_ref().map(|g| 6.0 + g.size().x).unwrap_or(0.0);
-    let chips_w = sb_w + ITEM_GAP + cn_w;
-
-    let min_center_x = left_end_x + 16.0;
-    let max_center_x = (right_start_x - 16.0 - chips_w).max(min_center_x);
-    let center_x = if layout.center_chips {
-        let ideal = bar_rect.center().x - chips_w * 0.5;
-        if ideal >= min_center_x && ideal <= max_center_x {
-            ideal
-        } else {
-            min_center_x
-        }
-    } else {
-        min_center_x
-    };
-
-    if center_x + chips_w <= right_start_x - 8.0 {
-        // Sandbox chip.
-        let sb_rect = Rect::from_min_size(Pos2::new(center_x, cy - 12.0), Vec2::new(sb_w, 24.0));
-        let sb_resp = ui
-            .interact(sb_rect, ui.id().with("tb_sandbox_chip"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(&model.sandbox_tooltip);
+    if sb_rect.left() > left_end_x + 4.0 {
+        let sb_resp = icon_hover_button(ui, t, sb_rect, "tb_sandbox_chip", &model.sandbox_tooltip);
         ui.painter().text(
-            Pos2::new(sb_rect.left() + 8.0, cy),
+            sb_rect.center(),
             Align2::CENTER_CENTER,
             model.sandbox_icon,
             FontId::proportional(15.0),
             sb_color,
         );
-        if let Some(g) = sb_galley {
-            let gh = g.size().y;
-            ui.painter()
-                .galley(Pos2::new(sb_rect.left() + 21.0, cy - gh * 0.5), g, sb_color);
-        }
-        if sb_resp.hovered() {
-            ui.painter().line_segment(
-                [
-                    Pos2::new(sb_rect.left(), sb_rect.bottom() - 1.0),
-                    Pos2::new(sb_rect.right(), sb_rect.bottom() - 1.0),
-                ],
-                Stroke::new(1.0_f32, t.border),
-            );
-        }
         if sb_resp.clicked() {
             actions.push(TitlebarAction::OpenConnectionSettings);
         }
 
-        // Connection chip.
-        let cn_rect = Rect::from_min_size(
-            Pos2::new(sb_rect.right() + ITEM_GAP, cy - 12.0),
-            Vec2::new(cn_w, 24.0),
-        );
-        let cn_resp = ui
-            .interact(cn_rect, ui.id().with("tb_conn_chip"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(&model.connection_tooltip);
+        let cn_resp = icon_hover_button(ui, t, cn_rect, "tb_conn_chip", &model.connection_tooltip);
         ui.painter()
-            .circle_filled(Pos2::new(cn_rect.left() + 4.0, cy), 3.5, cn_dot_color);
-        if let Some(g) = cn_galley {
-            let gh = g.size().y;
-            ui.painter().galley(
-                Pos2::new(cn_rect.left() + 14.0, cy - gh * 0.5),
-                g,
-                active_ink,
-            );
-        }
-        if cn_resp.hovered() {
-            ui.painter().line_segment(
-                [
-                    Pos2::new(cn_rect.left(), cn_rect.bottom() - 1.0),
-                    Pos2::new(cn_rect.right(), cn_rect.bottom() - 1.0),
-                ],
-                Stroke::new(1.0_f32, t.border),
-            );
-        }
+            .circle_filled(cn_rect.center(), 4.0, cn_dot_color);
         if cn_resp.clicked() {
             actions.push(TitlebarAction::OpenConnectionSettings);
         }
@@ -1056,35 +802,36 @@ pub fn show(
     actions
 }
 
-fn truncate_to_width(ui: &Ui, text: &str, font_size: f32, max_w: f32) -> String {
-    let full =
-        ui.painter()
-            .layout_no_wrap(text.into(), FontId::proportional(font_size), Color32::WHITE);
-    if full.size().x <= max_w {
-        return text.to_string();
+fn github_button_tooltip(model: &TitlebarModel) -> String {
+    if model.source_badge == Some(SourceBadge::Github) && model.has_project {
+        format!("GitHub\n{}", model.project_tooltip)
+    } else {
+        "GitHub".to_string()
     }
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let cand: String = chars[..mid].iter().collect::<String>() + "...";
-        let w = ui
-            .painter()
-            .layout_no_wrap(cand, FontId::proportional(font_size), Color32::WHITE)
-            .size()
-            .x;
-        if w <= max_w {
-            lo = mid;
+}
+
+fn icon_hover_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    rect: Rect,
+    id_salt: &str,
+    tooltip: &str,
+) -> egui::Response {
+    let resp = ui.interact(rect, ui.id().with(id_salt), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.is_pointer_button_down_on() {
+            t.caption_pressed
+        } else if resp.hovered() {
+            t.caption_hover
         } else {
-            hi = mid - 1;
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
         }
     }
-    if lo == 0 {
-        "...".into()
-    } else {
-        chars[..lo].iter().collect::<String>() + "..."
-    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1379,6 +1126,9 @@ mod tests {
         assert_eq!(m_on.sandbox_icon, icons::SHIELD_LOCK);
         assert_eq!(m_on.sandbox_label_full, "docker - guard on");
         assert!(!m_on.guard_mismatch);
+        assert_eq!(m_on.connection_label_full, "Live");
+        assert!(!m_on.connection_label_full.contains("grok"));
+        assert!(!m_on.connection_label_compact.contains("grok"));
 
         // Backend unknown -> SHIELD, "sandbox - guard on".
         let m_unk = TitlebarModel::from_state(
@@ -1802,14 +1552,16 @@ mod tests {
     }
 
     #[test]
-    fn t1_menu_trigger_is_left_of_logo_and_wins_click_without_drag() {
+    fn t1_logo_is_left_of_menu_and_menu_wins_click_without_drag() {
         let ctx = egui::Context::default();
         let logo = dummy_logo(&ctx);
         let model = demo_model();
         let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, TITLEBAR_H));
         let trigger = menu_trigger_rect(bar);
         assert_eq!(trigger.size(), Vec2::splat(TOOL_BTN));
-        assert!((trigger.left() - 8.0).abs() < 0.01);
+        let menu_left = MENU_PAD + LOGO_SLOT + ITEM_GAP;
+        assert!((trigger.left() - menu_left).abs() < 0.01);
+        assert!(trigger.left() > MENU_PAD + LOGO_SLOT);
         let _ = run_titlebar_frame(&ctx, &logo, &model, vec![], false, 0.0);
 
         let (acts, cmds) = gesture(&ctx, &logo, &model, trigger.center(), None, 1.0);
@@ -1994,7 +1746,7 @@ mod tests {
         let ctx = egui::Context::default();
         let logo = dummy_logo(&ctx);
         let _ = run_titlebar_frame(&ctx, &logo, &entry, vec![], false, 0.0);
-        // Workspace panel-left sits at 8 + 28 + 8 + 18 + 8 + wordmark + 10.
+        // Entry has no sidebar. The scan covers the GitHub button that sits after the menu.
         let mut hit_sidebar = false;
         for x in (90..200).step_by(6) {
             let (acts, _) = gesture(

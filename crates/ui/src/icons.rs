@@ -414,9 +414,14 @@ pub fn paint_send_arrow(p: &Painter, c: Pos2, color: Color32) {
 
 /// Chat Stop: filled 9x9 rounded square.
 pub fn paint_stop_square(p: &Painter, c: Pos2, color: Color32) {
+    paint_stop_square_sized(p, c, 9.0, color);
+}
+
+/// Filled stop square with a `side` pt edge and 2 pt corners.
+pub fn paint_stop_square_sized(p: &Painter, c: Pos2, side: f32, color: Color32) {
     let c = snap_center(p, c);
     p.rect_filled(
-        Rect::from_center_size(c, Vec2::splat(9.0)),
+        Rect::from_center_size(c, Vec2::splat(side)),
         CornerRadius::same(2),
         color,
     );
@@ -448,6 +453,14 @@ pub fn paint_queue_icon(p: &Painter, c: Pos2, color: Color32) {
         ],
         stroke,
     ));
+}
+
+/// GitHub mark: a round head with two ears. Geometric, not a font glyph.
+pub fn paint_github_mark(p: &Painter, c: Pos2, color: Color32) {
+    let c = snap_center(p, c);
+    p.circle_filled(c + Vec2::new(0.0, 1.4), 4.4, color);
+    p.circle_filled(c + Vec2::new(-3.5, -3.2), 1.7, color);
+    p.circle_filled(c + Vec2::new(3.5, -3.2), 1.7, color);
 }
 
 /// Titlebar app menu: three 12 pt horizontal strokes, 4.5 pt apart.

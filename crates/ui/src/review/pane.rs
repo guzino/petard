@@ -140,9 +140,8 @@ pub fn show_review_panel(
         .frame(Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(margin))
         .show(ctx, |ui| {
             if state.mode == ReviewMode::Collapsed {
-                crate::shell::island_frame(t, egui::Margin::same(0)).show(ui, |ui| {
-                    draw_collapsed_strip(ui, ctx, t, state, projection.as_ref());
-                });
+                // No recessed island: the rail stays clear so the shell shows through.
+                draw_collapsed_strip(ui, ctx, t, state, projection.as_ref());
             } else {
                 let inner_margin = egui::Margin::symmetric(10, 8);
                 let avail = ui.available_size();
@@ -327,11 +326,7 @@ fn draw_collapsed_strip(
     let painter = ui.painter();
 
     if resp.hovered() {
-        painter.rect_filled(
-            rect,
-            CornerRadius::same(crate::shell::ISLAND_RADIUS),
-            t.bg_elevated.gamma_multiply(0.7),
-        );
+        painter.rect_filled(rect, CornerRadius::same(10), crate::NAV_ITEM_HOVER_FILL);
         ctx.set_cursor_icon(CursorIcon::PointingHand);
     }
 
