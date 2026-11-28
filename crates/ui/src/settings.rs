@@ -114,6 +114,10 @@ pub struct RunSettings {
     /// different `run.default_mode` (for example after a container restart).
     pub default_step_mode: StepMode,
     pub stop_behavior: StopBehavior,
+    /// Host turn policy, re-applied with `POST /run/policy` whenever the host reports a
+    /// different `run.hard_break_on_fix_loop_close`. Off: the agent finishes on its own after
+    /// a verified, projected fix. On: the turn stops at that point.
+    pub hard_break_on_fix_loop_close: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -414,6 +418,7 @@ mod tests {
         s.connection.direct_host_fallback = true;
         s.run.default_step_mode = StepMode::MutationGate;
         s.run.stop_behavior = StopBehavior::Kill;
+        s.run.hard_break_on_fix_loop_close = true;
         s.display.ui_scale = 1.2;
         s.display.code_font_size = 14.0;
         s.display.show_derived_edges = false;
@@ -423,6 +428,7 @@ mod tests {
         assert!(json.contains("\"version\": 1"));
         assert!(json.contains("\"stop_behavior\": \"kill\""));
         assert!(json.contains("\"default_step_mode\": \"mutation_gate\""));
+        assert!(json.contains("\"hard_break_on_fix_loop_close\": true"));
         let back: UiSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
     }
@@ -438,6 +444,10 @@ mod tests {
         assert!(!s.connection.direct_host_fallback);
         assert_eq!(s.connection.surface_url, endpoints::DEFAULT_SURFACE);
         assert_eq!(s.run.stop_behavior, StopBehavior::Ask);
+        assert!(
+            !s.run.hard_break_on_fix_loop_close,
+            "hard break is opt-in, also for older files"
+        );
         assert_eq!(s.layout, LayoutSettings::default());
     }
 

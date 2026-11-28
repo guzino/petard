@@ -819,6 +819,7 @@ async fn model_turn_inner(
         st.last_run_binary_args.clone()
     };
     let mut speculative: Option<SpeculativeRebuild> = None;
+    let hard_break = state.lock().await.run.hard_break_on_fix_loop_close;
 
     // Helper: record host-local verify signal after each tool result.
     let note_tool_result = |name: &str,
@@ -851,18 +852,9 @@ async fn model_turn_inner(
             if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
                 *last_bin = Some(path.to_string());
             }
-            if *saw_ww {
-                let ok = result.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-                *rb_ok = Some(ok);
-                if !ok {
-                    inspect.inspect_done = false;
-                }
-            }
-        } else if name == "exec_test" {
-            if *saw_ww {
-                if let Some(ok) = provider::exec_test_verdict(result) {
-                    *rb_ok = Some(ok);
-                }
+            let ok = result.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+            if *saw_ww && !ok {
+                inspect.inspect_done = false;
             }
         } else if name == "launch" || name == "attach" {
             let ok = result.get("error").is_none()
@@ -904,7 +896,9 @@ async fn model_turn_inner(
             break;
         }
         if loop_closed
-            || (!is_scripted && provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write))
+            || (!is_scripted
+                && hard_break
+                && provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write))
         {
             loop_closed = true;
             if final_text.is_empty() {
@@ -1043,6 +1037,9 @@ async fn model_turn_inner(
                     break;
                 }
             }
+            if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+                break;
+            }
             // Prefer hot-path chain after live proof before generic close-loop.
             if !hot_path_fired {
                 if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
@@ -1141,6 +1138,13 @@ async fn model_turn_inner(
                 &mut inspect,
                 &mut last_build_args,
                 &mut last_run_binary_path,
+            );
+            note_verify(
+                &mut turn_tools,
+                saw_workspace_write,
+                &mut run_binary_ok_after_write,
+                &name,
+                &result,
             );
             if name == "exec_build" {
                 note_build_result(&mut stats, &result);
@@ -1259,15 +1263,17 @@ async fn model_turn_inner(
                 }
             }
 
-            // Model already closed the loop (promote + golden + project) -- stop LLM rounds.
-            if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+            // Model closed the loop (promote + verify + project). Opt-in policy stops here;
+            // otherwise the model keeps its remaining steps and only the nudges go quiet.
+            let closed = provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write);
+            if closed && hard_break {
                 loop_closed = true;
                 final_text = "Fix loop already closed; skipping further model rounds.".into();
                 break;
             }
 
             // Mid-turn: launched and promoted with no live memory proof yet.
-            if close_loop_nudges < 2 {
+            if close_loop_nudges < 2 && !closed {
                 let has_launch = turn_tools.iter().any(|t| t == "launch" || t == "attach");
                 let has_ww = turn_tools.iter().any(|t| t == "workspace_write");
                 let has_wm = turn_tools.iter().any(|t| t == "write_memory");
@@ -1285,7 +1291,7 @@ async fn model_turn_inner(
             }
 
             // Mid-turn hot-path: live proof done -- ask for promote only; host closes the rest.
-            if !hot_path_fired {
+            if !hot_path_fired && !closed {
                 if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
                     tracing::info!("host mid-turn hot-path nudge");
                     hot_path_fired = true;
@@ -1347,6 +1353,7 @@ async fn model_turn_inner(
         && !loop_closed
         && final_text.is_empty()
         && close_loop_nudges < 2
+        && !provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write)
         && !cancel.load(Ordering::SeqCst)
     {
         let nudge = if !hot_path_fired {
@@ -1469,6 +1476,13 @@ async fn model_turn_inner(
                     &mut inspect,
                     &mut last_build_args,
                     &mut last_run_binary_path,
+                );
+                note_verify(
+                    &mut turn_tools,
+                    saw_workspace_write,
+                    &mut run_binary_ok_after_write,
+                    &name,
+                    &result,
                 );
                 if name == "run_binary" {
                     record_run_outcome(&mut client, saw_workspace_write, &args_for_note, &result)
@@ -1671,9 +1685,29 @@ async fn review_round(
 /// A rejection supersedes the proposed revision: the fix loop only closes again after a
 /// fresh promote, verify, and project, and host-local policy must not re-propose stale source.
 fn reopen_fix_loop(tools: &mut Vec<String>, saw_ww: &mut bool, rb_ok: &mut Option<bool>) {
-    tools.retain(|t| t != "workspace_write" && t != "project");
+    tools.retain(|t| t != "workspace_write" && t != "project" && t != provider::VERIFY_PASSED);
     *saw_ww = false;
     *rb_ok = None;
+}
+
+/// Records the latest post-promote verdict of a `run_binary` / `exec_test` result and marks a
+/// pass in the turn's tool list, so the fix loop only closes on a `project` that follows it.
+fn note_verify(
+    tools: &mut Vec<String>,
+    saw_ww: bool,
+    rb_ok: &mut Option<bool>,
+    name: &str,
+    result: &Value,
+) {
+    if !saw_ww {
+        return;
+    }
+    if let Some(ok) = provider::post_write_verdict(name, result) {
+        *rb_ok = Some(ok);
+        if ok {
+            tools.push(provider::VERIFY_PASSED.to_string());
+        }
+    }
 }
 
 /// Golden is a run_binary after a promote this turn; anything earlier is a plain run.
@@ -1961,9 +1995,7 @@ async fn host_local_exec_one(
         if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
             *last_bin = Some(path.to_string());
         }
-        if *saw_ww {
-            *rb_ok = Some(result.get("ok").and_then(|x| x.as_bool()).unwrap_or(false));
-        }
+        note_verify(turn_tools, *saw_ww, rb_ok, &name, &result);
         if let Some(c) = client {
             record_run_outcome(c, *saw_ww, &args, &result).await;
         }
@@ -2845,27 +2877,83 @@ mod tests {
 
     #[test]
     fn reopen_fix_loop_drops_an_exec_test_verified_library_fix() {
-        let mut tools: Vec<String> = ["workspace_write", "exec_test", "project"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let (mut saw_ww, mut rb_ok) = (
-            true,
-            provider::exec_test_verdict(&json!({
-                "ok": true, "kind": "test", "exit_code": 0
-            })),
-        );
+        let pass = json!({ "ok": true, "kind": "test", "exit_code": 0 });
+        let mut tools: Vec<String> = vec!["workspace_write".into(), "exec_test".into()];
+        let (mut saw_ww, mut rb_ok) = (true, None);
+        note_verify(&mut tools, saw_ww, &mut rb_ok, "exec_test", &pass);
+        tools.push("project".into());
         assert!(provider::fix_loop_closed(&tools, rb_ok));
         reopen_fix_loop(&mut tools, &mut saw_ww, &mut rb_ok);
         assert!(!provider::fix_loop_closed(&tools, rb_ok));
+        assert!(!tools.iter().any(|t| t == provider::VERIFY_PASSED));
+    }
+
+    #[test]
+    fn note_verify_marks_only_post_promote_behavioral_passes() {
+        let run = |kind: &str, ok: bool| json!({ "ok": ok, "kind": kind, "exit_code": 0 });
+        let mut tools: Vec<String> = Vec::new();
+        let mut rb_ok = None;
+        note_verify(
+            &mut tools,
+            false,
+            &mut rb_ok,
+            "exec_test",
+            &run("test", true),
+        );
+        assert!(
+            tools.is_empty() && rb_ok.is_none(),
+            "baseline before a promote"
+        );
+        for kind in ["check", "clippy", "fmt"] {
+            note_verify(&mut tools, true, &mut rb_ok, "exec_test", &run(kind, true));
+        }
+        assert!(tools.is_empty() && rb_ok.is_none(), "{tools:?}");
+        note_verify(
+            &mut tools,
+            true,
+            &mut rb_ok,
+            "exec_test",
+            &run("clippy", false),
+        );
+        assert_eq!(rb_ok, Some(false));
+        note_verify(
+            &mut tools,
+            true,
+            &mut rb_ok,
+            "exec_test",
+            &run("test", true),
+        );
+        assert_eq!((tools.len(), rb_ok), (1, Some(true)));
+        note_verify(
+            &mut tools,
+            true,
+            &mut rb_ok,
+            "run_binary",
+            &json!({ "ok": true }),
+        );
+        assert_eq!(tools, vec![provider::VERIFY_PASSED; 2]);
+        note_verify(
+            &mut tools,
+            true,
+            &mut rb_ok,
+            "exec_build",
+            &json!({ "ok": true }),
+        );
+        assert_eq!(tools.len(), 2);
     }
 
     #[test]
     fn reopen_fix_loop_requires_fresh_promote_verify_and_project() {
-        let mut tools: Vec<String> = ["write_memory", "workspace_write", "run_binary", "project"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let mut tools: Vec<String> = [
+            "write_memory",
+            "workspace_write",
+            "run_binary",
+            provider::VERIFY_PASSED,
+            "project",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         let (mut saw_ww, mut rb_ok) = (true, Some(true));
         assert!(provider::fix_loop_closed(&tools, rb_ok));
         reopen_fix_loop(&mut tools, &mut saw_ww, &mut rb_ok);

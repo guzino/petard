@@ -359,6 +359,9 @@ pub struct RunControl {
     modes: HashMap<String, Mode>,
     /// Mode for projects that never had one set explicitly.
     pub default_mode: Mode,
+    /// End the turn as soon as the fix loop closes (verified promote, then project). Off,
+    /// the model finishes on its own and closure only silences host nudges.
+    pub hard_break_on_fix_loop_close: bool,
     pause_requested: bool,
     step: Option<StepArm>,
     fast_forward: bool,
@@ -411,6 +414,7 @@ impl RunControl {
             substate: None,
             modes: HashMap::new(),
             default_mode: Mode::default(),
+            hard_break_on_fix_loop_close: false,
             pause_requested: false,
             step: None,
             fast_forward: false,

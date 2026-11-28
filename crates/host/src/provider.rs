@@ -1258,29 +1258,58 @@ pub fn mechanical_phase(tools: &[String]) -> bool {
 /// Max LLM rounds allowed after the first live write_memory (promote only).
 pub const POST_PROOF_MODEL_ROUND_CAP: u32 = 2;
 
-/// Fix loop is closed when promote verified and board evidence exists. Evidence is live
-/// debugger use, or an `exec_test` run for library repos with no target to launch.
-/// `run_binary_ok_after_write` is the latest post-promote verify (run_binary or exec_test).
+/// Pseudo entry the turn appends to its tool list right after a passing post-promote verify,
+/// so closure can check what came after it. Never a real tool name.
+pub const VERIFY_PASSED: &str = "#verify_passed";
+
+/// Fix loop is closed when the latest promote was verified and then projected: the last
+/// `workspace_write` precedes a passing verify ([`VERIFY_PASSED`]), which precedes the last
+/// `project`. Board evidence is also required: live debugger use, or an `exec_test` run for
+/// library repos with no target to launch. `run_binary_ok_after_write` is the latest
+/// post-promote verdict (run_binary or exec_test).
 pub fn fix_loop_closed(tools: &[String], run_binary_ok_after_write: Option<bool>) -> bool {
-    let has_ww = tools.iter().any(|t| t == "workspace_write");
-    let has_project = tools.iter().any(|t| t == "project");
+    let last = |name: &str| tools.iter().rposition(|t| t == name);
+    let (Some(ww), Some(verified), Some(project)) = (
+        last("workspace_write"),
+        last(VERIFY_PASSED),
+        last("project"),
+    ) else {
+        return false;
+    };
     let live =
         tools.iter().any(|t| t == "write_memory") || tools.iter().any(|t| is_debugger_tool(t));
     let tested = tools.iter().any(|t| t == "exec_test");
-    has_ww && has_project && (live || tested) && run_binary_ok_after_write == Some(true)
+    run_binary_ok_after_write == Some(true)
+        && ww < verified
+        && verified < project
+        && (live || tested)
 }
 
-/// What an `exec_test` result means for post-promote verification: a passing test, clippy
-/// or check run verifies the promote; any failure (fmt included) un-verifies it; a clean
-/// fmt alone proves nothing about behavior. Argument errors that never ran say nothing.
+/// What a `run_binary` or `exec_test` result says about the latest promote; `None` for
+/// anything else.
+pub fn post_write_verdict(tool: &str, result: &Value) -> Option<bool> {
+    match tool {
+        "run_binary" => Some(result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)),
+        "exec_test" => exec_test_verdict(result),
+        _ => None,
+    }
+}
+
+/// What an `exec_test` result means for post-promote verification: only a passing
+/// `kind=test` run verifies the promote; any failure un-verifies it; a clean fmt, check or
+/// clippy only shows the code compiles and is tidy, so it says nothing about behavior.
+/// Argument errors that never ran say nothing either.
 pub fn exec_test_verdict(result: &Value) -> Option<bool> {
     result.get("exit_code")?;
     let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-    let fmt = result.get("kind").and_then(|v| v.as_str()) == Some("fmt");
-    match (ok, fmt) {
+    let behavioral = matches!(
+        result.get("kind").and_then(|v| v.as_str()),
+        None | Some("test")
+    );
+    match (ok, behavioral) {
         (false, _) => Some(false),
-        (true, true) => None,
-        (true, false) => Some(true),
+        (true, false) => None,
+        (true, true) => Some(true),
     }
 }
 
@@ -1370,9 +1399,9 @@ mod tests {
         build_context_pack, close_loop_gap, constraint_change_nudge, constraints_section,
         exec_test_verdict, fix_loop_closed, host_local_mechanical_action, host_local_tool_schemas,
         hot_path_after_live_proof, is_host_local_tool, is_parallel_safe_tool, mechanical_phase,
-        pack_workspace_outline, review_feedback_message, system_prompt, BoardOpBrief, Constraint,
-        ConstraintSet, ContextPackInput, DebuggerBrief, HostLocalAction, ReviewFeedback,
-        CONTEXT_PACK_MAX_CHARS,
+        pack_workspace_outline, post_write_verdict, review_feedback_message, system_prompt,
+        BoardOpBrief, Constraint, ConstraintSet, ContextPackInput, DebuggerBrief, HostLocalAction,
+        ReviewFeedback, CONTEXT_PACK_MAX_CHARS, VERIFY_PASSED,
     };
     use serde_json::json;
 
@@ -1546,17 +1575,23 @@ mod tests {
 
     #[test]
     fn passing_exec_test_after_promote_closes_the_library_fix_loop() {
-        let lib = names(&["workspace_read", "workspace_write", "exec_test", "project"]);
+        let lib = names(&[
+            "workspace_read",
+            "workspace_write",
+            "exec_test",
+            VERIFY_PASSED,
+            "project",
+        ]);
         assert!(fix_loop_closed(&lib, Some(true)));
         assert!(!fix_loop_closed(&lib, Some(false)));
         assert!(!fix_loop_closed(&lib, None));
         assert!(!fix_loop_closed(
-            &names(&["workspace_write", "exec_test"]),
+            &names(&["workspace_write", "exec_test", VERIFY_PASSED]),
             Some(true)
         ));
         // No exec_test and no live use: still not closed by the host.
         assert!(!fix_loop_closed(
-            &names(&["workspace_write", "run_binary", "project"]),
+            &names(&["workspace_write", "run_binary", VERIFY_PASSED, "project"]),
             Some(true)
         ));
 
@@ -1570,11 +1605,107 @@ mod tests {
     }
 
     #[test]
+    fn fix_loop_closes_only_when_project_follows_a_fresh_passing_verify() {
+        let closed = |seq: &[&str]| fix_loop_closed(&names(seq), Some(true));
+        // Project before the verify: a mid-turn snapshot, not a verified revision.
+        assert!(!closed(&[
+            "workspace_write",
+            "project",
+            "exec_test",
+            VERIFY_PASSED
+        ]));
+        // Project only covers an older promote: the latest workspace_write is unverified.
+        assert!(!closed(&[
+            "workspace_write",
+            "exec_test",
+            VERIFY_PASSED,
+            "project",
+            "workspace_write",
+        ]));
+        // The verify predates the latest promote.
+        assert!(!closed(&[
+            "workspace_write",
+            "exec_test",
+            VERIFY_PASSED,
+            "workspace_write",
+            "project",
+        ]));
+        // A baseline run before any promote is not a post-promote verify.
+        assert!(!closed(&[
+            "exec_test",
+            VERIFY_PASSED,
+            "workspace_write",
+            "project"
+        ]));
+        // Promote, verify, project again after an earlier round: closed.
+        assert!(closed(&[
+            "workspace_write",
+            "project",
+            "workspace_write",
+            "exec_test",
+            VERIFY_PASSED,
+            "project",
+        ]));
+        // Trailing checks after the project do not reopen it.
+        assert!(closed(&[
+            "workspace_write",
+            "exec_test",
+            VERIFY_PASSED,
+            "project",
+            "exec_test",
+        ]));
+    }
+
+    #[test]
+    fn check_and_clippy_passes_never_verify_a_promote() {
+        let r = |ok: bool, kind: &str| json!({ "ok": ok, "kind": kind, "exit_code": 0 });
+        for kind in ["check", "clippy", "fmt"] {
+            assert_eq!(
+                post_write_verdict("exec_test", &r(true, kind)),
+                None,
+                "{kind}"
+            );
+            assert_eq!(
+                post_write_verdict("exec_test", &r(false, kind)),
+                Some(false),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            post_write_verdict("exec_test", &r(true, "test")),
+            Some(true)
+        );
+        assert_eq!(
+            post_write_verdict("exec_test", &json!({ "ok": true, "exit_code": 0 })),
+            Some(true),
+            "kind defaults to test"
+        );
+        assert_eq!(
+            post_write_verdict("run_binary", &json!({ "ok": true })),
+            Some(true)
+        );
+        assert_eq!(
+            post_write_verdict("run_binary", &json!({ "ok": false })),
+            Some(false)
+        );
+        assert_eq!(
+            post_write_verdict("exec_build", &json!({ "ok": true })),
+            None
+        );
+        // Without a VERIFY_PASSED mark, a passing check or clippy leaves the loop open.
+        assert!(!fix_loop_closed(
+            &names(&["workspace_write", "exec_test", "exec_test", "project"]),
+            None
+        ));
+    }
+
+    #[test]
     fn exec_test_verdicts() {
         let r = |ok: bool, kind: &str| json!({ "ok": ok, "kind": kind, "exit_code": 0 });
         assert_eq!(exec_test_verdict(&r(true, "test")), Some(true));
-        assert_eq!(exec_test_verdict(&r(true, "clippy")), Some(true));
-        assert_eq!(exec_test_verdict(&r(true, "check")), Some(true));
+        assert_eq!(exec_test_verdict(&r(true, "clippy")), None);
+        assert_eq!(exec_test_verdict(&r(true, "check")), None);
+        assert_eq!(exec_test_verdict(&r(false, "clippy")), Some(false));
         assert_eq!(exec_test_verdict(&r(true, "fmt")), None);
         assert_eq!(exec_test_verdict(&r(false, "fmt")), Some(false));
         assert_eq!(exec_test_verdict(&r(false, "test")), Some(false));
@@ -1664,6 +1795,8 @@ mod tests {
             &[
                 "write_memory".into(),
                 "workspace_write".into(),
+                "run_binary".into(),
+                VERIFY_PASSED.into(),
                 "project".into()
             ],
             Some(true)
