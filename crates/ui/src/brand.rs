@@ -176,13 +176,15 @@ impl BrandLogo {
     }
 }
 
-/// Brand mark at any logical height (Entry brand band), rasterized at exact physical pixels and
-/// re-rendered only when the height or monitor scale changes.
+/// Brand mark at any logical height, rasterized at exact physical pixels and re-rendered only when
+/// the height or monitor scale changes.
+#[allow(dead_code)]
 #[derive(Default)]
 pub struct SizedLogo {
     cached: Option<(u32, TextureHandle)>,
 }
 
+#[allow(dead_code)]
 impl SizedLogo {
     pub fn texture(&mut self, ctx: &egui::Context, height_pt: f32) -> &TextureHandle {
         let target_h = (height_pt * ctx.pixels_per_point())

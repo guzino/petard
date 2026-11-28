@@ -3,9 +3,8 @@
 
 //! Entry page, shown while no project is open.
 //!
-//! Flat dark-neon layout: a brand band with the readiness pill, an actions column and the Recent
-//! Projects list. No card chrome: regions are separated by space and section labels only; rows
-//! get a fill on hover.
+//! Borderless recessed matte island over the unified obsidian-silk shell: an actions column and
+//! the Recent Projects list, with balanced top silk margin below the titlebar.
 
 pub mod flows;
 pub mod layout;
@@ -13,7 +12,6 @@ pub mod recents;
 pub mod sheet;
 
 use crate::app_state::Banner;
-use crate::brand::SizedLogo;
 use crate::readiness::{Readiness, ReadinessState};
 use crate::theme::Tokens;
 use eframe::egui::{
@@ -24,10 +22,9 @@ use egui_material_icons::icons::{
     ICON_ADD, ICON_FOLDER_OFF, ICON_FOLDER_OPEN, ICON_FORK_RIGHT, ICON_HUB, ICON_MORE_HORIZ,
     ICON_PUSH_PIN, ICON_TERMINAL,
 };
-use layout::{EntryLayout, EntryTier};
+use layout::EntryTier;
 use recents::{MissingAction, RecentProject, Recents};
 
-pub const TAGLINE: &str = "Agent-native debugging, memory inspection, and verified patching.";
 pub const HOVER_FILL: Color32 = Color32::from_rgb(0x14, 0x18, 0x22);
 pub const SELECTED_FILL: Color32 = Color32::from_rgb(0x23, 0x1E, 0x4A);
 pub const EMPTY_TITLE: &str = "No recent projects yet.";
@@ -122,7 +119,6 @@ pub enum EntryAction {
     CloneRepo,
     ConnectSsh,
     ConnectGithub,
-    OpenConnectionSettings,
     OpenRecent(String),
     SetPinned(String, bool),
     Remove(String),
@@ -204,21 +200,15 @@ pub fn show(
     t: &Tokens,
     m: &EntryModel<'_>,
     st: &mut EntryUiState,
-    logo: Option<&mut SizedLogo>,
 ) -> Vec<EntryAction> {
     let mut out = Vec::new();
     let l = layout::compute(ui.max_rect());
-    brand_band(ui, t, m, &l, logo, &mut out);
 
-    // Subtle recessed matte island behind the Actions + Recent Projects stage so Entry shares
-    // the Workspace shell language without shifting any layout rects.
-    let island_rect = l
-        .content
-        .expand2(Vec2::new(14.0, 10.0))
-        .intersect(ui.max_rect());
-    if island_rect.width() > 24.0 && island_rect.height() > 24.0 {
+    // Borderless recessed matte island behind the Actions + Recent Projects stage so Entry
+    // floats cleanly over the unified obsidian-silk gradient shell with balanced top margin.
+    if l.island.width() > 24.0 && l.island.height() > 24.0 {
         ui.painter().rect_filled(
-            island_rect,
+            l.island,
             CornerRadius::same(crate::shell::ISLAND_RADIUS),
             t.bg_island,
         );
@@ -253,113 +243,6 @@ pub fn show(
         recents_column(&mut right, t, m, st, l.tier, true, &mut out);
     }
     out
-}
-
-fn brand_band(
-    ui: &mut Ui,
-    t: &Tokens,
-    m: &EntryModel<'_>,
-    l: &EntryLayout,
-    logo: Option<&mut SizedLogo>,
-    out: &mut Vec<EntryAction>,
-) {
-    let painter = ui.painter().clone();
-    let inner = l.band_inner;
-    let mid_y = inner.center().y;
-
-    let mut x = inner.min.x;
-    if let Some(logo) = logo {
-        let tex = logo.texture(ui.ctx(), l.logo_h);
-        let size = Vec2::new(l.logo_h * tex.aspect_ratio(), l.logo_h);
-        let rect = Rect::from_min_size(Pos2::new(x, mid_y - size.y * 0.5), size);
-        painter.image(
-            tex.id(),
-            rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        x = rect.max.x + 14.0;
-    }
-
-    let pill_left = readiness_pill(ui, t, m.readiness, l, out);
-
-    let word_font = FontId::proportional(26.0);
-    let tag_font = FontId::proportional(13.0);
-    let text_w = (pill_left - 16.0 - x).max(0.0);
-    let word_y = if l.show_tagline { mid_y - 10.0 } else { mid_y };
-    let word = fit_text(ui.ctx(), "Petard", &word_font, text_w, Elide::End);
-    painter.text(
-        Pos2::new(x, word_y),
-        Align2::LEFT_CENTER,
-        word,
-        word_font,
-        t.ink,
-    );
-    if l.show_tagline {
-        let tag = fit_text(ui.ctx(), TAGLINE, &tag_font, text_w, Elide::End);
-        painter.text(
-            Pos2::new(x, mid_y + 16.0),
-            Align2::LEFT_CENTER,
-            tag,
-            tag_font,
-            t.muted,
-        );
-    }
-}
-
-/// Paints the pill right-aligned in the band; returns its left edge.
-fn readiness_pill(
-    ui: &mut Ui,
-    t: &Tokens,
-    r: &Readiness,
-    l: &EntryLayout,
-    out: &mut Vec<EntryAction>,
-) -> f32 {
-    let font = FontId::proportional(12.0);
-    let width_of = |s: &str| {
-        ui.ctx().fonts(|f| {
-            f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
-                .size()
-                .x
-        })
-    };
-    let room = l.band_inner.width() * 0.5;
-    let text = if l.tier == EntryTier::Compact || width_of(&r.full) + 34.0 > room {
-        r.compact.to_string()
-    } else {
-        r.full.clone()
-    };
-    let w = width_of(&text) + 34.0;
-    let rect = Rect::from_center_size(
-        Pos2::new(l.band_inner.max.x - w * 0.5, l.band_inner.center().y),
-        Vec2::new(w, 28.0),
-    );
-    let resp = ui
-        .interact(rect, ui.id().with("entry_readiness_pill"), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(r.tooltip.as_str());
-    let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(14), HOVER_FILL);
-    }
-    let dot = match r.state {
-        ReadinessState::Offline => t.danger,
-        ReadinessState::Connecting => t.muted,
-        ReadinessState::Degraded => t.amber,
-        ReadinessState::Ready => t.ok,
-    };
-    p.circle_filled(Pos2::new(rect.min.x + 14.0, rect.center().y), 4.0, dot);
-    p.text(
-        Pos2::new(rect.min.x + 26.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        font,
-        t.ink,
-    );
-    if resp.clicked() {
-        out.push(EntryAction::OpenConnectionSettings);
-    }
-    rect.min.x
 }
 
 fn actions_column(
@@ -1092,7 +975,7 @@ mod tests {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE)
                         .show(ctx, |ui| {
-                            show(ui, &t, m, st, None);
+                            show(ui, &t, m, st);
                         });
                 },
             ));
@@ -1169,11 +1052,10 @@ mod tests {
         let m = model(&r, &recents);
         let f = render_with(760.0, 700.0, 1.5, &m, &mut EntryUiState::default());
         let logical_w = 760.0 / 1.5;
-        assert!(f.texts.iter().any(|(s, _)| s == "Petard"));
-        assert!(
-            f.texts.iter().any(|(s, _)| s == "Ready"),
-            "compact pill text"
-        );
+        assert!(f.texts.iter().any(|(s, _)| s == "RECENT PROJECTS"));
+        assert!(f.texts.iter().any(|(s, _)| s == "Open Project..."));
+        assert!(!f.texts.iter().any(|(s, _)| s == "Petard"));
+        assert!(!f.texts.iter().any(|(s, _)| s == "Ready"));
         for r in &f.shapes {
             assert!(
                 r.min.x >= -0.5 && r.max.x <= logical_w + 0.5,
@@ -1309,28 +1191,43 @@ mod tests {
     }
 
     #[test]
-    fn e14_all_strings_ascii_and_named_petard() {
+    fn e14_all_strings_ascii_and_hero_header_removed() {
         let r = ready();
         let recents = sample_recents(9);
         let mut m = model(&r, &recents);
         let f = render(1280.0, 800.0, &m);
-        assert!(f.texts.iter().any(|(s, _)| s == "Petard"));
         assert!(
             f.texts.iter().any(|(s, _)| s == "Search"),
             "search shows past 6 entries"
         );
+        assert!(
+            !f.texts.iter().any(|(s, _)| s == "Petard"),
+            "hero title should be removed from Entry"
+        );
+        assert!(
+            !f.texts
+                .iter()
+                .any(|(s, _)| s.contains("Agent-native debugging")),
+            "hero tagline should be removed from Entry"
+        );
+        assert!(
+            !f.texts.iter().any(|(s, _)| s.contains("Sandbox ready")),
+            "readiness pill should be removed from Entry"
+        );
         let offline = Readiness {
-            state: ReadinessState::Offline,
+            state: crate::readiness::ReadinessState::Offline,
             full: "Sandbox offline - start the stack".into(),
             compact: "Offline",
             tooltip: String::new(),
         };
         m.readiness = &offline;
         let f2 = render(1280.0, 800.0, &m);
-        assert!(f2
-            .texts
-            .iter()
-            .any(|(s, _)| s == "Sandbox offline - start the stack"));
+        assert!(
+            !f2.texts
+                .iter()
+                .any(|(s, _)| s == "Sandbox offline - start the stack"),
+            "offline readiness pill should not render in Entry"
+        );
         for (s, _) in f.texts.iter().chain(&f2.texts) {
             if is_icon(s) {
                 continue;
@@ -1338,11 +1235,46 @@ mod tests {
             assert!(s.is_ascii(), "{s:?}");
             assert!(!s.contains("Petard I"), "{s}");
         }
-        for s in [TAGLINE, EMPTY_TITLE, EMPTY_BODY]
+        for s in [EMPTY_TITLE, EMPTY_BODY]
             .into_iter()
             .chain(ACTIONS.iter().flat_map(|a| [a.title, a.description]))
         {
             assert!(s.is_ascii(), "{s}");
+        }
+    }
+
+    #[test]
+    fn e15_opening_island_renders_with_balanced_top_margin_and_no_border() {
+        let r = ready();
+        let recents = sample_recents(3);
+        let m = model(&r, &recents);
+        for (w, h, tier) in [
+            (1280.0, 800.0, layout::EntryTier::Wide),
+            (960.0, 720.0, layout::EntryTier::Medium),
+            (760.0, 680.0, layout::EntryTier::Compact),
+        ] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let expected = layout::compute(screen);
+            assert_eq!(expected.tier, tier);
+            assert_eq!(expected.island.min.y, tier.top_margin());
+            let f = render(w, h, &m);
+            assert!(
+                f.shapes.iter().any(|rect| {
+                    (rect.min.x - expected.island.min.x).abs() < 0.5
+                        && (rect.min.y - expected.island.min.y).abs() < 0.5
+                        && (rect.max.x - expected.island.max.x).abs() < 0.5
+                        && (rect.max.y - expected.island.max.y).abs() < 0.5
+                }),
+                "recessed Opening island missing at {w}x{h}: expected {:?}",
+                expected.island
+            );
+            // No Entry text should paint inside the top silk breathing margin above the island.
+            for (s, rect) in &f.texts {
+                assert!(
+                    rect.min.y >= expected.island.min.y - 0.5,
+                    "text {s:?} painted inside top margin at {w}x{h}: {rect:?}"
+                );
+            }
         }
     }
 
