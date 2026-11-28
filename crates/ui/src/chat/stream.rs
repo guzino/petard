@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Message stream: asymmetric flat layout (fill-only `#141923` user blocks, flush-canvas
-//! assistant prose with markdown-lite, thinking disclosure, tool-call timeline, copy/reuse
-//! actions, and sticky bottom with a `Jump to latest` pill).
+//! assistant prose with syntax-tinted Markdown, thinking disclosure, tool-call timeline,
+//! gate-resolution audit pills, copy/reuse actions, viewport culling above 100 messages,
+//! and sticky bottom with a `Jump to latest` pill).
 //!
 //! The `ScrollArea` spans the full page width (scrollbar flush right) and the messages sit
 //! in the centered column inside it.
@@ -11,7 +12,7 @@
 #[path = "markdown.rs"]
 pub mod markdown;
 
-use super::client::ChatMessage;
+use super::client::{ChatMessage, GateResolution};
 use super::layout;
 use super::timeline::{self, TimelineLink};
 use crate::icons;
@@ -21,23 +22,35 @@ use eframe::egui::{
     StrokeKind, Ui, Vec2,
 };
 use markdown::DeepLinkToken;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// Fill of user messages (no stroke).
 pub const USER_MSG_BG: Color32 = Color32::from_rgb(0x14, 0x19, 0x23);
+/// Transcript length above which viewport culling activates to keep long sessions at 60 fps.
+pub const CULL_THRESHOLD: usize = 100;
+const DEFAULT_EST_MSG_H: f32 = 72.0;
+const CULL_OVERSCAN_PX: f32 = 420.0;
 const TURN_GAP: f32 = 20.0;
 const BOTTOM_PAD: f32 = 16.0;
 const USER_MAX_FRAC: f32 = 0.82;
 const PILL_H: f32 = 28.0;
 const COPY_FLASH: Duration = Duration::from_millis(1400);
 
-/// Deep link clicked inside markdown prose or a tool-call timeline row.
+/// Deep link clicked inside markdown prose, a tool-call timeline row, or a gate audit pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamDeepLink {
     MemoryAddr { raw: String, addr: u64 },
     ConsoleOp { op_id: String, tool: String },
     ReviewRev(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateDecisionTone {
+    Approved,
+    Rejected,
+    Other,
 }
 
 #[derive(Debug, Clone)]
@@ -53,12 +66,18 @@ pub struct StreamState {
     /// Viewport and content heights seen last frame.
     pub last_viewport_h: f32,
     pub last_content_h: f32,
+    /// Index range of messages actually rendered on the most recent frame (useful for culling).
+    pub last_rendered_range: Range<usize>,
+    /// Cached per-message rendered heights (including leading gap) for viewport culling.
+    measured_heights: HashMap<String, f32>,
     /// Expanded thinking disclosure keys (`think:<msg_key>`).
     pub expanded_thinking: HashSet<String>,
     /// Expanded tool-group disclosure keys (`tools:<msg_key>`).
     pub expanded_groups: HashSet<String>,
     /// Expanded individual tool-step keys (`step:<msg_key>:<call_id>`).
     pub expanded_steps: HashSet<String>,
+    /// Expanded long code-block keys (`code:<msg_key>:<block_idx>`).
+    pub expanded_code: HashSet<String>,
     /// Most recent copy-button flash (`(key, when)`).
     pub copied_feedback: Option<(String, Instant)>,
     /// Start instant while `RunSubstate::WaitingModel` is active, for live `"Thinking Ns"`.
@@ -78,9 +97,12 @@ impl Default for StreamState {
             last_offset: 0.0,
             last_viewport_h: 0.0,
             last_content_h: 0.0,
+            last_rendered_range: 0..0,
+            measured_heights: HashMap::new(),
             expanded_thinking: HashSet::new(),
             expanded_groups: HashSet::new(),
             expanded_steps: HashSet::new(),
+            expanded_code: HashSet::new(),
             copied_feedback: None,
             waiting_model_since: None,
             pending_reuse: None,
@@ -140,6 +162,53 @@ pub struct StreamGeom {
     pub side_pad: f32,
 }
 
+/// Computes the contiguous message index range overlapping the visible scroll window plus
+/// `overscan_px` above and below, returning `(range, top_spacer_px, bottom_spacer_px)`.
+pub fn compute_cull_window(
+    heights: &[f32],
+    scroll_y: f32,
+    viewport_h: f32,
+    overscan_px: f32,
+) -> (Range<usize>, f32, f32) {
+    if heights.is_empty() {
+        return (0..0, 0.0, 0.0);
+    }
+    let vp_h = viewport_h.max(200.0);
+    let min_y = (scroll_y - overscan_px).max(0.0);
+    let max_y = scroll_y + vp_h + overscan_px;
+
+    let mut y = 0.0_f32;
+    let mut start = heights.len();
+    let mut end = 0usize;
+    let mut top_spacer = 0.0_f32;
+    let mut bottom_spacer = 0.0_f32;
+
+    for (idx, &h) in heights.iter().enumerate() {
+        let item_top = y;
+        let item_bot = y + h.max(1.0);
+        if item_bot < min_y {
+            top_spacer += h.max(1.0);
+        } else if item_top <= max_y {
+            if start == heights.len() {
+                start = idx;
+            }
+            end = idx + 1;
+        } else {
+            bottom_spacer += h.max(1.0);
+        }
+        y = item_bot;
+    }
+
+    if start >= end {
+        // Fallback: anchor to the last message so the viewport is never blank.
+        let last = heights.len() - 1;
+        let top: f32 = heights[..last].iter().map(|h| h.max(1.0)).sum();
+        return (last..heights.len(), top, 0.0);
+    }
+
+    (start..end, top_spacer, bottom_spacer)
+}
+
 pub fn show(
     ui: &mut Ui,
     t: &Tokens,
@@ -161,6 +230,37 @@ pub fn show(
     let last_assistant_idx = messages
         .iter()
         .rposition(|m| m.role != "user" && m.role != "system");
+
+    let (render_range, top_spacer, bottom_spacer) = if messages.len() > CULL_THRESHOLD {
+        let est_heights: Vec<f32> = messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let key = msg_key(i, m);
+                state
+                    .measured_heights
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(DEFAULT_EST_MSG_H + TURN_GAP)
+            })
+            .collect();
+        let total_est: f32 = est_heights.iter().sum();
+        let vp_h = if state.last_viewport_h > 1.0 {
+            state.last_viewport_h
+        } else {
+            ui.available_height().max(240.0)
+        };
+        let scroll_y = if state.pin_to_bottom || jump {
+            (total_est - vp_h).max(0.0)
+        } else {
+            state.last_offset
+        };
+        compute_cull_window(&est_heights, scroll_y, vp_h, CULL_OVERSCAN_PX)
+    } else {
+        (0..messages.len(), 0.0, 0.0)
+    };
+    state.last_rendered_range = render_range.clone();
+
     let out = area.show(ui, |ui| {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -168,11 +268,21 @@ pub fn show(
             ui.vertical(|ui| {
                 ui.set_width(geom.col_w);
                 ui.spacing_mut().item_spacing.y = 6.0;
-                for (i, msg) in messages.iter().enumerate() {
+                if top_spacer > 0.0 {
+                    ui.add_space(top_spacer);
+                }
+                for i in render_range.clone() {
+                    let msg = &messages[i];
+                    let before_y = ui.cursor().top();
                     ui.add_space(if i == 0 { 12.0 } else { TURN_GAP });
                     let is_active_assistant = Some(i) == last_assistant_idx
                         && (msg.is_placeholder() || state.waiting_model_since.is_some());
                     message(ui, t, i, msg, geom.col_w, is_active_assistant, state);
+                    let measured = (ui.cursor().top() - before_y).max(16.0);
+                    state.measured_heights.insert(msg_key(i, msg), measured);
+                }
+                if bottom_spacer > 0.0 {
+                    ui.add_space(bottom_spacer);
                 }
                 ui.add_space(BOTTOM_PAD);
             });
@@ -294,6 +404,124 @@ fn user_status_badge(msg: &ChatMessage, t: &Tokens) -> Option<(&'static str, Col
     }
 }
 
+/// Formats one host `GateResolution` into a compact 1-line audit pill label + tone.
+pub fn format_gate_resolution(gr: &GateResolution) -> (String, GateDecisionTone) {
+    let raw_decision = gr.decision.as_deref().unwrap_or("resolved");
+    let lower = raw_decision.to_ascii_lowercase();
+    let (verb, tone) = match lower.as_str() {
+        "approve" | "approved" => ("Approved", GateDecisionTone::Approved),
+        "reject" | "rejected" | "deny" | "denied" => ("Rejected", GateDecisionTone::Rejected),
+        "step" | "stepped" => ("Stepped", GateDecisionTone::Other),
+        "resume" | "resumed" => ("Resumed", GateDecisionTone::Approved),
+        _ => (raw_decision, GateDecisionTone::Other),
+    };
+
+    let mut parts = vec![verb.to_string()];
+    if let Some(tool) = gr.tool.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(tool.to_string());
+    }
+    if let Some((addr_str, _)) = parse_gate_addr(gr) {
+        if let Some(len) = gr.len.filter(|&n| n > 0) {
+            parts.push(format!("{addr_str} ({len}B)"));
+        } else {
+            parts.push(addr_str);
+        }
+    } else if let Some(summary) = gr.summary.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(summary.to_string());
+    }
+
+    (parts.join(" "), tone)
+}
+
+fn parse_gate_addr(gr: &GateResolution) -> Option<(String, u64)> {
+    let val = gr.addr.as_ref()?;
+    if let Some(n) = val.as_u64() {
+        return Some((format!("0x{n:x}"), n));
+    }
+    let s = val.as_str()?.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if let Ok(n) = u64::from_str_radix(hex, 16) {
+            return Some((s.to_string(), n));
+        }
+    }
+    None
+}
+
+fn render_gate_resolutions(
+    ui: &mut Ui,
+    t: &Tokens,
+    resolutions: &[GateResolution],
+    pending_links: &mut Vec<StreamDeepLink>,
+) {
+    if resolutions.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for gr in resolutions {
+            let (label, tone) = format_gate_resolution(gr);
+            let accent = match tone {
+                GateDecisionTone::Approved => t.ok,
+                GateDecisionTone::Rejected => t.danger,
+                GateDecisionTone::Other => t.amber,
+            };
+            let addr_link = parse_gate_addr(gr);
+            let op_link = gr.op_id.as_deref().filter(|s| !s.is_empty());
+            let clickable = addr_link.is_some() || op_link.is_some();
+
+            let resp = Frame::NONE
+                .fill(accent.gamma_multiply(0.11))
+                .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.38)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 3.0, accent);
+                        ui.add(
+                            Label::new(
+                                RichText::new(&label)
+                                    .font(FontId::monospace(10.5))
+                                    .color(accent),
+                            )
+                            .sense(if clickable {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            }),
+                        )
+                    })
+                    .inner
+                })
+                .inner;
+
+            if clickable {
+                let tip = if addr_link.is_some() {
+                    "Inspect gated address in Memory"
+                } else {
+                    "Reveal gated op in Console"
+                };
+                let resp = resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+                if resp.clicked() {
+                    if let Some((raw, addr)) = addr_link {
+                        pending_links.push(StreamDeepLink::MemoryAddr { raw, addr });
+                    } else if let Some(op_id) = op_link {
+                        pending_links.push(StreamDeepLink::ConsoleOp {
+                            op_id: op_id.to_string(),
+                            tool: gr.tool.clone().unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn assistant_message(
     ui: &mut Ui,
     t: &Tokens,
@@ -341,10 +569,19 @@ fn assistant_message(
         }
     }
 
+    render_gate_resolutions(ui, t, &msg.gate_resolutions, &mut state.pending_links);
+
     if msg.is_placeholder() {
         ui.add(Label::new(RichText::new(&msg.text).size(13.5).color(t.muted).italics()).wrap());
     } else {
-        let md_out = markdown::render(ui, t, key, &msg.text, state.copied_feedback.as_ref());
+        let md_out = markdown::render(
+            ui,
+            t,
+            key,
+            &msg.text,
+            state.copied_feedback.as_ref(),
+            &mut state.expanded_code,
+        );
         if let Some(copied) = md_out.copied_key {
             state.copied_feedback = Some((copied, Instant::now()));
         }
@@ -673,5 +910,103 @@ mod tests {
         run_stream(&ctx, &msgs, &mut state);
         assert!(state.take_pending_links().is_empty());
         assert!(state.take_pending_reuse().is_none());
+    }
+
+    #[test]
+    fn culls_long_transcript_above_100_messages_to_viewport_window() {
+        // Pure math check on 150 items of 100 px each.
+        let heights = vec![100.0_f32; 150];
+        let (range, top, bot) = compute_cull_window(&heights, 5000.0, 400.0, 200.0);
+        assert!(
+            range.len() < 20,
+            "rendered window should be small: {range:?}"
+        );
+        assert!(top > 0.0 && bot > 0.0);
+        let rendered_h: f32 = heights[range.clone()].iter().sum();
+        assert!((top + rendered_h + bot - 15_000.0).abs() < 0.1);
+
+        // Headless stream render with 150 messages culls to a tail window while pinned.
+        let ctx = egui::Context::default();
+        let mut state = StreamState::default();
+        let msgs: Vec<ChatMessage> = (0..150)
+            .map(|i| {
+                let mut m = ChatMessage::local("assistant", &format!("turn {i}"));
+                m.id = (i + 1) as u64;
+                m
+            })
+            .collect();
+        run_stream(&ctx, &msgs, &mut state);
+        run_stream(&ctx, &msgs, &mut state);
+        assert!(
+            state.last_rendered_range.len() < 40,
+            "expected culled window, rendered {:?}",
+            state.last_rendered_range
+        );
+        assert_eq!(state.last_rendered_range.end, 150);
+    }
+
+    #[test]
+    fn renders_gate_resolution_audit_pills_for_approved_and_rejected_writes() {
+        let approved = GateResolution {
+            pause_id: Some(7),
+            tool: Some("write_memory".into()),
+            decision: Some("approve".into()),
+            summary: None,
+            addr: Some(serde_json::json!("0x401000")),
+            len: Some(4),
+            op_id: Some("op-0007".into()),
+        };
+        let rejected = GateResolution {
+            pause_id: Some(8),
+            tool: Some("write_memory".into()),
+            decision: Some("reject".into()),
+            summary: Some("0x402000 out of bounds".into()),
+            addr: None,
+            len: None,
+            op_id: None,
+        };
+        let (ok_label, ok_tone) = format_gate_resolution(&approved);
+        assert_eq!(ok_label, "Approved write_memory 0x401000 (4B)");
+        assert_eq!(ok_tone, GateDecisionTone::Approved);
+
+        let (rej_label, rej_tone) = format_gate_resolution(&rejected);
+        assert_eq!(rej_label, "Rejected write_memory 0x402000 out of bounds");
+        assert_eq!(rej_tone, GateDecisionTone::Rejected);
+
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut state = StreamState::default();
+        let mut msg = ChatMessage::local("assistant", "Applied approved patch.");
+        msg.id = 10;
+        msg.gate_resolutions = vec![approved, rejected];
+        let msgs = [msg];
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(900.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show(
+                        ui,
+                        &t,
+                        "s",
+                        &msgs,
+                        StreamGeom {
+                            col_w: 760.0,
+                            side_pad: 50.0,
+                        },
+                        &mut state,
+                    );
+                });
+            },
+        );
+        let shapes = format!("{:?}", out.shapes);
+        assert!(shapes.contains("Approved write_memory 0x401000 (4B)"));
+        assert!(shapes.contains("Rejected write_memory 0x402000 out of bounds"));
     }
 }
