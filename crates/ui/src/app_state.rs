@@ -101,6 +101,35 @@ pub enum Banner {
     ProjectSwitched(ProjectRef),
 }
 
+/// What a create request builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectSpec {
+    /// Empty sandbox project (`kind: "chat"`).
+    Chat { name: String, toolchain: String },
+    /// Folder under `./workspace/`, opened in place (`kind: "local"`, workspace-relative).
+    Local {
+        name: String,
+        source: String,
+        toolchain: String,
+    },
+    /// Folder outside `./workspace/`, packed and sent to `POST /api/project/upload`.
+    Import {
+        name: String,
+        path: std::path::PathBuf,
+        toolchain: String,
+    },
+}
+
+impl ProjectSpec {
+    #[cfg(test)]
+    pub fn sandbox() -> Self {
+        Self::Chat {
+            name: "sandbox".into(),
+            toolchain: "none".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Poll {
@@ -110,9 +139,9 @@ pub enum Event {
     Tick,
     /// Enter the project the host already has open (Entry banner `Open it`, Workspace `Follow`).
     OpenActive,
-    /// `New Project` (Entry button, menu, `Ctrl+N`). From Workspace the project is closed
-    /// through the guard first, and the create request waits for the close to finish.
-    NewProject,
+    /// Create a project (New Project and Open Project sheets). From Workspace the project is
+    /// closed through the guard first, and the create request waits for the close to finish.
+    NewProject(ProjectSpec),
     /// Open a sandbox project by id (Recent Projects, `Open Recent`). From Workspace the current
     /// project is closed through the guard first.
     OpenProject(String),
@@ -136,7 +165,8 @@ pub enum Effect {
     EnterWorkspace(ProjectRef),
     /// Drop the `WorkspaceUi` and all per-project state.
     LeaveWorkspace,
-    CreateProject,
+    /// `POST /api/project` or the zip upload; failures come back as `Event::OpenFailed`.
+    CreateProject(ProjectSpec),
     /// `POST /api/project/open`; failures come back as `Event::OpenFailed`.
     OpenProject(String),
     /// `POST /api/project/close`; the caller reports back with `Event::CloseFinished`.
@@ -166,7 +196,7 @@ pub struct AppState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AfterClose {
-    NewProject,
+    NewProject(ProjectSpec),
     Open(String),
 }
 
@@ -255,7 +285,7 @@ impl AppState {
             } => self.on_poll(host, self_initiated),
             Event::Tick => self.on_tick(now),
             Event::OpenActive => self.on_open_active(),
-            Event::NewProject => self.on_new_project(now, facts),
+            Event::NewProject(spec) => self.on_new_project(spec, now, facts),
             Event::OpenProject(id) => self.on_open_project(id, now, facts),
             Event::OpenFailed(err) => {
                 if matches!(self.overlay, Overlay::Opening { .. }) {
@@ -422,31 +452,51 @@ impl AppState {
         }
     }
 
-    fn on_new_project(&mut self, now: Instant, facts: &GuardFacts) -> Vec<Effect> {
+    fn on_new_project(
+        &mut self,
+        spec: ProjectSpec,
+        now: Instant,
+        facts: &GuardFacts,
+    ) -> Vec<Effect> {
         if self.overlay != Overlay::None {
             return Vec::new();
         }
         match self.screen {
             Screen::Booting { .. } => Vec::new(),
             Screen::Workspace { .. } => {
-                self.after_close = Some(AfterClose::NewProject);
+                self.after_close = Some(AfterClose::NewProject(spec));
                 self.on_close_project(facts)
             }
             Screen::Entry if self.close_inflight.is_some() => {
-                self.after_close = Some(AfterClose::NewProject);
+                self.after_close = Some(AfterClose::NewProject(spec));
                 Vec::new()
             }
-            Screen::Entry => self.start_new_project(now),
+            Screen::Entry => self.start_new_project(spec, now),
         }
     }
 
-    fn start_new_project(&mut self, now: Instant) -> Vec<Effect> {
+    /// A create request is still packing or uploading: restart the `Opening` timeout.
+    pub fn keep_opening(&mut self, now: Instant) {
+        if let Overlay::Opening { since, .. } = &mut self.overlay {
+            *since = now;
+        }
+    }
+
+    fn start_new_project(&mut self, spec: ProjectSpec, now: Instant) -> Vec<Effect> {
         self.overlay = Overlay::Opening {
             since: now,
             previous: self.host.project.as_ref().map(|p| p.id.clone()),
             target: None,
         };
-        vec![Effect::CreateProject]
+        vec![Effect::CreateProject(spec)]
+    }
+
+    /// A create or open this client asked for is still on its way (guard dialog, close in
+    /// flight, or waiting for the project to appear).
+    pub fn project_action_pending(&self) -> bool {
+        !matches!(self.overlay, Overlay::None)
+            || self.close_inflight.is_some()
+            || self.after_close.is_some()
     }
 
     fn on_open_project(&mut self, id: String, now: Instant, facts: &GuardFacts) -> Vec<Effect> {
@@ -597,7 +647,9 @@ impl AppState {
         let after = self.after_close.take();
         let free = self.screen == Screen::Entry && self.overlay == Overlay::None;
         match (result, after) {
-            (Ok(()), Some(AfterClose::NewProject)) if free => self.start_new_project(now),
+            (Ok(()), Some(AfterClose::NewProject(spec))) if free => {
+                self.start_new_project(spec, now)
+            }
             (Ok(()), Some(AfterClose::Open(id))) if free => self.start_open(id, now),
             (Ok(()), _) => vec![Effect::Toast(format!("Closed {}.", project.display_name()))],
             (Err(e), _) => {
@@ -813,7 +865,7 @@ mod tests {
     #[test]
     fn new_project_from_workspace_closes_first_then_creates() {
         let (mut s, t0) = in_workspace();
-        let fx = s.handle(Event::NewProject, t0, &idle());
+        let fx = s.handle(Event::NewProject(ProjectSpec::sandbox()), t0, &idle());
         assert_eq!(
             fx,
             vec![
@@ -822,9 +874,11 @@ mod tests {
             ],
             "the create waits for the close"
         );
-        assert!(s.handle(Event::NewProject, t0, &idle()).is_empty());
+        assert!(s
+            .handle(Event::NewProject(ProjectSpec::sandbox()), t0, &idle())
+            .is_empty());
         let fx = s.handle(Event::CloseFinished(Ok(())), t0, &idle());
-        assert_eq!(fx, vec![Effect::CreateProject]);
+        assert_eq!(fx, vec![Effect::CreateProject(ProjectSpec::sandbox())]);
         assert!(
             matches!(&s.overlay, Overlay::Opening { previous: Some(p), .. } if p == "p1"),
             "a stale poll still showing the closed project never counts as the new one"
@@ -834,7 +888,7 @@ mod tests {
         assert_eq!(fx, vec![Effect::EnterWorkspace(proj("p2"))]);
 
         let (mut s, t0) = in_workspace();
-        s.handle(Event::NewProject, t0, &busy());
+        s.handle(Event::NewProject(ProjectSpec::sandbox()), t0, &busy());
         assert!(s.modal_overlay(), "a busy workspace asks first");
         s.handle(Event::GuardCancel, t0, &busy());
         s.handle(Event::CloseProject, t0, &idle());
@@ -972,8 +1026,8 @@ mod tests {
     fn s15_new_project_failure_returns_to_idle_entry() {
         let (mut s, t0, _) = booted(LaunchIntent::default(), host(None));
         assert_eq!(
-            s.handle(Event::NewProject, t0, &idle()),
-            vec![Effect::CreateProject]
+            s.handle(Event::NewProject(ProjectSpec::sandbox()), t0, &idle()),
+            vec![Effect::CreateProject(ProjectSpec::sandbox())]
         );
         assert!(matches!(s.overlay, Overlay::Opening { .. }));
         let fx = s.handle(
@@ -994,14 +1048,14 @@ mod tests {
         };
         let (mut s, t0, _) = booted(entry, host(Some("old")));
         assert_eq!(s.screen, Screen::Entry);
-        s.handle(Event::NewProject, t0, &idle());
+        s.handle(Event::NewProject(ProjectSpec::sandbox()), t0, &idle());
         assert_eq!(s.banner(), None, "no Open-it banner while opening");
         assert!(poll(&mut s, host(Some("old")), t0).is_empty());
         let fx = poll(&mut s, host(Some("new")), t0);
         assert_eq!(fx, vec![Effect::EnterWorkspace(proj("new"))]);
 
         let (mut s, t0, _) = booted(LaunchIntent::default(), host(None));
-        s.handle(Event::NewProject, t0, &idle());
+        s.handle(Event::NewProject(ProjectSpec::sandbox()), t0, &idle());
         let fx = s.handle(Event::Tick, t0 + OPEN_TIMEOUT, &idle());
         assert_eq!(s.overlay, Overlay::None);
         assert!(matches!(fx.as_slice(), [Effect::Toast(_)]));

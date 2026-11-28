@@ -287,9 +287,26 @@ struct PetardApp {
     missing_checked_at: Option<Instant>,
     /// The toast showing this message offers Undo for the last recents removal.
     undo_toast: Option<String>,
+    /// New Project / Open Project sheet.
+    flow: Option<entry::flows::Flow>,
+    /// The workspace opened while the sheet's request was running.
+    flow_entered: bool,
+    /// Host `./workspace` mount on this machine, for opening folders in place.
+    workspace_root: Option<PathBuf>,
+    create_result: Arc<Mutex<Option<Result<(), String>>>>,
+    create_inflight: Arc<AtomicBool>,
+    create_cancel: Arc<AtomicBool>,
+    classify_result: Arc<Mutex<Vec<(String, entry::flows::local::LocalClass)>>>,
+    pick_result: PickSlot,
+    /// Recent entry the open folder picker relocates; `None` when it feeds the sheet.
+    pick_locate: Option<String>,
+    sandbox_result: Arc<Mutex<Option<Result<entry::recents::ProjectList, String>>>>,
+    /// Folder on this machine behind the sheet's pending local or import request.
+    pending_local_path: Option<String>,
 }
 
 type OpenSlot = Arc<Mutex<Option<(String, Result<(), chat::client::OpenError>)>>>;
+type PickSlot = Arc<Mutex<Option<Option<PathBuf>>>>;
 
 /// How often the Entry page re-runs the Recent Projects missing check.
 const MISSING_CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -380,6 +397,17 @@ impl PetardApp {
             missing_result: Arc::new(Mutex::new(None)),
             missing_checked_at: None,
             undo_toast: None,
+            flow: None,
+            flow_entered: false,
+            workspace_root: entry::flows::local::workspace_root_from_env(),
+            create_result: Arc::new(Mutex::new(None)),
+            create_inflight: Arc::new(AtomicBool::new(false)),
+            create_cancel: Arc::new(AtomicBool::new(false)),
+            classify_result: Arc::new(Mutex::new(Vec::new())),
+            pick_result: Arc::new(Mutex::new(None)),
+            pick_locate: None,
+            sandbox_result: Arc::new(Mutex::new(None)),
+            pending_local_path: None,
         };
         app.apply_settings(&cc.egui_ctx, &prefs);
         app
@@ -538,7 +566,6 @@ impl PetardApp {
         &mut self,
         ctx: &egui::Context,
         snap: &StatusSnapshot,
-        chat: &ChatState,
         facts: &GuardFacts,
         now: Instant,
     ) {
@@ -554,11 +581,22 @@ impl PetardApp {
             now,
             facts,
         );
+        if self
+            .create_inflight
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.state.keep_opening(now);
+        }
         effects.extend(self.state.handle(Event::Tick, now, facts));
-        if matches!(self.state.overlay, Overlay::Opening { .. }) && !chat.busy {
-            if let Some(err) = chat.action_error.clone() {
-                effects.extend(self.state.handle(Event::OpenFailed(err), now, facts));
+        let created = self.create_result.lock().ok().and_then(|mut g| g.take());
+        match created {
+            Some(Ok(())) => {
+                if let Some(f) = self.flow.as_mut() {
+                    f.job_mut().apply(entry::sheet::JobEvent::Accepted);
+                }
             }
+            Some(Err(e)) => effects.extend(self.state.handle(Event::OpenFailed(e), now, facts)),
+            None => {}
         }
         let stop = self.stop_result.lock().ok().and_then(|mut g| g.take());
         if let Some(result) = stop {
@@ -595,7 +633,39 @@ impl PetardApp {
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        self.route_flow_failure(&mut effects);
         self.apply_effects(ctx, effects, now);
+    }
+
+    /// While the sheet waits on its request, a failure toast becomes the sheet's inline error.
+    fn route_flow_failure(&mut self, effects: &mut Vec<Effect>) {
+        let Some(flow) = self.flow.as_mut() else {
+            return;
+        };
+        if !flow.job().busy()
+            || self.flow_entered
+            || self.state.project_action_pending()
+            || effects
+                .iter()
+                .any(|e| matches!(e, Effect::EnterWorkspace(_)))
+        {
+            return;
+        }
+        let Some(msg) = effects.iter().find_map(|e| match e {
+            Effect::Toast(m) => Some(m.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        effects.retain(|e| !matches!(e, Effect::Toast(_)));
+        let job = flow.job_mut();
+        if job.phase == entry::sheet::JobPhase::Cancelling && msg == entry::flows::local::CANCELLED
+        {
+            job.apply(entry::sheet::JobEvent::Cancelled);
+        } else {
+            job.apply(entry::sheet::JobEvent::Fail(msg));
+        }
+        self.pending_local_path = None;
     }
 
     fn apply_effects(&mut self, ctx: &egui::Context, effects: Vec<Effect>, now: Instant) {
@@ -607,7 +677,10 @@ impl PetardApp {
                         std::env::var("PETARD_UI_NAV").ok().as_deref(),
                         prefs.layout.start_page,
                     );
-                    let recent_id = self.record_recent(&project);
+                    let from_flow = self.flow.as_ref().is_some_and(|f| f.job().busy());
+                    self.flow_entered |= from_flow;
+                    let local_path = self.pending_local_path.take().filter(|_| from_flow);
+                    let recent_id = self.record_recent(&project, local_path);
                     let mut ws = WorkspaceUi::production(ctx, project, nav, &prefs);
                     if let Some(draft) = recent_id.and_then(|id| self.recents.take_draft(&id)) {
                         if ws.chat_draft.is_empty() {
@@ -638,12 +711,7 @@ impl PetardApp {
                     let font = self.settings.get().display.code_font_size;
                     self.review_view.reset_project_state(font);
                 }
-                Effect::CreateProject => {
-                    if let Ok(mut g) = self.chat.lock() {
-                        g.action_error = None;
-                    }
-                    chat::client::ensure_chat_project(Arc::clone(&self.chat));
-                }
+                Effect::CreateProject(spec) => self.spawn_create_request(ctx, spec),
                 Effect::OpenProject(id) => self.spawn_open_request(ctx, id),
                 Effect::CloseRequest(req) => self.spawn_close_request(ctx, req),
                 Effect::CancelClose => ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose),
@@ -715,7 +783,11 @@ impl PetardApp {
     }
 
     /// Upserts the entered project into Recent Projects; returns its entry id.
-    fn record_recent(&mut self, project: &ProjectRef) -> Option<String> {
+    fn record_recent(
+        &mut self,
+        project: &ProjectRef,
+        local_path: Option<String>,
+    ) -> Option<String> {
         let snap = self.snapshot();
         let host_project = snap
             .host
@@ -728,10 +800,273 @@ impl PetardApp {
                 ..HostProject::default()
             });
         let surface = endpoints::current().surface_base().to_string();
-        let entry = entry::recents::from_host(&host_project, &surface, entry::recents::now_unix());
+        let mut entry =
+            entry::recents::from_host(&host_project, &surface, entry::recents::now_unix());
+        if let Some(path) =
+            local_path.filter(|_| matches!(host_project.kind.as_str(), "local" | "upload"))
+        {
+            entry.locator = entry::recents::Locator::Local { path };
+        }
         let id = self.recents.upsert(entry);
         self.save_recents();
         Some(id)
+    }
+
+    fn spawn_create_request(&mut self, ctx: &egui::Context, spec: app_state::ProjectSpec) {
+        use std::sync::atomic::Ordering;
+        let slot = Arc::clone(&self.create_result);
+        let inflight = Arc::clone(&self.create_inflight);
+        let cancel = Arc::clone(&self.create_cancel);
+        let review_dirty = Arc::clone(&self.review_dirty);
+        let chat_dirty = Arc::clone(&self.chat_dirty);
+        let ctx = ctx.clone();
+        cancel.store(false, Ordering::Release);
+        inflight.store(true, Ordering::Release);
+        let spawned = std::thread::Builder::new()
+            .name("petard-project-create".into())
+            .spawn(move || {
+                let res = chat::client::create_project_blocking(&spec, &cancel);
+                if res.is_ok() {
+                    review_dirty.store(true, Ordering::Release);
+                    chat_dirty.store(true, Ordering::Release);
+                }
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(res);
+                }
+                inflight.store(false, Ordering::Release);
+                ctx.request_repaint();
+            });
+        if spawned.is_err() {
+            self.create_inflight.store(false, Ordering::Release);
+            if let Ok(mut g) = self.create_result.lock() {
+                *g = Some(Err("Could not start the project request.".into()));
+            }
+        }
+    }
+
+    fn spawn_classify(&self, ctx: &egui::Context, path: PathBuf) {
+        let slot = Arc::clone(&self.classify_result);
+        let root = self.workspace_root.clone();
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("petard-folder-check".into())
+            .spawn(move || {
+                let class = entry::flows::local::classify_local(&path, root.as_deref());
+                if let Ok(mut g) = slot.lock() {
+                    g.push((path.display().to_string(), class));
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn spawn_sandbox_list(&mut self, ctx: &egui::Context) {
+        if let Some(entry::flows::Flow::Open(f)) = self.flow.as_mut() {
+            if f.sandbox.loading {
+                return;
+            }
+            f.sandbox.loading = true;
+            f.sandbox.error = None;
+        }
+        let slot = Arc::clone(&self.sandbox_result);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("petard-project-list".into())
+            .spawn(move || {
+                let res = chat::client::list_projects_blocking()
+                    .map_err(|e| format!("Could not list sandbox projects: {e}"));
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(res);
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn spawn_picker(&mut self, ctx: &egui::Context, locate: Option<String>) {
+        if self.pick_locate.is_some()
+            || matches!(&self.flow, Some(entry::flows::Flow::Open(f)) if f.picking)
+        {
+            return;
+        }
+        let title = if locate.is_some() {
+            "Locate the project folder"
+        } else {
+            if let Some(entry::flows::Flow::Open(f)) = self.flow.as_mut() {
+                f.picking = true;
+            }
+            "Open a folder"
+        };
+        self.pick_locate = locate;
+        entry::flows::local::spawn_pick_folder(ctx, title, Arc::clone(&self.pick_result));
+    }
+
+    fn open_flow(&mut self, flow: entry::flows::Flow) {
+        if self.flow.as_ref().is_some_and(|f| f.job().busy()) {
+            return;
+        }
+        self.flow_entered = false;
+        self.pending_local_path = None;
+        self.flow = Some(flow);
+    }
+
+    fn open_new_project_sheet(&mut self) {
+        if !matches!(self.flow, Some(entry::flows::Flow::New(_))) {
+            self.open_flow(entry::flows::Flow::New(entry::flows::NewProjectFlow::new(
+                "none",
+            )));
+        }
+    }
+
+    fn open_project_sheet(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
+        if !matches!(self.flow, Some(entry::flows::Flow::Open(_))) {
+            self.open_flow(entry::flows::Flow::Open(
+                entry::flows::OpenProjectFlow::new(entry::flows::OpenTab::Local),
+            ));
+        }
+        if let (Some(path), Some(entry::flows::Flow::Open(f))) = (path, self.flow.as_mut()) {
+            if let Some(entry::flows::FlowAction::Classify(p)) = f.choose_path(path) {
+                self.spawn_classify(ctx, p);
+            }
+        }
+    }
+
+    /// A folder dropped on the window feeds the Open sheet; on Entry it opens the sheet.
+    fn route_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
+        let Some(path) = dropped else {
+            return;
+        };
+        let accepts = match &self.flow {
+            Some(entry::flows::Flow::Open(f)) => !f.job.busy(),
+            Some(entry::flows::Flow::New(_)) => false,
+            None => {
+                !self.state.is_workspace()
+                    && !self.settings_modal.open
+                    && !self.state.modal_overlay()
+            }
+        };
+        if accepts {
+            self.open_project_sheet(ctx, Some(path));
+        }
+    }
+
+    fn show_flow(&mut self, ctx: &egui::Context, snap: &StatusSnapshot, facts: &GuardFacts) {
+        let Some(mut flow) = self.flow.take() else {
+            return;
+        };
+        let reachable = host_view(snap).reachable;
+        let pending = self.state.project_action_pending();
+        let blocked_reason = if !reachable {
+            "The sandbox is offline. Reconnect to continue."
+        } else {
+            "Another project action is still running."
+        };
+        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let env = entry::flows::FlowEnv {
+            can_submit: reachable && !pending,
+            blocked_reason,
+            workspace_root: self.workspace_root.as_deref(),
+            now_unix: entry::recents::now_unix(),
+            hovering_files,
+        };
+        let actions = flow.show(ctx, &self.tokens, &env);
+        self.flow = Some(flow);
+        for action in actions {
+            self.run_flow_action(ctx, action, facts);
+        }
+    }
+
+    fn run_flow_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: entry::flows::FlowAction,
+        facts: &GuardFacts,
+    ) {
+        use entry::flows::FlowAction as A;
+        match action {
+            A::Close => {
+                if !self.flow.as_ref().is_some_and(|f| f.job().busy()) {
+                    self.flow = None;
+                }
+            }
+            A::Submit(spec) => {
+                self.pending_local_path = match &spec {
+                    app_state::ProjectSpec::Local { source, .. } => self
+                        .workspace_root
+                        .as_ref()
+                        .map(|root| root.join(source).display().to_string()),
+                    app_state::ProjectSpec::Import { path, .. } => Some(path.display().to_string()),
+                    app_state::ProjectSpec::Chat { .. } => None,
+                };
+                self.flow_entered = false;
+                self.dispatch(ctx, Event::NewProject(spec), facts);
+            }
+            A::OpenSandbox(id) => {
+                let already_open = self.state.workspace_project().is_some_and(|p| p.id == id);
+                if already_open {
+                    self.flow = None;
+                } else {
+                    self.pending_local_path = None;
+                    self.flow_entered = false;
+                    self.dispatch(ctx, Event::OpenProject(id), facts);
+                }
+            }
+            A::Browse => self.spawn_picker(ctx, None),
+            A::Classify(path) => self.spawn_classify(ctx, path),
+            A::RefreshSandbox => self.spawn_sandbox_list(ctx),
+            A::CancelImport => {
+                self.create_cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
+                if let Some(f) = self.flow.as_mut() {
+                    f.job_mut().apply(entry::sheet::JobEvent::Cancel);
+                }
+            }
+        }
+    }
+
+    /// Folds worker results into the sheet and the recents list.
+    fn poll_flow_workers(&mut self, ctx: &egui::Context) {
+        let picked = self.pick_result.lock().ok().and_then(|mut g| g.take());
+        if let Some(picked) = picked {
+            if let Some(id) = self.pick_locate.take() {
+                if let Some(path) = picked {
+                    let path = path.display().to_string();
+                    if self.recents.set_local_path(&id, &path) {
+                        self.save_recents();
+                    }
+                }
+            } else if let Some(entry::flows::Flow::Open(f)) = self.flow.as_mut() {
+                f.picking = false;
+                if let Some(entry::flows::FlowAction::Classify(p)) =
+                    picked.and_then(|p| f.choose_path(p))
+                {
+                    self.spawn_classify(ctx, p);
+                }
+            }
+        }
+        let classified = self
+            .classify_result
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let listed = self.sandbox_result.lock().ok().and_then(|mut g| g.take());
+        let Some(entry::flows::Flow::Open(f)) = self.flow.as_mut() else {
+            return;
+        };
+        for (path, class) in classified {
+            f.set_class(&path, class);
+        }
+        if let Some(res) = listed {
+            f.sandbox.loading = false;
+            match res {
+                Ok(list) => {
+                    f.sandbox.error = None;
+                    f.sandbox.list = Some(list);
+                }
+                Err(e) => f.sandbox.error = Some(e),
+            }
+        }
     }
 
     fn spawn_open_request(&self, ctx: &egui::Context, project_id: String) {
@@ -775,10 +1110,11 @@ impl PetardApp {
             .name("petard-recents-check".into())
             .spawn(move || {
                 let sandbox = chat::client::list_projects_blocking().ok();
-                let missing =
-                    entry::recents::compute_missing(&entries, sandbox.as_deref(), |p: &Path| {
-                        p.exists()
-                    });
+                let missing = entry::recents::compute_missing(
+                    &entries,
+                    sandbox.as_ref().map(|l| l.projects.as_slice()),
+                    |p: &Path| p.exists(),
+                );
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(missing);
                 }
@@ -804,12 +1140,17 @@ impl PetardApp {
                     ));
                 }
             }
-            None => {
-                self.toast = Some((
-                    "Opening folders arrives with Open Project in a coming update.".into(),
-                    Instant::now(),
-                ));
-            }
+            None => match r.locator.clone() {
+                entry::recents::Locator::Local { path } => {
+                    self.open_project_sheet(ctx, Some(PathBuf::from(path)));
+                }
+                _ => {
+                    self.toast = Some((
+                        "Reopening this kind of project arrives in a coming update.".into(),
+                        Instant::now(),
+                    ));
+                }
+            },
         }
     }
 
@@ -858,14 +1199,9 @@ impl PetardApp {
         facts: &GuardFacts,
     ) {
         match action {
-            menu::AppMenuAction::NewProject => self.dispatch(ctx, Event::NewProject, facts),
+            menu::AppMenuAction::NewProject => self.open_new_project_sheet(),
             menu::AppMenuAction::CloseProject => self.dispatch(ctx, Event::CloseProject, facts),
-            menu::AppMenuAction::OpenProject => {
-                self.toast = Some((
-                    "Open Project arrives in a coming update.".into(),
-                    Instant::now(),
-                ));
-            }
+            menu::AppMenuAction::OpenProject => self.open_project_sheet(ctx, None),
             menu::AppMenuAction::OpenRecent(id) => self.open_recent(ctx, &id, facts),
             menu::AppMenuAction::ClearRecents => self.clear_recents(),
             menu::AppMenuAction::OpenSettings => {
@@ -931,7 +1267,9 @@ impl PetardApp {
         use entry::EntryAction as A;
         match action {
             A::OpenActive => self.dispatch(ctx, Event::OpenActive, facts),
-            A::NewProject => self.dispatch(ctx, Event::NewProject, facts),
+            A::NewProject => self.open_new_project_sheet(),
+            A::OpenProject => self.open_project_sheet(ctx, None),
+            A::LocateBrowse(id) => self.spawn_picker(ctx, Some(id)),
             A::OpenConnectionSettings => {
                 self.settings_modal
                     .open_to(SettingsCategory::Connection, &self.settings.get());
@@ -1451,9 +1789,19 @@ impl eframe::App for PetardApp {
         let ir_feed = self.ir_snapshot();
         let now = Instant::now();
         let facts = self.guard_facts(&snap, &chat, &ir_feed);
-        self.drive_state(ctx, &snap, &chat, &facts, now);
+        self.drive_state(ctx, &snap, &facts, now);
+        self.poll_flow_workers(ctx);
+        if let Some(f) = self.flow.as_mut() {
+            f.job_mut()
+                .sync(self.state.project_action_pending(), self.flow_entered);
+            if f.job().phase == entry::sheet::JobPhase::Succeeded {
+                self.flow = None;
+                self.flow_entered = false;
+            }
+        }
+        self.route_dropped_files(ctx);
 
-        // Esc unwinds the open menu first, then the guard dialog, then Settings.
+        // Esc unwinds the open menu first, then the guard dialog, then the sheet, then Settings.
         self.app_menu.sync(ctx);
         if self.app_menu.open && (self.state.modal_overlay() || self.settings_modal.open) {
             self.app_menu.close(ctx);
@@ -1472,6 +1820,21 @@ impl eframe::App for PetardApp {
         let tokens = self.tokens;
         let t = &tokens;
 
+        if !self.state.modal_overlay() && !self.app_menu.open {
+            let busy = self.flow.as_ref().is_some_and(|f| !f.on_escape());
+            match entry::sheet::escape_target(self.flow.is_some(), busy, self.settings_modal.open) {
+                entry::sheet::EscTarget::Sheet => {
+                    if entry::sheet::take_escape(ctx) {
+                        self.flow = None;
+                    }
+                }
+                entry::sheet::EscTarget::Hold => {
+                    entry::sheet::take_escape(ctx);
+                }
+                entry::sheet::EscTarget::Settings | entry::sheet::EscTarget::Page => {}
+            }
+        }
+
         // Highest-priority modal shortcuts: Ctrl+, (works even in TextEdit) and Esc (consumed
         // so transport, review, and IR graph never see it in the same frame).
         if !self.state.modal_overlay() {
@@ -1486,7 +1849,8 @@ impl eframe::App for PetardApp {
                 ModalShortcutAction::None => {}
             }
         }
-        let app_blocked = self.settings_modal.open || self.state.modal_overlay();
+        let app_blocked =
+            self.settings_modal.open || self.state.modal_overlay() || self.flow.is_some();
         let shortcut_action = match shortcuts::handle_app_shortcuts(ctx, app_blocked) {
             shortcuts::AppShortcut::NewProject => Some(menu::AppMenuAction::NewProject),
             shortcuts::AppShortcut::OpenProject => Some(menu::AppMenuAction::OpenProject),
@@ -1503,7 +1867,10 @@ impl eframe::App for PetardApp {
         }
         shortcuts::set_modal_open(
             ctx,
-            self.settings_modal.open || self.state.modal_overlay() || self.app_menu.open,
+            self.settings_modal.open
+                || self.state.modal_overlay()
+                || self.app_menu.open
+                || self.flow.is_some(),
         );
 
         let collapsed = review::should_collapse_nav(
@@ -1631,6 +1998,9 @@ impl eframe::App for PetardApp {
             self.run_menu_action(ctx, action, &facts);
         }
 
+        if !self.state.modal_overlay() {
+            self.show_flow(ctx, &snap, &facts);
+        }
         self.show_guard_dialog(ctx, &facts);
 
         let modal_effect = {

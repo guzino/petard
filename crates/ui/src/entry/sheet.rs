@@ -1,0 +1,447 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Shared flow sheet: one centered flat panel for New Project, Open Project and the later
+//! Clone / SSH / GitHub flows, plus the `Job` state machine every flow runs through.
+
+use crate::shortcuts;
+use crate::theme::Tokens;
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, Id, Key, Layout, Modifiers, RichText, Sense,
+    Stroke, Ui, Vec2,
+};
+use egui_material_icons::icons::ICON_CLOSE;
+
+pub const SHEET_W: f32 = 560.0;
+/// Space kept between the sheet and the window edges.
+pub const SHEET_MARGIN: f32 = 16.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobPhase {
+    Editing,
+    Validating,
+    Submitting,
+    Running,
+    Succeeded,
+    Failed(String),
+    Cancelling,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobEvent {
+    Validate,
+    Valid,
+    Invalid(String),
+    Submit,
+    /// The sandbox took the request; waiting for the project to appear.
+    Accepted,
+    Succeed,
+    Fail(String),
+    Cancel,
+    Cancelled,
+    Edit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    pub phase: JobPhase,
+}
+
+impl Default for Job {
+    fn default() -> Self {
+        Self {
+            phase: JobPhase::Editing,
+        }
+    }
+}
+
+impl Job {
+    /// Applies `ev`; returns `false` (and changes nothing) when it is not allowed from here.
+    pub fn apply(&mut self, ev: JobEvent) -> bool {
+        use JobEvent as E;
+        use JobPhase as P;
+        let next = match (&self.phase, ev) {
+            (P::Editing | P::Failed(_), E::Validate) => P::Validating,
+            (P::Validating, E::Valid) => P::Editing,
+            (P::Validating, E::Invalid(m)) => P::Failed(m),
+            (P::Editing | P::Validating, E::Submit) => P::Submitting,
+            (P::Submitting, E::Accepted) => P::Running,
+            (P::Submitting | P::Running | P::Cancelling, E::Succeed) => P::Succeeded,
+            (P::Submitting | P::Running | P::Cancelling, E::Fail(m)) => P::Failed(m),
+            (P::Submitting | P::Running, E::Cancel) => P::Cancelling,
+            (P::Cancelling, E::Cancelled) => P::Editing,
+            (P::Failed(_) | P::Editing, E::Edit) => P::Editing,
+            _ => return false,
+        };
+        self.phase = next;
+        true
+    }
+
+    /// A request is on its way: inputs lock and Esc does not close the sheet.
+    pub fn busy(&self) -> bool {
+        matches!(
+            self.phase,
+            JobPhase::Submitting | JobPhase::Running | JobPhase::Cancelling
+        )
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match &self.phase {
+            JobPhase::Failed(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Follows the app state machine: entering the new project ends the job; a request that
+    /// vanished without a result (guard cancelled, open timed out) returns to editing.
+    pub fn sync(&mut self, pending: bool, entered: bool) {
+        if entered && self.busy() {
+            self.apply(JobEvent::Succeed);
+        } else if !pending && matches!(self.phase, JobPhase::Submitting | JobPhase::Running) {
+            self.phase = JobPhase::Editing;
+        }
+    }
+}
+
+/// Who takes `Esc` once the menu and the guard dialog have passed on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscTarget {
+    /// Close the sheet.
+    Sheet,
+    /// The sheet's request is running: swallow the press and keep the sheet.
+    Hold,
+    /// Leave it to Settings.
+    Settings,
+    /// Leave it to the page.
+    Page,
+}
+
+/// `Esc` unwinds the sheet before Settings. A sheet whose request is running stays open; the
+/// press then goes to Settings when it is open, so Settings can still be dismissed.
+pub fn escape_target(sheet_open: bool, sheet_busy: bool, settings_open: bool) -> EscTarget {
+    match (sheet_open, sheet_busy, settings_open) {
+        (true, false, _) => EscTarget::Sheet,
+        (true, true, false) => EscTarget::Hold,
+        (_, _, true) => EscTarget::Settings,
+        (false, _, false) => EscTarget::Page,
+    }
+}
+
+/// Consumes this frame's plain `Esc`; the caller unwinds one level per press.
+pub fn take_escape(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+}
+
+pub struct SheetOutput<R> {
+    pub inner: R,
+    /// The close button was clicked.
+    pub dismiss: bool,
+}
+
+/// Paints the scrim and the centered flat panel, and marks a modal as open so shortcuts and
+/// panes behind it stay quiet. `busy` disables the close button.
+pub fn show<R>(
+    ctx: &egui::Context,
+    t: &Tokens,
+    id_salt: &str,
+    title: &str,
+    busy: bool,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> SheetOutput<R> {
+    shortcuts::set_modal_open(ctx, true);
+    let id = Id::new(("flow_sheet", id_salt));
+    let screen = ctx.screen_rect();
+    egui::Area::new(id.with("scrim"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+        });
+
+    let width = SHEET_W.min(screen.width() - 2.0 * SHEET_MARGIN).max(0.0);
+    let max_h = (screen.height() - 2.0 * SHEET_MARGIN).max(0.0);
+    let mut dismiss = false;
+    let inner = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(t.bg_panel)
+                .stroke(Stroke::new(1.0_f32, t.border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(20))
+                .show(ui, |ui| {
+                    let content_w = (width - 40.0).max(0.0);
+                    ui.set_width(content_w);
+                    ui.set_max_height(max_h - 40.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).size(16.0).strong().color(t.ink));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let close = ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::Button::new(
+                                        RichText::new(ICON_CLOSE).size(16.0).color(t.muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Close (Esc)");
+                            dismiss = close.clicked();
+                        });
+                    });
+                    ui.add_space(12.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(id.with("body"))
+                        .auto_shrink([false, true])
+                        .max_height((max_h - 100.0).max(80.0))
+                        .show(ui, |ui| {
+                            ui.set_width(content_w);
+                            add(ui)
+                        })
+                        .inner
+                })
+                .inner
+        })
+        .inner;
+    SheetOutput { inner, dismiss }
+}
+
+/// Flat full-width row of mutually exclusive choices (tabs, toolchains).
+pub fn segmented<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    t: &Tokens,
+    value: &mut T,
+    options: &[(T, &str)],
+    enabled: bool,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (opt, label) in options {
+            let selected = *value == *opt;
+            let text =
+                RichText::new(*label)
+                    .size(12.0)
+                    .color(if selected { t.ink } else { t.muted });
+            let resp = ui.add_enabled(
+                enabled,
+                egui::Button::new(text)
+                    .fill(if selected {
+                        crate::entry::SELECTED_FILL
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(4)),
+            );
+            if resp.clicked() && !selected {
+                *value = *opt;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+pub fn field_label(ui: &mut Ui, t: &Tokens, text: &str) {
+    ui.label(RichText::new(text).size(11.0).strong().color(t.muted));
+}
+
+/// Primary (purple) and secondary text buttons, right-aligned; returns `(primary, secondary)`.
+pub fn footer_buttons(
+    ui: &mut Ui,
+    t: &Tokens,
+    primary: &str,
+    primary_enabled: bool,
+    secondary: &str,
+    secondary_enabled: bool,
+) -> (bool, bool) {
+    let mut out = (false, false);
+    ui.add_space(12.0);
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        out.0 = ui
+            .add_enabled(
+                primary_enabled,
+                egui::Button::new(RichText::new(primary).size(13.0).color(t.purple)).frame(false),
+            )
+            .clicked();
+        out.1 = ui
+            .add_enabled(
+                secondary_enabled,
+                egui::Button::new(RichText::new(secondary).size(13.0).color(t.muted)).frame(false),
+            )
+            .clicked();
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Pos2, Rect};
+
+    #[test]
+    fn job_runs_editing_validating_submitting_running_succeeded() {
+        let mut j = Job::default();
+        assert!(j.apply(JobEvent::Validate));
+        assert_eq!(j.phase, JobPhase::Validating);
+        assert!(j.apply(JobEvent::Valid));
+        assert!(j.apply(JobEvent::Submit));
+        assert!(j.busy());
+        assert!(!j.apply(JobEvent::Validate), "no edits while submitting");
+        assert!(j.apply(JobEvent::Accepted));
+        assert_eq!(j.phase, JobPhase::Running);
+        assert!(j.apply(JobEvent::Succeed));
+        assert_eq!(j.phase, JobPhase::Succeeded);
+        assert!(!j.apply(JobEvent::Submit), "terminal");
+    }
+
+    #[test]
+    fn job_failures_cancel_and_retry() {
+        let mut j = Job::default();
+        j.apply(JobEvent::Validate);
+        assert!(j.apply(JobEvent::Invalid("Folder not found.".into())));
+        assert_eq!(j.error(), Some("Folder not found."));
+        assert!(!j.apply(JobEvent::Submit), "fix the input first");
+        assert!(j.apply(JobEvent::Edit));
+        j.apply(JobEvent::Submit);
+        assert!(j.apply(JobEvent::Cancel));
+        assert_eq!(j.phase, JobPhase::Cancelling);
+        assert!(!j.apply(JobEvent::Cancel));
+        assert!(j.apply(JobEvent::Cancelled));
+        assert_eq!(j.phase, JobPhase::Editing);
+        j.apply(JobEvent::Submit);
+        assert!(j.apply(JobEvent::Fail("HTTP 500".into())));
+        assert!(!j.busy());
+        assert!(j.apply(JobEvent::Validate), "retry from Failed");
+    }
+
+    #[test]
+    fn job_sync_follows_the_app_state_machine() {
+        let mut j = Job::default();
+        j.apply(JobEvent::Submit);
+        j.sync(true, false);
+        assert_eq!(j.phase, JobPhase::Submitting, "still pending");
+        j.sync(false, false);
+        assert_eq!(
+            j.phase,
+            JobPhase::Editing,
+            "guard cancelled: back to the form"
+        );
+        j.apply(JobEvent::Submit);
+        j.apply(JobEvent::Accepted);
+        j.sync(false, true);
+        assert_eq!(j.phase, JobPhase::Succeeded);
+        let mut idle = Job::default();
+        idle.sync(false, true);
+        assert_eq!(
+            idle.phase,
+            JobPhase::Editing,
+            "someone else's switch is not ours"
+        );
+    }
+
+    fn run(ctx: &egui::Context, events: Vec<egui::Event>, f: impl FnMut(&egui::Context)) {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 600.0))),
+                events,
+                ..Default::default()
+            },
+            f,
+        );
+    }
+
+    #[test]
+    fn flow_sheet_marks_modal_and_esc_is_consumed_once() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut panel = Rect::NOTHING;
+        let mut modal = false;
+        run(&ctx, vec![], |ctx| {
+            shortcuts::set_modal_open(ctx, false);
+            show(ctx, &t, "test", "New Project", false, |ui| {
+                ui.label("body");
+                panel = ui.min_rect();
+            });
+            modal = shortcuts::is_modal_open(ctx);
+        });
+        assert!(modal);
+        assert!(panel.width() <= SHEET_W, "{panel:?}");
+        assert!(panel.max.x <= 760.0);
+
+        let esc = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let (mut first, mut second) = (false, true);
+        run(&ctx, vec![esc], |ctx| {
+            first = take_escape(ctx);
+            second = take_escape(ctx);
+        });
+        assert!(first && !second, "one Esc unwinds one level");
+    }
+
+    #[test]
+    fn esc_unwinds_the_flow_sheet_before_settings() {
+        assert_eq!(escape_target(true, false, true), EscTarget::Sheet);
+        assert_eq!(escape_target(true, false, false), EscTarget::Sheet);
+        assert_eq!(escape_target(true, true, false), EscTarget::Hold);
+        assert_eq!(escape_target(true, true, true), EscTarget::Settings);
+        assert_eq!(escape_target(false, false, true), EscTarget::Settings);
+        assert_eq!(escape_target(false, false, false), EscTarget::Page);
+
+        // Both open: the sheet takes the press and Settings, handled next, sees no Esc.
+        let ctx = egui::Context::default();
+        let esc = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let (mut sheet_closed, mut settings) = (false, shortcuts::ModalShortcutAction::None);
+        run(&ctx, vec![esc.clone()], |ctx| {
+            sheet_closed = escape_target(true, false, true) == EscTarget::Sheet && take_escape(ctx);
+            settings = shortcuts::handle_modal_shortcuts(ctx, true);
+        });
+        assert!(sheet_closed);
+        assert_eq!(settings, shortcuts::ModalShortcutAction::None);
+
+        // A second press, with the sheet gone, closes Settings.
+        run(&ctx, vec![esc], |ctx| {
+            assert_eq!(escape_target(false, false, true), EscTarget::Settings);
+            settings = shortcuts::handle_modal_shortcuts(ctx, true);
+        });
+        assert_eq!(settings, shortcuts::ModalShortcutAction::CloseSettings);
+    }
+
+    #[test]
+    fn flow_sheet_fits_a_narrow_window() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut rects = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 500.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                show(ctx, &t, "narrow", "Open Project", false, |ui| {
+                    ui.label("A long line of body text that has to wrap inside the sheet.");
+                });
+            },
+        );
+        for c in &out.shapes {
+            rects.push(c.shape.visual_bounding_rect());
+        }
+        for r in rects.iter().filter(|r| r.is_finite() && r.width() < 420.0) {
+            assert!(r.max.x <= 420.0 + 0.5, "{r:?}");
+        }
+    }
+}
