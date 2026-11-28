@@ -4,7 +4,8 @@
 //! Custom 40 pt flat dark-neon titlebar for Petard.
 //!
 //! Layout (left / center / right):
-//! - Left: logo (18 pt), `Petard` wordmark, `panel-left` sidebar toggle, active project identity.
+//! - Left: app menu trigger, logo (18 pt), `Petard` wordmark, `panel-left` sidebar toggle
+//!   (Workspace only), project identity (`Start` on Entry).
 //! - Center: flat sandbox/guard chip and connection chip, both backed by real host/IR/health data.
 //! - Right: Settings gear, `panel-right` Review toggle (with unseen-proposed purple dot), and
 //!   flush 46 x 40 Windows caption buttons.
@@ -14,13 +15,11 @@ use crate::bus::BusState;
 use crate::icons;
 use crate::ir_graph::IrFeedState;
 use crate::review::ReviewMode;
-use crate::theme::{
-    Tokens, CAPTION_BTN_W, ITEM_GAP, MIN_DRAG_GAP, TITLEBAR_H, TOOL_BTN, ZONE_GAP,
-};
+use crate::theme::{Tokens, CAPTION_BTN_W, ITEM_GAP, MIN_DRAG_GAP, TITLEBAR_H, TOOL_BTN, ZONE_GAP};
 use crate::StatusSnapshot;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke,
-    StrokeKind, TextureHandle, Ui, Vec2, ViewportCommand,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind,
+    TextureHandle, Ui, Vec2, ViewportCommand,
 };
 
 /// Responsive width tier for the titlebar.
@@ -59,6 +58,7 @@ pub enum ConnectionState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitlebarAction {
+    ToggleAppMenu,
     ToggleSidebar,
     ToggleReview,
     OpenSettings,
@@ -66,12 +66,60 @@ pub enum TitlebarAction {
     CopyDiagnostics,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceBadge {
+    Local,
+    Git,
+    Ssh,
+    Github,
+}
+
+impl SourceBadge {
+    /// Host project `kind`; sandbox chat projects carry no badge.
+    pub fn from_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "local" | "upload" => Some(Self::Local),
+            "clone" | "git" => Some(Self::Git),
+            "ssh" => Some(Self::Ssh),
+            "github" => Some(Self::Github),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "LOCAL",
+            Self::Git => "GIT",
+            Self::Ssh => "SSH",
+            Self::Github => "GITHUB",
+        }
+    }
+
+    fn color(self, t: &Tokens) -> Color32 {
+        match self {
+            Self::Local => t.muted,
+            Self::Git => t.cyan,
+            Self::Ssh => t.amber,
+            Self::Github => t.purple,
+        }
+    }
+}
+
+/// Entry breadcrumb text.
+pub const ENTRY_CRUMB: &str = "Start";
+pub const ENTRY_REVIEW_TOOLTIP: &str = "Open a project to use the Review pane";
+
 #[derive(Debug, Clone)]
 pub struct TitlebarModel {
     pub project_name: String,
     pub project_meta: Option<String>,
     pub project_tooltip: String,
     pub has_project: bool,
+    /// Text-only source badge after the project name (`LOCAL`, `GIT`, `SSH`, `GITHUB`).
+    pub source_badge: Option<SourceBadge>,
+    /// Entry screen: no sidebar toggle, passive `Start` breadcrumb, Review toggle disabled.
+    pub entry: bool,
+    pub menu_open: bool,
 
     pub sandbox_state: SandboxState,
     pub sandbox_icon: &'static str,
@@ -101,6 +149,10 @@ impl TitlebarModel {
     ) -> Self {
         let host = snap.host.as_ref();
         let reachable = snap.error.is_none() && host.is_some();
+
+        let source_badge = host
+            .and_then(|h| h.project.as_ref())
+            .and_then(|p| SourceBadge::from_kind(&p.kind));
 
         // Project identity.
         let (has_project, project_name, project_meta, project_tooltip) =
@@ -176,34 +228,34 @@ impl TitlebarModel {
             .map(|g| g.eq_ignore_ascii_case("on") || g.eq_ignore_ascii_case("enabled"))
             .unwrap_or(false);
 
-        let (sandbox_state, sandbox_icon, sandbox_label_full, sandbox_label_compact) =
-            if !reachable {
-                (
-                    SandboxState::Unreachable,
-                    icons::GPP_BAD,
-                    "sandbox unreachable".into(),
-                    "unreachable".into(),
-                )
-            } else if guard_is_on {
-                let icon = if backend_raw.is_some() {
-                    icons::SHIELD_LOCK
-                } else {
-                    icons::SHIELD
-                };
-                (
-                    SandboxState::GuardOn,
-                    icon,
-                    format!("{backend_label} - guard on"),
-                    "guard on".into(),
-                )
+        let (sandbox_state, sandbox_icon, sandbox_label_full, sandbox_label_compact) = if !reachable
+        {
+            (
+                SandboxState::Unreachable,
+                icons::GPP_BAD,
+                "sandbox unreachable".into(),
+                "unreachable".into(),
+            )
+        } else if guard_is_on {
+            let icon = if backend_raw.is_some() {
+                icons::SHIELD_LOCK
             } else {
-                (
-                    SandboxState::GuardOff,
-                    icons::GPP_MAYBE,
-                    format!("{backend_label} - guard off"),
-                    "guard off".into(),
-                )
+                icons::SHIELD
             };
+            (
+                SandboxState::GuardOn,
+                icon,
+                format!("{backend_label} - guard on"),
+                "guard on".into(),
+            )
+        } else {
+            (
+                SandboxState::GuardOff,
+                icons::GPP_MAYBE,
+                format!("{backend_label} - guard off"),
+                "guard off".into(),
+            )
+        };
 
         let control_mcp = host
             .map(|h| h.control.as_str())
@@ -273,7 +325,11 @@ impl TitlebarModel {
             .map(|h| h.provider.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("-");
-        let model = if model_name.is_empty() { "-" } else { model_name };
+        let model = if model_name.is_empty() {
+            "-"
+        } else {
+            model_name
+        };
         let fast_model = host
             .map(|h| h.fast_model.as_str())
             .filter(|s| !s.is_empty())
@@ -307,6 +363,9 @@ impl TitlebarModel {
             project_meta,
             project_tooltip,
             has_project,
+            source_badge,
+            entry: false,
+            menu_open: false,
             sandbox_state,
             sandbox_icon,
             sandbox_label_full,
@@ -322,6 +381,30 @@ impl TitlebarModel {
             review_unseen_pulse,
         }
     }
+
+    /// Entry mode: the host may still report a project, but the window shows none.
+    pub fn on_entry(mut self) -> Self {
+        self.entry = true;
+        self.has_project = false;
+        self.project_name = ENTRY_CRUMB.into();
+        self.project_meta = None;
+        self.source_badge = None;
+        self.project_tooltip = "No project open".into();
+        self.review_open = false;
+        self.review_unseen_pulse = false;
+        self
+    }
+}
+
+/// Left padding, menu trigger, and gap before the logo.
+const MENU_PAD: f32 = 8.0;
+
+/// Hit rect of the app menu trigger (28 x 28, left edge of the bar).
+pub fn menu_trigger_rect(bar: Rect) -> Rect {
+    Rect::from_center_size(
+        Pos2::new(bar.left() + MENU_PAD + TOOL_BTN * 0.5, bar.center().y),
+        Vec2::splat(TOOL_BTN),
+    )
 }
 
 /// Computed visibility and width budget for a given window width, guaranteeing `MIN_DRAG_GAP`.
@@ -413,13 +496,21 @@ pub fn compute_layout(model: &TitlebarModel, total_w: f32) -> TitlebarLayout {
                    show_sb_lbl: bool,
                    show_cn_lbl: bool|
      -> (f32, f32) {
-        // Left zone: 12 pad + 18 logo + (8 + wordmark) + 10 + 28 panel-left + 12 + project.
-        let mut lw = ZONE_GAP + 18.0;
+        // Left zone: 8 + 28 menu + 8 + 18 logo + (8 + wordmark) + (10 + 28 panel-left) + 12
+        // + project (+ 8 + badge).
+        let mut lw = MENU_PAD + TOOL_BTN + ITEM_GAP + 18.0;
         if show_wm {
             lw += ITEM_GAP + approx_text_w("Petard", 14.0);
         }
-        lw += 10.0 + TOOL_BTN + ZONE_GAP;
-        let name_w = approx_text_w(&model.project_name, 13.0);
+        if !model.entry {
+            lw += 10.0 + TOOL_BTN;
+        }
+        lw += ZONE_GAP;
+        let name_w = approx_text_w(&model.project_name, 13.0)
+            + model
+                .source_badge
+                .map(|b| 8.0 + approx_text_w(b.label(), 11.0))
+                .unwrap_or(0.0);
         let meta_w = if show_meta {
             model
                 .project_meta
@@ -530,6 +621,9 @@ pub fn compute_layout(model: &TitlebarModel, total_w: f32) -> TitlebarLayout {
     }
 }
 
+/// Right-click titlebar item; it closes the app (through the close guard), not the project.
+pub const EXIT_MENU_LABEL: &str = "Exit    Alt+F4";
+
 /// Renders the 40 pt flat dark-neon titlebar and returns any actions triggered this frame.
 pub fn show(
     ui: &mut Ui,
@@ -563,13 +657,32 @@ pub fn show(
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
     }
+    let menu_rect = menu_trigger_rect(bar_rect);
+    // Takes drags that start on the trigger, so they never reach the window drag sensor.
+    ui.interact(menu_rect, ui.id().with("tb_app_menu_drag"), Sense::drag());
+    if tool_icon_button(
+        ui,
+        t,
+        menu_rect,
+        "tb_app_menu",
+        "Menu (Alt+F)",
+        model.menu_open,
+        focused,
+        icons::paint_menu,
+    )
+    .clicked()
+    {
+        actions.push(TitlebarAction::ToggleAppMenu);
+    }
+
     bar_resp.context_menu(|ui| {
         ui.set_min_width(180.0);
         if ui
             .add_enabled(maximized, egui::Button::new("Restore"))
             .clicked()
         {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(false));
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::Maximized(false));
             ui.close_menu();
         }
         if ui.button("Minimize").clicked() {
@@ -593,7 +706,7 @@ pub fn show(
             ui.close_menu();
         }
         ui.separator();
-        if ui.button("Close    Alt+F4").clicked() {
+        if ui.button(EXIT_MENU_LABEL).clicked() {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
             ui.close_menu();
         }
@@ -610,9 +723,9 @@ pub fn show(
         t.muted.gamma_multiply(0.7)
     };
 
-    // 2. Left zone: logo (18 pt), optional wordmark, panel-left toggle, project identity.
+    // 2. Left zone: menu trigger, logo (18 pt), optional wordmark, panel-left toggle, project.
     let cy = bar_rect.center().y;
-    let mut x = bar_rect.left() + ZONE_GAP;
+    let mut x = menu_rect.right() + ITEM_GAP;
 
     let logo_aspect = {
         let s = logo.size_vec2();
@@ -624,7 +737,8 @@ pub fn show(
     };
     let logo_h = brand::TITLEBAR_LOGO_HEIGHT_PT;
     let logo_w = (logo_h * logo_aspect).round();
-    let logo_rect = Rect::from_center_size(Pos2::new(x + logo_w * 0.5, cy), Vec2::new(logo_w, logo_h));
+    let logo_rect =
+        Rect::from_center_size(Pos2::new(x + logo_w * 0.5, cy), Vec2::new(logo_w, logo_h));
     egui::Image::new(logo)
         .tint(if focused {
             Color32::WHITE
@@ -664,50 +778,80 @@ pub fn show(
         x = wm_rect.right();
     }
 
-    // `panel-left` sidebar toggle.
-    x += 10.0;
-    let left_toggle_rect =
-        Rect::from_center_size(Pos2::new(x + TOOL_BTN * 0.5, cy), Vec2::splat(TOOL_BTN));
-    if tool_icon_button(
-        ui,
-        t,
-        left_toggle_rect,
-        "tb_panel_left",
-        "Toggle sidebar (Ctrl+B)",
-        false,
-        focused,
-        |p, c, col| icons::panel_toggle(p, c, true, model.nav_expanded, col),
-    )
-    .clicked()
-    {
-        actions.push(TitlebarAction::ToggleSidebar);
+    // `panel-left` sidebar toggle (there is no rail on Entry).
+    if !model.entry {
+        x += 10.0;
+        let left_toggle_rect =
+            Rect::from_center_size(Pos2::new(x + TOOL_BTN * 0.5, cy), Vec2::splat(TOOL_BTN));
+        if tool_icon_button(
+            ui,
+            t,
+            left_toggle_rect,
+            "tb_panel_left",
+            "Toggle sidebar (Ctrl+B)",
+            false,
+            focused,
+            |p, c, col| icons::panel_toggle(p, c, true, model.nav_expanded, col),
+        )
+        .clicked()
+        {
+            actions.push(TitlebarAction::ToggleSidebar);
+        }
+        x = left_toggle_rect.right();
     }
-    x = left_toggle_rect.right() + ZONE_GAP;
+    x += ZONE_GAP;
 
     // Project identity (passive hover-only so dragging over it still moves the window).
     let proj_start_x = x;
-    let proj_max_right = (proj_start_x + layout.project_max_w).min(bar_rect.right() - layout.right_w - 16.0);
+    let proj_max_right =
+        (proj_start_x + layout.project_max_w).min(bar_rect.right() - layout.right_w - 16.0);
     let proj_avail = (proj_max_right - proj_start_x).max(24.0);
     let proj_color = if model.has_project {
         active_ink
     } else {
         active_muted
     };
-    let mut name_text = model.project_name.clone();
-    let mut name_galley = ui
-        .painter()
-        .layout_no_wrap(name_text.clone(), FontId::proportional(13.0), proj_color);
-    if name_galley.size().x > proj_avail {
-        name_text = truncate_to_width(ui, &model.project_name, 13.0, proj_avail);
-        name_galley = ui
+    let badge = model.source_badge.map(|b| {
+        let color = if focused {
+            b.color(t)
+        } else {
+            b.color(t).gamma_multiply(0.7)
+        };
+        let galley = ui
             .painter()
-            .layout_no_wrap(name_text, FontId::proportional(13.0), proj_color);
+            .layout_no_wrap(b.label().into(), FontId::monospace(11.0), color);
+        (galley, color)
+    });
+    let badge_w = badge.as_ref().map(|(g, _)| 8.0 + g.size().x).unwrap_or(0.0);
+    let name_avail = if proj_avail - badge_w >= 40.0 {
+        proj_avail - badge_w
+    } else {
+        proj_avail
+    };
+    let mut name_text = model.project_name.clone();
+    let mut name_galley =
+        ui.painter()
+            .layout_no_wrap(name_text.clone(), FontId::proportional(13.0), proj_color);
+    if name_galley.size().x > name_avail {
+        name_text = truncate_to_width(ui, &model.project_name, 13.0, name_avail);
+        name_galley =
+            ui.painter()
+                .layout_no_wrap(name_text, FontId::proportional(13.0), proj_color);
     }
     let name_w = name_galley.size().x;
     let name_h = name_galley.size().y;
     ui.painter()
         .galley(Pos2::new(x, cy - name_h * 0.5), name_galley, proj_color);
     x += name_w;
+
+    if let Some((g, color)) = badge {
+        let size = g.size();
+        if x + 8.0 + size.x <= proj_max_right {
+            ui.painter()
+                .galley(Pos2::new(x + 8.0, cy - size.y * 0.5), g, color);
+            x += 8.0 + size.x;
+        }
+    }
 
     if layout.show_project_meta {
         if let Some(meta) = &model.project_meta {
@@ -721,11 +865,8 @@ pub fn show(
                 );
                 let mh = meta_galley.size().y;
                 let mw = meta_galley.size().x;
-                ui.painter().galley(
-                    Pos2::new(x + 8.0, cy - mh * 0.5),
-                    meta_galley,
-                    active_muted,
-                );
+                ui.painter()
+                    .galley(Pos2::new(x + 8.0, cy - mh * 0.5), meta_galley, active_muted);
                 x += 8.0 + mw;
             }
         }
@@ -777,7 +918,22 @@ pub fn show(
         actions.push(TitlebarAction::OpenSettings);
     }
 
-    if tool_icon_button(
+    if model.entry {
+        // Shown disabled so the right zone keeps its fixed width and order.
+        let resp = ui.interact(
+            right_toggle_rect,
+            ui.id().with("tb_panel_right"),
+            Sense::hover(),
+        );
+        icons::panel_toggle(
+            ui.painter(),
+            right_toggle_rect.center(),
+            false,
+            false,
+            t.muted.gamma_multiply(0.35),
+        );
+        resp.on_hover_text(ENTRY_REVIEW_TOOLTIP);
+    } else if tool_icon_button(
         ui,
         t,
         right_toggle_rect,
@@ -824,8 +980,14 @@ pub fn show(
         Some(model.connection_label_compact.as_str())
     };
 
-    let sb_galley = sb_label.map(|s| ui.painter().layout_no_wrap(s.into(), FontId::proportional(12.0), sb_color));
-    let cn_galley = cn_label.map(|s| ui.painter().layout_no_wrap(s.into(), FontId::proportional(12.0), active_ink));
+    let sb_galley = sb_label.map(|s| {
+        ui.painter()
+            .layout_no_wrap(s.into(), FontId::proportional(12.0), sb_color)
+    });
+    let cn_galley = cn_label.map(|s| {
+        ui.painter()
+            .layout_no_wrap(s.into(), FontId::proportional(12.0), active_ink)
+    });
 
     let sb_w = 16.0 + sb_galley.as_ref().map(|g| 5.0 + g.size().x).unwrap_or(0.0);
     let cn_w = 8.0 + cn_galley.as_ref().map(|g| 6.0 + g.size().x).unwrap_or(0.0);
@@ -889,8 +1051,11 @@ pub fn show(
             .circle_filled(Pos2::new(cn_rect.left() + 4.0, cy), 3.5, cn_dot_color);
         if let Some(g) = cn_galley {
             let gh = g.size().y;
-            ui.painter()
-                .galley(Pos2::new(cn_rect.left() + 14.0, cy - gh * 0.5), g, active_ink);
+            ui.painter().galley(
+                Pos2::new(cn_rect.left() + 14.0, cy - gh * 0.5),
+                g,
+                active_ink,
+            );
         }
         if cn_resp.hovered() {
             ui.painter().line_segment(
@@ -919,9 +1084,9 @@ pub fn show(
 }
 
 fn truncate_to_width(ui: &Ui, text: &str, font_size: f32, max_w: f32) -> String {
-    let full = ui
-        .painter()
-        .layout_no_wrap(text.into(), FontId::proportional(font_size), Color32::WHITE);
+    let full =
+        ui.painter()
+            .layout_no_wrap(text.into(), FontId::proportional(font_size), Color32::WHITE);
     if full.size().x <= max_w {
         return text.to_string();
     }
@@ -1171,8 +1336,7 @@ mod tests {
             connected: true,
             ..Default::default()
         };
-        let model =
-            TitlebarModel::from_state(&snap, &ir, &bus, ReviewMode::Docked, false, false);
+        let model = TitlebarModel::from_state(&snap, &ir, &bus, ReviewMode::Docked, false, false);
 
         for w in [760.0_f32, 899.0, 900.0, 1279.0, 1280.0] {
             let l = compute_layout(&model, w);
@@ -1580,6 +1744,257 @@ mod tests {
                 .any(|c| matches!(c, ViewportCommand::Maximized(_))),
             "double-click on gear must not emit Maximized, got {cmds_gear:?}"
         );
+    }
+
+    fn demo_model() -> TitlebarModel {
+        TitlebarModel::from_state(
+            &sample_status(Some("on"), Some("on"), "demo"),
+            &ir_with_backend("docker"),
+            &BusState::default(),
+            ReviewMode::Docked,
+            false,
+            false,
+        )
+    }
+
+    /// Press at `pos`, optionally move to `to`, then release; returns the merged output.
+    fn gesture(
+        ctx: &egui::Context,
+        logo: &TextureHandle,
+        model: &TitlebarModel,
+        pos: Pos2,
+        to: Option<Pos2>,
+        time: f64,
+    ) -> (Vec<TitlebarAction>, Vec<ViewportCommand>) {
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut acts = Vec::new();
+        let mut cmds = Vec::new();
+        let mut frames = vec![vec![Event::PointerMoved(pos), button(pos, true)]];
+        if let Some(to) = to {
+            frames.push(vec![Event::PointerMoved(to)]);
+        }
+        frames.push(vec![button(to.unwrap_or(pos), false)]);
+        for (k, events) in frames.into_iter().enumerate() {
+            let (a, c) =
+                run_titlebar_frame(ctx, logo, model, events, false, time + 0.05 * k as f64);
+            acts.extend(a);
+            cmds.extend(c);
+        }
+        (acts, cmds)
+    }
+
+    #[test]
+    fn t1_menu_trigger_is_left_of_logo_and_wins_click_without_drag() {
+        let ctx = egui::Context::default();
+        let logo = dummy_logo(&ctx);
+        let model = demo_model();
+        let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, TITLEBAR_H));
+        let trigger = menu_trigger_rect(bar);
+        assert_eq!(trigger.size(), Vec2::splat(TOOL_BTN));
+        assert!((trigger.left() - 8.0).abs() < 0.01);
+        let _ = run_titlebar_frame(&ctx, &logo, &model, vec![], false, 0.0);
+
+        let (acts, cmds) = gesture(&ctx, &logo, &model, trigger.center(), None, 1.0);
+        assert_eq!(acts, vec![TitlebarAction::ToggleAppMenu]);
+        assert!(!cmds.contains(&ViewportCommand::StartDrag));
+
+        let start = trigger.center();
+        let (acts, cmds) = gesture(
+            &ctx,
+            &logo,
+            &model,
+            start,
+            Some(start + Vec2::new(40.0, 0.0)),
+            2.0,
+        );
+        assert!(
+            !cmds.contains(&ViewportCommand::StartDrag),
+            "a drag from the trigger never moves the window"
+        );
+        assert!(!acts.contains(&TitlebarAction::ToggleSidebar));
+
+        let empty = Pos2::new(420.0, 20.0);
+        let (_, cmds) = gesture(
+            &ctx,
+            &logo,
+            &model,
+            empty,
+            Some(empty + Vec2::new(16.0, 0.0)),
+            3.0,
+        );
+        assert!(cmds.contains(&ViewportCommand::StartDrag));
+    }
+
+    #[test]
+    fn t2_drag_and_double_click_suppressed_while_menu_open() {
+        let ctx = egui::Context::default();
+        let logo = dummy_logo(&ctx);
+        let mut model = demo_model();
+        model.menu_open = true;
+        let _ = run_titlebar_frame(&ctx, &logo, &model, vec![], false, 0.0);
+        ctx.memory_mut(|m| m.open_popup(crate::menu::popup_id()));
+
+        let empty = Pos2::new(420.0, 20.0);
+        let (_, drag) = gesture(
+            &ctx,
+            &logo,
+            &model,
+            empty,
+            Some(empty + Vec2::new(16.0, 0.0)),
+            1.0,
+        );
+        assert!(!drag.contains(&ViewportCommand::StartDrag));
+        let (_, c1) = gesture(&ctx, &logo, &model, empty, None, 3.0);
+        let (_, c2) = gesture(&ctx, &logo, &model, empty, None, 3.2);
+        assert!(
+            !c1.iter()
+                .chain(c2.iter())
+                .any(|c| matches!(c, ViewportCommand::Maximized(_))),
+            "double-click maximize is off while the menu is open"
+        );
+
+        let trigger = menu_trigger_rect(Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(1280.0, TITLEBAR_H),
+        ));
+        let (acts, _) = gesture(&ctx, &logo, &model, trigger.center(), None, 5.0);
+        assert_eq!(
+            acts,
+            vec![TitlebarAction::ToggleAppMenu],
+            "the trigger still closes the menu"
+        );
+    }
+
+    #[test]
+    fn t3_min_drag_gap_holds_with_menu_trigger_at_760_900_1280() {
+        let long = "a".repeat(60);
+        let mut snap = sample_status(Some("on"), Some("on"), &long);
+        if let Some(p) = snap.host.as_mut().and_then(|h| h.project.as_mut()) {
+            p.kind = "github".into();
+        }
+        let workspace = TitlebarModel::from_state(
+            &snap,
+            &ir_with_backend("docker"),
+            &BusState {
+                connected: true,
+                ..Default::default()
+            },
+            ReviewMode::Docked,
+            false,
+            false,
+        );
+        assert_eq!(workspace.source_badge, Some(SourceBadge::Github));
+        let entry = workspace.clone().on_entry();
+        for model in [&workspace, &entry] {
+            for w in [760.0_f32, 900.0, 1280.0] {
+                let l = compute_layout(model, w);
+                assert!(
+                    l.drag_gap >= MIN_DRAG_GAP - 0.5,
+                    "entry={} width {w}: drag gap {}",
+                    model.entry,
+                    l.drag_gap
+                );
+                assert!(l.left_w >= MENU_PAD + TOOL_BTN + ITEM_GAP + 18.0);
+            }
+        }
+        let wl = compute_layout(&workspace, 1280.0);
+        let el = compute_layout(&entry, 1280.0);
+        assert!(
+            el.left_w < wl.left_w,
+            "Entry gives panel-left back to the drag gap"
+        );
+    }
+
+    #[test]
+    fn t4_right_zone_order_unchanged_on_entry_and_workspace() {
+        let ctx = egui::Context::default();
+        let logo = dummy_logo(&ctx);
+        let workspace = demo_model();
+        let entry = demo_model().on_entry();
+        for model in [&workspace, &entry] {
+            for w in [760.0_f32, 1000.0, 1440.0] {
+                assert_eq!(compute_layout(model, w).right_w, RIGHT_ZONE_W);
+            }
+        }
+        let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, TITLEBAR_H));
+        let z = right_zone_rects(bar);
+        let _ = run_titlebar_frame(&ctx, &logo, &entry, vec![], false, 0.0);
+        let (acts, _) = gesture(&ctx, &logo, &entry, z.settings.center(), None, 1.0);
+        assert_eq!(
+            acts,
+            vec![TitlebarAction::OpenSettings],
+            "Settings works on Entry"
+        );
+        let (acts, _) = gesture(&ctx, &logo, &entry, z.panel_right.center(), None, 2.0);
+        assert!(acts.is_empty(), "panel-right is disabled on Entry");
+        let _ = run_titlebar_frame(&ctx, &logo, &workspace, vec![], false, 2.8);
+        let (acts, _) = gesture(&ctx, &logo, &workspace, z.panel_right.center(), None, 3.0);
+        assert_eq!(acts, vec![TitlebarAction::ToggleReview]);
+    }
+
+    #[test]
+    fn t4_panel_right_disabled_on_entry_has_tooltip() {
+        assert_eq!(
+            ENTRY_REVIEW_TOOLTIP,
+            "Open a project to use the Review pane"
+        );
+        let entry = demo_model().on_entry();
+        assert!(!entry.review_open && !entry.review_unseen_pulse);
+        assert_eq!(EXIT_MENU_LABEL, "Exit    Alt+F4");
+    }
+
+    #[test]
+    fn t9_titlebar_breadcrumb_shows_start_on_entry_and_name_plus_badge_in_workspace() {
+        let ws = demo_model();
+        assert!(ws.has_project && !ws.entry);
+        assert_eq!(ws.project_name, "demo");
+        assert_eq!(
+            ws.source_badge, None,
+            "sandbox chat projects carry no badge"
+        );
+
+        let entry = ws.clone().on_entry();
+        assert_eq!(entry.project_name, ENTRY_CRUMB);
+        assert!(!entry.has_project && entry.project_meta.is_none());
+        assert_eq!(entry.project_tooltip, "No project open");
+
+        for (kind, want) in [
+            ("upload", Some("LOCAL")),
+            ("local", Some("LOCAL")),
+            ("clone", Some("GIT")),
+            ("ssh", Some("SSH")),
+            ("github", Some("GITHUB")),
+            ("chat", None),
+        ] {
+            assert_eq!(
+                SourceBadge::from_kind(kind).map(SourceBadge::label),
+                want,
+                "{kind}"
+            );
+        }
+
+        let ctx = egui::Context::default();
+        let logo = dummy_logo(&ctx);
+        let _ = run_titlebar_frame(&ctx, &logo, &entry, vec![], false, 0.0);
+        // Workspace panel-left sits at 8 + 28 + 8 + 18 + 8 + wordmark + 10.
+        let mut hit_sidebar = false;
+        for x in (90..200).step_by(6) {
+            let (acts, _) = gesture(
+                &ctx,
+                &logo,
+                &entry,
+                Pos2::new(x as f32, 20.0),
+                None,
+                1.0 + x as f64,
+            );
+            hit_sidebar |= acts.contains(&TitlebarAction::ToggleSidebar);
+        }
+        assert!(!hit_sidebar, "no sidebar toggle on Entry");
     }
 
     #[test]

@@ -495,6 +495,45 @@ pub fn ensure_chat_project(slot: Arc<Mutex<ChatState>>) {
         .ok();
 }
 
+/// `POST /api/project/close`. Blocking; call it from a worker thread.
+pub fn close_project_blocking(req: &crate::close_guard::CloseRequest) -> Result<(), String> {
+    let body = json!({
+        "target_action": req.target_action.as_str(),
+        "force_stop_turn": req.force_stop_turn,
+    });
+    let (code, value) = post_once("/api/project/close", "/project/close", Some(body))?;
+    close_result(code, &value)
+}
+
+fn close_result(code: u16, value: &Value) -> Result<(), String> {
+    if (200..300).contains(&code) && value.get("ok").and_then(Value::as_bool) != Some(false) {
+        return Ok(());
+    }
+    let error = value.get("error").and_then(Value::as_str).unwrap_or("");
+    Err(match error {
+        "turn_busy" => "the agent is still running a turn".into(),
+        "live_targets_active" => {
+            let n = value
+                .get("live_targets")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            format!("live targets are still running ({n})")
+        }
+        _ => {
+            let detail = value
+                .get("detail")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(error);
+            if detail.is_empty() {
+                format!("HTTP {code}")
+            } else {
+                format!("HTTP {code}: {detail}")
+            }
+        }
+    })
+}
+
 pub fn send_message(slot: Arc<Mutex<ChatState>>, message: String) {
     let message = message.trim().to_string();
     if message.is_empty() {
@@ -703,6 +742,37 @@ pub fn export_markdown(messages: &[ChatMessage]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_result_maps_b1_replies() {
+        assert_eq!(
+            close_result(200, &json!({ "ok": true, "noop": false })),
+            Ok(())
+        );
+        assert_eq!(
+            close_result(200, &json!({ "ok": true, "noop": true })),
+            Ok(())
+        );
+        assert_eq!(
+            close_result(409, &json!({ "ok": false, "error": "turn_busy" })),
+            Err("the agent is still running a turn".into())
+        );
+        assert_eq!(
+            close_result(
+                409,
+                &json!({ "ok": false, "error": "live_targets_active", "live_targets": 2 })
+            ),
+            Err("live targets are still running (2)".into())
+        );
+        assert_eq!(
+            close_result(
+                400,
+                &json!({ "error": "bad_request", "detail": "bad target" })
+            ),
+            Err("HTTP 400: bad target".into())
+        );
+        assert_eq!(close_result(502, &Value::Null), Err("HTTP 502".into()));
+    }
 
     #[test]
     fn legacy_role_text_transcript_still_parses_with_primary_defaults() {

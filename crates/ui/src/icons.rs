@@ -449,6 +449,15 @@ pub fn paint_queue_icon(p: &Painter, c: Pos2, color: Color32) {
     ));
 }
 
+/// Titlebar app menu: three 12 pt horizontal strokes, 4.5 pt apart.
+pub fn paint_menu(p: &Painter, c: Pos2, color: Color32) {
+    let c = snap_center(p, c);
+    let stroke = Stroke::new(1.5_f32, color);
+    for dy in [-4.5_f32, 0.0, 4.5] {
+        p.line_segment([c + Vec2::new(-6.0, dy), c + Vec2::new(6.0, dy)], stroke);
+    }
+}
+
 /// Plus (New / attach): snapped orthogonal cross.
 pub fn paint_plus(p: &Painter, c: Pos2, color: Color32) {
     let c = snap_center(p, c);
