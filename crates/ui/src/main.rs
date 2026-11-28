@@ -2012,6 +2012,7 @@ impl PetardApp {
                             run.and_then(|r| r.substate)
                                 == Some(transport::RunSubstate::WaitingModel),
                         );
+                        ws.chat_view.stream.sync_live_run(run);
                         let focus_now = std::mem::take(&mut ws.focus_chat_composer);
                         chat_actions = chat::draw_agents_page(
                             ui,

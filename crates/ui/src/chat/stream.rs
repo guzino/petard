@@ -17,6 +17,7 @@ use super::layout;
 use super::timeline::{self, TimelineLink};
 use crate::icons;
 use crate::theme::Tokens;
+use crate::transport::{RunSnapshot, RunState, RunSubstate};
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, Vec2,
@@ -82,6 +83,8 @@ pub struct StreamState {
     pub copied_feedback: Option<(String, Instant)>,
     /// Start instant while `RunSubstate::WaitingModel` is active, for live `"Thinking Ns"`.
     pub waiting_model_since: Option<Instant>,
+    /// Host run state for the active turn's status line; `None` when the host is unknown.
+    pub live_run: Option<LiveRun>,
     /// User message text queued for composer reuse when the user clicks `Reuse`.
     pending_reuse: Option<String>,
     /// Deep links clicked during the current frame, drained by `main.rs`.
@@ -105,6 +108,7 @@ impl Default for StreamState {
             expanded_code: HashSet::new(),
             copied_feedback: None,
             waiting_model_since: None,
+            live_run: None,
             pending_reuse: None,
             pending_links: Vec::new(),
         }
@@ -145,6 +149,17 @@ impl StreamState {
             (false, true) => self.waiting_model_since = None,
             _ => {}
         }
+    }
+
+    /// Copies what the active turn's status line needs from the latest run snapshot.
+    pub fn sync_live_run(&mut self, run: Option<&RunSnapshot>) {
+        self.live_run = run.map(|r| LiveRun {
+            state: r.state,
+            substate: r.substate,
+            used: r.rounds.used,
+            budget: r.rounds.budget,
+            nudge: r.rounds.nudge,
+        });
     }
 
     pub fn take_pending_reuse(&mut self) -> Option<String> {
@@ -610,7 +625,12 @@ fn assistant_message(
     render_gate_resolutions(ui, t, &msg.gate_resolutions, &mut state.pending_links);
 
     if msg.is_placeholder() {
-        ui.add(Label::new(RichText::new(&msg.text).size(13.5).color(t.muted).italics()).wrap());
+        let live = is_active_assistant
+            .then_some(state.live_run.as_ref())
+            .flatten()
+            .and_then(|run| live_status_line(run, msg));
+        let text = live.as_deref().unwrap_or(&msg.text);
+        ui.add(Label::new(RichText::new(text).size(13.5).color(t.muted).italics()).wrap());
     } else {
         let md_out = markdown::render(
             ui,
@@ -663,6 +683,48 @@ fn assistant_message(
             }
         });
     }
+}
+
+/// Run fields behind the active turn's status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveRun {
+    pub state: RunState,
+    pub substate: Option<RunSubstate>,
+    pub used: u32,
+    pub budget: u32,
+    pub nudge: u32,
+}
+
+/// What the active turn is doing right now, for the line under its timeline, for example
+/// `Running exec_test... (round 12 / 8 +4)`. `None` once the run is no longer in a turn, so
+/// the host's own placeholder text shows instead.
+pub fn live_status_line(run: &LiveRun, msg: &ChatMessage) -> Option<String> {
+    let running_tool = || {
+        msg.tool_steps
+            .iter()
+            .rev()
+            .find(|s| s.status.as_deref() == Some("running") && !s.name.is_empty())
+            .map(|s| format!("Running {}", s.name))
+    };
+    let activity = match (run.state, run.substate) {
+        (RunState::Pausing, _) => "Pausing".to_string(),
+        (RunState::Paused, _) => "Paused".to_string(),
+        (RunState::Stopping, _) => "Stopping".to_string(),
+        (RunState::Running, Some(RunSubstate::WaitingModel)) => "Waiting for the model".into(),
+        (RunState::Running, Some(RunSubstate::WaitingTool)) => {
+            running_tool().unwrap_or_else(|| "Running tools".into())
+        }
+        (RunState::Running, Some(RunSubstate::Interrupting)) => "Interrupting the target".into(),
+        (RunState::Running, Some(RunSubstate::Starting)) => "Starting the turn".into(),
+        (RunState::Running, _) => running_tool().unwrap_or_else(|| "Working".into()),
+        (RunState::Idle | RunState::AwaitingReview | RunState::Error, _) => return None,
+    };
+    let round = match (run.used, run.nudge) {
+        (0, _) => return Some(format!("{activity}...")),
+        (used, 0) => format!("round {used} / {}", run.budget),
+        (used, nudge) => format!("round {used} / {} +{nudge}", run.budget),
+    };
+    Some(format!("{activity}... ({round})"))
 }
 
 /// Formats optional assistant footer metadata (`rounds`, `duration_ms`, token `usage`).
@@ -763,6 +825,144 @@ fn jump_pill(ui: &mut Ui, t: &Tokens, stream: Rect, new_output: bool) -> bool {
 mod tests {
     use super::*;
     use crate::chat::client::{ChatToolStep, ThinkingSegment, TokenUsage};
+
+    fn live(state: RunState, substate: Option<RunSubstate>, used: u32, nudge: u32) -> LiveRun {
+        LiveRun {
+            state,
+            substate,
+            used,
+            budget: 8,
+            nudge,
+        }
+    }
+
+    fn running_placeholder(steps: &[(&str, &str)]) -> ChatMessage {
+        let mut msg = ChatMessage::local("assistant", "Running model tool loop against control...");
+        msg.status = Some("running".into());
+        msg.tool_steps = steps
+            .iter()
+            .map(|(name, status)| ChatToolStep {
+                name: (*name).into(),
+                status: Some((*status).into()),
+                ..Default::default()
+            })
+            .collect();
+        msg
+    }
+
+    #[test]
+    fn live_status_line_names_the_running_tool_and_round() {
+        let msg = running_placeholder(&[("workspace_patch", "ok"), ("exec_test", "running")]);
+        let run = |sub, used, nudge| live(RunState::Running, sub, used, nudge);
+        assert_eq!(
+            live_status_line(&run(Some(RunSubstate::WaitingTool), 12, 4), &msg).as_deref(),
+            Some("Running exec_test... (round 12 / 8 +4)")
+        );
+        assert_eq!(
+            live_status_line(&run(Some(RunSubstate::WaitingModel), 5, 0), &msg).as_deref(),
+            Some("Waiting for the model... (round 5 / 8)")
+        );
+        assert_eq!(
+            live_status_line(&run(Some(RunSubstate::Starting), 0, 0), &msg).as_deref(),
+            Some("Starting the turn...")
+        );
+        let idle_tools = running_placeholder(&[("exec_test", "ok")]);
+        assert_eq!(
+            live_status_line(&run(Some(RunSubstate::WaitingTool), 3, 0), &idle_tools).as_deref(),
+            Some("Running tools... (round 3 / 8)")
+        );
+        assert_eq!(
+            live_status_line(&run(None, 3, 0), &idle_tools).as_deref(),
+            Some("Working... (round 3 / 8)")
+        );
+        assert_eq!(
+            live_status_line(&live(RunState::Paused, None, 2, 0), &msg).as_deref(),
+            Some("Paused... (round 2 / 8)")
+        );
+        for done in [RunState::Idle, RunState::AwaitingReview, RunState::Error] {
+            assert_eq!(
+                live_status_line(&live(done, None, 9, 1), &msg),
+                None,
+                "{done:?}"
+            );
+        }
+        assert!(
+            live_status_line(&run(Some(RunSubstate::WaitingTool), 12, 4), &msg)
+                .unwrap()
+                .is_ascii()
+        );
+    }
+
+    #[test]
+    fn active_placeholder_shows_live_status_and_falls_back_to_host_text() {
+        let msg = running_placeholder(&[("exec_test", "running")]);
+        let texts = |state: &mut StreamState| {
+            let ctx = egui::Context::default();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let t = Tokens::default();
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(900.0, 600.0),
+                    )),
+                    ..Default::default()
+                };
+                let out = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            std::slice::from_ref(&msg),
+                            StreamGeom {
+                                col_w: 760.0,
+                                side_pad: 50.0,
+                            },
+                            state,
+                        );
+                    });
+                });
+                texts = out
+                    .shapes
+                    .iter()
+                    .filter_map(|c| match &c.shape {
+                        egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+            }
+            texts
+        };
+
+        let mut state = StreamState::default();
+        let host = texts(&mut state);
+        assert!(host.iter().any(|s| s == &msg.text), "{host:?}");
+
+        let mut snap = RunSnapshot {
+            state: RunState::Running,
+            substate: Some(RunSubstate::WaitingTool),
+            ..Default::default()
+        };
+        snap.rounds.used = 12;
+        snap.rounds.budget = 8;
+        snap.rounds.nudge = 4;
+        state.sync_live_run(Some(&snap));
+        let shown = texts(&mut state);
+        assert!(
+            shown
+                .iter()
+                .any(|s| s == "Running exec_test... (round 12 / 8 +4)"),
+            "{shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|s| s == &msg.text),
+            "static text replaced"
+        );
+
+        state.sync_live_run(None);
+        assert!(texts(&mut state).iter().any(|s| s == &msg.text));
+    }
 
     #[test]
     fn scrolling_up_unpins_and_new_messages_raise_new_output() {

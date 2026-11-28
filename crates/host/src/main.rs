@@ -1315,8 +1315,8 @@ pub(crate) fn spawn_chat_turn_locked(
     true
 }
 
-const MODEL_TURN_PLACEHOLDER: &str = "Running model tool loop against control…";
-const STUB_TURN_PLACEHOLDER: &str = "Running stub host turn (launch / get_regs / project)…";
+const MODEL_TURN_PLACEHOLDER: &str = "Running model tool loop against control...";
+const STUB_TURN_PLACEHOLDER: &str = "Running stub host turn (launch / get_regs / project)...";
 
 #[cfg(test)]
 pub(crate) fn turn_placeholder(model_ready: bool) -> ChatMessage {
@@ -4098,6 +4098,16 @@ pub(crate) mod tests {
         last_turn_placeholder(&mut chat).unwrap().text = "done".into();
         assert_eq!(chat[1].text, "done");
         assert!(last_turn_placeholder(&mut chat).is_none());
+    }
+
+    #[test]
+    fn turn_placeholders_are_ascii_and_still_recognized() {
+        for model_ready in [true, false] {
+            let mut chat = vec![turn_placeholder(model_ready)];
+            assert!(chat[0].text.is_ascii(), "{:?}", chat[0].text);
+            assert!(chat[0].text.ends_with("..."));
+            assert!(last_turn_placeholder(&mut chat).is_some());
+        }
     }
 
     #[tokio::test]
