@@ -27,6 +27,19 @@ pub const CONTEXT_PACK_MAX_CHARS: usize = 12_000;
 pub const CONTEXT_PACK_RECENT_OPS: usize = 8;
 pub const TOOL_RESULT_MAX_CHARS_DIAGNOSE: usize = 4_000;
 pub const TOOL_RESULT_MAX_CHARS_MECHANICAL: usize = 1_500;
+pub const TOOL_RESULT_MAX_CHARS_WORKSPACE_READ: usize = 32_000;
+
+/// Character cap applied when serializing a tool result into the model prompt.
+/// `workspace_read` gets a larger cap so ranged reads of large files are not clipped at 4k.
+pub fn tool_result_max_chars(tool_name: &str, mechanical: bool) -> usize {
+    if tool_name == "workspace_read" {
+        TOOL_RESULT_MAX_CHARS_WORKSPACE_READ
+    } else if mechanical {
+        TOOL_RESULT_MAX_CHARS_MECHANICAL
+    } else {
+        TOOL_RESULT_MAX_CHARS_DIAGNOSE
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -595,11 +608,13 @@ pub fn workspace_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "workspace_read",
-                "description": "Read a UTF-8 file under the active project workspace (relative path).",
+                "description": "Read a UTF-8 file under the active project workspace (relative path). For large files, pass optional 1-indexed start_line and max_lines (capped at 400) to read exact slices; returns total_lines, start_line, end_line, and truncated metadata.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string" }
+                        "path": { "type": "string" },
+                        "start_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed starting line (default 1)" },
+                        "max_lines": { "type": "integer", "minimum": 1, "maximum": 400, "description": "Optional max lines to return (capped at 400)" }
                     },
                     "required": ["path"]
                 }
@@ -609,7 +624,7 @@ pub fn workspace_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "workspace_write",
-                "description": "Write a UTF-8 file under the active project workspace (relative path). Creates parent dirs. Promote a proven live fix into durable source before rebuild/verify and before ending. For wrong live values / traps: call write_memory and verify under the debugger BEFORE this promote.",
+                "description": "Write a full UTF-8 file under the active project workspace (relative path). Creates parent dirs. Prefer workspace_patch when editing existing files (especially large files) so you do not overwrite unrelated lines. For wrong live values / traps: call write_memory and verify under the debugger BEFORE promoting.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -621,13 +636,35 @@ pub fn workspace_tool_schemas() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "workspace_patch",
+                "description": "Surgically replace an exact substring in an existing UTF-8 file under the active project workspace. Prefer this over workspace_write for existing files. Fails if old_string matches 0 times or (when replace_all is false) more than 1 time.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "old_string": { "type": "string", "description": "Exact non-empty substring to find" },
+                        "new_string": { "type": "string", "description": "Replacement text (must differ from old_string)" },
+                        "replace_all": { "type": "boolean", "default": false, "description": "Replace every occurrence instead of requiring a unique match" },
+                        "rationale": { "type": "string", "description": "Optional one-line reason, shown to the human reviewer with the live diff" }
+                    },
+                    "required": ["path", "old_string", "new_string"]
+                }
+            }
+        }),
     ]
+}
+
+pub fn is_workspace_write_tool(name: &str) -> bool {
+    matches!(name, "workspace_write" | "workspace_patch")
 }
 
 pub fn is_workspace_tool(name: &str) -> bool {
     matches!(
         name,
-        "workspace_list" | "workspace_read" | "workspace_write"
+        "workspace_list" | "workspace_read" | "workspace_write" | "workspace_patch"
     )
 }
 
@@ -770,10 +807,13 @@ pub fn system_prompt(
          \n\
          Library / unit-test repos (no runnable target to launch, for example a Cargo \
          library crate): do not force launch, write_memory or run_binary. Loop: \
-         workspace_read, workspace_write the fix (plus a unit test when useful), then \
-         exec_test kind=fmt, kind=clippy and kind=test until they pass, then project. \
-         A passing exec_test after workspace_write is valid verification and is recorded \
-         as Test evidence in Human Review.\n\
+         workspace_read (use start_line and max_lines for large files), workspace_patch \
+         existing files (or workspace_write for new files) to apply the fix and unit tests, \
+         then exec_test kind=fmt, kind=clippy and kind=test until they pass, then project. \
+         Never overwrite a large existing file with a truncated workspace_write; use \
+         workspace_patch with exact surrounding context. \
+         A passing exec_test after workspace_write or workspace_patch is valid verification \
+         and is recorded as Test evidence in Human Review.\n\
          Always reset first if a previous target may linger. Prefer short tool \
          sequences. Reply briefly in plain language after tools finish.",
     );
@@ -969,7 +1009,7 @@ pub fn is_inspect_tool(name: &str) -> bool {
 /// After live write_memory, push promote in one continue; host closes verify/project.
 pub fn hot_path_after_live_proof(tools: &[String]) -> Option<&'static str> {
     let has_wm = tools.iter().any(|t| t == "write_memory");
-    let has_ww = tools.iter().any(|t| t == "workspace_write");
+    let has_ww = tools.iter().any(|t| is_workspace_write_tool(t));
     let has_project = tools.iter().any(|t| t == "project");
     if has_wm && (!has_ww || !has_project) {
         Some(
@@ -992,12 +1032,12 @@ pub fn close_loop_gap(
     run_binary_ok_after_write: Option<bool>,
 ) -> Option<&'static str> {
     let has_wm = tools.iter().any(|t| t == "write_memory");
-    let has_ww = tools.iter().any(|t| t == "workspace_write");
+    let has_ww = tools.iter().any(|t| is_workspace_write_tool(t));
     let has_project = tools.iter().any(|t| t == "project");
     let has_dbg = tools.iter().any(|t| is_debugger_tool(t));
     let has_launch = tools.iter().any(|t| t == "launch" || t == "attach");
     let wm_i = tools.iter().position(|t| t == "write_memory");
-    let ww_i = tools.iter().position(|t| t == "workspace_write");
+    let ww_i = tools.iter().position(|t| is_workspace_write_tool(t));
 
     if has_ww && run_binary_ok_after_write == Some(false) {
         if tools.iter().any(|t| t == "exec_test") && !tools.iter().any(|t| t == "run_binary") {
@@ -1022,10 +1062,9 @@ pub fn close_loop_gap(
         );
     }
     // Promote-before-live-proof when no write_memory was later followed by a promote.
-    let wm_then_ww = tools
-        .iter()
-        .enumerate()
-        .any(|(i, t)| t == "write_memory" && tools[i + 1..].iter().any(|u| u == "workspace_write"));
+    let wm_then_ww = tools.iter().enumerate().any(|(i, t)| {
+        t == "write_memory" && tools[i + 1..].iter().any(|u| is_workspace_write_tool(u))
+    });
     if has_launch
         && has_wm
         && has_ww
@@ -1270,7 +1309,7 @@ pub const VERIFY_PASSED: &str = "#verify_passed";
 pub fn fix_loop_closed(tools: &[String], run_binary_ok_after_write: Option<bool>) -> bool {
     let last = |name: &str| tools.iter().rposition(|t| t == name);
     let (Some(ww), Some(verified), Some(project)) = (
-        last("workspace_write"),
+        tools.iter().rposition(|t| is_workspace_write_tool(t)),
         last(VERIFY_PASSED),
         last("project"),
     ) else {
@@ -1331,7 +1370,7 @@ pub fn host_local_mechanical_action(
     has_last_binary: bool,
 ) -> Option<HostLocalAction> {
     let has_wm = tools.iter().any(|t| t == "write_memory");
-    let has_ww = tools.iter().any(|t| t == "workspace_write");
+    let has_ww = tools.iter().any(|t| is_workspace_write_tool(t));
     let has_project = tools.iter().any(|t| t == "project");
     let has_dbg = tools.iter().any(|t| is_debugger_tool(t));
     if !has_ww || has_project {
@@ -1974,5 +2013,72 @@ mod tests {
         assert_eq!(legacy_step.thinking, None);
         assert_eq!(legacy_step.delay_ms, None);
         assert_eq!(legacy_step.usage, None);
+    }
+
+    #[test]
+    fn workspace_patch_is_classified_as_workspace_write_in_provider_policy() {
+        assert!(super::is_workspace_tool("workspace_patch"));
+        assert!(super::is_workspace_write_tool("workspace_patch"));
+        assert!(super::is_workspace_write_tool("workspace_write"));
+        assert!(!super::is_workspace_write_tool("workspace_read"));
+        assert!(!super::is_parallel_safe_tool("workspace_patch"));
+
+        let closed: Vec<String> = [
+            "workspace_read",
+            "workspace_patch",
+            "exec_test",
+            super::VERIFY_PASSED,
+            "project",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(super::fix_loop_closed(&closed, Some(true)));
+        assert_eq!(super::close_loop_gap(&closed, Some(true)), None);
+
+        // Without VERIFY_PASSED after workspace_patch, loop is NOT closed.
+        let unverified: Vec<String> = ["workspace_read", "workspace_patch", "exec_test", "project"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(!super::fix_loop_closed(&unverified, Some(true)));
+
+        // A later workspace_patch after VERIFY_PASSED re-opens the loop.
+        let patched_after_verify: Vec<String> = [
+            "workspace_patch",
+            "exec_test",
+            super::VERIFY_PASSED,
+            "workspace_patch",
+            "project",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(!super::fix_loop_closed(&patched_after_verify, Some(true)));
+
+        let no_project: Vec<String> = ["workspace_patch", "exec_test"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(super::close_loop_gap(&no_project, Some(true)).is_some());
+    }
+
+    #[test]
+    fn ranged_workspace_read_is_not_truncated_at_4k_diagnose_cap() {
+        let long_content = "x".repeat(12_000);
+        let payload = serde_json::json!({
+            "ok": true,
+            "path": "src/large.rs",
+            "start_line": 500,
+            "end_line": 650,
+            "total_lines": 1200,
+            "truncated": true,
+            "content": long_content,
+        });
+        let cap = super::tool_result_max_chars("workspace_read", false);
+        assert!(cap > super::TOOL_RESULT_MAX_CHARS_DIAGNOSE);
+        let serialized = super::truncate_tool_content(&payload, cap);
+        assert!(serialized.len() > 12_000);
+        assert!(!serialized.ends_with("(truncated)"));
     }
 }

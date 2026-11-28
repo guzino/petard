@@ -830,7 +830,7 @@ async fn model_turn_inner(
                             inspect: &mut InspectFreshness,
                             last_build: &mut Option<Value>,
                             last_bin: &mut Option<String>| {
-        if name == "workspace_write" {
+        if provider::is_workspace_write_tool(name) {
             *saw_ww = true;
             // New promote invalidates prior verify.
             *rb_ok = None;
@@ -1157,7 +1157,7 @@ async fn model_turn_inner(
             }
             // P3: after live proof + promote, start background rebuild while other
             // tools in this batch (and any model think) continue.
-            if name == "workspace_write"
+            if provider::is_workspace_write_tool(&name)
                 && turn_tools.iter().any(|t| t == "write_memory")
                 && last_build_args.is_some()
             {
@@ -1168,7 +1168,7 @@ async fn model_turn_inner(
                     &mut stats,
                 )
                 .await;
-            } else if name == "workspace_write" {
+            } else if provider::is_workspace_write_tool(&name) {
                 // New promote without live proof yet: drop stale speculative work.
                 if let Some(prev) = speculative.take() {
                     prev.handle.abort();
@@ -1214,11 +1214,8 @@ async fn model_turn_inner(
                 }
             }
             stats.ops = stats.ops.saturating_add(1);
-            let trunc = if provider::mechanical_phase(&turn_tools) {
-                provider::TOOL_RESULT_MAX_CHARS_MECHANICAL
-            } else {
-                provider::TOOL_RESULT_MAX_CHARS_DIAGNOSE
-            };
+            let trunc =
+                provider::tool_result_max_chars(&name, provider::mechanical_phase(&turn_tools));
             let content = provider::truncate_tool_content(&result, trunc);
             let id = if call_id.is_empty() {
                 format!("call_{}", stats.ops)
@@ -1275,7 +1272,9 @@ async fn model_turn_inner(
             // Mid-turn: launched and promoted with no live memory proof yet.
             if close_loop_nudges < 2 && !closed {
                 let has_launch = turn_tools.iter().any(|t| t == "launch" || t == "attach");
-                let has_ww = turn_tools.iter().any(|t| t == "workspace_write");
+                let has_ww = turn_tools
+                    .iter()
+                    .any(|t| provider::is_workspace_write_tool(t));
                 let has_wm = turn_tools.iter().any(|t| t == "write_memory");
                 if has_launch && has_ww && !has_wm {
                     tracing::info!("host mid-turn live-proof-before-promote nudge");
@@ -1501,7 +1500,7 @@ async fn model_turn_inner(
                     st.ops_started = st.ops_started.saturating_add(1);
                 }
                 stats.ops = stats.ops.saturating_add(1);
-                let trunc = provider::TOOL_RESULT_MAX_CHARS_MECHANICAL;
+                let trunc = provider::tool_result_max_chars(&name, true);
                 let content = provider::truncate_tool_content(&result, trunc);
                 let id = if call_id.is_empty() {
                     format!("call_{}", stats.ops)
@@ -1685,7 +1684,9 @@ async fn review_round(
 /// A rejection supersedes the proposed revision: the fix loop only closes again after a
 /// fresh promote, verify, and project, and host-local policy must not re-propose stale source.
 fn reopen_fix_loop(tools: &mut Vec<String>, saw_ww: &mut bool, rb_ok: &mut Option<bool>) {
-    tools.retain(|t| t != "workspace_write" && t != "project" && t != provider::VERIFY_PASSED);
+    tools.retain(|t| {
+        !provider::is_workspace_write_tool(t) && t != "project" && t != provider::VERIFY_PASSED
+    });
     *saw_ww = false;
     *rb_ok = None;
 }
@@ -1979,7 +1980,7 @@ async fn host_local_exec_one(
     )
     .await?;
     turn_tools.push(name.clone());
-    if name == "workspace_write" {
+    if provider::is_workspace_write_tool(&name) {
         *saw_ww = true;
         *rb_ok = None;
     } else if name == "exec_build" {
@@ -2424,6 +2425,18 @@ async fn execute_one_tool(
 
 fn host_local_args_summary(name: &str, args: &Value) -> String {
     match name {
+        "workspace_read" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            match (
+                args.get("start_line").and_then(|v| v.as_u64()),
+                args.get("max_lines").and_then(|v| v.as_u64()),
+            ) {
+                (Some(s), Some(m)) => format!("path={path}, lines={s}+{m}"),
+                (Some(s), None) => format!("path={path}, start_line={s}"),
+                (None, Some(m)) => format!("path={path}, max_lines={m}"),
+                (None, None) => format!("path={path}"),
+            }
+        }
         "workspace_write" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             let n = args
@@ -2432,6 +2445,20 @@ fn host_local_args_summary(name: &str, args: &Value) -> String {
                 .map(|s| s.len())
                 .unwrap_or(0);
             format!("path={path}, bytes={n}")
+        }
+        "workspace_patch" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let old_n = args
+                .get("old_string")
+                .and_then(|v| v.as_str())
+                .map(|s| s.len())
+                .unwrap_or(0);
+            let new_n = args
+                .get("new_string")
+                .and_then(|v| v.as_str())
+                .map(|s| s.len())
+                .unwrap_or(0);
+            format!("path={path}, old={old_n}B, new={new_n}B")
         }
         "exec_build" => {
             let src = args.get("source").and_then(|v| v.as_str()).unwrap_or("-");
@@ -2489,7 +2516,23 @@ async fn run_host_local_tool(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("path required"))?;
-            workspace_fs::read_file(&root, path)
+            let start_line = match args.get("start_line") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| anyhow!("start_line must be a positive integer"))?
+                        as usize,
+                ),
+            };
+            let max_lines = match args.get("max_lines") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| anyhow!("max_lines must be a positive integer"))?
+                        as usize,
+                ),
+            };
+            workspace_fs::read_file_range(&root, path, start_line, max_lines)
         }
         "workspace_write" => {
             let path = args
@@ -2506,6 +2549,31 @@ async fn run_host_local_tool(
             let rationale = args.get("rationale").and_then(|v| v.as_str());
             crate::review_touch(state, rel, op_id, rationale).await;
             Ok(written)
+        }
+        "workspace_patch" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("path required"))?;
+            let old_string = args
+                .get("old_string")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("old_string required"))?;
+            let new_string = args
+                .get("new_string")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("new_string required"))?;
+            let replace_all = args
+                .get("replace_all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let patched =
+                workspace_fs::patch_file(&root, path, old_string, new_string, replace_all)?;
+            drop(st);
+            let rel = patched["path"].as_str().unwrap_or(path);
+            let rationale = args.get("rationale").and_then(|v| v.as_str());
+            crate::review_touch(state, rel, op_id, rationale).await;
+            Ok(patched)
         }
         "exec_build" | "exec_test" | "run_binary" => {
             let profile = toolchain::ToolchainProfile::parse(
@@ -2980,5 +3048,42 @@ mod tests {
             assert_eq!(st.status, HostStatus::Idle);
             assert!(st.turn.is_none());
         }
+    }
+
+    #[test]
+    fn workspace_patch_counts_as_workspace_write_in_turn_helpers() {
+        let mut tools: Vec<String> = [
+            "workspace_patch",
+            "exec_test",
+            provider::VERIFY_PASSED,
+            "project",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (mut saw_ww, mut rb_ok) = (true, Some(true));
+        assert!(provider::fix_loop_closed(&tools, rb_ok));
+        reopen_fix_loop(&mut tools, &mut saw_ww, &mut rb_ok);
+        assert!(!saw_ww);
+        assert_eq!(rb_ok, None);
+        assert_eq!(tools, vec!["exec_test"]);
+
+        assert_eq!(
+            host_local_args_summary(
+                "workspace_patch",
+                &json!({ "path": "src/lib.rs", "old_string": "abc", "new_string": "defg" })
+            ),
+            "path=src/lib.rs, old=3B, new=4B"
+        );
+        assert_eq!(
+            host_local_args_summary(
+                "workspace_read",
+                &json!({ "path": "src/lib.rs", "start_line": 50, "max_lines": 80 })
+            ),
+            "path=src/lib.rs, lines=50+80"
+        );
+        let cls = crate::run_control::classify("workspace_patch");
+        assert_eq!(cls.class, "mutate-source");
+        assert!(cls.checkpoint && cls.intrusive);
     }
 }
