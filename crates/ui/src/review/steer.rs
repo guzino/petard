@@ -16,8 +16,8 @@ use crate::review::{
 };
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, Key, Layout, Modifiers, Pos2, RichText, Stroke,
-    Ui, Vec2,
+    self, Align, Color32, CornerRadius, CursorIcon, Key, Layout, Modifiers, RichText, Stroke, Ui,
+    Vec2,
 };
 use std::sync::{Arc, Mutex};
 
@@ -229,15 +229,7 @@ pub fn draw_steer_upper_chrome(
         return;
     }
 
-    let sep_y = ui.cursor().top() + 1.0;
-    ui.painter().line_segment(
-        [
-            Pos2::new(ui.max_rect().left(), sep_y),
-            Pos2::new(ui.max_rect().right(), sep_y),
-        ],
-        Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
-    );
-    ui.add_space(5.0);
+    ui.add_space(4.0);
 
     // 1. Active constraint chips (bounded scroll if many constraints wrap).
     if !active_constraints.is_empty() {
@@ -305,15 +297,7 @@ pub fn draw_steer_action_row(
     state: &mut ReviewViewState,
     actions: &mut Vec<ReviewAction>,
 ) {
-    let sep_y = ui.cursor().top() + 1.0;
-    ui.painter().line_segment(
-        [
-            Pos2::new(ui.max_rect().left(), sep_y),
-            Pos2::new(ui.max_rect().right(), sep_y),
-        ],
-        Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
-    );
-    ui.add_space(5.0);
+    ui.add_space(4.0);
 
     let busy = state.action_in_flight;
     let is_approved = matches!(

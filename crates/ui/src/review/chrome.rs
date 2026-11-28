@@ -8,9 +8,7 @@ use crate::icons;
 use crate::review::feed::{EvidenceFlow, ProjectionViewDto, TestResultItemDto, VerificationBadge};
 use crate::review::{ReviewAction, ReviewViewState};
 use crate::theme::Tokens;
-use eframe::egui::{
-    self, Align, CornerRadius, CursorIcon, Layout, Pos2, RichText, Stroke, Ui, Vec2,
-};
+use eframe::egui::{self, Align, CornerRadius, CursorIcon, Layout, RichText, Stroke, Ui, Vec2};
 
 /// Returns `true` when a test ran on an older tree hash (or is explicitly marked stale).
 pub fn is_test_stale(test: &TestResultItemDto, view: &ProjectionViewDto) -> bool {
@@ -235,16 +233,6 @@ pub fn draw_accountability_strip(
     live_target_attached: bool,
     actions: &mut Vec<ReviewAction>,
 ) {
-    let sep_y = ui.cursor().top() + 1.0;
-    ui.painter().line_segment(
-        [
-            Pos2::new(ui.max_rect().left(), sep_y),
-            Pos2::new(ui.max_rect().right(), sep_y),
-        ],
-        Stroke::new(1.0_f32, t.border.gamma_multiply(0.45)),
-    );
-    ui.add_space(5.0);
-
     // Row 1: Evidence deep-link chips (IR + Console ops), bounded so wrapped rows cannot clip Steer.
     if !view.provenance.ir_node_ids.is_empty() || !view.provenance.evidence_ops.is_empty() {
         egui::ScrollArea::vertical()
