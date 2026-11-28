@@ -9,6 +9,7 @@
 //! one queued send is in flight; a refused send (`409 turn_busy`) keeps its item at the head.
 //! The queue lives in this process only and clears when the UI restarts.
 
+use super::client::ChatMessage;
 use super::layout::Tier;
 use super::ComposerIntent;
 use crate::theme::Tokens;
@@ -85,6 +86,20 @@ pub fn classify_outcome(
         return TurnOutcome::Paused(PauseCause::AwaitingReview);
     }
     TurnOutcome::Completed
+}
+
+/// Host `status` of the latest turn: the last assistant message's, unless a steer the turn
+/// never delivered landed after it.
+pub fn last_turn_status(messages: &[ChatMessage]) -> Option<&str> {
+    for m in messages.iter().rev() {
+        if m.role == "assistant" {
+            return m.status.as_deref();
+        }
+        if m.status.as_deref() == Some("steer_undelivered") {
+            return m.status.as_deref();
+        }
+    }
+    None
 }
 
 /// Per-frame facts the queue reacts to.
@@ -367,12 +382,20 @@ impl QueueState {
                         );
                         let label_w = (ui.available_width() - actions_w).max(24.0);
                         let preview = item.text.lines().next().unwrap_or("");
-                        ui.add_sized(
-                            [label_w, ROW_H],
-                            egui::Label::new(RichText::new(preview).color(t.ink).size(12.0))
-                                .truncate(),
-                        )
-                        .on_hover_text(&item.text);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(label_w, ROW_H),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_min_width(label_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(preview).color(t.ink).size(12.0),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&item.text);
+                            },
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if in_flight == Some(item.id) {
                                 ui.label(RichText::new("sending").color(t.muted).size(11.0));
@@ -520,6 +543,29 @@ mod tests {
         }
         q.tick(busy());
         assert_eq!(q.tick(idle(false)), None, "not ready: hold");
+    }
+
+    #[test]
+    fn last_turn_status_reads_host_status_and_undelivered_steers() {
+        let msg = |role: &str, status: Option<&str>| {
+            let mut m = ChatMessage::local(role, "x");
+            m.status = status.map(str::to_string);
+            m
+        };
+        let stopped = [msg("user", None), msg("assistant", Some("stopped"))];
+        assert_eq!(last_turn_status(&stopped), Some("stopped"));
+        let delivered = [msg("assistant", Some("final")), msg("user", Some("steer"))];
+        assert_eq!(last_turn_status(&delivered), Some("final"));
+        let lost = [
+            msg("assistant", Some("final")),
+            msg("user", Some("steer_undelivered")),
+        ];
+        assert_eq!(last_turn_status(&lost), Some("steer_undelivered"));
+        assert_eq!(
+            classify_outcome(None, last_turn_status(&lost), false),
+            TurnOutcome::Paused(PauseCause::Stopped)
+        );
+        assert_eq!(last_turn_status(&[msg("system", Some("system"))]), None);
     }
 
     #[test]

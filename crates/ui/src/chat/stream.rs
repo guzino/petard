@@ -373,30 +373,39 @@ fn user_message(
             });
     });
 
-    // Quiet right-aligned Copy + Reuse action strip beneath the user message.
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let copy_key = format!("user_copy:{key}");
-        let just_copied = state
-            .copied_feedback
-            .as_ref()
-            .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
-        if copy_action_button(ui, t, just_copied, t.bg_deep, "Copy prompt") {
-            ui.ctx().copy_text(msg.text.clone());
-            state.copied_feedback = Some((copy_key, Instant::now()));
-        }
-        let reuse = ui
-            .add(egui::Button::new(RichText::new("Reuse").size(10.5).color(t.muted)).frame(false))
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Load prompt into composer");
-        if reuse.clicked() {
-            state.pending_reuse = Some(msg.text.clone());
-        }
-    });
+    // Quiet right-aligned Copy + Reuse action strip beneath the user message. A fixed-height
+    // allocation: `with_layout` here would center the strip in all remaining scroll height.
+    let strip_h = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(
+        Vec2::new(col_w, strip_h),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let copy_key = format!("user_copy:{key}");
+            let just_copied = state
+                .copied_feedback
+                .as_ref()
+                .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
+            if copy_action_button(ui, t, just_copied, t.bg_deep, "Copy prompt") {
+                ui.ctx().copy_text(msg.text.clone());
+                state.copied_feedback = Some((copy_key, Instant::now()));
+            }
+            let reuse = ui
+                .add(
+                    egui::Button::new(RichText::new("Reuse").size(10.5).color(t.muted))
+                        .frame(false),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Load prompt into composer");
+            if reuse.clicked() {
+                state.pending_reuse = Some(msg.text.clone());
+            }
+        },
+    );
 }
 
 fn user_status_badge(msg: &ChatMessage, t: &Tokens) -> Option<(&'static str, Color32)> {
-    match msg.kind.as_deref() {
+    match msg.status.as_deref() {
         Some("steer") => Some(("Steer", t.cyan)),
         Some("steer_undelivered") => Some(("Steer (undelivered)", t.amber)),
         Some("review") => Some(("Review feedback", t.purple)),
@@ -871,7 +880,7 @@ mod tests {
 
         let mut user = ChatMessage::local("user", "Inspect 0x401000");
         user.id = 1;
-        user.kind = Some("steer".into());
+        user.status = Some("steer".into());
 
         let mut asst = ChatMessage::local(
             "assistant",
@@ -892,9 +901,9 @@ mod tests {
             duration_ms: Some(600),
         }];
         asst.tool_steps = vec![ChatToolStep {
-            call_id: Some("c1".into()),
+            id: Some("c1".into()),
             op_id: Some("op-0005".into()),
-            tool: "read_memory".into(),
+            name: "read_memory".into(),
             args_preview: Some(r#"{"addr":"0x401000"}"#.into()),
             status: Some("ok".into()),
             duration_ms: Some(15),
@@ -910,6 +919,111 @@ mod tests {
         run_stream(&ctx, &msgs, &mut state);
         assert!(state.take_pending_links().is_empty());
         assert!(state.take_pending_reuse().is_none());
+    }
+
+    fn run_stream_at(
+        ctx: &egui::Context,
+        size: Vec2,
+        col_w: f32,
+        msgs: &[ChatMessage],
+        state: &mut StreamState,
+    ) -> String {
+        let t = Tokens::default();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show(
+                        ui,
+                        &t,
+                        "s",
+                        msgs,
+                        StreamGeom {
+                            col_w,
+                            side_pad: 0.0,
+                        },
+                        state,
+                    );
+                });
+            },
+        );
+        format!("{:?}", out.shapes)
+    }
+
+    #[test]
+    fn host_steer_status_renders_the_steer_pill() {
+        let ctx = egui::Context::default();
+        let mut state = StreamState::default();
+        let mut steer: ChatMessage = serde_json::from_value(serde_json::json!({
+            "id": 5, "role": "user", "text": "check rsp first", "status": "steer"
+        }))
+        .unwrap();
+        let shapes = run_stream_at(
+            &ctx,
+            Vec2::new(900.0, 400.0),
+            686.0,
+            &[steer.clone()],
+            &mut state,
+        );
+        assert!(shapes.contains("\"Steer\""), "steer pill painted");
+        steer.status = Some("steer_undelivered".into());
+        let shapes = run_stream_at(&ctx, Vec2::new(900.0, 400.0), 686.0, &[steer], &mut state);
+        assert!(shapes.contains("Steer (undelivered)"));
+    }
+
+    #[test]
+    fn first_user_message_has_no_blank_gap_before_its_actions() {
+        let ctx = egui::Context::default();
+        let mut state = StreamState::default();
+        let mut user = ChatMessage::local("user", "why did it crash?");
+        user.id = 1;
+        let mut asst = ChatMessage::local("assistant", "SIGSEGV at 0x401000.");
+        asst.id = 2;
+        let msgs = [user, asst];
+        for _ in 0..2 {
+            run_stream_at(&ctx, Vec2::new(900.0, 800.0), 686.0, &msgs, &mut state);
+        }
+        let user_h = state.measured_heights["id:1"];
+        assert!(
+            user_h < 100.0,
+            "first user message block is {user_h} px tall (bubble + actions only)"
+        );
+    }
+
+    #[test]
+    fn inline_deep_link_chips_never_wrap_one_char_per_line() {
+        let text = "Applied the bounds fix and recorded it as Rev #9";
+        let mut tallest = 0.0_f32;
+        for w in (160..=420).step_by(6) {
+            let ctx = egui::Context::default();
+            let t = Tokens::default();
+            let mut h = 0.0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(w as f32 + 16.0, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let top = ui.cursor().top();
+                        let mut code = HashSet::new();
+                        markdown::render(ui, &t, "m", text, None, &mut code);
+                        h = ui.cursor().top() - top;
+                    });
+                },
+            );
+            tallest = tallest.max(h);
+        }
+        assert!(
+            tallest < 80.0,
+            "paragraph grew to {tallest} px at some width"
+        );
     }
 
     #[test]

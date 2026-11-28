@@ -16,6 +16,8 @@ use std::time::Duration;
 
 const DETAIL_BG: Color32 = Color32::from_rgb(0x0E, 0x11, 0x17);
 const ROW_BG: Color32 = Color32::from_rgb(0x12, 0x15, 0x1C);
+/// Room kept on a tool row for the right-aligned status and duration.
+const STEP_META_W: f32 = 104.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimelineLink {
@@ -62,11 +64,43 @@ pub fn thinking_label(msg: &ChatMessage, waiting_elapsed: Option<Duration>) -> O
     }
 }
 
-/// Extracts the first `0x...` address (4..=16 hex digits) from a tool step's summary or args.
+/// One-line inline text for a tool row: the host summary when present, else the args preview
+/// flattened to a single line.
+pub fn step_inline_text(step: &ChatToolStep) -> Option<String> {
+    let src = step
+        .summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            step.args_preview
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })?;
+    Some(src.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Status shown for a step. A step the host left `running` / `gated` on a message that has
+/// already ended (stopped, final, error) is shown as `stopped`.
+pub fn step_display_status<'a>(msg: &ChatMessage, step: &'a ChatToolStep) -> &'a str {
+    let status = step.status.as_deref().unwrap_or("ok");
+    let ended = msg.status.is_some() && !msg.is_placeholder();
+    if ended && matches!(status, "running" | "gated") {
+        "stopped"
+    } else {
+        status
+    }
+}
+
+/// Extracts the first `0x...` address (4..=16 hex digits) from a tool step's summary, args
+/// preview, or output preview.
 pub fn extract_step_addr(step: &ChatToolStep) -> Option<(String, u64)> {
-    for src in [step.summary.as_deref(), step.args_preview.as_deref()]
-        .into_iter()
-        .flatten()
+    for src in [
+        step.summary.as_deref(),
+        step.args_preview.as_deref(),
+        step.output_preview.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
     {
         if let Some(found) = find_first_hex_addr(src) {
             return Some(found);
@@ -179,7 +213,7 @@ pub fn show_rich(
         let any_active = msg
             .tool_steps
             .iter()
-            .any(|s| matches!(s.status.as_deref(), Some("running" | "gated")));
+            .any(|s| matches!(step_display_status(msg, s), "running" | "gated"));
         let has_error = msg
             .tool_steps
             .iter()
@@ -221,7 +255,16 @@ pub fn show_rich(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         for (idx, step) in msg.tool_steps.iter().enumerate() {
-                            render_tool_step(ui, t, msg_key, idx, step, expanded_steps, &mut links);
+                            render_tool_step(
+                                ui,
+                                t,
+                                msg_key,
+                                idx,
+                                msg,
+                                step,
+                                expanded_steps,
+                                &mut links,
+                            );
                         }
                     });
                 });
@@ -231,18 +274,20 @@ pub fn show_rich(
     links
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tool_step(
     ui: &mut Ui,
     t: &Tokens,
     msg_key: &str,
     idx: usize,
+    msg: &ChatMessage,
     step: &ChatToolStep,
     expanded_steps: &mut HashSet<String>,
     links: &mut Vec<TimelineLink>,
 ) {
     let step_key = format!(
         "step:{msg_key}:{}",
-        step.call_id
+        step.id
             .as_deref()
             .filter(|s| !s.is_empty())
             .map(str::to_string)
@@ -258,17 +303,17 @@ fn render_tool_step(
             .is_some_and(|s| !s.trim().is_empty());
     let open = expanded_steps.contains(&step_key);
 
-    let status = step.status.as_deref().unwrap_or("ok");
+    let status = step_display_status(msg, step);
     let dot_color = match status {
         "ok" => t.ok,
         "error" => t.danger,
         "running" | "gated" => t.amber,
         _ => t.muted,
     };
-    let tool_name = if step.tool.is_empty() {
+    let tool_name = if step.name.is_empty() {
         "tool"
     } else {
-        step.tool.as_str()
+        step.name.as_str()
     };
 
     ui.horizontal(|ui| {
@@ -302,17 +347,6 @@ fn render_tool_step(
             );
         }
 
-        if let Some(summary) = step.summary.as_deref().filter(|s| !s.trim().is_empty()) {
-            ui.add(
-                Label::new(
-                    RichText::new(summary)
-                        .font(FontId::monospace(11.0))
-                        .color(t.muted),
-                )
-                .truncate(),
-            );
-        }
-
         if let Some((raw, addr)) = extract_step_addr(step) {
             if link_chip(ui, &raw, t.cyan, "Inspect address in Memory") {
                 links.push(TimelineLink::MemoryAddr { raw, addr });
@@ -325,6 +359,27 @@ fn render_tool_step(
                     op_id: op_id.to_string(),
                     tool: tool_name.to_string(),
                 });
+            }
+        }
+
+        if let Some(inline) = step_inline_text(step) {
+            let w = ui.available_width() - STEP_META_W;
+            if w > 24.0 {
+                let h = ui.spacing().interact_size.y;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(w, h),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(inline)
+                                    .font(FontId::monospace(11.0))
+                                    .color(t.muted),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
             }
         }
 
@@ -404,6 +459,7 @@ fn link_chip(ui: &mut Ui, label: &str, accent: Color32, tip: &str) -> bool {
                         .font(FontId::monospace(10.5))
                         .color(accent),
                 )
+                .extend()
                 .sense(Sense::click()),
             )
         })
@@ -424,12 +480,12 @@ mod tests {
         assert_eq!(summary_line(&msg), None);
         msg.tool_steps = vec![
             ChatToolStep {
-                tool: "get_regs".into(),
+                name: "get_regs".into(),
                 duration_ms: Some(12),
                 ..Default::default()
             },
             ChatToolStep {
-                tool: "read_memory".into(),
+                name: "read_memory".into(),
                 duration_ms: Some(30),
                 ..Default::default()
             },
@@ -462,7 +518,7 @@ mod tests {
     #[test]
     fn extracts_memory_addr_from_tool_step() {
         let step = ChatToolStep {
-            tool: "read_memory".into(),
+            name: "read_memory".into(),
             args_preview: Some(r#"{"addr":"0x401000","len":16}"#.into()),
             op_id: Some("op-0014".into()),
             ..Default::default()
@@ -471,6 +527,67 @@ mod tests {
             extract_step_addr(&step),
             Some(("0x401000".to_string(), 0x401000))
         );
+    }
+
+    fn host_step(status: &str) -> ChatToolStep {
+        serde_json::from_value(serde_json::json!({
+            "id": "call_1", "op_id": "op-0009", "round": 1, "name": "read_memory",
+            "status": status, "duration_ms": 11,
+            "args_preview": "{\"addr\": \"0x4040c0\",\n \"len\": 8}",
+            "output_preview": "{\"bytes\":\"9090\"}"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn host_shaped_tool_rows_show_name_args_output_and_deep_links() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut msg = ChatMessage::local("assistant", "done");
+        msg.status = Some("final".into());
+        msg.tool_steps = vec![host_step("ok")];
+        assert_eq!(
+            step_inline_text(&msg.tool_steps[0]).as_deref(),
+            Some("{\"addr\": \"0x4040c0\", \"len\": 8}")
+        );
+        let mut exp_t = HashSet::new();
+        let mut exp_g = HashSet::from(["tools:m1".to_string()]);
+        let mut exp_s = HashSet::from(["step:m1:call_1".to_string()]);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(686.0, 500.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_rich(ui, &t, "m1", &msg, None, &mut exp_t, &mut exp_g, &mut exp_s);
+            });
+        });
+        let shapes = format!("{:?}", out.shapes);
+        for want in [
+            "read_memory",
+            "0x4040c0",
+            "op-0009",
+            "output",
+            "9090",
+            "11 ms",
+        ] {
+            assert!(shapes.contains(want), "tool row is missing {want}");
+        }
+        assert!(!shapes.contains("\"tool\""), "no generic `tool` label");
+    }
+
+    #[test]
+    fn steps_left_running_on_an_ended_message_read_stopped() {
+        let step = host_step("running");
+        let mut msg = ChatMessage::local("assistant", "Turn stopped.");
+        msg.status = Some("stopped".into());
+        assert_eq!(step_display_status(&msg, &step), "stopped");
+        msg.status = Some("running".into());
+        assert_eq!(step_display_status(&msg, &step), "running");
+        assert_eq!(step_display_status(&msg, &host_step("ok")), "ok");
     }
 
     #[test]
@@ -484,9 +601,9 @@ mod tests {
             duration_ms: Some(900),
         }];
         msg.tool_steps = vec![ChatToolStep {
-            call_id: Some("c1".into()),
+            id: Some("c1".into()),
             op_id: Some("op-0007".into()),
-            tool: "read_memory".into(),
+            name: "read_memory".into(),
             args_preview: Some(r#"{"addr":"0x401000"}"#.into()),
             output_preview: Some(r#"{"bytes":"9090"}"#.into()),
             status: Some("ok".into()),

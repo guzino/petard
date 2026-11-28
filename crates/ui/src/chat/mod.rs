@@ -61,6 +61,8 @@ pub struct ChatViewState {
     pub queue: queue::QueueState,
     /// One-line note under the composer (declined queue/steer, export copied).
     pub notice: Option<String>,
+    /// Last `transport::stop_dispatch_seq` folded into the queue.
+    seen_stop_seq: u64,
 }
 
 /// Read-only inputs for one frame of the Agents page.
@@ -138,12 +140,14 @@ pub fn draw_agents_page(
     let busy = page_busy(chat, page.run);
     let ready = chat.reachable && chat.has_chat_project();
     let turn_id = page.run.and_then(|r| r.turn_id.as_deref());
-    let last_kind = chat
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "assistant")
-        .and_then(|m| m.kind.as_deref());
+    // Only a Stop that was actually sent pauses the queue; opening (or cancelling) the
+    // Stop popover does not.
+    let stop_seq = crate::transport::stop_dispatch_seq(ui.ctx());
+    if stop_seq != view.seen_stop_seq {
+        view.seen_stop_seq = stop_seq;
+        view.queue.note_stop();
+    }
+    let last_kind = queue::last_turn_status(&chat.messages);
     if let Some(text) = view.queue.tick(queue::QueueTick {
         busy,
         ready,
@@ -168,7 +172,7 @@ pub fn draw_agents_page(
         reachable: chat.reachable,
         has_project: chat.has_chat_project(),
         busy,
-        has_messages: !chat.messages.is_empty(),
+        has_messages: chat.has_conversation(),
     };
     match header::show(ui, t, &hm).0 {
         Some(header::HeaderAction::InitChat) | Some(header::HeaderAction::New) => {
@@ -217,7 +221,7 @@ pub fn draw_agents_page(
             .layout(Layout::top_down(Align::Min)),
         |ui| {
             ui.set_min_size(stream_rect.size());
-            if chat.messages.is_empty() {
+            if !chat.has_conversation() {
                 let wm = welcome::WelcomeModel {
                     reachable: chat.reachable,
                     has_project: chat.has_chat_project(),
@@ -280,7 +284,6 @@ pub fn draw_agents_page(
     match gate_action {
         Some(gate_card::GateAction::Approve) => actions.push(ChatAction::ApproveGate),
         Some(gate_card::GateAction::Reject) => {
-            view.queue.note_stop();
             actions.push(ChatAction::RejectGate);
         }
         Some(gate_card::GateAction::Inspect) => actions.push(ChatAction::InspectGate),
@@ -348,7 +351,6 @@ pub fn draw_agents_page(
     });
 
     if out.stop {
-        view.queue.note_stop();
         actions.push(ChatAction::Stop);
     }
     if let Some(mode) = out.set_mode {
@@ -415,7 +417,6 @@ fn run_slash_command(
             view.stream = stream::StreamState::default();
         }
         C::Stop if busy && page.stop_enabled => {
-            view.queue.note_stop();
             actions.push(ChatAction::Stop);
         }
         C::Stop => view.notice = Some("No running turn to stop.".into()),
@@ -742,6 +743,92 @@ mod tests {
     }
 
     #[test]
+    fn shift_f5_from_the_focused_composer_opens_the_stop_popover() {
+        use crate::transport::{self, BottomBarState, HostRunView, OpenOverlay, RunControlStore};
+        use std::sync::atomic::AtomicBool;
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let chat = ready_chat(true);
+        let run = RunSnapshot {
+            epoch: "e".into(),
+            turn_id: Some("t-3".into()),
+            state: RunState::Running,
+            live_targets: 1,
+            ..Default::default()
+        };
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view: HostRunView::Live(Box::new(run.clone())),
+            last_notice: None,
+        }));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(Mutex::new(chat.clone()));
+        let mut bar = BottomBarState::default();
+        let mut view = ChatViewState::default();
+        let mut draft = String::new();
+        let mut frame = |events: Vec<egui::Event>, focus: bool, bar: &mut BottomBarState| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let out = ctx.run(raw, |ctx| {
+                transport::handle_shortcuts(ctx, bar, &store, &dirty);
+                transport::show_bottom_bar(
+                    ctx,
+                    &t,
+                    bar,
+                    &store,
+                    &dirty,
+                    &transport::BottomBarContext::default(),
+                );
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let page = ChatPage {
+                        chat: &chat,
+                        run: Some(&run),
+                        mode_enabled: true,
+                        mode_tooltip: String::new(),
+                        stop_enabled: true,
+                        model_label: "grok-4".into(),
+                        model_tooltip: String::new(),
+                        target_label: None,
+                        surface_label: String::new(),
+                        mentions: Vec::new(),
+                    };
+                    actions = draw_agents_page(ui, &t, &page, &mut view, &mut draft, &slot, focus);
+                });
+                for a in &actions {
+                    if *a == ChatAction::Stop {
+                        transport::request_stop(ctx, bar, &store, &dirty);
+                    }
+                }
+            });
+            format!("{:?}", out.shapes)
+        };
+        frame(vec![], true, &mut bar);
+        frame(vec![], false, &mut bar);
+        assert!(ctx.memory(|m| m.has_focus(composer::draft_id())));
+        frame(
+            vec![key(egui::Key::F5, egui::Modifiers::SHIFT)],
+            false,
+            &mut bar,
+        );
+        let mut shapes = String::new();
+        for _ in 0..3 {
+            shapes = frame(vec![], false, &mut bar);
+        }
+        assert_eq!(bar.open_overlay, Some(OpenOverlay::StopPopover));
+        assert!(shapes.contains("Stop, keep target frozen"));
+        assert!(
+            view.queue.paused().is_none(),
+            "opening the popover does not pause the queue"
+        );
+    }
+
+    #[test]
     fn ask_agent_while_busy_focuses_with_caret_at_end_and_enter_queues() {
         let ctx = egui::Context::default();
         let chat = ready_chat(true);
@@ -973,9 +1060,25 @@ mod tests {
 
     #[test]
     fn empty_transcript_shows_the_welcome_view() {
+        let mut greeting = client::ChatMessage::local(
+            "system",
+            "Project sandbox (proj-2) ready at /workspace/projects/proj-2. Send a message to run a model provider tool loop.",
+        );
+        greeting.status = Some("system".into());
+        welcome_painted_for(Vec::new());
+        welcome_painted_for(vec![greeting.clone()]);
+        let mut chat = ready_chat(false);
+        chat.messages = vec![greeting];
+        assert!(!chat.has_conversation(), "the host greeting alone is empty");
+        chat.messages
+            .push(client::ChatMessage::local("user", "hello"));
+        assert!(chat.has_conversation());
+    }
+
+    fn welcome_painted_for(messages: Vec<client::ChatMessage>) {
         let ctx = egui::Context::default();
         let mut chat = ready_chat(false);
-        chat.messages.clear();
+        chat.messages = messages;
         let t = Tokens::default();
         let slot = Arc::new(Mutex::new(chat.clone()));
         let mut view = ChatViewState::default();
@@ -1009,5 +1112,73 @@ mod tests {
         let painted = format!("{:?}", out.shapes);
         assert!(painted.contains("Map & Audit Memory"));
         assert!(painted.contains("Ready - grok-4"));
+    }
+
+    #[test]
+    fn only_a_sent_stop_pauses_the_queue() {
+        let run_busy = RunSnapshot {
+            turn_id: Some("t-9".into()),
+            state: RunState::Running,
+            ..Default::default()
+        };
+        let run_idle = RunSnapshot::default();
+        let size = Vec2::new(1152.0, 760.0);
+        for confirmed in [false, true] {
+            let ctx = egui::Context::default();
+            let busy = ready_chat(true);
+            let mut idle = ready_chat(false);
+            // The host message still reads `final`: the sent Stop alone must pause.
+            let mut done = client::ChatMessage::local("assistant", "done");
+            done.status = Some("final".into());
+            idle.messages.push(done);
+            // Not ready, so a clean edge does not actually send in the test.
+            idle.reachable = false;
+            let mut view = ChatViewState::default();
+            view.queue.push("next");
+            let mut draft = String::new();
+            page_frame(
+                &ctx,
+                size,
+                &busy,
+                Some(&run_busy),
+                &mut view,
+                &mut draft,
+                false,
+                vec![],
+            );
+            // The Stop popover opened (and was cancelled, or confirmed) while the turn ran.
+            if confirmed {
+                crate::transport::note_stop_dispatched(&ctx);
+            }
+            page_frame(
+                &ctx,
+                size,
+                &busy,
+                Some(&run_busy),
+                &mut view,
+                &mut draft,
+                false,
+                vec![],
+            );
+            assert!(view.queue.paused().is_none(), "nothing pauses mid-turn");
+            page_frame(
+                &ctx,
+                size,
+                &idle,
+                Some(&run_idle),
+                &mut view,
+                &mut draft,
+                false,
+                vec![],
+            );
+            if confirmed {
+                assert_eq!(view.queue.paused(), Some(queue::PauseCause::Stopped));
+            } else {
+                assert!(
+                    view.queue.paused().is_none(),
+                    "Cancel leaves the queue running"
+                );
+            }
+        }
     }
 }

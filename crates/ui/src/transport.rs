@@ -887,6 +887,23 @@ fn apply_control_response(
     ok
 }
 
+fn stop_seq_id() -> egui::Id {
+    egui::Id::new("transport_stop_dispatch_seq")
+}
+
+/// Count of Stop requests actually sent (popover confirmed or direct dispatch), per context.
+/// Opening the Stop popover does not count; Cancel never reaches here.
+pub fn stop_dispatch_seq(ctx: &egui::Context) -> u64 {
+    ctx.data(|d| d.get_temp::<u64>(stop_seq_id()).unwrap_or(0))
+}
+
+pub fn note_stop_dispatched(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        let n = d.get_temp::<u64>(stop_seq_id()).unwrap_or(0);
+        d.insert_temp(stop_seq_id(), n + 1);
+    });
+}
+
 pub fn dispatch_control_async(
     store: Arc<Mutex<RunControlStore>>,
     action: ControlAction,
@@ -894,6 +911,9 @@ pub fn dispatch_control_async(
     review_dirty: Arc<AtomicBool>,
     ctx: egui::Context,
 ) {
+    if matches!(action, ControlAction::Stop(_)) {
+        note_stop_dispatched(&ctx);
+    }
     let body = build_control_payload(action, &run, next_request_id());
     std::thread::Builder::new()
         .name(format!("petard-run-{}", action.wire_name()))
@@ -1318,6 +1338,21 @@ pub fn chat_popover_open(ctx: &egui::Context) -> bool {
     })
 }
 
+/// Modifiers recorded on the first F5 / F6 / F10 press this frame. A quick chord (or injected
+/// input) can release Shift / Ctrl before the frame runs, so the frame-level modifier state
+/// would read `Shift+F5` as a bare `F5`.
+fn fkey_modifiers(events: &[egui::Event]) -> Option<egui::Modifiers> {
+    events.iter().find_map(|e| match e {
+        egui::Event::Key {
+            key: Key::F5 | Key::F6 | Key::F10,
+            pressed: true,
+            modifiers,
+            ..
+        } => Some(*modifiers),
+        _ => None,
+    })
+}
+
 pub fn handle_shortcuts(
     ctx: &egui::Context,
     bar: &mut BottomBarState,
@@ -1329,15 +1364,18 @@ pub fn handle_shortcuts(
     }
     let has_overlay = bar.open_overlay.is_some();
     let chat_popover = chat_popover_open(ctx);
-    let inp = ctx.input(|i| TransportShortcutInput {
-        has_open_overlay: has_overlay,
-        chat_popover_open: chat_popover,
-        ctrl: i.modifiers.ctrl || i.modifiers.command,
-        shift: i.modifiers.shift,
-        key_f5: i.key_pressed(Key::F5),
-        key_f6: i.key_pressed(Key::F6),
-        key_f10: i.key_pressed(Key::F10),
-        key_esc: i.key_pressed(Key::Escape),
+    let inp = ctx.input(|i| {
+        let m = fkey_modifiers(&i.events).unwrap_or(i.modifiers);
+        TransportShortcutInput {
+            has_open_overlay: has_overlay,
+            chat_popover_open: chat_popover,
+            ctrl: m.ctrl || m.command,
+            shift: m.shift,
+            key_f5: i.key_pressed(Key::F5),
+            key_f6: i.key_pressed(Key::F6),
+            key_f10: i.key_pressed(Key::F10),
+            key_esc: i.key_pressed(Key::Escape),
+        }
     });
 
     let Some(shortcut) = decide_transport_shortcut(inp) else {
@@ -3738,6 +3776,54 @@ mod tests {
             "F10 reached the Step dispatch while typing"
         );
         assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn shift_f5_in_a_focused_text_edit_opens_the_stop_popover() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let run = RunSnapshot {
+            epoch: "composer-stop".into(),
+            turn_id: Some("t-2".into()),
+            state: RunState::Running,
+            live_targets: 1,
+            ..Default::default()
+        };
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view: HostRunView::Live(Box::new(run)),
+            last_notice: None,
+        }));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut bar = BottomBarState::default();
+        let mut draft = String::new();
+        // Frame-level modifiers stay NONE: Shift was already released when the frame ran.
+        let mut frame = |events: Vec<egui::Event>, bar: &mut BottomBarState| {
+            ctx.run(screen_input(events), |ctx| {
+                handle_shortcuts(ctx, bar, &store, &dirty);
+                show_bottom_bar(ctx, &t, bar, &store, &dirty, &BottomBarContext::default());
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = ui.add(egui::TextEdit::multiline(&mut draft).id_salt("composer"));
+                    if draft.is_empty() && !r.has_focus() && bar.open_overlay.is_none() {
+                        r.request_focus();
+                    }
+                });
+            })
+        };
+        frame(vec![], &mut bar);
+        frame(vec![], &mut bar);
+        assert!(crate::shortcuts::text_input_focused(&ctx));
+        frame(vec![key_event(Key::F5, egui::Modifiers::SHIFT)], &mut bar);
+        assert_eq!(bar.open_overlay, Some(OpenOverlay::StopPopover));
+        let mut shown = false;
+        for _ in 0..3 {
+            let out = frame(vec![], &mut bar);
+            shown = format!("{:?}", out.shapes).contains("Stop, keep target frozen");
+        }
+        assert!(
+            shown,
+            "the Stop popover stays open after Shift+F5 from the composer"
+        );
+        assert_eq!(bar.open_overlay, Some(OpenOverlay::StopPopover));
     }
 
     #[test]
