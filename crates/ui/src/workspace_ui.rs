@@ -9,6 +9,7 @@
 //! stays on `PetardApp`.
 
 use crate::app_state::{Banner, ProjectRef};
+use crate::facts::FactsViewState;
 use crate::ir_graph::IrViewState;
 use crate::memory::{self, MemoryViewState};
 use crate::settings::UiSettings;
@@ -23,6 +24,7 @@ pub struct WorkspaceUi {
     pub ir_view: IrViewState,
     pub memory_view: MemoryViewState,
     pub memory_live: memory::live::LiveFeed,
+    pub facts_view: FactsViewState,
     pub transport_ui: BottomBarState,
     pub chat_view: chat::ChatViewState,
     pub chat_draft: String,
@@ -43,6 +45,7 @@ impl WorkspaceUi {
             ir_view: IrViewState::default(),
             memory_view: MemoryViewState::default(),
             memory_live,
+            facts_view: FactsViewState::default(),
             transport_ui: BottomBarState::default(),
             chat_view: chat::ChatViewState::default(),
             chat_draft: String::new(),

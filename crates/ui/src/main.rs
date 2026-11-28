@@ -13,6 +13,7 @@ mod cli;
 mod close_guard;
 mod endpoints;
 mod entry;
+mod facts;
 mod github;
 mod icons;
 mod ir_graph;
@@ -1957,6 +1958,7 @@ impl PetardApp {
         let mut memory_actions: Vec<MemoryAction> = Vec::new();
         let mut ir_memory_link: Option<MemoryDeepLink> = None;
         let mut chat_actions: Vec<chat::ChatAction> = Vec::new();
+        let mut facts_actions: Vec<facts::FactsAction> = Vec::new();
 
         let screen_w = ctx.screen_rect().width();
         let review_drawer_mode = review::layout::is_drawer_mode(screen_w, self.review_view.mode);
@@ -2023,6 +2025,11 @@ impl PetardApp {
                         self.review_dirty
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                     }
+                    return;
+                }
+                if ws.nav == NavId::Facts {
+                    let (acts, _) = facts::draw_facts_panel(ui, t, &mut ws.facts_view);
+                    facts_actions = acts;
                     return;
                 }
                 // Agents paints its own page island (see chat::draw_agents_page).
@@ -2256,6 +2263,23 @@ impl PetardApp {
                 }
                 MemoryAction::OpenReviewRev { revision, op_id } => {
                     self.review_view.focus_evidence(revision, op_id);
+                }
+            }
+        }
+        for act in facts_actions {
+            match act {
+                facts::FactsAction::InsertCommandInChat(cmd) => {
+                    ws.chat_draft = cmd;
+                    ws.nav = NavId::Agents;
+                    ws.focus_chat_composer = true;
+                }
+                facts::FactsAction::OpenConnectionSettings => {
+                    let cur = self.settings.get();
+                    self.settings_modal
+                        .open_to(SettingsCategory::Connection, &cur);
+                }
+                facts::FactsAction::ShowToast(msg, _) => {
+                    self.toast = Some((msg, Instant::now()));
                 }
             }
         }
