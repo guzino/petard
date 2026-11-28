@@ -312,9 +312,41 @@ async fn model_round(
     let round_ms = t0.elapsed().as_millis() as u64;
     set_substate(state, None).await;
     if let Ok(ref outcome) = out {
+        let usage = outcome.usage.as_ref();
+        tracing::info!(
+            round,
+            model = %cfg.model,
+            tools = tools.len(),
+            finish_reason = %outcome.finish_reason,
+            content_len = outcome.message.content.as_deref().map_or(0, str::len),
+            tool_calls = provider::extract_tool_calls(&outcome.message).len(),
+            prompt_tokens = ?usage.map(|u| u.prompt_tokens),
+            completion_tokens = ?usage.map(|u| u.completion_tokens),
+            reasoning_tokens = ?usage.and_then(|u| u.reasoning_tokens),
+            total_tokens = ?usage.map(|u| u.total_tokens),
+            round_ms,
+            "model round outcome"
+        );
         record_round_outcome(state, assistant_msg_id, round, outcome, round_ms).await;
     }
     out
+}
+
+/// Assistant chat text the host wrote itself (turn placeholders and tool-count fallbacks).
+/// Replaying it would show the model past "answers" that never came from a model.
+fn is_host_synthesized_reply(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with("Running stub")
+        || t.starts_with("Running model")
+        || t.starts_with("Turn complete")
+        || t.starts_with("Stub turn complete")
+        || t.strip_prefix("Completed ")
+            .and_then(|rest| rest.strip_suffix(" tool call(s)."))
+            .is_some_and(|n| n.parse::<u64>().is_ok())
+}
+
+fn is_blank_reply(content: Option<&str>) -> bool {
+    content.is_none_or(|c| c.trim().is_empty())
 }
 
 /// Live round meter for the bottom bar.
@@ -785,8 +817,7 @@ async fn model_turn_inner(
         if role == "user" {
             messages.push(ChatMsg::user(text.clone()));
         } else if role == "assistant" {
-            // Skip our ephemeral "Running…" placeholders.
-            if text.starts_with("Running stub") || text.starts_with("Running model") {
+            if is_host_synthesized_reply(text) {
                 continue;
             }
             messages.push(ChatMsg::assistant_text(text.clone()));
@@ -801,6 +832,7 @@ async fn model_turn_inner(
     let mut final_text = String::new();
     let mut turn_tools: Vec<String> = Vec::new();
     let mut close_loop_nudges: u32 = 0;
+    let mut empty_replies: u32 = 0;
     let mut saw_workspace_write = false;
     let mut run_binary_ok_after_write: Option<bool> = None;
     let mut inspect = InspectFreshness::default();
@@ -996,6 +1028,31 @@ async fn model_turn_inner(
 
         if tool_calls.is_empty() {
             gate(state, cancel, Boundary::RoundEnd, None, None).await?;
+            // A fresh turn answered with nothing: retry once, nudge once, then fail loudly.
+            if !is_scripted && stats.ops == 0 && is_blank_reply(outcome.message.content.as_deref())
+            {
+                empty_replies += 1;
+                let reasoning_tokens = outcome.usage.as_ref().and_then(|u| u.reasoning_tokens);
+                if empty_replies > 2 {
+                    return Err(anyhow!(provider::empty_reply_error(
+                        &outcome.finish_reason,
+                        reasoning_tokens
+                    )));
+                }
+                let nudge = empty_replies == 2;
+                tracing::warn!(
+                    attempt = empty_replies,
+                    finish_reason = %outcome.finish_reason,
+                    reasoning_tokens = ?reasoning_tokens,
+                    nudge,
+                    "model returned an empty reply"
+                );
+                if nudge {
+                    messages.push(ChatMsg::user(provider::EMPTY_REPLY_NUDGE.to_string()));
+                }
+                round += 1;
+                continue;
+            }
             final_text = outcome
                 .message
                 .content
@@ -1571,14 +1628,14 @@ async fn model_turn_inner(
             if cancel.load(Ordering::SeqCst) {
                 return Err(anyhow!("cancelled"));
             }
-            if let Ok(o) = outcome {
-                final_text = o
-                    .message
-                    .content
-                    .unwrap_or_else(|| format!("Completed {} tool call(s).", stats.ops));
-            } else {
-                final_text = format!("Completed {} tool call(s).", stats.ops);
+            final_text = match outcome {
+                Ok(o) => o.message.content.filter(|c| !c.trim().is_empty()),
+                Err(e) => {
+                    tracing::warn!("summary model call failed: {e:#}");
+                    None
+                }
             }
+            .unwrap_or_else(|| format!("Completed {} tool call(s).", stats.ops));
         } else {
             return Err(anyhow!("cancelled"));
         }
