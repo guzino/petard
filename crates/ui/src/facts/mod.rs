@@ -4,33 +4,33 @@
 //! Facts tab: central workspace view for Guidelines, Rules, Commands (including Skills),
 //! and Tools (Attached vs Available), built on borderless recessed `#09090C` islands.
 
+pub mod api;
 pub mod layout;
 pub mod list;
+pub mod live;
 pub mod model;
 pub mod tools;
 pub mod viewer;
 
-use crate::shell::{island_frame, SHELL_GUTTER_X, SHELL_GUTTER_Y};
+use crate::shell::{island_frame, themed_search_input, SHELL_GUTTER_X, SHELL_GUTTER_Y};
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Margin, Pos2, Rect,
-    RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    self, Align, Color32, CornerRadius, Key, Layout, Margin, Rect, RichText, Sense, Stroke, Ui,
+    UiBuilder, Vec2,
 };
 use layout::{compute_layout, FactsTier};
+use live::{FactsLiveFeed, FactsLoadState};
 use model::{
     FactItemDto, FactOrigin, FactsGroup, FactsIndexDto, LinkMode, ToolEntryDto, ToolProvider,
 };
 use std::collections::HashSet;
-
-const SEARCH_BG: Color32 = Color32::from_rgb(0x11, 0x15, 0x1E);
-const SEARCH_HOVER_BG: Color32 = Color32::from_rgb(0x15, 0x1A, 0x25);
-const SEARCH_H: f32 = 26.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FactsSelection {
     Item(String),
     Detected(String),
     Tool(String),
+    McpServer(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -118,12 +118,22 @@ pub enum ToolAttachFilter {
     Available,
 }
 
-/// Cross-tab actions emitted by Facts back to `PetardApp`.
+/// Cross-tab and live-feed actions emitted by Facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FactsAction {
     InsertCommandInChat(String),
     OpenConnectionSettings,
     ShowToast(String, bool),
+    Rescan,
+    TrustRepo,
+    LinkDetected(String),
+    CopyDetected(String),
+    IgnoreDetected(String, bool),
+    ToggleItemEnabled {
+        id: String,
+        enabled: bool,
+        etag: String,
+    },
 }
 
 /// Geometry report emitted by `draw_facts_panel` for deterministic headless layout tests.
@@ -196,18 +206,52 @@ impl Default for FactsViewState {
 
 /// Renders the Facts tab directly onto the transparent `CentralPanel` as borderless `#09090C`
 /// islands separated by `SHELL_GUTTER_Y` (6 pt) and `SHELL_GUTTER_X` (8 pt) obsidian-silk gutters.
-pub fn draw_facts_panel(
+/// When `live` is `Some`, syncs `/api/facts` + WS `facts_changed` events and dispatches actions
+/// asynchronously without ever blocking the egui UI thread.
+pub fn draw_facts_panel_live(
     ui: &mut Ui,
     t: &Tokens,
     state: &mut FactsViewState,
+    live: Option<&FactsLiveFeed>,
 ) -> (Vec<FactsAction>, FactsLayoutReport) {
     let mut actions = Vec::new();
     let mut report = FactsLayoutReport::default();
+
+    let mut load_state = FactsLoadState::Ready;
+    let mut rescan_inflight = false;
+    let mut item_body_loading = false;
+
+    if let Some(feed) = live {
+        feed.ensure_loaded();
+        let (ls, merged, rescanning) =
+            feed.with(|s| (s.load_state.clone(), s.merged_index(), s.inflight_rescan));
+        load_state = ls;
+        rescan_inflight = rescanning;
+        if let Some(idx) = merged {
+            state.index = idx;
+            reconcile_selection(state);
+        }
+        if let Some(FactsSelection::Item(id)) = &state.selected {
+            if let Some(item) = state.index.items.iter().find(|i| &i.id == id) {
+                if item.body_omitted && item.body.is_empty() {
+                    feed.ensure_item_body(id);
+                }
+            }
+            item_body_loading = feed.with(|s| s.is_item_loading(id));
+        }
+        if let Some((msg, is_err)) = feed.take_toast() {
+            actions.push(FactsAction::ShowToast(msg, is_err));
+        }
+    }
 
     let avail = ui.available_size();
     let avail_w = avail.x.max(240.0);
     let layout = compute_layout(avail_w, state.inspector_open);
     report.tier = Some(layout.tier);
+
+    let show_status_body = live.is_some()
+        && !matches!(load_state, FactsLoadState::Ready)
+        && state.index.scan_epoch == 0;
 
     ui.vertical(|ui| {
         ui.set_width(avail_w);
@@ -221,7 +265,7 @@ pub fn draw_facts_panel(
             ui.set_width(header_inner_w);
             ui.set_max_width(header_inner_w);
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            draw_header_island(ui, t, state, &mut actions);
+            draw_header_island(ui, t, state, rescan_inflight, &mut actions);
         });
         report.header_rect = header_resp.response.rect;
 
@@ -232,7 +276,33 @@ pub fn draw_facts_panel(
         let body_margin = Margin::symmetric(10, 8);
         let inner_h = (body_h - body_margin.sum().y).max(40.0);
 
-        if layout.master_detail {
+        if show_status_body {
+            let inner_w = (avail_w - body_margin.sum().x).max(160.0);
+            let resp = island_frame(t, body_margin).show(ui, |ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, inner_h), Sense::hover());
+                let mut inner = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(Layout::top_down(Align::Center)),
+                );
+                inner.set_clip_rect(rect);
+                draw_live_status_island(&mut inner, t, &load_state, &mut actions);
+            });
+            report.center_rect = Some(resp.response.rect);
+        } else if live.is_some() && state.index.is_empty() {
+            let inner_w = (avail_w - body_margin.sum().x).max(160.0);
+            let resp = island_frame(t, body_margin).show(ui, |ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, inner_h), Sense::hover());
+                let mut inner = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(Layout::top_down(Align::Center)),
+                );
+                inner.set_clip_rect(rect);
+                draw_empty_repo_island(&mut inner, t, &mut actions);
+            });
+            report.center_rect = Some(resp.response.rect);
+        } else if layout.master_detail {
             // Compact tier (< 760 pt): single active body island (Index OR Detail).
             let inner_w = (avail_w - body_margin.sum().x).max(160.0);
             let resp = island_frame(t, body_margin).show(ui, |ui| {
@@ -252,6 +322,7 @@ pub fn draw_facts_panel(
                         true,
                         true,
                         layout.inline_inspector,
+                        item_body_loading,
                         &mut actions,
                     );
                 } else if list::draw_index_list(&mut inner, t, state) {
@@ -330,6 +401,7 @@ pub fn draw_facts_panel(
                                     false,
                                     true,
                                     layout.inline_inspector,
+                                    item_body_loading,
                                     &mut actions,
                                 );
                             });
@@ -375,13 +447,153 @@ pub fn draw_facts_panel(
         }
     });
 
+    // Dispatch live-feed actions off-thread and forward only shell-level actions to PetardApp.
+    if let Some(feed) = live {
+        let mut forwarded = Vec::new();
+        for act in actions {
+            match act {
+                FactsAction::Rescan => feed.rescan(),
+                FactsAction::TrustRepo => feed.trust_repo(),
+                FactsAction::LinkDetected(p) => feed.link_detected(&p),
+                FactsAction::CopyDetected(p) => feed.link_detected(&p),
+                FactsAction::IgnoreDetected(p, ignored) => feed.ignore_detected(&p, ignored),
+                FactsAction::ToggleItemEnabled { id, enabled, etag } => {
+                    feed.toggle_item_enabled(&id, enabled, &etag);
+                }
+                other => forwarded.push(other),
+            }
+        }
+        actions = forwarded;
+    }
+
     (actions, report)
+}
+
+fn reconcile_selection(state: &mut FactsViewState) {
+    let valid = match &state.selected {
+        Some(FactsSelection::Item(id)) => state.index.items.iter().any(|i| &i.id == id),
+        Some(FactsSelection::Detected(p)) => state.index.detected.iter().any(|d| &d.rel_path == p),
+        Some(FactsSelection::Tool(id)) => state.index.tools.iter().any(|t| &t.id == id),
+        Some(FactsSelection::McpServer(id)) => state.index.mcp_servers.iter().any(|m| &m.id == id),
+        None => false,
+    };
+    if !valid {
+        state.selected = state
+            .index
+            .items
+            .first()
+            .map(|i| FactsSelection::Item(i.id.clone()))
+            .or_else(|| {
+                state
+                    .index
+                    .detected
+                    .iter()
+                    .find(|d| !d.ignored)
+                    .map(|d| FactsSelection::Detected(d.rel_path.clone()))
+            })
+            .or_else(|| {
+                state
+                    .index
+                    .tools
+                    .first()
+                    .map(|t| FactsSelection::Tool(t.id.clone()))
+            })
+            .or_else(|| {
+                state
+                    .index
+                    .mcp_servers
+                    .first()
+                    .map(|m| FactsSelection::McpServer(m.id.clone()))
+            });
+    }
+}
+
+fn draw_live_status_island(
+    ui: &mut Ui,
+    t: &Tokens,
+    load_state: &FactsLoadState,
+    actions: &mut Vec<FactsAction>,
+) {
+    ui.add_space(48.0);
+    let (title, detail, show_retry) = match load_state {
+        FactsLoadState::Idle | FactsLoadState::Loading => (
+            "Loading Facts...",
+            "Scanning repository guidelines, rules, commands, and MCP configs.",
+            false,
+        ),
+        FactsLoadState::NoProject(msg) => ("No Active Project", msg.as_str(), false),
+        FactsLoadState::Offline(msg) => ("Surface Offline", msg.as_str(), true),
+        FactsLoadState::Error(msg) => ("Could Not Load Facts", msg.as_str(), true),
+        FactsLoadState::Ready => ("Facts Ready", "", false),
+    };
+    ui.label(RichText::new(title).strong().size(14.0).color(t.ink));
+    if !detail.is_empty() {
+        ui.add_space(4.0);
+        ui.label(RichText::new(detail).size(12.0).color(t.muted));
+    }
+    if show_retry {
+        ui.add_space(10.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new("Retry Rescan")
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(t.purple_deep)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(108.0, 26.0)),
+            )
+            .clicked()
+        {
+            actions.push(FactsAction::Rescan);
+        }
+    }
+}
+
+fn draw_empty_repo_island(ui: &mut Ui, t: &Tokens, actions: &mut Vec<FactsAction>) {
+    ui.add_space(48.0);
+    ui.label(
+        RichText::new("No Facts Detected Yet")
+            .strong()
+            .size(14.0)
+            .color(t.ink),
+    );
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(
+            "Add AGENTS.md, CLAUDE.md, .cursor/rules/*.mdc, or .petard/ files, then rescan.",
+        )
+        .size(12.0)
+        .color(t.muted),
+    );
+    ui.add_space(10.0);
+    if ui
+        .add(
+            egui::Button::new(
+                RichText::new("Rescan Repository")
+                    .size(11.5)
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(t.purple_deep)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(5))
+            .min_size(Vec2::new(136.0, 26.0)),
+        )
+        .clicked()
+    {
+        actions.push(FactsAction::Rescan);
+    }
 }
 
 fn draw_header_actions(
     ui: &mut Ui,
     t: &Tokens,
     state: &mut FactsViewState,
+    rescan_inflight: bool,
     actions: &mut Vec<FactsAction>,
     right_to_left: bool,
 ) {
@@ -444,21 +656,24 @@ fn draw_header_actions(
     };
 
     let draw_rescan = |ui: &mut Ui, actions: &mut Vec<FactsAction>| {
+        let label = if rescan_inflight {
+            "Scanning..."
+        } else {
+            "Rescan"
+        };
         if ui
-            .add(
-                egui::Button::new(RichText::new("Rescan").size(11.0).color(t.muted))
+            .add_enabled(
+                !rescan_inflight,
+                egui::Button::new(RichText::new(label).size(11.0).color(t.muted))
                     .fill(t.bg_elevated)
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(5))
                     .min_size(Vec2::new(0.0, 24.0)),
             )
-            .on_hover_text("Rescan repository guidelines, rules, commands, and tools")
+            .on_hover_text("Rescan repository guidelines, rules, commands, and MCP configs")
             .clicked()
         {
-            actions.push(FactsAction::ShowToast(
-                "Live rescan connects in Wave 2".into(),
-                false,
-            ));
+            actions.push(FactsAction::Rescan);
         }
     };
 
@@ -477,6 +692,7 @@ fn draw_header_island(
     ui: &mut Ui,
     t: &Tokens,
     state: &mut FactsViewState,
+    rescan_inflight: bool,
     actions: &mut Vec<FactsAction>,
 ) {
     let counts = format!(
@@ -485,7 +701,7 @@ fn draw_header_island(
         state.index.rule_count(),
         state.index.command_count(),
         state.index.attached_tool_count(),
-        state.index.tools.len()
+        state.index.total_tools_and_mcp_count()
     );
 
     // Row 1: Title, kind counts, Detected (K) pill, + New, Rescan.
@@ -497,7 +713,7 @@ fn draw_header_island(
             ui.label(RichText::new(&counts).size(11.5).color(t.muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                draw_header_actions(ui, t, state, actions, true);
+                draw_header_actions(ui, t, state, rescan_inflight, actions, true);
             });
         });
     } else {
@@ -505,8 +721,46 @@ fn draw_header_island(
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             ui.label(RichText::new("FACTS").strong().size(13.0).color(t.ink));
             ui.label(RichText::new(&counts).size(11.5).color(t.muted));
-            draw_header_actions(ui, t, state, actions, false);
+            draw_header_actions(ui, t, state, rescan_inflight, actions, false);
         });
+    }
+
+    // Untrusted clone / GitHub repo banner (borderless tonal amber inset).
+    if !state.index.trusted {
+        egui::Frame::NONE
+            .fill(t.amber.gamma_multiply(0.14))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                    ui.label(
+                        RichText::new(
+                            "Untrusted repository: cloned/GitHub rules are paused from prompt injection until trusted.",
+                        )
+                        .size(11.5)
+                        .color(t.amber),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Trust Repo")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(t.purple_deep)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(Vec2::new(0.0, 22.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(FactsAction::TrustRepo);
+                    }
+                });
+            });
     }
 
     let draw_kind_chips = |ui: &mut Ui, state: &mut FactsViewState| {
@@ -567,13 +821,21 @@ fn draw_header_island(
             });
     };
 
+    let draw_search = |ui: &mut Ui, query: &mut String, width: f32| {
+        let resp =
+            themed_search_input(ui, t, "facts_search_input", query, "Search Facts...", width);
+        if ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
+            ui.memory_mut(|m| m.request_focus(resp.text_response.id));
+        }
+    };
+
     // Row 2: Themed search field + kind chips + source/state filters.
     // Split onto two rows below 760 pt so ComboBoxes never overshoot the island width.
     if ui.available_width() >= 760.0 {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             let search_w = (ui.available_width() * 0.28).clamp(150.0, 240.0);
-            facts_search_input(ui, t, &mut state.search_query, search_w);
+            draw_search(ui, &mut state.search_query, search_w);
             draw_kind_chips(ui, state);
             draw_dropdowns(ui, state);
         });
@@ -581,7 +843,7 @@ fn draw_header_island(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             let search_w = (ui.available_width() - 240.0).clamp(130.0, 220.0);
-            facts_search_input(ui, t, &mut state.search_query, search_w);
+            draw_search(ui, &mut state.search_query, search_w);
             draw_dropdowns(ui, state);
         });
         ui.horizontal_wrapped(|ui| {
@@ -595,107 +857,8 @@ fn draw_header_island(
             ui,
             t,
             state.index.attached_tool_count(),
-            state.index.tools.len(),
+            state.index.total_tools_and_mcp_count(),
             &mut state.tool_attach_filter,
-        );
-    }
-}
-
-/// Clean tonal search pill matching the islands theme (replaced by `shell::themed_search_input`
-/// once PR #157 merges into `main`).
-fn facts_search_input(ui: &mut Ui, t: &Tokens, query: &mut String, width: f32) {
-    let w = width.max(100.0);
-    let (rect, outer_resp) = ui.allocate_exact_size(Vec2::new(w, SEARCH_H), Sense::click());
-    let bg_idx = ui.painter().add(Shape::Noop);
-
-    let has_text = !query.is_empty();
-    let right_pad = if has_text { 22.0 } else { 8.0 };
-    let edit_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 10.0, rect.top() + 2.0),
-        Pos2::new(
-            (rect.right() - right_pad).max(rect.left() + 24.0),
-            rect.bottom() - 2.0,
-        ),
-    );
-    let edit_id = ui.make_persistent_id("facts_search_input");
-    let mut edit_ui = ui.new_child(
-        UiBuilder::new()
-            .max_rect(edit_rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    edit_ui.set_clip_rect(edit_rect);
-    let resp = edit_ui.add_sized(
-        edit_rect.size(),
-        egui::TextEdit::singleline(query)
-            .id(edit_id)
-            .frame(false)
-            .font(FontId::proportional(12.0))
-            .text_color(t.ink)
-            .hint_text(RichText::new("Search Facts...").size(12.0).color(t.muted)),
-    );
-
-    if ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
-        ui.memory_mut(|m| m.request_focus(edit_id));
-    }
-
-    let mut cleared = false;
-    if has_text {
-        let cr = Rect::from_center_size(
-            Pos2::new(rect.right() - 11.0, rect.center().y),
-            Vec2::splat(16.0),
-        );
-        let clear_resp = ui
-            .interact(cr, edit_id.with("clear"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Clear search");
-        let p = ui.painter();
-        let half = 3.0;
-        let stroke = Stroke::new(1.3_f32, if clear_resp.hovered() { t.ink } else { t.muted });
-        p.line_segment(
-            [
-                cr.center() + Vec2::new(-half, -half),
-                cr.center() + Vec2::new(half, half),
-            ],
-            stroke,
-        );
-        p.line_segment(
-            [
-                cr.center() + Vec2::new(half, -half),
-                cr.center() + Vec2::new(-half, half),
-            ],
-            stroke,
-        );
-        if clear_resp.clicked() {
-            query.clear();
-            cleared = true;
-        }
-    }
-
-    if outer_resp.clicked() && !cleared {
-        ui.memory_mut(|m| m.request_focus(edit_id));
-    }
-    if (resp.has_focus() || resp.lost_focus()) && ui.input(|i| i.key_pressed(Key::Escape)) {
-        if !query.is_empty() {
-            query.clear();
-        }
-        ui.memory_mut(|m| m.surrender_focus(edit_id));
-    }
-
-    let has_focus = ui.memory(|m| m.has_focus(edit_id));
-    let fill = if !has_focus && (outer_resp.hovered() || resp.hovered()) {
-        SEARCH_HOVER_BG
-    } else {
-        SEARCH_BG
-    };
-    let radius = CornerRadius::same(crate::shell::ISLAND_RADIUS);
-    ui.painter()
-        .set(bg_idx, Shape::rect_filled(rect, radius, fill));
-    if has_focus {
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
-            StrokeKind::Inside,
         );
     }
 }
@@ -703,15 +866,68 @@ fn facts_search_input(ui: &mut Ui, t: &Tokens, query: &mut String, width: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::facts::model::FactKind;
+    use crate::facts::api::{percent_encode_segment, FactsApi};
+    use crate::facts::live::{FactsLiveFeed, Spawner};
+    use crate::facts::model::{FactKind, FactsIndexReply, FactsWsEvent};
     use crate::facts::tools::extract_schema_params;
     use crate::shell::ISLAND_RADIUS;
+    use eframe::egui::{Pos2, Shape};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
 
-    fn run_facts(
+    #[derive(Default)]
+    struct MockFactsApi {
+        replies: Mutex<Vec<(String, u16, String)>>,
+        calls: Mutex<Vec<(String, String)>>,
+    }
+
+    impl MockFactsApi {
+        fn reply(&self, prefix: &str, status: u16, body: &str) {
+            self.replies
+                .lock()
+                .unwrap()
+                .push((prefix.into(), status, body.into()));
+        }
+
+        fn answer(&self, method: &str, path: &str) -> Result<(u16, String), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.into(), path.into()));
+            let mut replies = self.replies.lock().unwrap();
+            match replies
+                .iter()
+                .position(|(p, _, _)| path.starts_with(p.as_str()))
+            {
+                Some(i) => {
+                    let (_, s, b) = replies.remove(i);
+                    Ok((s, b))
+                }
+                None => Err("connection refused".into()),
+            }
+        }
+    }
+
+    impl FactsApi for MockFactsApi {
+        fn get(&self, path: &str) -> Result<(u16, String), String> {
+            self.answer("GET", path)
+        }
+
+        fn post(&self, path: &str, _body: &Value) -> Result<(u16, String), String> {
+            self.answer("POST", path)
+        }
+
+        fn patch(&self, path: &str, _body: &Value) -> Result<(u16, String), String> {
+            self.answer("PATCH", path)
+        }
+    }
+
+    fn run_facts_with(
         w: f32,
         h: f32,
         zoom: f32,
         state: &mut FactsViewState,
+        live: Option<&FactsLiveFeed>,
     ) -> (FactsLayoutReport, Vec<Rect>, Vec<[Pos2; 2]>) {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(zoom);
@@ -729,7 +945,7 @@ mod tests {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
                         .show(ctx, |ui| {
-                            let (_, r) = draw_facts_panel(ui, &t, state);
+                            let (_, r) = draw_facts_panel_live(ui, &t, state, live);
                             report = r;
                         });
                 },
@@ -751,7 +967,10 @@ mod tests {
                     islands.push(rs.rect);
                 }
                 Shape::LineSegment { points, stroke }
-                    if stroke.width > 0.0 && stroke.color.a() > 0 =>
+                    if stroke.width > 0.0
+                        && stroke.color.a() > 0
+                        && ((points[0].x - points[1].x).abs() > 40.0
+                            || (points[0].y - points[1].y).abs() > 40.0) =>
                 {
                     lines.push(*points);
                 }
@@ -759,6 +978,97 @@ mod tests {
             }
         }
         (report, islands, lines)
+    }
+
+    fn run_facts(
+        w: f32,
+        h: f32,
+        zoom: f32,
+        state: &mut FactsViewState,
+    ) -> (FactsLayoutReport, Vec<Rect>, Vec<[Pos2; 2]>) {
+        run_facts_with(w, h, zoom, state, None)
+    }
+
+    fn sample_h1_wire_json(scan_epoch: u64, trusted: bool, body_omitted: bool) -> String {
+        json!({
+            "ok": true,
+            "unchanged": false,
+            "project_id": "proj-h1",
+            "project_root": "/workspace/demo",
+            "scan_epoch": scan_epoch,
+            "scanned_at_unix": 1764374400u64,
+            "index_hash": format!("fnv64:{scan_epoch:016x}"),
+            "trusted": trusted,
+            "items": [
+                {
+                    "id": "rule:cursor:.cursor/rules/solid.mdc",
+                    "kind": "rule",
+                    "title": "SOLID Architecture",
+                    "slug": "solid",
+                    "rel_path": ".cursor/rules/solid.mdc",
+                    "origin": "cursor",
+                    "tier": "p1",
+                    "link_mode": "linked",
+                    "source_diverged": false,
+                    "read_only": false,
+                    "enabled": trusted,
+                    "enabled_source": if trusted { "default" } else { "untrusted" },
+                    "apply_mode": "auto_glob",
+                    "precedence": 100,
+                    "etag": "fnv64:0123456789abcdef",
+                    "modified_unix": 1764374400u64,
+                    "size_bytes": 12288,
+                    "token_estimate": 3100,
+                    "has_bom": false,
+                    "line_ending": "lf",
+                    "rule_meta": {
+                        "apply_mode": "auto_glob",
+                        "description": null,
+                        "globs": ["crates/**/*.rs"],
+                        "extra_frontmatter": "",
+                        "extra_frontmatter_preserved": true
+                    },
+                    "imports": [],
+                    "body_omitted": body_omitted,
+                    "warnings": [
+                        {
+                            "severity": "warn",
+                            "code": "large_rule",
+                            "message": "File exceeds 8 KiB list threshold",
+                            "line": 1
+                        }
+                    ]
+                }
+            ],
+            "detected": [
+                {
+                    "id": "guideline:vscode:.vscode/copilot.md",
+                    "rel_path": ".vscode/copilot.md",
+                    "suggested_kind": "guideline",
+                    "origin": "vscode",
+                    "tier": "p2",
+                    "size_bytes": 220,
+                    "preview_line": "# VS Code guidance",
+                    "ignored": false
+                }
+            ],
+            "tools": [],
+            "mcp_servers": [
+                {
+                    "id": "mcp:cursor:.cursor/mcp.json:github",
+                    "name": "github",
+                    "rel_path": ".cursor/mcp.json",
+                    "origin": "cursor",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-github"],
+                    "env_keys": ["GITHUB_TOKEN"],
+                    "health": "display_only"
+                }
+            ],
+            "warnings": []
+        })
+        .to_string()
     }
 
     #[test]
@@ -905,5 +1215,190 @@ mod tests {
             })
             .collect();
         assert_eq!(attached_tools.len(), 2);
+        assert_eq!(idx.mcp_servers.len(), 1);
+    }
+
+    #[test]
+    fn h1_live_payload_deserializes_exact_wire_shape() {
+        let raw = sample_h1_wire_json(7, false, true);
+        let api = MockFactsApi::default();
+        api.reply("/api/facts", 200, &raw);
+        let reply = api::fetch_index(&api, None).expect("parse H1 payload");
+        let FactsIndexReply::Full(idx) = reply else {
+            panic!("expected Full index");
+        };
+        assert_eq!(idx.project_id, "proj-h1");
+        assert_eq!(idx.scan_epoch, 7);
+        assert!(!idx.trusted);
+        assert_eq!(idx.items.len(), 1);
+        assert!(idx.items[0].body_omitted);
+        assert_eq!(idx.items[0].body, "");
+        assert_eq!(idx.items[0].warnings.len(), 1);
+        assert_eq!(idx.items[0].warnings[0].code, "large_rule");
+        assert_eq!(idx.detected[0].origin, FactOrigin::Vscode);
+        assert_eq!(idx.mcp_servers.len(), 1);
+        assert_eq!(idx.mcp_servers[0].env_keys, vec!["GITHUB_TOKEN"]);
+    }
+
+    #[test]
+    fn since_epoch_unchanged_preserves_cached_index_and_advances_on_ws_event() {
+        let mock = Arc::new(MockFactsApi::default());
+        mock.reply("/api/facts", 200, &sample_h1_wire_json(3, true, false));
+        mock.reply(
+            "/api/facts?since_epoch=3",
+            200,
+            r#"{"ok":true,"unchanged":true,"scan_epoch":3}"#,
+        );
+        mock.reply(
+            "/api/facts?since_epoch=3",
+            200,
+            &sample_h1_wire_json(4, true, false),
+        );
+
+        let feed = FactsLiveFeed::new(mock.clone(), Spawner::Inline, None, "proj-h1".into());
+        feed.ensure_loaded();
+        assert_eq!(feed.with(|s| s.current_epoch()), 3);
+
+        // Conditional poll returns unchanged: true -> keeps cached index intact.
+        feed.fetch_index(false);
+        assert_eq!(feed.with(|s| s.current_epoch()), 3);
+        assert!(feed.with(|s| s.index.is_some()));
+
+        // WS facts_changed with newer scan_epoch triggers automatic refresh.
+        let ev = FactsWsEvent::parse(&json!({
+            "type": "facts_changed",
+            "project_id": "proj-h1",
+            "scan_epoch": 4,
+            "index_hash": "fnv64:0000000000000004",
+            "reason": "disk_change"
+        }))
+        .expect("parse ws event");
+        assert!(feed.apply_ws_event(&ev));
+        assert_eq!(feed.with(|s| s.current_epoch()), 4);
+
+        let calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(calls[0], ("GET".into(), "/api/facts".into()));
+        assert_eq!(calls[1], ("GET".into(), "/api/facts?since_epoch=3".into()));
+        assert_eq!(calls[2], ("GET".into(), "/api/facts?since_epoch=3".into()));
+    }
+
+    #[test]
+    fn lazy_item_body_fetch_percent_encodes_id_and_populates_omitted_body() {
+        let id = "rule:cursor:.cursor/rules/solid.mdc";
+        let expected_path = format!("/api/facts/items/{}", percent_encode_segment(id));
+        assert_eq!(
+            expected_path,
+            "/api/facts/items/rule%3Acursor%3A.cursor%2Frules%2Fsolid.mdc"
+        );
+
+        let mock = Arc::new(MockFactsApi::default());
+        mock.reply("/api/facts", 200, &sample_h1_wire_json(5, true, true));
+        mock.reply(
+            &expected_path,
+            200,
+            &json!({
+                "ok": true,
+                "scan_epoch": 5,
+                "item": {
+                    "id": id,
+                    "kind": "rule",
+                    "title": "SOLID Architecture",
+                    "slug": "solid",
+                    "rel_path": ".cursor/rules/solid.mdc",
+                    "origin": "cursor",
+                    "etag": "fnv64:0123456789abcdef",
+                    "body": "# Full SOLID rule body loaded lazily",
+                    "raw_text": "---\n---\n# Full SOLID rule body loaded lazily",
+                    "body_omitted": false
+                }
+            })
+            .to_string(),
+        );
+
+        let feed = FactsLiveFeed::new(mock.clone(), Spawner::Inline, None, "proj-h1".into());
+        feed.ensure_loaded();
+        assert!(feed.with(|s| s.merged_index().unwrap().items[0].body_omitted));
+
+        feed.ensure_item_body(id);
+        let merged = feed.with(|s| s.merged_index().unwrap());
+        assert!(!merged.items[0].body_omitted);
+        assert_eq!(merged.items[0].body, "# Full SOLID rule body loaded lazily");
+    }
+
+    #[test]
+    fn h2_write_endpoints_handle_404_405_gracefully_with_toast() {
+        let mock = Arc::new(MockFactsApi::default());
+        mock.reply(
+            "/api/facts/import",
+            404,
+            r#"{"ok":false,"error":"not_found","message":"POST /facts/import"}"#,
+        );
+        mock.reply(
+            "/api/facts/items/",
+            405,
+            r#"{"ok":false,"error":"method_not_allowed","message":"PATCH /facts/items/..."}"#,
+        );
+
+        let feed = FactsLiveFeed::new(mock, Spawner::Inline, None, "proj-h1".into());
+        feed.trust_repo();
+        let (msg, is_err) = feed.take_toast().expect("trust toast");
+        assert!(!is_err);
+        assert!(msg.contains("H2"), "unexpected toast: {msg}");
+
+        feed.toggle_item_enabled("rule:cursor:.cursor/rules/solid.mdc", false, "fnv64:abc");
+        let (msg, is_err) = feed.take_toast().expect("toggle toast");
+        assert!(!is_err);
+        assert!(msg.contains("H2"), "unexpected toast: {msg}");
+    }
+
+    #[test]
+    fn live_panel_renders_untrusted_banner_mcp_server_and_offline_state_without_overflow() {
+        // 1. Live untrusted repo with MCP server selected across Wide, Medium, Compact, 150% zoom.
+        let mock = Arc::new(MockFactsApi::default());
+        mock.reply("/api/facts", 200, &sample_h1_wire_json(9, false, false));
+        let feed = FactsLiveFeed::new(mock, Spawner::Inline, None, "proj-h1".into());
+        let mut state = FactsViewState {
+            selected: Some(FactsSelection::McpServer(
+                "mcp:cursor:.cursor/mcp.json:github".into(),
+            )),
+            ..Default::default()
+        };
+        for (w, h, zoom) in [
+            (1280.0, 800.0, 1.0),
+            (960.0, 720.0, 1.0),
+            (740.0, 700.0, 1.0),
+            (760.0, 700.0, 1.5),
+        ] {
+            let logical_w = w / zoom;
+            let (_rep, islands, lines) = run_facts_with(w, h, zoom, &mut state, Some(&feed));
+            assert!(
+                islands.len() >= 2,
+                "expected borderless islands at {w}x{h}@{zoom}"
+            );
+            for r in &islands {
+                assert!(
+                    r.min.x >= -0.5 && r.max.x <= logical_w + 0.5,
+                    "live island clipped at {w}x{h}@{zoom}: {r:?}"
+                );
+            }
+            assert!(lines.is_empty(), "expected zero 1 px divider lines");
+        }
+
+        // 2. Offline surface renders clean header + status island without panic or overflow.
+        let offline_api = Arc::new(MockFactsApi::default());
+        let offline_feed = FactsLiveFeed::new(offline_api, Spawner::Inline, None, "proj-h1".into());
+        let mut offline_state = FactsViewState {
+            index: FactsIndexDto::default(),
+            selected: None,
+            ..Default::default()
+        };
+        let (_rep, islands, lines) =
+            run_facts_with(1280.0, 800.0, 1.0, &mut offline_state, Some(&offline_feed));
+        assert_eq!(
+            islands.len(),
+            2,
+            "offline mode paints header + status island"
+        );
+        assert!(lines.is_empty());
     }
 }

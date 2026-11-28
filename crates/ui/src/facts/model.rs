@@ -3,11 +3,28 @@
 
 //! Client DTOs, filter predicates, and fixture loader for the Facts tab.
 //!
-//! Field names match Section 6 of `docs/facts-refactor-plan.md` so Wave 2 (`FactsFeed`)
-//! deserializes live `GET /api/facts` payloads without any model translation layer.
+//! Field names match `crates/host/src/facts/model.rs` (H1) and Section 6 of
+//! `docs/facts-refactor-plan.md` so live `GET /api/facts` and `GET /api/facts/items/{id}`
+//! payloads deserialize directly with zero translation layer.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_cap_chars() -> usize {
+    16_000
+}
 
 /// Canonical backend item kind. Per D7, `Skill` is grouped under Commands in the UI
 /// with an explicit `Skill` badge while keeping its distinct backend kind.
@@ -76,6 +93,8 @@ pub enum FactOrigin {
     Windsurf,
     Cline,
     Gemini,
+    Vscode,
+    #[serde(other)]
     External,
 }
 
@@ -91,9 +110,18 @@ impl FactOrigin {
             Self::Windsurf => "Windsurf",
             Self::Cline => "Cline",
             Self::Gemini => "GEMINI",
+            Self::Vscode => "VS Code",
             Self::External => "External",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactTier {
+    #[default]
+    P1,
+    P2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -102,6 +130,7 @@ pub enum LinkMode {
     #[default]
     Petard,
     Linked,
+    Detected,
     Copied,
 }
 
@@ -110,6 +139,7 @@ impl LinkMode {
         match self {
             Self::Petard => "Petard-native",
             Self::Linked => "Linked in-place",
+            Self::Detected => "Detected",
             Self::Copied => "Imported copy",
         }
     }
@@ -118,6 +148,7 @@ impl LinkMode {
         match self {
             Self::Petard => "Petard",
             Self::Linked => "Linked",
+            Self::Detected => "Detected",
             Self::Copied => "Copy",
         }
     }
@@ -148,26 +179,90 @@ impl ApplyMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    Info,
+    #[default]
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticDto {
+    #[serde(default)]
+    pub severity: DiagnosticSeverity,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub line: Option<u32>,
+}
+
+impl DiagnosticDto {
+    pub fn summary(&self) -> String {
+        match (self.line, self.code.is_empty()) {
+            (Some(line), false) => format!("[{}] L{line}: {}", self.code, self.message),
+            (Some(line), true) => format!("L{line}: {}", self.message),
+            (None, false) => format!("[{}] {}", self.code, self.message),
+            (None, true) => self.message.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DiagnosticOrString {
+    Obj(DiagnosticDto),
+    Str(String),
+}
+
+fn deserialize_diagnostics<'de, D>(deserializer: D) -> Result<Vec<DiagnosticDto>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<Vec<DiagnosticOrString>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(raw
+        .into_iter()
+        .map(|entry| match entry {
+            DiagnosticOrString::Obj(d) => d,
+            DiagnosticOrString::Str(s) => DiagnosticDto {
+                severity: DiagnosticSeverity::Warn,
+                code: String::new(),
+                message: s,
+                line: None,
+            },
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleMetaDto {
     #[serde(default)]
     pub apply_mode: ApplyMode,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub description: String,
     #[serde(default)]
     pub globs: Vec<String>,
     #[serde(default)]
-    pub matched_files_count: usize,
+    pub matched_files_count: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub extra_frontmatter: String,
     #[serde(default)]
     pub extra_frontmatter_preserved: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandMetaDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub invocation: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub description: String,
     #[serde(default)]
     pub argument_hint: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub extra_frontmatter: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +279,8 @@ pub struct FactItemDto {
     #[serde(default)]
     pub origin: FactOrigin,
     #[serde(default)]
+    pub tier: FactTier,
+    #[serde(default)]
     pub link_mode: LinkMode,
     #[serde(default)]
     pub imported_from: Option<String>,
@@ -198,6 +295,8 @@ pub struct FactItemDto {
     #[serde(default)]
     pub enabled_source: String,
     #[serde(default)]
+    pub apply_mode: ApplyMode,
+    #[serde(default)]
     pub precedence: i32,
     #[serde(default)]
     pub etag: String,
@@ -208,6 +307,10 @@ pub struct FactItemDto {
     #[serde(default)]
     pub token_estimate: usize,
     #[serde(default)]
+    pub has_bom: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub line_ending: String,
+    #[serde(default)]
     pub scope_dir: Option<String>,
     #[serde(default)]
     pub imports: Vec<String>,
@@ -217,18 +320,25 @@ pub struct FactItemDto {
     pub rule_meta: Option<RuleMetaDto>,
     #[serde(default)]
     pub command_meta: Option<CommandMetaDto>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub body: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub raw_text: String,
     #[serde(default)]
-    pub warnings: Vec<String>,
+    pub body_omitted: bool,
+    #[serde(default, deserialize_with = "deserialize_diagnostics")]
+    pub warnings: Vec<DiagnosticDto>,
 }
 
 impl FactItemDto {
     pub fn display_name(&self) -> String {
         match self.kind {
             FactKind::Command | FactKind::Skill => {
+                if let Some(cm) = &self.command_meta {
+                    if !cm.invocation.is_empty() {
+                        return cm.invocation.clone();
+                    }
+                }
                 if self.slug.is_empty() {
                     format!("/{}", self.title)
                 } else {
@@ -271,7 +381,9 @@ impl FactItemDto {
             }
         }
         if let Some(cm) = &self.command_meta {
-            if cm.description.to_ascii_lowercase().contains(query_lower) {
+            if cm.description.to_ascii_lowercase().contains(query_lower)
+                || cm.invocation.to_ascii_lowercase().contains(query_lower)
+            {
                 return true;
             }
         }
@@ -281,11 +393,15 @@ impl FactItemDto {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedFileDto {
+    #[serde(default)]
+    pub id: String,
     pub rel_path: String,
     #[serde(default)]
     pub suggested_kind: FactKind,
     #[serde(default)]
     pub origin: FactOrigin,
+    #[serde(default)]
+    pub tier: FactTier,
     #[serde(default)]
     pub size_bytes: usize,
     #[serde(default)]
@@ -301,6 +417,47 @@ impl DetectedFileDto {
         }
         self.rel_path.to_ascii_lowercase().contains(query_lower)
             || self.preview_line.to_ascii_lowercase().contains(query_lower)
+            || self
+                .origin
+                .badge()
+                .to_ascii_lowercase()
+                .contains(query_lower)
+    }
+}
+
+/// Display-only external MCP server parsed from repo IDE config (`.cursor/mcp.json`, ...).
+/// Never started by Petard; only env variable names (`env_keys`) are ever transmitted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerEntryDto {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub rel_path: String,
+    #[serde(default)]
+    pub origin: FactOrigin,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub env_keys: Vec<String>,
+    #[serde(default)]
+    pub health: String,
+}
+
+impl McpServerEntryDto {
+    pub fn matches_query(&self, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        self.name.to_ascii_lowercase().contains(query_lower)
+            || self.rel_path.to_ascii_lowercase().contains(query_lower)
+            || self.transport.to_ascii_lowercase().contains(query_lower)
             || self
                 .origin
                 .badge()
@@ -420,12 +577,10 @@ pub struct BudgetReportDto {
     pub demoted_ids: Vec<String>,
 }
 
-fn default_cap_chars() -> usize {
-    16_000
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FactsIndexDto {
+    #[serde(default)]
+    pub project_id: String,
     #[serde(default)]
     pub project_root: String,
     #[serde(default)]
@@ -434,8 +589,8 @@ pub struct FactsIndexDto {
     pub index_hash: String,
     #[serde(default)]
     pub scanned_at_unix: u64,
-    #[serde(default = "default_true")]
-    pub trust_repo: bool,
+    #[serde(default = "default_true", alias = "trust_repo")]
+    pub trusted: bool,
     #[serde(default)]
     pub budget: BudgetReportDto,
     #[serde(default)]
@@ -445,11 +600,9 @@ pub struct FactsIndexDto {
     #[serde(default)]
     pub tools: Vec<ToolEntryDto>,
     #[serde(default)]
-    pub warnings: Vec<String>,
-}
-
-fn default_true() -> bool {
-    true
+    pub mcp_servers: Vec<McpServerEntryDto>,
+    #[serde(default, deserialize_with = "deserialize_diagnostics")]
+    pub warnings: Vec<DiagnosticDto>,
 }
 
 impl FactsIndexDto {
@@ -478,6 +631,10 @@ impl FactsIndexDto {
         self.tools.iter().filter(|t| t.attached).count()
     }
 
+    pub fn total_tools_and_mcp_count(&self) -> usize {
+        self.tools.len() + self.mcp_servers.len()
+    }
+
     pub fn unignored_detected_count(&self) -> usize {
         self.detected.iter().filter(|d| !d.ignored).count()
     }
@@ -485,10 +642,71 @@ impl FactsIndexDto {
     pub fn is_demoted(&self, id: &str) -> bool {
         self.budget.demoted_ids.iter().any(|d| d == id)
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+            && self.detected.is_empty()
+            && self.tools.is_empty()
+            && self.mcp_servers.is_empty()
+    }
+}
+
+/// Reply of `GET /api/facts?since_epoch=N`: either a compact unchanged ack or the full index.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FactsIndexReply {
+    Unchanged { scan_epoch: u64 },
+    Full(Box<FactsIndexDto>),
+}
+
+/// Reply of `GET /api/facts/items/{id}`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct FactItemReply {
+    #[serde(default)]
+    pub scan_epoch: u64,
+    pub item: FactItemDto,
+}
+
+/// WS event `{ "type": "facts_changed", "project_id": "...", "scan_epoch": N, ... }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactsWsEvent {
+    pub project_id: String,
+    pub scan_epoch: u64,
+    pub index_hash: String,
+    pub reason: String,
+}
+
+impl FactsWsEvent {
+    pub fn parse(v: &Value) -> Option<Self> {
+        if v.get("type").and_then(|t| t.as_str()) != Some("facts_changed") {
+            return None;
+        }
+        let scan_epoch = v.get("scan_epoch").and_then(|n| n.as_u64())?;
+        let project_id = v
+            .get("project_id")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let index_hash = v
+            .get("index_hash")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let reason = v
+            .get("reason")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        Some(Self {
+            project_id,
+            scan_epoch,
+            index_hash,
+            reason,
+        })
+    }
 }
 
 /// Built-in fixture index parsed from `crates/ui/fixtures/facts/sample_index.json`.
-/// Used in Wave 1 (F1) read-only UI preview and headless layout tests before Wave 2 live feed.
+/// Used in headless layout tests and offline fixture previews.
 pub fn sample_fixture_index() -> FactsIndexDto {
     serde_json::from_str(include_str!("../../fixtures/facts/sample_index.json"))
         .expect("valid sample_index.json fixture")

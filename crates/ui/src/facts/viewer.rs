@@ -5,14 +5,16 @@
 //! and the Right Provenance / Inspector Island (also rendered inline in Medium/Compact tiers).
 
 use crate::facts::model::{
-    DetectedFileDto, FactItemDto, FactKind, FactsIndexDto, ToolEntryDto, ToolHealth,
+    DetectedFileDto, FactItemDto, FactKind, FactsIndexDto, McpServerEntryDto, ToolEntryDto,
+    ToolHealth,
 };
-use crate::facts::tools::{badge_pill, draw_tool_detail, safety_colors};
+use crate::facts::tools::{badge_pill, draw_mcp_server_detail, draw_tool_detail, safety_colors};
 use crate::facts::{FactsAction, FactsSelection, FactsViewState};
 use crate::theme::Tokens;
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke, Ui, Vec2};
 
 /// Renders the Center Detail/Preview Island for the active selection.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_center_detail(
     ui: &mut Ui,
     t: &Tokens,
@@ -20,6 +22,7 @@ pub fn draw_center_detail(
     show_back_button: bool,
     show_inspector_toggle: bool,
     inline_inspector: bool,
+    item_body_loading: bool,
     actions: &mut Vec<FactsAction>,
 ) {
     if show_back_button || show_inspector_toggle {
@@ -72,7 +75,7 @@ pub fn draw_center_detail(
             match sel {
                 Some(FactsSelection::Item(id)) => {
                     if let Some(item) = index.items.iter().find(|i| i.id == id) {
-                        draw_item_detail(ui, t, &index, item, actions);
+                        draw_item_detail(ui, t, &index, item, item_body_loading, actions);
                         if inline_inspector {
                             ui.add_space(10.0);
                             draw_inline_inspector_card(ui, t, |ui| {
@@ -97,6 +100,19 @@ pub fn draw_center_detail(
                             ui.add_space(10.0);
                             draw_inline_inspector_card(ui, t, |ui| {
                                 draw_tool_inspector(ui, t, tool, actions);
+                            });
+                        }
+                    } else {
+                        draw_empty_selection(ui, t);
+                    }
+                }
+                Some(FactsSelection::McpServer(id)) => {
+                    if let Some(mcp) = index.mcp_servers.iter().find(|m| m.id == id) {
+                        draw_mcp_server_detail(ui, t, mcp);
+                        if inline_inspector {
+                            ui.add_space(10.0);
+                            draw_inline_inspector_card(ui, t, |ui| {
+                                draw_mcp_inspector(ui, t, mcp);
                             });
                         }
                     } else {
@@ -142,6 +158,13 @@ pub fn draw_right_inspector(
                         draw_empty_inspector(ui, t);
                     }
                 }
+                Some(FactsSelection::McpServer(id)) => {
+                    if let Some(mcp) = state.index.mcp_servers.iter().find(|m| &m.id == id) {
+                        draw_mcp_inspector(ui, t, mcp);
+                    } else {
+                        draw_empty_inspector(ui, t);
+                    }
+                }
                 None => draw_empty_inspector(ui, t),
             }
         });
@@ -152,6 +175,7 @@ fn draw_item_detail(
     t: &Tokens,
     index: &FactsIndexDto,
     item: &FactItemDto,
+    body_loading: bool,
     actions: &mut Vec<FactsAction>,
 ) {
     // Top title + badges + quick actions row.
@@ -182,29 +206,44 @@ fn draw_item_detail(
             );
         }
 
-        if matches!(item.kind, FactKind::Command | FactKind::Skill) {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Run in Chat")
-                                .size(11.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(t.purple_deep)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(82.0, 24.0)),
-                    )
-                    .clicked()
-                {
-                    actions.push(FactsAction::InsertCommandInChat(format!(
-                        "{} ",
-                        item.display_name()
-                    )));
-                }
+        let toggle_label = if item.enabled { "Disable" } else { "Enable" };
+        if ui
+            .add(
+                egui::Button::new(RichText::new(toggle_label).size(11.0).color(t.muted))
+                    .fill(t.bg_elevated)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(Vec2::new(0.0, 22.0)),
+            )
+            .clicked()
+        {
+            actions.push(FactsAction::ToggleItemEnabled {
+                id: item.id.clone(),
+                enabled: !item.enabled,
+                etag: item.etag.clone(),
             });
+        }
+
+        if matches!(item.kind, FactKind::Command | FactKind::Skill)
+            && ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Run in Chat")
+                            .size(11.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(t.purple_deep)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(Vec2::new(82.0, 24.0)),
+                )
+                .clicked()
+        {
+            actions.push(FactsAction::InsertCommandInChat(format!(
+                "{} ",
+                item.display_name()
+            )));
         }
     });
 
@@ -238,12 +277,11 @@ fn draw_item_detail(
                             .color(t.muted),
                     );
                     if !rm.globs.is_empty() {
-                        badge_pill(
-                            ui,
-                            t.cyan.gamma_multiply(0.16),
-                            t.cyan,
-                            &format!("{} ({} files)", rm.globs.join(", "), rm.matched_files_count),
-                        );
+                        let glob_label = match rm.matched_files_count {
+                            Some(n) => format!("{} ({n} files)", rm.globs.join(", ")),
+                            None => rm.globs.join(", "),
+                        };
+                        badge_pill(ui, t.cyan.gamma_multiply(0.16), t.cyan, &glob_label);
                     }
                 });
                 if !rm.description.is_empty() {
@@ -284,7 +322,7 @@ fn draw_item_detail(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for w in &item.warnings {
-                    ui.label(RichText::new(w).size(11.5).color(t.amber));
+                    ui.label(RichText::new(w.summary()).size(11.5).color(t.amber));
                 }
             });
     }
@@ -296,14 +334,24 @@ fn draw_item_detail(
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let body = if item.body.is_empty() {
-                "(Empty document)"
+            if item.body_omitted && item.body.is_empty() {
+                let msg = if body_loading {
+                    "Loading full file (> 8 KiB)..."
+                } else {
+                    "Large file body omitted from index; select while online to fetch full content."
+                };
+                ui.label(RichText::new(msg).size(12.0).color(t.muted));
             } else {
-                &item.body
-            };
-            ui.add(
-                egui::Label::new(RichText::new(body).monospace().size(12.0).color(t.ink)).wrap(),
-            );
+                let body = if item.body.is_empty() {
+                    "(Empty document)"
+                } else {
+                    &item.body
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(body).monospace().size(12.0).color(t.ink))
+                        .wrap(),
+                );
+            }
         });
 }
 
@@ -354,10 +402,7 @@ fn draw_detected_detail(
             )
             .clicked()
         {
-            actions.push(FactsAction::ShowToast(
-                format!("Linking {} lands in Wave 2 live feed", det.rel_path),
-                false,
-            ));
+            actions.push(FactsAction::LinkDetected(det.rel_path.clone()));
         }
         if ui
             .add(
@@ -373,24 +418,25 @@ fn draw_detected_detail(
             )
             .clicked()
         {
-            actions.push(FactsAction::ShowToast(
-                format!("Copy-importing {} lands in Wave 2", det.rel_path),
-                false,
-            ));
+            actions.push(FactsAction::CopyDetected(det.rel_path.clone()));
         }
         if ui
             .add(
-                egui::Button::new(RichText::new("Ignore").size(11.5).color(t.muted))
-                    .fill(t.bg_elevated)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(5))
-                    .min_size(Vec2::new(0.0, 26.0)),
+                egui::Button::new(
+                    RichText::new(if det.ignored { "Restore" } else { "Ignore" })
+                        .size(11.5)
+                        .color(t.muted),
+                )
+                .fill(t.bg_elevated)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(0.0, 26.0)),
             )
             .clicked()
         {
-            actions.push(FactsAction::ShowToast(
-                format!("Ignoring {} lands in Wave 2", det.rel_path),
-                false,
+            actions.push(FactsAction::IgnoreDetected(
+                det.rel_path.clone(),
+                !det.ignored,
             ));
         }
     });
@@ -459,15 +505,41 @@ fn draw_item_inspector(ui: &mut Ui, t: &Tokens, index: &FactsIndexDto, item: &Fa
             inspector_kv(ui, t, "Globs", "None", false);
         } else {
             inspector_kv(ui, t, "Globs", &rm.globs.join(", "), true);
-            inspector_kv(
-                ui,
-                t,
-                "Matches",
-                &format!("{} workspace files", rm.matched_files_count),
-                false,
-            );
+            let match_str = match rm.matched_files_count {
+                Some(n) => format!("{n} workspace files"),
+                None => "Pending glob match".to_string(),
+            };
+            inspector_kv(ui, t, "Matches", &match_str, false);
         }
     }
+}
+
+fn draw_mcp_inspector(ui: &mut Ui, t: &Tokens, mcp: &McpServerEntryDto) {
+    inspector_heading(ui, t, "MCP SERVER (DISPLAY-ONLY)");
+    inspector_kv(ui, t, "Name", &mcp.name, true);
+    inspector_kv(ui, t, "Origin", mcp.origin.badge(), false);
+    inspector_kv(ui, t, "Config", &mcp.rel_path, true);
+    if !mcp.transport.is_empty() {
+        inspector_kv(ui, t, "Transport", &mcp.transport, true);
+    }
+    inspector_kv(
+        ui,
+        t,
+        "Health",
+        if mcp.health.is_empty() {
+            "display_only"
+        } else {
+            &mcp.health
+        },
+        false,
+    );
+    inspector_kv(
+        ui,
+        t,
+        "Env Keys",
+        &format!("{} (values redacted)", mcp.env_keys.len()),
+        false,
+    );
 }
 
 fn draw_tool_inspector(

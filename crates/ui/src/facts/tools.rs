@@ -3,7 +3,7 @@
 
 //! Tools detail view and borderless JSON Schema parameter table for the Facts tab.
 
-use crate::facts::model::{ToolEntryDto, ToolHealth, ToolSafetyClass};
+use crate::facts::model::{McpServerEntryDto, ToolEntryDto, ToolHealth, ToolSafetyClass};
 use crate::facts::{FactsAction, ToolAttachFilter};
 use crate::theme::Tokens;
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke, Ui, Vec2};
@@ -278,6 +278,100 @@ pub fn draw_tool_detail(
                 ui.label(RichText::new(pretty).monospace().size(11.0).color(t.muted));
             });
     }
+}
+
+/// Renders the Center Detail View for a display-only repo MCP server (`McpServerEntryDto`).
+pub fn draw_mcp_server_detail(ui: &mut Ui, t: &Tokens, mcp: &McpServerEntryDto) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+        ui.label(
+            RichText::new(&mcp.name)
+                .monospace()
+                .strong()
+                .size(14.0)
+                .color(t.ink),
+        );
+        badge_pill(ui, t.bg_elevated, t.muted, mcp.origin.badge());
+        badge_pill(ui, t.amber.gamma_multiply(0.18), t.amber, "Display-only");
+        if !mcp.transport.is_empty() {
+            badge_pill(ui, t.cyan.gamma_multiply(0.16), t.cyan, &mcp.transport);
+        }
+    });
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(&mcp.rel_path)
+            .monospace()
+            .size(11.0)
+            .color(t.muted),
+    );
+
+    ui.add_space(6.0);
+    egui::Frame::NONE
+        .fill(t.bg_chrome)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(
+                    "Detected from repository IDE config. Display-only in v1: never started by Petard, and secret environment values are never transmitted.",
+                )
+                .size(11.5)
+                .color(t.amber),
+            );
+        });
+
+    ui.add_space(8.0);
+    egui::Frame::NONE
+        .fill(t.bg_chrome)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(cmd) = mcp.command.as_deref() {
+                let full = if mcp.args.is_empty() {
+                    cmd.to_string()
+                } else {
+                    format!("{cmd} {}", mcp.args.join(" "))
+                };
+                ui.label(RichText::new("COMMAND").size(10.0).strong().color(t.muted));
+                ui.add(
+                    egui::Label::new(RichText::new(full).monospace().size(11.5).color(t.ink))
+                        .wrap(),
+                );
+            }
+            if let Some(url) = mcp.url.as_deref() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("ENDPOINT URL")
+                        .size(10.0)
+                        .strong()
+                        .color(t.muted),
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(url).monospace().size(11.5).color(t.ink)).wrap(),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("ENVIRONMENT KEYS (VALUES REDACTED)")
+                    .size(10.0)
+                    .strong()
+                    .color(t.muted),
+            );
+            if mcp.env_keys.is_empty() {
+                ui.label(RichText::new("None").size(11.5).color(t.muted));
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    for key in &mcp.env_keys {
+                        badge_pill(ui, t.bg_elevated, t.ink, &format!("{key}=[REDACTED]"));
+                    }
+                });
+            }
+        });
 }
 
 pub fn safety_colors(t: &Tokens, class: ToolSafetyClass) -> (Color32, Color32) {

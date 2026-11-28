@@ -5,7 +5,8 @@
 //! origin badges, and Detected IDE files section.
 
 use crate::facts::model::{
-    DetectedFileDto, FactItemDto, FactKind, FactsGroup, FactsIndexDto, ToolEntryDto, ToolHealth,
+    DetectedFileDto, FactItemDto, FactKind, FactsGroup, FactsIndexDto, McpServerEntryDto,
+    ToolEntryDto, ToolHealth,
 };
 use crate::facts::{
     FactsKindFilter, FactsSelection, FactsSourceFilter, FactsStateFilter, FactsViewState,
@@ -157,13 +158,33 @@ pub fn draw_index_list(ui: &mut Ui, t: &Tokens, state: &mut FactsViewState) -> b
                             )
                         })
                         .collect();
-                    if tools.is_empty() && kind_filter == FactsKindFilter::All {
+                    let show_mcp = matches!(
+                        source_filter,
+                        FactsSourceFilter::All | FactsSourceFilter::LinkedIde
+                    ) && matches!(
+                        state_filter,
+                        FactsStateFilter::All | FactsStateFilter::Disabled
+                    ) && matches!(
+                        attach_filter,
+                        ToolAttachFilter::All | ToolAttachFilter::Available
+                    );
+                    let mcps: Vec<&McpServerEntryDto> = if show_mcp {
+                        index
+                            .mcp_servers
+                            .iter()
+                            .filter(|m| m.matches_query(&query_lower))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let total_tools = tools.len() + mcps.len();
+                    if total_tools == 0 && kind_filter == FactsKindFilter::All {
                         continue;
                     }
-                    any_shown = any_shown || !tools.is_empty();
+                    any_shown = any_shown || total_tools > 0;
                     let collapsed = state.collapsed_groups.contains(&group);
                     let open =
-                        draw_group_header(ui, t, group.heading(), tools.len(), t.muted, !collapsed);
+                        draw_group_header(ui, t, group.heading(), total_tools, t.muted, !collapsed);
                     if open {
                         state.collapsed_groups.remove(&group);
                         for tool in tools {
@@ -173,6 +194,16 @@ pub fn draw_index_list(ui: &mut Ui, t: &Tokens, state: &mut FactsViewState) -> b
                             );
                             if draw_tool_row(ui, t, tool, selected) {
                                 state.selected = Some(FactsSelection::Tool(tool.id.clone()));
+                                picked = true;
+                            }
+                        }
+                        for mcp in mcps {
+                            let selected = matches!(
+                                &state.selected,
+                                Some(FactsSelection::McpServer(id)) if id == &mcp.id
+                            );
+                            if draw_mcp_row(ui, t, mcp, selected) {
+                                state.selected = Some(FactsSelection::McpServer(mcp.id.clone()));
                                 picked = true;
                             }
                         }
@@ -401,6 +432,39 @@ fn draw_tool_row(ui: &mut Ui, t: &Tokens, tool: &ToolEntryDto, selected: bool) -
             Pos2::new(label_x, rect.center().y + 7.5),
             Align2::LEFT_CENTER,
             elide_end(&tool.provider_label, max_label_w, 5.8),
+            FontId::proportional(10.5),
+            t.muted.gamma_multiply(0.85),
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+fn draw_mcp_row(ui: &mut Ui, t: &Tokens, mcp: &McpServerEntryDto, selected: bool) -> bool {
+    let width = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
+    if ui.is_rect_visible(rect) {
+        paint_row_bg(ui, t, rect, selected, resp.hovered());
+        let p = ui.painter();
+        p.circle_filled(
+            Pos2::new(rect.left() + 13.0, rect.center().y - 5.5),
+            3.0,
+            t.amber,
+        );
+        let badge_w = paint_trailing_pill(p, t, rect, "MCP", false);
+        let label_x = rect.left() + 23.0;
+        let max_label_w = (rect.right() - badge_w - 12.0 - label_x).max(40.0);
+        p.text(
+            Pos2::new(label_x, rect.center().y - 6.0),
+            Align2::LEFT_CENTER,
+            elide_end(&mcp.name, max_label_w, 6.8),
+            FontId::monospace(11.5),
+            t.ink,
+        );
+        let sub = format!("{} - display-only", mcp.origin.badge());
+        p.text(
+            Pos2::new(label_x, rect.center().y + 7.5),
+            Align2::LEFT_CENTER,
+            elide_end(&sub, max_label_w, 5.8),
             FontId::proportional(10.5),
             t.muted.gamma_multiply(0.85),
         );

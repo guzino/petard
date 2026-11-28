@@ -2028,7 +2028,12 @@ impl PetardApp {
                     return;
                 }
                 if ws.nav == NavId::Facts {
-                    let (acts, _) = facts::draw_facts_panel(ui, t, &mut ws.facts_view);
+                    let (acts, _) = facts::draw_facts_panel_live(
+                        ui,
+                        t,
+                        &mut ws.facts_view,
+                        Some(&ws.facts_live),
+                    );
                     facts_actions = acts;
                     return;
                 }
@@ -2281,6 +2286,12 @@ impl PetardApp {
                 facts::FactsAction::ShowToast(msg, _) => {
                     self.toast = Some((msg, Instant::now()));
                 }
+                facts::FactsAction::Rescan
+                | facts::FactsAction::TrustRepo
+                | facts::FactsAction::LinkDetected(_)
+                | facts::FactsAction::CopyDetected(_)
+                | facts::FactsAction::IgnoreDetected(_, _)
+                | facts::FactsAction::ToggleItemEnabled { .. } => {}
             }
         }
     }

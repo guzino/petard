@@ -284,5 +284,18 @@
       }
     }
   ],
+  "mcp_servers": [
+    {
+      "id": "mcp:cursor:.cursor/mcp.json:github",
+      "name": "github",
+      "rel_path": ".cursor/mcp.json",
+      "origin": "cursor",
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env_keys": ["GITHUB_PERSONAL_ACCESS_TOKEN"],
+      "health": "display_only"
+    }
+  ],
   "warnings": []
 }
