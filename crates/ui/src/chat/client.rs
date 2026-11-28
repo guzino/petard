@@ -59,14 +59,19 @@ pub struct ThinkingSegment {
     pub duration_ms: Option<u64>,
 }
 
+/// Host `ChatToolStep`: `{id, op_id, round, name, status, duration_ms, args_preview,
+/// output_preview}`. `call_id` / `tool` are accepted as older aliases; `class`, `summary`
+/// and `links` are optional extras the host may add later.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct ChatToolStep {
-    #[serde(default)]
-    pub call_id: Option<String>,
+    #[serde(default, alias = "call_id")]
+    pub id: Option<String>,
     #[serde(default)]
     pub op_id: Option<String>,
     #[serde(default)]
-    pub tool: String,
+    pub round: Option<u32>,
+    #[serde(default, alias = "tool")]
+    pub name: String,
     #[serde(default)]
     pub class: Option<String>,
     #[serde(default)]
@@ -126,8 +131,10 @@ pub struct ChatMessage {
     pub text: String,
     #[serde(default)]
     pub turn_id: Option<String>,
-    #[serde(default)]
-    pub kind: Option<String>,
+    /// Host message status: `running` | `final` | `steer` | `steer_undelivered` | `review` |
+    /// `system` | `stopped` | `error` (older payloads called it `kind`).
+    #[serde(default, alias = "kind")]
+    pub status: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -159,7 +166,7 @@ impl ChatMessage {
             role: role.into(),
             text: text.into(),
             turn_id: None,
-            kind: None,
+            status: None,
             model: None,
             rounds: None,
             duration_ms: None,
@@ -172,8 +179,9 @@ impl ChatMessage {
 
     /// True for the in-flight assistant line a turn rewrites when it finishes.
     pub fn is_placeholder(&self) -> bool {
-        match self.kind.as_deref() {
-            Some(kind) => kind == "placeholder",
+        match self.status.as_deref() {
+            Some("running" | "placeholder") => self.role == "assistant",
+            Some(_) => false,
             None => {
                 self.role == "assistant"
                     && (self.text.starts_with("Running model")
@@ -225,6 +233,14 @@ impl ChatState {
         self.project
             .as_ref()
             .is_some_and(|p| p.kind == "chat" && !p.id.is_empty())
+    }
+
+    /// True once the transcript holds a user or assistant message. The host seeds every new
+    /// chat project with a `system` "Project ... ready" line, which alone still counts as empty.
+    pub fn has_conversation(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|m| m.role != "system" && m.status.as_deref() != Some("system"))
     }
 
     pub fn turn_busy(&self) -> bool {
@@ -727,6 +743,58 @@ mod tests {
         assert_eq!(m.usage.map(|u| u.total_tokens), Some(15));
         assert!(!m.is_placeholder());
         assert_eq!(st.messages[1].usage, None);
+    }
+
+    #[test]
+    fn host_tool_step_and_message_status_fields_parse() {
+        let mut st = ChatState::default();
+        let body = json!({
+            "rev": 3,
+            "chat": [
+                { "id": 1, "role": "system", "text": "Project sandbox ready", "status": "system" },
+                { "id": 2, "role": "user", "text": "check rsp", "turn_id": "t-1", "status": "steer" },
+                {
+                    "id": 3, "role": "assistant", "text": "Running model tool loop against control...",
+                    "turn_id": "t-1", "status": "running",
+                    "tool_steps": [{
+                        "id": "call_7", "op_id": "op-0012", "round": 2, "name": "read_memory",
+                        "status": "ok", "duration_ms": 14,
+                        "args_preview": "{\"addr\":\"0x4040c0\",\"len\":8}",
+                        "output_preview": "{\"bytes\":\"9090\"}"
+                    }]
+                },
+                { "id": 4, "role": "assistant", "text": "Turn stopped.", "status": "stopped" }
+            ]
+        });
+        apply_chat_get(&mut st, body).unwrap();
+        assert_eq!(st.messages.len(), 4);
+        assert!(!st.messages[0].is_placeholder());
+        assert_eq!(st.messages[1].status.as_deref(), Some("steer"));
+        let running = &st.messages[2];
+        assert!(
+            running.is_placeholder(),
+            "host `running` marks the in-flight line"
+        );
+        let step = &running.tool_steps[0];
+        assert_eq!(step.id.as_deref(), Some("call_7"));
+        assert_eq!(step.name, "read_memory");
+        assert_eq!(step.round, Some(2));
+        assert_eq!(step.op_id.as_deref(), Some("op-0012"));
+        assert!(step.args_preview.as_deref().unwrap().contains("0x4040c0"));
+        assert!(step.output_preview.is_some());
+        assert_eq!(st.messages[3].status.as_deref(), Some("stopped"));
+        assert!(!st.messages[3].is_placeholder());
+
+        let legacy: ChatToolStep =
+            serde_json::from_value(json!({ "call_id": "c1", "tool": "get_regs" })).unwrap();
+        assert_eq!(
+            (legacy.id.as_deref(), legacy.name.as_str()),
+            (Some("c1"), "get_regs")
+        );
+        let legacy_msg: ChatMessage =
+            serde_json::from_value(json!({ "role": "user", "text": "x", "kind": "steer" }))
+                .unwrap();
+        assert_eq!(legacy_msg.status.as_deref(), Some("steer"));
     }
 
     #[test]

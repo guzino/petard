@@ -34,6 +34,7 @@ pub enum ChipKind {
 }
 
 impl ChipKind {
+    #[cfg(test)]
     pub const ALL: [ChipKind; 7] = [
         ChipKind::File,
         ChipKind::MemoryRange,

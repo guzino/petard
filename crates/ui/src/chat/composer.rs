@@ -288,8 +288,15 @@ pub fn show(
                     state.popover.dismiss();
                     break;
                 }
-                PopoverKey::Commit => {
-                    match rows.get(state.popover.selected.min(rows.len().saturating_sub(1))) {
+                PopoverKey::Commit | PopoverKey::Complete => {
+                    let row = rows.get(state.popover.selected.min(rows.len().saturating_sub(1)));
+                    if let (PopoverKey::Complete, Some(row)) = (k, row) {
+                        if let Some(caret) = popover::complete_pick(draft, &trigger, &row.pick) {
+                            set_caret(&ctx, id, caret);
+                            break;
+                        }
+                    }
+                    match row {
                         Some(row) => {
                             if let popover::Pick::Insert(ref insert_str) = row.pick {
                                 if let Some(chip) =

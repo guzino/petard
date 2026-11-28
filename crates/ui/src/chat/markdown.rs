@@ -1275,7 +1275,12 @@ fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput)
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(egui::Margin::symmetric(5, 1))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(s).font(FontId::monospace(12.0)).color(t.cyan));
+                            ui.add(
+                                Label::new(
+                                    RichText::new(s).font(FontId::monospace(12.0)).color(t.cyan),
+                                )
+                                .extend(),
+                            );
                         });
                 }
                 Inline::Link { label, url } => {
@@ -1312,6 +1317,7 @@ fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput)
                                         .font(FontId::monospace(12.0))
                                         .color(accent),
                                 )
+                                .extend()
                                 .sense(Sense::click()),
                             )
                         })
@@ -1374,7 +1380,7 @@ fn render_code_fence(
                         );
                         if collapsible {
                             ui.label(
-                                RichText::new(format!("{total_lines} lines"))
+                                RichText::new(format!("| {total_lines} lines"))
                                     .font(FontId::monospace(10.5))
                                     .color(t.muted.gamma_multiply(0.75)),
                             );

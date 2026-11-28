@@ -260,7 +260,7 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
         scope: ShortcutScope::Chat,
         chord: "Tab",
-        action: "Insert the highlighted popover item (Enter too)",
+        action: "Complete the highlighted command or insert the mention (Enter runs)",
     },
     ShortcutEntry {
         scope: ShortcutScope::Chat,

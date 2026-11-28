@@ -306,11 +306,30 @@ pub fn apply_pick(
     }
 }
 
+/// Tab on a slash command: writes the full `/command` into the draft without running it,
+/// so Enter runs it next. Returns the caret, or `None` for picks that just insert.
+pub fn complete_pick(draft: &mut String, trigger: &Trigger, pick: &Pick) -> Option<usize> {
+    let Pick::Command(cmd) = pick else {
+        return None;
+    };
+    let chars: Vec<char> = draft.chars().collect();
+    let start = trigger.start.min(chars.len());
+    let end = trigger.caret.clamp(start, chars.len());
+    let before: String = chars[..start].iter().collect();
+    let after: String = chars[end..].iter().collect();
+    let token = format!("/{}", cmd.name());
+    *draft = format!("{before}{token}{after}");
+    Some(start + token.chars().count())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKey {
     Up,
     Down,
+    /// Enter: run the command or insert the mention.
     Commit,
+    /// Tab: complete a command (insert a mention).
+    Complete,
     Close,
 }
 
@@ -331,7 +350,7 @@ pub fn take_popover_keys(events: &mut Vec<Event>) -> Vec<PopoverKey> {
         let k = match key {
             Key::ArrowUp => PopoverKey::Up,
             Key::ArrowDown => PopoverKey::Down,
-            Key::Tab => PopoverKey::Commit,
+            Key::Tab => PopoverKey::Complete,
             Key::Enter if !modifiers.shift => PopoverKey::Commit,
             Key::Escape => PopoverKey::Close,
             _ => return true,
@@ -482,8 +501,8 @@ pub fn show(
                 HEADER_BG,
             );
             let title = match kind {
-                PopoverKind::Slash => "Slash commands . Tab/Enter insert . Esc close",
-                PopoverKind::Mention => "Mention context (@) . Tab/Enter insert . Esc close",
+                PopoverKind::Slash => "Slash commands | Tab complete | Enter run | Esc close",
+                PopoverKind::Mention => "Mention context (@) | Tab/Enter insert | Esc close",
             };
             p.with_clip_rect(header).text(
                 Pos2::new(header.left() + 10.0, header.center().y),
@@ -695,6 +714,24 @@ mod tests {
     }
 
     #[test]
+    fn tab_completes_a_slash_command_without_running_it() {
+        let mut draft = "/mo".to_string();
+        let t = trig(&draft).expect("slash");
+        let pick = Pick::Command(SlashCommand::Mode(StepMode::SemanticStep));
+        assert_eq!(complete_pick(&mut draft, &t, &pick), Some(14));
+        assert_eq!(draft, "/mode semantic");
+        let again = trig(&draft).expect("still a slash token");
+        let rows = filter_rows(&again, &[]);
+        assert_eq!(rows[0].label, "/mode semantic", "Enter now runs it");
+        let mut mention = "@x".to_string();
+        let mt = detect_trigger(&mention, 2).expect("mention");
+        assert_eq!(
+            complete_pick(&mut mention, &mt, &Pick::Insert("[file a]".into())),
+            None
+        );
+    }
+
+    #[test]
     fn picks_insert_at_the_caret_or_strip_the_command() {
         let mut d = "check @he now".to_string();
         let t = detect_trigger(&d, 9).unwrap();
@@ -731,7 +768,7 @@ mod tests {
             keys,
             [
                 PopoverKey::Down,
-                PopoverKey::Commit,
+                PopoverKey::Complete,
                 PopoverKey::Close,
                 PopoverKey::Up,
                 PopoverKey::Commit
