@@ -176,6 +176,33 @@ impl BrandLogo {
     }
 }
 
+/// Brand mark at any logical height (Entry brand band), rasterized at exact physical pixels and
+/// re-rendered only when the height or monitor scale changes.
+#[derive(Default)]
+pub struct SizedLogo {
+    cached: Option<(u32, TextureHandle)>,
+}
+
+impl SizedLogo {
+    pub fn texture(&mut self, ctx: &egui::Context, height_pt: f32) -> &TextureHandle {
+        let target_h = (height_pt * ctx.pixels_per_point())
+            .round()
+            .clamp(16.0, 256.0) as u32;
+        if self.cached.as_ref().map(|(h, _)| *h) != Some(target_h) {
+            let (premul, width, height) = render_height_premul(target_h);
+            let image =
+                ColorImage::from_rgba_premultiplied([width as usize, height as usize], &premul);
+            let tex = ctx.load_texture(
+                format!("petard-logo-entry-{target_h}px"),
+                image,
+                TextureOptions::LINEAR,
+            );
+            self.cached = Some((target_h, tex));
+        }
+        &self.cached.as_ref().expect("cached above").1
+    }
+}
+
 fn quantize_ppp(ppp: f32) -> u32 {
     (ppp.clamp(0.5, 4.0) * 100.0).round() as u32
 }

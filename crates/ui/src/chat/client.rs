@@ -505,6 +505,51 @@ pub fn close_project_blocking(req: &crate::close_guard::CloseRequest) -> Result<
     close_result(code, &value)
 }
 
+/// Why `POST /api/project/open` failed; `gone` means the project or its files no longer exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenError {
+    pub message: String,
+    pub gone: bool,
+}
+
+pub fn open_project_blocking(project_id: &str) -> Result<(), OpenError> {
+    let body = json!({ "project_id": project_id, "restore_chat": true });
+    let (code, value) =
+        post_once("/api/project/open", "/project/open", Some(body)).map_err(|e| OpenError {
+            message: format!("Could not reach the sandbox: {e}"),
+            gone: false,
+        })?;
+    open_result(code, &value)
+}
+
+fn open_result(code: u16, value: &Value) -> Result<(), OpenError> {
+    let error = value.get("error").and_then(Value::as_str).unwrap_or("");
+    match (code, error) {
+        (404, _) | (_, "not_found") => Err(OpenError {
+            message: "That project is no longer in the sandbox.".into(),
+            gone: true,
+        }),
+        (410, _) | (_, "missing_on_disk") => Err(OpenError {
+            message: "That project's files are missing in the sandbox.".into(),
+            gone: true,
+        }),
+        _ => close_result(code, value).map_err(|e| OpenError {
+            message: format!("Could not open the project: {e}."),
+            gone: false,
+        }),
+    }
+}
+
+/// `GET /api/projects`, for the Recent Projects missing check.
+pub fn list_projects_blocking() -> Result<Vec<crate::entry::recents::SandboxProject>, String> {
+    let value = get_json("/api/projects", "/projects")?;
+    let list = value
+        .get("projects")
+        .cloned()
+        .ok_or_else(|| "no projects field".to_string())?;
+    serde_json::from_value(list).map_err(|e| e.to_string())
+}
+
 fn close_result(code: u16, value: &Value) -> Result<(), String> {
     if (200..300).contains(&code) && value.get("ok").and_then(Value::as_bool) != Some(false) {
         return Ok(());
@@ -772,6 +817,21 @@ mod tests {
             Err("HTTP 400: bad target".into())
         );
         assert_eq!(close_result(502, &Value::Null), Err("HTTP 502".into()));
+    }
+
+    #[test]
+    fn open_result_flags_gone_projects() {
+        assert_eq!(open_result(200, &json!({ "ok": true })), Ok(()));
+        let e = open_result(404, &json!({ "ok": false, "error": "not_found" })).unwrap_err();
+        assert!(e.gone);
+        let e = open_result(410, &json!({ "ok": false, "error": "missing_on_disk" })).unwrap_err();
+        assert!(e.gone);
+        let e = open_result(409, &json!({ "ok": false, "error": "turn_busy" })).unwrap_err();
+        assert!(!e.gone);
+        assert_eq!(
+            e.message,
+            "Could not open the project: the agent is still running a turn."
+        );
     }
 
     #[test]

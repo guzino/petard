@@ -18,6 +18,7 @@ mod ir_graph;
 mod memory;
 mod menu;
 mod motion;
+mod readiness;
 mod review;
 mod settings;
 mod settings_modal;
@@ -68,6 +69,11 @@ pub(crate) struct HostProject {
     pub(crate) kind: String,
     #[serde(default)]
     pub(crate) toolchain: String,
+    /// Sanitized origin (clone URL or upload name); never carries credentials.
+    #[serde(default)]
+    pub(crate) source: Option<String>,
+    #[serde(default)]
+    pub(crate) git_branch: Option<String>,
     #[serde(default)]
     pub(crate) workspace_path: String,
     #[serde(default)]
@@ -269,7 +275,22 @@ struct PetardApp {
     /// `POST /api/project/close` result, written by its worker thread.
     close_result: Arc<Mutex<Option<Result<(), String>>>>,
     app_menu: menu::AppMenuState,
+    recents: entry::recents::Recents,
+    entry_ui: entry::EntryUiState,
+    entry_logo: brand::SizedLogo,
+    /// `POST /api/project/open` result with the project id it was for.
+    open_result: OpenSlot,
+    /// Missing-check worker output: ids of entries whose project is gone.
+    missing_result: Arc<Mutex<Option<std::collections::HashSet<String>>>>,
+    missing_checked_at: Option<Instant>,
+    /// The toast showing this message offers Undo for the last recents removal.
+    undo_toast: Option<String>,
 }
+
+type OpenSlot = Arc<Mutex<Option<(String, Result<(), chat::client::OpenError>)>>>;
+
+/// How often the Entry page re-runs the Recent Projects missing check.
+const MISSING_CHECK_EVERY: Duration = Duration::from_secs(30);
 
 impl PetardApp {
     fn new(
@@ -317,8 +338,12 @@ impl PetardApp {
                 review_view.load_from_storage(storage);
             }
         }
+        let (recents, recents_notice) = entry::recents::Recents::load(
+            settings_path().map(|p| p.with_file_name(entry::recents::FILE_NAME)),
+        );
         let notice = settings_notice
             .into_iter()
+            .chain(recents_notice)
             .chain(intent.notes.iter().cloned())
             .collect::<Vec<_>>()
             .join(" ");
@@ -346,6 +371,13 @@ impl PetardApp {
             stop_result: Arc::new(Mutex::new(None)),
             close_result: Arc::new(Mutex::new(None)),
             app_menu: menu::AppMenuState::default(),
+            recents,
+            entry_ui: entry::EntryUiState::default(),
+            entry_logo: brand::SizedLogo::default(),
+            open_result: Arc::new(Mutex::new(None)),
+            missing_result: Arc::new(Mutex::new(None)),
+            missing_checked_at: None,
+            undo_toast: None,
         };
         app.apply_settings(&cc.egui_ctx, &prefs);
         app
@@ -393,6 +425,9 @@ impl PetardApp {
             return;
         }
         let t = &self.tokens;
+        let offers_undo =
+            self.undo_toast.as_deref() == Some(msg.as_str()) && self.recents.can_undo();
+        let mut undo = false;
         let resp = egui::Area::new(egui::Id::new("settings_toast"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -72.0))
@@ -403,13 +438,33 @@ impl PetardApp {
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(msg.as_str()).color(t.ink).size(12.0));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(msg.as_str()).color(t.ink).size(12.0));
+                            if offers_undo {
+                                undo = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Undo").color(t.cyan).size(12.0),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked();
+                            }
+                        });
                     });
             })
-            .response
-            .interact(Sense::click())
-            .on_hover_text("Click to dismiss");
-        if resp.clicked() {
+            .response;
+        let dismissed = !offers_undo
+            && resp
+                .interact(Sense::click())
+                .on_hover_text("Click to dismiss")
+                .clicked();
+        if undo {
+            self.recents.undo();
+            self.save_recents();
+            self.toast = None;
+            self.undo_toast = None;
+        } else if dismissed {
             self.toast = None;
         } else {
             ctx.request_repaint_after(remaining);
@@ -507,6 +562,21 @@ impl PetardApp {
         if let Some(result) = stop {
             effects.extend(self.state.handle(Event::StopFinished(result), now, facts));
         }
+        let opened = self.open_result.lock().ok().and_then(|mut g| g.take());
+        if let Some((project_id, Err(e))) = opened {
+            if e.gone {
+                let surface = endpoints::current().surface_base().to_string();
+                let id = self
+                    .recents
+                    .find_host(&project_id, &surface)
+                    .map(|r| r.id.clone());
+                if let Some(id) = id {
+                    self.recents.mark_missing(&id);
+                    self.entry_ui.expanded = Some(id);
+                }
+            }
+            effects.extend(self.state.handle(Event::OpenFailed(e.message), now, facts));
+        }
         let closed = self.close_result.lock().ok().and_then(|mut g| g.take());
         if let Some(result) = closed {
             effects.extend(self.state.handle(Event::CloseFinished(result), now, facts));
@@ -535,7 +605,15 @@ impl PetardApp {
                         std::env::var("PETARD_UI_NAV").ok().as_deref(),
                         prefs.layout.start_page,
                     );
-                    self.workspace = Some(WorkspaceUi::production(ctx, project, nav, &prefs));
+                    let recent_id = self.record_recent(&project);
+                    let mut ws = WorkspaceUi::production(ctx, project, nav, &prefs);
+                    if let Some(draft) = recent_id.and_then(|id| self.recents.take_draft(&id)) {
+                        if ws.chat_draft.is_empty() {
+                            ws.chat_draft = draft;
+                        }
+                        self.save_recents();
+                    }
+                    self.workspace = Some(ws);
                     self.review_view
                         .reset_project_state(prefs.display.code_font_size);
                     if let Some((seq, _)) = chat::client::project_create_marker() {
@@ -543,7 +621,18 @@ impl PetardApp {
                     }
                 }
                 Effect::LeaveWorkspace => {
-                    self.workspace = None;
+                    if let Some(ws) = self.workspace.take() {
+                        let surface = endpoints::current().surface_base().to_string();
+                        let id = self
+                            .recents
+                            .find_host(&ws.project.id, &surface)
+                            .map(|r| r.id.clone());
+                        if let Some(id) = id {
+                            self.recents.set_draft(&id, &ws.chat_draft);
+                            self.save_recents();
+                        }
+                    }
+                    self.missing_checked_at = None;
                     let font = self.settings.get().display.code_font_size;
                     self.review_view.reset_project_state(font);
                 }
@@ -553,6 +642,7 @@ impl PetardApp {
                     }
                     chat::client::ensure_chat_project(Arc::clone(&self.chat));
                 }
+                Effect::OpenProject(id) => self.spawn_open_request(ctx, id),
                 Effect::CloseRequest(req) => self.spawn_close_request(ctx, req),
                 Effect::CancelClose => ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose),
                 Effect::SendClose => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -613,12 +703,140 @@ impl PetardApp {
             .ok();
     }
 
+    fn save_recents(&mut self) {
+        if let Err(e) = self.recents.save() {
+            self.toast = Some((
+                format!("Could not save recent projects: {e}"),
+                Instant::now(),
+            ));
+        }
+    }
+
+    /// Upserts the entered project into Recent Projects; returns its entry id.
+    fn record_recent(&mut self, project: &ProjectRef) -> Option<String> {
+        let snap = self.snapshot();
+        let host_project = snap
+            .host
+            .as_ref()
+            .and_then(|h| h.project.clone())
+            .filter(|p| p.id == project.id)
+            .unwrap_or_else(|| HostProject {
+                id: project.id.clone(),
+                name: project.name.clone(),
+                ..HostProject::default()
+            });
+        let surface = endpoints::current().surface_base().to_string();
+        let entry = entry::recents::from_host(&host_project, &surface, entry::recents::now_unix());
+        let id = self.recents.upsert(entry);
+        self.save_recents();
+        Some(id)
+    }
+
+    fn spawn_open_request(&self, ctx: &egui::Context, project_id: String) {
+        let slot = Arc::clone(&self.open_result);
+        let review_dirty = Arc::clone(&self.review_dirty);
+        let chat_dirty = Arc::clone(&self.chat_dirty);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("petard-project-open".into())
+            .spawn(move || {
+                let res = chat::client::open_project_blocking(&project_id);
+                if res.is_ok() {
+                    review_dirty.store(true, std::sync::atomic::Ordering::Release);
+                    chat_dirty.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some((project_id, res));
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    /// Re-runs the missing check while Entry is showing, at most every `MISSING_CHECK_EVERY`.
+    fn maybe_check_missing(&mut self, ctx: &egui::Context) {
+        if let Some(missing) = self.missing_result.lock().ok().and_then(|mut g| g.take()) {
+            self.recents.set_missing(missing);
+        }
+        if self.recents.is_empty()
+            || self
+                .missing_checked_at
+                .is_some_and(|at| at.elapsed() < MISSING_CHECK_EVERY)
+        {
+            return;
+        }
+        self.missing_checked_at = Some(Instant::now());
+        let entries = self.recents.all().to_vec();
+        let slot = Arc::clone(&self.missing_result);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("petard-recents-check".into())
+            .spawn(move || {
+                let sandbox = chat::client::list_projects_blocking().ok();
+                let missing =
+                    entry::recents::compute_missing(&entries, sandbox.as_deref(), |p: &Path| {
+                        p.exists()
+                    });
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(missing);
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn open_recent(&mut self, ctx: &egui::Context, id: &str, facts: &GuardFacts) {
+        let Some(r) = self.recents.get(id) else {
+            return;
+        };
+        match r.host_project_id.clone() {
+            Some(hid) if !self.recents.is_missing(id) => {
+                self.dispatch(ctx, Event::OpenProject(hid), facts)
+            }
+            Some(_) => {
+                self.entry_ui.expanded = Some(id.to_string());
+                if self.state.is_workspace() {
+                    self.toast = Some((
+                        format!("{} is no longer in the sandbox.", r.name),
+                        Instant::now(),
+                    ));
+                }
+            }
+            None => {
+                self.toast = Some((
+                    "Opening folders arrives with Open Project in a coming update.".into(),
+                    Instant::now(),
+                ));
+            }
+        }
+    }
+
+    fn remove_recent(&mut self, id: &str) {
+        if let Some(name) = self.recents.remove(id) {
+            self.save_recents();
+            let msg = format!("Removed {name} from Recent projects.");
+            self.undo_toast = Some(msg.clone());
+            self.toast = Some((msg, Instant::now()));
+        }
+    }
+
+    fn clear_recents(&mut self) {
+        if self.recents.is_empty() {
+            return;
+        }
+        self.recents.clear();
+        self.save_recents();
+        let msg = "Cleared Recent projects.".to_string();
+        self.undo_toast = Some(msg.clone());
+        self.toast = Some((msg, Instant::now()));
+    }
+
     fn menu_gates(&self, snap: &StatusSnapshot) -> menu::MenuGates {
         menu::MenuGates {
             workspace: self.state.is_workspace(),
             host_reachable: host_view(snap).reachable,
             idle: self.state.overlay == Overlay::None && !self.state.closing(),
-            has_recents: false,
+            has_recents: !self.recents.is_empty(),
         }
     }
 
@@ -640,14 +858,14 @@ impl PetardApp {
         match action {
             menu::AppMenuAction::NewProject => self.dispatch(ctx, Event::NewProject, facts),
             menu::AppMenuAction::CloseProject => self.dispatch(ctx, Event::CloseProject, facts),
-            menu::AppMenuAction::OpenProject
-            | menu::AppMenuAction::OpenRecent(_)
-            | menu::AppMenuAction::ClearRecents => {
+            menu::AppMenuAction::OpenProject => {
                 self.toast = Some((
-                    "Open Project and Recent projects arrive with the Entry page.".into(),
+                    "Open Project arrives in a coming update.".into(),
                     Instant::now(),
                 ));
             }
+            menu::AppMenuAction::OpenRecent(id) => self.open_recent(ctx, &id, facts),
+            menu::AppMenuAction::ClearRecents => self.clear_recents(),
             menu::AppMenuAction::OpenSettings => {
                 if !self.settings_modal.open {
                     self.toggle_settings();
@@ -660,40 +878,85 @@ impl PetardApp {
     fn update_entry(&mut self, ctx: &egui::Context, snap: &StatusSnapshot, facts: &GuardFacts) {
         let tokens = self.tokens;
         let t = &tokens;
-        let host = host_view(snap);
-        let readiness = if !host.polled {
-            entry::Readiness::Connecting
-        } else if host.reachable {
-            entry::Readiness::Ready
-        } else {
-            entry::Readiness::Offline
-        };
+        self.maybe_check_missing(ctx);
+        let readiness = readiness::classify(snap, &self.ir_snapshot());
         let banner = self.state.banner();
         let requested_open = self.state.intent().open.clone();
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok();
+        let host_version = snap
+            .host
+            .as_ref()
+            .map(|h| h.version.as_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or("-");
+        let footer = format!(
+            "Petard {} ({}) - surface {} - host {host_version}",
+            env!("CARGO_PKG_VERSION"),
+            env!("PETARD_GIT_SHA"),
+            endpoints::current().surface_base(),
+        );
         let model = entry::EntryModel {
-            readiness,
+            readiness: &readiness,
             banner: banner.as_ref(),
             opening: matches!(self.state.overlay, Overlay::Opening { .. }),
             requested_open: requested_open.as_deref(),
+            recents: &self.recents,
+            now_unix: entry::recents::now_unix(),
+            home: home.as_deref(),
+            footer: &footer,
         };
-        let mut action = None;
+        let mut actions = Vec::new();
+        let entry_ui = &mut self.entry_ui;
+        let logo = &mut self.entry_logo;
         egui::CentralPanel::default()
-            .frame(
-                Frame::NONE
-                    .fill(t.bg_deep)
-                    .inner_margin(egui::Margin::same(24)),
-            )
+            .frame(Frame::NONE.fill(t.bg_deep))
             .show(ctx, |ui| {
-                action = entry::show(ui, t, &model);
+                actions = entry::show(ui, t, &model, entry_ui, Some(logo));
             });
+        for action in actions {
+            self.run_entry_action(ctx, action, facts);
+        }
+    }
+
+    fn run_entry_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: entry::EntryAction,
+        facts: &GuardFacts,
+    ) {
+        use entry::EntryAction as A;
         match action {
-            Some(entry::EntryAction::OpenActive) => self.dispatch(ctx, Event::OpenActive, facts),
-            Some(entry::EntryAction::NewProject) => self.dispatch(ctx, Event::NewProject, facts),
-            Some(entry::EntryAction::OpenConnectionSettings) => {
+            A::OpenActive => self.dispatch(ctx, Event::OpenActive, facts),
+            A::NewProject => self.dispatch(ctx, Event::NewProject, facts),
+            A::OpenConnectionSettings => {
                 self.settings_modal
                     .open_to(SettingsCategory::Connection, &self.settings.get());
             }
-            None => {}
+            A::OpenRecent(id) => self.open_recent(ctx, &id, facts),
+            A::SetPinned(id, pinned) => match self.recents.set_pinned(&id, pinned) {
+                Ok(()) => self.save_recents(),
+                Err(e) => self.toast = Some((e, Instant::now())),
+            },
+            A::Remove(id) => self.remove_recent(&id),
+            A::Copy(text) => ctx.copy_text(text),
+            A::ShowInExplorer(path) => {
+                #[cfg(windows)]
+                let _ = std::process::Command::new("explorer")
+                    .arg(format!("/select,{path}"))
+                    .spawn();
+                #[cfg(not(windows))]
+                let _ = path;
+            }
+            A::Locate { id, path } => {
+                if self.recents.set_local_path(&id, &path) {
+                    if !Path::new(&path).exists() {
+                        self.recents.mark_missing(&id);
+                    }
+                    self.save_recents();
+                }
+            }
         }
     }
 
@@ -1194,7 +1457,8 @@ impl eframe::App for PetardApp {
             self.app_menu.close(ctx);
         }
         let menu_rows = menu::rows(&self.menu_gates(&snap));
-        let mut menu_action = menu::handle_keys(ctx, &mut self.app_menu, &menu_rows, &[]);
+        let menu_recents = self.recents.menu_entries();
+        let mut menu_action = menu::handle_keys(ctx, &mut self.app_menu, &menu_rows, &menu_recents);
 
         // The guard dialog owns Esc next, so nothing behind it reacts to the same press.
         if self.state.modal_overlay()
@@ -1351,7 +1615,14 @@ impl eframe::App for PetardApp {
         }
 
         let trigger = titlebar::menu_trigger_rect(bar_rect);
-        if let Some(action) = menu::show(ctx, t, &mut self.app_menu, trigger, &menu_rows, &[]) {
+        if let Some(action) = menu::show(
+            ctx,
+            t,
+            &mut self.app_menu,
+            trigger,
+            &menu_rows,
+            &menu_recents,
+        ) {
             menu_action = Some(action);
         }
         if let Some(action) = menu_action {

@@ -79,9 +79,12 @@ pub struct GuardSession {
 pub enum Overlay {
     None,
     /// Waiting for a requested project to appear; `previous` is the host project id at request.
+    /// With a `target` only that project ends the wait (Open Recent); without one any new
+    /// project does (New Project).
     Opening {
         since: Instant,
         previous: Option<String>,
+        target: Option<String>,
     },
     Closing(GuardSession),
     Exiting(GuardSession),
@@ -110,6 +113,9 @@ pub enum Event {
     /// `New Project` (Entry button, menu, `Ctrl+N`). From Workspace the project is closed
     /// through the guard first, and the create request waits for the close to finish.
     NewProject,
+    /// Open a sandbox project by id (Recent Projects, `Open Recent`). From Workspace the current
+    /// project is closed through the guard first.
+    OpenProject(String),
     OpenFailed(String),
     BackToStart,
     /// Titlebar menu and `Ctrl+Shift+W`.
@@ -131,6 +137,8 @@ pub enum Effect {
     /// Drop the `WorkspaceUi` and all per-project state.
     LeaveWorkspace,
     CreateProject,
+    /// `POST /api/project/open`; failures come back as `Event::OpenFailed`.
+    OpenProject(String),
     /// `POST /api/project/close`; the caller reports back with `Event::CloseFinished`.
     CloseRequest(CloseRequest),
     /// `ViewportCommand::CancelClose` for this frame's close request.
@@ -152,8 +160,14 @@ pub struct AppState {
     close_inflight: Option<ProjectRef>,
     /// Hides the Entry `Open it` banner for a just-closed project until a poll stops showing it.
     closed_id: Option<String>,
-    /// `New Project` from Workspace, waiting for its close to finish.
-    new_after_close: bool,
+    /// Project action from Workspace, waiting for its close to finish.
+    after_close: Option<AfterClose>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AfterClose {
+    NewProject,
+    Open(String),
 }
 
 impl AppState {
@@ -166,7 +180,7 @@ impl AppState {
             exit_confirmed: false,
             close_inflight: None,
             closed_id: None,
-            new_after_close: false,
+            after_close: None,
         }
     }
 
@@ -242,6 +256,7 @@ impl AppState {
             Event::Tick => self.on_tick(now),
             Event::OpenActive => self.on_open_active(),
             Event::NewProject => self.on_new_project(now, facts),
+            Event::OpenProject(id) => self.on_open_project(id, now, facts),
             Event::OpenFailed(err) => {
                 if matches!(self.overlay, Overlay::Opening { .. }) {
                     self.overlay = Overlay::None;
@@ -275,7 +290,7 @@ impl AppState {
             Event::GuardCancel => {
                 if self.guard_session().is_some() {
                     self.overlay = Overlay::None;
-                    self.new_after_close = false;
+                    self.after_close = None;
                 }
                 Vec::new()
             }
@@ -373,11 +388,19 @@ impl AppState {
     }
 
     fn check_opening(&mut self) -> Vec<Effect> {
-        let Overlay::Opening { previous, .. } = &self.overlay else {
+        let Overlay::Opening {
+            previous, target, ..
+        } = &self.overlay
+        else {
             return Vec::new();
         };
         match self.host.project.clone() {
-            Some(p) if previous.as_deref() != Some(p.id.as_str()) => {
+            Some(p)
+                if match target {
+                    Some(t) => *t == p.id,
+                    None => previous.as_deref() != Some(p.id.as_str()),
+                } =>
+            {
                 self.overlay = Overlay::None;
                 self.enter_workspace(p)
             }
@@ -406,11 +429,11 @@ impl AppState {
         match self.screen {
             Screen::Booting { .. } => Vec::new(),
             Screen::Workspace { .. } => {
-                self.new_after_close = true;
+                self.after_close = Some(AfterClose::NewProject);
                 self.on_close_project(facts)
             }
             Screen::Entry if self.close_inflight.is_some() => {
-                self.new_after_close = true;
+                self.after_close = Some(AfterClose::NewProject);
                 Vec::new()
             }
             Screen::Entry => self.start_new_project(now),
@@ -421,8 +444,44 @@ impl AppState {
         self.overlay = Overlay::Opening {
             since: now,
             previous: self.host.project.as_ref().map(|p| p.id.clone()),
+            target: None,
         };
         vec![Effect::CreateProject]
+    }
+
+    fn on_open_project(&mut self, id: String, now: Instant, facts: &GuardFacts) -> Vec<Effect> {
+        if self.overlay != Overlay::None || id.is_empty() {
+            return Vec::new();
+        }
+        match &self.screen {
+            Screen::Booting { .. } => Vec::new(),
+            Screen::Workspace { project } if project.id == id => Vec::new(),
+            Screen::Workspace { .. } => {
+                self.after_close = Some(AfterClose::Open(id));
+                self.on_close_project(facts)
+            }
+            Screen::Entry if self.close_inflight.is_some() => {
+                self.after_close = Some(AfterClose::Open(id));
+                Vec::new()
+            }
+            Screen::Entry => self.start_open(id, now),
+        }
+    }
+
+    fn start_open(&mut self, id: String, now: Instant) -> Vec<Effect> {
+        let active = self.host.project.clone();
+        if let Some(p) = active.filter(|p| p.id == id && self.closed_id.as_deref() != Some(&id)) {
+            return self.enter_workspace(p);
+        }
+        if self.closed_id.as_deref() == Some(&id) {
+            self.closed_id = None;
+        }
+        self.overlay = Overlay::Opening {
+            since: now,
+            previous: self.host.project.as_ref().map(|p| p.id.clone()),
+            target: Some(id.clone()),
+        };
+        vec![Effect::OpenProject(id)]
     }
 
     fn enter_workspace(&mut self, project: ProjectRef) -> Vec<Effect> {
@@ -535,15 +594,13 @@ impl AppState {
         let Some(project) = self.close_inflight.take() else {
             return Vec::new();
         };
-        let new_after = std::mem::take(&mut self.new_after_close);
-        match result {
-            Ok(())
-                if new_after && self.screen == Screen::Entry && self.overlay == Overlay::None =>
-            {
-                self.start_new_project(now)
-            }
-            Ok(()) => vec![Effect::Toast(format!("Closed {}.", project.display_name()))],
-            Err(e) => {
+        let after = self.after_close.take();
+        let free = self.screen == Screen::Entry && self.overlay == Overlay::None;
+        match (result, after) {
+            (Ok(()), Some(AfterClose::NewProject)) if free => self.start_new_project(now),
+            (Ok(()), Some(AfterClose::Open(id))) if free => self.start_open(id, now),
+            (Ok(()), _) => vec![Effect::Toast(format!("Closed {}.", project.display_name()))],
+            (Err(e), _) => {
                 self.closed_id = None;
                 vec![Effect::Toast(format!(
                     "Could not close {} in the sandbox: {e}. It is still loaded there.",
@@ -1022,6 +1079,66 @@ mod tests {
         assert!(
             s.is_workspace(),
             "Cancel returns to the screen it came from"
+        );
+    }
+
+    #[test]
+    fn open_recent_from_entry_waits_for_that_project_only() {
+        let (mut s, t0, _) = booted(LaunchIntent::default(), host(None));
+        let fx = s.handle(Event::OpenProject("p7".into()), t0, &idle());
+        assert_eq!(fx, vec![Effect::OpenProject("p7".into())]);
+        assert!(
+            poll(&mut s, host(Some("p3")), t0).is_empty(),
+            "other project ignored"
+        );
+        let fx = poll(&mut s, host(Some("p7")), t0);
+        assert_eq!(fx, vec![Effect::EnterWorkspace(proj("p7"))]);
+
+        let (mut s, t0, _) = booted(
+            LaunchIntent {
+                force_entry: true,
+                ..LaunchIntent::default()
+            },
+            host(Some("p1")),
+        );
+        let fx = s.handle(Event::OpenProject("p1".into()), t0, &idle());
+        assert_eq!(
+            fx,
+            vec![Effect::EnterWorkspace(proj("p1"))],
+            "already open on the host"
+        );
+
+        let (mut s, t0, _) = booted(LaunchIntent::default(), host(None));
+        s.handle(Event::OpenProject("gone".into()), t0, &idle());
+        let fx = s.handle(Event::OpenFailed("missing".into()), t0, &idle());
+        assert_eq!(fx, vec![Effect::Toast("missing".into())]);
+        assert_eq!(s.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn open_recent_from_workspace_closes_first_then_opens() {
+        let (mut s, t0) = in_workspace();
+        assert!(s
+            .handle(Event::OpenProject("p1".into()), t0, &idle())
+            .is_empty());
+        let fx = s.handle(Event::OpenProject("p2".into()), t0, &idle());
+        assert_eq!(fx[0], Effect::LeaveWorkspace);
+        assert!(matches!(fx[1], Effect::CloseRequest(_)));
+        let fx = s.handle(Event::CloseFinished(Ok(())), t0, &idle());
+        assert_eq!(fx, vec![Effect::OpenProject("p2".into())]);
+        let fx = poll(&mut s, host(Some("p2")), t0);
+        assert_eq!(fx, vec![Effect::EnterWorkspace(proj("p2"))]);
+
+        let (mut s, t0) = in_workspace();
+        s.handle(Event::OpenProject("p2".into()), t0, &busy());
+        s.handle(Event::GuardCancel, t0, &busy());
+        assert!(s.is_workspace());
+        s.handle(Event::CloseProject, t0, &idle());
+        let fx = s.handle(Event::CloseFinished(Ok(())), t0, &idle());
+        assert_eq!(
+            fx,
+            vec![Effect::Toast("Closed p1-name.".into())],
+            "cancel dropped the open"
         );
     }
 }
