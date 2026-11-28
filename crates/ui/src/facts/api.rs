@@ -197,14 +197,14 @@ pub fn post_import(
     Ok(None)
 }
 
-/// `POST /api/facts/trust` for repository trust boundary (D2; handled cleanly on 404/405 before H2).
+/// `POST /api/facts/import` with `{ "mode": "trust_repo", "trusted": bool }` (matches H2 PR #170).
 pub fn post_trust_repo(
     api: &dyn FactsApi,
     trusted: bool,
 ) -> Result<Option<FactsIndexDto>, FactsApiError> {
-    let payload = serde_json::json!({ "trusted": trusted });
+    let payload = serde_json::json!({ "mode": "trust_repo", "trusted": trusted });
     let (status, body) = api
-        .post("/api/facts/trust", &payload)
+        .post("/api/facts/import", &payload)
         .map_err(FactsApiError::Offline)?;
     if !(200..300).contains(&status) {
         return Err(classify_error(status, &body));

@@ -404,7 +404,7 @@ impl FactsLiveFeed {
         );
     }
 
-    /// Wires untrusted-repo Trust CTA to `POST /api/facts/trust` (handles 404/405 cleanly before H2).
+    /// Wires untrusted-repo Trust CTA to `POST /api/facts/import` (`{ mode: "trust_repo", trusted: true }`).
     pub fn trust_repo(&self) {
         let api = Arc::clone(&self.api);
         let shared = Arc::clone(&self.shared);

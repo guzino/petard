@@ -1336,9 +1336,9 @@ mod tests {
     fn h2_write_endpoints_match_section_6_contract_and_handle_404_405_gracefully() {
         let mock = Arc::new(MockFactsApi::default());
         mock.reply(
-            "/api/facts/trust",
+            "/api/facts/import",
             404,
-            r#"{"ok":false,"error":"not_found","message":"POST /facts/trust"}"#,
+            r#"{"ok":false,"error":"not_found","message":"POST /facts/import"}"#,
         );
         mock.reply(
             "/api/facts/import",
@@ -1391,8 +1391,8 @@ mod tests {
             calls[0],
             (
                 "POST".into(),
-                "/api/facts/trust".into(),
-                Some(json!({ "trusted": true }))
+                "/api/facts/import".into(),
+                Some(json!({ "mode": "trust_repo", "trusted": true }))
             )
         );
         assert_eq!(
