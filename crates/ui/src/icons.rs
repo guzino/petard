@@ -539,6 +539,29 @@ pub fn paint_context_ring(p: &Painter, c: Pos2, ratio: f32, track: Color32, colo
     }
 }
 
+/// Paints a crisp geometric magnifying-glass icon centered inside a ~14 px box.
+pub fn paint_search_icon(p: &Painter, c: Pos2, radius: f32, color: Color32) {
+    let lens_c = c + Vec2::new(-radius * 0.24, -radius * 0.24);
+    p.circle_stroke(lens_c, radius, Stroke::new(1.4_f32, color));
+    let dir = Vec2::splat(std::f32::consts::FRAC_1_SQRT_2);
+    let handle_start = lens_c + dir * radius;
+    let handle_end = lens_c + dir * (radius + 3.4);
+    p.line_segment([handle_start, handle_end], Stroke::new(1.5_f32, color));
+}
+
+/// Paints a crisp geometric clear (`x`) glyph centered at `c`.
+pub fn paint_clear_x_icon(p: &Painter, c: Pos2, half: f32, color: Color32) {
+    let stroke = Stroke::new(1.4_f32, color);
+    p.line_segment(
+        [c + Vec2::new(-half, -half), c + Vec2::new(half, half)],
+        stroke,
+    );
+    p.line_segment(
+        [c + Vec2::new(half, -half), c + Vec2::new(-half, half)],
+        stroke,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,6 +744,8 @@ mod tests {
             paint_copy_icon(&p, c, Color32::WHITE, Color32::BLACK);
             paint_scroll_down(&p, c, Color32::WHITE);
             paint_context_ring(&p, c, 0.5, Color32::GRAY, Color32::WHITE);
+            paint_search_icon(&p, c, 4.0, Color32::WHITE);
+            paint_clear_x_icon(&p, c, 3.2, Color32::WHITE);
         });
         let bounds = Rect::from_center_size(c, Vec2::splat(16.0));
         assert!(out.shapes.len() >= 14);

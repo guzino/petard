@@ -479,7 +479,7 @@ fn recents_column(
     let w = ui.available_width();
     let show_search = !m.recents.is_empty() && (m.recents.len() > 6 || tier == EntryTier::Wide);
     ui.allocate_ui_with_layout(
-        Vec2::new(w, 26.0),
+        Vec2::new(w, crate::shell::SEARCH_INPUT_HEIGHT),
         Layout::left_to_right(Align::Center),
         |ui| {
             section_label(ui, t, "RECENT PROJECTS");
@@ -490,13 +490,14 @@ fn recents_column(
                     } else {
                         180.0
                     };
-                    search_box(ui, st, sw);
+                    search_box(ui, t, st, sw);
                 });
             }
         },
     );
     if show_search && tier == EntryTier::Compact {
-        search_box(ui, st, w);
+        ui.add_space(4.0);
+        search_box(ui, t, st, w);
     }
     ui.add_space(4.0);
 
@@ -551,13 +552,17 @@ fn recents_column(
     }
 }
 
-fn search_box(ui: &mut Ui, st: &mut EntryUiState, w: f32) {
-    let resp = ui.add_sized(
-        [w, 24.0],
-        egui::TextEdit::singleline(&mut st.query).hint_text("Search"),
+fn search_box(ui: &mut Ui, t: &Tokens, st: &mut EntryUiState, w: f32) {
+    let resp = crate::shell::themed_search_input(
+        ui,
+        t,
+        "entry_recents_search",
+        &mut st.query,
+        "Search",
+        w,
     );
-    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-        st.query.clear();
+    if ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
+        ui.memory_mut(|m| m.request_focus(resp.text_response.id));
     }
 }
 
@@ -1274,6 +1279,38 @@ mod tests {
                     rect.min.y >= expected.island.min.y - 0.5,
                     "text {s:?} painted inside top margin at {w}x{h}: {rect:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn e16_themed_search_renders_cleanly_without_clipping_across_tiers() {
+        let r = ready();
+        let recents = sample_recents(9);
+        let m = model(&r, &recents);
+        for (w, h) in [(1280.0, 800.0), (960.0, 720.0), (760.0, 700.0)] {
+            let expected = layout::compute(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h)));
+            for q in ["", "proj"] {
+                let mut st = EntryUiState {
+                    query: q.into(),
+                    ..Default::default()
+                };
+                let f = render_with(w, h, 1.0, &m, &mut st);
+                assert!(
+                    f.shapes.iter().any(|rect| {
+                        (rect.height() - crate::shell::SEARCH_INPUT_HEIGHT).abs() < 0.5
+                            && rect.min.x >= expected.content.min.x - 0.5
+                            && rect.max.x <= expected.content.max.x + 0.5
+                            && rect.min.y >= expected.island.min.y - 0.5
+                    }),
+                    "themed search pill missing or clipped at {w}x{h} (query={q:?})"
+                );
+                for rect in &f.shapes {
+                    assert!(
+                        rect.min.x >= -0.5 && rect.max.x <= w + 0.5,
+                        "shape clipped horizontally at {w}x{h} (query={q:?}): {rect:?}"
+                    );
+                }
             }
         }
     }
