@@ -436,21 +436,19 @@ pub fn show(
         }
     }
 
-    let border = if has_focus {
-        t.purple.gamma_multiply(0.85)
-    } else {
-        t.border
-    };
     ui.painter().set(
         bg,
         Shape::rect_filled(rect, CornerRadius::same(12), COMPOSER_BG),
     );
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
-    );
+    // Borderless at rest, like the islands around it; the purple ring is the focus cue.
+    if has_focus {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(12),
+            Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
+            StrokeKind::Inside,
+        );
+    }
     out
 }
 

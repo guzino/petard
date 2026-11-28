@@ -1,8 +1,12 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pure geometry for the Agents page: width tiers, the centered column, composer growth, and
-//! the stick-to-bottom test. No egui state, so every rule is unit-tested directly.
+//! Pure geometry for the Agents page: width tiers, the centered column, composer growth, the
+//! borderless island stack, and the stick-to-bottom test. No egui state, so every rule is
+//! unit-tested directly.
+
+use crate::shell::{SHELL_GUTTER_Y, SUBHEADER_ISLAND_H};
+use eframe::egui::{Pos2, Rect, Vec2};
 
 /// Readable column cap in Wide and Medium tiers.
 pub const COL_MAX: f32 = 760.0;
@@ -22,8 +26,19 @@ pub const COMPOSER_PAD_TOP: f32 = 10.0;
 pub const COMPOSER_TEXT_GAP: f32 = 6.0;
 pub const COMPOSER_TOOLBAR_H: f32 = 28.0;
 pub const COMPOSER_PAD_BOTTOM: f32 = 8.0;
-/// Gap between the composer and the bottom of the page.
-pub const COMPOSER_OUTER_GAP: f32 = 8.0;
+
+/// Header island height: the shell's standard sub-header island around the `HEADER_H` row.
+pub const HEADER_ISLAND_H: f32 = SUBHEADER_ISLAND_H;
+const _: () = assert!(
+    HEADER_ISLAND_H >= HEADER_H,
+    "header row must fit its island"
+);
+/// Horizontal inset of the header row inside its island.
+pub const HEADER_ISLAND_PAD_X: f32 = 12.0;
+/// Vertical padding above and below the composer dock content inside its island.
+pub const DOCK_PAD_Y: f32 = 8.0;
+/// One-line notice under the composer (declined queue/steer, export copied).
+pub const NOTICE_H: f32 = 18.0;
 
 /// Within this many points of the end, the stream counts as pinned to the bottom.
 pub const STICKY_SLACK: f32 = 48.0;
@@ -91,9 +106,39 @@ pub fn composer_metrics(rows: usize, row_h: f32, page_h: f32) -> ComposerMetrics
     }
 }
 
-/// Height left for the message stream once header, alert strip and composer are placed.
-pub fn stream_height(page_h: f32, alert_h: f32, composer_box_h: f32) -> f32 {
-    (page_h - HEADER_H - alert_h - composer_box_h - COMPOSER_OUTER_GAP).max(STREAM_MIN_H)
+/// The Agents page as three recessed islands stacked top to bottom, each pair separated by an
+/// unpainted `SHELL_GUTTER_Y` gutter so the window gradient shows through (no divider lines).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChatIslands {
+    /// Thread header (session / target pills, New, Export).
+    pub header: Rect,
+    /// Alert strip plus the message stream or welcome view.
+    pub stream: Rect,
+    /// Gate band, queued follow-ups, context chips, composer and notice.
+    pub dock: Rect,
+}
+
+/// Splits `page` into the header, stream and dock islands. `dock_content_h` is the dock's
+/// content height; the stream takes what is left, never less than `STREAM_MIN_H`.
+pub fn islands(page: Rect, dock_content_h: f32) -> ChatIslands {
+    let w = page.width().max(0.0);
+    let dock_h = dock_content_h.max(0.0) + 2.0 * DOCK_PAD_Y;
+    let stream_h =
+        (page.height() - HEADER_ISLAND_H - dock_h - 2.0 * SHELL_GUTTER_Y).max(STREAM_MIN_H);
+    let header = Rect::from_min_size(page.min, Vec2::new(w, HEADER_ISLAND_H));
+    let stream = Rect::from_min_size(
+        Pos2::new(page.left(), header.bottom() + SHELL_GUTTER_Y),
+        Vec2::new(w, stream_h),
+    );
+    let dock = Rect::from_min_size(
+        Pos2::new(page.left(), stream.bottom() + SHELL_GUTTER_Y),
+        Vec2::new(w, dock_h),
+    );
+    ChatIslands {
+        header,
+        stream,
+        dock,
+    }
 }
 
 /// True when a scroll view at `offset_y` showing `viewport_h` of `content_h` is at the end.
@@ -174,9 +219,34 @@ mod tests {
     }
 
     #[test]
-    fn stream_keeps_a_minimum_height() {
-        assert_eq!(stream_height(800.0, 0.0, 100.0), 800.0 - 34.0 - 100.0 - 8.0);
-        assert_eq!(stream_height(100.0, 26.0, 100.0), STREAM_MIN_H);
+    fn islands_tile_the_page_with_exact_gradient_gutters() {
+        let page = Rect::from_min_size(Pos2::new(188.0, 46.0), Vec2::new(900.0, 700.0));
+        let isl = islands(page, 120.0);
+        assert_eq!(isl.header.min, page.min);
+        assert_eq!(isl.header.height(), HEADER_ISLAND_H);
+        assert_eq!(isl.stream.top() - isl.header.bottom(), SHELL_GUTTER_Y);
+        assert_eq!(isl.dock.top() - isl.stream.bottom(), SHELL_GUTTER_Y);
+        assert_eq!(isl.dock.height(), 120.0 + 2.0 * DOCK_PAD_Y);
+        assert_eq!(
+            isl.dock.bottom(),
+            page.bottom(),
+            "dock sits on the page bottom"
+        );
+        for r in [isl.header, isl.stream, isl.dock] {
+            assert_eq!((r.left(), r.width()), (page.left(), page.width()));
+        }
+        assert_eq!(
+            isl.stream.height(),
+            700.0 - HEADER_ISLAND_H - (120.0 + 2.0 * DOCK_PAD_Y) - 2.0 * SHELL_GUTTER_Y
+        );
+    }
+
+    #[test]
+    fn stream_island_keeps_a_minimum_height() {
+        let page = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0));
+        let isl = islands(page, 300.0);
+        assert_eq!(isl.stream.height(), STREAM_MIN_H);
+        assert_eq!(isl.dock.top() - isl.stream.bottom(), SHELL_GUTTER_Y);
     }
 
     #[test]

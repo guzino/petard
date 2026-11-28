@@ -1,8 +1,9 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Agents page: thread header, message stream (or welcome view), gate band, queued follow-up
-//! strip, and the docked composer, all inside one `CentralPanel` in a centered column.
+//! Agents page: three borderless recessed islands separated by gradient gutters -- the thread
+//! header, the message stream (or welcome view), and the dock (gate band, queued follow-up
+//! strip, context chips, composer) -- with content kept in a centered column.
 //!
 //! Submodules own one region each; this file wires their outputs to sends, steers and shell
 //! actions.
@@ -163,6 +164,28 @@ pub fn draw_agents_page(
     let col_w = layout::column_width(page_w);
     let side_pad = layout::side_pad(page_w);
 
+    let alert = chat.alert();
+    let alert_h = if alert.is_some() {
+        layout::ALERT_H
+    } else {
+        0.0
+    };
+    let row_h = ui.fonts(|f| f.row_height(&composer::text_font()));
+    let metrics = layout::composer_metrics(view.composer.rows, row_h, page_h);
+    let gate_h = gate_card::reserved_height(page.run, col_w);
+    let queue_h = view.queue.reserved_height();
+    let chips_h = view.composer.chips.reserved_height();
+    let notice_h = if view.notice.is_some() {
+        layout::NOTICE_H
+    } else {
+        0.0
+    };
+    let page_rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(page_w, page_h));
+    let isl = layout::islands(
+        page_rect,
+        gate_h + queue_h + chips_h + metrics.box_h + notice_h,
+    );
+
     let hm = header::HeaderModel {
         session_label: header::session_label(
             chat.project.as_ref().map(|p| p.name.as_str()),
@@ -174,7 +197,14 @@ pub fn draw_agents_page(
         busy,
         has_messages: chat.has_conversation(),
     };
-    match header::show(ui, t, &hm).0 {
+    let header_margin = egui::Margin::symmetric(
+        layout::HEADER_ISLAND_PAD_X as i8,
+        ((layout::HEADER_ISLAND_H - layout::HEADER_H) * 0.5) as i8,
+    );
+    let header_action = island(ui, t, isl.header, header_margin, |ui| {
+        header::show(ui, t, &hm).0
+    });
+    match header_action {
         Some(header::HeaderAction::InitChat) | Some(header::HeaderAction::New) => {
             client::ensure_chat_project(Arc::clone(slot));
             view.stream = stream::StreamState::default();
@@ -187,84 +217,76 @@ pub fn draw_agents_page(
         None => {}
     }
 
-    let alert = chat.alert();
-    let alert_h = if alert.is_some() {
-        layout::ALERT_H
-    } else {
-        0.0
-    };
-    if let Some(err) = alert {
-        ui.allocate_ui_with_layout(
-            Vec2::new(page_w, alert_h),
-            Layout::left_to_right(Align::Center),
+    island(ui, t, isl.stream, egui::Margin::ZERO, |ui| {
+        if let Some(err) = alert {
+            ui.allocate_ui_with_layout(
+                Vec2::new(page_w, alert_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add_space(side_pad);
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.5, t.danger);
+                    ui.add(
+                        egui::Label::new(RichText::new(err).color(t.danger).size(11.5)).truncate(),
+                    );
+                },
+            );
+        }
+        let stream_rect = egui::Rect::from_min_size(
+            ui.cursor().min,
+            Vec2::new(page_w, (isl.stream.height() - alert_h).max(1.0)),
+        );
+        ui.allocate_new_ui(
+            UiBuilder::new()
+                .max_rect(stream_rect)
+                .layout(Layout::top_down(Align::Min)),
             |ui| {
-                ui.add_space(side_pad);
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 3.5, t.danger);
-                ui.add(egui::Label::new(RichText::new(err).color(t.danger).size(11.5)).truncate());
+                ui.set_min_size(stream_rect.size());
+                if !chat.has_conversation() {
+                    let wm = welcome::WelcomeModel {
+                        reachable: chat.reachable,
+                        has_project: chat.has_chat_project(),
+                        provider_ready: chat.provider_ready,
+                        model_label: page.model_label.clone(),
+                        surface_label: page.surface_label.clone(),
+                        target_label: page.target_label.clone(),
+                    };
+                    let act = egui::ScrollArea::vertical()
+                        .id_salt("agents_welcome")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| welcome::show(ui, t, &wm, col_w))
+                        .inner;
+                    match act {
+                        Some(welcome::WelcomeAction::Fill(text)) => {
+                            *draft = text;
+                            request_focus = true;
+                        }
+                        Some(welcome::WelcomeAction::Send(text)) => {
+                            if ready && !busy {
+                                client::send_message(Arc::clone(slot), text);
+                            }
+                        }
+                        Some(welcome::WelcomeAction::InitChat) => {
+                            client::ensure_chat_project(Arc::clone(slot));
+                        }
+                        Some(welcome::WelcomeAction::OpenConnectionSettings) => {
+                            actions.push(ChatAction::OpenConnectionSettings);
+                        }
+                        None => {}
+                    }
+                } else {
+                    stream::show(
+                        ui,
+                        t,
+                        &chat.session_id,
+                        &chat.messages,
+                        stream::StreamGeom { col_w, side_pad },
+                        &mut view.stream,
+                    );
+                }
             },
         );
-    }
-
-    let row_h = ui.fonts(|f| f.row_height(&composer::text_font()));
-    let metrics = layout::composer_metrics(view.composer.rows, row_h, page_h);
-    let gate_h = gate_card::reserved_height(page.run, col_w);
-    let queue_h = view.queue.reserved_height();
-    let chips_h = view.composer.chips.reserved_height();
-    let stream_h =
-        layout::stream_height(page_h, alert_h, metrics.box_h + gate_h + queue_h + chips_h);
-
-    let stream_rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(page_w, stream_h));
-    ui.allocate_new_ui(
-        UiBuilder::new()
-            .max_rect(stream_rect)
-            .layout(Layout::top_down(Align::Min)),
-        |ui| {
-            ui.set_min_size(stream_rect.size());
-            if !chat.has_conversation() {
-                let wm = welcome::WelcomeModel {
-                    reachable: chat.reachable,
-                    has_project: chat.has_chat_project(),
-                    provider_ready: chat.provider_ready,
-                    model_label: page.model_label.clone(),
-                    surface_label: page.surface_label.clone(),
-                    target_label: page.target_label.clone(),
-                };
-                let act = egui::ScrollArea::vertical()
-                    .id_salt("agents_welcome")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| welcome::show(ui, t, &wm, col_w))
-                    .inner;
-                match act {
-                    Some(welcome::WelcomeAction::Fill(text)) => {
-                        *draft = text;
-                        request_focus = true;
-                    }
-                    Some(welcome::WelcomeAction::Send(text)) => {
-                        if ready && !busy {
-                            client::send_message(Arc::clone(slot), text);
-                        }
-                    }
-                    Some(welcome::WelcomeAction::InitChat) => {
-                        client::ensure_chat_project(Arc::clone(slot));
-                    }
-                    Some(welcome::WelcomeAction::OpenConnectionSettings) => {
-                        actions.push(ChatAction::OpenConnectionSettings);
-                    }
-                    None => {}
-                }
-            } else {
-                stream::show(
-                    ui,
-                    t,
-                    &chat.session_id,
-                    &chat.messages,
-                    stream::StreamGeom { col_w, side_pad },
-                    &mut view.stream,
-                );
-            }
-        },
-    );
+    });
 
     let centered = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
         ui.horizontal_top(|ui| {
@@ -277,100 +299,104 @@ pub fn draw_agents_page(
         });
     };
 
-    let mut gate_action = None;
-    if gate_h > 0.0 {
-        centered(ui, &mut |ui| gate_action = gate_card::show(ui, t, page.run));
-    }
-    match gate_action {
-        Some(gate_card::GateAction::Approve) => actions.push(ChatAction::ApproveGate),
-        Some(gate_card::GateAction::Reject) => {
-            actions.push(ChatAction::RejectGate);
+    let dock_margin = egui::Margin::symmetric(0, layout::DOCK_PAD_Y as i8);
+    let out = island(ui, t, isl.dock, dock_margin, |ui| {
+        let mut gate_action = None;
+        if gate_h > 0.0 {
+            centered(ui, &mut |ui| gate_action = gate_card::show(ui, t, page.run));
         }
-        Some(gate_card::GateAction::Inspect) => actions.push(ChatAction::InspectGate),
-        None => {}
-    }
-    let mut queue_cmd = None;
-    if queue_h > 0.0 {
-        centered(ui, &mut |ui| {
-            queue_cmd = view.queue.show_strip(ui, t, busy, tier);
-        });
-    }
-    match queue_cmd {
-        Some(queue::QueueCommand::Send(text)) if ready && !busy => {
-            view.stream.request_jump();
-            client::send_message(Arc::clone(slot), text);
-        }
-        Some(queue::QueueCommand::Send(text)) => {
-            view.queue.push(&text);
-        }
-        Some(queue::QueueCommand::Steer(text)) => match turn_id {
-            Some(tid) => client::steer(Arc::clone(slot), text, tid.to_string()),
-            None => {
-                view.queue.push(&text);
-                view.notice = Some("This host reports no running turn id to steer.".into());
+        match gate_action {
+            Some(gate_card::GateAction::Approve) => actions.push(ChatAction::ApproveGate),
+            Some(gate_card::GateAction::Reject) => {
+                actions.push(ChatAction::RejectGate);
             }
-        },
-        Some(queue::QueueCommand::Edit(text)) => {
-            apply_ask_agent(draft, &text);
-            request_focus = true;
+            Some(gate_card::GateAction::Inspect) => actions.push(ChatAction::InspectGate),
+            None => {}
         }
-        None => {}
-    }
+        let mut queue_cmd = None;
+        if queue_h > 0.0 {
+            centered(ui, &mut |ui| {
+                queue_cmd = view.queue.show_strip(ui, t, busy, tier);
+            });
+        }
+        match queue_cmd {
+            Some(queue::QueueCommand::Send(text)) if ready && !busy => {
+                view.stream.request_jump();
+                client::send_message(Arc::clone(slot), text);
+            }
+            Some(queue::QueueCommand::Send(text)) => {
+                view.queue.push(&text);
+            }
+            Some(queue::QueueCommand::Steer(text)) => match turn_id {
+                Some(tid) => client::steer(Arc::clone(slot), text, tid.to_string()),
+                None => {
+                    view.queue.push(&text);
+                    view.notice = Some("This host reports no running turn id to steer.".into());
+                }
+            },
+            Some(queue::QueueCommand::Edit(text)) => {
+                apply_ask_agent(draft, &text);
+                request_focus = true;
+            }
+            None => {}
+        }
 
-    if chips_h > 0.0 {
+        if chips_h > 0.0 {
+            centered(ui, &mut |ui| {
+                view.composer.chips.show(ui, t);
+            });
+        }
+
+        let cm = composer::ComposerModel {
+            busy,
+            ready,
+            mode: page.run.map(|r| r.mode),
+            mode_enabled: page.mode_enabled,
+            mode_tooltip: page.mode_tooltip.clone(),
+            model_label: page.model_label.clone(),
+            model_tooltip: page.model_tooltip.clone(),
+            rounds: page.run.map(|r| (r.rounds.used, r.rounds.budget)),
+            stop_enabled: page.stop_enabled,
+            tier,
+            mentions: &page.mentions,
+        };
+        let mut out = composer::ComposerOutput::default();
         centered(ui, &mut |ui| {
-            view.composer.chips.show(ui, t);
+            out = composer::show(
+                ui,
+                t,
+                &cm,
+                &mut view.composer,
+                draft,
+                request_focus,
+                metrics,
+                col_w,
+            );
         });
-    }
 
-    let cm = composer::ComposerModel {
-        busy,
-        ready,
-        mode: page.run.map(|r| r.mode),
-        mode_enabled: page.mode_enabled,
-        mode_tooltip: page.mode_tooltip.clone(),
-        model_label: page.model_label.clone(),
-        model_tooltip: page.model_tooltip.clone(),
-        rounds: page.run.map(|r| (r.rounds.used, r.rounds.budget)),
-        stop_enabled: page.stop_enabled,
-        tier,
-        mentions: &page.mentions,
-    };
-    let mut out = composer::ComposerOutput::default();
-    centered(ui, &mut |ui| {
-        out = composer::show(
-            ui,
-            t,
-            &cm,
-            &mut view.composer,
-            draft,
-            request_focus,
-            metrics,
-            col_w,
-        );
+        if out.stop {
+            actions.push(ChatAction::Stop);
+        }
+        if let Some(mode) = out.set_mode {
+            actions.push(ChatAction::SetMode(mode));
+        }
+        if out.open_run_settings {
+            actions.push(ChatAction::OpenRunSettings);
+        }
+        if let Some(intent) = out.intent {
+            submit(intent, busy, ready, turn_id, draft, view, slot);
+        }
+        if let Some(cmd) = out.command {
+            run_slash_command(cmd, page, busy, view, slot, ui.ctx(), &mut actions);
+        }
+        if let Some(note) = view.notice.as_deref() {
+            ui.horizontal(|ui| {
+                ui.add_space(side_pad + 12.0);
+                ui.label(RichText::new(note).color(t.muted).size(11.0));
+            });
+        }
+        out
     });
-
-    if out.stop {
-        actions.push(ChatAction::Stop);
-    }
-    if let Some(mode) = out.set_mode {
-        actions.push(ChatAction::SetMode(mode));
-    }
-    if out.open_run_settings {
-        actions.push(ChatAction::OpenRunSettings);
-    }
-    if let Some(intent) = out.intent {
-        submit(intent, busy, ready, turn_id, draft, view, slot);
-    }
-    if let Some(cmd) = out.command {
-        run_slash_command(cmd, page, busy, view, slot, ui.ctx(), &mut actions);
-    }
-    if let Some(note) = view.notice.as_deref() {
-        ui.horizontal(|ui| {
-            ui.add_space(side_pad + 12.0);
-            ui.label(RichText::new(note).color(t.muted).size(11.0));
-        });
-    }
 
     let tier_label = match tier {
         layout::Tier::Wide => "wide",
@@ -394,6 +420,33 @@ pub fn draw_agents_page(
         reduce_motion: crate::motion::reduce_motion(),
     });
     actions
+}
+
+/// Draws `add` inside a borderless recessed island filling exactly `rect`. Islands are laid out
+/// by `layout::islands`, so the window gradient shows through the gutters between them.
+fn island<R>(
+    ui: &mut Ui,
+    t: &Tokens,
+    rect: egui::Rect,
+    margin: egui::Margin,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let inner = (rect.size() - margin.sum()).max(Vec2::splat(1.0));
+    ui.allocate_new_ui(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Min)),
+        |ui| {
+            crate::shell::island_frame(t, margin)
+                .show(ui, |ui| {
+                    ui.set_min_size(inner);
+                    ui.set_max_size(inner);
+                    add(ui)
+                })
+                .inner
+        },
+    )
+    .inner
 }
 
 /// Executes a `/` command picked in the composer popover.
@@ -1112,6 +1165,108 @@ mod tests {
         let painted = format!("{:?}", out.shapes);
         assert!(painted.contains("Map & Audit Memory"));
         assert!(painted.contains("Ready - grok-4"));
+    }
+
+    #[test]
+    fn page_paints_three_borderless_islands_and_no_divider_lines() {
+        use crate::shell::{ISLAND_RADIUS, SHELL_GUTTER_Y};
+        let t = Tokens::default();
+        let size = Vec2::new(1152.0, 760.0);
+        for (chat, focus) in [(ready_chat(false), false), (ready_chat(true), true)] {
+            let ctx = egui::Context::default();
+            let slot = Arc::new(Mutex::new(chat.clone()));
+            let mut view = ChatViewState {
+                notice: Some("Conversation copied as Markdown.".into()),
+                ..Default::default()
+            };
+            let mut draft = String::new();
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                let page = ChatPage {
+                                    chat: &chat,
+                                    run: None,
+                                    mode_enabled: true,
+                                    mode_tooltip: String::new(),
+                                    stop_enabled: true,
+                                    model_label: "grok-4".into(),
+                                    model_tooltip: String::new(),
+                                    target_label: Some("pid 40 hello".into()),
+                                    surface_label: "127.0.0.1:7410".into(),
+                                    mentions: Vec::new(),
+                                };
+                                draw_agents_page(
+                                    ui, &t, &page, &mut view, &mut draft, &slot, focus,
+                                );
+                            });
+                    },
+                ));
+            }
+            let shapes: Vec<egui::Shape> =
+                out.unwrap().shapes.into_iter().map(|c| c.shape).collect();
+
+            let mut islands: Vec<egui::Rect> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Rect(r)
+                        if r.fill == t.bg_island
+                            && r.corner_radius == egui::CornerRadius::same(ISLAND_RADIUS) =>
+                    {
+                        assert_eq!(r.stroke, egui::Stroke::NONE, "islands are borderless");
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            islands.sort_by(|a, b| a.top().total_cmp(&b.top()));
+            assert_eq!(islands.len(), 3, "header, stream and dock islands");
+            for pair in islands.windows(2) {
+                assert!(
+                    (pair[1].top() - pair[0].bottom() - SHELL_GUTTER_Y).abs() < 0.5,
+                    "gradient gutter between islands: {pair:?}"
+                );
+                assert_eq!(pair[0].x_range(), pair[1].x_range());
+            }
+            assert!(islands[0].top() <= 0.5 && islands[2].bottom() >= size.y - 0.5);
+            assert!(
+                (islands[0].height() - layout::HEADER_ISLAND_H).abs() < 0.5,
+                "header island is the shell sub-header height"
+            );
+
+            if !focus {
+                assert!(
+                    !shapes.iter().any(|s| matches!(
+                        s,
+                        egui::Shape::Rect(r)
+                            if r.corner_radius == egui::CornerRadius::same(12)
+                                && r.stroke.color == t.border
+                                && r.stroke.width > 0.0
+                    )),
+                    "idle composer box has no border"
+                );
+            }
+
+            // No full-width hairline divider anywhere on the page.
+            for s in &shapes {
+                if let egui::Shape::LineSegment { points, .. } = s {
+                    let horizontal = (points[0].y - points[1].y).abs() < 0.5;
+                    let span = (points[0].x - points[1].x).abs();
+                    assert!(
+                        !(horizontal && span > size.x * 0.5),
+                        "divider line painted at y={}",
+                        points[0].y
+                    );
+                }
+            }
+        }
     }
 
     #[test]
