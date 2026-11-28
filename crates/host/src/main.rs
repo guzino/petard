@@ -320,11 +320,51 @@ struct HostState {
     run_notify: Arc<Notify>,
     /// `X-Petard-Host-Token` for control's guarded host routes.
     host_token: Option<String>,
-    /// Ordered `POST /events/{agent_state,chat_state}` queue; started on first publish.
+    /// Ordered `POST /events/{agent_state,chat_state,project_state,project_job}` queue; started on first publish.
     publisher: Option<mpsc::UnboundedSender<Publish>>,
     /// Fires once the latest `run_gate` push has been answered by control. A released turn
     /// waits on it so `/events/recent` lists the approval before the call it released.
     gate_ack: Option<oneshot::Receiver<()>>,
+    /// B4: async project clone jobs (bounded history; active job carries a cancel channel).
+    jobs: std::collections::BTreeMap<String, ProjectJobEntry>,
+}
+
+const MAX_RETAINED_JOBS: usize = 32;
+
+/// Public status snapshot for an async clone job (`GET /api/project/jobs/:id` and WS `project_job`).
+/// Never contains credentials: `source`, `message`, and `error` are always scrubbed.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProjectJob {
+    pub(crate) job_id: String,
+    pub(crate) kind: String,
+    pub(crate) name: String,
+    pub(crate) source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) branch: Option<String>,
+    pub(crate) depth: u32,
+    pub(crate) toolchain: String,
+    pub(crate) state: String,
+    pub(crate) phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) progress_pct: Option<u8>,
+    pub(crate) message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) project: Option<Project>,
+    pub(crate) created_at_ms: u64,
+    pub(crate) updated_at_ms: u64,
+}
+
+impl ProjectJob {
+    fn is_terminal(&self) -> bool {
+        matches!(self.state.as_str(), "succeeded" | "failed" | "cancelled")
+    }
+}
+
+struct ProjectJobEntry {
+    job: ProjectJob,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
 /// One queued `POST /events/{agent_state,chat_state}`. `ack` fires after the push completes.
@@ -391,6 +431,7 @@ impl HostState {
             host_token: review_client::host_token_from_env(),
             publisher: None,
             gate_ack: None,
+            jobs: std::collections::BTreeMap::new(),
         }
     }
 
@@ -768,7 +809,43 @@ pub(crate) fn publish_project_state(st: &mut HostState, reason: &str) {
     }
 }
 
-/// Sends every gate event, but only the newest `agent_state` / `chat_state` / `project_state`.
+/// Queues `POST /events/project_job` for control so `/ws` clients receive live clone progress.
+pub(crate) fn publish_project_job(st: &mut HostState, job: &ProjectJob) {
+    let body = serde_json::to_value(job).unwrap_or_else(|_| json!({}));
+    ensure_publisher(st);
+    if let Some(tx) = &st.publisher {
+        let _ = tx.send(Publish {
+            path: "/events/project_job",
+            body,
+            ack: None,
+        });
+    }
+}
+
+fn generate_job_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("job-{}-{n}", project_store::now_ms())
+}
+
+fn prune_finished_jobs(jobs: &mut std::collections::BTreeMap<String, ProjectJobEntry>) {
+    while jobs.len() > MAX_RETAINED_JOBS {
+        let oldest = jobs
+            .iter()
+            .filter(|(_, e)| e.job.is_terminal())
+            .min_by_key(|(_, e)| e.job.updated_at_ms)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                jobs.remove(&k);
+            }
+            None => break,
+        }
+    }
+}
+
+/// Sends every gate event, but only the newest `agent_state` / `chat_state` / `project_state`
+/// and coalesces non-terminal `project_job` progress updates.
 async fn push_agent_state(
     surface: String,
     token: Option<String>,
@@ -782,11 +859,19 @@ async fn push_agent_state(
         let last_agent = batch.iter().rposition(|p| p.path == "/events/agent_state");
         let last_chat = batch.iter().rposition(|p| p.path == "/events/chat_state");
         let last_project = batch.iter().rposition(|p| p.path == "/events/project_state");
+        let last_job = batch.iter().rposition(|p| p.path == "/events/project_job");
         for (i, Publish { path, body, ack }) in batch.into_iter().enumerate() {
             let keep = match path {
                 "/events/agent_state" => Some(i) == last_agent || body.get("gate").is_some(),
                 "/events/chat_state" => Some(i) == last_chat,
                 "/events/project_state" => Some(i) == last_project,
+                "/events/project_job" => {
+                    let terminal = matches!(
+                        body.get("state").and_then(Value::as_str),
+                        Some("succeeded" | "failed" | "cancelled")
+                    );
+                    terminal || Some(i) == last_job
+                }
                 _ => true,
             };
             if !keep {
@@ -940,7 +1025,7 @@ async fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
     if matches!(kind.as_str(), "clone" | "github") && raw_source.is_none() {
         return Err(anyhow!("{kind} requires source (https://... repository URL)"));
     }
-    let default_toolchain = if matches!(kind.as_str(), "local" | "upload") {
+    let default_toolchain = if matches!(kind.as_str(), "local" | "upload" | "clone" | "github") {
         "auto"
     } else {
         "none"
@@ -2223,6 +2308,20 @@ async fn activate_created_project(state: &Arc<Mutex<HostState>>, project: Projec
 }
 
 async fn handle_project_create(state: &Arc<Mutex<HostState>>, body_json: &Value) -> (u16, Value) {
+    let is_async = body_json
+        .get("async")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let kind = body_json
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if is_async && matches!(kind.as_str(), "clone" | "github") {
+        return handle_project_create_async(state, body_json, kind).await;
+    }
+
     let target_action = match parse_target_action(body_json) {
         Ok(a) => a,
         Err(reply) => return reply,
@@ -2249,6 +2348,419 @@ async fn handle_project_create(state: &Arc<Mutex<HostState>>, body_json: &Value)
         Ok(project) => activate_created_project(state, project).await,
         Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
     }
+}
+
+/// Validates and starts an asynchronous `clone`/`github` job, returning `202 Accepted`.
+/// Progress streams over WS `project_job` and is pollable via `GET /api/project/jobs/:id`.
+async fn handle_project_create_async(
+    state: &Arc<Mutex<HostState>>,
+    body_json: &Value,
+    kind: String,
+) -> (u16, Value) {
+    let target_action = match parse_target_action(body_json) {
+        Ok(a) => a,
+        Err(reply) => return reply,
+    };
+    let Some(raw_source) = body_json
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            400,
+            json!({ "ok": false, "error": format!("{kind} requires source (https://... repository URL)") }),
+        );
+    };
+    let parsed = match if kind == "github" {
+        mount::validate_github_url(raw_source)
+    } else {
+        mount::validate_clone_url(raw_source)
+    } {
+        Ok(p) => p,
+        Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+    };
+
+    let branch = match body_json
+        .get("branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_b) => match mount::validate_clone_branch(raw_b) {
+            Ok(b) => Some(b),
+            Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+        },
+        None => None,
+    };
+    let depth = match body_json.get("depth") {
+        None | Some(Value::Null) => 1u32,
+        Some(v) => match v.as_u64() {
+            Some(d) if d <= 1000 => d as u32,
+            _ => {
+                return (
+                    400,
+                    json!({ "ok": false, "error": "depth must be an integer between 0 and 1000" }),
+                );
+            }
+        },
+    };
+    let toolchain_raw = body_json
+        .get("toolchain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    let auto_toolchain = toolchain_raw.eq_ignore_ascii_case("auto");
+    let toolchain_req = if auto_toolchain {
+        "auto".to_string()
+    } else {
+        match toolchain::ToolchainProfile::parse(toolchain_raw) {
+            Ok(p) => p.as_str().to_string(),
+            Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+        }
+    };
+
+    let derived_name = parsed
+        .clean_url
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("repo")
+        .trim_end_matches(".git");
+    let name = body_json
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if derived_name.is_empty() {
+            "sandbox"
+        } else {
+            derived_name
+        })
+        .chars()
+        .take(64)
+        .collect::<String>();
+
+    let explicit_auth = parse_ephemeral_auth(body_json);
+    let effective_auth = explicit_auth.or(parsed.inline_auth);
+    let clean_url = parsed.clean_url;
+
+    let workspace = {
+        let st = state.lock().await;
+        if st.is_turn_busy() {
+            return (
+                409,
+                json!({
+                    "ok": false,
+                    "error": "turn_busy",
+                    "status": st.status,
+                    "run": st.run_json(),
+                }),
+            );
+        }
+        if let Some((active_id, _)) = st.jobs.iter().find(|(_, e)| !e.job.is_terminal()) {
+            return (
+                409,
+                json!({
+                    "ok": false,
+                    "error": "job_busy",
+                    "job_id": active_id,
+                }),
+            );
+        }
+        st.workspace.clone()
+    };
+    if let Err(reply) = enforce_target_action(state, target_action).await {
+        return reply;
+    }
+
+    let now = project_store::now_ms();
+    let job_id = generate_job_id();
+    let job = ProjectJob {
+        job_id: job_id.clone(),
+        kind: kind.clone(),
+        name: name.clone(),
+        source: clean_url.clone(),
+        branch: branch.clone(),
+        depth,
+        toolchain: toolchain_req.clone(),
+        state: "queued".into(),
+        phase: "queued".into(),
+        progress_pct: Some(0),
+        message: format!("Queued clone of {clean_url}."),
+        error: None,
+        project: None,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    {
+        let mut st = state.lock().await;
+        st.jobs.insert(
+            job_id.clone(),
+            ProjectJobEntry {
+                job: job.clone(),
+                cancel_tx,
+            },
+        );
+        prune_finished_jobs(&mut st.jobs);
+        publish_project_job(&mut st, &job);
+    }
+
+    let state_bg = Arc::clone(state);
+    let job_id_bg = job_id.clone();
+    tokio::spawn(async move {
+        run_clone_job(
+            state_bg,
+            workspace,
+            job_id_bg,
+            kind,
+            name,
+            clean_url,
+            branch,
+            depth,
+            toolchain_req,
+            auto_toolchain,
+            effective_auth,
+            cancel_rx,
+        )
+        .await;
+    });
+
+    (
+        202,
+        json!({
+            "ok": true,
+            "async": true,
+            "job": job,
+        }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_clone_job(
+    state: Arc<Mutex<HostState>>,
+    workspace: PathBuf,
+    job_id: String,
+    kind: String,
+    name: String,
+    clean_url: String,
+    branch: Option<String>,
+    depth: u32,
+    toolchain_req: String,
+    auto_toolchain: bool,
+    auth: Option<mount::CloneAuth>,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let id = project_store::generate_project_id(&name);
+    let dest = mount::project_dir(&workspace, &id);
+
+    // Transition to running.
+    {
+        let mut st = state.lock().await;
+        if let Some(entry) = st.jobs.get_mut(&job_id) {
+            entry.job.state = "running".into();
+            entry.job.phase = "starting".into();
+            entry.job.progress_pct = Some(2);
+            entry.job.message = format!("Cloning {clean_url}...");
+            entry.job.updated_at_ms = project_store::now_ms();
+            let snap = entry.job.clone();
+            publish_project_job(&mut st, &snap);
+        }
+    }
+
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<mount::CloneProgress>();
+    let state_prog = Arc::clone(&state);
+    let job_id_prog = job_id.clone();
+    let prog_task = tokio::spawn(async move {
+        let mut last_phase: Option<&'static str> = None;
+        let mut last_pct: Option<u8> = None;
+        let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
+        while let Some(p) = prog_rx.recv().await {
+            let phase_changed = last_phase != Some(p.phase);
+            let pct_delta = match (last_pct, p.progress_pct) {
+                (Some(a), Some(b)) => b.abs_diff(a) >= 5,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if !phase_changed && !pct_delta && last_emit.elapsed() < Duration::from_millis(150) {
+                continue;
+            }
+            last_phase = Some(p.phase);
+            last_pct = p.progress_pct;
+            last_emit = std::time::Instant::now();
+            let mut st = state_prog.lock().await;
+            if let Some(entry) = st.jobs.get_mut(&job_id_prog) {
+                if entry.job.is_terminal() {
+                    break;
+                }
+                entry.job.phase = p.phase.into();
+                entry.job.progress_pct = p.progress_pct;
+                entry.job.message = p.message;
+                entry.job.updated_at_ms = project_store::now_ms();
+                let snap = entry.job.clone();
+                publish_project_job(&mut st, &snap);
+            }
+        }
+    });
+
+    let clone_res = mount::clone_repo_with_progress(
+        &clean_url,
+        &dest,
+        branch.as_deref(),
+        Some(depth),
+        auth.as_ref(),
+        cancel_rx.clone(),
+        move |p| {
+            let _ = prog_tx.send(p);
+        },
+    )
+    .await;
+    let _ = prog_task.await;
+
+    match clone_res {
+        Err(mount::CloneError::Cancelled) => {
+            let _ = std::fs::remove_dir_all(&dest);
+            let mut st = state.lock().await;
+            if let Some(entry) = st.jobs.get_mut(&job_id) {
+                entry.job.state = "cancelled".into();
+                entry.job.phase = "cancelled".into();
+                entry.job.message = "Clone cancelled.".into();
+                entry.job.error = None;
+                entry.job.updated_at_ms = project_store::now_ms();
+                let snap = entry.job.clone();
+                publish_project_job(&mut st, &snap);
+            }
+        }
+        Err(mount::CloneError::Failed(msg)) => {
+            let _ = std::fs::remove_dir_all(&dest);
+            let scrubbed = mount::strip_secret(&msg, auth.as_ref().map(|a| a.token.as_str()));
+            let mut st = state.lock().await;
+            if let Some(entry) = st.jobs.get_mut(&job_id) {
+                entry.job.state = "failed".into();
+                entry.job.phase = "failed".into();
+                entry.job.message = "Clone failed.".into();
+                entry.job.error = Some(scrubbed);
+                entry.job.updated_at_ms = project_store::now_ms();
+                let snap = entry.job.clone();
+                publish_project_job(&mut st, &snap);
+            }
+        }
+        Ok(()) => {
+            if *cancel_rx.borrow() {
+                let _ = std::fs::remove_dir_all(&dest);
+                let mut st = state.lock().await;
+                if let Some(entry) = st.jobs.get_mut(&job_id) {
+                    entry.job.state = "cancelled".into();
+                    entry.job.phase = "cancelled".into();
+                    entry.job.message = "Clone cancelled.".into();
+                    entry.job.updated_at_ms = project_store::now_ms();
+                    let snap = entry.job.clone();
+                    publish_project_job(&mut st, &snap);
+                }
+                return;
+            }
+            let toolchain = if auto_toolchain && dest.is_dir() {
+                project_store::detect_toolchain(&dest).to_string()
+            } else {
+                toolchain_req
+            };
+            let n = mount::count_entries(&dest);
+            let now = project_store::now_ms();
+            let project = Project {
+                id,
+                name,
+                kind,
+                toolchain: toolchain.clone(),
+                source: Some(clean_url.clone()),
+                git_branch: branch,
+                workspace_path: dest.display().to_string(),
+                mount_status: "ready".into(),
+                mount_note: format!("Cloned {clean_url} ({n} files)."),
+                created_at_ms: now,
+                last_opened_at_ms: now,
+            };
+            let meta = project.to_meta(None);
+            if let Err(e) = project_store::save_project_meta(&dest, &meta) {
+                let _ = std::fs::remove_dir_all(&dest);
+                let mut st = state.lock().await;
+                if let Some(entry) = st.jobs.get_mut(&job_id) {
+                    entry.job.state = "failed".into();
+                    entry.job.phase = "failed".into();
+                    entry.job.message = "Failed to save project metadata.".into();
+                    entry.job.error = Some(e.to_string());
+                    entry.job.updated_at_ms = project_store::now_ms();
+                    let snap = entry.job.clone();
+                    publish_project_job(&mut st, &snap);
+                }
+                return;
+            }
+            let _ = project_store::sync_registry(&workspace, Some(&meta), None);
+
+            let (code, reply) = activate_created_project(&state, project.clone()).await;
+            let mut st = state.lock().await;
+            if let Some(entry) = st.jobs.get_mut(&job_id) {
+                if code == 200 {
+                    entry.job.state = "succeeded".into();
+                    entry.job.phase = "ready".into();
+                    entry.job.progress_pct = Some(100);
+                    entry.job.toolchain = toolchain;
+                    entry.job.message = format!("Cloned {clean_url} ({n} files).");
+                    entry.job.error = None;
+                    entry.job.project = Some(project);
+                } else {
+                    entry.job.state = "failed".into();
+                    entry.job.phase = "failed".into();
+                    entry.job.message = "Cloned repository could not be activated.".into();
+                    entry.job.error = Some(
+                        reply
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("activation_failed")
+                            .to_string(),
+                    );
+                }
+                entry.job.updated_at_ms = project_store::now_ms();
+                let snap = entry.job.clone();
+                publish_project_job(&mut st, &snap);
+            }
+        }
+    }
+}
+
+async fn handle_project_job_get(state: &Arc<Mutex<HostState>>, job_id: &str) -> (u16, Value) {
+    let st = state.lock().await;
+    match st.jobs.get(job_id) {
+        Some(entry) => (200, json!({ "ok": true, "job": entry.job })),
+        None => (
+            404,
+            json!({ "ok": false, "error": "job_not_found", "job_id": job_id }),
+        ),
+    }
+}
+
+async fn handle_project_job_cancel(state: &Arc<Mutex<HostState>>, job_id: &str) -> (u16, Value) {
+    let mut st = state.lock().await;
+    let Some(entry) = st.jobs.get_mut(job_id) else {
+        return (
+            404,
+            json!({ "ok": false, "error": "job_not_found", "job_id": job_id }),
+        );
+    };
+    if entry.job.is_terminal() {
+        return (
+            200,
+            json!({ "ok": true, "already_finished": true, "job": entry.job }),
+        );
+    }
+    let _ = entry.cancel_tx.send(true);
+    entry.job.phase = "cancelling".into();
+    entry.job.message = "Cancelling clone...".into();
+    entry.job.updated_at_ms = project_store::now_ms();
+    let snap = entry.job.clone();
+    publish_project_job(&mut st, &snap);
+    (200, json!({ "ok": true, "cancelling": true, "job": snap }))
 }
 
 async fn handle_project_upload(
@@ -2853,6 +3365,16 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         ("POST", "/project") => handle_project_create(&state, &body_json).await,
         ("POST", "/project/open") => handle_project_open(&state, &body_json).await,
         ("POST", "/project/close") => handle_project_close(&state, &body_json).await,
+        ("GET", p) if p.starts_with("/project/jobs/") => {
+            let id = p.trim_start_matches("/project/jobs/");
+            handle_project_job_get(&state, id).await
+        }
+        ("POST", p) if p.starts_with("/project/jobs/") && p.ends_with("/cancel") => {
+            let id = p
+                .trim_start_matches("/project/jobs/")
+                .trim_end_matches("/cancel");
+            handle_project_job_cancel(&state, id).await
+        }
         ("DELETE", p) if p.starts_with("/projects/") => {
             let id = p.trim_start_matches("/projects/");
             handle_project_delete(&state, id).await
@@ -3164,6 +3686,7 @@ async fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> Result
     let payload = serde_json::to_vec_pretty(body)?;
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -3855,6 +4378,210 @@ pub(crate) mod tests {
             }
         }
         assert!(saw_project_state, "zip upload must broadcast project_state");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn b4_async_clone_validation_rejects_branch_flags_depth_and_ssrf() {
+        let state = test_state(&closed_surface().await);
+        for (label, payload) in [
+            (
+                "branch-flag",
+                json!({
+                    "kind": "clone",
+                    "async": true,
+                    "source": "https://github.com/org/repo.git",
+                    "branch": "--upload-pack=evil"
+                }),
+            ),
+            (
+                "depth-oob",
+                json!({
+                    "kind": "clone",
+                    "async": true,
+                    "source": "https://github.com/org/repo.git",
+                    "depth": 5000
+                }),
+            ),
+            (
+                "ssrf",
+                json!({
+                    "kind": "clone",
+                    "async": true,
+                    "source": "https://127.0.0.1/org/repo.git"
+                }),
+            ),
+            (
+                "non-github",
+                json!({
+                    "kind": "github",
+                    "async": true,
+                    "source": "https://gitlab.com/org/repo.git"
+                }),
+            ),
+        ] {
+            let (code, body) = handle_project_create(&state, &payload).await;
+            assert_eq!(code, 400, "expected 400 for {label}, got {body}");
+            assert_eq!(body["ok"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn b4_async_clone_job_polling_cancel_scrubbing_and_completion() {
+        let (surface, mut seen) = fake_surface(|_, _| (200, r#"{"ok":true}"#.into())).await;
+        let state = test_state(&surface);
+        let ws = project_dir("b4-async-ws");
+        state.lock().await.workspace = ws.clone();
+
+        // 1. Start an async clone with embedded credentials; verify 202 + zero token leak + cancel.
+        let secret = "ghp_AsyncSecretToken777";
+        let (code, resp) = handle_project_create(
+            &state,
+            &json!({
+                "kind": "clone",
+                "async": true,
+                "name": "secret-repo",
+                "source": format!("https://alice:{secret}@example.invalid/org/secret-repo.git"),
+                "branch": "main",
+                "depth": 1,
+            }),
+        )
+        .await;
+        assert_eq!(code, 202, "{resp}");
+        assert_eq!(resp["async"], true);
+        let resp_str = resp.to_string();
+        assert!(!resp_str.contains(secret), "202 response leaked token: {resp_str}");
+        let job_id = resp["job"]["job_id"].as_str().unwrap().to_string();
+
+        // Poll GET /project/jobs/:id
+        let (code, polled) = handle_project_job_get(&state, &job_id).await;
+        assert_eq!(code, 200, "{polled}");
+        assert_eq!(polled["job"]["job_id"], job_id);
+        assert!(!polled.to_string().contains(secret));
+
+        // Cancel POST /project/jobs/:id/cancel
+        let (code, cancel_resp) = handle_project_job_cancel(&state, &job_id).await;
+        assert_eq!(code, 200, "{cancel_resp}");
+
+        // Wait until terminal state (cancelled or failed) and verify no secret leaked.
+        let mut final_job = Value::Null;
+        for _ in 0..80 {
+            let (_, cur) = handle_project_job_get(&state, &job_id).await;
+            let st = cur["job"]["state"].as_str().unwrap_or("");
+            if matches!(st, "cancelled" | "failed" | "succeeded") {
+                final_job = cur;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            matches!(
+                final_job["job"]["state"].as_str(),
+                Some("cancelled" | "failed")
+            ),
+            "expected terminal cancelled/failed, got {final_job}"
+        );
+        assert!(!final_job.to_string().contains(secret));
+
+        // Unknown job returns 404.
+        let (code, _) = handle_project_job_get(&state, "job-does-not-exist").await;
+        assert_eq!(code, 404);
+
+        // 2. End-to-end completion via run_clone_job against a local git repo:
+        // verifies toolchain auto-detect, .petard/meta.json, WS project_job + project_state.
+        let origin_repo = ws.join("origin-rust");
+        std::fs::create_dir_all(&origin_repo).unwrap();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&origin_repo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if git_ok {
+            std::fs::write(origin_repo.join("Cargo.toml"), "[package]\nname = \"b4\"\n").unwrap();
+            for args in [
+                vec!["config", "user.email", "t@example.com"],
+                vec!["config", "user.name", "Test"],
+                vec!["add", "."],
+                vec!["commit", "-m", "init"],
+            ] {
+                assert!(std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(&origin_repo)
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            let job2_id = generate_job_id();
+            let now = project_store::now_ms();
+            let job2 = ProjectJob {
+                job_id: job2_id.clone(),
+                kind: "clone".into(),
+                name: "b4-rust".into(),
+                source: origin_repo.display().to_string(),
+                branch: Some("main".into()),
+                depth: 1,
+                toolchain: "auto".into(),
+                state: "queued".into(),
+                phase: "queued".into(),
+                progress_pct: Some(0),
+                message: "Queued".into(),
+                error: None,
+                project: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            state.lock().await.jobs.insert(
+                job2_id.clone(),
+                ProjectJobEntry {
+                    job: job2,
+                    cancel_tx: tx,
+                },
+            );
+            run_clone_job(
+                Arc::clone(&state),
+                ws.clone(),
+                job2_id.clone(),
+                "clone".into(),
+                "b4-rust".into(),
+                origin_repo.display().to_string(),
+                Some("main".into()),
+                1,
+                "auto".into(),
+                true,
+                None,
+                rx,
+            )
+            .await;
+
+            let (code, done) = handle_project_job_get(&state, &job2_id).await;
+            assert_eq!(code, 200, "{done}");
+            assert_eq!(done["job"]["state"], "succeeded", "{done}");
+            assert_eq!(done["job"]["progress_pct"], 100);
+            assert_eq!(done["job"]["toolchain"], "rust-stable");
+            let proj_path = PathBuf::from(
+                done["job"]["project"]["workspace_path"].as_str().unwrap(),
+            );
+            assert!(proj_path.join("Cargo.toml").is_file());
+            assert!(proj_path.join(".petard/meta.json").is_file());
+
+            let mut saw_job_evt = false;
+            let mut saw_state_evt = false;
+            while let Ok(Some((_, path, body))) =
+                tokio::time::timeout(Duration::from_millis(250), seen.recv()).await
+            {
+                assert!(!body.contains(secret), "WS event leaked secret: {body}");
+                if path == "/events/project_job" {
+                    saw_job_evt = true;
+                } else if path == "/events/project_state" {
+                    saw_state_evt = true;
+                }
+            }
+            assert!(saw_job_evt, "must emit /events/project_job");
+            assert!(saw_state_evt, "must emit /events/project_state");
+        }
 
         let _ = std::fs::remove_dir_all(&ws);
     }

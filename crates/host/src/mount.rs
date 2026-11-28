@@ -617,6 +617,337 @@ impl Drop for AskPassGuard {
     }
 }
 
+/// Validates an optional git branch/tag name for `git clone --branch`.
+/// Rejects leading `-` (flag injection), whitespace/control chars, NUL, `..`, `@{`, and `\`.
+pub fn validate_clone_branch(branch: &str) -> Result<String> {
+    let b = branch.trim();
+    if b.is_empty() {
+        bail!("branch name must not be empty");
+    }
+    if b.len() > 256 {
+        bail!("branch name too long (max 256 characters)");
+    }
+    if b.starts_with('-')
+        || b.contains('\0')
+        || b.contains("..")
+        || b.contains("@{")
+        || b.contains('\\')
+        || b.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        bail!("invalid branch name");
+    }
+    Ok(b.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneProgress {
+    pub phase: &'static str,
+    pub progress_pct: Option<u8>,
+    pub message: String,
+}
+
+#[derive(Debug)]
+pub enum CloneError {
+    Cancelled,
+    Failed(String),
+}
+
+impl fmt::Display for CloneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("clone cancelled"),
+            Self::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for CloneError {}
+
+fn extract_pct(line: &str) -> Option<u8> {
+    let idx = line.find('%')?;
+    let digits = line[..idx]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>();
+    if digits.is_empty() {
+        return None;
+    }
+    let ordered: String = digits.chars().rev().collect();
+    ordered.parse::<u8>().ok().map(|p| p.min(100))
+}
+
+/// Parses one `git clone --progress` stderr line into a structured `(phase, progress_pct, message)`.
+pub fn parse_git_progress_line(raw: &str) -> Option<CloneProgress> {
+    let line = raw.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let lower = line.to_ascii_lowercase();
+    let (phase, pct) = if lower.starts_with("cloning into") {
+        ("starting", Some(5))
+    } else if lower.contains("enumerating objects") {
+        ("enumerating", Some(15))
+    } else if lower.contains("counting objects") {
+        let p = extract_pct(line).map(|v| 15 + ((u16::from(v) * 10) / 100) as u8);
+        ("counting", p.or(Some(20)))
+    } else if lower.contains("compressing objects") {
+        let p = extract_pct(line).map(|v| 25 + ((u16::from(v) * 15) / 100) as u8);
+        ("compressing", p.or(Some(30)))
+    } else if lower.contains("receiving objects") {
+        let p = extract_pct(line).map(|v| 40 + ((u16::from(v) * 40) / 100) as u8);
+        ("receiving", p.or(Some(50)))
+    } else if lower.contains("resolving deltas") {
+        let p = extract_pct(line).map(|v| 80 + ((u16::from(v) * 15) / 100) as u8);
+        ("resolving", p.or(Some(85)))
+    } else if lower.contains("updating files") || lower.contains("checking out files") {
+        let p = extract_pct(line).map(|v| 95 + ((u16::from(v) * 4) / 100) as u8);
+        ("checkout", p.or(Some(96)))
+    } else {
+        return None;
+    };
+    Some(CloneProgress {
+        phase,
+        progress_pct: pct,
+        message: line.chars().take(240).collect(),
+    })
+}
+
+/// Credential-safe asynchronous `git clone --progress` into `dest` with live progress callbacks
+/// and cooperative cancellation. Never places tokens on argv or in `.git/config`, and scrubs
+/// tokens from every progress line and error message.
+pub async fn clone_repo_with_progress<F>(
+    clean_url: &str,
+    dest: &Path,
+    branch: Option<&str>,
+    depth: Option<u32>,
+    auth: Option<&CloneAuth>,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    mut on_progress: F,
+) -> std::result::Result<(), CloneError>
+where
+    F: FnMut(CloneProgress),
+{
+    use tokio::io::AsyncReadExt;
+
+    let valid_branch = match branch.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => Some(validate_clone_branch(b).map_err(|e| CloneError::Failed(e.to_string()))?),
+        None => None,
+    };
+    if *cancel_rx.borrow() {
+        return Err(CloneError::Cancelled);
+    }
+
+    let parent = dest
+        .parent()
+        .ok_or_else(|| CloneError::Failed("project dir has no parent".into()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| CloneError::Failed(format!("mkdir {}: {e}", parent.display())))?;
+    let tmp = parent.join(format!(
+        ".clone-{}",
+        dest.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("tmp")
+    ));
+    if tmp.exists() {
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    let askpass = if auth.is_some() {
+        Some(AskPassGuard::create().map_err(|e| CloneError::Failed(format!("{e:#}")))?)
+    } else {
+        None
+    };
+
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", "/tmp");
+    if let (Some(a), Some(guard)) = (auth, askpass.as_ref()) {
+        cmd.env("GIT_ASKPASS", &guard.path)
+            .env("PETARD_GIT_USER", &a.username)
+            .env("PETARD_GIT_PASS", &a.token);
+    }
+
+    let mut args: Vec<String> = vec!["clone".into(), "--progress".into()];
+    let eff_depth = depth.unwrap_or(1);
+    if eff_depth > 0 {
+        args.push("--depth".into());
+        args.push(eff_depth.to_string());
+        args.push("--single-branch".into());
+    }
+    if let Some(b) = valid_branch.as_deref() {
+        args.push("--branch".into());
+        args.push(b.to_string());
+    }
+    args.push("--".into());
+    args.push(clean_url.to_string());
+    args.push(
+        tmp.to_str()
+            .ok_or_else(|| CloneError::Failed("non-utf8 path".into()))?
+            .to_string(),
+    );
+    cmd.args(&args);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CloneError::Failed(format!("spawn git (is git installed in the image?): {e}")))?;
+    let mut stderr = child.stderr.take();
+    let secret = auth.map(|a| a.token.as_str());
+    let deadline = tokio::time::Instant::now() + CLONE_TIMEOUT;
+
+    let mut pending = Vec::<u8>::new();
+    let mut stderr_tail = Vec::<String>::new();
+    let mut chunk = [0u8; 4096];
+    let mut cancelled = false;
+    let mut timed_out = false;
+
+    loop {
+        if *cancel_rx.borrow() {
+            cancelled = true;
+            break;
+        }
+        let Some(ref mut err_pipe) = stderr else {
+            break;
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                timed_out = true;
+                break;
+            }
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && *cancel_rx.borrow() {
+                    cancelled = true;
+                    break;
+                }
+            }
+            read_res = err_pipe.read(&mut chunk) => {
+                match read_res {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        pending.extend_from_slice(&chunk[..n]);
+                        while let Some(pos) = pending.iter().position(|&b| b == b'\r' || b == b'\n') {
+                            let raw_line = String::from_utf8_lossy(&pending[..pos]).into_owned();
+                            pending.drain(..=pos);
+                            let scrubbed = strip_secret(&raw_line, secret);
+                            let trimmed = scrubbed.trim();
+                            if !trimmed.is_empty() {
+                                if stderr_tail.len() >= 16 {
+                                    stderr_tail.remove(0);
+                                }
+                                stderr_tail.push(trimmed.to_string());
+                                if let Some(p) = parse_git_progress_line(trimmed) {
+                                    on_progress(p);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    if !pending.is_empty() && !cancelled && !timed_out {
+        let raw_line = String::from_utf8_lossy(&pending).into_owned();
+        let scrubbed = strip_secret(&raw_line, secret);
+        let trimmed = scrubbed.trim();
+        if !trimmed.is_empty() {
+            if stderr_tail.len() >= 16 {
+                stderr_tail.remove(0);
+            }
+            stderr_tail.push(trimmed.to_string());
+            if let Some(p) = parse_git_progress_line(trimmed) {
+                on_progress(p);
+            }
+        }
+    }
+
+    if cancelled {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        drop(askpass);
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(dest);
+        return Err(CloneError::Cancelled);
+    }
+
+    if timed_out {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        drop(askpass);
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(dest);
+        return Err(CloneError::Failed(format!(
+            "git clone timed out after {}s",
+            CLONE_TIMEOUT.as_secs()
+        )));
+    }
+
+    let status = tokio::select! {
+        _ = tokio::time::sleep_until(deadline) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(askpass);
+            let _ = fs::remove_dir_all(&tmp);
+            let _ = fs::remove_dir_all(dest);
+            return Err(CloneError::Failed(format!(
+                "git clone timed out after {}s",
+                CLONE_TIMEOUT.as_secs()
+            )));
+        }
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                drop(askpass);
+                let _ = fs::remove_dir_all(&tmp);
+                let _ = fs::remove_dir_all(dest);
+                return Err(CloneError::Cancelled);
+            }
+            child
+                .wait()
+                .await
+                .map_err(|e| CloneError::Failed(format!("wait git: {e}")))?
+        }
+        res = child.wait() => {
+            res.map_err(|e| CloneError::Failed(format!("wait git: {e}")))?
+        }
+    };
+    drop(askpass);
+
+    if *cancel_rx.borrow() {
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(dest);
+        return Err(CloneError::Cancelled);
+    }
+
+    if !status.success() {
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(dest);
+        let joined = strip_secret(&stderr_tail.join(" | "), secret);
+        return Err(CloneError::Failed(format!(
+            "git clone failed ({status}): {}",
+            if joined.is_empty() {
+                "no stderr (private repos require ephemeral auth credentials)"
+            } else {
+                &joined
+            }
+        )));
+    }
+
+    if dest.exists() {
+        let _ = fs::remove_dir_all(dest);
+    }
+    fs::rename(&tmp, dest)
+        .map_err(|e| CloneError::Failed(format!("move clone into {}: {e}", dest.display())))?;
+    Ok(())
+}
+
 /// Credential-safe asynchronous `git clone` into `dest`.
 /// Never places tokens on argv or in `.git/config`, and scrubs tokens from stderr.
 pub async fn clone_repo(
@@ -626,90 +957,10 @@ pub async fn clone_repo(
     depth: Option<u32>,
     auth: Option<&CloneAuth>,
 ) -> Result<()> {
-    if let Some(b) = branch {
-        let b = b.trim();
-        if b.starts_with('-') || b.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            bail!("invalid branch name");
-        }
-    }
-    prepare_project_dir(dest)?;
-    let parent = dest
-        .parent()
-        .ok_or_else(|| anyhow!("project dir has no parent"))?;
-    let tmp = parent.join(format!(
-        ".clone-{}",
-        dest.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("tmp")
-    ));
-    if tmp.exists() {
-        fs::remove_dir_all(&tmp).ok();
-    }
-
-    let askpass = if auth.is_some() {
-        Some(AskPassGuard::create()?)
-    } else {
-        None
-    };
-
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("HOME", "/tmp");
-    if let (Some(a), Some(guard)) = (auth, askpass.as_ref()) {
-        cmd.env("GIT_ASKPASS", &guard.path)
-            .env("PETARD_GIT_USER", &a.username)
-            .env("PETARD_GIT_PASS", &a.token);
-    }
-
-    let mut args: Vec<String> = vec!["clone".into()];
-    let eff_depth = depth.unwrap_or(1);
-    if eff_depth > 0 {
-        args.push("--depth".into());
-        args.push(eff_depth.to_string());
-        args.push("--single-branch".into());
-    }
-    if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--branch".into());
-        args.push(b.to_string());
-    }
-    args.push("--".into());
-    args.push(clean_url.to_string());
-    args.push(
-        tmp.to_str()
-            .ok_or_else(|| anyhow!("non-utf8 path"))?
-            .to_string(),
-    );
-    cmd.args(&args);
-
-    let output = tokio::time::timeout(CLONE_TIMEOUT, cmd.output())
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    clone_repo_with_progress(clean_url, dest, branch, depth, auth, rx, |_| {})
         .await
-        .map_err(|_| {
-            let _ = fs::remove_dir_all(&tmp);
-            anyhow!("git clone timed out after {}s", CLONE_TIMEOUT.as_secs())
-        })?
-        .context("spawn git (is git installed in the image?)")?;
-    drop(askpass);
-
-    if !output.status.success() {
-        let _ = fs::remove_dir_all(&tmp);
-        let raw_stderr = String::from_utf8_lossy(&output.stderr);
-        let scrubbed = strip_secret(raw_stderr.trim(), auth.map(|a| a.token.as_str()));
-        bail!(
-            "git clone failed ({}): {}",
-            output.status,
-            if scrubbed.is_empty() {
-                "no stderr (private repos require ephemeral auth credentials)"
-            } else {
-                &scrubbed
-            }
-        );
-    }
-    if dest.exists() {
-        fs::remove_dir_all(dest).ok();
-    }
-    fs::rename(&tmp, dest).with_context(|| format!("move clone into {}", dest.display()))?;
-    Ok(())
+        .map_err(|e| anyhow!("{e}"))
 }
 
 pub fn count_entries(dir: &Path) -> usize {
@@ -971,6 +1222,138 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err2, ZipError::TooLarge(_)), "got {err2:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_clone_branch_rejects_flag_injection_and_bad_refs() {
+        for ok in ["main", "feat/b4-async", "release/v1.2.3", "hotfix_9"] {
+            assert_eq!(validate_clone_branch(ok).unwrap(), ok);
+        }
+        for bad in [
+            "",
+            "   ",
+            "-b",
+            "--upload-pack=evil",
+            "main --depth=1",
+            "a..b",
+            "main@{0}",
+            "a\\b",
+            "bad\nbranch",
+        ] {
+            assert!(
+                validate_clone_branch(bad).is_err(),
+                "must reject branch {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_git_progress_line_parses_phases_and_percentages() {
+        let p0 = parse_git_progress_line("Cloning into '/workspace/projects/p1'...").unwrap();
+        assert_eq!((p0.phase, p0.progress_pct), ("starting", Some(5)));
+        let p1 = parse_git_progress_line("remote: Counting objects:  50% (5/10)").unwrap();
+        assert_eq!((p1.phase, p1.progress_pct), ("counting", Some(20)));
+        let p2 = parse_git_progress_line("Receiving objects:  50% (10/20), 1.2 MiB").unwrap();
+        assert_eq!((p2.phase, p2.progress_pct), ("receiving", Some(60)));
+        let p3 = parse_git_progress_line("Resolving deltas: 100% (4/4), done.").unwrap();
+        assert_eq!((p3.phase, p3.progress_pct), ("resolving", Some(95)));
+        let p4 = parse_git_progress_line("Updating files:  50% (5/10)").unwrap();
+        assert_eq!((p4.phase, p4.progress_pct), ("checkout", Some(97)));
+        assert!(parse_git_progress_line("fatal: repository not found").is_none());
+    }
+
+    #[tokio::test]
+    async fn clone_repo_with_progress_streams_and_honors_cancel_and_scrubbing() {
+        let root = scratch_dir("clone-prog");
+        let src_repo = root.join("origin-repo");
+        fs::create_dir_all(&src_repo).unwrap();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&src_repo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !git_ok {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        fs::write(src_repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        for args in [
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            let st = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&src_repo)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        }
+
+        // 1. Successful clone with progress callback.
+        let dest = root.join("projects").join("p-ok");
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let mut seen = Vec::new();
+        clone_repo_with_progress(
+            src_repo.to_str().unwrap(),
+            &dest,
+            Some("main"),
+            Some(1),
+            None,
+            rx,
+            |p| seen.push(p),
+        )
+        .await
+        .unwrap();
+        assert!(dest.join("Cargo.toml").is_file());
+        assert!(
+            !seen.is_empty(),
+            "expected at least one git progress update"
+        );
+
+        // 2. Cancelled clone returns Cancelled and leaves no partial dir.
+        let dest_cancel = root.join("projects").join("p-cancel");
+        let (tx_c, rx_c) = tokio::sync::watch::channel(true);
+        let _ = tx_c;
+        let err = clone_repo_with_progress(
+            src_repo.to_str().unwrap(),
+            &dest_cancel,
+            Some("main"),
+            Some(1),
+            None,
+            rx_c,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CloneError::Cancelled), "got {err:?}");
+        assert!(!dest_cancel.exists());
+
+        // 3. Failed clone scrubs auth token from error text.
+        let dest_fail = root.join("projects").join("p-fail");
+        let (_tx_f, rx_f) = tokio::sync::watch::channel(false);
+        let auth = CloneAuth {
+            username: "alice".into(),
+            token: "ghp_SuperSecretCloneToken99".into(),
+        };
+        let err_f = clone_repo_with_progress(
+            "file:///nonexistent-ghp_SuperSecretCloneToken99-repo",
+            &dest_fail,
+            Some("main"),
+            Some(1),
+            Some(&auth),
+            rx_f,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        let msg = err_f.to_string();
+        assert!(!msg.contains("ghp_SuperSecretCloneToken99"), "{msg}");
+        assert!(!dest_fail.exists());
 
         let _ = fs::remove_dir_all(&root);
     }
