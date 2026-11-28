@@ -1,18 +1,62 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! I2 / B1: mount upload zips and credential-safe HTTPS git clones into the sandbox workspace.
+//! I2 / B1 / B2: mount mapped local folders, upload zips, and credential-safe HTTPS git clones
+//! into the sandbox workspace.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::fmt;
 use std::fs;
+use std::io::{self, Read};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const CLONE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum compressed HTTP body size for `POST /project/upload` (64 MiB).
+pub const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of entries allowed inside an uploaded zip archive.
+pub const MAX_ZIP_ENTRIES: usize = 10_000;
+/// Maximum total uncompressed bytes extracted from a zip archive (256 MiB).
+pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum uncompressed bytes for a single file inside a zip archive (64 MiB).
+pub const MAX_ZIP_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ZipLimits {
+    pub max_entries: usize,
+    pub max_uncompressed_bytes: u64,
+    pub max_file_bytes: u64,
+}
+
+impl Default for ZipLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: MAX_ZIP_ENTRIES,
+            max_uncompressed_bytes: MAX_ZIP_UNCOMPRESSED_BYTES,
+            max_file_bytes: MAX_ZIP_FILE_BYTES,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ZipError {
+    TooLarge(String),
+    UnsafePath(String),
+    Invalid(String),
+}
+
+impl fmt::Display for ZipError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge(m) | Self::UnsafePath(m) | Self::Invalid(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for ZipError {}
 
 /// Ephemeral clone credentials. Never serialized and never printed in `Debug`.
 #[derive(Clone)]
@@ -112,14 +156,74 @@ fn safe_rel(path: &str) -> Result<PathBuf> {
 
 pub fn resolve_zip_path(workspace: &Path, source: &str) -> Result<PathBuf> {
     let rel = safe_rel(source)?;
-    let full = workspace.join(&rel);
-    if !full.starts_with(workspace) {
-        bail!("source escapes workspace");
-    }
+    let ws_canon = fs::canonicalize(workspace)
+        .with_context(|| format!("workspace not accessible: {}", workspace.display()))?;
+    let full = ws_canon.join(&rel);
     if !full.is_file() {
         bail!("zip not found at {}", rel.display());
     }
-    Ok(full)
+    let canon = fs::canonicalize(&full)
+        .with_context(|| format!("resolve zip {}", rel.display()))?;
+    if !canon.starts_with(&ws_canon) {
+        bail!("source escapes workspace");
+    }
+    Ok(canon)
+}
+
+/// Resolves a mapped local project directory inside the canonicalized workspace mount.
+///
+/// Accepts either a workspace-relative path (e.g. `my-repo`) or an absolute path inside the
+/// mounted workspace (e.g. `/workspace/my-repo`). Rejects traversal (`..`), NUL bytes, symlinks
+/// escaping the workspace, non-directories, and reserved workspace root/metadata paths.
+pub fn resolve_local_dir(workspace: &Path, source: &str) -> Result<PathBuf> {
+    let raw = source.trim();
+    if raw.is_empty() {
+        bail!("local source path must not be empty");
+    }
+    if raw.contains('\0') {
+        bail!("local source path contains invalid NUL byte");
+    }
+    let p = Path::new(raw);
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                bail!("local source path must not contain '..' traversal");
+            }
+            Component::Prefix(_) => {
+                bail!("local source path must not contain a drive prefix");
+            }
+            Component::Normal(_) | Component::CurDir | Component::RootDir => {}
+        }
+    }
+    let ws_canon = fs::canonicalize(workspace)
+        .with_context(|| format!("workspace root not accessible: {}", workspace.display()))?;
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        ws_canon.join(p)
+    };
+    if !candidate.exists() {
+        bail!("local directory not found inside workspace: {raw}");
+    }
+    let target_canon = fs::canonicalize(&candidate)
+        .with_context(|| format!("resolve local directory {raw}"))?;
+    if !target_canon.starts_with(&ws_canon) {
+        bail!("local path escapes allowed workspace mount");
+    }
+    if target_canon == ws_canon {
+        bail!("local path must point to a subdirectory inside workspace, not workspace root");
+    }
+    let reserved_meta = ws_canon.join(".petard");
+    if target_canon == reserved_meta || target_canon.starts_with(&reserved_meta) {
+        bail!("local path must not point inside reserved .petard metadata directory");
+    }
+    if target_canon == ws_canon.join("projects") {
+        bail!("local path must point to a specific project directory, not projects root");
+    }
+    if !target_canon.is_dir() {
+        bail!("local path is not a directory: {raw}");
+    }
+    Ok(target_canon)
 }
 
 fn is_forbidden_host(host: &str) -> bool {
@@ -284,26 +388,199 @@ pub fn prepare_project_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn extract_zip_file(zip_path: &Path, dest: &Path) -> Result<()> {
-    prepare_project_dir(dest)?;
-    let status = Command::new("unzip")
-        .args(["-q", "-o"])
-        .arg(zip_path)
-        .arg("-d")
-        .arg(dest)
-        .status()
-        .context("spawn unzip (is unzip installed in the image?)")?;
-    if !status.success() {
-        bail!("unzip failed with {status}");
+fn validate_zip_entry_path(raw_name: &str) -> std::result::Result<PathBuf, ZipError> {
+    if raw_name.is_empty() || raw_name.contains('\0') {
+        return Err(ZipError::UnsafePath(
+            "zip entry contains empty or NUL path".into(),
+        ));
     }
+    if raw_name.starts_with('/') || raw_name.starts_with('\\') {
+        return Err(ZipError::UnsafePath(format!(
+            "zip entry uses absolute path: {raw_name}"
+        )));
+    }
+    // Reject Windows drive letters like C:\foo even on Linux hosts.
+    let bytes = raw_name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(ZipError::UnsafePath(format!(
+            "zip entry uses drive prefix: {raw_name}"
+        )));
+    }
+    let normalized = raw_name.replace('\\', "/");
+    let mut clean = PathBuf::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err(ZipError::UnsafePath(format!(
+                "zip-slip traversal rejected: {raw_name}"
+            )));
+        }
+        clean.push(part);
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(ZipError::UnsafePath(format!(
+            "zip entry resolves to empty path: {raw_name}"
+        )));
+    }
+    Ok(clean)
+}
+
+/// Safely extracts a zip archive into `dest` with zip-slip, symlink, entry-count, and
+/// streaming uncompressed size (zip-bomb) guards. Returns the count of extracted files.
+pub fn extract_zip_file_with_limits(
+    zip_path: &Path,
+    dest: &Path,
+    limits: ZipLimits,
+) -> std::result::Result<usize, ZipError> {
+    prepare_project_dir(dest).map_err(|e| ZipError::Invalid(format!("{e:#}")))?;
+    let res = extract_zip_inner(zip_path, dest, limits);
+    if res.is_err() {
+        let _ = fs::remove_dir_all(dest);
+    }
+    res
+}
+
+fn extract_zip_inner(
+    zip_path: &Path,
+    dest: &Path,
+    limits: ZipLimits,
+) -> std::result::Result<usize, ZipError> {
+    let file = fs::File::open(zip_path)
+        .map_err(|e| ZipError::Invalid(format!("open zip {}: {e}", zip_path.display())))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| ZipError::Invalid(format!("invalid zip archive: {e}")))?;
+
+    if archive.len() > limits.max_entries {
+        return Err(ZipError::TooLarge(format!(
+            "zip archive exceeds maximum entry limit ({} > {})",
+            archive.len(),
+            limits.max_entries
+        )));
+    }
+
+    let dest_canon = fs::canonicalize(dest)
+        .map_err(|e| ZipError::Invalid(format!("canonicalize {}: {e}", dest.display())))?;
+    let mut total_uncompressed: u64 = 0;
+    let mut file_count: usize = 0;
+    let mut buf = [0u8; 32 * 1024];
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| ZipError::Invalid(format!("read zip entry #{i}: {e}")))?;
+        let raw_name = entry.name().to_string();
+
+        // Reject symbolic links (both zip crate's is_symlink and POSIX S_IFLNK = 0o120000).
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .map(|m| (m & 0o170000) == 0o120000)
+                .unwrap_or(false)
+        {
+            return Err(ZipError::UnsafePath(format!(
+                "symlinks are not allowed in zip archive: {raw_name}"
+            )));
+        }
+
+        // Validate both our explicit path check and zip crate's enclosed_name().
+        let rel = validate_zip_entry_path(&raw_name)?;
+        if entry.enclosed_name().is_none() {
+            return Err(ZipError::UnsafePath(format!(
+                "zip-slip path rejected: {raw_name}"
+            )));
+        }
+
+        let out_path = dest_canon.join(&rel);
+        if entry.is_dir() || raw_name.ends_with('/') {
+            fs::create_dir_all(&out_path)
+                .map_err(|e| ZipError::Invalid(format!("mkdir {}: {e}", rel.display())))?;
+            let dir_canon = fs::canonicalize(&out_path)
+                .map_err(|e| ZipError::Invalid(format!("verify dir {}: {e}", rel.display())))?;
+            if !dir_canon.starts_with(&dest_canon) {
+                return Err(ZipError::UnsafePath(format!(
+                    "extracted directory escapes project root: {raw_name}"
+                )));
+            }
+            continue;
+        }
+
+        let declared_size = entry.size();
+        if declared_size > limits.max_file_bytes {
+            return Err(ZipError::TooLarge(format!(
+                "zip entry {raw_name} exceeds max file size ({declared_size} > {} bytes)",
+                limits.max_file_bytes
+            )));
+        }
+        if total_uncompressed.saturating_add(declared_size) > limits.max_uncompressed_bytes {
+            return Err(ZipError::TooLarge(format!(
+                "zip archive exceeds max uncompressed size ({} bytes)",
+                limits.max_uncompressed_bytes
+            )));
+        }
+
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| ZipError::Invalid(format!("mkdir parent for {}: {e}", rel.display())))?;
+            let parent_canon = fs::canonicalize(parent).map_err(|e| {
+                ZipError::Invalid(format!("verify parent for {}: {e}", rel.display()))
+            })?;
+            if !parent_canon.starts_with(&dest_canon) {
+                return Err(ZipError::UnsafePath(format!(
+                    "extracted file parent escapes project root: {raw_name}"
+                )));
+            }
+        }
+
+        let mut out_file = fs::File::create(&out_path)
+            .map_err(|e| ZipError::Invalid(format!("create {}: {e}", rel.display())))?;
+        let mut written_file: u64 = 0;
+        loop {
+            let n = entry
+                .read(&mut buf)
+                .map_err(|e| ZipError::Invalid(format!("decompress {raw_name}: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            written_file = written_file.saturating_add(n as u64);
+            total_uncompressed = total_uncompressed.saturating_add(n as u64);
+            if written_file > limits.max_file_bytes {
+                return Err(ZipError::TooLarge(format!(
+                    "zip entry {raw_name} exceeded max uncompressed file size ({} bytes)",
+                    limits.max_file_bytes
+                )));
+            }
+            if total_uncompressed > limits.max_uncompressed_bytes {
+                return Err(ZipError::TooLarge(format!(
+                    "zip archive exceeded max total uncompressed size ({} bytes)",
+                    limits.max_uncompressed_bytes
+                )));
+            }
+            io::Write::write_all(&mut out_file, &buf[..n])
+                .map_err(|e| ZipError::Invalid(format!("write {}: {e}", rel.display())))?;
+        }
+        file_count += 1;
+    }
+
+    Ok(file_count)
+}
+
+pub fn extract_zip_file_safe(zip_path: &Path, dest: &Path) -> std::result::Result<usize, ZipError> {
+    extract_zip_file_with_limits(zip_path, dest, ZipLimits::default())
+}
+
+pub fn extract_zip_file(zip_path: &Path, dest: &Path) -> Result<()> {
+    extract_zip_file_safe(zip_path, dest).map_err(|e| anyhow!("{e}"))?;
     Ok(())
 }
 
 pub fn extract_zip_bytes(bytes: &[u8], dest: &Path, workspace: &Path) -> Result<()> {
-    prepare_project_dir(dest)?;
+    static SEQ: AtomicU64 = AtomicU64::new(1);
     let tmp_dir = workspace.join(".petard").join("tmp");
     fs::create_dir_all(&tmp_dir)?;
-    let zip_path = tmp_dir.join("upload.zip");
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let zip_path = tmp_dir.join(format!("upload-{}-{n}.zip", std::process::id()));
     fs::write(&zip_path, bytes).context("write temp zip")?;
     let result = extract_zip_file(&zip_path, dest);
     let _ = fs::remove_file(&zip_path);
@@ -510,5 +787,191 @@ mod tests {
             g.path.clone()
         };
         assert!(!path.exists(), "AskPassGuard must unlink script on drop");
+    }
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(1);
+        let d = std::env::temp_dir().join(format!(
+            "petard-mount-{label}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn build_zip(entries: &[(&str, &[u8], Option<u32>)]) -> Vec<u8> {
+        use std::io::Write;
+        let cursor = io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        for (name, data, mode) in entries {
+            let mut opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            if let Some(m) = mode {
+                opts = opts.unix_permissions(*m);
+            }
+            writer.start_file(*name, opts).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn resolve_local_dir_allows_mapped_subdirs_and_blocks_escapes() {
+        let root = scratch_dir("local");
+        let ws = root.join("workspace");
+        let repo = ws.join("repos").join("demo");
+        let outside = root.join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(ws.join(".petard")).unwrap();
+        fs::create_dir_all(ws.join("projects")).unwrap();
+        fs::write(ws.join("file.txt"), "hello").unwrap();
+
+        let expected = fs::canonicalize(&repo).unwrap();
+        assert_eq!(resolve_local_dir(&ws, "repos/demo").unwrap(), expected);
+        assert_eq!(resolve_local_dir(&ws, "./repos/demo").unwrap(), expected);
+        assert_eq!(
+            resolve_local_dir(&ws, expected.to_str().unwrap()).unwrap(),
+            expected
+        );
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../outside",
+            "repos/../../outside",
+            ".petard",
+            "projects",
+            "file.txt",
+            "does-not-exist",
+            outside.to_str().unwrap(),
+        ] {
+            assert!(
+                resolve_local_dir(&ws, bad).is_err(),
+                "must reject local path {bad:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let escape_link = ws.join("escape-link");
+            std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+            assert!(
+                resolve_local_dir(&ws, "escape-link").is_err(),
+                "must reject symlink escaping workspace"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_zip_safe_extracts_valid_archive() {
+        let root = scratch_dir("zip-ok");
+        let zip_path = root.join("ok.zip");
+        let dest = root.join("dest");
+        let bytes = build_zip(&[
+            ("Cargo.toml", b"[package]\nname = \"demo\"\n", None),
+            ("src/lib.rs", b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n", None),
+        ]);
+        fs::write(&zip_path, bytes).unwrap();
+        let n = extract_zip_file_safe(&zip_path, &dest).unwrap();
+        assert_eq!(n, 2);
+        assert!(dest.join("Cargo.toml").is_file());
+        assert!(dest.join("src/lib.rs").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_zip_safe_rejects_zip_slip_absolute_and_symlinks() {
+        let root = scratch_dir("zip-slip");
+        for (label, entries) in [
+            ("parent", vec![("../evil.txt", b"boom".as_slice(), None)]),
+            ("nested-parent", vec![("a/../../evil.txt", b"boom".as_slice(), None)]),
+            ("abs", vec![("/etc/evil.txt", b"boom".as_slice(), None)]),
+            ("drive", vec![("C:\\evil.txt", b"boom".as_slice(), None)]),
+        ] {
+            let zip_path = root.join(format!("{label}.zip"));
+            let dest = root.join(format!("dest-{label}"));
+            fs::write(&zip_path, build_zip(&entries)).unwrap();
+            let err = extract_zip_file_safe(&zip_path, &dest).unwrap_err();
+            assert!(
+                matches!(err, ZipError::UnsafePath(_)),
+                "expected UnsafePath for {label}, got {err:?}"
+            );
+            assert!(!dest.exists(), "failed extraction must clean up dest for {label}");
+        }
+
+        // Genuine zip symlink entry must also be rejected as UnsafePath.
+        let sym_zip = root.join("symlink.zip");
+        let sym_dest = root.join("dest-symlink");
+        {
+            let cursor = io::Cursor::new(Vec::new());
+            let mut writer = zip::ZipWriter::new(cursor);
+            writer
+                .add_symlink(
+                    "link.txt",
+                    "/etc/passwd",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            let bytes = writer.finish().unwrap().into_inner();
+            fs::write(&sym_zip, bytes).unwrap();
+        }
+        let err = extract_zip_file_safe(&sym_zip, &sym_dest).unwrap_err();
+        assert!(
+            matches!(err, ZipError::UnsafePath(_)),
+            "expected UnsafePath for symlink, got {err:?}"
+        );
+        assert!(!sym_dest.exists(), "failed symlink extraction must clean up dest");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_zip_safe_enforces_uncompressed_size_and_entry_limits() {
+        let root = scratch_dir("zip-limits");
+
+        // Uncompressed bomb (highly compressible zeros).
+        let big = vec![0u8; 64 * 1024];
+        let bomb_zip = root.join("bomb.zip");
+        fs::write(&bomb_zip, build_zip(&[("zeros.bin", &big, None)])).unwrap();
+        let err = extract_zip_file_with_limits(
+            &bomb_zip,
+            &root.join("dest-bomb"),
+            ZipLimits {
+                max_entries: 100,
+                max_uncompressed_bytes: 8 * 1024,
+                max_file_bytes: 8 * 1024,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ZipError::TooLarge(_)), "got {err:?}");
+
+        // Entry count limit.
+        let many_zip = root.join("many.zip");
+        fs::write(
+            &many_zip,
+            build_zip(&[
+                ("a.txt", b"1", None),
+                ("b.txt", b"2", None),
+                ("c.txt", b"3", None),
+            ]),
+        )
+        .unwrap();
+        let err2 = extract_zip_file_with_limits(
+            &many_zip,
+            &root.join("dest-many"),
+            ZipLimits {
+                max_entries: 2,
+                max_uncompressed_bytes: 1024 * 1024,
+                max_file_bytes: 1024 * 1024,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err2, ZipError::TooLarge(_)), "got {err2:?}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

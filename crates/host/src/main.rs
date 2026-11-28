@@ -893,18 +893,17 @@ async fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !matches!(kind.as_str(), "chat" | "upload" | "clone" | "github") {
-        return Err(anyhow!("kind must be chat, upload, clone, or github"));
+    if !matches!(kind.as_str(), "chat" | "local" | "upload" | "clone" | "github") {
+        return Err(anyhow!(
+            "kind must be chat, local, upload, clone, or github"
+        ));
     }
-    let name = body
+    let explicit_name = body
         .get("name")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("sandbox")
-        .chars()
-        .take(64)
-        .collect::<String>();
+        .map(|s| s.chars().take(64).collect::<String>());
     let raw_source = body
         .get("source")
         .and_then(|v| v.as_str())
@@ -928,6 +927,11 @@ async fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
         .map(|d| d.min(1000) as u32);
     let explicit_auth = parse_ephemeral_auth(body);
 
+    if kind == "local" && raw_source.is_none() {
+        return Err(anyhow!(
+            "local requires source (directory path inside workspace)"
+        ));
+    }
     if kind == "upload" && raw_source.is_none() && zip_b64.is_none() {
         return Err(anyhow!(
             "upload requires source (workspace-relative zip path) or zip_base64"
@@ -936,11 +940,17 @@ async fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
     if matches!(kind.as_str(), "clone" | "github") && raw_source.is_none() {
         return Err(anyhow!("{kind} requires source (https://... repository URL)"));
     }
+    let default_toolchain = if matches!(kind.as_str(), "local" | "upload") {
+        "auto"
+    } else {
+        "none"
+    };
     let toolchain_raw = body
         .get("toolchain")
         .and_then(|v| v.as_str())
-        .unwrap_or("none")
-        .trim();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_toolchain);
     let auto_toolchain = toolchain_raw.eq_ignore_ascii_case("auto");
     let mut toolchain = if auto_toolchain {
         "none".to_string()
@@ -950,83 +960,130 @@ async fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
             .to_string()
     };
 
-    let id = project_store::generate_project_id(&name);
-    let dest = mount::project_dir(workspace, &id);
+    let mut name = explicit_name.clone().unwrap_or_else(|| "sandbox".into());
     let now = project_store::now_ms();
 
-    let (mount_status, mount_note, workspace_path, source_display) = match kind.as_str() {
-        "chat" => {
-            mount::prepare_project_dir(&dest)?;
-            (
-                "ready".to_string(),
-                "Agent chat session; empty project dir under /workspace/projects.".to_string(),
-                dest.display().to_string(),
-                None,
-            )
-        }
-        "upload" => match mount_upload(workspace, &dest, raw_source.as_deref(), zip_b64) {
-            Ok(note) => (
-                "ready".to_string(),
-                note,
-                dest.display().to_string(),
-                raw_source.clone(),
-            ),
-            Err(e) => {
-                let _ = std::fs::create_dir_all(&dest);
+    let (id, project_root, mount_status, mount_note, workspace_path, source_display) =
+        match kind.as_str() {
+            "local" => {
+                let local_dir =
+                    mount::resolve_local_dir(workspace, raw_source.as_deref().unwrap_or(""))?;
+                if explicit_name.is_none() {
+                    if let Some(base) = local_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        name = base.chars().take(64).collect();
+                    }
+                }
+                let id = project_store::generate_project_id(&name);
+                let ws_canon = std::fs::canonicalize(workspace)
+                    .unwrap_or_else(|_| workspace.to_path_buf());
+                let rel_display = local_dir
+                    .strip_prefix(&ws_canon)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| local_dir.display().to_string());
+                let n = mount::count_entries(&local_dir);
                 (
-                    "failed".to_string(),
-                    format!("Upload mount failed: {e:#}"),
-                    dest.display().to_string(),
-                    raw_source.clone(),
+                    id,
+                    local_dir.clone(),
+                    "ready".to_string(),
+                    format!("Mapped local directory {rel_display} ({n} files) in place."),
+                    local_dir.display().to_string(),
+                    Some(rel_display),
                 )
             }
-        },
-        "clone" | "github" => {
-            let parsed = if kind == "github" {
-                mount::validate_github_url(raw_source.as_deref().unwrap_or(""))?
-            } else {
-                mount::validate_clone_url(raw_source.as_deref().unwrap_or(""))?
-            };
-            let effective_auth = explicit_auth.or(parsed.inline_auth);
-            let clean_url = parsed.clean_url;
-            match mount::clone_repo(
-                &clean_url,
-                &dest,
-                branch.as_deref(),
-                depth,
-                effective_auth.as_ref(),
-            )
-            .await
-            {
-                Ok(()) => {
-                    let n = mount::count_entries(&dest);
-                    (
+            "chat" => {
+                let id = project_store::generate_project_id(&name);
+                let dest = mount::project_dir(workspace, &id);
+                mount::prepare_project_dir(&dest)?;
+                (
+                    id,
+                    dest.clone(),
+                    "ready".to_string(),
+                    "Agent chat session; empty project dir under /workspace/projects.".to_string(),
+                    dest.display().to_string(),
+                    None,
+                )
+            }
+            "upload" => {
+                let id = project_store::generate_project_id(&name);
+                let dest = mount::project_dir(workspace, &id);
+                match mount_upload(workspace, &dest, raw_source.as_deref(), zip_b64) {
+                    Ok(note) => (
+                        id,
+                        dest.clone(),
                         "ready".to_string(),
-                        format!("Cloned {clean_url} ({n} files)."),
+                        note,
                         dest.display().to_string(),
-                        Some(clean_url),
-                    )
-                }
-                Err(e) => {
-                    let _ = std::fs::create_dir_all(&dest);
-                    let scrubbed = mount::strip_secret(
-                        &format!("{e:#}"),
-                        effective_auth.as_ref().map(|a| a.token.as_str()),
-                    );
-                    (
-                        "failed".to_string(),
-                        format!("Clone failed: {scrubbed}"),
-                        dest.display().to_string(),
-                        Some(clean_url),
-                    )
+                        raw_source.clone(),
+                    ),
+                    Err(e) => {
+                        let _ = std::fs::create_dir_all(&dest);
+                        (
+                            id,
+                            dest.clone(),
+                            "failed".to_string(),
+                            format!("Upload mount failed: {e:#}"),
+                            dest.display().to_string(),
+                            raw_source.clone(),
+                        )
+                    }
                 }
             }
-        }
-        _ => unreachable!(),
-    };
+            "clone" | "github" => {
+                let parsed = if kind == "github" {
+                    mount::validate_github_url(raw_source.as_deref().unwrap_or(""))?
+                } else {
+                    mount::validate_clone_url(raw_source.as_deref().unwrap_or(""))?
+                };
+                let effective_auth = explicit_auth.or(parsed.inline_auth);
+                let clean_url = parsed.clean_url;
+                let id = project_store::generate_project_id(&name);
+                let dest = mount::project_dir(workspace, &id);
+                match mount::clone_repo(
+                    &clean_url,
+                    &dest,
+                    branch.as_deref(),
+                    depth,
+                    effective_auth.as_ref(),
+                )
+                .await
+                {
+                    Ok(()) => {
+                        let n = mount::count_entries(&dest);
+                        (
+                            id,
+                            dest.clone(),
+                            "ready".to_string(),
+                            format!("Cloned {clean_url} ({n} files)."),
+                            dest.display().to_string(),
+                            Some(clean_url),
+                        )
+                    }
+                    Err(e) => {
+                        let _ = std::fs::create_dir_all(&dest);
+                        let scrubbed = mount::strip_secret(
+                            &format!("{e:#}"),
+                            effective_auth.as_ref().map(|a| a.token.as_str()),
+                        );
+                        (
+                            id,
+                            dest.clone(),
+                            "failed".to_string(),
+                            format!("Clone failed: {scrubbed}"),
+                            dest.display().to_string(),
+                            Some(clean_url),
+                        )
+                    }
+                }
+            }
+            _ => unreachable!(),
+        };
 
-    if auto_toolchain && dest.is_dir() {
-        toolchain = project_store::detect_toolchain(&dest).to_string();
+    if auto_toolchain && project_root.is_dir() {
+        toolchain = project_store::detect_toolchain(&project_root).to_string();
     }
 
     let project = Project {
@@ -1043,8 +1100,8 @@ async fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
         last_opened_at_ms: now,
     };
     let meta = project.to_meta(None);
-    if dest.is_dir() {
-        project_store::save_project_meta(&dest, &meta)?;
+    if project_root.is_dir() {
+        project_store::save_project_meta(&project_root, &meta)?;
     }
     let _ = project_store::sync_registry(workspace, Some(&meta), None);
     Ok(project)
@@ -1904,34 +1961,106 @@ fn urlencoding_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-async fn read_http_message(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(8192);
-    let mut tmp = [0u8; 8192];
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads HTTP request headers up to `\r\n\r\n`, returning `(head_bytes, body_prefix)`.
+/// Returns `Ok(None)` if the peer closed before sending any bytes.
+async fn read_http_head(stream: &mut TcpStream) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
     loop {
+        if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = buf[..sep + 4].to_vec();
+            let prefix = buf[sep + 4..].to_vec();
+            return Ok(Some((head, prefix)));
+        }
+        if buf.len() > MAX_HTTP_HEADER_BYTES {
+            anyhow::bail!("HTTP header too large");
+        }
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            break;
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some((buf, Vec::new())));
         }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > max {
-            anyhow::bail!("HTTP request too large");
-        }
-        if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let header = std::str::from_utf8(&buf[..sep]).unwrap_or("");
-            let mut content_len = 0usize;
-            for line in header.lines().skip(1) {
-                let lower = line.to_ascii_lowercase();
-                if let Some(v) = lower.strip_prefix("content-length:") {
-                    content_len = v.trim().parse().unwrap_or(0);
-                }
-            }
-            if buf.len() >= sep + 4 + content_len {
-                buf.truncate(sep + 4 + content_len);
-                return Ok(buf);
-            }
-        }
     }
-    Ok(buf)
+}
+
+async fn read_http_body_bounded(
+    stream: &mut TcpStream,
+    prefix: Vec<u8>,
+    content_len: usize,
+    max: usize,
+) -> std::result::Result<Vec<u8>, (u16, Value)> {
+    if content_len > max {
+        return Err((
+            413,
+            json!({
+                "ok": false,
+                "error": "payload_too_large",
+                "max_bytes": max,
+            }),
+        ));
+    }
+    if content_len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut body = prefix;
+    if body.len() >= content_len {
+        body.truncate(content_len);
+        return Ok(body);
+    }
+    let mut tmp = [0u8; 8192];
+    while body.len() < content_len {
+        let want = (content_len - body.len()).min(tmp.len());
+        let n = match stream.read(&mut tmp[..want]).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                return Err((
+                    400,
+                    json!({ "ok": false, "error": "read_failed", "detail": e.to_string() }),
+                ));
+            }
+        };
+        body.extend_from_slice(&tmp[..n]);
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+async fn read_http_message(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>> {
+    let Some((head, prefix)) = read_http_head(stream).await? else {
+        return Ok(Vec::new());
+    };
+    let headers = parse_http_headers(&head);
+    let content_len = headers
+        .get("content-length")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if head.len().saturating_add(content_len) > max {
+        anyhow::bail!("HTTP request too large");
+    }
+    let body = read_http_body_bounded(stream, prefix, content_len, max)
+        .await
+        .map_err(|(_, v)| anyhow!("{v}"))?;
+    let mut raw = Vec::with_capacity(head.len() + body.len());
+    raw.extend_from_slice(&head);
+    raw.extend_from_slice(&body);
+    Ok(raw)
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2028,6 +2157,71 @@ async fn handle_projects_list(state: &Arc<Mutex<HostState>>) -> (u16, Value) {
     )
 }
 
+async fn activate_created_project(state: &Arc<Mutex<HostState>>, project: Project) -> (u16, Value) {
+    let mut st = state.lock().await;
+    if st.is_turn_busy() {
+        return (
+            409,
+            json!({
+                "ok": false,
+                "error": "turn_busy",
+                "status": st.status,
+                "run": st.run_json(),
+            }),
+        );
+    }
+    st.persist_active_chat();
+    st.chat.clear();
+    if project.kind == "chat" && project.mount_status == "ready" {
+        let mode = if st.model.ready() {
+            "model provider tool loop"
+        } else {
+            "stub host turn"
+        };
+        let text = format!(
+            "Project {} ({}) ready at {}. Send a message to run a {mode}.",
+            project.name, project.id, project.workspace_path
+        );
+        st.push_chat_msg("system", text, Some("system"), None);
+    }
+    st.bump_chat_rev();
+    st.bump_project_rev();
+    let ok = project.mount_status == "ready" || project.mount_status == "sandbox_ready";
+    st.project = Some(project.clone());
+    st.review_session = None;
+    if st.turn.is_none() && st.run.clear_for_project() {
+        st.last_review = None;
+        st.turn_inbox.clear();
+        st.review_stop = None;
+        publish_run(&mut st, None);
+    }
+    st.persist_active_chat();
+    publish_chat_state(&mut st);
+    publish_project_state(&mut st, "created");
+    if ok {
+        let (state_bg, mounted) = (Arc::clone(state), project.clone());
+        tokio::spawn(async move {
+            if let Err(e) = register_review_session(&state_bg, &mounted).await {
+                tracing::warn!(project = %mounted.id, "review session not registered: {e:#}");
+            }
+        });
+    }
+    (
+        200,
+        json!({
+            "ok": ok,
+            "project": project,
+            "status": st.status,
+            "session_id": st.session_id,
+            "agent_id": DEFAULT_AGENT_ID,
+            "rev": st.chat_rev,
+            "project_rev": st.project_rev,
+            "provider": st.model.label(),
+            "provider_ready": st.model.ready(),
+        }),
+    )
+}
+
 async fn handle_project_create(state: &Arc<Mutex<HostState>>, body_json: &Value) -> (u16, Value) {
     let target_action = match parse_target_action(body_json) {
         Ok(a) => a,
@@ -2052,72 +2246,277 @@ async fn handle_project_create(state: &Arc<Mutex<HostState>>, body_json: &Value)
         return reply;
     }
     match create_project(&workspace, body_json).await {
-        Ok(project) => {
-            let mut st = state.lock().await;
-            if st.is_turn_busy() {
+        Ok(project) => activate_created_project(state, project).await,
+        Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+async fn handle_project_upload(
+    state: &Arc<Mutex<HostState>>,
+    stream: &mut TcpStream,
+    query: &str,
+    body_prefix: Vec<u8>,
+    content_length: Option<usize>,
+) -> (u16, Value) {
+    let Some(content_len) = content_length else {
+        return (
+            400,
+            json!({
+                "ok": false,
+                "error": "missing_content_length",
+                "detail": "POST /project/upload requires a Content-Length header",
+            }),
+        );
+    };
+    if content_len == 0 {
+        return (
+            400,
+            json!({
+                "ok": false,
+                "error": "empty_upload",
+                "detail": "POST /project/upload requires a non-empty zip body",
+            }),
+        );
+    }
+    if content_len > mount::MAX_UPLOAD_BYTES {
+        return (
+            413,
+            json!({
+                "ok": false,
+                "error": "payload_too_large",
+                "max_bytes": mount::MAX_UPLOAD_BYTES,
+                "content_length": content_len,
+            }),
+        );
+    }
+
+    let target_action_val = query_param(query, "target_action")
+        .map(|s| json!({ "target_action": s }))
+        .unwrap_or(Value::Null);
+    let target_action = match parse_target_action(&target_action_val) {
+        Ok(a) => a,
+        Err(reply) => return reply,
+    };
+
+    let name = query_param(query, "name")
+        .map(|s| s.trim().chars().take(64).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "upload".into());
+    let toolchain_raw = query_param(query, "toolchain")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".into());
+    let auto_toolchain = toolchain_raw.eq_ignore_ascii_case("auto");
+    let mut toolchain = if auto_toolchain {
+        "none".to_string()
+    } else {
+        match toolchain::ToolchainProfile::parse(&toolchain_raw) {
+            Ok(p) => p.as_str().to_string(),
+            Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+        }
+    };
+
+    let workspace = {
+        let st = state.lock().await;
+        if st.is_turn_busy() {
+            return (
+                409,
+                json!({
+                    "ok": false,
+                    "error": "turn_busy",
+                    "status": st.status,
+                    "run": st.run_json(),
+                }),
+            );
+        }
+        st.workspace.clone()
+    };
+    if let Err(reply) = enforce_target_action(state, target_action).await {
+        return reply;
+    }
+
+    static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+    let tmp_dir = workspace.join(".petard").join("tmp");
+    if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
+        return (
+            500,
+            json!({ "ok": false, "error": format!("prepare tmp dir: {e}") }),
+        );
+    }
+    let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = tmp_dir.join(format!("stream-upload-{}-{seq}.zip", std::process::id()));
+    let _guard = TempFileGuard {
+        path: tmp_path.clone(),
+    };
+
+    let mut out_file = match std::fs::File::create(&tmp_path) {
+        Ok(f) => std::io::BufWriter::new(f),
+        Err(e) => {
+            return (
+                500,
+                json!({ "ok": false, "error": format!("create temp zip: {e}") }),
+            );
+        }
+    };
+
+    let mut magic = [0u8; 2];
+    let mut magic_len = 0usize;
+    let mut written: usize = 0;
+
+    let first_take = body_prefix.len().min(content_len);
+    if first_take > 0 {
+        use std::io::Write;
+        for &b in &body_prefix[..first_take.min(2)] {
+            if magic_len < 2 {
+                magic[magic_len] = b;
+                magic_len += 1;
+            }
+        }
+        if let Err(e) = out_file.write_all(&body_prefix[..first_take]) {
+            return (
+                500,
+                json!({ "ok": false, "error": format!("write temp zip: {e}") }),
+            );
+        }
+        written += first_take;
+    }
+
+    let mut chunk = [0u8; 32 * 1024];
+    while written < content_len {
+        let want = (content_len - written).min(chunk.len());
+        let n = match stream.read(&mut chunk[..want]).await {
+            Ok(0) => {
                 return (
-                    409,
+                    400,
                     json!({
                         "ok": false,
-                        "error": "turn_busy",
-                        "status": st.status,
-                        "run": st.run_json(),
+                        "error": "incomplete_upload",
+                        "detail": format!("client closed after {written} of {content_len} bytes"),
                     }),
                 );
             }
-            st.persist_active_chat();
-            st.chat.clear();
-            if project.kind == "chat" && project.mount_status == "ready" {
-                let mode = if st.model.ready() {
-                    "model provider tool loop"
-                } else {
-                    "stub host turn"
-                };
-                let text = format!(
-                    "Project {} ({}) ready at {}. Send a message to run a {mode}.",
-                    project.name, project.id, project.workspace_path
+            Ok(n) => n,
+            Err(e) => {
+                return (
+                    400,
+                    json!({ "ok": false, "error": "read_failed", "detail": e.to_string() }),
                 );
-                st.push_chat_msg("system", text, Some("system"), None);
             }
-            st.bump_chat_rev();
-            st.bump_project_rev();
-            let ok = project.mount_status == "ready" || project.mount_status == "sandbox_ready";
-            st.project = Some(project.clone());
-            st.review_session = None;
-            if st.turn.is_none() && st.run.clear_for_project() {
-                st.last_review = None;
-                st.turn_inbox.clear();
-                st.review_stop = None;
-                publish_run(&mut st, None);
-            }
-            st.persist_active_chat();
-            publish_chat_state(&mut st);
-            publish_project_state(&mut st, "created");
-            if ok {
-                let (state_bg, mounted) = (Arc::clone(state), project.clone());
-                tokio::spawn(async move {
-                    if let Err(e) = register_review_session(&state_bg, &mounted).await {
-                        tracing::warn!(project = %mounted.id, "review session not registered: {e:#}");
-                    }
-                });
-            }
-            (
-                200,
+        };
+        if written.saturating_add(n) > mount::MAX_UPLOAD_BYTES {
+            return (
+                413,
                 json!({
-                    "ok": ok,
-                    "project": project,
-                    "status": st.status,
-                    "session_id": st.session_id,
-                    "agent_id": DEFAULT_AGENT_ID,
-                    "rev": st.chat_rev,
-                    "project_rev": st.project_rev,
-                    "provider": st.model.label(),
-                    "provider_ready": st.model.ready(),
+                    "ok": false,
+                    "error": "payload_too_large",
+                    "max_bytes": mount::MAX_UPLOAD_BYTES,
                 }),
-            )
+            );
         }
-        Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
+        if magic_len < 2 {
+            for &b in &chunk[..n] {
+                if magic_len < 2 {
+                    magic[magic_len] = b;
+                    magic_len += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        use std::io::Write;
+        if let Err(e) = out_file.write_all(&chunk[..n]) {
+            return (
+                500,
+                json!({ "ok": false, "error": format!("write temp zip: {e}") }),
+            );
+        }
+        written += n;
     }
+    {
+        use std::io::Write;
+        if let Err(e) = out_file.flush() {
+            return (
+                500,
+                json!({ "ok": false, "error": format!("flush temp zip: {e}") }),
+            );
+        }
+    }
+    drop(out_file);
+
+    if magic_len < 2 || &magic != b"PK" {
+        return (
+            400,
+            json!({
+                "ok": false,
+                "error": "invalid_zip",
+                "detail": "uploaded body is not a zip archive (missing PK signature)",
+            }),
+        );
+    }
+
+    let id = project_store::generate_project_id(&name);
+    let dest = mount::project_dir(&workspace, &id);
+    let tmp_clone = tmp_path.clone();
+    let dest_clone = dest.clone();
+    let extract_res = tokio::task::spawn_blocking(move || {
+        mount::extract_zip_file_safe(&tmp_clone, &dest_clone)
+    })
+    .await;
+
+    let file_count = match extract_res {
+        Ok(Ok(n)) => n,
+        Ok(Err(mount::ZipError::TooLarge(m))) => {
+            return (
+                413,
+                json!({ "ok": false, "error": "zip_limit_exceeded", "detail": m }),
+            );
+        }
+        Ok(Err(mount::ZipError::UnsafePath(m))) => {
+            return (
+                400,
+                json!({ "ok": false, "error": "zip_unsafe_path", "detail": m }),
+            );
+        }
+        Ok(Err(mount::ZipError::Invalid(m))) => {
+            return (
+                400,
+                json!({ "ok": false, "error": "invalid_zip", "detail": m }),
+            );
+        }
+        Err(e) => {
+            return (
+                500,
+                json!({ "ok": false, "error": format!("extract task failed: {e}") }),
+            );
+        }
+    };
+
+    if auto_toolchain && dest.is_dir() {
+        toolchain = project_store::detect_toolchain(&dest).to_string();
+    }
+    let now = project_store::now_ms();
+    let project = Project {
+        id,
+        name,
+        kind: "upload".into(),
+        toolchain,
+        source: Some(format!("upload ({written} bytes)")),
+        git_branch: None,
+        workspace_path: dest.display().to_string(),
+        mount_status: "ready".into(),
+        mount_note: format!("Uploaded and extracted zip ({file_count} files)."),
+        created_at_ms: now,
+        last_opened_at_ms: now,
+    };
+    let meta = project.to_meta(None);
+    if let Err(e) = project_store::save_project_meta(&dest, &meta) {
+        return (
+            500,
+            json!({ "ok": false, "error": format!("save project metadata: {e}") }),
+        );
+    }
+    let _ = project_store::sync_registry(&workspace, Some(&meta), None);
+    activate_created_project(state, project).await
 }
 
 async fn handle_project_open(state: &Arc<Mutex<HostState>>, body_json: &Value) -> (u16, Value) {
@@ -2386,12 +2785,32 @@ async fn handle_project_delete(state: &Arc<Mutex<HostState>>, raw_id: &str) -> (
 
 async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Result<()> {
     let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
-    let raw = read_http_message(stream, 4 * 1024 * 1024).await?;
-    if raw.is_empty() {
+    let Some((head_bytes, body_prefix)) = read_http_head(stream).await? else {
         return Ok(());
+    };
+    let headers = parse_http_headers(&head_bytes);
+    let (method, path, query, _) = parse_http_request(&head_bytes)?;
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.trim().parse::<usize>().ok());
+
+    if method == "POST" && path == "/project/upload" {
+        let (status, body) =
+            handle_project_upload(&state, stream, &query, body_prefix, content_length).await;
+        return write_json(stream, status, &body).await;
     }
-    let headers = parse_http_headers(&raw);
-    let (method, path, query, body_bytes) = parse_http_request(&raw)?;
+
+    let body_bytes = match read_http_body_bounded(
+        stream,
+        body_prefix,
+        content_length.unwrap_or(0),
+        MAX_JSON_BODY_BYTES,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err((status, body)) => return write_json(stream, status, &body).await,
+    };
     let body_json: Value = if body_bytes.is_empty() {
         Value::Null
     } else {
@@ -2751,6 +3170,7 @@ async fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> Result
         404 => "Not Found",
         409 => "Conflict",
         410 => "Gone",
+        413 => "Payload Too Large",
         _ => "Error",
     };
     let header = format!(
@@ -3264,6 +3684,177 @@ pub(crate) mod tests {
         assert!(!proj_dir.exists());
         let (_, listed2) = handle_projects_list(&state).await;
         assert!(listed2["projects"].as_array().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    fn make_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in entries {
+            writer.start_file(*name, opts).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[tokio::test]
+    async fn b2_mapped_local_open_autodetects_toolchain_and_blocks_traversal() {
+        let (surface, mut seen) = fake_surface(|_, _| (200, r#"{"ok":true}"#.into())).await;
+        let state = test_state(&surface);
+        let ws = project_dir("b2-local-ws");
+        let repo_dir = ws.join("repos").join("bitkit-demo");
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::write(repo_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(repo_dir.join("src/lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        state.lock().await.workspace = ws.clone();
+
+        // Traversal and outside-mount paths must fail with 400 and leave project unset.
+        for bad in ["../outside", "repos/../../outside", "/etc", ".petard", ""] {
+            let (code, err) = handle_project_create(
+                &state,
+                &json!({ "kind": "local", "source": bad }),
+            )
+            .await;
+            assert_eq!(code, 400, "expected 400 for {bad:?}, got {err}");
+            assert_eq!(err["ok"], false);
+            assert!(state.lock().await.project.is_none());
+        }
+
+        // Valid mapped local directory opens in place with auto-detected rust-stable toolchain.
+        let (code, created) = handle_project_create(
+            &state,
+            &json!({ "kind": "local", "source": "repos/bitkit-demo" }),
+        )
+        .await;
+        assert_eq!(code, 200, "{created}");
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["project"]["kind"], "local");
+        assert_eq!(created["project"]["name"], "bitkit-demo");
+        assert_eq!(created["project"]["toolchain"], "rust-stable");
+        let canon_repo = std::fs::canonicalize(&repo_dir).unwrap();
+        assert_eq!(
+            created["project"]["workspace_path"],
+            canon_repo.display().to_string()
+        );
+        assert!(repo_dir.join(".petard/meta.json").is_file());
+
+        // Verify project_state event was emitted to control.
+        let mut saw_project_state = false;
+        while let Ok(Some((_, path, _))) =
+            tokio::time::timeout(Duration::from_millis(250), seen.recv()).await
+        {
+            if path == "/events/project_state" {
+                saw_project_state = true;
+                break;
+            }
+        }
+        assert!(saw_project_state, "local open must broadcast project_state");
+
+        // Closing and unregistering a mapped local project must NOT delete the user's folder.
+        let pid = created["project"]["id"].as_str().unwrap().to_string();
+        let (code, _) = handle_project_close(&state, &json!({})).await;
+        assert_eq!(code, 200);
+        let (code, _) = handle_project_delete(&state, &pid).await;
+        assert_eq!(code, 200);
+        assert!(
+            repo_dir.join("Cargo.toml").is_file(),
+            "delete_project must never remove mapped local folders outside /workspace/projects"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn b2_streaming_zip_upload_valid_zipslip_and_size_limit() {
+        let (surface, mut seen) = fake_surface(|_, _| (200, r#"{"ok":true}"#.into())).await;
+        let state = test_state(&surface);
+        let ws = project_dir("b2-upload-ws");
+        state.lock().await.workspace = ws.clone();
+
+        async fn send_raw(state: &Arc<Mutex<HostState>>, req_bytes: &[u8]) -> (u16, Value) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let st = Arc::clone(state);
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                handle_http(&mut sock, st).await.unwrap();
+            });
+            let mut sock = TcpStream::connect(addr).await.unwrap();
+            sock.write_all(req_bytes).await.unwrap();
+            let mut resp = Vec::new();
+            sock.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let code: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (code, serde_json::from_str(body).unwrap())
+        }
+
+        // 1. Over-limit Content-Length (> 64 MiB) is rejected immediately with 413.
+        let over_req = format!(
+            "POST /project/upload?name=huge HTTP/1.1\r\nHost: x\r\nContent-Type: application/zip\r\nContent-Length: {}\r\n\r\n",
+            mount::MAX_UPLOAD_BYTES + 1
+        );
+        let (code, body) = send_raw(&state, over_req.as_bytes()).await;
+        assert_eq!(code, 413, "{body}");
+        assert_eq!(body["error"], "payload_too_large");
+
+        // 2. Zip-slip archive is rejected with 400 zip_unsafe_path and leaves project unset.
+        let evil_zip = make_test_zip(&[("../escape.txt", b"nope")]);
+        let mut evil_req = format!(
+            "POST /project/upload?name=evil HTTP/1.1\r\nHost: x\r\nContent-Type: application/zip\r\nContent-Length: {}\r\n\r\n",
+            evil_zip.len()
+        )
+        .into_bytes();
+        evil_req.extend_from_slice(&evil_zip);
+        let (code, body) = send_raw(&state, &evil_req).await;
+        assert_eq!(code, 400, "{body}");
+        assert_eq!(body["error"], "zip_unsafe_path");
+        assert!(state.lock().await.project.is_none());
+
+        // 3. Valid zip extracts cleanly, auto-detects node22, writes .petard/meta.json, and emits project_state.
+        let ok_zip = make_test_zip(&[
+            ("package.json", br#"{"name":"web-app"}"#),
+            ("src/index.js", b"console.log('ok');\n"),
+        ]);
+        let mut ok_req = format!(
+            "POST /project/upload?name=web-app HTTP/1.1\r\nHost: x\r\nContent-Type: application/zip\r\nContent-Length: {}\r\n\r\n",
+            ok_zip.len()
+        )
+        .into_bytes();
+        ok_req.extend_from_slice(&ok_zip);
+        let (code, body) = send_raw(&state, &ok_req).await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["project"]["kind"], "upload");
+        assert_eq!(body["project"]["name"], "web-app");
+        assert_eq!(body["project"]["toolchain"], "node22");
+        let extracted = PathBuf::from(body["project"]["workspace_path"].as_str().unwrap());
+        assert!(extracted.join("package.json").is_file());
+        assert!(extracted.join("src/index.js").is_file());
+        assert!(extracted.join(".petard/meta.json").is_file());
+
+        let mut saw_project_state = false;
+        while let Ok(Some((_, path, _))) =
+            tokio::time::timeout(Duration::from_millis(250), seen.recv()).await
+        {
+            if path == "/events/project_state" {
+                saw_project_state = true;
+                break;
+            }
+        }
+        assert!(saw_project_state, "zip upload must broadcast project_state");
 
         let _ = std::fs::remove_dir_all(&ws);
     }

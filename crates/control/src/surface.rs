@@ -85,34 +85,71 @@ pub(crate) async fn serve_listener(
     }
 }
 
-async fn read_http_message(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(8192);
-    let mut tmp = [0u8; 8192];
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_STANDARD_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_UPLOAD_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+async fn read_http_head(stream: &mut TcpStream) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
     loop {
+        if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = buf[..sep + 4].to_vec();
+            let prefix = buf[sep + 4..].to_vec();
+            return Ok(Some((head, prefix)));
+        }
+        if buf.len() > MAX_HTTP_HEADER_BYTES {
+            anyhow::bail!("HTTP header too large");
+        }
         let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some((buf, Vec::new())));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn read_remaining_body(
+    stream: &mut TcpStream,
+    mut body: Vec<u8>,
+    content_len: usize,
+) -> Result<Vec<u8>> {
+    if body.len() >= content_len {
+        body.truncate(content_len);
+        return Ok(body);
+    }
+    let mut tmp = [0u8; 8192];
+    while body.len() < content_len {
+        let want = (content_len - body.len()).min(tmp.len());
+        let n = stream.read(&mut tmp[..want]).await?;
         if n == 0 {
             break;
         }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > max {
-            anyhow::bail!("HTTP request too large");
-        }
-        if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let header = std::str::from_utf8(&buf[..sep]).unwrap_or("");
-            let mut content_len = 0usize;
-            for line in header.lines().skip(1) {
-                let lower = line.to_ascii_lowercase();
-                if let Some(v) = lower.strip_prefix("content-length:") {
-                    content_len = v.trim().parse().unwrap_or(0);
-                }
-            }
-            if buf.len() >= sep + 4 + content_len {
-                buf.truncate(sep + 4 + content_len);
-                return Ok(buf);
-            }
-        }
+        body.extend_from_slice(&tmp[..n]);
     }
-    Ok(buf)
+    Ok(body)
+}
+
+#[cfg(test)]
+async fn read_http_message(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>> {
+    let Some((head, prefix)) = read_http_head(stream).await? else {
+        return Ok(Vec::new());
+    };
+    let head_str = String::from_utf8_lossy(&head);
+    let content_len = header_value(&head_str, "content-length")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if head.len().saturating_add(content_len) > max {
+        anyhow::bail!("HTTP request too large");
+    }
+    let body = read_remaining_body(stream, prefix, content_len).await?;
+    let mut raw = Vec::with_capacity(head.len() + body.len());
+    raw.extend_from_slice(&head);
+    raw.extend_from_slice(&body);
+    Ok(raw)
 }
 
 async fn handle_conn(
@@ -124,19 +161,59 @@ async fn handle_conn(
     memory: Arc<MemoryView>,
     health: Arc<str>,
 ) -> Result<()> {
-    // Full request (headers + body) so POST /api/project is not truncated mid-body.
-    let raw = read_http_message(&mut stream, 4 * 1024 * 1024).await?;
-    if raw.is_empty() {
+    let Some((head_bytes, body_prefix)) = read_http_head(&mut stream).await? else {
         return Ok(());
-    }
-    let n = raw.len();
-    let req = String::from_utf8_lossy(&raw);
-    let first = req.lines().next().unwrap_or("");
+    };
+    let head_str = String::from_utf8_lossy(&head_bytes);
+    let first = head_str.lines().next().unwrap_or("");
+    let method = method_of(&head_str);
     let raw_path = first.split_whitespace().nth(1).unwrap_or("/");
     let (path, query) = match raw_path.split_once('?') {
         Some((p, q)) => (p, q),
         None => (raw_path, ""),
     };
+    let content_len = header_value(&head_str, "content-length")
+        .and_then(|v| v.trim().parse::<usize>().ok());
+
+    if method == "POST"
+        && (path == "/api/project/upload" || path == "/api/host/project/upload")
+    {
+        let sub = with_query("/project/upload", query);
+        let content_type = header_value(&head_str, "content-type")
+            .unwrap_or_else(|| "application/zip".into());
+        return proxy_host_upload_stream(
+            &mut stream,
+            &sub,
+            &content_type,
+            content_len,
+            &body_prefix,
+        )
+        .await;
+    }
+
+    let eff_len = content_len.unwrap_or(0);
+    if eff_len > MAX_STANDARD_BODY_BYTES {
+        let body = json!({
+            "ok": false,
+            "error": "payload_too_large",
+            "max_bytes": MAX_STANDARD_BODY_BYTES,
+        })
+        .to_string();
+        return write_http(
+            &mut stream,
+            413,
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await;
+    }
+
+    let body = read_remaining_body(&mut stream, body_prefix, eff_len).await?;
+    let mut raw = Vec::with_capacity(head_bytes.len() + body.len());
+    raw.extend_from_slice(&head_bytes);
+    raw.extend_from_slice(&body);
+    let n = raw.len();
+    let req = String::from_utf8_lossy(&raw);
 
     if is_websocket_upgrade(&req) && path == "/ws" {
         return accept_ws_with_preface(stream, &raw[..n], bus).await;
@@ -1137,6 +1214,132 @@ async fn forward_http(addr: &str, method: &str, path: &str, body: &[u8]) -> Resu
     Ok((status, body))
 }
 
+async fn proxy_host_upload_stream(
+    stream: &mut TcpStream,
+    subpath: &str,
+    content_type: &str,
+    content_len: Option<usize>,
+    body_prefix: &[u8],
+) -> Result<()> {
+    let Some(total_len) = content_len else {
+        let body = json!({
+            "ok": false,
+            "error": "missing_content_length",
+            "detail": "POST /api/project/upload requires a Content-Length header",
+        })
+        .to_string();
+        return write_http(
+            stream,
+            400,
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await;
+    };
+    if total_len > MAX_UPLOAD_BODY_BYTES {
+        let body = json!({
+            "ok": false,
+            "error": "payload_too_large",
+            "max_bytes": MAX_UPLOAD_BODY_BYTES,
+            "content_length": total_len,
+        })
+        .to_string();
+        return write_http(
+            stream,
+            413,
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await;
+    }
+
+    let base = host_base();
+    let Some(host_addr) = host_addr(&base) else {
+        let body = json!({
+            "status": "error",
+            "last_error": format!("invalid PETARD_HOST_URL: {base}"),
+            "ok": false,
+        })
+        .to_string();
+        return write_http(
+            stream,
+            502,
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await;
+    };
+
+    let mut up = match TcpStream::connect(&host_addr).await {
+        Ok(s) => s,
+        Err(e) => {
+            let body = json!({
+                "status": "error",
+                "last_error": format!("petard-host unreachable at {base}: {e}"),
+                "ok": false,
+            })
+            .to_string();
+            return write_http(
+                stream,
+                502,
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+            .await;
+        }
+    };
+
+    let safe_ct = content_type.replace(['\r', '\n'], "");
+    let req_head = format!(
+        "POST {subpath} HTTP/1.1\r\nHost: {host_addr}\r\nConnection: close\r\nContent-Type: {safe_ct}\r\nContent-Length: {total_len}\r\n\r\n"
+    );
+    up.write_all(req_head.as_bytes()).await?;
+
+    let mut sent = body_prefix.len().min(total_len);
+    if sent > 0 {
+        up.write_all(&body_prefix[..sent]).await?;
+    }
+    let mut chunk = [0u8; 32 * 1024];
+    while sent < total_len {
+        let want = (total_len - sent).min(chunk.len());
+        let n = stream.read(&mut chunk[..want]).await?;
+        if n == 0 {
+            break;
+        }
+        up.write_all(&chunk[..n]).await?;
+        sent += n;
+    }
+    up.flush().await?;
+
+    let mut raw = Vec::new();
+    up.read_to_end(&mut raw).await?;
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        let body = json!({ "ok": false, "error": "host response missing header terminator" })
+            .to_string();
+        return write_http(
+            stream,
+            502,
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await;
+    };
+    let header = std::str::from_utf8(&raw[..sep]).unwrap_or("");
+    let status = header
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(502);
+    write_http(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        &raw[sep + 4..],
+    )
+    .await
+}
+
 async fn write_http(
     stream: &mut TcpStream,
     status: u16,
@@ -1152,6 +1355,8 @@ async fn write_http(
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        410 => "Gone",
+        413 => "Payload Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         _ => "Error",
@@ -2007,5 +2212,90 @@ mod tests {
         assert_eq!(code2, 409);
         let parsed2: Value = serde_json::from_slice(&body2).unwrap();
         assert_eq!(parsed2["error"], "stale_turn");
+    }
+
+    #[tokio::test]
+    async fn upload_route_enforces_64mib_limit_and_standard_route_enforces_4mib_limit() {
+        let base = review::test_support::scratch("surface-upload-limits");
+        let bus = Arc::new(EventBus::new());
+        let state = Arc::new(Mutex::new(AppState::new(
+            base.join("workspace"),
+            base.join("review"),
+        )));
+        let (gate, memory) = {
+            let app = state.lock().await;
+            (app.session.interrupt_gate(), app.session.memory_view())
+        };
+        let host = Arc::new(HostRoutes::new(Arc::clone(&gate), Some("tok".into())));
+        let health: Arc<str> = Arc::from(r#"{"ok":true}"#);
+
+        async fn send_surface(
+            bus: &Arc<EventBus>,
+            review: &std::path::Path,
+            state: &Arc<Mutex<AppState>>,
+            host: &Arc<HostRoutes>,
+            memory: &Arc<MemoryView>,
+            health: &Arc<str>,
+            req: &str,
+        ) -> (u16, Value) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (b, r, s, h, m, hl) = (
+                Arc::clone(bus),
+                review.to_path_buf(),
+                Arc::clone(state),
+                Arc::clone(host),
+                Arc::clone(memory),
+                Arc::clone(health),
+            );
+            tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                handle_conn(sock, b, r, s, h, m, hl).await.unwrap();
+            });
+            let mut sock = TcpStream::connect(addr).await.unwrap();
+            sock.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            sock.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let code: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (code, serde_json::from_str(body).unwrap())
+        }
+
+        let review = base.join("review");
+        // Upload > 64 MiB -> 413 Payload Too Large.
+        let req_over_64m = format!(
+            "POST /api/project/upload?name=big HTTP/1.1\r\nHost: x\r\nContent-Type: application/zip\r\nContent-Length: {}\r\n\r\n",
+            MAX_UPLOAD_BODY_BYTES + 1
+        );
+        let (code, body) =
+            send_surface(&bus, &review, &state, &host, &memory, &health, &req_over_64m).await;
+        assert_eq!(code, 413, "{body}");
+        assert_eq!(body["error"], "payload_too_large");
+
+        // Upload missing Content-Length -> 400.
+        let req_no_cl = "POST /api/project/upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/zip\r\n\r\n";
+        let (code, body) =
+            send_surface(&bus, &review, &state, &host, &memory, &health, req_no_cl).await;
+        assert_eq!(code, 400, "{body}");
+        assert_eq!(body["error"], "missing_content_length");
+
+        // Standard route > 4 MiB -> 413 Payload Too Large.
+        let req_over_4m = format!(
+            "POST /api/project HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            MAX_STANDARD_BODY_BYTES + 1
+        );
+        let (code, body) =
+            send_surface(&bus, &review, &state, &host, &memory, &health, &req_over_4m).await;
+        assert_eq!(code, 413, "{body}");
+        assert_eq!(body["error"], "payload_too_large");
     }
 }
