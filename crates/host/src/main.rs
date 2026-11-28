@@ -106,6 +106,24 @@ pub(crate) struct ChatToolStep {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct GateResolution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub len: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ChatMessage {
     #[serde(default)]
     pub id: u64,
@@ -130,6 +148,8 @@ pub(crate) struct ChatMessage {
     pub thinking: Vec<ThinkingSegment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_steps: Vec<ChatToolStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_resolutions: Vec<GateResolution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<provider::TokenUsage>,
 }
@@ -150,6 +170,7 @@ impl ChatMessage {
             duration_ms: None,
             thinking: Vec::new(),
             tool_steps: Vec::new(),
+            gate_resolutions: Vec::new(),
             usage: None,
         }
     }
@@ -485,6 +506,7 @@ impl HostState {
             duration_ms: None,
             thinking: Vec::new(),
             tool_steps: Vec::new(),
+            gate_resolutions: Vec::new(),
             usage: None,
         });
         id
@@ -561,7 +583,76 @@ fn ensure_publisher(st: &mut HostState) {
 /// Bumps `run.seq` and queues `POST /events/agent_state {run, gate?}` for control.
 /// Non-blocking; one worker keeps pushes in `seq` order. A gate push leaves `gate_ack`
 /// behind for the turn it releases.
+/// Records a resolved Mutation Gate on the active turn's assistant `ChatMessage` (CC-5)
+/// so the UI renders compact emerald/red gate audit pills live.
+fn record_gate_resolution(st: &mut HostState, gate: &Value) {
+    if gate.get("reason").and_then(Value::as_str) != Some("mutation_gate") {
+        return;
+    }
+    let pause_id = gate.get("pause_id").and_then(Value::as_u64);
+    let raw_decision = gate
+        .get("decision")
+        .and_then(Value::as_str)
+        .unwrap_or("resolved");
+    let decision = match raw_decision {
+        "stopped" => "rejected",
+        other => other,
+    };
+    let tool = gate
+        .get("tool")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let summary = gate
+        .get("summary")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let addr = gate.get("addr").filter(|v| !v.is_null()).cloned();
+    let len = gate.get("len").and_then(Value::as_u64);
+    let turn_id = gate.get("turn_id").and_then(Value::as_str);
+
+    let target_idx = turn_id.and_then(|tid| {
+        st.chat
+            .iter()
+            .rposition(|m| m.role == "assistant" && m.turn_id.as_deref() == Some(tid))
+    });
+    let target_msg = match target_idx {
+        Some(idx) => st.chat.get_mut(idx),
+        None => last_turn_placeholder(&mut st.chat),
+    };
+    let Some(msg) = target_msg else {
+        return;
+    };
+    if let Some(pid) = pause_id {
+        if msg.gate_resolutions.iter().any(|g| g.pause_id == Some(pid)) {
+            return;
+        }
+    }
+    let op_id = tool.as_deref().and_then(|tname| {
+        msg.tool_steps
+            .iter()
+            .rev()
+            .find(|s| s.name == tname)
+            .and_then(|s| s.op_id.clone())
+    });
+    msg.gate_resolutions.push(GateResolution {
+        pause_id,
+        tool,
+        decision: Some(decision.to_string()),
+        summary,
+        addr,
+        len,
+        op_id,
+    });
+    st.bump_chat_rev();
+    publish_chat_state(st);
+}
+
 pub(crate) fn publish_run(st: &mut HostState, gate: Option<Value>) {
+    if let Some(ref g) = gate {
+        record_gate_resolution(st, g);
+    }
     st.run.seq += 1;
     let mut body = json!({ "run": st.run_json() });
     let ack = gate.map(|g| {
