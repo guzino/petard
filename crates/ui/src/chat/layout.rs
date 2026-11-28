@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure geometry for the Agents page: width tiers, the centered column, composer growth, the
-//! borderless island stack, and the stick-to-bottom test. No egui state, so every rule is
-//! unit-tested directly.
+//! regions inside the single page island, and the stick-to-bottom test. No egui state, so
+//! every rule is unit-tested directly.
 
-use crate::shell::{SHELL_GUTTER_Y, SUBHEADER_ISLAND_H};
 use eframe::egui::{Pos2, Rect, Vec2};
 
 /// Readable column cap in Wide and Medium tiers.
@@ -27,16 +26,10 @@ pub const COMPOSER_TEXT_GAP: f32 = 6.0;
 pub const COMPOSER_TOOLBAR_H: f32 = 28.0;
 pub const COMPOSER_PAD_BOTTOM: f32 = 8.0;
 
-/// Header island height: the shell's standard sub-header island around the `HEADER_H` row.
-pub const HEADER_ISLAND_H: f32 = SUBHEADER_ISLAND_H;
-const _: () = assert!(
-    HEADER_ISLAND_H >= HEADER_H,
-    "header row must fit its island"
-);
-/// Horizontal inset of the header row inside its island.
-pub const HEADER_ISLAND_PAD_X: f32 = 12.0;
-/// Vertical padding above and below the composer dock content inside its island.
-pub const DOCK_PAD_Y: f32 = 8.0;
+/// Inner margin of the single page island, matching every other workspace page.
+pub const PAGE_PAD: f32 = 12.0;
+/// Space between the stream and the composer dock content.
+pub const DOCK_GAP: f32 = 8.0;
 /// One-line notice under the composer (declined queue/steer, export copied).
 pub const NOTICE_H: f32 = 18.0;
 
@@ -106,35 +99,33 @@ pub fn composer_metrics(rows: usize, row_h: f32, page_h: f32) -> ComposerMetrics
     }
 }
 
-/// The Agents page as three recessed islands stacked top to bottom, each pair separated by an
-/// unpainted `SHELL_GUTTER_Y` gutter so the window gradient shows through (no divider lines).
+/// Regions of the Agents page inside its one island, stacked edge to edge with no gutters.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ChatIslands {
+pub struct ChatRegions {
     /// Thread header (session / target pills, New, Export).
     pub header: Rect,
     /// Alert strip plus the message stream or welcome view.
     pub stream: Rect,
-    /// Gate band, queued follow-ups, context chips, composer and notice.
+    /// `DOCK_GAP`, then gate band, queued follow-ups, context chips, composer and notice.
     pub dock: Rect,
 }
 
-/// Splits `page` into the header, stream and dock islands. `dock_content_h` is the dock's
-/// content height; the stream takes what is left, never less than `STREAM_MIN_H`.
-pub fn islands(page: Rect, dock_content_h: f32) -> ChatIslands {
-    let w = page.width().max(0.0);
-    let dock_h = dock_content_h.max(0.0) + 2.0 * DOCK_PAD_Y;
-    let stream_h =
-        (page.height() - HEADER_ISLAND_H - dock_h - 2.0 * SHELL_GUTTER_Y).max(STREAM_MIN_H);
-    let header = Rect::from_min_size(page.min, Vec2::new(w, HEADER_ISLAND_H));
+/// Splits the island `content` rect into header, stream and dock. `dock_content_h` is the
+/// dock's content height; the stream takes what is left, never less than `STREAM_MIN_H`.
+pub fn regions(content: Rect, dock_content_h: f32) -> ChatRegions {
+    let w = content.width().max(0.0);
+    let dock_h = dock_content_h.max(0.0) + DOCK_GAP;
+    let stream_h = (content.height() - HEADER_H - dock_h).max(STREAM_MIN_H);
+    let header = Rect::from_min_size(content.min, Vec2::new(w, HEADER_H));
     let stream = Rect::from_min_size(
-        Pos2::new(page.left(), header.bottom() + SHELL_GUTTER_Y),
+        Pos2::new(content.left(), header.bottom()),
         Vec2::new(w, stream_h),
     );
     let dock = Rect::from_min_size(
-        Pos2::new(page.left(), stream.bottom() + SHELL_GUTTER_Y),
+        Pos2::new(content.left(), stream.bottom()),
         Vec2::new(w, dock_h),
     );
-    ChatIslands {
+    ChatRegions {
         header,
         stream,
         dock,
@@ -219,34 +210,31 @@ mod tests {
     }
 
     #[test]
-    fn islands_tile_the_page_with_exact_gradient_gutters() {
-        let page = Rect::from_min_size(Pos2::new(188.0, 46.0), Vec2::new(900.0, 700.0));
-        let isl = islands(page, 120.0);
-        assert_eq!(isl.header.min, page.min);
-        assert_eq!(isl.header.height(), HEADER_ISLAND_H);
-        assert_eq!(isl.stream.top() - isl.header.bottom(), SHELL_GUTTER_Y);
-        assert_eq!(isl.dock.top() - isl.stream.bottom(), SHELL_GUTTER_Y);
-        assert_eq!(isl.dock.height(), 120.0 + 2.0 * DOCK_PAD_Y);
+    fn regions_tile_the_island_edge_to_edge_without_gutters() {
+        let content = Rect::from_min_size(Pos2::new(200.0, 58.0), Vec2::new(900.0, 700.0));
+        let r = regions(content, 120.0);
+        assert_eq!(r.header.min, content.min);
+        assert_eq!(r.header.height(), HEADER_H);
         assert_eq!(
-            isl.dock.bottom(),
-            page.bottom(),
-            "dock sits on the page bottom"
+            r.stream.top(),
+            r.header.bottom(),
+            "no gutter under the header"
         );
-        for r in [isl.header, isl.stream, isl.dock] {
-            assert_eq!((r.left(), r.width()), (page.left(), page.width()));
+        assert_eq!(r.dock.top(), r.stream.bottom(), "no gutter above the dock");
+        assert_eq!(r.dock.height(), 120.0 + DOCK_GAP);
+        assert_eq!(r.dock.bottom(), content.bottom());
+        for x in [r.header, r.stream, r.dock] {
+            assert_eq!((x.left(), x.width()), (content.left(), content.width()));
         }
-        assert_eq!(
-            isl.stream.height(),
-            700.0 - HEADER_ISLAND_H - (120.0 + 2.0 * DOCK_PAD_Y) - 2.0 * SHELL_GUTTER_Y
-        );
+        assert_eq!(r.stream.height(), 700.0 - HEADER_H - 120.0 - DOCK_GAP);
     }
 
     #[test]
-    fn stream_island_keeps_a_minimum_height() {
-        let page = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0));
-        let isl = islands(page, 300.0);
-        assert_eq!(isl.stream.height(), STREAM_MIN_H);
-        assert_eq!(isl.dock.top() - isl.stream.bottom(), SHELL_GUTTER_Y);
+    fn stream_region_keeps_a_minimum_height() {
+        let content = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0));
+        let r = regions(content, 300.0);
+        assert_eq!(r.stream.height(), STREAM_MIN_H);
+        assert_eq!(r.dock.top(), r.stream.bottom());
     }
 
     #[test]

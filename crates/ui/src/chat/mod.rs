@@ -1,9 +1,9 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Agents page: three borderless recessed islands separated by gradient gutters -- the thread
-//! header, the message stream (or welcome view), and the dock (gate band, queued follow-up
-//! strip, context chips, composer) -- with content kept in a centered column.
+//! Agents page: one borderless recessed island holding the thread header, the message stream
+//! (or welcome view), and the dock (gate band, queued follow-up strip, context chips,
+//! composer), stacked with no gutters or divider lines and kept in a centered column.
 //!
 //! Submodules own one region each; this file wires their outputs to sends, steers and shell
 //! actions.
@@ -158,8 +158,12 @@ pub fn draw_agents_page(
         view.stream.request_jump();
         client::send_message(Arc::clone(slot), text);
     }
-    let page_w = ui.available_width();
-    let page_h = ui.available_height();
+    let page_rect = egui::Rect::from_min_size(ui.cursor().min, ui.available_size());
+    let page_frame = crate::shell::island_frame(t, egui::Margin::same(layout::PAGE_PAD as i8));
+    let content = page_rect.shrink(layout::PAGE_PAD);
+    ui.painter().add(page_frame.paint(content));
+    let page_w = content.width().max(1.0);
+    let page_h = content.height().max(1.0);
     let tier = layout::tier(page_w);
     let col_w = layout::column_width(page_w);
     let side_pad = layout::side_pad(page_w);
@@ -180,9 +184,8 @@ pub fn draw_agents_page(
     } else {
         0.0
     };
-    let page_rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(page_w, page_h));
-    let isl = layout::islands(
-        page_rect,
+    let reg = layout::regions(
+        content,
         gate_h + queue_h + chips_h + metrics.box_h + notice_h,
     );
 
@@ -197,13 +200,7 @@ pub fn draw_agents_page(
         busy,
         has_messages: chat.has_conversation(),
     };
-    let header_margin = egui::Margin::symmetric(
-        layout::HEADER_ISLAND_PAD_X as i8,
-        ((layout::HEADER_ISLAND_H - layout::HEADER_H) * 0.5) as i8,
-    );
-    let header_action = island(ui, t, isl.header, header_margin, |ui| {
-        header::show(ui, t, &hm).0
-    });
+    let header_action = region(ui, reg.header, 0.0, |ui| header::show(ui, t, &hm).0);
     match header_action {
         Some(header::HeaderAction::InitChat) | Some(header::HeaderAction::New) => {
             client::ensure_chat_project(Arc::clone(slot));
@@ -217,7 +214,7 @@ pub fn draw_agents_page(
         None => {}
     }
 
-    island(ui, t, isl.stream, egui::Margin::ZERO, |ui| {
+    region(ui, reg.stream, 0.0, |ui| {
         if let Some(err) = alert {
             ui.allocate_ui_with_layout(
                 Vec2::new(page_w, alert_h),
@@ -234,7 +231,7 @@ pub fn draw_agents_page(
         }
         let stream_rect = egui::Rect::from_min_size(
             ui.cursor().min,
-            Vec2::new(page_w, (isl.stream.height() - alert_h).max(1.0)),
+            Vec2::new(page_w, (reg.stream.height() - alert_h).max(1.0)),
         );
         ui.allocate_new_ui(
             UiBuilder::new()
@@ -299,8 +296,7 @@ pub fn draw_agents_page(
         });
     };
 
-    let dock_margin = egui::Margin::symmetric(0, layout::DOCK_PAD_Y as i8);
-    let out = island(ui, t, isl.dock, dock_margin, |ui| {
+    let out = region(ui, reg.dock, layout::DOCK_GAP, |ui| {
         let mut gate_action = None;
         if gate_h > 0.0 {
             centered(ui, &mut |ui| gate_action = gate_card::show(ui, t, page.run));
@@ -419,31 +415,25 @@ pub fn draw_agents_page(
         chips_count: view.composer.chips.len(),
         reduce_motion: crate::motion::reduce_motion(),
     });
+    ui.expand_to_include_rect(page_rect);
     actions
 }
 
-/// Draws `add` inside a borderless recessed island filling exactly `rect`. Islands are laid out
-/// by `layout::islands`, so the window gradient shows through the gutters between them.
-fn island<R>(
-    ui: &mut Ui,
-    t: &Tokens,
-    rect: egui::Rect,
-    margin: egui::Margin,
-    add: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    let inner = (rect.size() - margin.sum()).max(Vec2::splat(1.0));
+/// Draws `add` in `rect` (a region from `layout::regions`) below a `top_gap` inset. Regions
+/// paint no frame of their own; they share the one page island.
+fn region<R>(ui: &mut Ui, rect: egui::Rect, top_gap: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let inner = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), (rect.top() + top_gap).min(rect.bottom())),
+        rect.max,
+    );
     ui.allocate_new_ui(
         UiBuilder::new()
-            .max_rect(rect)
+            .max_rect(inner)
             .layout(Layout::top_down(Align::Min)),
         |ui| {
-            crate::shell::island_frame(t, margin)
-                .show(ui, |ui| {
-                    ui.set_min_size(inner);
-                    ui.set_max_size(inner);
-                    add(ui)
-                })
-                .inner
+            ui.set_min_size(inner.size());
+            ui.set_max_size(inner.size());
+            add(ui)
         },
     )
     .inner
@@ -1168,11 +1158,16 @@ mod tests {
     }
 
     #[test]
-    fn page_paints_three_borderless_islands_and_no_divider_lines() {
-        use crate::shell::{ISLAND_RADIUS, SHELL_GUTTER_Y};
+    fn page_paints_one_borderless_island_and_no_divider_lines() {
+        use crate::shell::ISLAND_RADIUS;
         let t = Tokens::default();
-        let size = Vec2::new(1152.0, 760.0);
-        for (chat, focus) in [(ready_chat(false), false), (ready_chat(true), true)] {
+        let cases = [
+            (Vec2::new(1152.0, 760.0), ready_chat(false), false),
+            (Vec2::new(1152.0, 760.0), ready_chat(true), true),
+            (Vec2::new(686.0, 700.0), ready_chat(true), false),
+            (Vec2::new(375.0, 533.0), ready_chat(false), true),
+        ];
+        for (size, chat, focus) in cases {
             let ctx = egui::Context::default();
             let slot = Arc::new(Mutex::new(chat.clone()));
             let mut view = ChatViewState {
@@ -1213,7 +1208,7 @@ mod tests {
             let shapes: Vec<egui::Shape> =
                 out.unwrap().shapes.into_iter().map(|c| c.shape).collect();
 
-            let mut islands: Vec<egui::Rect> = shapes
+            let islands: Vec<egui::Rect> = shapes
                 .iter()
                 .filter_map(|s| match s {
                     egui::Shape::Rect(r)
@@ -1226,19 +1221,10 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            islands.sort_by(|a, b| a.top().total_cmp(&b.top()));
-            assert_eq!(islands.len(), 3, "header, stream and dock islands");
-            for pair in islands.windows(2) {
-                assert!(
-                    (pair[1].top() - pair[0].bottom() - SHELL_GUTTER_Y).abs() < 0.5,
-                    "gradient gutter between islands: {pair:?}"
-                );
-                assert_eq!(pair[0].x_range(), pair[1].x_range());
-            }
-            assert!(islands[0].top() <= 0.5 && islands[2].bottom() >= size.y - 0.5);
-            assert!(
-                (islands[0].height() - layout::HEADER_ISLAND_H).abs() < 0.5,
-                "header island is the shell sub-header height"
+            assert_eq!(
+                islands,
+                vec![egui::Rect::from_min_size(egui::Pos2::ZERO, size)],
+                "{size:?}: header, stream and dock share one page-sized island"
             );
 
             if !focus {
