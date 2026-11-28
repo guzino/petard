@@ -318,8 +318,10 @@ impl MemoryModel {
     ) -> Self {
         let mut model = Self::default();
 
-        let surface_offline =
-            !ir.reachable && !bus.connected && snap.host.is_none() && matches!(run.view, HostRunView::Offline { .. });
+        let surface_offline = !ir.reachable
+            && !bus.connected
+            && snap.host.is_none()
+            && matches!(run.view, HostRunView::Offline { .. });
 
         let mut active_process_node: Option<&IrNodeDto> = None;
         let mut past_process_node: Option<&IrNodeDto> = None;
@@ -364,7 +366,11 @@ impl MemoryModel {
                     }
                 }
             }
-            model.active_tid = model.threads.first().cloned().or_else(|| model.active_pid.clone());
+            model.active_tid = model
+                .threads
+                .first()
+                .cloned()
+                .or_else(|| model.active_pid.clone());
 
             // Regions from IR
             let mut regions: Vec<MemoryRegionItem> = graph
@@ -376,8 +382,7 @@ impl MemoryModel {
                     let end = prop_u64(n, "end").unwrap_or(start);
                     let perms = prop_str(n, "perms").unwrap_or("").to_string();
                     let path = prop_str(n, "path").unwrap_or("").to_string();
-                    let jit_like =
-                        n.props.get("jit_like").and_then(|v| v.as_bool()) == Some(true);
+                    let jit_like = n.props.get("jit_like").and_then(|v| v.as_bool()) == Some(true);
                     let group = classify_region_group(&path, jit_like);
                     let rwx = perms.contains('r') && perms.contains('w') && perms.contains('x');
                     MemoryRegionItem {
@@ -421,7 +426,8 @@ impl MemoryModel {
                     "address_range" | "patch" => {
                         let addr = prop_u64(n, "addr");
                         let len = prop_u64(n, "len");
-                        let is_write = n.kind == "patch" || prop_str(n, "op") == Some("write_memory");
+                        let is_write =
+                            n.kind == "patch" || prop_str(n, "op") == Some("write_memory");
                         let kind = if is_write {
                             MemoryOpKind::Write
                         } else {
@@ -439,7 +445,11 @@ impl MemoryModel {
                             })
                             .unwrap_or_else(|| "unmapped".into());
                         let tool = prop_str(n, "op")
-                            .unwrap_or(if is_write { "write_memory" } else { "read_memory" })
+                            .unwrap_or(if is_write {
+                                "write_memory"
+                            } else {
+                                "read_memory"
+                            })
                             .to_string();
                         let summary = match (addr, len) {
                             (Some(a), Some(l)) => format!("{} +{} B", format_addr_compact(a), l),
@@ -502,11 +512,8 @@ impl MemoryModel {
         // Merge Review evidence ops (`read_memory` / `write_memory`) + active constraints.
         if let Some(proj) = review.projection.as_ref() {
             model.review_rev = Some(proj.revision);
-            let mut seen_op_ids: HashSet<String> = model
-                .ops
-                .iter()
-                .filter_map(|o| o.op_id.clone())
-                .collect();
+            let mut seen_op_ids: HashSet<String> =
+                model.ops.iter().filter_map(|o| o.op_id.clone()).collect();
 
             for ev in &proj.provenance.evidence_ops {
                 if is_memory_evidence_tool(&ev.tool) {
@@ -517,11 +524,9 @@ impl MemoryModel {
                     {
                         existing.cited_in_rev = Some(proj.revision);
                     } else if seen_op_ids.insert(ev.op_id.clone()) {
-                        model.ops.push(op_from_review_evidence(
-                            ev,
-                            proj.revision,
-                            &model.regions,
-                        ));
+                        model
+                            .ops
+                            .push(op_from_review_evidence(ev, proj.revision, &model.regions));
                     }
                 }
             }
@@ -546,11 +551,8 @@ impl MemoryModel {
             } else {
                 MemoryOpKind::Read
             };
-            let already_has = addr.is_some()
-                && model
-                    .ops
-                    .iter()
-                    .any(|o| o.addr == addr && o.kind == kind);
+            let already_has =
+                addr.is_some() && model.ops.iter().any(|o| o.addr == addr && o.kind == kind);
             if already_has {
                 continue;
             }
@@ -590,6 +592,7 @@ impl MemoryModel {
             pending_write_pause.filter(|p| p.boundary == crate::transport::PauseBoundary::Pre)
         {
             let addr = pause_write_addr(p);
+            let len = pause_write_len(p);
             let region_label = addr
                 .and_then(|a| find_containing_region(&model.regions, a))
                 .map(|r| format!("{} {}", r.group, r.perms).trim().to_string())
@@ -602,9 +605,9 @@ impl MemoryModel {
                     op_id: None,
                     tool: "write_memory".into(),
                     addr,
-                    len: None,
+                    len,
                     region_label,
-                    summary: p.summary.clone(),
+                    summary: format_gate_op_summary(p, addr, len),
                     ir_node_id: None,
                     cited_in_rev: None,
                     prov: None,
@@ -694,8 +697,17 @@ impl MemoryModel {
         );
         match live.target.as_ref() {
             None => {
-                if !keep && !matches!(self.lifecycle, Some(MemoryLifecycle::Exited { .. })) {
+                if !keep {
                     self.lifecycle = Some(MemoryLifecycle::NoTarget);
+                    self.active_pid = None;
+                    self.active_tid = None;
+                    self.active_program.clear();
+                    self.threads.clear();
+                    self.regions.clear();
+                    self.groups.clear();
+                    self.maps_total = 0;
+                    self.ir_regions_count = 0;
+                    self.ops.clear();
                 }
             }
             Some(t) => {
@@ -703,7 +715,7 @@ impl MemoryModel {
                 self.ops.retain(|o| match o.prov.as_deref() {
                     _ if o.kind == MemoryOpKind::Gate => true,
                     Some(l) => l.dto.target_id.is_empty() || l.dto.target_id == t.target_id,
-                    None => o.target_pid.as_ref().is_none_or(|p| *p == pid),
+                    None => o.target_pid.as_deref() == Some(pid.as_str()),
                 });
                 let mut regions = if live.maps_loaded {
                     let mut r: Vec<MemoryRegionItem> =
@@ -841,13 +853,83 @@ impl MemoryModel {
     }
 }
 
-/// Paused write address: the structured preview when present, else parsed from the text.
+/// Paused write address: the structured preview when present, else parsed from JSON/text.
 fn pause_write_addr(p: &PauseInfo) -> Option<u64> {
     p.memory_preview
         .as_ref()
         .map(|m| m.addr)
+        .or_else(|| json_arg_addr(&p.summary))
+        .or_else(|| p.args_detail.as_deref().and_then(json_arg_addr))
         .or_else(|| extract_hex_addr(&p.summary))
         .or_else(|| p.args_detail.as_deref().and_then(extract_hex_addr))
+}
+
+/// Paused write length in bytes: structured preview when present, else parsed from JSON args.
+fn pause_write_len(p: &PauseInfo) -> Option<u64> {
+    p.memory_preview
+        .as_ref()
+        .map(|m| m.len as u64)
+        .or_else(|| json_arg_len(&p.summary))
+        .or_else(|| p.args_detail.as_deref().and_then(json_arg_len))
+}
+
+fn json_arg_addr(raw: &str) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let field = v.get("addr").or_else(|| v.get("address"))?;
+    field
+        .as_u64()
+        .or_else(|| field.as_str().and_then(extract_hex_addr))
+        .or_else(|| field.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn json_arg_len(raw: &str) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    if let Some(n) = v
+        .get("len")
+        .or_else(|| v.get("size"))
+        .and_then(|x| x.as_u64())
+    {
+        return Some(n);
+    }
+    for key in ["data", "bytes_hex", "hex", "bytes"] {
+        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+            let trimmed = s.trim();
+            let hex = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            let digits: usize = hex.bytes().filter(|b| b.is_ascii_hexdigit()).count();
+            if digits >= 2 {
+                return Some((digits / 2) as u64);
+            }
+        }
+        if let Some(arr) = v.get(key).and_then(|x| x.as_array()) {
+            return Some(arr.len() as u64);
+        }
+    }
+    None
+}
+
+/// Human-readable one-line summary for a transient `GATE` row in the Memory rail.
+/// Never surfaces raw JSON argument payloads.
+pub fn format_gate_op_summary(p: &PauseInfo, addr: Option<u64>, len: Option<u64>) -> String {
+    let tool = p.tool.as_deref().unwrap_or("write_memory");
+    if let Some(mp) = p.memory_preview.as_ref() {
+        return format!("{tool} {} +{} B", format_addr_compact(mp.addr), mp.len);
+    }
+    match (addr, len) {
+        (Some(a), Some(n)) => format!("{tool} {} +{n} B", format_addr_compact(a)),
+        (Some(a), None) => format!("{tool} {}", format_addr_compact(a)),
+        (None, Some(n)) => format!("{tool} +{n} B"),
+        (None, None) => {
+            let trimmed = p.summary.trim();
+            if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
+                format!("{tool} (pending)")
+            } else {
+                tool_summary(tool, trimmed)
+            }
+        }
+    }
 }
 
 /// Returns `true` if a Review `evidence_ops` tool routes to the Memory tab.
@@ -887,21 +969,14 @@ pub fn extract_hex_addr(text: &str) -> Option<u64> {
     let lower = text.to_ascii_lowercase();
     let idx = lower.find("0x")?;
     let rest = &lower[idx + 2..];
-    let hex_digits: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_hexdigit())
-        .collect();
+    let hex_digits: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
     if hex_digits.is_empty() {
         return None;
     }
     u64::from_str_radix(&hex_digits, 16).ok()
 }
 
-fn op_from_review_evidence(
-    ev: &OpChipDto,
-    rev: u32,
-    regions: &[MemoryRegionItem],
-) -> MemoryOpItem {
+fn op_from_review_evidence(ev: &OpChipDto, rev: u32, regions: &[MemoryRegionItem]) -> MemoryOpItem {
     let is_write = ev.tool.eq_ignore_ascii_case("write_memory");
     let addr = extract_hex_addr(&ev.summary);
     let region_label = addr

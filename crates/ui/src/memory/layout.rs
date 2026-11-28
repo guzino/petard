@@ -230,21 +230,28 @@ pub fn resolve_hex_density_for(
     let max_chars = (usable / char_w.max(1.0)).floor() as usize;
     let fits = |bpr: usize, ascii: bool| row_chars(bpr, ascii, addr_chars) <= max_chars;
     let ladder: &[(usize, bool)] = match pref {
-        RowWidthPref::Auto | RowWidthPref::Bytes16 => {
-            &[(16, true), (16, false), (8, true), (8, false), (4, true)]
-        }
+        RowWidthPref::Auto => &[(16, true), (8, true), (8, false), (4, true)],
+        RowWidthPref::Bytes16 => &[(16, true), (16, false), (8, true), (8, false), (4, true)],
         RowWidthPref::Bytes8 => &[(8, true), (8, false), (4, true)],
-    };
-    let ladder = if pref == RowWidthPref::Auto {
-        &[(16, true), (8, true), (8, false), (4, true)][..]
-    } else {
-        ladder
     };
     ladder
         .iter()
         .copied()
         .find(|&(b, a)| fits(b, a))
         .unwrap_or((4, false))
+}
+
+/// Compact chip label showing both the active `RowWidthPref` and the resolved byte density,
+/// so cycling `W` is always visible even when a narrow dock forces degradation.
+pub fn density_label(pref: RowWidthPref, bytes_per_row: usize, show_ascii: bool) -> String {
+    let ascii = if show_ascii { "+A" } else { "" };
+    match pref {
+        RowWidthPref::Auto => format!("Auto {bytes_per_row}B{ascii}"),
+        RowWidthPref::Bytes8 if bytes_per_row == 8 => format!("8B{ascii}"),
+        RowWidthPref::Bytes8 => format!("8->{bytes_per_row}B{ascii}"),
+        RowWidthPref::Bytes16 if bytes_per_row == 16 => format!("16B{ascii}"),
+        RowWidthPref::Bytes16 => format!("16->{bytes_per_row}B{ascii}"),
+    }
 }
 
 /// Activity classification for a region group's left-edge bar, ordered by visual priority.
@@ -454,5 +461,33 @@ mod tests {
 
         g.rwx = true;
         assert_eq!(RegionActivity::from_group(&g), RegionActivity::Rwx);
+    }
+
+    #[test]
+    fn density_label_distinguishes_all_w_cycle_states_when_docked_or_collapsed() {
+        let cw = 7.0;
+        // Narrow docked width where only (8, true) fits for all three preferences.
+        let docked_w = row_chars(8, true, ADDR_CHARS) as f32 * cw + HEX_SCROLLBAR_W + 4.0;
+        let mut labels = Vec::new();
+        let mut pref = RowWidthPref::Auto;
+        for _ in 0..3 {
+            let (bpr, ascii) = resolve_hex_density(docked_w, cw, pref);
+            assert_eq!((bpr, ascii), (8, true));
+            labels.push(density_label(pref, bpr, ascii));
+            pref = pref.next();
+        }
+        assert_eq!(labels, vec!["Auto 8B+A", "8B+A", "16->8B+A"]);
+
+        // Collapsed 1280 width where (16, false) fits but (16, true) does not.
+        let collapsed_w = row_chars(16, false, ADDR_CHARS) as f32 * cw + HEX_SCROLLBAR_W + 4.0;
+        let (a_bpr, a_ascii) = resolve_hex_density(collapsed_w, cw, RowWidthPref::Auto);
+        let (e_bpr, e_ascii) = resolve_hex_density(collapsed_w, cw, RowWidthPref::Bytes16);
+        assert_eq!((a_bpr, a_ascii), (8, true));
+        assert_eq!((e_bpr, e_ascii), (16, false));
+        assert_eq!(
+            density_label(RowWidthPref::Auto, a_bpr, a_ascii),
+            "Auto 8B+A"
+        );
+        assert_eq!(density_label(RowWidthPref::Bytes16, e_bpr, e_ascii), "16B");
     }
 }

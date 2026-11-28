@@ -823,14 +823,41 @@ fn draw_guards_section(
         }
     });
     if let Some(st) = model.live.as_ref().and_then(|l| l.guard_status.as_ref()) {
+        let dismissible = !matches!(st, super::live::GuardStatus::Sending);
         let (txt, color) = match st {
             super::live::GuardStatus::Sending => ("Sending...".to_string(), t.muted),
             super::live::GuardStatus::Added(id) => (format!("Added {id}"), t.ok),
             super::live::GuardStatus::Removed(id) => (format!("Removed {id}"), t.muted),
             super::live::GuardStatus::Failed(e) => (format!("Failed: {e}"), t.danger),
         };
-        let r = ui.add(egui::Label::new(RichText::new(&txt).size(10.0).color(color)).truncate());
-        report.record("rail", col_rect, r.rect);
+        ui.horizontal(|ui| {
+            ui.set_max_width(width);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let lbl_w = if dismissible {
+                (width - 20.0).max(24.0)
+            } else {
+                width
+            };
+            let r = ui.add_sized(
+                Vec2::new(lbl_w, 15.0),
+                egui::Label::new(RichText::new(&txt).size(10.0).color(color)).truncate(),
+            );
+            report.record("rail", col_rect, r.rect);
+            if dismissible {
+                let x = ui
+                    .add(
+                        egui::Button::new(RichText::new("x").monospace().size(9.5).color(t.muted))
+                            .frame(false)
+                            .min_size(Vec2::new(14.0, 14.0)),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Dismiss");
+                report.record("rail", col_rect, x.rect);
+                if x.clicked() {
+                    state.dismiss_guard_status = true;
+                }
+            }
+        });
     }
 
     if model.guards.is_empty() {
@@ -906,7 +933,7 @@ fn draw_guards_section(
                 Pos2::new(text_right.max(text_left + 12.0), rect.bottom()),
             );
             let label = match g.memory.as_ref() {
-                Some(m) => format!("{} +{} {}", format_addr_compact(m.addr), m.len, g.text),
+                Some(m) => format!("{} +{} {}", format_guard_addr(m.addr), m.len, g.text),
                 None => g.text.clone(),
             };
             paint_single_line(
@@ -964,6 +991,12 @@ fn draw_guards_section(
             }
         }
     }
+}
+
+/// Formats a guard row address without leading-zero padding so narrow past-target rows
+/// keep meaningful digits visible instead of truncating to `0x0000...`.
+pub fn format_guard_addr(addr: u64) -> String {
+    format!("0x{addr:x}")
 }
 
 /// A memory guard bound to a target other than the one on screen (an earlier run's pid).
@@ -1116,5 +1149,12 @@ mod tests {
 
         s.rwx = true;
         assert_eq!(segment_activity(&s), RegionActivity::Rwx);
+    }
+
+    #[test]
+    fn format_guard_addr_drops_leading_zeros_for_narrow_past_target_rows() {
+        assert_eq!(format_guard_addr(0x4040c0), "0x4040c0");
+        assert_eq!(format_guard_addr(0x7fff_1234_5678), "0x7fff12345678");
+        assert_eq!(format_guard_addr(0), "0x0");
     }
 }
