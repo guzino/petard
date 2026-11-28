@@ -40,7 +40,7 @@ fn preview_cap(raw: &str) -> Option<String> {
 }
 
 fn active_assistant_mut(st: &mut HostState, msg_id: Option<u64>) -> Option<&mut ChatMessage> {
-    if let Some(id) = msg_id {
+    if let Some(id) = msg_id.map(|id| st.assistant_segment_id(id)) {
         if st.chat.iter().any(|m| m.id == id) {
             return st.chat_msg_mut(id);
         }
@@ -340,6 +340,7 @@ fn is_host_synthesized_reply(text: &str) -> bool {
         || t.starts_with("Running model")
         || t.starts_with("Turn complete")
         || t.starts_with("Stub turn complete")
+        || t == crate::STEER_SEGMENT_TEXT
         || t.strip_prefix("Completed ")
             .and_then(|rest| rest.strip_suffix(" tool call(s)."))
             .is_some_and(|n| n.parse::<u64>().is_ok())

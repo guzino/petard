@@ -669,6 +669,8 @@ fn assistant_message(
         };
         let text = live.unwrap_or_else(|| placeholder_fallback(&msg.text).to_string());
         ui.add(Label::new(RichText::new(text).size(13.5).color(t.muted).italics()).wrap());
+    } else if msg.is_steer_segment() {
+        ui.add(Label::new(RichText::new(&msg.text).size(12.0).color(t.muted).italics()).wrap());
     } else {
         let md_out = markdown::render(
             ui,
@@ -1541,6 +1543,71 @@ mod tests {
         steer.status = Some("steer_undelivered".into());
         let shapes = run_stream_at(&ctx, Vec2::new(900.0, 400.0), 686.0, &[steer], &mut state);
         assert!(shapes.contains("Steer (undelivered)"));
+    }
+
+    /// #145: host transcript after two mid-turn steers. The live status line belongs to the
+    /// running segment below the steers; the sealed segment above is a quiet note.
+    #[test]
+    fn live_status_renders_below_mid_turn_steers_not_in_the_sealed_segment() {
+        let msgs: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+            { "id": 1, "role": "user", "text": "inspect", "turn_id": "t-1" },
+            {
+                "id": 2, "role": "assistant", "text": "Steered; continuing below.",
+                "turn_id": "t-1", "status": "segment",
+                "tool_steps": [{ "id": "c1", "round": 1, "name": "read_memory", "status": "ok" }]
+            },
+            { "id": 3, "role": "user", "text": "check rsp first", "turn_id": "t-1", "status": "steer" },
+            { "id": 5, "role": "user", "text": "then dump the stack", "turn_id": "t-1", "status": "steer" },
+            {
+                "id": 6, "role": "assistant", "text": "Running model turn...",
+                "turn_id": "t-1", "status": "running",
+                "tool_steps": [{ "id": "c3", "round": 3, "name": "exec_test", "status": "running" }]
+            }
+        ]))
+        .unwrap();
+        assert!(msgs[1].is_steer_segment() && !msgs[1].is_placeholder());
+        assert!(msgs[4].is_placeholder() && !msgs[4].is_steer_segment());
+
+        let ctx = egui::Context::default();
+        let mut state = StreamState::default();
+        let mut snap = RunSnapshot {
+            state: RunState::Running,
+            substate: Some(RunSubstate::WaitingTool),
+            ..Default::default()
+        };
+        snap.rounds.used = 3;
+        snap.rounds.budget = 8;
+        state.sync_live_run(Some(&snap));
+        let mut res = None;
+        for _ in 0..2 {
+            res = Some(run_stream_docked(&ctx, 900.0, &msgs, &mut state));
+        }
+        let (out, _) = res.unwrap();
+        let rect_of = |pred: &dyn Fn(&str) -> bool| {
+            out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(ts) if pred(ts.galley.text()) => {
+                    Some(Rect::from_min_size(ts.pos, ts.galley.size()))
+                }
+                _ => None,
+            })
+        };
+        let note = rect_of(&|s| s == "Steered; continuing below.").expect("segment note");
+        let steer2 = rect_of(&|s| s == "then dump the stack").expect("second steer");
+        let live = rect_of(&|s| s.starts_with("Running exec_test")).expect("live status line");
+        assert!(
+            note.bottom() <= steer2.top(),
+            "sealed segment sits above the steers"
+        );
+        assert!(
+            steer2.bottom() <= live.top(),
+            "live work renders below the last steer"
+        );
+        let shapes = format!("{:?}", out.shapes);
+        assert_eq!(
+            shapes.matches("Running exec_test").count(),
+            1,
+            "one live line"
+        );
     }
 
     #[test]

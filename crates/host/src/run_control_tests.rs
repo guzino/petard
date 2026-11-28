@@ -2342,17 +2342,23 @@ async fn c0_chat_steer_delivers_user_steer_and_records_thinking_steps_usage_and_
         "expected /events/chat_state push: {seen:?}"
     );
 
-    // Verify structured ChatMessage fields on the assistant message.
+    // The steer sealed the pre-steer segment; the gated step, later thinking, total usage
+    // and the final reply live in the segment opened below the steer (#145).
     let st = state.lock().await;
-    let asst = st.chat.iter().find(|m| m.id == assistant_id).unwrap();
+    let sealed = st.chat.iter().find(|m| m.id == assistant_id).unwrap();
+    assert_eq!(sealed.status.as_deref(), Some("segment"));
+    assert_eq!(sealed.thinking.len(), 1);
+    assert_eq!(sealed.thinking[0].text, "inspecting target memory");
+    assert!(sealed.tool_steps.is_empty());
+    let asst = st.chat.last().unwrap();
+    assert_eq!(asst.role, "assistant");
     assert_eq!(asst.text, "done with steer");
     assert_eq!(asst.status.as_deref(), Some("final"));
     assert_eq!(asst.agent_id, "primary");
     assert_eq!(asst.rounds, Some(2));
     assert!(asst.duration_ms.is_some());
-    assert_eq!(asst.thinking.len(), 2);
-    assert_eq!(asst.thinking[0].text, "inspecting target memory");
-    assert_eq!(asst.thinking[1].text, "incorporating user steer");
+    assert_eq!(asst.thinking.len(), 1);
+    assert_eq!(asst.thinking[0].text, "incorporating user steer");
     assert_eq!(asst.tool_steps.len(), 1);
     assert_eq!(asst.tool_steps[0].name, "write_memory");
     assert_eq!(asst.tool_steps[0].status, "ok");
@@ -2365,6 +2371,191 @@ async fn c0_chat_steer_delivers_user_steer_and_records_thinking_steps_usage_and_
             reasoning_tokens: None,
         })
     );
+}
+
+fn read_call(id: &str) -> provider::ScriptToolCall {
+    provider::ScriptToolCall {
+        id: Some(id.into()),
+        name: "read_memory".into(),
+        arguments: json!({ "addr": "0x401000", "len": 4 }),
+    }
+}
+
+/// #145: a turn reads, pauses at a MutationGate write, receives `steers` mid-turn, then reads
+/// again and replies. Returns the final transcript (user + assistant rows only).
+async fn run_mid_turn_steers(steers: &[&str]) -> (Vec<ChatMessage>, Vec<Vec<provider::ChatMsg>>) {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let steps = vec![
+        provider::ScriptStep {
+            tool_calls: vec![read_call("call-pre-read")],
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            tool_calls: vec![provider::ScriptToolCall {
+                id: Some("call-gated-write".into()),
+                name: "write_memory".into(),
+                arguments: json!({ "addr": "0x401000", "data": "90" }),
+            }],
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            tool_calls: vec![read_call("call-post-read")],
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("post-steer reply".into()),
+            ..Default::default()
+        },
+    ];
+    let model_cfg = ModelConfig::scripted(steps);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.debugger.attached = true;
+    st.debugger.pid = Some(9393);
+    st.run.default_mode = Mode::MutationGate;
+    st.project = Some(c0_chat_project("steer-order"));
+    let state = Arc::new(Mutex::new(st));
+
+    let (code, start_body) = handle_chat_post(&state, &json!({ "message": "inspect" })).await;
+    assert_eq!(code, 200, "{start_body}");
+    let turn_id = start_body["turn_id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let gate = loop {
+        let run = state.lock().await.run_json();
+        if run["state"] == "paused" {
+            break pause_id(&run);
+        }
+        assert!(Instant::now() < deadline, "never paused");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    for (n, text) in steers.iter().enumerate() {
+        let (sc, sb) =
+            handle_chat_steer(&state, &json!({ "message": text, "turn_id": turn_id })).await;
+        assert_eq!(sc, 200, "{sb}");
+        let st = state.lock().await;
+        let tail = st.chat.last().unwrap();
+        assert_eq!(
+            (tail.role.as_str(), tail.status.as_deref()),
+            ("assistant", Some("running")),
+            "steer {n}: live segment must sit below the steer"
+        );
+        let steer_idx = st
+            .chat
+            .iter()
+            .position(|m| m.id == sb["message_id"])
+            .unwrap();
+        assert_eq!(
+            steer_idx + 2,
+            st.chat.len(),
+            "steer {n} sits right above it"
+        );
+        assert_eq!(tail.tool_steps.len(), 1, "gated step moved below steer {n}");
+        assert_eq!(tail.tool_steps[0].id, "call-gated-write");
+        assert!(matches!(
+            tail.tool_steps[0].status.as_str(),
+            "running" | "gated"
+        ));
+        assert_eq!(st.turn_inbox.len(), n + 1, "inbox delivery unchanged");
+    }
+
+    let (ac, ab) = handle_run_control(
+        &state,
+        &json!({ "action": "resume", "request_id": rid(), "turn_id": turn_id, "pause_id": gate }),
+    )
+    .await;
+    assert_eq!(ac, 200, "{ab}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if state.lock().await.turn.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "turn never finished");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let st = state.lock().await;
+    assert!(st.turn_inbox.is_empty());
+    let chat = st
+        .chat
+        .iter()
+        .filter(|m| m.role == "user" || m.role == "assistant")
+        .cloned()
+        .collect();
+    (chat, model_cfg.script_log_snapshot())
+}
+
+fn step_names(msg: &ChatMessage) -> Vec<(&str, &str)> {
+    msg.tool_steps
+        .iter()
+        .map(|s| (s.id.as_str(), s.status.as_str()))
+        .collect()
+}
+
+#[tokio::test]
+async fn c0_one_mid_turn_steer_keeps_post_steer_work_below_the_steer() {
+    let (chat, log) = run_mid_turn_steers(&["check rsp first"]).await;
+    let shape: Vec<_> = chat
+        .iter()
+        .map(|m| (m.role.as_str(), m.status.as_deref()))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            ("user", None),
+            ("assistant", Some("segment")),
+            ("user", Some("steer")),
+            ("assistant", Some("final")),
+        ]
+    );
+    assert_eq!(step_names(&chat[1]), [("call-pre-read", "ok")]);
+    assert_eq!(chat[2].text, "check rsp first");
+    assert_eq!(
+        step_names(&chat[3]),
+        [("call-gated-write", "ok"), ("call-post-read", "ok")]
+    );
+    assert_eq!(chat[3].text, "post-steer reply");
+    assert_eq!(chat[3].rounds, Some(4));
+    assert!(log[2]
+        .iter()
+        .any(|m| m.role == "user" && m.content.as_deref() == Some("[User steer] check rsp first")));
+}
+
+#[tokio::test]
+async fn c0_two_mid_turn_steers_stack_above_one_live_segment() {
+    let (chat, log) = run_mid_turn_steers(&["check rsp first", "then dump the stack"]).await;
+    let shape: Vec<_> = chat
+        .iter()
+        .map(|m| (m.role.as_str(), m.status.as_deref()))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            ("user", None),
+            ("assistant", Some("segment")),
+            ("user", Some("steer")),
+            ("user", Some("steer")),
+            ("assistant", Some("final")),
+        ],
+        "no empty sealed bubble between steers that land at one gate"
+    );
+    assert_eq!(step_names(&chat[1]), [("call-pre-read", "ok")]);
+    assert_eq!(
+        step_names(&chat[4]),
+        [("call-gated-write", "ok"), ("call-post-read", "ok")]
+    );
+    assert_eq!(chat[4].text, "post-steer reply");
+    for steer in [
+        "[User steer] check rsp first",
+        "[User steer] then dump the stack",
+    ] {
+        assert!(
+            log[2]
+                .iter()
+                .any(|m| m.role == "user" && m.content.as_deref() == Some(steer)),
+            "{steer} delivered before round 3"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3011,6 +3202,8 @@ async fn history_replay_skips_host_synthesized_assistant_texts() {
                 Some("final"),
             ),
             ("user", "third ask", None),
+            ("assistant", STEER_SEGMENT_TEXT, Some("segment")),
+            ("user", "steer", Some("steer")),
             (
                 "assistant",
                 "Completed 18 tool call(s) and patched db.rs.",
