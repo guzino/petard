@@ -288,8 +288,59 @@ pub fn draw_steer_upper_chrome(
     }
 }
 
-/// Renders the sticky bottom Steer action row (`Reject`, `+ Constraint`, `Approve rev N` ->
-/// `Approved ✓` + `Export ▾`), always pinned as the last strip in the Human Review panel.
+/// Island row gap. Same 6 pt as the silk gutter and the accountability strip.
+pub const STEER_ROW_GAP: f32 = 6.0;
+pub const STEER_BUTTON_H: f32 = 30.0;
+/// Widths that hold the full label. A narrower slot is what clipped "Reset changes" to "Res".
+pub const STEER_REJECT_W: f32 = 84.0;
+pub const STEER_RESET_W: f32 = 136.0;
+pub const STEER_CONSTRAINT_W: f32 = 108.0;
+pub const STEER_FORCE_W: f32 = 128.0;
+pub const STEER_APPROVE_W: f32 = 156.0;
+pub const STEER_EXPORT_W: f32 = 96.0;
+pub const STEER_APPROVED_W: f32 = 180.0;
+const STEER_ROW_TOP: f32 = 4.0;
+
+/// How many lines the action row needs so every label stays intact at `inner_w`.
+pub fn steer_action_row_count(inner_w: f32, approved: bool) -> u32 {
+    let mut widths = vec![STEER_REJECT_W, STEER_RESET_W, STEER_CONSTRAINT_W];
+    if approved {
+        widths.push(STEER_APPROVED_W);
+        widths.push(STEER_EXPORT_W);
+    } else {
+        widths.push(STEER_FORCE_W);
+        widths.push(STEER_APPROVE_W);
+    }
+    if inner_w <= 0.0 {
+        return widths.len() as u32;
+    }
+    let mut rows = 1u32;
+    let mut used = 0.0f32;
+    for w in widths {
+        let gap = if used == 0.0 { 0.0 } else { STEER_ROW_GAP };
+        if used > 0.0 && used + gap + w > inner_w + 0.5 {
+            rows += 1;
+            used = w;
+        } else {
+            used += gap + w;
+        }
+    }
+    rows
+}
+
+/// One line stays 40 px, matching `pane::STEER_ACTION_ROW_HEIGHT`. A narrow pane grows by full
+/// button rows plus the 6 pt gap.
+pub fn steer_action_row_height(inner_w: f32, approved: bool) -> f32 {
+    let rows = steer_action_row_count(inner_w, approved).max(1);
+    let content = STEER_ROW_TOP
+        + STEER_BUTTON_H * rows as f32
+        + STEER_ROW_GAP * rows.saturating_sub(1) as f32;
+    content.max(40.0)
+}
+
+/// Renders the sticky bottom Steer action row (`Reject`, `Reset changes`, `+ Constraint`,
+/// `Force approve`, `Approve rev N`, or `Approved` + `Export`). Labels stay whole. A narrow
+/// pane wraps onto another line instead of overlapping.
 pub fn draw_steer_action_row(
     ui: &mut Ui,
     t: &Tokens,
@@ -297,14 +348,218 @@ pub fn draw_steer_action_row(
     state: &mut ReviewViewState,
     actions: &mut Vec<ReviewAction>,
 ) {
-    ui.add_space(4.0);
+    ui.add_space(STEER_ROW_TOP);
 
     let busy = state.action_in_flight;
     let is_approved = matches!(
         view.status,
         ProjectionStatus::Approved | ProjectionStatus::Exported
     );
+    let width = ui.available_width();
+    if steer_action_row_count(width, is_approved) <= 1 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = STEER_ROW_GAP;
+            draw_reject_button(ui, t, view, state, busy, is_approved);
+            draw_reset_button(ui, t, view, actions, busy);
+            draw_constraint_button(ui, t, state, busy);
+            let rest = ui.available_width().max(0.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(rest, STEER_BUTTON_H),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = STEER_ROW_GAP;
+                    draw_decision_cluster(ui, t, view, state, actions, busy, is_approved);
+                },
+            );
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(STEER_ROW_GAP, STEER_ROW_GAP);
+            draw_reject_button(ui, t, view, state, busy, is_approved);
+            draw_reset_button(ui, t, view, actions, busy);
+            draw_constraint_button(ui, t, state, busy);
+            draw_decision_cluster_reading_order(ui, t, view, state, actions, busy, is_approved);
+        });
+    }
+}
+
+fn draw_reject_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    busy: bool,
+    is_approved: bool,
+) {
     let can_reject = !busy && view.revision > 0 && !is_approved;
+    let reject_btn = egui::Button::new(
+        RichText::new(format!("{}  Reject", icons::REJECT))
+            .size(12.5)
+            .color(if can_reject { t.ink } else { t.muted }),
+    )
+    .fill(t.bg_elevated)
+    .stroke(Stroke::new(
+        1.0_f32,
+        if can_reject {
+            t.danger.gamma_multiply(0.75)
+        } else {
+            t.border.gamma_multiply(0.5)
+        },
+    ))
+    .corner_radius(CornerRadius::same(5))
+    .min_size(Vec2::new(STEER_REJECT_W, STEER_BUTTON_H));
+    if ui.add_enabled(can_reject, reject_btn).clicked() {
+        state.open_reject_form();
+    }
+}
+
+fn draw_reset_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    actions: &mut Vec<ReviewAction>,
+    busy: bool,
+) {
+    let can_reset = reset_changes_button_enabled(
+        view.status,
+        view.working_tree_dirty,
+        !view.files.is_empty(),
+        busy,
+    );
+    let reset_btn = egui::Button::new(
+        RichText::new("Reset changes")
+            .size(12.0)
+            .color(if can_reset { t.ink } else { t.muted }),
+    )
+    .fill(t.bg_elevated)
+    .stroke(Stroke::new(
+        1.0_f32,
+        if can_reset {
+            t.border
+        } else {
+            t.border.gamma_multiply(0.5)
+        },
+    ))
+    .corner_radius(CornerRadius::same(5))
+    .min_size(Vec2::new(STEER_RESET_W, STEER_BUTTON_H));
+    let reset_resp = ui.add_enabled(can_reset, reset_btn);
+    if reset_resp.clicked() {
+        actions.push(ReviewAction::ResetChanges);
+    }
+    if !can_reset {
+        reset_resp.on_disabled_hover_text(if busy {
+            "Action in flight"
+        } else {
+            "Working tree already matches the review baseline"
+        });
+    }
+}
+
+fn draw_constraint_button(ui: &mut Ui, t: &Tokens, state: &mut ReviewViewState, busy: bool) {
+    let constraint_btn = egui::Button::new(RichText::new("+ Constraint").size(12.0).color(t.cyan))
+        .fill(t.bg_elevated)
+        .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.65)))
+        .corner_radius(CornerRadius::same(5))
+        .min_size(Vec2::new(STEER_CONSTRAINT_W, STEER_BUTTON_H));
+    if ui.add_enabled(!busy, constraint_btn).clicked() {
+        state.open_constraint_form();
+    }
+}
+
+/// Right-to-left: Approve (or Export) is the rightmost control, Force approve sits on its left.
+fn draw_decision_cluster(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+    busy: bool,
+    is_approved: bool,
+) {
+    if is_approved {
+        draw_export_menu_and_badge(ui, t, view.revision, busy, actions);
+    } else {
+        draw_approve_button(ui, t, view, state, actions, busy);
+        draw_force_button(ui, t, view, state, actions, busy);
+    }
+}
+
+/// Reading order for a wrapped row: Force approve, then Approve. Export follows the Approved label.
+fn draw_decision_cluster_reading_order(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+    busy: bool,
+    is_approved: bool,
+) {
+    if is_approved {
+        ui.allocate_ui(Vec2::new(STEER_APPROVED_W, STEER_BUTTON_H), |ui| {
+            ui.label(
+                RichText::new(format!("Approved {} rev {}", icons::APPROVE, view.revision))
+                    .size(11.5)
+                    .strong()
+                    .color(t.ok),
+            );
+        });
+        draw_export_button(ui, view.revision, busy, actions);
+    } else {
+        draw_force_button(ui, t, view, state, actions, busy);
+        draw_approve_button(ui, t, view, state, actions, busy);
+    }
+}
+
+fn draw_force_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+    busy: bool,
+) {
+    let can_force = force_approve_button_enabled(view, state.stale_approve_error.is_some(), busy);
+    let force_btn = egui::Button::new(
+        RichText::new("Force approve")
+            .size(12.0)
+            .color(if can_force { t.ink } else { t.muted }),
+    )
+    .fill(t.bg_elevated)
+    .stroke(Stroke::new(
+        1.0_f32,
+        if can_force {
+            t.border
+        } else {
+            t.border.gamma_multiply(0.5)
+        },
+    ))
+    .corner_radius(CornerRadius::same(5))
+    .min_size(Vec2::new(STEER_FORCE_W, STEER_BUTTON_H));
+    let force_resp = ui.add_enabled(can_force, force_btn);
+    if force_resp.clicked() {
+        actions.push(ReviewAction::ForceApprove {
+            revision: view.revision,
+        });
+    }
+    if !can_force {
+        force_resp.on_disabled_hover_text(if busy {
+            "Action in flight"
+        } else if view.revision == 0 {
+            "Nothing changed since the review baseline"
+        } else {
+            "Force approve is for a stale or unproposed tree"
+        });
+    }
+}
+
+fn draw_approve_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+    busy: bool,
+) {
     let can_approve = approve_button_enabled(
         view.revision,
         view.status,
@@ -312,150 +567,41 @@ pub fn draw_steer_action_row(
         state.stale_approve_error.is_some(),
         busy,
     );
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-
-        let reject_btn = egui::Button::new(
-            RichText::new(format!("{}  Reject", icons::REJECT))
-                .size(12.5)
-                .color(if can_reject { t.ink } else { t.muted }),
-        )
-        .fill(t.bg_elevated)
-        .stroke(Stroke::new(
-            1.0_f32,
-            if can_reject {
-                t.danger.gamma_multiply(0.75)
-            } else {
-                t.border.gamma_multiply(0.5)
-            },
-        ))
-        .corner_radius(CornerRadius::same(5))
-        .min_size(Vec2::new(78.0, 30.0));
-        if ui.add_enabled(can_reject, reject_btn).clicked() {
-            state.open_reject_form();
-        }
-
-        let can_reset = reset_changes_button_enabled(
-            view.status,
-            view.working_tree_dirty,
-            !view.files.is_empty(),
-            busy,
-        );
-        let reset_btn = egui::Button::new(
-            RichText::new("Reset changes")
-                .size(12.0)
-                .color(if can_reset { t.ink } else { t.muted }),
-        )
-        .fill(t.bg_elevated)
-        .stroke(Stroke::new(
-            1.0_f32,
-            if can_reset {
-                t.border
-            } else {
-                t.border.gamma_multiply(0.5)
-            },
-        ))
-        .corner_radius(CornerRadius::same(5))
-        .min_size(Vec2::new(108.0, 30.0));
-        let reset_resp = ui.add_enabled(can_reset, reset_btn);
-        if reset_resp.clicked() {
-            actions.push(ReviewAction::ResetChanges);
-        }
-        if !can_reset {
-            reset_resp.on_disabled_hover_text(if busy {
-                "Action in flight"
-            } else {
-                "Working tree already matches the review baseline"
-            });
-        }
-
-        let constraint_btn =
-            egui::Button::new(RichText::new("+ Constraint").size(12.0).color(t.cyan))
-                .fill(t.bg_elevated)
-                .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.65)))
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(92.0, 30.0));
-        if ui.add_enabled(!busy, constraint_btn).clicked() {
-            state.open_constraint_form();
-        }
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if is_approved {
-                draw_export_menu_and_badge(ui, t, view.revision, busy, actions);
-            } else {
-                let label = if view.revision > 0 {
-                    format!("{}  Approve rev {}", icons::APPROVE, view.revision)
-                } else {
-                    format!("{}  Approve", icons::APPROVE)
-                };
-                let approve_btn = egui::Button::new(
-                    RichText::new(label)
-                        .size(12.5)
-                        .strong()
-                        .color(if can_approve { Color32::WHITE } else { t.muted }),
-                )
-                .fill(if can_approve {
-                    t.purple_deep
-                } else {
-                    t.bg_elevated
-                })
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(118.0, 30.0));
-                let resp = ui.add_enabled(can_approve, approve_btn);
-                if resp.clicked() {
-                    actions.push(ReviewAction::Approve {
-                        revision: view.revision,
-                        note: None,
-                    });
-                }
-                if !can_approve {
-                    let tip = if view.working_tree_dirty || state.stale_approve_error.is_some() {
-                        "Working tree changed since proposed revision - review delta first"
-                    } else if view.status != ProjectionStatus::Proposed {
-                        "Only a Proposed revision can be approved"
-                    } else {
-                        "Action in flight"
-                    };
-                    resp.on_disabled_hover_text(tip);
-                }
-
-                let can_force =
-                    force_approve_button_enabled(view, state.stale_approve_error.is_some(), busy);
-                let force_btn = egui::Button::new(
-                    RichText::new("Force approve")
-                        .size(12.0)
-                        .color(if can_force { t.ink } else { t.muted }),
-                )
-                .fill(t.bg_elevated)
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if can_force {
-                        t.border
-                    } else {
-                        t.border.gamma_multiply(0.5)
-                    },
-                ))
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(112.0, 30.0));
-                let force_resp = ui.add_enabled(can_force, force_btn);
-                if force_resp.clicked() {
-                    actions.push(ReviewAction::ForceApprove {
-                        revision: view.revision,
-                    });
-                }
-                if !can_force {
-                    force_resp.on_disabled_hover_text(if busy {
-                        "Action in flight"
-                    } else if view.revision == 0 {
-                        "Nothing changed since the review baseline"
-                    } else {
-                        "Force approve is for a stale or unproposed tree"
-                    });
-                }
-            }
+    let label = if view.revision > 0 {
+        format!("{}  Approve rev {}", icons::APPROVE, view.revision)
+    } else {
+        format!("{}  Approve", icons::APPROVE)
+    };
+    let approve_btn = egui::Button::new(
+        RichText::new(label)
+            .size(12.5)
+            .strong()
+            .color(if can_approve { Color32::WHITE } else { t.muted }),
+    )
+    .fill(if can_approve {
+        t.purple_deep
+    } else {
+        t.bg_elevated
+    })
+    .corner_radius(CornerRadius::same(5))
+    .min_size(Vec2::new(STEER_APPROVE_W, STEER_BUTTON_H));
+    let resp = ui.add_enabled(can_approve, approve_btn);
+    if resp.clicked() {
+        actions.push(ReviewAction::Approve {
+            revision: view.revision,
+            note: None,
         });
-    });
+    }
+    if !can_approve {
+        let tip = if view.working_tree_dirty || state.stale_approve_error.is_some() {
+            "Working tree changed since proposed revision - review delta first"
+        } else if view.status != ProjectionStatus::Proposed {
+            "Only a Proposed revision can be approved"
+        } else {
+            "Action in flight"
+        };
+        resp.on_disabled_hover_text(tip);
+    }
 }
 
 /// Pure guard for enabling `Approve rev N`.
@@ -934,46 +1080,58 @@ fn draw_export_menu_and_badge(
     busy: bool,
     actions: &mut Vec<ReviewAction>,
 ) {
-    ui.add_enabled_ui(!busy, |ui| {
-        ui.menu_button(
-            RichText::new("Export v")
-                .size(12.0)
+    draw_export_button(ui, revision, busy, actions);
+    ui.allocate_ui(Vec2::new(STEER_APPROVED_W, STEER_BUTTON_H), |ui| {
+        ui.label(
+            RichText::new(format!("Approved {} rev {revision}", icons::APPROVE))
+                .size(11.5)
                 .strong()
-                .color(Color32::WHITE),
+                .color(t.ok),
+        );
+    });
+}
+
+fn draw_export_button(ui: &mut Ui, revision: u32, busy: bool, actions: &mut Vec<ReviewAction>) {
+    ui.add_enabled_ui(!busy, |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(STEER_EXPORT_W, STEER_BUTTON_H),
+            Layout::left_to_right(Align::Center),
             |ui| {
-                if ui.button("Copy Patch (git apply)").clicked() {
-                    actions.push(ReviewAction::CopyPatch { revision });
-                    ui.close_menu();
-                }
-                if ui
-                    .button("Download Patch (/review/ACCEPTED.rev-N.patch)")
-                    .clicked()
-                {
-                    actions.push(ReviewAction::Export {
-                        revision,
-                        mode: ExportMode::Patch,
-                    });
-                    ui.close_menu();
-                }
-                if ui
-                    .button(format!("Commit to Local Branch (petard/rev-{revision})"))
-                    .clicked()
-                {
-                    actions.push(ReviewAction::Export {
-                        revision,
-                        mode: ExportMode::Branch,
-                    });
-                    ui.close_menu();
-                }
+                ui.menu_button(
+                    RichText::new("Export")
+                        .size(12.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                    |ui| {
+                        if ui.button("Copy Patch (git apply)").clicked() {
+                            actions.push(ReviewAction::CopyPatch { revision });
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button("Download Patch (/review/ACCEPTED.rev-N.patch)")
+                            .clicked()
+                        {
+                            actions.push(ReviewAction::Export {
+                                revision,
+                                mode: ExportMode::Patch,
+                            });
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(format!("Commit to Local Branch (petard/rev-{revision})"))
+                            .clicked()
+                        {
+                            actions.push(ReviewAction::Export {
+                                revision,
+                                mode: ExportMode::Branch,
+                            });
+                            ui.close_menu();
+                        }
+                    },
+                );
             },
         );
     });
-    ui.label(
-        RichText::new(format!("Approved {} rev {revision}", icons::APPROVE))
-            .size(11.5)
-            .strong()
-            .color(t.ok),
-    );
 }
 
 fn short_text(s: &str, max: usize) -> String {
@@ -1180,5 +1338,45 @@ mod tests {
             true,
             true
         ));
+    }
+
+    #[test]
+    fn steer_row_wraps_on_a_narrow_pane_and_keeps_full_labels() {
+        let wide = steer_action_row_count(900.0, false);
+        assert_eq!(wide, 1);
+        assert_eq!(steer_action_row_height(900.0, false), 40.0);
+
+        let docked = 300.0;
+        let rows = steer_action_row_count(docked, false);
+        assert!(rows >= 2, "narrow pane should wrap, got {rows} rows");
+        assert!(steer_action_row_height(docked, false) > 40.0);
+
+        let widths = [
+            STEER_REJECT_W,
+            STEER_RESET_W,
+            STEER_CONSTRAINT_W,
+            STEER_FORCE_W,
+            STEER_APPROVE_W,
+        ];
+        for w in widths {
+            assert!(
+                w <= docked,
+                "a single label must fit the narrow pane: {w} > {docked}"
+            );
+        }
+        let mut used = 0.0f32;
+        let mut line = 1u32;
+        for w in widths {
+            let gap = if used == 0.0 { 0.0 } else { STEER_ROW_GAP };
+            if used > 0.0 && used + gap + w > docked + 0.5 {
+                line += 1;
+                used = w;
+            } else {
+                used += gap + w;
+            }
+            assert!(used <= docked + 0.5, "line {line} overflowed: {used}");
+        }
+        assert_eq!(line, rows);
+        assert!((STEER_ROW_GAP - 6.0).abs() < f32::EPSILON);
     }
 }

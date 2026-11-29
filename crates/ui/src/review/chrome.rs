@@ -224,7 +224,7 @@ fn draw_verification_pill(
 /// Renders the flat accountability strip above the sticky Steer Bar:
 /// - Clickable IR (purple logic / cyan memory) & Console op (cyan) evidence chips
 /// - Tests summary + expandable test list (with stale rev tags & failure details)
-/// - Snapshots chip + `+ Snap` + `Restore ▾` (disabled while live target attached)
+/// - Snapshots chip + `+ Snap` + `Restore` (disabled while live target attached)
 pub fn draw_accountability_strip(
     ui: &mut Ui,
     t: &Tokens,
@@ -552,27 +552,33 @@ fn draw_snapshots_controls(
         };
         ui.add_enabled(
             false,
-            egui::Button::new(RichText::new("Restore v").size(10.5).color(t.muted))
+            egui::Button::new(RichText::new("Restore").size(10.5).color(t.muted))
                 .fill(t.bg_elevated)
                 .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.6)))
                 .corner_radius(CornerRadius::same(4))
-                .min_size(Vec2::new(62.0, 19.0)),
+                .min_size(Vec2::new(88.0, 22.0)),
         )
         .on_disabled_hover_text(tip);
     } else {
-        ui.menu_button(RichText::new("Restore v").size(10.5).color(t.ink), |ui| {
-            for snap in &view.snapshots {
-                let item = if snap.note.is_empty() {
-                    format!("{} (IR v{})", snap.id, snap.ir_version)
-                } else {
-                    format!("{} - {}", snap.id, truncate_chars(&snap.note, 36))
-                };
-                if ui.button(item).clicked() {
-                    state.request_restore_confirm(snap.id.clone());
-                    ui.close_menu();
-                }
-            }
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(88.0, 22.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.menu_button(RichText::new("Restore").size(10.5).color(t.ink), |ui| {
+                    for snap in &view.snapshots {
+                        let item = if snap.note.is_empty() {
+                            format!("{} (IR v{})", snap.id, snap.ir_version)
+                        } else {
+                            format!("{} - {}", snap.id, truncate_chars(&snap.note, 36))
+                        };
+                        if ui.button(item).clicked() {
+                            state.request_restore_confirm(snap.id.clone());
+                            ui.close_menu();
+                        }
+                    }
+                });
+            },
+        );
     }
 }
 
