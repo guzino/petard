@@ -921,21 +921,32 @@ fn draw_header(
             state.tab = ReviewTab::Ir;
         }
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("-{}", view.stats.deletions))
-                    .monospace()
-                    .size(11.0)
-                    .color(t.danger),
-            );
-            ui.label(
-                RichText::new(format!("+{}", view.stats.additions))
-                    .monospace()
-                    .size(11.0)
-                    .color(t.ok),
-            );
-        });
+        if let Some((additions, deletions)) = open_header_totals(view) {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("-{deletions}"))
+                        .monospace()
+                        .size(11.0)
+                        .color(t.danger),
+                );
+                ui.label(
+                    RichText::new(format!("+{additions}"))
+                        .monospace()
+                        .size(11.0)
+                        .color(t.ok),
+                );
+            });
+        }
     });
+}
+
+/// Open-header green/red totals. Hidden when there is no stored revision and no diff,
+/// matching the collapsed strip.
+fn open_header_totals(view: &ProjectionViewDto) -> Option<(usize, usize)> {
+    if !shows_stored_revision_diff(view) {
+        return None;
+    }
+    Some((view.stats.additions, view.stats.deletions))
 }
 
 fn draw_delete_last_button(
@@ -1379,5 +1390,37 @@ mod tests {
             vertical_dividers.is_empty(),
             "unexpected vertical divider line in expanded review gutter: {vertical_dividers:?}"
         );
+    }
+
+    #[test]
+    fn open_header_hides_totals_when_no_revision_remains() {
+        use crate::review::feed::{DiffStatsDto, RevisionBriefDto};
+
+        let cleared = ProjectionViewDto {
+            status: ProjectionStatus::Evolving,
+            stats: DiffStatsDto {
+                additions: 14876,
+                deletions: 14123,
+                files: 6,
+                ..DiffStatsDto::default()
+            },
+            ..ProjectionViewDto::default()
+        };
+        assert_eq!(open_header_totals(&cleared), None);
+
+        let stored = ProjectionViewDto {
+            revision: 4,
+            stats: DiffStatsDto {
+                additions: 12,
+                deletions: 3,
+                ..DiffStatsDto::default()
+            },
+            history: vec![RevisionBriefDto {
+                rev: 4,
+                ..RevisionBriefDto::default()
+            }],
+            ..ProjectionViewDto::default()
+        };
+        assert_eq!(open_header_totals(&stored), Some((12, 3)));
     }
 }
