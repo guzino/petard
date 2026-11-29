@@ -4,10 +4,11 @@
 //! Host-local `github_read` tool: read public or private GitHub issues, pull requests,
 //! comments, changed files, and repository metadata via the GitHub REST API.
 //!
-//! Authentication uses `GITHUB_TOKEN`, `GH_TOKEN`, or `PETARD_GITHUB_TOKEN` from the
-//! `petard-host` environment. The token is only ever sent to `https://api.github.com`
-//! with redirects disabled so credentials cannot leak cross-host.
+//! Authentication comes from `GitHubTokenProvider` (`github_auth`). This milestone
+//! uses the headless env fallback only. The token is sent to the configured API
+//! host (production: `https://api.github.com`) with redirects disabled.
 
+use crate::github_auth::{EnvFallbackProvider, GitHubTokenProvider, ResolvedToken, TokenScope};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 use reqwest::redirect::Policy;
@@ -102,20 +103,15 @@ pub fn tool_schema() -> Value {
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct GitHubConfig {
     api_base: String,
-    token: Option<String>,
+    token: Option<ResolvedToken>,
     max_raw_bytes: usize,
 }
 
 impl GitHubConfig {
-    fn from_env() -> Self {
-        let token = ["GITHUB_TOKEN", "GH_TOKEN", "PETARD_GITHUB_TOKEN"]
-            .iter()
-            .find_map(|k| env::var(k).ok())
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+    fn production(token: Option<ResolvedToken>) -> Self {
         Self {
             api_base: GITHUB_API_BASE.to_string(),
             token,
@@ -150,11 +146,35 @@ enum Target {
     },
 }
 
+impl Target {
+    fn owner_repo(&self) -> (&str, &str) {
+        match self {
+            Target::Issue { owner, repo, .. }
+            | Target::Pull { owner, repo, .. }
+            | Target::ListIssues { owner, repo }
+            | Target::ListPulls { owner, repo }
+            | Target::Repo { owner, repo } => (owner, repo),
+        }
+    }
+}
+
 pub async fn run_tool(args: &Value) -> Result<Value> {
+    run_with_provider(args, &EnvFallbackProvider).await
+}
+
+async fn run_with_provider(
+    args: &Value,
+    provider: &(impl GitHubTokenProvider + ?Sized),
+) -> Result<Value> {
     if !is_enabled() {
         bail!("github_read is disabled by PETARD_GITHUB_TOOL_DISABLED");
     }
-    let cfg = GitHubConfig::from_env();
+    let target = resolve_target(args)?;
+    let (owner, repo) = target.owner_repo();
+    let token = provider
+        .resolve(None, owner, repo, TokenScope::ReadIssues)
+        .await?;
+    let cfg = GitHubConfig::production(token);
     run_with_config(args, &cfg).await
 }
 
@@ -444,6 +464,16 @@ fn validate_segment(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+fn bearer_stays_on_api_host(api_base: &str, url: &str) -> bool {
+    let Ok(base) = Url::parse(api_base) else {
+        return false;
+    };
+    let Ok(dest) = Url::parse(url) else {
+        return false;
+    };
+    dest.scheme() == base.scheme() && dest.host_str() == base.host_str()
+}
+
 async fn api_get_json(client: &reqwest::Client, cfg: &GitHubConfig, path: &str) -> Result<Value> {
     let base = cfg.api_base.trim_end_matches('/');
     let url = format!("{base}{path}");
@@ -451,8 +481,11 @@ async fn api_get_json(client: &reqwest::Client, cfg: &GitHubConfig, path: &str) 
         .get(&url)
         .header(ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
-    if let Some(token) = cfg.token.as_deref() {
-        req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(token) = cfg.token.as_ref() {
+        if !bearer_stays_on_api_host(&cfg.api_base, &url) {
+            bail!("refusing to send GitHub token to a different host than the API base");
+        }
+        req = req.header(AUTHORIZATION, format!("Bearer {}", token.as_str()));
     }
 
     let mut resp = req
@@ -742,8 +775,13 @@ fn label_names(v: Option<&Value>) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::github_auth::TokenSource;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    fn tok(raw: &str) -> ResolvedToken {
+        ResolvedToken::new(raw.to_string(), TokenSource::EnvFallback, None)
+    }
 
     async fn spawn_mock_api(routes: Vec<(&'static str, &'static str)>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -827,8 +865,10 @@ mod tests {
     #[test]
     fn resolves_explicit_args() {
         assert_eq!(
-            resolve_target(&json!({"owner": "guzino", "repo": "petard", "kind": "issue", "number": 160}))
-                .unwrap(),
+            resolve_target(
+                &json!({"owner": "guzino", "repo": "petard", "kind": "issue", "number": 160})
+            )
+            .unwrap(),
             Target::Issue {
                 owner: "guzino".into(),
                 repo: "petard".into(),
@@ -867,7 +907,7 @@ mod tests {
 
         let cfg = GitHubConfig {
             api_base: format!("http://{addr}"),
-            token: Some("ghp_secret_test_token".to_string()),
+            token: Some(tok("ghp_secret_test_token")),
             max_raw_bytes: MAX_RAW_BYTES,
         };
         let out = run_with_config(
@@ -928,7 +968,7 @@ mod tests {
         .await;
         let cfg = GitHubConfig {
             api_base: base,
-            token: Some("ghp_secret".into()),
+            token: Some(tok("ghp_secret")),
             max_raw_bytes: MAX_RAW_BYTES,
         };
         let err = run_with_config(
@@ -1007,7 +1047,7 @@ mod tests {
         .await;
         let cfg = GitHubConfig {
             api_base: base,
-            token: Some("tok".into()),
+            token: Some(tok("tok")),
             max_raw_bytes: MAX_RAW_BYTES,
         };
         let out = run_with_config(&json!({"url": "https://github.com/guzino/petard"}), &cfg)
@@ -1042,5 +1082,46 @@ mod tests {
         assert_eq!(entry.safety_class, "network");
         assert!(entry.toggleable);
         assert!(!entry.mutation_gated);
+    }
+
+    #[test]
+    fn bearer_stays_on_the_api_host() {
+        assert!(bearer_stays_on_api_host(
+            "https://api.github.com",
+            "https://api.github.com/repos/guzino/petard/issues/1"
+        ));
+        assert!(!bearer_stays_on_api_host(
+            "https://api.github.com",
+            "https://evil.example/steal"
+        ));
+        assert_eq!(GITHUB_API_BASE, "https://api.github.com");
+    }
+
+    #[tokio::test]
+    async fn github_read_asks_for_read_scope_and_does_not_call_the_network() {
+        struct Stop;
+        #[async_trait::async_trait]
+        impl GitHubTokenProvider for Stop {
+            async fn resolve(
+                &self,
+                _project_id: Option<&str>,
+                owner: &str,
+                repo: &str,
+                scope: TokenScope,
+            ) -> Result<Option<ResolvedToken>> {
+                assert_eq!(owner, "guzino");
+                assert_eq!(repo, "petard");
+                assert_eq!(scope, TokenScope::ReadIssues);
+                bail!("stop before any http call");
+            }
+        }
+        let err = run_with_provider(
+            &json!({"url": "https://github.com/guzino/petard/issues/160"}),
+            &Stop,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("stop before any http call"));
     }
 }
