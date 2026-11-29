@@ -930,6 +930,33 @@ mod tests {
     }
 
     #[test]
+    fn busy_turn_keeps_a_clickable_stop_control() {
+        let mut h = Harness::new(900.0);
+        let busy = model(true, Tier::Wide);
+        let out = h.frame(&busy, vec![], false);
+        let stop = *out.right_rects.last().expect("stop");
+        assert!((stop.width() - 28.0).abs() < 0.5, "{stop:?}");
+        assert!(!out.stop);
+        let click = |pressed| Event::PointerButton {
+            pos: stop.center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(
+            &busy,
+            vec![Event::PointerMoved(stop.center()), click(true)],
+            false,
+        );
+        let out = h.frame(
+            &busy,
+            vec![Event::PointerMoved(stop.center()), click(false)],
+            false,
+        );
+        assert!(out.stop, "stop stays available while the turn is busy");
+    }
+
+    #[test]
     fn busy_editor_stays_enabled_focusable_and_typeable() {
         let mut h = Harness::new(900.0);
         let busy = model(true, Tier::Wide);

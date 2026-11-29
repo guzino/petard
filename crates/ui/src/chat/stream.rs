@@ -85,6 +85,8 @@ pub struct StreamState {
     pub waiting_model_since: Option<Instant>,
     /// Host run state for the active turn's status line; `None` when the host is unknown.
     pub live_run: Option<LiveRun>,
+    /// True while this turn is still running. A tool-less closer then stays in progress.
+    pub turn_continuing: bool,
     /// The running tool step (`id` or name) and when the stream first saw it running.
     running_step: Option<(String, Instant)>,
     /// User message text queued for composer reuse when the user clicks `Reuse`.
@@ -111,6 +113,7 @@ impl Default for StreamState {
             copied_feedback: None,
             waiting_model_since: None,
             live_run: None,
+            turn_continuing: false,
             running_step: None,
             pending_reuse: None,
             pending_links: Vec::new(),
@@ -326,8 +329,14 @@ pub fn show(
                     } else {
                         TURN_GAP
                     });
-                    let is_active_assistant = Some(i) == last_assistant_idx
-                        && (msg.is_placeholder() || state.waiting_model_since.is_some());
+                    let last = Some(i) == last_assistant_idx;
+                    // A tool-less "I'll investigate" / "I'll fix" closer is not the end of the
+                    // turn while the host is still continuing it.
+                    let open_promise = last && state.turn_continuing && is_open_promise(msg);
+                    let is_active_assistant = last
+                        && (msg.is_placeholder()
+                            || open_promise
+                            || state.waiting_model_since.is_some());
                     message(ui, t, i, msg, geom.col_w, is_active_assistant, state);
                     let measured = (ui.cursor().top() - before_y).max(16.0);
                     state.measured_heights.insert(msg_key(i, msg), measured);
@@ -682,7 +691,11 @@ fn assistant_message(
 
     render_gate_resolutions(ui, t, &msg.gate_resolutions, &mut state.pending_links);
 
-    if msg.is_placeholder() {
+    // Placeholders and an open promise closer share the live line. A stopped turn, a
+    // round cap, or a real answer still takes the markdown path below.
+    let in_progress = msg.is_placeholder()
+        || (is_active_assistant && state.turn_continuing && is_open_promise(msg));
+    if in_progress {
         let live = if is_active_assistant {
             let step_key =
                 running_step(msg).map(|s| s.id.clone().unwrap_or_else(|| s.name.clone()));
@@ -796,10 +809,56 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
+/// Tool-less closer that promises more work (`I'll investigate`, `I'll fix`, and the
+/// `I will` / `Let me` forms). A second paragraph, a fenced block, or a long writeup is
+/// the answer, so it stays on screen.
+pub fn promise_closer_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains("```") || trimmed.contains("\n\n") {
+        return false;
+    }
+    if trimmed.chars().count() > 280 {
+        return false;
+    }
+    let line = trimmed
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .replace('\u{2019}', "'");
+    let line = line.trim_start_matches(['*', '_', '#', '-', '>', ' ', '"']);
+    let lower = line.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("i'll ")
+        .or_else(|| lower.strip_prefix("i will "))
+        .or_else(|| lower.strip_prefix("let me "));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let verb = rest.split_whitespace().next().unwrap_or("");
+    let verb = verb.trim_end_matches(['.', ',', '!', ':', ';', '?']);
+    matches!(verb, "investigate" | "investigating" | "fix" | "fixing")
+}
+
+/// Assistant text that must not read as the end of a turn the host is still running.
+fn is_open_promise(msg: &ChatMessage) -> bool {
+    if msg.role != "assistant" || !promise_closer_text(&msg.text) {
+        return false;
+    }
+    !matches!(
+        msg.status.as_deref(),
+        Some("stopped" | "error" | "segment" | "steer" | "steer_undelivered" | "review" | "system")
+    )
+}
+
 /// Host placeholder text to show when there is no live run state. Host turn shells (including
-/// the older `Running model tool loop against control` copy) read as a neutral `Working...`.
+/// the older `Running model tool loop against control` copy) and a tool-less promise closer
+/// read as a neutral `Working...`.
 pub fn placeholder_fallback(text: &str) -> &str {
-    if text.starts_with("Running model") || text.starts_with("Running stub") {
+    if text.starts_with("Running model")
+        || text.starts_with("Running stub")
+        || promise_closer_text(text)
+    {
         "Working..."
     } else {
         text
@@ -1138,6 +1197,137 @@ mod tests {
             assert_eq!(placeholder_fallback(old), "Working...", "{old}");
         }
         assert_eq!(placeholder_fallback("Sending..."), "Sending...");
+        assert_eq!(
+            placeholder_fallback("I'll investigate the crash."),
+            "Working..."
+        );
+    }
+
+    #[test]
+    fn promise_closer_text_is_the_tool_less_investigate_or_fix_line() {
+        assert!(promise_closer_text("I'll investigate the crash."));
+        assert!(promise_closer_text("I'll fix the null check in decode."));
+        assert!(promise_closer_text("I will investigate the decoder next."));
+        assert!(promise_closer_text("Let me fix the clamp."));
+        assert!(promise_closer_text("I\u{2019}ll investigate the window."));
+        assert!(!promise_closer_text("Fixed the clamp in decode."));
+        assert!(!promise_closer_text("I'll summarize the result."));
+        assert!(!promise_closer_text(
+            "I'll investigate the crash.\n\nThe floor sat above the ceiling."
+        ));
+        let long = format!("I'll investigate the crash. {}", "x".repeat(280));
+        assert!(!promise_closer_text(&long));
+        assert!(!promise_closer_text(""));
+    }
+
+    fn painted_lines(msg: &ChatMessage, state: &mut StreamState) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let t = Tokens::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(900.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show(
+                        ui,
+                        &t,
+                        "s",
+                        std::slice::from_ref(msg),
+                        StreamGeom {
+                            col_w: 760.0,
+                            side_pad: 50.0,
+                        },
+                        state,
+                    );
+                });
+            });
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        }
+        texts
+    }
+
+    fn has_line(lines: &[String], needle: &str) -> bool {
+        lines.iter().any(|s| s.contains(needle))
+    }
+
+    #[test]
+    fn promise_closer_stays_in_progress_until_the_turn_really_ends() {
+        let promise = "I'll investigate the crash.";
+        let mut msg = ChatMessage::local("assistant", promise);
+        msg.status = Some("final".into());
+        msg.tool_steps = vec![ChatToolStep {
+            name: "exec_test".into(),
+            status: Some("ok".into()),
+            ..Default::default()
+        }];
+
+        let mut state = StreamState {
+            turn_continuing: true,
+            ..Default::default()
+        };
+        let open = painted_lines(&msg, &mut state);
+        assert!(has_line(&open, "Working..."), "{open:?}");
+        assert!(!has_line(&open, "investigate"), "{open:?}");
+        assert!(
+            !has_line(&open, "Copy"),
+            "no finished footer while continuing"
+        );
+
+        let mut snap = RunSnapshot {
+            state: RunState::Running,
+            substate: None,
+            ..Default::default()
+        };
+        snap.rounds.used = 4;
+        snap.rounds.budget = 8;
+        state.sync_live_run(Some(&snap));
+        let live = painted_lines(&msg, &mut state);
+        assert!(has_line(&live, "Working... (round 4 / 8)"), "{live:?}");
+        assert!(!has_line(&live, "investigate"), "{live:?}");
+
+        state.turn_continuing = false;
+        state.sync_live_run(None);
+        let capped = painted_lines(&msg, &mut state);
+        assert!(has_line(&capped, "investigate"), "{capped:?}");
+        assert!(has_line(&capped, "Copy"), "a capped closer is the answer");
+
+        let mut stopped = ChatMessage::local("assistant", "Turn stopped.");
+        stopped.status = Some("stopped".into());
+        state.turn_continuing = true;
+        let stop = painted_lines(&stopped, &mut state);
+        assert!(has_line(&stop, "Turn stopped."), "{stop:?}");
+        assert!(has_line(&stop, "Copy"), "{stop:?}");
+
+        let mut done = ChatMessage::local("assistant", "Fixed the clamp in decode.");
+        done.status = Some("final".into());
+        let answer = painted_lines(&done, &mut state);
+        assert!(
+            has_line(&answer, "Fixed the clamp in decode."),
+            "{answer:?}"
+        );
+        assert!(has_line(&answer, "Copy"), "{answer:?}");
+        assert!(!has_line(&answer, "Working..."), "{answer:?}");
+
+        let mut running = ChatMessage::local("assistant", "I'll fix the null check.");
+        running.status = Some("continuing".into());
+        assert!(running.is_placeholder());
+        state.turn_continuing = true;
+        let fixing = painted_lines(&running, &mut state);
+        assert!(has_line(&fixing, "Working..."), "{fixing:?}");
+        assert!(!has_line(&fixing, "null check"), "{fixing:?}");
     }
 
     #[test]
