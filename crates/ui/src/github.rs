@@ -452,6 +452,56 @@ pub fn build_clone_request_body(
     body
 }
 
+/// Body for `POST /github/installation`. The installation id and the OAuth identity only.
+pub fn installation_connect_body(
+    installation_id: u64,
+    login: &str,
+    name: &str,
+    email: &str,
+    repos: &[&str],
+) -> Result<Value, String> {
+    if installation_id == 0 {
+        return Err("installation id is required".into());
+    }
+    let login = login.trim();
+    if login.is_empty() || repos.is_empty() {
+        return Err("login and repos are required".into());
+    }
+    let body = json!({
+        "installation_id": installation_id,
+        "login": login,
+        "name": name,
+        "email": email,
+        "repos": repos,
+    });
+    if installation_body_has_secret(&body) {
+        return Err("installation body must not carry a token".into());
+    }
+    Ok(body)
+}
+
+fn installation_body_has_secret(body: &Value) -> bool {
+    body.as_object().is_some_and(|obj| {
+        obj.keys().any(|key| {
+            let folded = key.to_ascii_lowercase();
+            folded.contains("token")
+                || folded.contains("secret")
+                || folded.contains("private")
+                || folded == "jwt"
+                || folded == "pem"
+        })
+    })
+}
+
+/// Posts the installation id. A body with a token field is refused before any request.
+#[allow(dead_code)]
+pub fn post_github_installation(body: &Value) -> Result<Value, String> {
+    if installation_body_has_secret(body) {
+        return Err("installation body must not carry a token".into());
+    }
+    crate::chat::client::post_github_installation(body)
+}
+
 #[cfg(windows)]
 fn hide_console_window(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
@@ -592,5 +642,19 @@ mod tests {
 
         assert!(validate_one_shot_pat("").is_err());
         assert!(validate_one_shot_pat("bad token with space").is_err());
+    }
+
+    #[test]
+    fn installation_connect_body_keeps_the_id_and_refuses_a_token() {
+        let body =
+            installation_connect_body(42, "guzino", "Sam", "sam@example.com", &["guzino/petard"])
+                .unwrap();
+        assert_eq!(body["installation_id"], 42);
+        assert_eq!(body["login"], "guzino");
+        assert_eq!(body["email"], "sam@example.com");
+        assert!(body.get("token").is_none());
+        let mut poisoned = body.clone();
+        poisoned["token"] = json!("ghs_should_not_send");
+        assert!(post_github_installation(&poisoned).is_err());
     }
 }
