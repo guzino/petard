@@ -1076,7 +1076,7 @@ pub async fn chat_completions(
                 "PETARD_MODEL_API_KEY (or OPENAI_API_KEY / XAI_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY) is required"
             )
         })?;
-    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let url = chat_completions_url(&cfg.base_url);
     let body = completion_request_body(
         &cfg.model,
         messages,
@@ -1092,6 +1092,29 @@ pub async fn chat_completions(
         CHAT_COMPLETION_ATTEMPTS,
     )
     .await
+}
+
+/// Chat-completions URL for a provider base.
+///
+/// A base that already ends in `/chat/completions` is used as-is. Gemini's Interactions
+/// API (`.../v1beta/interactions`) and the bare `.../v1beta` root are not that path, so
+/// those are rewritten to `.../v1beta/openai/chat/completions`.
+pub fn chat_completions_url(base: &str) -> String {
+    let mut base = base.trim().trim_end_matches('/').to_string();
+    if base.ends_with("/chat/completions") {
+        return base;
+    }
+    let lower = base.to_ascii_lowercase();
+    if lower.contains("generativelanguage.googleapis.com") {
+        if let Some(stripped) = lower.strip_suffix("/interactions") {
+            base.truncate(stripped.len());
+            base = base.trim_end_matches('/').to_string();
+        }
+        if !base.to_ascii_lowercase().ends_with("/openai") {
+            base.push_str("/openai");
+        }
+    }
+    format!("{base}/chat/completions")
 }
 
 fn completion_client(timeout: Duration) -> Result<reqwest::Client> {
@@ -1129,7 +1152,7 @@ async fn post_chat_completion(
                 let text = resp.text().await.context("read completions body")?;
                 if !status.is_success() {
                     let snippet: String = text.chars().take(400).collect();
-                    return Err(anyhow!("chat completions HTTP {status}: {snippet}"));
+                    return Err(anyhow!("chat completions HTTP {status} for {url}: {snippet}"));
                 }
                 let parsed: Value =
                     serde_json::from_str(&text).context("parse completions JSON")?;
@@ -2356,6 +2379,26 @@ mod tests {
             Some("xhigh")
         );
         assert_eq!(context_window_tokens("gemini-4-neon"), 1_000_000);
+        assert_eq!(
+            super::chat_completions_url(
+                "https://generativelanguage.googleapis.com/v1beta/interactions"
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            super::chat_completions_url("https://generativelanguage.googleapis.com/v1beta/openai"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            super::chat_completions_url(
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            super::chat_completions_url("https://api.x.ai/v1"),
+            "https://api.x.ai/v1/chat/completions"
+        );
 
         let msg = super::ChatMsg {
             role: "assistant".into(),
