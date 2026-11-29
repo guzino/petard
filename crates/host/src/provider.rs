@@ -391,6 +391,21 @@ impl ModelConfig {
         })
     }
 
+    /// Config check for Settings. The message and JSON never include the API key,
+    /// and this does not call the provider.
+    pub fn test_report(&self) -> Value {
+        let mut view = self.public_json();
+        let (ok, message) = match (self.kind, self.api_key.is_some()) {
+            (ProviderKind::Stub, _) => (true, "Stub provider does not call a live model."),
+            (ProviderKind::Scripted, _) => (true, "Scripted provider is ready."),
+            (ProviderKind::OpenaiCompatible, true) => (true, "Key is set."),
+            (ProviderKind::OpenaiCompatible, false) => (false, "No API key is set."),
+        };
+        view["ok"] = json!(ok);
+        view["message"] = json!(message);
+        view
+    }
+
     /// Apply non-secret fields. Omitted fields stay, except reasoning effort, which
     /// resets when the provider changes. `null` on base URL, either model id, or
     /// reasoning effort resets that field to the provider default. A secret field
@@ -2044,6 +2059,24 @@ mod tests {
         cfg.apply_public(&json!({"provider": "scripted"})).unwrap();
         assert!(cfg.ready());
         assert_eq!(cfg.public_json()["provider"], "scripted");
+    }
+
+    #[test]
+    fn model_test_report_omits_the_key() {
+        let cfg = xai_from_env_key();
+        let report = cfg.test_report();
+        let text = serde_json::to_string(&report).unwrap();
+        assert!(!text.contains(SENTINEL));
+        assert!(!text.contains("api_key"));
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["message"], "Key is set.");
+        let mut cleared = cfg;
+        let mut body = json!({"clear": true});
+        let _ = apply_key_body(&mut cleared, &mut body);
+        let report = cleared.test_report();
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["message"], "No API key is set.");
+        assert!(!report.to_string().contains(SENTINEL));
     }
 
     #[test]

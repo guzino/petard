@@ -13,8 +13,9 @@ use crate::endpoints;
 use crate::icons;
 use crate::ir_graph::IrFeedState;
 use crate::settings::{
-    self, ConnectionSettings, DisplaySettings, LayoutSettings, RunSettings, SettingsStore,
-    StartPage, StopBehavior, UiSettings, CODE_FONT_MAX, CODE_FONT_MIN, UI_SCALE_MAX, UI_SCALE_MIN,
+    self, ConnectionSettings, DisplaySettings, LayoutSettings, ModelPublicView, ModelSettings,
+    RunSettings, SettingsStore, StartPage, StopBehavior, UiSettings, CODE_FONT_MAX, CODE_FONT_MIN,
+    MODEL_PROVIDERS, MODEL_ROUNDS_MAX, UI_SCALE_MAX, UI_SCALE_MIN,
 };
 use crate::shortcuts::{ShortcutScope, SHORTCUTS};
 use crate::theme::Tokens;
@@ -149,6 +150,17 @@ pub struct SettingsModalState {
     pub fix_loop_op: Arc<Mutex<HostOpState>>,
     pub confirm_reset_all: bool,
     pub copied_notice_until: Option<Instant>,
+    pub staged_provider: String,
+    pub staged_model: String,
+    pub staged_fast: String,
+    pub staged_base: String,
+    pub staged_rounds: u32,
+    /// Typed key. Cleared on Save, Clear, and when the modal closes. Never written to settings.
+    pub key_draft: String,
+    pub model_in_flight: Arc<AtomicBool>,
+    pub model_result: Arc<Mutex<Option<TestOutcome>>>,
+    pub model_live: Arc<Mutex<Option<ModelPublicView>>>,
+    model_fetch_started: Arc<AtomicBool>,
 }
 
 impl Default for SettingsModalState {
@@ -165,6 +177,16 @@ impl Default for SettingsModalState {
             fix_loop_op: Arc::new(Mutex::new(HostOpState::Idle)),
             confirm_reset_all: false,
             copied_notice_until: None,
+            staged_provider: "stub".into(),
+            staged_model: String::new(),
+            staged_fast: String::new(),
+            staged_base: String::new(),
+            staged_rounds: 8,
+            key_draft: String::new(),
+            model_in_flight: Arc::new(AtomicBool::new(false)),
+            model_result: Arc::new(Mutex::new(None)),
+            model_live: Arc::new(Mutex::new(None)),
+            model_fetch_started: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -179,9 +201,15 @@ impl SettingsModalState {
         if !self.open {
             self.staged_surface_url = current.connection.surface_url.clone();
             self.staged_host_url = current.connection.host_url.clone();
+            self.stage_model(&current.model);
+            self.key_draft.clear();
             if let Ok(mut g) = self.test_result.lock() {
                 *g = None;
             }
+            if let Ok(mut g) = self.model_result.lock() {
+                *g = None;
+            }
+            self.model_fetch_started.store(false, Ordering::Release);
             self.confirm_reset_all = false;
         }
         self.open = true;
@@ -191,8 +219,18 @@ impl SettingsModalState {
         if self.open {
             self.open = false;
             self.confirm_reset_all = false;
+            self.key_draft.clear();
+            self.model_fetch_started.store(false, Ordering::Release);
             store.flush();
         }
+    }
+
+    fn stage_model(&mut self, model: &ModelSettings) {
+        self.staged_provider = model.provider.clone();
+        self.staged_model = model.model.clone();
+        self.staged_fast = model.fast_model.clone();
+        self.staged_base = model.base_url.clone();
+        self.staged_rounds = model.max_rounds;
     }
 }
 
@@ -1099,33 +1137,43 @@ fn draw_run_page(
         },
     );
 
-    // Read-only round budget.
-    let budget = mctx
-        .run_store
-        .lock()
-        .ok()
-        .and_then(|g| match &g.view {
-            transport::HostRunView::Live(s) => Some(s.rounds.budget),
-            _ => None,
-        })
-        .unwrap_or(8);
-    setting_row(
-        ui,
-        t,
-        "Round budget",
-        SourceTag::ReadOnly,
-        "Set by PETARD_MODEL_MAX_ROUNDS in .env; restart the stack to change.",
-        |ui| {
-            ui.label(
-                RichText::new(format!("{budget} rounds per turn"))
-                    .size(12.0)
-                    .color(t.ink),
-            );
-        },
-    );
+    draw_model_section(ui, state, mctx, effect);
 
-    // Read-only model / provider.
-    let model_line = if let Some(h) = host {
+    if ui.button("Reset section to defaults").clicked() {
+        mctx.store.update(|s| {
+            s.run = RunSettings::default();
+            s.model = ModelSettings::default();
+        });
+        state.stage_model(&ModelSettings::default());
+        state.key_draft.clear();
+        effect.settings_changed = true;
+    }
+}
+
+fn draw_model_section(
+    ui: &mut Ui,
+    state: &mut SettingsModalState,
+    mctx: &mut ModalContext<'_>,
+    effect: &mut SettingsModalEffect,
+) {
+    let t = mctx.t;
+    ensure_model_fetch(state, ui.ctx());
+    let live = state.model_live.lock().ok().and_then(|g| g.clone());
+    let host = mctx.snap.host.as_ref();
+    let live_line = if let Some(view) = live.as_ref() {
+        let ready = if view.provider_ready {
+            "ready"
+        } else {
+            "not ready"
+        };
+        format!(
+            "{} - {} (fast: {}) - {ready} - {}",
+            non_empty(&view.provider, "-"),
+            non_empty(&view.model, "-"),
+            non_empty(&view.fast_model, "-"),
+            view.key_label(),
+        )
+    } else if let Some(h) = host {
         let ready = if h.provider_ready {
             "ready"
         } else {
@@ -1146,21 +1194,340 @@ fn draw_run_page(
     } else {
         "Offline".into()
     };
+
+    setting_row(
+        ui,
+        t,
+        "Provider",
+        SourceTag::Host,
+        "Saved in settings.json and applied to the host. Env is used until you Apply.",
+        |ui| {
+            ui.label(RichText::new(live_line).size(12.0).color(t.ink));
+            ui.add_space(4.0);
+            egui::ComboBox::from_id_salt("settings_model_provider")
+                .selected_text(&state.staged_provider)
+                .width(ui.available_width().min(180.0))
+                .show_ui(ui, |ui| {
+                    for id in MODEL_PROVIDERS {
+                        ui.selectable_value(&mut state.staged_provider, (*id).to_string(), *id);
+                    }
+                });
+        },
+    );
+
     setting_row(
         ui,
         t,
         "Model",
-        SourceTag::ReadOnly,
-        "Configured via .env / compose; keys and provider credentials never touch UI files.",
+        SourceTag::Host,
+        "Primary model id. Leave empty to use the provider default.",
         |ui| {
-            ui.label(RichText::new(model_line).size(12.0).color(t.ink));
+            let w = (ui.available_width() - 4.0).clamp(120.0, 280.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.staged_model)
+                    .desired_width(w)
+                    .hint_text("provider default"),
+            );
+        },
+    );
+    setting_row(
+        ui,
+        t,
+        "Fast model",
+        SourceTag::Host,
+        "Faster model used after the first live proof. Leave empty for the provider default.",
+        |ui| {
+            let w = (ui.available_width() - 4.0).clamp(120.0, 280.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.staged_fast)
+                    .desired_width(w)
+                    .hint_text("provider default"),
+            );
+        },
+    );
+    setting_row(
+        ui,
+        t,
+        "Base URL",
+        SourceTag::Host,
+        "Optional API base. Leave empty for the provider default.",
+        |ui| {
+            let w = (ui.available_width() - 4.0).clamp(120.0, 280.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.staged_base)
+                    .desired_width(w)
+                    .hint_text("https://"),
+            );
+        },
+    );
+    setting_row(
+        ui,
+        t,
+        "Max rounds",
+        SourceTag::Host,
+        "Model rounds per turn.",
+        |ui| {
+            ui.add(egui::DragValue::new(&mut state.staged_rounds).range(1..=MODEL_ROUNDS_MAX));
         },
     );
 
-    if ui.button("Reset section to defaults").clicked() {
-        mctx.store.update(|s| s.run = RunSettings::default());
-        effect.settings_changed = true;
+    let busy = state.model_in_flight.load(Ordering::Acquire);
+    setting_row(
+        ui,
+        t,
+        "Apply model",
+        SourceTag::Host,
+        "Posts the fields above. The API key is not included.",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let ctx = ui.ctx().clone();
+                if ui.add_enabled(!busy, egui::Button::new("Apply")).clicked() {
+                    apply_staged_model(state, mctx, ctx.clone());
+                    effect.settings_changed = true;
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Test")).clicked() {
+                    spawn_model_test(state, ctx);
+                }
+            });
+            paint_model_result(ui, t, state);
+        },
+    );
+
+    let hide_key = matches!(state.staged_provider.as_str(), "stub" | "scripted");
+    if !hide_key {
+        setting_row(
+            ui,
+            t,
+            "API key",
+            SourceTag::Host,
+            "Masked. Save sends it to the host and clears this box. It is not stored in settings.json.",
+            |ui| {
+                let key_status = live
+                    .as_ref()
+                    .map(ModelPublicView::key_label)
+                    .unwrap_or("No key");
+                ui.label(RichText::new(key_status).size(12.0).color(t.ink));
+                ui.add_space(4.0);
+                let w = (ui.available_width() - 4.0).clamp(120.0, 280.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.key_draft)
+                        .password(true)
+                        .desired_width(w)
+                        .hint_text("API key"),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let ctx = ui.ctx().clone();
+                    let can_save = !busy && !state.key_draft.trim().is_empty();
+                    if ui
+                        .add_enabled(can_save, egui::Button::new("Save key"))
+                        .clicked()
+                    {
+                        let key = std::mem::take(&mut state.key_draft);
+                        spawn_model_key(state, ctx.clone(), Some(key));
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Clear key"))
+                        .clicked()
+                    {
+                        state.key_draft.clear();
+                        spawn_model_key(state, ctx, None);
+                    }
+                });
+            },
+        );
     }
+}
+
+fn staged_model_settings(state: &SettingsModalState) -> ModelSettings {
+    ModelSettings {
+        provider: state.staged_provider.clone(),
+        model: state.staged_model.clone(),
+        fast_model: state.staged_fast.clone(),
+        base_url: state.staged_base.clone(),
+        max_rounds: state.staged_rounds,
+        applied: true,
+    }
+}
+
+fn apply_staged_model(
+    state: &mut SettingsModalState,
+    mctx: &mut ModalContext<'_>,
+    ctx: egui::Context,
+) {
+    let prefs = staged_model_settings(state);
+    let mut full = mctx.store.get();
+    full.model = prefs;
+    full = full.clamp();
+    let saved = full.model.clone();
+    mctx.store.update(|s| s.model = saved.clone());
+    mctx.store.flush();
+    state.stage_model(&saved);
+    spawn_model_post(state, ctx, saved.post_body());
+}
+
+fn spawn_model_post(state: &SettingsModalState, ctx: egui::Context, body: serde_json::Value) {
+    if state
+        .model_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(mut g) = state.model_result.lock() {
+        *g = None;
+    }
+    let in_flight = Arc::clone(&state.model_in_flight);
+    let slot = Arc::clone(&state.model_result);
+    let live = Arc::clone(&state.model_live);
+    std::thread::spawn(move || {
+        let outcome = match crate::transport::post_model(&body) {
+            Ok((code, val)) if (200..300).contains(&code) => {
+                if let Some(view) = ModelPublicView::from_json(&val) {
+                    if let Ok(mut g) = live.lock() {
+                        *g = Some(view);
+                    }
+                }
+                TestOutcome::Ok("Applied".into())
+            }
+            Ok((code, val)) => {
+                let err = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("request rejected");
+                TestOutcome::Err(format!("HTTP {code}: {err}"))
+            }
+            Err(e) => TestOutcome::Err(e),
+        };
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(outcome);
+        }
+        in_flight.store(false, Ordering::Release);
+        ctx.request_repaint();
+    });
+}
+
+fn spawn_model_test(state: &SettingsModalState, ctx: egui::Context) {
+    if state
+        .model_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let in_flight = Arc::clone(&state.model_in_flight);
+    let slot = Arc::clone(&state.model_result);
+    let live = Arc::clone(&state.model_live);
+    std::thread::spawn(move || {
+        let outcome = match crate::transport::post_model_test() {
+            Ok((code, val)) if (200..300).contains(&code) => {
+                if let Some(view) = ModelPublicView::from_json(&val) {
+                    let message = if view.message.is_empty() {
+                        view.key_label().to_string()
+                    } else {
+                        view.message.clone()
+                    };
+                    if let Ok(mut g) = live.lock() {
+                        *g = Some(view);
+                    }
+                    TestOutcome::Ok(message)
+                } else {
+                    TestOutcome::Err(format!("HTTP {code}"))
+                }
+            }
+            Ok((code, val)) => {
+                let err = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("request rejected");
+                TestOutcome::Err(format!("HTTP {code}: {err}"))
+            }
+            Err(e) => TestOutcome::Err(e),
+        };
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(outcome);
+        }
+        in_flight.store(false, Ordering::Release);
+        ctx.request_repaint();
+    });
+}
+
+fn spawn_model_key(state: &SettingsModalState, ctx: egui::Context, key: Option<String>) {
+    if state
+        .model_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let in_flight = Arc::clone(&state.model_in_flight);
+    let slot = Arc::clone(&state.model_result);
+    let live = Arc::clone(&state.model_live);
+    std::thread::spawn(move || {
+        let result = match key {
+            Some(k) => crate::transport::post_model_key(k),
+            None => crate::transport::post_model_key_clear(),
+        };
+        let outcome = match result {
+            Ok((code, val)) if (200..300).contains(&code) => {
+                if let Some(view) = ModelPublicView::from_json(&val) {
+                    let message = view.key_label().to_string();
+                    if let Ok(mut g) = live.lock() {
+                        *g = Some(view);
+                    }
+                    TestOutcome::Ok(message)
+                } else {
+                    TestOutcome::Err(format!("HTTP {code}"))
+                }
+            }
+            Ok((code, val)) => {
+                let err = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("request rejected");
+                TestOutcome::Err(format!("HTTP {code}: {err}"))
+            }
+            Err(e) => TestOutcome::Err(e),
+        };
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(outcome);
+        }
+        in_flight.store(false, Ordering::Release);
+        ctx.request_repaint();
+    });
+}
+
+fn ensure_model_fetch(state: &SettingsModalState, ctx: &egui::Context) {
+    if state
+        .model_fetch_started
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let live = Arc::clone(&state.model_live);
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        if let Ok(val) = crate::transport::get_model() {
+            if let Some(view) = ModelPublicView::from_json(&val) {
+                if let Ok(mut g) = live.lock() {
+                    *g = Some(view);
+                }
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
+fn paint_model_result(ui: &mut Ui, t: &Tokens, state: &SettingsModalState) {
+    let Some(outcome) = state.model_result.lock().ok().and_then(|g| g.clone()) else {
+        return;
+    };
+    let (text, color) = match outcome {
+        TestOutcome::Ok(msg) => (msg, t.ok),
+        TestOutcome::Err(msg) => (msg, t.danger),
+    };
+    ui.label(RichText::new(text).size(11.0).color(color));
 }
 
 const HARD_BREAK_DESCRIPTION: &str = "Off (default): after a fix is verified and projected, the \
@@ -2097,6 +2464,93 @@ mod tests {
         let serialized = serde_json::to_string(&diag).unwrap().to_ascii_lowercase();
         assert!(!serialized.contains("\"token\""));
         assert!(!serialized.contains("host_token"));
+        assert!(!serialized.contains("api_key"));
+        assert!(!serialized.contains("password"));
+    }
+
+    fn run_page_full_texts(
+        store: &mut SettingsStore,
+        state: &mut SettingsModalState,
+    ) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let snap = StatusSnapshot::default();
+        let ir = IrFeedState::default();
+        let bus = BusState::default();
+        let run_store = Arc::new(Mutex::new(RunControlStore::default()));
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 2400.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut effect = SettingsModalEffect::default();
+                    let mut mctx = ModalContext {
+                        t: &t,
+                        snap: &snap,
+                        ir_feed: &ir,
+                        bus: &bus,
+                        run_store: &run_store,
+                        store,
+                    };
+                    draw_run_page(ui, state, &mut mctx, &mut effect);
+                });
+            });
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        texts
+    }
+
+    #[test]
+    fn run_page_model_controls_hide_the_key_for_stub() {
+        let (mut store, _) = SettingsStore::open(None);
+        let mut state = SettingsModalState::default();
+        state.open_to(SettingsCategory::Run, &store.get());
+        let texts = run_page_full_texts(&mut store, &mut state);
+        for label in [
+            "Provider",
+            "Model",
+            "Fast model",
+            "Base URL",
+            "Max rounds",
+            "Apply",
+            "Test",
+        ] {
+            assert!(texts.iter().any(|s| s == label), "{label} in {texts:?}");
+        }
+        assert!(
+            texts.iter().all(|s| s != "Save key"),
+            "stub hides the key row: {texts:?}"
+        );
+        assert!(texts.iter().all(|s| !s.contains(".env")));
+    }
+
+    #[test]
+    fn run_page_masks_the_key_draft_and_offers_save_for_a_live_provider() {
+        let (mut store, _) = SettingsStore::open(None);
+        store.update(|s| s.model.provider = "openai".into());
+        let mut state = SettingsModalState::default();
+        state.open_to(SettingsCategory::Run, &store.get());
+        state.key_draft = "sk-sentinel-do-not-leak".into();
+        let texts = run_page_full_texts(&mut store, &mut state);
+        assert!(texts.iter().any(|s| s == "Save key"), "{texts:?}");
+        assert!(texts.iter().any(|s| s == "Clear key"), "{texts:?}");
+        assert!(
+            texts.iter().all(|s| !s.contains("sk-sentinel")),
+            "the draft must stay masked: {texts:?}"
+        );
+        let saved = serde_json::to_string(&store.get()).unwrap();
+        assert!(!saved.contains("sk-sentinel"));
+        assert!(!saved.contains("api_key"));
     }
 
     #[test]

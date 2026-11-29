@@ -834,6 +834,77 @@ pub fn build_control_payload(
     Value::Object(obj)
 }
 
+fn secret_field(body: &Value) -> bool {
+    body.get("api_key").is_some() || body.get("key").is_some() || body.get("token").is_some()
+}
+
+fn get_host_json(surface_path: &str, host_path: &str) -> Result<Value, String> {
+    let urls = crate::endpoints::current().candidates(surface_path, host_path);
+    let mut last_err = "unreachable".to_string();
+    for (_, url) in urls {
+        match ureq::get(&url).timeout(Duration::from_secs(10)).call() {
+            Ok(resp) => {
+                return resp
+                    .into_json::<Value>()
+                    .map_err(|e| format!("bad JSON: {e}"));
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let val = resp.into_json::<Value>().unwrap_or(Value::Null);
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("request rejected");
+                return Err(format!("HTTP {code}: {err}"));
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
+/// `GET /api/host/model`. The value is the public view; callers must not read an `api_key`.
+pub fn get_model() -> Result<Value, String> {
+    get_host_json("/api/host/model", "/model")
+}
+
+/// `POST /api/host/model`. Refuses a body that carries a secret field.
+pub fn post_model(body: &Value) -> Result<(u16, Value), String> {
+    if secret_field(body) {
+        return Err("refusing to send a secret field".into());
+    }
+    post_host_json("/api/host/model", "/model", body.clone())
+}
+
+/// `POST /api/host/model/test`. The host answers with a status line and no key.
+pub fn post_model_test() -> Result<(u16, Value), String> {
+    post_host_json("/api/host/model/test", "/model/test", json!({}))
+}
+
+/// `POST /api/host/model/key` with `clear: true`.
+pub fn post_model_key_clear() -> Result<(u16, Value), String> {
+    post_host_json(
+        "/api/host/model/key",
+        "/model/key",
+        json!({ "clear": true }),
+    )
+}
+
+/// `POST /api/host/model/key`. Takes ownership of the key so the caller can drop its copy.
+pub fn post_model_key(mut key: String) -> Result<(u16, Value), String> {
+    let trimmed = key.trim().to_string();
+    key.clear();
+    key.shrink_to_fit();
+    drop(key);
+    if trimmed.is_empty() {
+        return Err("api_key is empty".into());
+    }
+    post_host_json(
+        "/api/host/model/key",
+        "/model/key",
+        json!({ "api_key": trimmed }),
+    )
+}
+
 fn post_host_json(
     surface_path: &str,
     host_path: &str,
@@ -3331,6 +3402,17 @@ pub fn format_live_targets_summary(live_targets: u32, labels: &[String]) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_model_refuses_a_secret_field_without_sending() {
+        let err = post_model(&json!({
+            "provider": "xai",
+            "api_key": "sk-sentinel-do-not-leak"
+        }))
+        .unwrap_err();
+        assert!(err.contains("secret"), "{err}");
+        assert!(!err.contains("sk-sentinel"), "{err}");
+    }
 
     fn glyph_bounds(kind: TransportButtonKind) -> Rect {
         let ctx = egui::Context::default();
