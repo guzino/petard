@@ -625,7 +625,15 @@ pub enum ReviewMutationOutcome {
     ToastOk(String),
     ToastErr(String),
     StaleApprove(StaleApproveErrorDto),
-    PatchReady { revision: u32, patch: String },
+    PatchReady {
+        revision: u32,
+        patch: String,
+    },
+    /// The newest stored revision was deleted. `latest` is 0 when none remain.
+    DeletedLast {
+        deleted: u32,
+        latest: u32,
+    },
 }
 
 fn push_outcome(
@@ -725,7 +733,15 @@ pub fn post_delete_last_revision_async(
                 .timeout(Duration::from_millis(4000))
                 .send_json(serde_json::json!({}))
             {
-                Ok(_) => ReviewMutationOutcome::ToastOk("Deleted the latest revision".into()),
+                Ok(resp) => match resp.into_json::<serde_json::Value>() {
+                    Ok(body) => ReviewMutationOutcome::DeletedLast {
+                        deleted: body["deleted_revision"].as_u64().unwrap_or(0) as u32,
+                        latest: body["latest_rev"].as_u64().unwrap_or(0) as u32,
+                    },
+                    Err(_) => {
+                        ReviewMutationOutcome::ToastErr("Delete failed (bad response)".into())
+                    }
+                },
                 Err(ureq::Error::Status(code, _)) => {
                     ReviewMutationOutcome::ToastErr(format!("Delete failed (HTTP {code})"))
                 }
@@ -734,6 +750,62 @@ pub fn post_delete_last_revision_async(
             push_outcome(&inbox, Some(&dirty), outcome);
         })
         .ok();
+}
+
+/// A stored revision is on screen only when the projection still names one.
+/// An empty history is a cleared review: no selector entry, no diff, no file list.
+pub fn shows_stored_revision_diff(view: &ProjectionViewDto) -> bool {
+    view.history.iter().any(|h| h.rev > 0)
+}
+
+/// Where the selector points after the newest stored revision is deleted.
+///
+/// A selection that named the deleted revision, or any number that no longer
+/// exists, moves to the new latest. No revisions left clears the selection.
+/// An earlier revision that is still stored stays selected.
+pub fn selection_after_deleted_revision(
+    selected: Option<u32>,
+    deleted: u32,
+    latest: u32,
+) -> Option<u32> {
+    let still_there = selected.is_some_and(|n| n > 0 && n != deleted && n <= latest);
+    if still_there {
+        return selected;
+    }
+    if latest == 0 {
+        None
+    } else {
+        Some(latest)
+    }
+}
+
+/// Point the feed at the revision that should be on screen after a delete,
+/// and drop a projection that still describes the deleted revision.
+pub fn apply_deleted_revision(feed: &mut ReviewFeedState, deleted: u32, latest: u32) {
+    feed.query.rev = selection_after_deleted_revision(feed.query.rev, deleted, latest);
+    if feed.query.base.is_some_and(|b| b == deleted || b > latest) {
+        feed.query.base = None;
+        if feed.query.scope == DiffScope::SinceRev {
+            feed.query.scope = DiffScope::Cumulative;
+        }
+    }
+    feed.etag_seen.clear();
+    feed.query_dirty = true;
+    let Some(view) = feed.projection.as_mut() else {
+        return;
+    };
+    view.history.retain(|h| h.rev != deleted && h.rev <= latest);
+    let showing_deleted = view.revision == deleted || view.revision > latest || latest == 0;
+    if latest == 0 || view.history.is_empty() {
+        view.history.clear();
+        view.revision = 0;
+        view.files.clear();
+        view.stats = DiffStatsDto::default();
+    } else if showing_deleted {
+        view.revision = latest;
+        view.files.clear();
+        view.stats = DiffStatsDto::default();
+    }
 }
 
 pub fn post_reject_async(
@@ -1166,5 +1238,86 @@ mod tests {
         assert!(url.contains("&rev=3"));
         assert!(url.contains("&base=2"));
         assert!(url.contains("&etag=3%3Aproposed%3Aa94f1c2e7b08"));
+    }
+
+    fn view_of(rev: u32, history: &[u32], path: &str) -> ProjectionViewDto {
+        ProjectionViewDto {
+            revision: rev,
+            status: ProjectionStatus::Evolving,
+            stats: DiffStatsDto {
+                files: 6,
+                ..DiffStatsDto::default()
+            },
+            files: vec![DiffFileDto {
+                path: path.into(),
+                ..DiffFileDto::default()
+            }],
+            history: history
+                .iter()
+                .map(|n| RevisionBriefDto {
+                    rev: *n,
+                    ..RevisionBriefDto::default()
+                })
+                .collect(),
+            ..ProjectionViewDto::default()
+        }
+    }
+
+    #[test]
+    fn selection_follows_the_new_latest_and_clears_when_none_remain() {
+        assert_eq!(selection_after_deleted_revision(Some(5), 5, 4), Some(4));
+        assert_eq!(selection_after_deleted_revision(Some(3), 5, 4), Some(3));
+        assert_eq!(selection_after_deleted_revision(Some(5), 5, 0), None);
+        assert_eq!(selection_after_deleted_revision(None, 5, 4), Some(4));
+        assert_eq!(selection_after_deleted_revision(None, 1, 0), None);
+    }
+
+    #[test]
+    fn deleting_the_selected_revision_drops_its_diff_and_points_at_the_new_latest() {
+        let mut feed = ReviewFeedState {
+            projection: Some(view_of(5, &[1, 5], ".env.example")),
+            query: ReviewQuery {
+                rev: Some(5),
+                ..ReviewQuery::default()
+            },
+            etag_seen: "5:evolving:abc".into(),
+            ..ReviewFeedState::default()
+        };
+        apply_deleted_revision(&mut feed, 5, 4);
+        assert_eq!(feed.query.rev, Some(4));
+        assert!(feed.query_dirty);
+        assert!(feed.etag_seen.is_empty());
+        let view = feed.projection.expect("projection");
+        assert_eq!(view.revision, 4);
+        assert!(view.files.is_empty());
+        assert_eq!(view.stats.files, 0);
+        assert_eq!(
+            view.history.iter().map(|h| h.rev).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(shows_stored_revision_diff(&view));
+    }
+
+    #[test]
+    fn deleting_the_last_revision_clears_the_diff_and_file_list() {
+        let mut feed = ReviewFeedState {
+            projection: Some(view_of(5, &[5], ".env.example")),
+            query: ReviewQuery {
+                rev: Some(5),
+                ..ReviewQuery::default()
+            },
+            ..ReviewFeedState::default()
+        };
+        apply_deleted_revision(&mut feed, 5, 0);
+        assert_eq!(feed.query.rev, None);
+        let view = feed.projection.expect("projection");
+        assert!(view.history.is_empty());
+        assert!(view.files.is_empty());
+        assert_eq!(view.revision, 0);
+        assert_eq!(view.stats.files, 0);
+        assert!(!shows_stored_revision_diff(&view));
+
+        let live = view_of(0, &[], ".env.example");
+        assert!(!shows_stored_revision_diff(&live));
     }
 }

@@ -464,12 +464,20 @@ impl ReviewViewState {
         &mut self,
         ctx: Option<&egui::Context>,
         outcome: ReviewMutationOutcome,
+        feed: Option<&mut feed::ReviewFeedState>,
     ) {
         self.action_in_flight = false;
         match outcome {
             ReviewMutationOutcome::ToastOk(msg) => {
                 self.stale_approve_error = None;
                 self.action_feedback = Some((false, msg));
+            }
+            ReviewMutationOutcome::DeletedLast { deleted, latest } => {
+                self.stale_approve_error = None;
+                self.action_feedback = Some((false, "Deleted the latest revision".into()));
+                if let Some(feed) = feed {
+                    feed::apply_deleted_revision(feed, deleted, latest);
+                }
             }
             ReviewMutationOutcome::ToastErr(msg) => {
                 self.action_feedback = Some((true, msg));
@@ -494,14 +502,19 @@ impl ReviewViewState {
         }
     }
 
-    pub fn drain_action_results(&mut self, ctx: &egui::Context) {
+    pub fn drain_action_results(
+        &mut self,
+        ctx: &egui::Context,
+        feed: &Arc<Mutex<feed::ReviewFeedState>>,
+    ) {
         let items: Vec<ReviewMutationOutcome> = self
             .pending_action_results
             .lock()
             .map(|mut g| g.drain(..).collect())
             .unwrap_or_default();
+        let mut slot = feed.lock().ok();
         for outcome in items {
-            self.apply_mutation_outcome(Some(ctx), outcome);
+            self.apply_mutation_outcome(Some(ctx), outcome, slot.as_deref_mut());
         }
     }
 
@@ -718,6 +731,7 @@ mod tests {
                 current_rev: 3,
                 changed_files: vec!["src/bugsum.c".into()],
             }),
+            None,
         );
         assert!(!state.action_in_flight);
         let stale = state
