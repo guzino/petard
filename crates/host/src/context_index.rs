@@ -5,10 +5,13 @@
 //!
 //! Walks source files and repo guidance (AGENTS.md, CLAUDE.md, GEMINI.md,
 //! .cursor rules/commands/skills, Copilot, Windsurf, Cline, and .petard
-//! guidance). Skips binaries, secrets, and huge files. The walk runs on a
-//! blocking worker; `GET /index/status` only reads the last snapshot.
+//! guidance). Skips binaries, secrets, and huge files. A finished catalog is
+//! copied into the turn system prompt. The walk runs on a blocking worker;
+//! `GET /index/status` only reads the last snapshot.
 
 use super::facts::detect::{self, Candidate, MAX_DEPTH, PETARD_FACT_DIRS, SKIP_DIRS};
+use super::provider::CONTEXT_PACK_MAX_CHARS;
+use super::workspace_fs;
 use super::HostState;
 use serde_json::{json, Value};
 use std::fs::{self, File};
@@ -110,8 +113,7 @@ impl Snap {
 
 #[derive(Default)]
 struct Catalog {
-    /// Kept for a later turn to read. The status route does not return paths.
-    #[allow(dead_code)]
+    /// Guidance and source paths for the turn prompt. The status route does not return them.
     entries: Vec<Entry>,
     fingerprint: Option<u64>,
 }
@@ -206,12 +208,20 @@ impl IndexState {
         lock(&self.inner.project_id).as_str() == id
     }
 
-    #[cfg(test)]
-    pub(crate) fn indexed_rels(&self) -> Vec<String> {
+    /// Paths the last completed walk kept. Empty until a walk finishes.
+    pub(crate) fn prompt_entries(&self) -> Vec<(String, Kind)> {
         lock(&self.inner.catalog)
             .entries
             .iter()
-            .map(|e| e.rel.clone())
+            .map(|e| (e.rel.clone(), e.kind))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn indexed_rels(&self) -> Vec<String> {
+        self.prompt_entries()
+            .into_iter()
+            .map(|(rel, _)| rel)
             .collect()
     }
 
@@ -533,6 +543,76 @@ fn short_ascii(text: &str) -> String {
     }
 }
 
+const EXCERPT_CHARS: usize = 1_600;
+
+/// System-prompt section from the last index snapshot. Does not walk the tree.
+/// Guidance comes before sources. Secrets are skipped again. The section stays
+/// inside the context-pack char budget; files that do not fit are omitted whole.
+pub(crate) fn render_prompt(root: &Path, entries: &[(String, Kind)]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut ordered = entries.to_vec();
+    ordered.sort_by(|a, b| (a.1 as u8, a.0.as_str()).cmp(&(b.1 as u8, b.0.as_str())));
+    let mut out = String::from(
+        "\n--- Context index (host) ---\n\
+         Indexed guidance and sources for this project. Secrets are not included. \
+         Use workspace_read when you need more than the excerpt.\n",
+    );
+    let mut included = 0usize;
+    let mut omitted = 0usize;
+    for (rel, kind) in &ordered {
+        if is_secret(rel) {
+            continue;
+        }
+        let Some(text) = excerpt(root, rel) else {
+            continue;
+        };
+        let label = match kind {
+            Kind::Guidance => "Guidance",
+            Kind::Source => "Source",
+        };
+        let chunk = format!("{label} {rel}:\n{text}\n");
+        if out.len() + chunk.len() > CONTEXT_PACK_MAX_CHARS {
+            omitted += 1;
+            continue;
+        }
+        out.push_str(&chunk);
+        included += 1;
+    }
+    if included == 0 {
+        return String::new();
+    }
+    if omitted > 0 {
+        let note = format!("Index truncated; {omitted} files omitted.\n");
+        if out.len() + note.len() <= CONTEXT_PACK_MAX_CHARS {
+            out.push_str(&note);
+        }
+    }
+    out
+}
+
+fn excerpt(root: &Path, rel: &str) -> Option<String> {
+    if is_secret(rel) {
+        return None;
+    }
+    let value = workspace_fs::read_file(root, rel).ok()?;
+    let text = value.get("content")?.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(clip_chars(text, EXCERPT_CHARS))
+}
+
+fn clip_chars(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(cap.saturating_sub(14)).collect();
+    out.push_str("\n...truncated");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,6 +793,29 @@ mod tests {
         reindex(&state, true).await;
         let rels = state.lock().await.context_index.indexed_rels();
         assert!(rels.iter().any(|rel| rel == "src/extra.rs"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn render_prompt_includes_agents_and_source_and_skips_secrets() {
+        let root = sample_tree("prompt");
+        let state = IndexState::default();
+        let gen = state.begin("p1");
+        let (entries, fp) = index_tree(&root, &mut |_| {}).unwrap();
+        state.complete(gen, entries, fp);
+        let mut listed = state.prompt_entries();
+        listed.push((".env".into(), Kind::Guidance));
+        listed.push(("secrets/token.rs".into(), Kind::Source));
+        let text = render_prompt(&root, &listed);
+        assert!(text.contains("--- Context index (host) ---"));
+        assert!(text.contains("Guidance AGENTS.md:"));
+        assert!(text.contains("# Agents"));
+        assert!(text.contains("Source src/main.rs:"));
+        assert!(text.contains("fn main()"));
+        assert!(!text.contains("TOKEN=secret"));
+        assert!(!text.contains(".env"));
+        assert!(!text.contains("secrets/token.rs"));
+        assert_eq!(render_prompt(&root, &[]), "");
         let _ = fs::remove_dir_all(&root);
     }
 }

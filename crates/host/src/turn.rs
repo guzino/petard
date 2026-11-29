@@ -701,7 +701,7 @@ async fn model_turn_inner(
     let mut openai_tools = provider::mcp_tools_to_openai(&tools_raw);
     openai_tools.extend(provider::host_local_tool_schemas());
 
-    let (workspace_path, project_name, toolchain, history, pack, pack_chars) = {
+    let (workspace_path, project_name, toolchain, history, pack, pack_chars, indexed) = {
         let st = state.lock().await;
         let path = st.project.as_ref().map(|p| p.workspace_path.clone());
         let name = st.project.as_ref().map(|p| p.name.clone());
@@ -764,6 +764,7 @@ async fn model_turn_inner(
                 .ok()
                 .and_then(|v| v.get("content")?.as_str().map(str::to_string))
         });
+        let indexed = st.context_index.prompt_entries();
         let pack_input = provider::ContextPackInput {
             project_id: id,
             project_name: name.clone(),
@@ -791,7 +792,7 @@ async fn model_turn_inner(
         };
         let pack = provider::build_context_pack(&pack_input);
         let chars = pack.len() as u32;
-        (path, name, tc, hist, pack, chars)
+        (path, name, tc, hist, pack, chars, indexed)
     };
 
     {
@@ -799,6 +800,11 @@ async fn model_turn_inner(
         st.status = HostStatus::Running;
         st.last_context_pack_chars = pack_chars;
     }
+
+    let index_section = workspace_path
+        .as_deref()
+        .map(|p| crate::context_index::render_prompt(std::path::Path::new(p), &indexed))
+        .unwrap_or_default();
 
     let mut messages: Vec<ChatMsg> = Vec::new();
     let mut sys = provider::system_prompt(
@@ -814,6 +820,9 @@ async fn model_turn_inner(
     sys.push_str(&crate::facts::tools::detached_note(
         turn_facts.detached_tools(),
     ));
+    if !index_section.is_empty() {
+        sys.push_str(&index_section);
+    }
     let surface = state.lock().await.surface_url.clone();
     let mut seen_constraints = match review_client::fetch_constraints(&surface).await {
         Ok(set) => {

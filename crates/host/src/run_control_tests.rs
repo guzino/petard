@@ -3589,3 +3589,77 @@ async fn slash_commands_expand_in_post_chat_and_history_keeps_the_typed_form() {
     let wire = serde_json::to_value(sent[0]).unwrap();
     assert_eq!(wire["command"]["invocation"], "/review");
 }
+
+/// The turn system prompt keeps the playbook and Facts section, and adds the
+/// context index. An indexed AGENTS.md is included. A secret the walk skipped is not.
+#[tokio::test]
+async fn turn_prompt_includes_indexed_agents_and_skips_secrets() {
+    let (control, _mcp) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let project = c0_chat_project("index-turn");
+    let root = std::path::PathBuf::from(&project.workspace_path);
+    for (rel, text) in [
+        (
+            "AGENTS.md",
+            "INDEX_GUIDANCE_AGENTS_MARKER\nFollow the house style.\n",
+        ),
+        ("src/marker.rs", "fn indexed_source_marker() {}\n"),
+        (".env", "INDEX_SKIP_SECRET_TOKEN=do-not-leak\n"),
+        ("secrets/token.rs", "fn secret_indexed_must_not_leak() {}\n"),
+    ] {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let model_cfg = ModelConfig::scripted(vec![provider::ScriptStep {
+        text: Some("done".into()),
+        ..Default::default()
+    }]);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.project = Some(project);
+    let state = Arc::new(Mutex::new(st));
+    crate::context_index::reindex(&state, true).await;
+    {
+        let st = state.lock().await;
+        assert_eq!(crate::context_index::status_for(&st)["phase"], "ready");
+        let rels = st.context_index.indexed_rels();
+        assert!(rels.iter().any(|rel| rel == "AGENTS.md"));
+        assert!(rels.iter().any(|rel| rel == "src/marker.rs"));
+        assert!(!rels
+            .iter()
+            .any(|rel| rel == ".env" || rel == "secrets/token.rs"));
+    }
+
+    let (code, body) = handle_chat_post(&state, &json!({ "message": "look around" })).await;
+    assert_eq!(code, 200, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if state.lock().await.turn.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "turn never finished");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let log = model_cfg.script_log_snapshot();
+    assert!(!log.is_empty(), "scripted turn never called the model");
+    let sys = log[0][0].content.clone().unwrap_or_default();
+    let playbook_at = sys.find("You are the petard host agent").expect("playbook");
+    let facts_at = sys
+        .find("--- Project guidelines (Facts) ---")
+        .expect("facts section");
+    let index_at = sys
+        .find("--- Context index (host) ---")
+        .expect("context index section");
+    assert!(playbook_at < facts_at && facts_at < index_at);
+    let index = &sys[index_at..];
+    assert!(index.contains("Guidance AGENTS.md:"));
+    assert!(index.contains("INDEX_GUIDANCE_AGENTS_MARKER"));
+    assert!(index.contains("Source src/marker.rs:"));
+    assert!(index.contains("fn indexed_source_marker()"));
+    assert!(!sys.contains("INDEX_SKIP_SECRET_TOKEN"));
+    assert!(!sys.contains("fn secret_indexed_must_not_leak"));
+    assert!(!index.contains(".env"));
+    let _ = std::fs::remove_dir_all(&root);
+}
