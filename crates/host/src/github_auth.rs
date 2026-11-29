@@ -5,30 +5,32 @@
 //!
 //! Callers ask `GitHubTokenProvider` instead of reading the environment themselves.
 //! A desktop session lives in a process-local slot, zeroized on replace, clear, and drop.
-//! It is never written to disk or `.env`. The sandbox never sees it. This milestone does
-//! not mint GitHub App installation tokens.
+//! A SaaS installation id may be stored on disk with the OAuth identity. The short-lived
+//! installation token stays in RAM and is zeroized on eviction and drop. The sandbox never
+//! sees a token.
 
 use anyhow::Result;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
-use std::path::Path;
-use std::sync::atomic::{compiler_fence, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenScope {
     /// Read-only access for `github_read` (issues, pull requests, comments, repo metadata).
     ReadIssues,
     /// Read/write access for a later human-only commit and pull-request route.
+    /// The minter maps this scope. No commit or pull-request route constructs it yet.
     #[allow(dead_code)]
     WriteRepoAndPr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenSource {
-    #[allow(dead_code)]
     GitHubAppInstallation,
     DesktopSession,
     #[allow(dead_code)]
@@ -228,9 +230,22 @@ impl Drop for DesktopSessionStore {
     }
 }
 
-/// Desktop session first, then the CI env fallback. No installation mint.
+/// Desktop session, then a SaaS installation token, then the CI env fallback.
 pub(crate) struct SessionThenEnv {
     pub session: Arc<DesktopSessionStore>,
+    pub installs: Arc<InstallationStore>,
+    pub api_base: String,
+}
+
+impl SessionThenEnv {
+    #[allow(dead_code)]
+    pub(crate) fn from_session(session: Arc<DesktopSessionStore>) -> Self {
+        Self {
+            session,
+            installs: Arc::new(InstallationStore::ephemeral()),
+            api_base: "https://api.github.com".into(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -245,9 +260,633 @@ impl GitHubTokenProvider for SessionThenEnv {
         if let Some(token) = self.session.current() {
             return Ok(Some(token));
         }
+        let now = unix_now();
+        if let Some(token) = self
+            .installs
+            .mint_for(owner, repo, scope, &self.api_base, now)
+            .await?
+        {
+            return Ok(Some(token));
+        }
         EnvFallbackProvider
             .resolve(project_id, owner, repo, scope)
             .await
+    }
+}
+
+const APP_ID_ENV: &str = "PETARD_GITHUB_APP_ID";
+const APP_KEY_ENV: &str = "PETARD_GITHUB_APP_PRIVATE_KEY";
+const APP_JWT_TTL_SECS: u64 = 5 * 60;
+const CACHE_REFRESH_SKEW_SECS: u64 = 5 * 60;
+
+#[derive(Clone)]
+pub(crate) struct InstallationRecord {
+    pub installation_id: u64,
+    pub login: String,
+    pub name: String,
+    pub email: String,
+    pub repos: Vec<String>,
+}
+
+impl InstallationRecord {
+    fn allows(&self, owner: &str, repo: &str) -> bool {
+        let full = format!("{owner}/{repo}");
+        self.repos.iter().any(|item| item == &full)
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "installation_id": self.installation_id,
+            "login": self.login,
+            "name": self.name,
+            "email": self.email,
+            "repos": self.repos,
+        })
+    }
+}
+
+struct CachedMint {
+    secret: SessionSecret,
+    expires_at_unix: u64,
+}
+
+/// Installation id and identity on disk. Minted tokens live only in `cache`.
+pub(crate) struct InstallationStore {
+    path: PathBuf,
+    cache: Mutex<BTreeMap<String, CachedMint>>,
+}
+
+impl InstallationStore {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            cache: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn ephemeral() -> Self {
+        static N: AtomicU64 = AtomicU64::new(1);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        Self::new(std::env::temp_dir().join(format!("petard-gh-app-absent-{n}.json")))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn cache_key(installation_id: u64, repo: &str, scope: TokenScope) -> String {
+        let scope = match scope {
+            TokenScope::ReadIssues => "read",
+            TokenScope::WriteRepoAndPr => "write",
+        };
+        format!("{installation_id}\n{repo}\n{scope}")
+    }
+
+    pub(crate) fn record(&self) -> Option<InstallationRecord> {
+        let bytes = std::fs::read(&self.path).ok()?;
+        let value: Value = serde_json::from_slice(&bytes).ok()?;
+        if value_has_secret_field(&value) {
+            return None;
+        }
+        parse_record(&value)
+    }
+
+    pub(crate) fn save(&self, record: &InstallationRecord) -> Result<(), &'static str> {
+        let value = record.to_value();
+        if value_has_secret_field(&value) {
+            return Err("installation record must not contain a token");
+        }
+        let text =
+            serde_json::to_string_pretty(&value).map_err(|_| "installation record failed")?;
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|_| "installation record failed")?;
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, &text).map_err(|_| "installation record failed")?;
+        if std::fs::rename(&tmp, &self.path).is_err() {
+            let _ = std::fs::remove_file(&self.path);
+            if std::fs::rename(&tmp, &self.path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err("installation record failed");
+            }
+        }
+        self.clear_cache();
+        Ok(())
+    }
+
+    pub(crate) fn disconnect(&self) -> Result<(), &'static str> {
+        self.clear_cache();
+        if self.path.exists() {
+            std::fs::remove_file(&self.path).map_err(|_| "installation record failed")?;
+        }
+        Ok(())
+    }
+
+    fn clear_cache(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.clear();
+    }
+
+    fn cached(&self, key: &str, now: u64) -> Option<ResolvedToken> {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = cache.get(key).is_some_and(|entry| {
+            now < entry
+                .expires_at_unix
+                .saturating_sub(CACHE_REFRESH_SKEW_SECS)
+        });
+        if fresh {
+            let entry = cache.get(key)?;
+            return Some(ResolvedToken::new(
+                entry.secret.expose(),
+                TokenSource::GitHubAppInstallation,
+                Some(entry.expires_at_unix.saturating_mul(1000)),
+            ));
+        }
+        cache.remove(key);
+        None
+    }
+
+    fn remember(&self, key: String, secret: &str, expires_at_unix: u64) {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.insert(
+            key,
+            CachedMint {
+                secret: SessionSecret::new(secret),
+                expires_at_unix,
+            },
+        );
+    }
+
+    pub(crate) async fn mint_for(
+        &self,
+        owner: &str,
+        repo: &str,
+        scope: TokenScope,
+        api_base: &str,
+        now: u64,
+    ) -> Result<Option<ResolvedToken>> {
+        let Some(record) = self.record() else {
+            return Ok(None);
+        };
+        if !record.allows(owner, repo) {
+            return Ok(None);
+        }
+        let key = Self::cache_key(record.installation_id, repo, scope);
+        if let Some(hit) = self.cached(&key, now) {
+            return Ok(Some(hit));
+        }
+        let Some((app_id, pem)) = read_app_credentials()? else {
+            anyhow::bail!("github app credentials are not configured");
+        };
+        let jwt = sign_app_jwt(&app_id, pem.as_str(), now).map_err(|err| anyhow::anyhow!(err))?;
+        let minted =
+            request_installation_token(api_base, jwt.as_str(), record.installation_id, repo, scope)
+                .await;
+        drop(jwt);
+        drop(pem);
+        let (mut token, expires_at) = minted?;
+        self.remember(key, &token, expires_at);
+        let resolved = ResolvedToken::new(
+            token.clone(),
+            TokenSource::GitHubAppInstallation,
+            Some(expires_at.saturating_mul(1000)),
+        );
+        zeroize_string(&mut token);
+        Ok(Some(resolved))
+    }
+}
+
+impl Drop for InstallationStore {
+    fn drop(&mut self) {
+        self.clear_cache();
+    }
+}
+
+struct SecretText(String);
+
+impl SecretText {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for SecretText {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
+fn read_app_credentials() -> Result<Option<(String, SecretText)>> {
+    let _guard = lock_env();
+    let app_id = env::var(APP_ID_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let pem = env::var(APP_KEY_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    match (app_id, pem) {
+        (Some(app_id), Some(pem)) => Ok(Some((app_id, SecretText(pem)))),
+        _ => Ok(None),
+    }
+}
+
+fn value_has_secret_field(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    obj.keys().any(|key| {
+        let folded = key.to_ascii_lowercase();
+        folded.contains("token")
+            || folded.contains("secret")
+            || folded.contains("private")
+            || folded == "jwt"
+            || folded == "pem"
+    })
+}
+
+fn parse_record(value: &Value) -> Option<InstallationRecord> {
+    let installation_id = value.get("installation_id")?.as_u64()?;
+    if installation_id == 0 {
+        return None;
+    }
+    let login = value.get("login")?.as_str()?.trim();
+    if login.is_empty() || login.len() > 128 || login.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let email = value
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let repos = value
+        .get("repos")?
+        .as_array()?
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .filter(|item| {
+            item.split_once('/')
+                .is_some_and(|(o, r)| !o.is_empty() && !r.is_empty())
+        })
+        .collect::<Vec<_>>();
+    if repos.is_empty() {
+        return None;
+    }
+    Some(InstallationRecord {
+        installation_id,
+        login: login.to_string(),
+        name: name.to_string(),
+        email: email.to_string(),
+        repos,
+    })
+}
+
+pub(crate) fn connect_record(body: &Value) -> Result<InstallationRecord, &'static str> {
+    if value_has_secret_field(body) {
+        return Err("installation connect must not include a token");
+    }
+    parse_record(body).ok_or("installation_id, login, and repos are required")
+}
+
+pub(crate) fn access_token_body(repo: &str, scope: TokenScope) -> Value {
+    let permissions = match scope {
+        TokenScope::ReadIssues => json!({
+            "issues": "read",
+            "pull_requests": "read",
+            "metadata": "read",
+        }),
+        TokenScope::WriteRepoAndPr => json!({
+            "contents": "write",
+            "pull_requests": "write",
+            "metadata": "read",
+        }),
+    };
+    json!({
+        "repositories": [repo],
+        "permissions": permissions,
+    })
+}
+
+fn sign_app_jwt(app_id: &str, pem: &str, now: u64) -> Result<SecretText, &'static str> {
+    let header = b64url(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let payload = b64url(
+        &serde_json::to_vec(&json!({
+            "iat": now,
+            "exp": now.saturating_add(APP_JWT_TTL_SECS),
+            "iss": app_id,
+        }))
+        .map_err(|_| "app jwt failed")?,
+    );
+    let signing_input = format!("{header}.{payload}");
+    let (mut der, pkcs8) = decode_private_key(pem)?;
+    let signed = sign_rs256(&der, pkcs8, signing_input.as_bytes());
+    zeroize_bytes(&mut der);
+    let signature = signed?;
+    Ok(SecretText(format!(
+        "{signing_input}.{}",
+        b64url(&signature)
+    )))
+}
+
+fn decode_private_key(pem: &str) -> Result<(Vec<u8>, bool), &'static str> {
+    let pkcs8 = pem.contains("BEGIN PRIVATE KEY");
+    let pkcs1 = pem.contains("BEGIN RSA PRIVATE KEY");
+    if !pkcs8 && !pkcs1 && !pem.contains("-----") {
+        let der = base64_decode(pem.trim()).map_err(|_| "invalid app private key")?;
+        return Ok((der, true));
+    }
+    let mut b64 = String::new();
+    for line in pem.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("-----") {
+            continue;
+        }
+        b64.push_str(line);
+    }
+    let der = base64_decode(&b64).map_err(|_| "invalid app private key")?;
+    Ok((der, pkcs8 || !pkcs1))
+}
+
+fn sign_rs256(der: &[u8], pkcs8: bool, message: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let key = if pkcs8 {
+        ring::signature::RsaKeyPair::from_pkcs8(der)
+    } else {
+        ring::signature::RsaKeyPair::from_der(der)
+    }
+    .map_err(|_| "invalid app private key")?;
+    let mut signature = vec![0u8; key.public().modulus_len()];
+    key.sign(
+        &ring::signature::RSA_PKCS1_SHA256,
+        &ring::rand::SystemRandom::new(),
+        message,
+        &mut signature,
+    )
+    .map_err(|_| "app jwt signature failed")?;
+    Ok(signature)
+}
+
+async fn request_installation_token(
+    api_base: &str,
+    jwt: &str,
+    installation_id: u64,
+    repo: &str,
+    scope: TokenScope,
+) -> Result<(String, u64)> {
+    let base = api_base.trim_end_matches('/');
+    let url = format!("{base}/app/installations/{installation_id}/access_tokens");
+    if !session_bearer_stays_on_api_host(api_base, &url) {
+        anyhow::bail!("refusing to send the app jwt to a different host");
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| anyhow::anyhow!("github installation mint failed"))?;
+    let response = client
+        .post(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("User-Agent", "petard-host/0.1")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .json(&access_token_body(repo, scope))
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("github installation mint failed"))?;
+    if response.status().is_redirection() || !response.status().is_success() {
+        anyhow::bail!("github installation mint failed");
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| anyhow::anyhow!("github installation mint failed"))?;
+    let mut value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("github installation mint failed"))?;
+    let mut token = match value.get_mut("token") {
+        Some(Value::String(secret)) => std::mem::take(secret),
+        _ => anyhow::bail!("github installation mint failed"),
+    };
+    let expires_at = value
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .and_then(parse_unix_utc)
+        .ok_or_else(|| anyhow::anyhow!("github installation mint failed"))?;
+    if token.is_empty() {
+        zeroize_string(&mut token);
+        anyhow::bail!("github installation mint failed");
+    }
+    Ok((token, expires_at))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub(crate) fn parse_unix_utc(text: &str) -> Option<u64> {
+    let text = text.trim().trim_end_matches('Z');
+    let (date, time) = text.split_once('T')?;
+    let mut date_parts = date.split('-');
+    let year: i32 = date_parts.next()?.parse().ok()?;
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() {
+        return None;
+    }
+    let time = time.split('.').next()?;
+    let mut time_parts = time.split(':');
+    let hour: u32 = time_parts.next()?.parse().ok()?;
+    let minute: u32 = time_parts.next()?.parse().ok()?;
+    let second: u32 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 {
+        return None;
+    }
+    Some(
+        (days as u64)
+            .saturating_mul(86_400)
+            .saturating_add(hour as u64 * 3600)
+            .saturating_add(minute as u64 * 60)
+            .saturating_add(second as u64),
+    )
+}
+
+fn days_from_civil(mut year: i32, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || day == 0 || day > 31 {
+        return None;
+    }
+    year -= i32::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = (year - era * 400) as u64;
+    let month_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * month_adj as u64 + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era as i64 * 146_097 + doe as i64 - 719_468)
+}
+
+#[cfg(test)]
+fn pem_encode_pkcs8(der: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut body = String::new();
+    let mut i = 0;
+    while i + 3 <= der.len() {
+        let n = ((der[i] as u32) << 16) | ((der[i + 1] as u32) << 8) | der[i + 2] as u32;
+        body.push(TABLE[((n >> 18) & 63) as usize] as char);
+        body.push(TABLE[((n >> 12) & 63) as usize] as char);
+        body.push(TABLE[((n >> 6) & 63) as usize] as char);
+        body.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    if i < der.len() {
+        let rem = der.len() - i;
+        let mut n = (der[i] as u32) << 16;
+        if rem == 2 {
+            n |= (der[i + 1] as u32) << 8;
+        }
+        body.push(TABLE[((n >> 18) & 63) as usize] as char);
+        body.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if rem == 2 {
+            body.push(TABLE[((n >> 6) & 63) as usize] as char);
+            body.push('=');
+        } else {
+            body.push('=');
+            body.push('=');
+        }
+    }
+    let mut wrapped = String::from("-----BEGIN PRIVATE KEY-----\n");
+    for (n, ch) in body.chars().enumerate() {
+        if n > 0 && n % 64 == 0 {
+            wrapped.push('\n');
+        }
+        wrapped.push(ch);
+    }
+    wrapped.push_str("\n-----END PRIVATE KEY-----\n");
+    wrapped
+}
+
+fn b64url(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        let n = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8) | data[i + 2] as u32;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    if i < data.len() {
+        let rem = data.len() - i;
+        let mut n = (data[i] as u32) << 16;
+        if rem == 2 {
+            n |= (data[i + 1] as u32) << 8;
+        }
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if rem == 2 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+    }
+    out.retain(|c| c != '=');
+    out.replace('+', "-").replace('/', "_")
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>, ()> {
+    fn val(c: u8) -> Result<u8, ()> {
+        Ok(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(()),
+        })
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' {
+            break;
+        }
+        let a = val(bytes[i])?;
+        let b = if i + 1 < bytes.len() && bytes[i + 1] != b'=' {
+            val(bytes[i + 1])?
+        } else {
+            0
+        };
+        let c = if i + 2 < bytes.len() && bytes[i + 2] != b'=' {
+            val(bytes[i + 2])?
+        } else {
+            0
+        };
+        let d = if i + 3 < bytes.len() && bytes[i + 3] != b'=' {
+            val(bytes[i + 3])?
+        } else {
+            0
+        };
+        let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | d as u32;
+        out.push((n >> 16) as u8);
+        if i + 2 < bytes.len() && bytes[i + 2] != b'=' {
+            out.push((n >> 8) as u8);
+        }
+        if i + 3 < bytes.len() && bytes[i + 3] != b'=' {
+            out.push(n as u8);
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
+pub(crate) async fn ingest_github_installation(
+    installs: &InstallationStore,
+    method: &str,
+    body: &mut Value,
+    raw: &mut Vec<u8>,
+) -> (u16, Value) {
+    zeroize_bytes(raw);
+    match method {
+        "DELETE" => {
+            if installs.disconnect().is_err() {
+                return reject_token(500, "installation record failed");
+            }
+            (200, json!({ "ok": true, "connected": false }))
+        }
+        "POST" => match connect_record(body) {
+            Ok(record) => {
+                let login = record.login.clone();
+                let installation_id = record.installation_id;
+                if installs.save(&record).is_err() {
+                    return reject_token(500, "installation record failed");
+                }
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "connected": true,
+                        "source": "github_app",
+                        "login": login,
+                        "installation_id": installation_id,
+                    }),
+                )
+            }
+            Err(error) => reject_token(400, error),
+        },
+        _ => reject_token(405, "method not allowed"),
     }
 }
 
@@ -325,13 +964,22 @@ fn take_token(body: &mut Value) -> String {
     }
 }
 
-fn session_status(store: &DesktopSessionStore) -> Value {
+fn session_status(store: &DesktopSessionStore, install: Option<&InstallationRecord>) -> Value {
     if let Some(login) = store.login() {
         return json!({
             "ok": true,
             "connected": true,
             "source": "desktop_session",
             "login": login,
+        });
+    }
+    if let Some(record) = install {
+        return json!({
+            "ok": true,
+            "connected": true,
+            "source": "github_app",
+            "login": record.login,
+            "installation_id": record.installation_id,
         });
     }
     let _guard = lock_env();
@@ -368,6 +1016,7 @@ pub(crate) async fn ingest_github_session(
     body: &mut Value,
     raw: &mut Vec<u8>,
     api_base: &str,
+    install: Option<&InstallationRecord>,
 ) -> (u16, Value) {
     let _ = std::fs::metadata(workspace);
     match (method, route) {
@@ -375,7 +1024,7 @@ pub(crate) async fn ingest_github_session(
             zeroize_bytes(raw);
             let mut token = take_token(body);
             zeroize_string(&mut token);
-            (200, session_status(store))
+            (200, session_status(store, install))
         }
         ("DELETE", SessionRoute::Session) => {
             zeroize_bytes(raw);
@@ -384,7 +1033,7 @@ pub(crate) async fn ingest_github_session(
             store.clear();
             (200, cleared_body())
         }
-        ("POST", SessionRoute::Session) => post_session(store, body, raw, api_base).await,
+        ("POST", SessionRoute::Session) => post_session(store, body, raw, api_base, install).await,
         _ => {
             zeroize_bytes(raw);
             let mut token = take_token(body);
@@ -399,6 +1048,7 @@ async fn post_session(
     body: &mut Value,
     raw: &mut Vec<u8>,
     api_base: &str,
+    install: Option<&InstallationRecord>,
 ) -> (u16, Value) {
     let mut token = take_token(body);
     zeroize_bytes(raw);
@@ -422,7 +1072,7 @@ async fn post_session(
             store.set(&owned, &login);
             let mut owned = owned;
             zeroize_string(&mut owned);
-            let mut reply = session_status(store);
+            let mut reply = session_status(store, install);
             if let Some(obj) = reply.as_object_mut() {
                 obj.remove("token");
             }
@@ -587,9 +1237,7 @@ mod tests {
 
         let store = Arc::new(DesktopSessionStore::new());
         store.set("from-session", "guzino");
-        let provider = SessionThenEnv {
-            session: Arc::clone(&store),
-        };
+        let provider = SessionThenEnv::from_session(Arc::clone(&store));
         let resolved = provider
             .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
             .await
@@ -612,6 +1260,7 @@ mod tests {
             &mut body,
             &mut raw,
             "http://127.0.0.1:1",
+            None,
         )
         .await;
         assert_eq!(status, 200);
@@ -685,6 +1334,7 @@ mod tests {
             &mut body,
             &mut raw,
             &api_base,
+            None,
         )
         .await;
         assert_eq!(status, 200, "{reply}");
@@ -717,6 +1367,7 @@ mod tests {
             &mut body,
             &mut raw,
             &api_base,
+            None,
         )
         .await;
         assert_eq!(status, 401);
@@ -735,6 +1386,7 @@ mod tests {
             &mut body,
             &mut raw,
             &api_base,
+            None,
         )
         .await;
         assert_eq!(status, 200);
@@ -753,11 +1405,277 @@ mod tests {
             &mut body,
             &mut raw,
             &api_base,
+            None,
         )
         .await;
         assert_eq!(status, 200);
         assert_eq!(reply["source"], "none");
         assert!(reply.get("token").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_jwt_is_rs256_and_expires_in_five_minutes() {
+        const PKCS8: &[u8] = include_bytes!("../testdata/rsa_test_private_key_2048.p8");
+        let pem = pem_encode_pkcs8(PKCS8);
+        let now = 1_700_000_000u64;
+        let jwt = sign_app_jwt("4242", &pem, now).unwrap();
+        let mut parts = jwt.as_str().split('.');
+        let header_b64 = parts.next().unwrap();
+        let payload_b64 = parts.next().unwrap();
+        let sig_b64 = parts.next().unwrap();
+        assert!(parts.next().is_none());
+        let header: Value = serde_json::from_slice(&base64_decode(header_b64).unwrap()).unwrap();
+        let payload: Value = serde_json::from_slice(&base64_decode(payload_b64).unwrap()).unwrap();
+        assert_eq!(header["alg"], "RS256");
+        assert_eq!(payload["iss"], "4242");
+        assert_eq!(payload["iat"], now);
+        assert_eq!(payload["exp"], now + 300);
+        let signing = format!("{header_b64}.{payload_b64}");
+        let signature = base64_decode(sig_b64).unwrap();
+        let key = ring::signature::RsaKeyPair::from_pkcs8(PKCS8).unwrap();
+        let public = ring::signature::UnparsedPublicKey::new(
+            &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            key.public().as_ref(),
+        );
+        public
+            .verify(signing.as_bytes(), &signature)
+            .expect("rs256");
+        assert!(!jwt.as_str().contains("BEGIN PRIVATE KEY"));
+    }
+
+    #[test]
+    fn access_token_permissions_follow_the_scope() {
+        let read = access_token_body("petard", TokenScope::ReadIssues);
+        assert_eq!(read["repositories"][0], "petard");
+        assert_eq!(read["permissions"]["issues"], "read");
+        assert_eq!(read["permissions"]["pull_requests"], "read");
+        assert_eq!(read["permissions"]["metadata"], "read");
+        assert!(read["permissions"].get("contents").is_none());
+        let write = access_token_body("petard", TokenScope::WriteRepoAndPr);
+        assert_eq!(write["repositories"], json!(["petard"]));
+        assert_eq!(write["permissions"]["contents"], "write");
+        assert_eq!(write["permissions"]["pull_requests"], "write");
+        assert_eq!(write["permissions"]["metadata"], "read");
+        assert!(write["permissions"].get("issues").is_none());
+    }
+
+    #[test]
+    fn installation_file_keeps_the_id_and_identity_and_drops_the_cached_token() {
+        assert_eq!(parse_unix_utc("1970-01-01T00:00:00Z"), Some(0));
+        let dir = std::env::temp_dir().join(format!("petard-app-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = InstallationStore::new(dir.join("github_installation.json"));
+        let record = connect_record(&json!({
+            "installation_id": 42,
+            "login": "guzino",
+            "name": "Sam",
+            "email": "sam@example.com",
+            "repos": ["guzino/petard"],
+        }))
+        .unwrap();
+        store.save(&record).unwrap();
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(text.contains("\"installation_id\": 42"));
+        assert!(text.contains("guzino"));
+        assert!(text.contains("sam@example.com"));
+        assert!(!text.contains("token"));
+        assert!(!text.contains("private"));
+        assert!(connect_record(&json!({
+            "installation_id": 42,
+            "login": "guzino",
+            "repos": ["guzino/petard"],
+            "token": "ghs_should_not_land",
+        }))
+        .is_err());
+
+        let now = 1_800_000_000u64;
+        store.remember(
+            InstallationStore::cache_key(42, "petard", TokenScope::ReadIssues),
+            "ghs_cached_sentinel",
+            now + 3600,
+        );
+        let hit = store
+            .cached(
+                &InstallationStore::cache_key(42, "petard", TokenScope::ReadIssues),
+                now + 10,
+            )
+            .unwrap();
+        assert_eq!(hit.as_str(), "ghs_cached_sentinel");
+        assert_eq!(hit.source, TokenSource::GitHubAppInstallation);
+        drop(hit);
+        DROP_SAW_ZEROED.with(|flag| flag.set(false));
+        assert!(store
+            .cached(
+                &InstallationStore::cache_key(42, "petard", TokenScope::ReadIssues),
+                now + 3600 - 300,
+            )
+            .is_none());
+        assert!(DROP_SAW_ZEROED.with(|flag| flag.get()));
+        let after = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!after.contains("ghs_cached_sentinel"));
+        store.disconnect().unwrap();
+        assert!(!store.path().exists());
+        assert!(store.record().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn installation_token_beats_env_and_a_session_beats_both() {
+        const PKCS8: &[u8] = include_bytes!("../testdata/rsa_test_private_key_2048.p8");
+        let saved_app_id = env::var(APP_ID_ENV).ok();
+        let saved_key = env::var(APP_KEY_ENV).ok();
+        let saved_github = env::var("GITHUB_TOKEN").ok();
+        struct AppEnvRestore {
+            app_id: Option<String>,
+            key: Option<String>,
+            github: Option<String>,
+        }
+        impl Drop for AppEnvRestore {
+            fn drop(&mut self) {
+                match self.app_id.take() {
+                    Some(value) => env::set_var(APP_ID_ENV, value),
+                    None => env::remove_var(APP_ID_ENV),
+                }
+                match self.key.take() {
+                    Some(value) => env::set_var(APP_KEY_ENV, value),
+                    None => env::remove_var(APP_KEY_ENV),
+                }
+                match self.github.take() {
+                    Some(value) => env::set_var("GITHUB_TOKEN", value),
+                    None => env::remove_var("GITHUB_TOKEN"),
+                }
+            }
+        }
+        let _restore = AppEnvRestore {
+            app_id: saved_app_id,
+            key: saved_key,
+            github: saved_github,
+        };
+        env::set_var(APP_ID_ENV, "4242");
+        env::set_var(APP_KEY_ENV, pem_encode_pkcs8(PKCS8));
+        env::set_var("GITHUB_TOKEN", "from-env-should-lose");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let api_base = format!("http://{addr}");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let minted = if req.contains("\"contents\":\"write\"") {
+                    "ghs_write_sentinel"
+                } else {
+                    "ghs_read_sentinel"
+                };
+                let body =
+                    format!("{{\"token\":\"{minted}\",\"expires_at\":\"2099-01-01T00:00:00Z\"}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("petard-app-mint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let installs = Arc::new(InstallationStore::new(dir.join("github_installation.json")));
+        let mut raw = Vec::new();
+        let mut body = json!({
+            "installation_id": 42,
+            "login": "guzino",
+            "name": "Sam",
+            "email": "sam@example.com",
+            "repos": ["guzino/petard"],
+        });
+        let (status, reply) =
+            ingest_github_installation(&installs, "POST", &mut body, &mut raw).await;
+        assert_eq!(status, 200, "{reply}");
+        assert!(reply.get("token").is_none());
+        assert_eq!(reply["installation_id"], 42);
+        let on_disk = std::fs::read_to_string(installs.path()).unwrap();
+        assert!(!on_disk.contains("ghs_"));
+        assert!(!on_disk.contains("BEGIN PRIVATE KEY"));
+
+        env::remove_var(APP_ID_ENV);
+        env::remove_var(APP_KEY_ENV);
+        let blocked = SessionThenEnv {
+            session: Arc::new(DesktopSessionStore::new()),
+            installs: Arc::clone(&installs),
+            api_base: api_base.clone(),
+        }
+        .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
+        .await;
+        assert!(blocked.is_err());
+        env::set_var(APP_ID_ENV, "4242");
+        env::set_var(APP_KEY_ENV, pem_encode_pkcs8(PKCS8));
+
+        let session = Arc::new(DesktopSessionStore::new());
+        let provider = SessionThenEnv {
+            session: Arc::clone(&session),
+            installs: Arc::clone(&installs),
+            api_base: api_base.clone(),
+        };
+        let minted = provider
+            .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(minted.source, TokenSource::GitHubAppInstallation);
+        assert_eq!(minted.as_str(), "ghs_read_sentinel");
+        assert!(!minted.as_str().is_empty());
+        let again = provider
+            .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.as_str(), "ghs_read_sentinel");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let write = provider
+            .resolve(None, "guzino", "petard", TokenScope::WriteRepoAndPr)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(write.as_str(), "ghs_write_sentinel");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop(write);
+        DROP_SAW_ZEROED.with(|flag| flag.set(false));
+        drop(minted);
+        drop(again);
+        assert!(DROP_SAW_ZEROED.with(|flag| flag.get()));
+
+        session.set("from-session", "guzino");
+        let preferred = provider
+            .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preferred.source, TokenSource::DesktopSession);
+        assert_eq!(preferred.as_str(), "from-session");
+
+        installs.disconnect().unwrap();
+        session.clear();
+        let after = provider
+            .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.source, TokenSource::EnvFallback);
+        assert_eq!(after.as_str(), "from-env-should-lose");
+        assert!(!installs.path().exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

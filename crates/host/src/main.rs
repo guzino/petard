@@ -376,7 +376,9 @@ struct HostState {
     context_index: context_index::IndexState,
     /// Desktop GitHub session. RAM only. Dropped with this state.
     github_session: Arc<github_auth::DesktopSessionStore>,
-    /// User lookup base for the session handoff. Production is `https://api.github.com`.
+    /// Installation id on disk. Minted app tokens stay in this store's RAM cache.
+    github_installs: Arc<github_auth::InstallationStore>,
+    /// User lookup and installation mint base. Production is `https://api.github.com`.
     github_api_base: String,
 }
 
@@ -430,6 +432,7 @@ impl HostState {
         let default_budget = model.max_rounds;
         let model_baseline = model.model.clone();
         let effort_baseline = model.reasoning_effort.clone();
+        let github_install_path = workspace.join(".petard").join("github_installation.json");
         Self {
             status: HostStatus::Idle,
             session_id: new_session_id(),
@@ -496,6 +499,7 @@ impl HostState {
             facts: facts::FactsCache::default(),
             context_index: context_index::IndexState::default(),
             github_session: Arc::new(github_auth::DesktopSessionStore::new()),
+            github_installs: Arc::new(github_auth::InstallationStore::new(github_install_path)),
             github_api_base: "https://api.github.com".to_string(),
         }
     }
@@ -2481,6 +2485,13 @@ fn github_human_route(path: &str) -> Option<github_auth::SessionRoute> {
     }
 }
 
+fn github_install_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/github/installation" | "/api/github/installation"
+    )
+}
+
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if pair.is_empty() {
@@ -4174,14 +4185,26 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 Err((code, err)) => (code, json!({ "ok": false, "error": err })),
             }
         }
+        (method, path) if github_install_route(path) => {
+            let installs = Arc::clone(&state.lock().await.github_installs);
+            github_auth::ingest_github_installation(
+                &installs,
+                method,
+                &mut body_json,
+                &mut body_bytes,
+            )
+            .await
+        }
         (method, path) if github_human_route(path).is_some() => {
             let route = github_human_route(path).expect("route");
-            let (store, workspace, api_base) = {
+            let (store, workspace, api_base, install) = {
                 let st = state.lock().await;
+                let install = st.github_installs.record();
                 (
                     Arc::clone(&st.github_session),
                     st.workspace.clone(),
                     st.github_api_base.clone(),
+                    install,
                 )
             };
             github_auth::ingest_github_session(
@@ -4192,6 +4215,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 &mut body_json,
                 &mut body_bytes,
                 &api_base,
+                install.as_ref(),
             )
             .await
         }
@@ -4242,7 +4266,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     "/projects", "/project", "/project/open", "/project/close", "/chat", "/chat/clear",
                     "/workspace/list", "/workspace/read", "/workspace/write", "/index/status",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",
-                    "/github/session", "/github/status", "/test/script"
+                    "/github/session", "/github/status", "/github/installation", "/test/script"
                 ]
             }),
         ),

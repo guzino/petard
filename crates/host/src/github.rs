@@ -5,8 +5,9 @@
 //! comments, changed files, and repository metadata via the GitHub REST API.
 //!
 //! Authentication comes from `GitHubTokenProvider` (`github_auth`). A desktop session
-//! token in RAM is used before the headless env fallback. The token is sent to the
-//! configured API host (production: `https://api.github.com`) with redirects disabled.
+//! token in RAM is used before an installation token, then the headless env fallback.
+//! The token is sent to the configured API host (production: `https://api.github.com`)
+//! with redirects disabled.
 
 use crate::github_auth::{
     DesktopSessionStore, GitHubTokenProvider, ResolvedToken, SessionThenEnv, TokenScope,
@@ -164,8 +165,19 @@ impl Target {
 pub(crate) async fn run_with_session(
     args: &Value,
     session: Arc<DesktopSessionStore>,
+    installs: Arc<crate::github_auth::InstallationStore>,
+    api_base: &str,
 ) -> Result<Value> {
-    run_with_provider_at(args, &SessionThenEnv { session }, GITHUB_API_BASE).await
+    run_with_provider_at(
+        args,
+        &SessionThenEnv {
+            session,
+            installs,
+            api_base: api_base.to_string(),
+        },
+        api_base,
+    )
+    .await
 }
 
 async fn run_with_provider(
@@ -1141,7 +1153,7 @@ mod tests {
         store.set(secret, "guzino");
         let out = run_with_provider_at(
             &json!({"url": "https://github.com/guzino/petard"}),
-            &SessionThenEnv { session: store },
+            &SessionThenEnv::from_session(store),
             &format!("http://{addr}"),
         )
         .await

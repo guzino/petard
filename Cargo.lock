@@ -2831,6 +2831,7 @@ dependencies = [
  "async-trait",
  "clap",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

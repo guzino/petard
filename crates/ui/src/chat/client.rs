@@ -769,6 +769,46 @@ fn wipe_body_token(body: &mut Value) {
     }
 }
 
+/// `POST /api/github/installation`. Refuses a body that names a token or a private key.
+#[allow(dead_code)]
+pub fn post_github_installation(body: &Value) -> Result<Value, String> {
+    let rejected = body.as_object().is_some_and(|obj| {
+        obj.keys().any(|key| {
+            let folded = key.to_ascii_lowercase();
+            folded.contains("token")
+                || folded.contains("secret")
+                || folded.contains("private")
+                || folded == "jwt"
+                || folded == "pem"
+        })
+    });
+    if rejected {
+        return Err("installation body must not carry a token".into());
+    }
+    let mut owned = body.clone();
+    match post_secret_json(
+        "/api/github/installation",
+        "/github/installation",
+        &mut owned,
+    ) {
+        Ok((code, value)) => {
+            if value.get("token").is_some() {
+                return Err("installation response included a token".into());
+            }
+            if code >= 400 {
+                let message = value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("installation connect failed");
+                Err(message.to_string())
+            } else {
+                Ok(value)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// `POST /api/github/session`. The body is wiped and the serialized bytes are zeroized
 /// when the request returns. The response is refused if it echoes the token.
 #[allow(dead_code)]
