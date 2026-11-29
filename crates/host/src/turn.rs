@@ -337,6 +337,7 @@ async fn model_round(
 
 /// Assistant chat text the host wrote itself (turn placeholders and tool-count fallbacks).
 /// Replaying it would show the model past "answers" that never came from a model.
+/// A real `Turn failed` line is kept only when the turn status is `error`.
 fn is_host_synthesized_reply(text: &str) -> bool {
     let t = text.trim();
     t.starts_with("Running stub")
@@ -347,6 +348,83 @@ fn is_host_synthesized_reply(text: &str) -> bool {
         || t.strip_prefix("Completed ")
             .and_then(|rest| rest.strip_suffix(" tool call(s)."))
             .is_some_and(|n| n.parse::<u64>().is_ok())
+}
+
+/// Prior chat turns for the next model request: tool calls and tool results, not only
+/// the assistant's final sentence. Host tool-count lines are omitted. `Turn failed`
+/// is included only when that turn's status is `error`.
+fn replay_prior_turns(messages: &mut Vec<ChatMsg>, prior: &[ChatMessage]) {
+    for msg in prior {
+        if msg.role == "user" {
+            messages.push(ChatMsg::user(msg.model_text().to_string()));
+            continue;
+        }
+        if msg.role != "assistant" {
+            continue;
+        }
+        let steps: Vec<&ChatToolStep> = msg
+            .tool_steps
+            .iter()
+            .filter(|s| !s.name.is_empty() && s.status != "running" && s.status != "gated")
+            .collect();
+        if !steps.is_empty() {
+            let calls: Vec<Value> = steps
+                .iter()
+                .enumerate()
+                .map(|(i, step)| {
+                    let id = if step.id.is_empty() {
+                        format!("replay_{i}_{}", step.name)
+                    } else {
+                        step.id.clone()
+                    };
+                    let arguments = step
+                        .args_preview
+                        .as_deref()
+                        .filter(|raw| serde_json::from_str::<Value>(raw).is_ok())
+                        .unwrap_or("{}");
+                    json!({
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": step.name,
+                            "arguments": arguments,
+                        }
+                    })
+                })
+                .collect();
+            messages.push(ChatMsg {
+                role: "assistant".into(),
+                content: None,
+                tool_calls: Some(Value::Array(calls)),
+                tool_call_id: None,
+                name: None,
+            });
+            for (i, step) in steps.iter().enumerate() {
+                let id = if step.id.is_empty() {
+                    format!("replay_{i}_{}", step.name)
+                } else {
+                    step.id.clone()
+                };
+                let body = step.output_preview.clone().unwrap_or_else(|| {
+                    json!({ "ok": step.status == "ok", "tool": step.name }).to_string()
+                });
+                messages.push(ChatMsg::tool_result(id, body));
+            }
+        }
+        let text = msg.model_text().trim();
+        if text.is_empty() {
+            continue;
+        }
+        let failed = msg.status.as_deref() == Some("error") && text.starts_with("Turn failed");
+        if failed {
+            messages.push(ChatMsg::assistant_text(text.to_string()));
+            continue;
+        }
+        if text.starts_with("Turn failed") || is_host_synthesized_reply(text) {
+            continue;
+        }
+        messages.push(ChatMsg::assistant_text(text.to_string()));
+    }
 }
 
 fn is_blank_reply(content: Option<&str>) -> bool {
@@ -993,11 +1071,11 @@ async fn model_turn_inner(
         let name = st.project.as_ref().map(|p| p.name.clone());
         let id = st.project.as_ref().map(|p| p.id.clone());
         let tc = st.project.as_ref().map(|p| p.toolchain.clone());
-        let hist: Vec<(String, String)> = st
+        let hist: Vec<ChatMessage> = st
             .chat
             .iter()
             .filter(|m| m.role == "user" || m.role == "assistant")
-            .map(|m| (m.role.clone(), m.model_text().to_string()))
+            .cloned()
             .collect();
         let root = st
             .project
@@ -1121,17 +1199,9 @@ async fn model_turn_inner(
         }
     };
     messages.push(ChatMsg::system(sys));
-    // Prior turns except the just-appended user message (already in history last).
-    for (role, text) in history.iter().take(history.len().saturating_sub(1)) {
-        if role == "user" {
-            messages.push(ChatMsg::user(text.clone()));
-        } else if role == "assistant" {
-            if is_host_synthesized_reply(text) {
-                continue;
-            }
-            messages.push(ChatMsg::assistant_text(text.clone()));
-        }
-    }
+    // Drop the in-progress assistant placeholder. `user_text` is appended below.
+    let prior = history.len().saturating_sub(1);
+    replay_prior_turns(&mut messages, &history[..prior]);
     messages.push(ChatMsg::user(user_text.to_string()));
 
     let mut stats = TurnStats {
@@ -2790,7 +2860,8 @@ async fn execute_one_tool(
         ));
     }
 
-    // Skip redundant launch/inspect when live context is already fresh.
+    // A second launch or attach of the same live target is redundant.
+    // get_regs, maps, and runtime_info each return their own payload.
     if provider::is_inspect_tool(&name) && inspect.live && inspect.inspect_done {
         let skip = match name.as_str() {
             "launch" => {
@@ -2801,7 +2872,6 @@ async fn execute_one_tool(
                 ) || (inspect.last_launch_binary.is_some() && bin.is_none())
             }
             "attach" => true,
-            "get_regs" | "maps" | "runtime_info" => true,
             _ => false,
         };
         if skip {
