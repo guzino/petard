@@ -76,6 +76,7 @@ pub fn effective_detached(raw: &[String]) -> Vec<String> {
 fn safety(class: &str) -> &'static str {
     match class {
         "observe" | "knowledge" | "propose" => "observe",
+        "network" => "network",
         "execute" | "breakpoints" | "mutate-live" => "mutate_live",
         "mutate-source" => "mutate_source",
         _ => "exec",

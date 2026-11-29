@@ -68,7 +68,10 @@ pub const TOOL_RESULT_MAX_CHARS_WORKSPACE_READ: usize = 32_000;
 /// Character cap applied when serializing a tool result into the model prompt.
 /// `workspace_read` gets a larger cap so ranged reads of large files are not clipped at 4k.
 pub fn tool_result_max_chars(tool_name: &str, mechanical: bool) -> usize {
-    if tool_name == "workspace_read" || tool_name == "facts_read" {
+    if matches!(
+        tool_name,
+        "workspace_read" | "facts_read" | "web_fetch"
+    ) {
         TOOL_RESULT_MAX_CHARS_WORKSPACE_READ
     } else if mechanical {
         TOOL_RESULT_MAX_CHARS_MECHANICAL
@@ -1263,7 +1266,7 @@ pub fn is_host_local_tool(name: &str) -> bool {
     is_workspace_tool(name)
         || matches!(
             name,
-            "exec_build" | "exec_test" | "run_binary" | "facts_read"
+            "exec_build" | "exec_test" | "run_binary" | "facts_read" | "web_fetch"
         )
 }
 
@@ -1355,6 +1358,9 @@ pub fn host_local_tool_schemas() -> Vec<Value> {
         }),
         facts_read_tool_schema(),
     ]);
+    if crate::web_fetch::is_enabled() {
+        tools.push(crate::web_fetch::tool_schema());
+    }
     tools
 }
 
@@ -1382,6 +1388,7 @@ pub fn system_prompt(
          - Control: set_breakpoint, continue, step/step_over, stop\n\
          - State: get_regs/set_regs, read_memory/write_memory, maps, evaluate\n\
          - Workspace: workspace_list/read/write (paths relative to project root)\n\
+         - Web: web_fetch (read public HTTP/HTTPS URLs)\n\
          - Evidence: snapshot_ir / project\n\
          \n\
          Required loop (do not skip steps):\n\
@@ -1599,6 +1606,7 @@ pub fn is_parallel_safe_tool(name: &str) -> bool {
         "workspace_list"
             | "workspace_read"
             | "facts_read"
+            | "web_fetch"
             | "get_regs"
             | "maps"
             | "read_memory"
