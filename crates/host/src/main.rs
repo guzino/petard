@@ -285,6 +285,8 @@ struct HostState {
     host_local_mechanical_ops: u32,
     /// Approx chars in the last context pack (budget check).
     last_context_pack_chars: u32,
+    /// Prompt tokens from the latest model round. `None` until a completion reports usage.
+    last_prompt_tokens: Option<u32>,
     /// P3: fingerprint / object-cache hits on exec_build.
     build_cache_hits: u32,
     /// P3: real compiles (cache miss / partial / link).
@@ -417,6 +419,7 @@ impl HostState {
             fast_model_rounds: 0,
             host_local_mechanical_ops: 0,
             last_context_pack_chars: 0,
+            last_prompt_tokens: None,
             build_cache_hits: 0,
             build_cache_misses: 0,
             last_build_ms: 0,
@@ -562,6 +565,11 @@ impl HostState {
             "fast_model_rounds": self.fast_model_rounds,
             "host_local_mechanical_ops": self.host_local_mechanical_ops,
             "last_context_pack_chars": self.last_context_pack_chars,
+            "context_window_tokens": provider::context_window_tokens(&self.model.model),
+            "context_used_tokens": provider::context_used_tokens(
+                self.last_prompt_tokens,
+                self.last_context_pack_chars,
+            ),
             "build_cache_hits": self.build_cache_hits,
             "build_cache_misses": self.build_cache_misses,
             "last_build_ms": self.last_build_ms,
@@ -4091,6 +4099,25 @@ pub(crate) mod tests {
             script_log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             script_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
+    }
+
+    #[test]
+    fn status_snapshot_reports_context_and_omits_the_key() {
+        let mut cfg = model(true);
+        cfg.api_key = Some("sk-sentinel-do-not-leak".into());
+        cfg.model = "grok-4.7".into();
+        cfg.reasoning_effort = "high".into();
+        let mut st = HostState::new("127.0.0.1:1".into(), std::env::temp_dir(), cfg);
+        st.last_prompt_tokens = Some(12_000);
+        st.last_context_pack_chars = 8_000;
+        let snap = st.snapshot();
+        let text = snap.to_string();
+        assert!(!text.contains("sk-sentinel"));
+        assert!(!text.contains("api_key"));
+        assert_eq!(snap["context_window_tokens"], 256_000);
+        assert_eq!(snap["context_used_tokens"], 12_000);
+        assert_eq!(snap["model"], "grok-4.7");
+        assert_eq!(snap["reasoning_effort"], "high");
     }
 
     pub(crate) fn test_state(surface: &str) -> Arc<Mutex<HostState>> {
