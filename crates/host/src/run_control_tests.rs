@@ -3973,3 +3973,23 @@ async fn failing_test_and_stub_pass_do_not_stop_or_propose() {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[tokio::test]
+async fn chat_rounds_are_the_whole_turn_budget() {
+    let control = project_case_mcp().await;
+    let mut steps = Vec::new();
+    for _ in 0..6 {
+        steps.push(continue_tool("read_memory", ""));
+    }
+    let (state, model_cfg, root) = run_scripted_chat(control, steps, 2).await;
+    let tools = model_cfg.script_tools_snapshot();
+    assert_eq!(tools.len(), 3, "two budget rounds plus one closer, not +8");
+    assert!(!tools[0].is_empty() && !tools[1].is_empty());
+    assert!(tools[2].is_empty());
+    assert_eq!(model_cfg.pending_script_steps(), 3);
+    let st = state.lock().await;
+    assert_eq!(st.run.rounds.budget, 2);
+    assert_eq!(st.last_model_rounds, 3);
+    drop(st);
+    let _ = std::fs::remove_dir_all(root);
+}

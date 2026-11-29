@@ -1147,6 +1147,7 @@ fn draw_run_page(
         state.stage_model(&ModelSettings::default());
         state.key_draft.clear();
         effect.settings_changed = true;
+        spawn_rounds_post(8, ui.ctx().clone());
     }
 }
 
@@ -1263,11 +1264,24 @@ fn draw_model_section(
     setting_row(
         ui,
         t,
-        "Max rounds",
+        "Chat rounds",
         SourceTag::Host,
-        "Model rounds per turn.",
+        "The whole budget for one chat turn. The next turn uses this number. No restart.",
         |ui| {
-            ui.add(egui::DragValue::new(&mut state.staged_rounds).range(1..=MODEL_ROUNDS_MAX));
+            let mut rounds = state.staged_rounds;
+            if ui
+                .add(egui::DragValue::new(&mut rounds).range(1..=MODEL_ROUNDS_MAX))
+                .changed()
+                && rounds != state.staged_rounds
+            {
+                state.staged_rounds = rounds;
+                mctx.store.update(|s| {
+                    s.model.max_rounds = rounds;
+                    s.model.rounds_set = true;
+                });
+                effect.settings_changed = true;
+                spawn_rounds_post(rounds, ui.ctx().clone());
+            }
         },
     );
 
@@ -1339,15 +1353,27 @@ fn draw_model_section(
     }
 }
 
-fn staged_model_settings(state: &SettingsModalState) -> ModelSettings {
+fn staged_model_settings(state: &SettingsModalState, rounds_set: bool) -> ModelSettings {
     ModelSettings {
         provider: state.staged_provider.clone(),
         model: state.staged_model.clone(),
         fast_model: state.staged_fast.clone(),
         base_url: state.staged_base.clone(),
         max_rounds: state.staged_rounds,
+        rounds_set,
         applied: true,
     }
+}
+
+fn spawn_rounds_post(rounds: u32, ctx: egui::Context) {
+    let body = ModelSettings::chat_rounds_body(rounds);
+    std::thread::Builder::new()
+        .name("petard-chat-rounds".into())
+        .spawn(move || {
+            let _ = crate::transport::post_model(&body);
+            ctx.request_repaint();
+        })
+        .ok();
 }
 
 fn apply_staged_model(
@@ -1355,7 +1381,8 @@ fn apply_staged_model(
     mctx: &mut ModalContext<'_>,
     ctx: egui::Context,
 ) {
-    let prefs = staged_model_settings(state);
+    let rounds_set = mctx.store.get().model.rounds_set;
+    let prefs = staged_model_settings(state, rounds_set);
     let mut full = mctx.store.get();
     full.model = prefs;
     full = full.clamp();
@@ -2521,7 +2548,7 @@ mod tests {
             "Model",
             "Fast model",
             "Base URL",
-            "Max rounds",
+            "Chat rounds",
             "Apply",
             "Test",
         ] {

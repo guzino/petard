@@ -66,6 +66,9 @@ pub struct ModelSettings {
     pub fast_model: String,
     pub base_url: String,
     pub max_rounds: u32,
+    /// The user set chat rounds. A fresh install stays false so env budget is left alone.
+    #[serde(default)]
+    pub rounds_set: bool,
     pub applied: bool,
 }
 
@@ -77,6 +80,7 @@ impl Default for ModelSettings {
             fast_model: String::new(),
             base_url: String::new(),
             max_rounds: 8,
+            rounds_set: false,
             applied: false,
         }
     }
@@ -100,6 +104,20 @@ impl ModelSettings {
             "base_url": field(&self.base_url),
             "max_rounds": self.max_rounds,
         })
+    }
+
+    /// Body for a chat-rounds change. Only the budget, so the next turn picks it up
+    /// without rewriting the provider or restarting the host.
+    pub fn chat_rounds_body(rounds: u32) -> Value {
+        json!({ "max_rounds": clamp_chat_rounds(rounds) })
+    }
+}
+
+pub fn clamp_chat_rounds(rounds: u32) -> u32 {
+    if rounds == 0 {
+        8
+    } else {
+        rounds.min(MODEL_ROUNDS_MAX)
     }
 }
 
@@ -335,11 +353,7 @@ fn clamp_model(mut model: ModelSettings) -> ModelSettings {
     model.model = clamp_model_text(&model.model, 200);
     model.fast_model = clamp_model_text(&model.fast_model, 200);
     model.base_url = clamp_base_url(&model.base_url);
-    if model.max_rounds == 0 {
-        model.max_rounds = 8;
-    } else if model.max_rounds > MODEL_ROUNDS_MAX {
-        model.max_rounds = MODEL_ROUNDS_MAX;
-    }
+    model.max_rounds = clamp_chat_rounds(model.max_rounds);
     model
 }
 
@@ -769,7 +783,12 @@ mod tests {
         let body = live.post_body();
         assert_eq!(body["provider"], "openai");
         assert_eq!(body["model"], "gpt-4o-mini");
+        assert_eq!(body["max_rounds"], 8);
         assert!(body["fast_model"].is_null());
+        let rounds = ModelSettings::chat_rounds_body(12);
+        assert_eq!(rounds, serde_json::json!({ "max_rounds": 12 }));
+        assert_eq!(ModelSettings::chat_rounds_body(0)["max_rounds"], 8);
+        assert_eq!(ModelSettings::chat_rounds_body(10_000)["max_rounds"], 64);
         assert!(body.get("api_key").is_none());
         assert!(!body.to_string().contains("api_key"));
         let view = ModelPublicView::from_json(&serde_json::json!({

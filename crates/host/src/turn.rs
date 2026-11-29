@@ -1220,7 +1220,7 @@ async fn model_turn_inner(
         }
     };
 
-    // Main rounds + optional host close-the-loop nudges with a few extra rounds.
+    // Settings chat rounds are the whole turn budget. There is no extra nudge budget.
     let is_scripted = cfg.kind == provider::ProviderKind::Scripted;
     let mut round: u32;
     let mut rounds_since_wm: u32 = 0;
@@ -1230,7 +1230,7 @@ async fn model_turn_inner(
     let mut project_ok = false;
     let mut tools_removed = false;
     let mut force_strip = false;
-    let max_total = cfg.max_rounds.saturating_add(8);
+    let max_total = cfg.max_rounds;
     'bursts: loop {
         round = 0;
         while round < max_total && stats.model_rounds < MAX_TURN_MODEL_ROUNDS {
@@ -1253,8 +1253,7 @@ async fn model_turn_inner(
                 }
                 break;
             }
-            // After the normal budget, only continue if we still have nudge budget used.
-            if round >= cfg.max_rounds && close_loop_nudges == 0 && stats.hot_path_nudges == 0 {
+            if round >= cfg.max_rounds {
                 break;
             }
             // P4: after live proof, cap further LLM rounds; host-local closes when promote landed.
@@ -1784,6 +1783,7 @@ async fn model_turn_inner(
             && !loop_closed
             && final_text.is_empty()
             && close_loop_nudges < 2
+            && stats.model_rounds < cfg.max_rounds
             && !provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write)
             && !cancel.load(Ordering::SeqCst)
         {
@@ -1807,7 +1807,7 @@ async fn model_turn_inner(
             close_loop_nudges += 1;
             messages.push(ChatMsg::user(nudge.to_string()));
             for extra in 0..4u32 {
-                if cancel.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) || stats.model_rounds >= cfg.max_rounds {
                     break;
                 }
                 if let Some(rev) = take_review_approval(state).await {
