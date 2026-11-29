@@ -664,6 +664,9 @@ impl ReviewStore {
     }
 
     /// MCP `project`: freeze the live tree as an immutable `proposed` revision.
+    ///
+    /// Refuses when the working-tree diff is empty, `evidence_node_ids` is empty,
+    /// or a Test node on the current revision failed.
     pub fn propose(
         &mut self,
         ir: &IrGraph,
@@ -689,6 +692,7 @@ impl ReviewStore {
             self.register_session("workspace", &workspace, None, ir)?;
         }
         self.refresh_live(true)?;
+        self.refuse_ungrounded_proposal(ir, args)?;
         let live = self.live.as_ref().expect("refreshed");
         let session = self.session.as_mut().expect("session");
         let latest = session.state.latest_rev;
@@ -705,14 +709,6 @@ impl ReviewStore {
                 write_json(&session.dir.join("state.json"), &session.state)?;
                 return Ok(propose_summary(session, &rec, true));
             }
-        }
-        if latest == 0 && live.tree_hash == session.baseline_hash {
-            return Ok(json!({
-                "project_id": session.state.project_id,
-                "revision": 0,
-                "status": ProjectionStatus::Idle.as_str(),
-                "reason": "no_source_changes",
-            }));
         }
 
         let n = latest + 1;
@@ -1226,6 +1222,38 @@ impl ReviewStore {
             return Err(ReviewError::conflict(json!({
                 "reason": "no_session",
                 "error": "no active review session",
+            })));
+        }
+        Ok(())
+    }
+
+    /// `project` must cite a real tree change. An empty diff, a blank evidence
+    /// list, or a failing Test on the live tree is not a projection.
+    fn refuse_ungrounded_proposal(&self, ir: &IrGraph, args: &ProposeArgs) -> ReviewResult<()> {
+        let live = self.live.as_ref().expect("refreshed");
+        let session = self.session.as_ref().expect("session");
+        if live.tree_hash == session.baseline_hash {
+            return Err(ReviewError::conflict(json!({
+                "reason": "empty_diff",
+                "error": "working tree diff is empty",
+            })));
+        }
+        if !args
+            .evidence_node_ids
+            .iter()
+            .any(|id| !id.trim().is_empty())
+        {
+            return Err(ReviewError::conflict(json!({
+                "reason": "empty_evidence",
+                "error": "evidence_node_ids is empty",
+            })));
+        }
+        let failing = current_failing_tests(ir, &session.state.project_id, &live.tree_hash);
+        if !failing.is_empty() {
+            return Err(ReviewError::conflict(json!({
+                "reason": "failing_tests",
+                "error": "a test on the current revision failed",
+                "tests": failing,
             })));
         }
         Ok(())
@@ -1843,6 +1871,16 @@ fn is_fail(result: &str) -> bool {
     )
 }
 
+/// Test nodes for this project whose stamp matches the live tree. A failure on
+/// an older tree is stale and does not block a later projection.
+fn current_failing_tests(ir: &IrGraph, project_id: &str, tree_hash: &str) -> Vec<String> {
+    test_items(ir, Some(project_id), tree_hash)
+        .into_iter()
+        .filter(|t| !t.stale && is_fail(&t.result))
+        .map(|t| t.id)
+        .collect()
+}
+
 fn plural(n: usize, word: &str) -> String {
     if n == 1 {
         format!("{n} {word}")
@@ -2206,12 +2244,136 @@ mod tests {
     fn args(summary: &str) -> ProposeArgs {
         ProposeArgs {
             summary: Some(summary.into()),
+            evidence_node_ids: vec!["evidence:cited".into()],
+            ..ProposeArgs::default()
+        }
+    }
+
+    fn cited(summary: &str, ids: &[&str]) -> ProposeArgs {
+        ProposeArgs {
+            summary: Some(summary.into()),
+            evidence_node_ids: ids.iter().map(|s| (*s).to_string()).collect(),
             ..ProposeArgs::default()
         }
     }
 
     fn reason(e: &ReviewError) -> &str {
         e.body.get("reason").and_then(|r| r.as_str()).unwrap_or("")
+    }
+
+    fn stamp_live(store: &mut ReviewStore) -> TestStamp {
+        store.mark_dirty();
+        let (rev, tree_hash) = store.test_stamp();
+        TestStamp {
+            source: Some("run_binary".into()),
+            project_id: store.active_project_id().map(str::to_string),
+            rev,
+            tree_hash,
+        }
+    }
+
+    #[test]
+    fn project_refuses_empty_working_tree_diff() {
+        let env = Env::new("review-gate-empty-diff");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        let err = store
+            .propose(&ir, &[], &cited("no change", &["test:run-sealbox"]))
+            .unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "empty_diff"));
+        assert_eq!(store.latest_rev(), 0);
+        assert!(!env.review.join("projects/p1/revs/rev-1").exists());
+    }
+
+    #[test]
+    fn project_refuses_empty_evidence_node_ids() {
+        let env = Env::new("review-gate-empty-evidence");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let blank = ProposeArgs {
+            summary: Some("fix bound".into()),
+            evidence_node_ids: vec!["  ".into(), String::new()],
+            ..ProposeArgs::default()
+        };
+        let err = store.propose(&ir, &[], &blank).unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "empty_evidence"));
+        assert_eq!(store.latest_rev(), 0);
+        let missing = ProposeArgs {
+            summary: Some("fix bound".into()),
+            ..ProposeArgs::default()
+        };
+        let err = store.propose(&ir, &[], &missing).unwrap_err();
+        assert_eq!(reason(&err), "empty_evidence");
+        assert!(!env.review.join("projects/p1/revs/rev-1").exists());
+    }
+
+    #[test]
+    fn project_refuses_failing_test_on_current_revision() {
+        let env = Env::new("review-gate-failing-test");
+        env.write("src/a.c", &c_source("<="));
+        let mut ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let stamp = stamp_live(&mut store);
+        let (id, _) = ir
+            .record_test(
+                "run-sealbox",
+                "run sealbox",
+                "fail",
+                None,
+                Some("exit 1"),
+                &stamp,
+            )
+            .unwrap();
+        let err = store
+            .propose(&ir, &[], &cited("claimed fix", &[&id]))
+            .unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "failing_tests"));
+        assert_eq!(err.body["tests"], json!([id]));
+        assert_eq!(store.latest_rev(), 0);
+        assert!(!env.review.join("projects/p1/revs/rev-1").exists());
+    }
+
+    #[test]
+    fn project_accepts_diff_with_evidence_and_no_failing_test() {
+        let env = Env::new("review-gate-accept");
+        env.write("src/a.c", &c_source("<="));
+        let mut ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+
+        env.write("src/a.c", &c_source("<"));
+        let old = stamp_live(&mut store);
+        ir.record_test("run-old", "old run", "fail", None, Some("exit 1"), &old)
+            .unwrap();
+
+        env.write("src/a.c", &c_source("!="));
+        let stamp = stamp_live(&mut store);
+        let (id, _) = ir
+            .record_test("run-new", "new run", "pass", None, None, &stamp)
+            .unwrap();
+        let out = store
+            .propose(&ir, &[], &cited("fix bound", &[&id]))
+            .unwrap();
+        assert_eq!(
+            (
+                out["revision"].as_u64(),
+                out["status"].as_str(),
+                out["reused"].as_bool()
+            ),
+            (Some(1), Some("proposed"), Some(false))
+        );
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(view.status, ProjectionStatus::Proposed);
+        assert_eq!(view.files.len(), 1);
+        assert_eq!(view.provenance.verification, VerificationBadge::Verified);
+        assert!(view.provenance.ir_node_ids.iter().any(|c| c.id == id));
     }
 
     #[test]
@@ -2331,8 +2493,10 @@ mod tests {
             (empty.status, empty.revision, empty.files.len()),
             (ProjectionStatus::Idle, 0, 0)
         );
-        let idle = store.propose(&ir, &[], &ProposeArgs::default()).unwrap();
-        assert_eq!(idle["reason"], "no_source_changes");
+        let idle = store
+            .propose(&ir, &[], &ProposeArgs::default())
+            .unwrap_err();
+        assert_eq!((idle.status, reason(&idle)), (409, "empty_diff"));
 
         env.write("src/a.c", &c_source("<"));
         let (_, gen) = store.touch("src/a.c", Some("op-0007")).unwrap();
