@@ -40,6 +40,7 @@ services:
       PETARD_MODEL: ${PETARD_MODEL:-}
       PETARD_MODEL_NAME: ${PETARD_MODEL_NAME:-}
       PETARD_MODEL_FAST: ${PETARD_MODEL_FAST:-}
+      PETARD_REASONING_EFFORT: ${PETARD_REASONING_EFFORT:-}
       PETARD_MODEL_MAX_ROUNDS: ${PETARD_MODEL_MAX_ROUNDS:-}
       PETARD_HOST_TOKEN: ${PETARD_HOST_TOKEN:-}
       # Rust/Cargo build & test timeouts (seconds) and optional parallelism cap.

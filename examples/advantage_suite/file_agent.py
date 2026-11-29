@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fair Cursor/file Arm B: OpenAI-compatible tool loop (no debugger).
 
-Uses the same provider/model env as petard-host (xAI grok-4 by default on MAS-1).
+Uses the same provider/model env as petard-host (xAI grok-4.7, reasoning high, by default).
 Never logs API keys.
 """
 
@@ -56,7 +56,7 @@ def model_config() -> dict[str, Any]:
     ).strip()
     if provider in ("xai", "grok"):
         default_base = "https://api.x.ai/v1"
-        default_model = "grok-4"
+        default_model = "grok-4.7"
         label = "xai"
     elif provider in ("openrouter", "or"):
         default_base = "https://openrouter.ai/api/v1"
@@ -82,12 +82,17 @@ def model_config() -> dict[str, Any]:
         or os.environ.get("PETARD_MODEL_MAX_ROUNDS")
         or "16"
     )
+    reasoning_effort = ""
+    if label == "xai" and "non-reasoning" not in model:
+        raw = (os.environ.get("PETARD_REASONING_EFFORT") or "high").strip().lower()
+        reasoning_effort = raw if raw in ("low", "medium", "high") else "high"
     return {
         "provider": label,
         "base_url": base,
         "model": model,
         "api_key": key,
         "max_rounds": max_rounds,
+        "reasoning_effort": reasoning_effort,
         "ready": bool(key),
     }
 
@@ -182,12 +187,14 @@ def chat_completions(
     tools: list[dict[str, Any]],
 ) -> dict[str, Any]:
     url = f"{cfg['base_url']}/chat/completions"
-    body = {
+    body: dict[str, Any] = {
         "model": cfg["model"],
         "messages": messages,
         "tools": tools,
         "tool_choice": "auto",
     }
+    if cfg.get("reasoning_effort"):
+        body["reasoning_effort"] = cfg["reasoning_effort"]
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         url,

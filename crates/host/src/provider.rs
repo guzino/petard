@@ -18,8 +18,10 @@ const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
 const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 /// Strong default for xAI diagnose + first live proof (P2).
-const DEFAULT_XAI_MODEL: &str = "grok-4";
+const DEFAULT_XAI_MODEL: &str = "grok-4.7";
 const DEFAULT_XAI_FAST_MODEL: &str = "grok-4-fast-non-reasoning";
+/// Sent on xAI chat completions unless the selected model is non-reasoning.
+const DEFAULT_XAI_REASONING_EFFORT: &str = "high";
 const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-opus-4.5";
 const DEFAULT_MAX_ROUNDS: u32 = 8;
 /// ~3k tokens at ~4 chars/token; hard ceiling stays inside the 2–4k pack budget.
@@ -59,7 +61,7 @@ pub struct TokenUsage {
     #[serde(default)]
     pub total_tokens: u32,
     /// Hidden reasoning tokens (`completion_tokens_details.reasoning_tokens` on the wire).
-    /// Reasoning models such as grok-4 count them in `total_tokens` but not in
+    /// Reasoning models such as grok-4.7 count them in `total_tokens` but not in
     /// `completion_tokens`; absent when the provider does not report them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u32>,
@@ -142,6 +144,8 @@ pub struct ModelConfig {
     pub model: String,
     /// Cheaper/faster model for promote / golden / board tool-loop after live proof.
     pub fast_model: String,
+    /// xAI `reasoning_effort` (`low`, `medium`, or `high`). Empty for other providers.
+    pub reasoning_effort: String,
     pub max_rounds: u32,
     /// True when scripted test provider mode was explicitly opted in via env.
     pub scripted_opt_in: bool,
@@ -163,6 +167,7 @@ impl std::fmt::Debug for ModelConfig {
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("fast_model", &self.fast_model)
+            .field("reasoning_effort", &self.reasoning_effort)
             .field("max_rounds", &self.max_rounds)
             .field("scripted_opt_in", &self.scripted_opt_in)
             .field("script_queue", &self.script_queue)
@@ -202,6 +207,7 @@ struct ModelInputs<'a> {
     base_url: Option<&'a str>,
     model: Option<&'a str>,
     fast_model: Option<&'a str>,
+    reasoning_effort: Option<&'a str>,
     max_rounds: Option<u32>,
     scripted_opt_in: bool,
 }
@@ -221,6 +227,7 @@ impl ModelConfig {
             .ok()
             .or_else(|| env::var("PETARD_MODEL_NAME").ok());
         let fast_model = env::var("PETARD_MODEL_FAST").ok();
+        let reasoning_effort = env::var("PETARD_REASONING_EFFORT").ok();
         let max_rounds = env::var("PETARD_MODEL_MAX_ROUNDS")
             .ok()
             .and_then(|s| s.trim().parse().ok())
@@ -231,6 +238,7 @@ impl ModelConfig {
             base_url: base_url.as_deref(),
             model: model.as_deref(),
             fast_model: fast_model.as_deref(),
+            reasoning_effort: reasoning_effort.as_deref(),
             max_rounds,
             scripted_opt_in,
         });
@@ -306,6 +314,7 @@ impl ModelConfig {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| default_fast.to_string());
+        let reasoning_effort = resolve_reasoning_effort(&label, inputs.reasoning_effort);
         Self {
             kind,
             label,
@@ -314,6 +323,7 @@ impl ModelConfig {
             base_url,
             model,
             fast_model,
+            reasoning_effort,
             max_rounds: inputs.max_rounds.unwrap_or(DEFAULT_MAX_ROUNDS),
             scripted_opt_in: inputs.scripted_opt_in || kind == ProviderKind::Scripted,
             script_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -332,6 +342,7 @@ impl ModelConfig {
             base_url: String::new(),
             model: "scripted".to_string(),
             fast_model: "scripted".to_string(),
+            reasoning_effort: String::new(),
             max_rounds: DEFAULT_MAX_ROUNDS,
             scripted_opt_in: true,
             script_queue: Arc::new(Mutex::new(VecDeque::from(steps))),
@@ -367,6 +378,7 @@ impl ModelConfig {
             "provider": self.label,
             "model": self.model,
             "fast_model": self.fast_model,
+            "reasoning_effort": self.reasoning_effort,
             "base_url": self.base_url,
             "max_rounds": self.max_rounds,
             "provider_ready": self.ready(),
@@ -379,9 +391,10 @@ impl ModelConfig {
         })
     }
 
-    /// Apply non-secret fields. Omitted fields stay. `null` on base URL or either
-    /// model id resets that field to the provider default. A secret field is rejected
-    /// and the config is left unchanged.
+    /// Apply non-secret fields. Omitted fields stay, except reasoning effort, which
+    /// resets when the provider changes. `null` on base URL, either model id, or
+    /// reasoning effort resets that field to the provider default. A secret field
+    /// is rejected and the config is left unchanged.
     pub fn apply_public(&mut self, body: &Value) -> Result<(), String> {
         let obj = body.as_object().ok_or("JSON object required")?;
         if obj.contains_key("api_key") || obj.contains_key("key") || obj.contains_key("token") {
@@ -418,6 +431,13 @@ impl ModelConfig {
             Some(Value::String(s)) => parse_model_id(s, "fast_model")?,
             Some(_) => return Err("fast_model must be a string".into()),
         };
+        let reasoning_effort = match obj.get("reasoning_effort") {
+            None if label != self.label => default_reasoning_effort(&label),
+            None => self.reasoning_effort.clone(),
+            Some(Value::Null) => default_reasoning_effort(&label),
+            Some(Value::String(s)) => parse_reasoning_effort(s)?,
+            Some(_) => return Err("reasoning_effort must be a string".into()),
+        };
         let max_rounds = match obj.get("max_rounds") {
             None => self.max_rounds,
             Some(Value::Number(n)) => {
@@ -435,6 +455,7 @@ impl ModelConfig {
         self.base_url = base_url;
         self.model = model;
         self.fast_model = fast_model;
+        self.reasoning_effort = reasoning_effort;
         self.max_rounds = max_rounds;
         Ok(())
     }
@@ -490,6 +511,39 @@ fn parse_base_url(raw: &str) -> Result<String, String> {
         return Err("base_url is too long".into());
     }
     Ok(s)
+}
+
+fn default_reasoning_effort(label: &str) -> String {
+    if label == "xai" {
+        DEFAULT_XAI_REASONING_EFFORT.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn resolve_reasoning_effort(label: &str, raw: Option<&str>) -> String {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_reasoning_effort(label);
+    };
+    match parse_reasoning_effort(raw) {
+        Ok(effort) => effort,
+        Err(_) => {
+            tracing::warn!(
+                effort = %raw,
+                "unknown PETARD_REASONING_EFFORT; using the provider default"
+            );
+            default_reasoning_effort(label)
+        }
+    }
+}
+
+fn parse_reasoning_effort(raw: &str) -> Result<String, String> {
+    let effort = raw.trim().to_ascii_lowercase();
+    match effort.as_str() {
+        "low" | "medium" | "high" => Ok(effort),
+        "" => Err("reasoning_effort is empty".into()),
+        _ => Err("reasoning_effort must be low, medium, or high".into()),
+    }
 }
 
 fn parse_model_id(raw: &str, field: &str) -> Result<String, String> {
@@ -616,6 +670,19 @@ impl ModelConfig {
 
     pub fn uses_distinct_fast_model(&self) -> bool {
         !self.fast_model.is_empty() && self.fast_model != self.model
+    }
+
+    /// xAI reasoning effort for the model this config will call. Omitted for other
+    /// providers and for the non-reasoning fast model.
+    pub fn reasoning_effort_for_request(&self) -> Option<&str> {
+        if self.label != "xai" || self.model.contains("non-reasoning") {
+            return None;
+        }
+        if self.reasoning_effort.is_empty() {
+            Some(DEFAULT_XAI_REASONING_EFFORT)
+        } else {
+            Some(self.reasoning_effort.as_str())
+        }
     }
 }
 
@@ -767,11 +834,19 @@ pub fn parse_completion_response(parsed: &Value) -> Result<CompletionOutcome> {
 
 /// Chat completions request body. `tools` and `tool_choice` are left out when there are
 /// no tools: OpenAI-compatible APIs reject `tool_choice` without `tools`.
-pub fn completion_request_body(model: &str, messages: &[ChatMsg], tools: &[Value]) -> Value {
+pub fn completion_request_body(
+    model: &str,
+    messages: &[ChatMsg],
+    tools: &[Value],
+    reasoning_effort: Option<&str>,
+) -> Value {
     let mut body = json!({
         "model": model,
         "messages": messages,
     });
+    if let Some(effort) = reasoning_effort.filter(|s| !s.is_empty()) {
+        body["reasoning_effort"] = json!(effort);
+    }
     if !tools.is_empty() {
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
@@ -865,7 +940,12 @@ pub async fn chat_completions(
             )
         })?;
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let body = completion_request_body(&cfg.model, messages, tools);
+    let body = completion_request_body(
+        &cfg.model,
+        messages,
+        tools,
+        cfg.reasoning_effort_for_request(),
+    );
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
@@ -1788,6 +1868,7 @@ mod tests {
             base_url: None,
             model: None,
             fast_model: None,
+            reasoning_effort: None,
             max_rounds: None,
             scripted_opt_in: false,
         })
@@ -1801,12 +1882,14 @@ mod tests {
     fn settings_model_override_keeps_the_env_key_out_of_public_json() {
         let mut cfg = xai_from_env_key();
         assert!(cfg.ready());
-        assert_eq!(cfg.model, "grok-4");
+        assert_eq!(cfg.model, "grok-4.7");
+        assert_eq!(cfg.reasoning_effort, "high");
         assert_eq!(cfg.fast_model, "grok-4-fast-non-reasoning");
         assert_eq!(cfg.base_url, "https://api.x.ai/v1");
         assert_eq!(cfg.max_rounds, 8);
         let view = cfg.public_json();
         assert_eq!(view["provider"], "xai");
+        assert_eq!(view["reasoning_effort"], "high");
         assert_eq!(view["key_configured"], true);
         assert_eq!(view["key_source"], "env");
         assert!(view.get("api_key").is_none());
@@ -1845,8 +1928,76 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.label, "openai");
         assert_eq!(cfg.model, "gpt-4o-mini");
+        assert_eq!(cfg.reasoning_effort, "");
         assert_eq!(cfg.base_url, "https://example.test/v1");
         assert!(cfg.ready());
+        assert!(cfg.reasoning_effort_for_request().is_none());
+    }
+
+    #[test]
+    fn xai_request_uses_grok_4_7_high_and_other_providers_omit_effort() {
+        let cfg = xai_from_env_key();
+        let msgs = vec![super::ChatMsg::user("hi".to_string())];
+        let body = super::completion_request_body(
+            &cfg.model,
+            &msgs,
+            &[],
+            cfg.reasoning_effort_for_request(),
+        );
+        assert_eq!(body["model"], "grok-4.7");
+        assert_eq!(body["reasoning_effort"], "high");
+
+        let fast = cfg.with_mechanical_model();
+        let fast_body = super::completion_request_body(
+            &fast.model,
+            &msgs,
+            &[],
+            fast.reasoning_effort_for_request(),
+        );
+        assert_eq!(fast.model, "grok-4-fast-non-reasoning");
+        assert!(fast_body.get("reasoning_effort").is_none(), "{fast_body}");
+
+        let mut cfg = cfg;
+        cfg.apply_public(&json!({"reasoning_effort": "low"}))
+            .unwrap();
+        assert_eq!(cfg.reasoning_effort_for_request(), Some("low"));
+        cfg.apply_public(&json!({
+            "model": serde_json::Value::Null,
+            "reasoning_effort": serde_json::Value::Null,
+        }))
+        .unwrap();
+        assert_eq!(cfg.model, "grok-4.7");
+        assert_eq!(cfg.reasoning_effort, "high");
+
+        let err = cfg
+            .apply_public(&json!({"reasoning_effort": "max"}))
+            .unwrap_err();
+        assert!(err.contains("reasoning_effort"));
+        assert_eq!(cfg.reasoning_effort, "high");
+
+        let openai = ModelConfig::from_inputs(ModelInputs {
+            provider: "openai",
+            api_key: Some(SENTINEL),
+            base_url: None,
+            model: None,
+            fast_model: None,
+            reasoning_effort: None,
+            max_rounds: None,
+            scripted_opt_in: false,
+        });
+        assert_eq!(openai.model, "gpt-4o-mini");
+        assert!(openai.reasoning_effort.is_empty());
+        let openai_body = super::completion_request_body(
+            &openai.model,
+            &msgs,
+            &[],
+            openai.reasoning_effort_for_request(),
+        );
+        assert!(
+            openai_body.get("reasoning_effort").is_none(),
+            "{openai_body}"
+        );
+        assert_eq!(openai_body["model"], "gpt-4o-mini");
     }
 
     #[test]
@@ -2458,16 +2609,18 @@ mod tests {
     #[test]
     fn request_body_omits_tools_and_tool_choice_without_tools() {
         let msgs = vec![super::ChatMsg::user("hi".to_string())];
-        let bare = super::completion_request_body("grok-4", &msgs, &[]);
+        let bare = super::completion_request_body("grok-4", &msgs, &[], None);
         assert!(bare.get("tools").is_none(), "{bare}");
         assert!(bare.get("tool_choice").is_none(), "{bare}");
+        assert!(bare.get("reasoning_effort").is_none(), "{bare}");
         assert_eq!(bare["model"], "grok-4");
         assert_eq!(bare["messages"].as_array().map(Vec::len), Some(1));
 
         let tool = serde_json::json!({ "type": "function", "function": { "name": "launch" } });
-        let with = super::completion_request_body("grok-4", &msgs, &[tool]);
+        let with = super::completion_request_body("grok-4", &msgs, &[tool], Some("high"));
         assert_eq!(with["tool_choice"], "auto");
         assert_eq!(with["tools"].as_array().map(Vec::len), Some(1));
+        assert_eq!(with["reasoning_effort"], "high");
     }
 
     #[test]

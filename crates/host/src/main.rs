@@ -579,6 +579,7 @@ impl HostState {
             "scripted_enabled": self.model.scripted_enabled(),
             "scripted_pending_steps": self.model.pending_script_steps(),
             "model": self.model.model,
+            "reasoning_effort": self.model.reasoning_effort,
             "debugger": self.debugger,
             "live_targets": self.effective_live_targets(),
             "live_target_ids": self.effective_live_target_ids(),
@@ -4077,6 +4078,7 @@ pub(crate) mod tests {
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "m".into(),
             fast_model: String::new(),
+            reasoning_effort: String::new(),
             max_rounds: 2,
             scripted_opt_in: false,
             script_queue: std::sync::Arc::new(std::sync::Mutex::new(
