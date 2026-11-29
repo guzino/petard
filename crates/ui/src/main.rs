@@ -2102,7 +2102,6 @@ impl PetardApp {
                                 target_label: extract_live_target_labels(ir_feed)
                                     .into_iter()
                                     .next(),
-                                surface_label: endpoints::current().surface_authority().to_string(),
                                 mentions: if ws.chat_draft.contains('@') {
                                     build_chat_mentions(
                                         ir_feed,
@@ -2219,11 +2218,6 @@ impl PetardApp {
                 }
                 chat::ChatAction::SummarizeContext => {
                     self.toast = Some(("Summarize is not available yet.".into(), Instant::now()));
-                }
-                chat::ChatAction::OpenConnectionSettings => {
-                    let cur = self.settings.get();
-                    self.settings_modal
-                        .open_to(SettingsCategory::Connection, &cur);
                 }
                 chat::ChatAction::OpenMemory => ws.nav = NavId::Memory,
                 chat::ChatAction::ApproveGate => {

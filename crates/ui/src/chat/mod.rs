@@ -52,7 +52,6 @@ pub enum ChatAction {
     /// Use the fast model for the session, or return to the session model.
     SetFast(bool),
     SummarizeContext,
-    OpenConnectionSettings,
     OpenMemory,
     /// Inline gate band: approve once through the transport latch (same path as F10).
     ApproveGate,
@@ -84,7 +83,6 @@ pub struct ChatPage<'a> {
     pub model_label: String,
     pub model_tooltip: String,
     pub target_label: Option<String>,
-    pub surface_label: String,
     pub controls: composer::ComposerControls,
     /// `@` mention candidates (built only while the draft contains `@`).
     pub mentions: Vec<popover::Mention>,
@@ -252,9 +250,6 @@ pub fn draw_agents_page(
                         reachable: chat.reachable,
                         has_project: chat.has_active_project(),
                         provider_ready: chat.provider_ready,
-                        model_label: page.model_label.clone(),
-                        surface_label: page.surface_label.clone(),
-                        target_label: page.target_label.clone(),
                     };
                     let act = egui::ScrollArea::vertical()
                         .id_salt("agents_welcome")
@@ -266,18 +261,10 @@ pub fn draw_agents_page(
                             *draft = text;
                             request_focus = true;
                         }
-                        Some(welcome::WelcomeAction::Send(text)) => {
-                            if ready && !busy {
-                                client::send_message(Arc::clone(slot), text);
-                            }
+                        Some(welcome::WelcomeAction::Send(text)) if ready && !busy => {
+                            client::send_message(Arc::clone(slot), text);
                         }
-                        Some(welcome::WelcomeAction::InitChat) => {
-                            client::start_new_chat(Arc::clone(slot));
-                        }
-                        Some(welcome::WelcomeAction::OpenConnectionSettings) => {
-                            actions.push(ChatAction::OpenConnectionSettings);
-                        }
-                        None => {}
+                        _ => {}
                     }
                 } else {
                     view.stream.turn_continuing = busy;
@@ -352,14 +339,6 @@ pub fn draw_agents_page(
             });
         }
 
-        let chip = welcome::status_chip(&welcome::WelcomeModel {
-            reachable: chat.reachable,
-            has_project: chat.has_active_project(),
-            provider_ready: chat.provider_ready,
-            model_label: page.model_label.clone(),
-            surface_label: page.surface_label.clone(),
-            target_label: page.target_label.clone(),
-        });
         let cm = composer::ComposerModel {
             busy,
             ready,
@@ -368,10 +347,6 @@ pub fn draw_agents_page(
             mode_tooltip: page.mode_tooltip.clone(),
             model_label: page.model_label.clone(),
             model_tooltip: page.model_tooltip.clone(),
-            status_label: chip.label,
-            status_tooltip: chip.tooltip,
-            status_kind: chip.kind,
-            status_click: chip.action,
             controls: page.controls.clone(),
             stop_enabled: page.stop_enabled,
             tier,
@@ -399,12 +374,6 @@ pub fn draw_agents_page(
         }
         if out.open_run_settings {
             actions.push(ChatAction::OpenRunSettings);
-        }
-        if out.open_connection_settings {
-            actions.push(ChatAction::OpenConnectionSettings);
-        }
-        if out.init_chat {
-            client::start_new_chat(Arc::clone(slot));
         }
         if let Some(model) = out.set_model.clone() {
             actions.push(ChatAction::SetModel(model));
@@ -753,7 +722,6 @@ mod tests {
                     model_label: "grok-4".into(),
                     model_tooltip: String::new(),
                     target_label: Some("pid 40 hello".into()),
-                    surface_label: "127.0.0.1:7410".into(),
                     controls: composer::ComposerControls::default(),
                     mentions: vec![popover::Mention::new(
                         popover::MentionKind::Target,
@@ -794,7 +762,6 @@ mod tests {
                             model_label: "grok-4".into(),
                             model_tooltip: String::new(),
                             target_label: None,
-                            surface_label: "127.0.0.1:7410".into(),
                             controls: composer::ComposerControls::default(),
                             mentions: Vec::new(),
                         };
@@ -845,7 +812,6 @@ mod tests {
                             model_label: "grok-4".into(),
                             model_tooltip: String::new(),
                             target_label: None,
-                            surface_label: "127.0.0.1:7410".into(),
                             controls: composer::ComposerControls::default(),
                             mentions: Vec::new(),
                         };
@@ -1063,7 +1029,6 @@ mod tests {
                         model_label: "grok-4".into(),
                         model_tooltip: String::new(),
                         target_label: None,
-                        surface_label: String::new(),
                         controls: composer::ComposerControls::default(),
                         mentions: Vec::new(),
                     };
@@ -1371,7 +1336,6 @@ mod tests {
                         model_label: "grok-4".into(),
                         model_tooltip: String::new(),
                         target_label: None,
-                        surface_label: "127.0.0.1:7410".into(),
                         controls: composer::ComposerControls::default(),
                         mentions: Vec::new(),
                     };
@@ -1381,13 +1345,14 @@ mod tests {
         );
         let painted = format!("{:?}", out.shapes);
         assert!(painted.contains("Map & Audit Memory"));
-        assert!(painted.contains("No target attached yet"));
-        assert!(!painted.contains("Ready - grok-4"));
+        assert!(painted.contains("grok-4"));
+        assert!(!painted.contains("No target attached yet"));
+        assert!(!painted.contains("Ready. No target"));
         assert!(!painted.contains("ready at /workspace"));
     }
 
     #[test]
-    fn readiness_lives_in_the_composer_at_686_and_375() {
+    fn composer_footer_has_no_target_status_at_686_and_375() {
         for size in [Vec2::new(686.0, 700.0), Vec2::new(375.0, 533.0)] {
             let ctx = egui::Context::default();
             let mut chat = ready_chat(false);
@@ -1412,7 +1377,6 @@ mod tests {
                             model_label: "grok-4".into(),
                             model_tooltip: String::new(),
                             target_label: Some("pid 40 hello".into()),
-                            surface_label: "127.0.0.1:7410".into(),
                             controls: composer::ComposerControls::default(),
                             mentions: Vec::new(),
                         };
@@ -1429,11 +1393,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            assert!(
-                painted.contains("pid 40 hello") || painted.contains("pid 40"),
-                "{size:?}: {painted}"
-            );
-            assert!(!painted.contains("Ready - grok-4"), "{size:?}");
+            assert!(painted.contains("grok-4"), "{size:?}: {painted}");
+            assert!(!painted.contains("No target attached yet"), "{size:?}");
+            assert!(!painted.contains("Ready. No target"), "{size:?}");
             assert!(painted.contains("Map & Audit Memory"), "{size:?}");
         }
     }
@@ -1471,7 +1433,6 @@ mod tests {
                                 model_label: "grok-4".into(),
                                 model_tooltip: String::new(),
                                 target_label: None,
-                                surface_label: "127.0.0.1:7410".into(),
                                 controls: composer::ComposerControls::default(),
                                 mentions: Vec::new(),
                             };
@@ -1532,7 +1493,6 @@ mod tests {
                                     model_label: "grok-4".into(),
                                     model_tooltip: String::new(),
                                     target_label: Some("pid 40 hello".into()),
-                                    surface_label: "127.0.0.1:7410".into(),
                                     controls: composer::ComposerControls::default(),
                                     mentions: Vec::new(),
                                 };
