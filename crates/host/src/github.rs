@@ -4,17 +4,20 @@
 //! Host-local `github_read` tool: read public or private GitHub issues, pull requests,
 //! comments, changed files, and repository metadata via the GitHub REST API.
 //!
-//! Authentication comes from `GitHubTokenProvider` (`github_auth`). This milestone
-//! uses the headless env fallback only. The token is sent to the configured API
-//! host (production: `https://api.github.com`) with redirects disabled.
+//! Authentication comes from `GitHubTokenProvider` (`github_auth`). A desktop session
+//! token in RAM is used before the headless env fallback. The token is sent to the
+//! configured API host (production: `https://api.github.com`) with redirects disabled.
 
-use crate::github_auth::{EnvFallbackProvider, GitHubTokenProvider, ResolvedToken, TokenScope};
+use crate::github_auth::{
+    DesktopSessionStore, GitHubTokenProvider, ResolvedToken, SessionThenEnv, TokenScope,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 use reqwest::redirect::Policy;
 use reqwest::Url;
 use serde_json::{json, Value};
 use std::env;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const TOOL_NAME: &str = "github_read";
@@ -158,13 +161,24 @@ impl Target {
     }
 }
 
-pub async fn run_tool(args: &Value) -> Result<Value> {
-    run_with_provider(args, &EnvFallbackProvider).await
+pub(crate) async fn run_with_session(
+    args: &Value,
+    session: Arc<DesktopSessionStore>,
+) -> Result<Value> {
+    run_with_provider_at(args, &SessionThenEnv { session }, GITHUB_API_BASE).await
 }
 
 async fn run_with_provider(
     args: &Value,
     provider: &(impl GitHubTokenProvider + ?Sized),
+) -> Result<Value> {
+    run_with_provider_at(args, provider, GITHUB_API_BASE).await
+}
+
+async fn run_with_provider_at(
+    args: &Value,
+    provider: &(impl GitHubTokenProvider + ?Sized),
+    api_base: &str,
 ) -> Result<Value> {
     if !is_enabled() {
         bail!("github_read is disabled by PETARD_GITHUB_TOOL_DISABLED");
@@ -174,7 +188,15 @@ async fn run_with_provider(
     let token = provider
         .resolve(None, owner, repo, TokenScope::ReadIssues)
         .await?;
-    let cfg = GitHubConfig::production(token);
+    let cfg = if api_base == GITHUB_API_BASE {
+        GitHubConfig::production(token)
+    } else {
+        GitHubConfig {
+            api_base: api_base.to_string(),
+            token,
+            max_raw_bytes: MAX_RAW_BYTES,
+        }
+    };
     run_with_config(args, &cfg).await
 }
 
@@ -1095,6 +1117,47 @@ mod tests {
             "https://evil.example/steal"
         ));
         assert_eq!(GITHUB_API_BASE, "https://api.github.com");
+    }
+
+    #[tokio::test]
+    async fn github_read_uses_the_ram_session_without_an_env_token() {
+        let secret = "ghp_session_read_sentinel";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                .await
+                .unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = tx.send(req);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"full_name\":\"guzino/petard\",\"description\":\"Agent-native debugger\",\"private\":true,\"default_branch\":\"main\",\"language\":\"Rust\",\"open_issues_count\":1,\"topics\":[],\"html_url\":\"https://github.com/guzino/petard\"}";
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes()).await;
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+        });
+        let store = Arc::new(DesktopSessionStore::new());
+        store.set(secret, "guzino");
+        let out = run_with_provider_at(
+            &json!({"url": "https://github.com/guzino/petard"}),
+            &SessionThenEnv { session: store },
+            &format!("http://{addr}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["kind"], "repo");
+        assert_eq!(out["private"], true);
+        let rendered = out.to_string();
+        assert!(!rendered.contains(secret));
+        let req = rx.recv().await.unwrap();
+        let folded = req.to_ascii_lowercase();
+        assert!(
+            folded.contains(&format!("authorization: bearer {secret}")),
+            "bearer missing: {}",
+            folded.replace(secret, "[redacted]")
+        );
+        assert!(req.starts_with("GET /repos/guzino/petard"));
     }
 
     #[tokio::test]

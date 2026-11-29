@@ -265,6 +265,10 @@ async fn handle_conn(
         let sub = with_query(sub, query);
         return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
     }
+    if let Some(sub) = github_session_host_path(path) {
+        let sub = with_query(sub, query);
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+    }
     if path == "/api/chat" || path.starts_with("/api/chat/") {
         let sub = if path == "/api/chat" {
             "/chat"
@@ -411,6 +415,14 @@ async fn handle_conn(
 }
 
 /// Host route for `GET /api/index/status`. The `/api` prefix is stripped, same as facts.
+fn github_session_host_path(path: &str) -> Option<&'static str> {
+    match path {
+        "/api/github/session" => Some("/github/session"),
+        "/api/github/status" => Some("/github/status"),
+        _ => None,
+    }
+}
+
 fn index_status_subpath(path: &str) -> Option<&str> {
     (path == "/api/index/status").then(|| &path["/api".len()..])
 }
@@ -1598,6 +1610,19 @@ mod tests {
             String::from_utf8(raw).unwrap()
         });
         (base, handle)
+    }
+
+    #[test]
+    fn github_session_routes_proxy_to_the_host_path() {
+        assert_eq!(
+            github_session_host_path("/api/github/session"),
+            Some("/github/session")
+        );
+        assert_eq!(
+            github_session_host_path("/api/github/status"),
+            Some("/github/status")
+        );
+        assert_eq!(github_session_host_path("/api/projects/p/github/pr"), None);
     }
 
     fn feedback() -> Value {

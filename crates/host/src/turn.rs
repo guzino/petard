@@ -3157,7 +3157,8 @@ async fn run_host_local_tool(
         return crate::web_fetch::run_tool(args).await;
     }
     if name == crate::github::TOOL_NAME {
-        return crate::github::run_tool(args).await;
+        let session = Arc::clone(&state.lock().await.github_session);
+        return crate::github::run_with_session(args, session).await;
     }
     let st = state.lock().await;
     let root = workspace_fs::require_project_root(st.project.as_ref())?;
