@@ -137,6 +137,9 @@ pub fn classify(snap: &StatusSnapshot, ir_feed: &IrFeedState) -> Readiness {
     if !host.model.is_empty() {
         tip.push(format!("Model: {}", host.model));
     }
+    if !host.reasoning_effort.trim().is_empty() {
+        tip.push(format!("Reasoning: {}", host.reasoning_effort.trim()));
+    }
     if !host.control.is_empty() {
         tip.push(format!("Control MCP: {}", host.control));
     }

@@ -1131,8 +1131,14 @@ fn draw_run_page(
         } else {
             "not ready"
         };
+        let reasoning = h.reasoning_effort.trim();
+        let reasoning_bit = if reasoning.is_empty() {
+            String::new()
+        } else {
+            format!(", reasoning: {reasoning}")
+        };
         format!(
-            "{} - {} (fast: {}) - {ready}",
+            "{} - {} (fast: {}{reasoning_bit}) - {ready}",
             non_empty(&h.provider, "-"),
             non_empty(&h.model, "-"),
             non_empty(&h.fast_model, "-"),

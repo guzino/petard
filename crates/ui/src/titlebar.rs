@@ -311,14 +311,23 @@ impl TitlebarModel {
             .map(|h| h.fast_model.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("-");
+        let reasoning = host
+            .map(|h| h.reasoning_effort.trim())
+            .filter(|s| !s.is_empty());
         let ready = host.map(|h| h.provider_ready).unwrap_or(false);
+        let provider_line = match reasoning {
+            Some(effort) => {
+                format!("Provider: {provider} / {model} (fast: {fast_model}, reasoning: {effort})")
+            }
+            None => format!("Provider: {provider} / {model} (fast: {fast_model})"),
+        };
         let mut conn_lines = vec![
             format!(
                 "Surface: {} ({latency_str})",
                 crate::endpoints::current().surface_base()
             ),
             format!("WebSocket: {ws_str}"),
-            format!("Provider: {provider} / {model} (fast: {fast_model})"),
+            provider_line,
             format!("Provider ready: {}", if ready { "yes" } else { "no" }),
         ];
         let last_err = snap
@@ -993,8 +1002,9 @@ mod tests {
                 session_id: "host-1".into(),
                 ok: true,
                 provider: "xai".into(),
-                model: "grok-4".into(),
+                model: "grok-4.7".into(),
                 fast_model: "grok-4-fast-non-reasoning".into(),
+                reasoning_effort: "high".into(),
                 provider_ready: true,
                 control: "127.0.0.1:7400".into(),
                 last_error: None,

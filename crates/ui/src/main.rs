@@ -109,6 +109,8 @@ pub(crate) struct HostStatus {
     #[serde(default)]
     pub(crate) fast_model: String,
     #[serde(default)]
+    pub(crate) reasoning_effort: String,
+    #[serde(default)]
     pub(crate) provider_ready: bool,
     #[serde(default)]
     pub(crate) control: String,
@@ -3176,7 +3178,12 @@ fn chat_model_tooltip(host: Option<&HostStatus>, chat: &ChatState) -> String {
     } else {
         "key needed"
     };
-    format!("Provider {provider} ({key}). Change it in Settings > Run.")
+    let reasoning = host
+        .map(|h| h.reasoning_effort.trim())
+        .filter(|effort| !effort.is_empty())
+        .map(|effort| format!(", reasoning {effort}"))
+        .unwrap_or_default();
+    format!("Provider {provider} ({key}{reasoning}). Change it in Settings > Run.")
 }
 
 /// `@` mention candidates: live targets, the selected target's regions, IR nodes, and the files
