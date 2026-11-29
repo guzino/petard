@@ -164,7 +164,7 @@ pub struct ModelConfig {
     pub model: String,
     /// Cheaper/faster model for promote / golden / board tool-loop after live proof.
     pub fast_model: String,
-    /// xAI `reasoning_effort` (`low`, `medium`, or `high`). Empty for other providers.
+    /// xAI `reasoning_effort` (`low`, `medium`, `high`, or `extra-high`). Empty for other providers.
     pub reasoning_effort: String,
     pub max_rounds: u32,
     /// True when scripted test provider mode was explicitly opted in via env.
@@ -575,9 +575,9 @@ fn resolve_reasoning_effort(label: &str, raw: Option<&str>) -> String {
 fn parse_reasoning_effort(raw: &str) -> Result<String, String> {
     let effort = raw.trim().to_ascii_lowercase();
     match effort.as_str() {
-        "low" | "medium" | "high" => Ok(effort),
+        "low" | "medium" | "high" | "extra-high" => Ok(effort),
         "" => Err("reasoning_effort is empty".into()),
-        _ => Err("reasoning_effort must be low, medium, or high".into()),
+        _ => Err("reasoning_effort must be low, medium, high, or extra-high".into()),
     }
 }
 
@@ -2118,6 +2118,12 @@ mod tests {
             completion_request_body(&cfg.model, &[], &[], cfg.reasoning_effort_for_request());
         assert_eq!(body["model"], "grok-4.7");
         assert_eq!(body["reasoning_effort"], "low");
+        cfg.apply_public(&json!({"reasoning_effort": "extra-high"}))
+            .unwrap();
+        assert_eq!(cfg.reasoning_effort_for_request(), Some("extra-high"));
+        let body =
+            completion_request_body(&cfg.model, &[], &[], cfg.reasoning_effort_for_request());
+        assert_eq!(body["reasoning_effort"], "extra-high");
         let text = body.to_string();
         assert!(!text.contains("api_key"));
         assert!(!text.contains(SENTINEL));

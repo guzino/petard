@@ -293,6 +293,8 @@ struct HostState {
     effort_baseline: String,
     /// When true, New chat keeps the composer session override.
     composer_pinned: bool,
+    /// When true, the next turn uses `fast_model` without replacing the session model.
+    composer_fast: bool,
     /// Next turn only. Taken when that turn spawns. Does not change `model`.
     turn_model: Option<String>,
     turn_effort: Option<String>,
@@ -434,6 +436,7 @@ impl HostState {
             model_baseline,
             effort_baseline,
             composer_pinned: false,
+            composer_fast: false,
             turn_model: None,
             turn_effort: None,
             build_cache_hits: 0,
@@ -566,9 +569,33 @@ impl HostState {
         }
     }
 
-    /// Session model for the next turn, with a one-shot override applied to the clone only.
+    /// Model id the next turn will call: a one-shot, else the fast model, else the session model.
+    fn active_model_id(&self) -> &str {
+        if let Some(id) = self
+            .turn_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            return id;
+        }
+        if self.composer_fast {
+            let fast = self.model.fast_model.trim();
+            if !fast.is_empty() {
+                return fast;
+            }
+        }
+        self.model.model.as_str()
+    }
+
     fn turn_config(&mut self) -> ModelConfig {
         let mut model = self.model.clone();
+        if self.composer_fast {
+            let fast = self.model.fast_model.trim();
+            if !fast.is_empty() {
+                model.model = fast.to_string();
+            }
+        }
         if let Some(id) = self.turn_model.take() {
             model.model = id;
         }
@@ -596,6 +623,7 @@ impl HostState {
             obj.insert("model_pinned".into(), json!(self.composer_pinned));
             obj.insert("turn_model".into(), json!(self.turn_model));
             obj.insert("turn_reasoning_effort".into(), json!(self.turn_effort));
+            obj.insert("fast_active".into(), json!(self.composer_fast));
         }
         view
     }
@@ -624,6 +652,11 @@ impl HostState {
             Some(Value::Bool(on)) => Some(*on),
             Some(_) => return Err("pin must be a boolean".into()),
         };
+        let fast = match obj.get("fast") {
+            None => None,
+            Some(Value::Bool(on)) => Some(*on),
+            Some(_) => return Err("fast must be a boolean".into()),
+        };
         let touches_config = [
             "provider",
             "model",
@@ -639,16 +672,26 @@ impl HostState {
                 "turn" => self.apply_turn_fields(obj)?,
                 "session" => self.apply_session_fields(body)?,
                 _ => {
+                    let sets_model = obj.get("model").is_some_and(Value::is_string);
                     self.model.apply_public(body)?;
                     self.model_baseline = self.model.model.clone();
                     self.effort_baseline = self.model.reasoning_effort.clone();
                     self.turn_model = None;
                     self.turn_effort = None;
+                    if sets_model {
+                        self.composer_fast = false;
+                    }
                 }
             }
         }
         if let Some(on) = pin {
             self.composer_pinned = on;
+        }
+        if let Some(on) = fast {
+            if on && self.model.fast_model.trim().is_empty() {
+                return Err("no fast model is configured".into());
+            }
+            self.composer_fast = on;
         }
         Ok(())
     }
@@ -692,6 +735,7 @@ impl HostState {
             }
             copy.remove("scope");
             copy.remove("pin");
+            copy.remove("fast");
         }
         let still = filtered.as_object().is_some_and(|copy| {
             [
@@ -707,6 +751,9 @@ impl HostState {
         });
         if still {
             self.model.apply_public(&filtered)?;
+        }
+        if obj.get("model").is_some_and(Value::is_string) {
+            self.composer_fast = false;
         }
         if restore_model {
             self.model.model = self.model_baseline.clone();
@@ -734,7 +781,7 @@ impl HostState {
             "fast_model_rounds": self.fast_model_rounds,
             "host_local_mechanical_ops": self.host_local_mechanical_ops,
             "last_context_pack_chars": self.last_context_pack_chars,
-            "context_window_tokens": provider::context_window_tokens(&self.model.model),
+            "context_window_tokens": provider::context_window_tokens(self.active_model_id()),
             "context_used_tokens": provider::context_used_tokens(
                 self.last_prompt_tokens,
                 self.last_context_pack_chars,
@@ -775,6 +822,7 @@ impl HostState {
             obj.insert("model_pinned".into(), json!(self.composer_pinned));
             obj.insert("turn_model".into(), json!(self.turn_model));
             obj.insert("turn_reasoning_effort".into(), json!(self.turn_effort));
+            obj.insert("fast_active".into(), json!(self.composer_fast));
         }
         snap
     }
@@ -1644,10 +1692,7 @@ pub(crate) fn push_turn_placeholder(st: &mut HostState, model_ready: bool) -> u6
     };
     let id = st.push_chat_msg("assistant", text.into(), Some("running"), None);
     if model_ready {
-        let model_name = st
-            .turn_model
-            .clone()
-            .unwrap_or_else(|| st.model.model.clone());
+        let model_name = st.active_model_id().to_string();
         if let Some(msg) = st.chat_msg_mut(id) {
             msg.model = Some(model_name);
         }
@@ -4362,6 +4407,45 @@ pub(crate) mod tests {
         assert!(st
             .apply_model_post(&json!({"scope": "later", "model": "grok-4"}))
             .is_err());
+    }
+
+    #[test]
+    fn fast_toggle_uses_the_fast_model_without_replacing_the_session_model() {
+        let mut cfg = model(true);
+        cfg.api_key = Some("sk-sentinel-do-not-leak".into());
+        cfg.label = "xai".into();
+        cfg.model = "grok-4.7".into();
+        cfg.fast_model = "grok-4-fast-non-reasoning".into();
+        cfg.reasoning_effort = "high".into();
+        let mut st = HostState::new("127.0.0.1:1".into(), std::env::temp_dir(), cfg);
+        st.apply_model_post(&json!({"fast": true})).unwrap();
+        assert!(st.composer_fast);
+        assert_eq!(st.model.model, "grok-4.7");
+        assert_eq!(st.model_baseline, "grok-4.7");
+        let once = st.turn_config();
+        assert_eq!(once.model, "grok-4-fast-non-reasoning");
+        assert!(once.reasoning_effort_for_request().is_none());
+        assert_eq!(st.model.model, "grok-4.7");
+        assert_eq!(st.model.reasoning_effort_for_request(), Some("high"));
+        assert!(st.composer_fast);
+
+        st.apply_model_post(&json!({"scope": "session", "model": "grok-4"}))
+            .unwrap();
+        assert!(!st.composer_fast);
+        assert_eq!(st.model.model, "grok-4");
+        st.apply_model_post(&json!({"fast": true})).unwrap();
+        assert_eq!(st.active_model_id(), "grok-4-fast-non-reasoning");
+        st.apply_model_post(&json!({"fast": false})).unwrap();
+        assert_eq!(st.turn_config().model, "grok-4");
+
+        let mut bare = model(true);
+        bare.fast_model.clear();
+        let mut empty = HostState::new("127.0.0.1:1".into(), std::env::temp_dir(), bare);
+        let err = empty.apply_model_post(&json!({"fast": true})).unwrap_err();
+        assert!(!err.contains("sk-sentinel"));
+        let view = st.model_view().to_string();
+        assert!(!view.contains("api_key"));
+        assert!(!view.contains("sk-sentinel"));
     }
 
     pub(crate) fn test_state(surface: &str) -> Arc<Mutex<HostState>> {
