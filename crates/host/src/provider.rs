@@ -119,12 +119,24 @@ pub type ScriptQueue = Arc<Mutex<VecDeque<ScriptStep>>>;
 pub type ScriptLog = Arc<Mutex<Vec<Vec<ChatMsg>>>>;
 pub type ScriptToolsLog = Arc<Mutex<Vec<Vec<String>>>>;
 
-#[derive(Debug, Clone)]
+/// Where the in-memory API key came from. Never serialized with the key itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    /// No key. A live provider is not ready.
+    None,
+    /// Process environment. Used until Settings saves or clears a key.
+    Env,
+    /// Saved from Settings for this process. Not written to disk.
+    Settings,
+}
+
+#[derive(Clone)]
 pub struct ModelConfig {
     pub kind: ProviderKind,
     /// Status label: stub | openai | xai | openrouter | scripted
     pub label: String,
     pub api_key: Option<String>,
+    pub key_source: KeySource,
     pub base_url: String,
     /// Strong model: diagnose + first live proof.
     pub model: String,
@@ -139,6 +151,25 @@ pub struct ModelConfig {
     pub script_log: ScriptLog,
     /// Tool names offered in each scripted round (parallel to `script_log`).
     pub script_tools: ScriptToolsLog,
+}
+
+impl std::fmt::Debug for ModelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelConfig")
+            .field("kind", &self.kind)
+            .field("label", &self.label)
+            .field("api_key", &self.api_key.as_ref().map(|_| "redacted"))
+            .field("key_source", &self.key_source)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("fast_model", &self.fast_model)
+            .field("max_rounds", &self.max_rounds)
+            .field("scripted_opt_in", &self.scripted_opt_in)
+            .field("script_queue", &self.script_queue)
+            .field("script_log", &self.script_log)
+            .field("script_tools", &self.script_tools)
+            .finish()
+    }
 }
 
 fn env_flag(name: &str) -> bool {
@@ -165,16 +196,75 @@ pub fn parse_script_steps(value: &Value) -> Result<Vec<ScriptStep>> {
     }
 }
 
+struct ModelInputs<'a> {
+    provider: &'a str,
+    api_key: Option<&'a str>,
+    base_url: Option<&'a str>,
+    model: Option<&'a str>,
+    fast_model: Option<&'a str>,
+    max_rounds: Option<u32>,
+    scripted_opt_in: bool,
+}
+
 impl ModelConfig {
     pub fn from_env() -> Self {
         let scripted_opt_in = env_flag("PETARD_SCRIPTED_PROVIDER");
-        let raw = env::var("PETARD_MODEL_PROVIDER")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
+        let provider = env::var("PETARD_MODEL_PROVIDER").unwrap_or_default();
+        let api_key = env::var("PETARD_MODEL_API_KEY")
+            .ok()
+            .or_else(|| env::var("OPENAI_API_KEY").ok())
+            .or_else(|| env::var("XAI_API_KEY").ok())
+            .or_else(|| env::var("OPENROUTER_API_KEY").ok());
+        let base_url = env::var("PETARD_MODEL_BASE_URL").ok();
+        // PETARD_MODEL preferred; PETARD_MODEL_NAME kept as alias.
+        let model = env::var("PETARD_MODEL")
+            .ok()
+            .or_else(|| env::var("PETARD_MODEL_NAME").ok());
+        let fast_model = env::var("PETARD_MODEL_FAST").ok();
+        let max_rounds = env::var("PETARD_MODEL_MAX_ROUNDS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .filter(|n: &u32| *n > 0);
+        let cfg = Self::from_inputs(ModelInputs {
+            provider: &provider,
+            api_key: api_key.as_deref(),
+            base_url: base_url.as_deref(),
+            model: model.as_deref(),
+            fast_model: fast_model.as_deref(),
+            max_rounds,
+            scripted_opt_in,
+        });
+        if cfg.kind == ProviderKind::Scripted || scripted_opt_in {
+            if let Ok(path) = env::var("PETARD_SCRIPT_FILE") {
+                let path = path.trim();
+                if !path.is_empty() {
+                    match std::fs::read_to_string(path)
+                        .with_context(|| format!("read PETARD_SCRIPT_FILE {path}"))
+                        .and_then(|s| {
+                            serde_json::from_str::<Value>(&s).context("parse script file")
+                        })
+                        .and_then(|v| parse_script_steps(&v))
+                    {
+                        Ok(steps) => {
+                            if let Ok(mut q) = cfg.script_queue.lock() {
+                                q.extend(steps);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, path = %path, "failed to load PETARD_SCRIPT_FILE");
+                        }
+                    }
+                }
+            }
+        }
+        cfg
+    }
+
+    fn from_inputs(inputs: ModelInputs<'_>) -> Self {
+        let raw = inputs.provider.trim().to_ascii_lowercase();
         let (kind, label) = match raw.as_str() {
             "scripted" => (ProviderKind::Scripted, "scripted".to_string()),
-            "" | "stub" | "none" | "off" if scripted_opt_in => {
+            "" | "stub" | "none" | "off" if inputs.scripted_opt_in => {
                 (ProviderKind::Scripted, "scripted".to_string())
             }
             "" | "stub" | "none" | "off" => (ProviderKind::Stub, "stub".to_string()),
@@ -188,93 +278,45 @@ impl ModelConfig {
                 (ProviderKind::Stub, "stub".to_string())
             }
         };
-        let api_key = env::var("PETARD_MODEL_API_KEY")
-            .ok()
-            .or_else(|| env::var("OPENAI_API_KEY").ok())
-            .or_else(|| env::var("XAI_API_KEY").ok())
-            .or_else(|| env::var("OPENROUTER_API_KEY").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let default_base = match label.as_str() {
-            "xai" => DEFAULT_XAI_BASE_URL,
-            "openrouter" => DEFAULT_OPENROUTER_BASE_URL,
-            _ => DEFAULT_OPENAI_BASE_URL,
+        let api_key = inputs
+            .api_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let key_source = if api_key.is_some() {
+            KeySource::Env
+        } else {
+            KeySource::None
         };
-        let base_url = env::var("PETARD_MODEL_BASE_URL")
-            .ok()
+        let (default_base, default_model, default_fast) = provider_defaults(&label);
+        let base_url = inputs
+            .base_url
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_base.to_string());
-        let default_model = match label.as_str() {
-            "xai" => DEFAULT_XAI_MODEL,
-            "openrouter" => DEFAULT_OPENROUTER_MODEL,
-            "scripted" => "scripted",
-            _ => DEFAULT_OPENAI_MODEL,
-        };
-        let default_fast = match label.as_str() {
-            "xai" => DEFAULT_XAI_FAST_MODEL,
-            "openrouter" => DEFAULT_OPENROUTER_MODEL,
-            "scripted" => "scripted",
-            _ => DEFAULT_OPENAI_MODEL,
-        };
-        // PETARD_MODEL preferred; PETARD_MODEL_NAME kept as alias.
-        let model = env::var("PETARD_MODEL")
-            .ok()
-            .or_else(|| env::var("PETARD_MODEL_NAME").ok())
-            .map(|s| s.trim().to_string())
+        let model = inputs
+            .model
+            .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .unwrap_or_else(|| default_model.to_string());
-        let fast_model = env::var("PETARD_MODEL_FAST")
-            .ok()
-            .map(|s| s.trim().to_string())
+        let fast_model = inputs
+            .fast_model
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if model == default_model {
-                    default_fast.to_string()
-                } else {
-                    // Explicit strong model: still prefer a distinct fast default when available.
-                    default_fast.to_string()
-                }
-            });
-        let max_rounds = env::var("PETARD_MODEL_MAX_ROUNDS")
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .filter(|n: &u32| *n > 0)
-            .unwrap_or(DEFAULT_MAX_ROUNDS);
-        let script_queue: ScriptQueue = Arc::new(Mutex::new(VecDeque::new()));
-        if kind == ProviderKind::Scripted || scripted_opt_in {
-            if let Ok(path) = env::var("PETARD_SCRIPT_FILE") {
-                let path = path.trim();
-                if !path.is_empty() {
-                    match std::fs::read_to_string(path)
-                        .with_context(|| format!("read PETARD_SCRIPT_FILE {path}"))
-                        .and_then(|s| {
-                            serde_json::from_str::<Value>(&s).context("parse script file")
-                        })
-                        .and_then(|v| parse_script_steps(&v))
-                    {
-                        Ok(steps) => {
-                            if let Ok(mut q) = script_queue.lock() {
-                                q.extend(steps);
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, path = %path, "failed to load PETARD_SCRIPT_FILE");
-                        }
-                    }
-                }
-            }
-        }
+            .map(str::to_string)
+            .unwrap_or_else(|| default_fast.to_string());
         Self {
             kind,
             label,
             api_key,
+            key_source,
             base_url,
             model,
             fast_model,
-            max_rounds,
-            scripted_opt_in: scripted_opt_in || kind == ProviderKind::Scripted,
-            script_queue,
+            max_rounds: inputs.max_rounds.unwrap_or(DEFAULT_MAX_ROUNDS),
+            scripted_opt_in: inputs.scripted_opt_in || kind == ProviderKind::Scripted,
+            script_queue: Arc::new(Mutex::new(VecDeque::new())),
             script_log: Arc::new(Mutex::new(Vec::new())),
             script_tools: Arc::new(Mutex::new(Vec::new())),
         }
@@ -286,6 +328,7 @@ impl ModelConfig {
             kind: ProviderKind::Scripted,
             label: "scripted".to_string(),
             api_key: None,
+            key_source: KeySource::None,
             base_url: String::new(),
             model: "scripted".to_string(),
             fast_model: "scripted".to_string(),
@@ -317,6 +360,215 @@ impl ModelConfig {
         &self.label
     }
 
+    /// Public config. Never includes the API key or an `api_key` field.
+    pub fn public_json(&self) -> Value {
+        json!({
+            "ok": true,
+            "provider": self.label,
+            "model": self.model,
+            "fast_model": self.fast_model,
+            "base_url": self.base_url,
+            "max_rounds": self.max_rounds,
+            "provider_ready": self.ready(),
+            "key_configured": self.api_key.is_some(),
+            "key_source": match self.key_source {
+                KeySource::None => "none",
+                KeySource::Env => "env",
+                KeySource::Settings => "settings",
+            },
+        })
+    }
+
+    /// Apply non-secret fields. Omitted fields stay. `null` on base URL or either
+    /// model id resets that field to the provider default. A secret field is rejected
+    /// and the config is left unchanged.
+    pub fn apply_public(&mut self, body: &Value) -> Result<(), String> {
+        let obj = body.as_object().ok_or("JSON object required")?;
+        if obj.contains_key("api_key") || obj.contains_key("key") || obj.contains_key("token") {
+            return Err("secrets are not accepted on this route".into());
+        }
+        let mut kind = self.kind;
+        let mut label = self.label.clone();
+        let mut scripted_opt_in = self.scripted_opt_in;
+        if let Some(raw) = obj.get("provider") {
+            let raw = raw.as_str().ok_or("provider must be a string")?;
+            let (next_kind, next_label) = parse_provider_strict(raw)?;
+            if next_kind == ProviderKind::Scripted {
+                scripted_opt_in = true;
+            }
+            kind = next_kind;
+            label = next_label;
+        }
+        let (default_base, default_model, default_fast) = provider_defaults(&label);
+        let base_url = match obj.get("base_url") {
+            None => self.base_url.clone(),
+            Some(Value::Null) => default_base.to_string(),
+            Some(Value::String(s)) => parse_base_url(s)?,
+            Some(_) => return Err("base_url must be a string".into()),
+        };
+        let model = match obj.get("model") {
+            None => self.model.clone(),
+            Some(Value::Null) => default_model.to_string(),
+            Some(Value::String(s)) => parse_model_id(s, "model")?,
+            Some(_) => return Err("model must be a string".into()),
+        };
+        let fast_model = match obj.get("fast_model") {
+            None => self.fast_model.clone(),
+            Some(Value::Null) => default_fast.to_string(),
+            Some(Value::String(s)) => parse_model_id(s, "fast_model")?,
+            Some(_) => return Err("fast_model must be a string".into()),
+        };
+        let max_rounds = match obj.get("max_rounds") {
+            None => self.max_rounds,
+            Some(Value::Number(n)) => {
+                let n = n.as_u64().ok_or("max_rounds must be a positive integer")?;
+                if n == 0 || n > u32::MAX as u64 {
+                    return Err("max_rounds must be from 1 to 4294967295".into());
+                }
+                n as u32
+            }
+            Some(_) => return Err("max_rounds must be a positive integer".into()),
+        };
+        self.kind = kind;
+        self.label = label;
+        self.scripted_opt_in = scripted_opt_in;
+        self.base_url = base_url;
+        self.model = model;
+        self.fast_model = fast_model;
+        self.max_rounds = max_rounds;
+        Ok(())
+    }
+}
+
+fn provider_defaults(label: &str) -> (&'static str, &'static str, &'static str) {
+    match label {
+        "xai" => (
+            DEFAULT_XAI_BASE_URL,
+            DEFAULT_XAI_MODEL,
+            DEFAULT_XAI_FAST_MODEL,
+        ),
+        "openrouter" => (
+            DEFAULT_OPENROUTER_BASE_URL,
+            DEFAULT_OPENROUTER_MODEL,
+            DEFAULT_OPENROUTER_MODEL,
+        ),
+        "scripted" => (DEFAULT_OPENAI_BASE_URL, "scripted", "scripted"),
+        _ => (
+            DEFAULT_OPENAI_BASE_URL,
+            DEFAULT_OPENAI_MODEL,
+            DEFAULT_OPENAI_MODEL,
+        ),
+    }
+}
+
+fn parse_provider_strict(raw: &str) -> Result<(ProviderKind, String), String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stub" | "none" | "off" => Ok((ProviderKind::Stub, "stub".into())),
+        "scripted" => Ok((ProviderKind::Scripted, "scripted".into())),
+        "openai" | "openai_compatible" | "openai-compatible" => {
+            Ok((ProviderKind::OpenaiCompatible, "openai".into()))
+        }
+        "xai" | "grok" => Ok((ProviderKind::OpenaiCompatible, "xai".into())),
+        "openrouter" | "or" => Ok((ProviderKind::OpenaiCompatible, "openrouter".into())),
+        "" => Err("provider is empty".into()),
+        other => {
+            let shown: String = other.chars().take(40).collect();
+            Err(format!("unknown provider: {shown}"))
+        }
+    }
+}
+
+fn parse_base_url(raw: &str) -> Result<String, String> {
+    let s = raw.trim().trim_end_matches('/').to_string();
+    if s.is_empty() {
+        return Err("base_url is empty".into());
+    }
+    if !(s.starts_with("https://") || s.starts_with("http://")) {
+        return Err("base_url must start with http:// or https://".into());
+    }
+    if s.len() > 300 {
+        return Err("base_url is too long".into());
+    }
+    Ok(s)
+}
+
+fn parse_model_id(raw: &str, field: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(format!("{field} is empty"));
+    }
+    if s.chars().count() > 200 {
+        return Err(format!("{field} is too long"));
+    }
+    if s.chars().any(char::is_control) {
+        return Err(format!("{field} has unsupported characters"));
+    }
+    Ok(s.to_string())
+}
+
+/// Set or clear the in-memory API key. The key is removed from `body` before this returns.
+pub fn apply_key_body(model: &mut ModelConfig, body: &mut Value) -> (u16, Value) {
+    if !body.is_object() {
+        return (400, json!({ "ok": false, "error": "JSON object required" }));
+    }
+    let clear = body.get("clear").and_then(Value::as_bool).unwrap_or(false);
+    let has_key = body.get("api_key").is_some();
+    if clear && has_key {
+        wipe_api_key(body);
+        return (
+            400,
+            json!({ "ok": false, "error": "send either api_key or clear" }),
+        );
+    }
+    if clear {
+        model.api_key = None;
+        model.key_source = KeySource::None;
+        return (200, model.public_json());
+    }
+    let key = match body.get("api_key") {
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => {
+            wipe_api_key(body);
+            return (
+                400,
+                json!({ "ok": false, "error": "api_key must be a string" }),
+            );
+        }
+        None => {
+            return (
+                400,
+                json!({ "ok": false, "error": "api_key or clear is required" }),
+            );
+        }
+    };
+    wipe_api_key(body);
+    let key = key.trim();
+    if key.is_empty() {
+        return (
+            400,
+            json!({ "ok": false, "error": "api_key is empty; use clear to remove it" }),
+        );
+    }
+    if key.len() > 512 || key.chars().any(char::is_control) {
+        return (400, json!({ "ok": false, "error": "api_key is not valid" }));
+    }
+    model.api_key = Some(key.to_string());
+    model.key_source = KeySource::Settings;
+    (200, model.public_json())
+}
+
+fn wipe_api_key(body: &mut Value) {
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(Value::String(s)) = obj.get_mut("api_key") {
+            let mut taken = std::mem::take(s);
+            taken.clear();
+            taken.shrink_to_fit();
+        }
+        obj.remove("api_key");
+    }
+}
+
+impl ModelConfig {
     /// Live chat completions path is usable (provider selected + key present, or scripted).
     pub fn ready(&self) -> bool {
         match self.kind {
@@ -1516,6 +1768,7 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{apply_key_body, ModelConfig, ModelInputs};
     use super::{
         build_context_pack, close_loop_gap, constraint_change_nudge, constraints_section,
         exec_test_verdict, fix_loop_closed, host_local_mechanical_action, host_local_tool_schemas,
@@ -1525,6 +1778,122 @@ mod tests {
         ReviewFeedback, CONTEXT_PACK_MAX_CHARS, VERIFY_PASSED,
     };
     use serde_json::json;
+
+    const SENTINEL: &str = "sk-sentinel-do-not-leak";
+
+    fn xai_from_env_key() -> ModelConfig {
+        ModelConfig::from_inputs(ModelInputs {
+            provider: "xai",
+            api_key: Some(SENTINEL),
+            base_url: None,
+            model: None,
+            fast_model: None,
+            max_rounds: None,
+            scripted_opt_in: false,
+        })
+    }
+
+    fn public_text(cfg: &ModelConfig) -> String {
+        serde_json::to_string(&cfg.public_json()).unwrap()
+    }
+
+    #[test]
+    fn settings_model_override_keeps_the_env_key_out_of_public_json() {
+        let mut cfg = xai_from_env_key();
+        assert!(cfg.ready());
+        assert_eq!(cfg.model, "grok-4");
+        assert_eq!(cfg.fast_model, "grok-4-fast-non-reasoning");
+        assert_eq!(cfg.base_url, "https://api.x.ai/v1");
+        assert_eq!(cfg.max_rounds, 8);
+        let view = cfg.public_json();
+        assert_eq!(view["provider"], "xai");
+        assert_eq!(view["key_configured"], true);
+        assert_eq!(view["key_source"], "env");
+        assert!(view.get("api_key").is_none());
+        let text = public_text(&cfg);
+        assert!(!text.contains(SENTINEL));
+        assert!(!text.contains("api_key"));
+
+        cfg.apply_public(&json!({"model": "grok-4-custom", "max_rounds": 3}))
+            .unwrap();
+        assert_eq!(cfg.model, "grok-4-custom");
+        assert_eq!(cfg.max_rounds, 3);
+        assert_eq!(cfg.fast_model, "grok-4-fast-non-reasoning");
+        assert!(cfg.ready());
+        assert_eq!(cfg.public_json()["key_source"], "env");
+
+        let err = cfg
+            .apply_public(&json!({"provider": "openai", "max_rounds": 0}))
+            .unwrap_err();
+        assert!(!err.contains(SENTINEL));
+        assert_eq!(cfg.label, "xai");
+        assert_eq!(cfg.max_rounds, 3);
+
+        let err = cfg.apply_public(&json!({"api_key": SENTINEL})).unwrap_err();
+        assert!(!err.contains(SENTINEL));
+        assert_eq!(cfg.key_source, super::KeySource::Env);
+
+        cfg.apply_public(&json!({"provider": "stub"})).unwrap();
+        assert!(!cfg.ready());
+        assert_eq!(cfg.public_json()["key_configured"], true);
+
+        cfg.apply_public(&json!({
+            "provider": "openai",
+            "model": serde_json::Value::Null,
+            "base_url": "https://example.test/v1/",
+        }))
+        .unwrap();
+        assert_eq!(cfg.label, "openai");
+        assert_eq!(cfg.model, "gpt-4o-mini");
+        assert_eq!(cfg.base_url, "https://example.test/v1");
+        assert!(cfg.ready());
+    }
+
+    #[test]
+    fn key_post_sets_and_clears_without_echoing_the_secret() {
+        let mut cfg = xai_from_env_key();
+        let mut body = json!({"api_key": "sk-sentinel-from-settings", "clear": true});
+        let (status, view) = apply_key_body(&mut cfg, &mut body);
+        assert_eq!(status, 400);
+        assert!(body.get("api_key").is_none());
+        assert_eq!(cfg.key_source, super::KeySource::Env);
+        assert!(!view.to_string().contains("sk-sentinel"));
+
+        let mut body = json!({"api_key": "sk-sentinel-from-settings"});
+        let (status, view) = apply_key_body(&mut cfg, &mut body);
+        assert_eq!(status, 200);
+        assert!(body.get("api_key").is_none());
+        assert_eq!(view["key_source"], "settings");
+        assert_eq!(view["key_configured"], true);
+        assert!(!view.to_string().contains("sk-sentinel"));
+        assert!(!format!("{cfg:?}").contains("sk-sentinel"));
+        assert!(format!("{cfg:?}").contains("redacted"));
+
+        let mut body = json!({"clear": true});
+        let (status, view) = apply_key_body(&mut cfg, &mut body);
+        assert_eq!(status, 200);
+        assert_eq!(view["key_source"], "none");
+        assert_eq!(view["key_configured"], false);
+        assert!(!cfg.ready());
+
+        let mut body = json!({"api_key": "  "});
+        let (status, _) = apply_key_body(&mut cfg, &mut body);
+        assert_eq!(status, 400);
+        assert!(cfg.api_key.is_none());
+    }
+
+    #[test]
+    fn unknown_provider_is_rejected_and_stub_stays_not_ready() {
+        let mut cfg = xai_from_env_key();
+        let err = cfg
+            .apply_public(&json!({"provider": "not-a-provider"}))
+            .unwrap_err();
+        assert!(err.contains("unknown provider"));
+        assert_eq!(cfg.label, "xai");
+        cfg.apply_public(&json!({"provider": "scripted"})).unwrap();
+        assert!(cfg.ready());
+        assert_eq!(cfg.public_json()["provider"], "scripted");
+    }
 
     #[test]
     fn system_prompt_playbook_covers_identity_and_loop() {
