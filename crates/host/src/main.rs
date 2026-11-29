@@ -7,6 +7,7 @@ mod context_index;
 mod exec_test;
 mod facts;
 mod github;
+mod github_auth;
 mod mount;
 mod project_store;
 mod provider;
