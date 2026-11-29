@@ -88,8 +88,6 @@ pub struct ComposerControls {
     pub context_used: u32,
     pub context_window: u32,
     pub context_pack_chars: u32,
-    /// New chat keeps the session override while this is true.
-    pub pinned: bool,
     /// One-shot model waiting for the next turn. Empty when there is none.
     pub turn_model: String,
     /// Session is using `fast_model` until the toggle is turned off.
@@ -106,7 +104,6 @@ impl Default for ComposerControls {
             context_used: 0,
             context_window: 0,
             context_pack_chars: 0,
-            pinned: false,
             turn_model: String::new(),
             fast_active: false,
         }
@@ -119,7 +116,16 @@ impl ComposerControls {
     }
 
     pub fn effort_interactive(&self) -> bool {
-        self.live() && self.provider == "xai"
+        self.live() && self.provider == "xai" && !self.fast_active
+    }
+
+    /// Pill text. Fast models reject `reasoning_effort`, so the pill shows Off.
+    pub fn effort_pill_label(&self) -> &'static str {
+        if self.fast_active {
+            "Off"
+        } else {
+            effort_label(&self.reasoning_effort, &self.provider)
+        }
     }
 }
 
@@ -662,7 +668,7 @@ fn toolbar_ui(
         x = r.right() + GAP;
     }
     let model_enabled = m.controls.live();
-    let effort_text = effort_label(&m.controls.reasoning_effort, &m.controls.provider);
+    let effort_text = m.controls.effort_pill_label();
     let effort_w = text_w(ui, effort_text, 11.5) + 22.0;
     let show_fast = !m.controls.fast_model.trim().is_empty();
     let fast_w = if show_fast {
@@ -767,7 +773,9 @@ fn toolbar_ui(
     }
     {
         let effort_on = m.controls.effort_interactive();
-        let tip = if !m.controls.live() {
+        let tip = if m.controls.fast_active {
+            "The fast model does not take a reasoning effort."
+        } else if !m.controls.live() {
             if m.controls.provider_ready {
                 "Stub and scripted providers do not take a reasoning effort."
             } else {
@@ -1035,14 +1043,6 @@ fn model_menu(
                 .show(ui, |ui| {
                     ui.set_min_width(MENU_W - 16.0);
                     ui.set_max_width(MENU_W - 16.0);
-                    let fast = m.controls.fast_model.trim();
-                    if !fast.is_empty() {
-                        ui.label(
-                            egui::RichText::new(format!("Fast: {fast}"))
-                                .size(11.0)
-                                .color(t.muted),
-                        );
-                    }
                     if !m.controls.turn_model.is_empty() {
                         ui.label(
                             egui::RichText::new(format!("Next turn: {}", m.controls.turn_model))
@@ -1075,18 +1075,6 @@ fn model_menu(
                             }
                         }
                     });
-                    if ui
-                        .selectable_label(state.this_turn_only, "This turn only")
-                        .clicked()
-                    {
-                        state.this_turn_only = !state.this_turn_only;
-                    }
-                    if ui
-                        .selectable_label(m.controls.pinned, "Pin for New chat")
-                        .clicked()
-                    {
-                        out.pin = Some(!m.controls.pinned);
-                    }
                 });
         });
     out
@@ -1310,7 +1298,6 @@ mod tests {
                 context_used: 20_000,
                 context_window: 256_000,
                 context_pack_chars: 4_000,
-                pinned: false,
                 turn_model: String::new(),
                 fast_active: false,
             },
@@ -1630,6 +1617,19 @@ mod tests {
         assert_eq!(effort_label("", "openai"), "Off");
         assert_eq!(effort_label("high", "xai"), "High");
         assert_eq!(effort_label("extra-high", "xai"), "Extra High");
+        let mut fast = ComposerControls {
+            provider: "xai".into(),
+            provider_ready: true,
+            reasoning_effort: "high".into(),
+            fast_model: "grok-4-ultra-fast".into(),
+            fast_active: true,
+            ..ComposerControls::default()
+        };
+        assert_eq!(fast.effort_pill_label(), "Off");
+        assert!(!fast.effort_interactive());
+        fast.fast_active = false;
+        assert_eq!(fast.effort_pill_label(), "High");
+        assert!(fast.effort_interactive());
         assert_eq!(model_presets("stub"), &[] as &[&str]);
         assert!(model_presets("xai").contains(&"grok-4.7"));
     }

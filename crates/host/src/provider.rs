@@ -722,9 +722,9 @@ impl ModelConfig {
     }
 
     /// xAI reasoning effort for the model this config will call. Omitted for other
-    /// providers and for the non-reasoning fast model.
+    /// providers, for a non-reasoning model, and whenever this call uses the fast model.
     pub fn reasoning_effort_for_request(&self) -> Option<&str> {
-        if self.label != "xai" || self.model.contains("non-reasoning") {
+        if self.label != "xai" || self.omits_reasoning_effort() {
             return None;
         }
         if self.reasoning_effort.is_empty() {
@@ -732,6 +732,16 @@ impl ModelConfig {
         } else {
             Some(self.reasoning_effort.as_str())
         }
+    }
+
+    /// Fast and non-reasoning models reject `reasoning_effort` (xAI 400 invalid-argument).
+    fn omits_reasoning_effort(&self) -> bool {
+        let model = self.model.trim();
+        if model.contains("non-reasoning") {
+            return true;
+        }
+        let fast = self.fast_model.trim();
+        !fast.is_empty() && model == fast
     }
 }
 
@@ -2055,6 +2065,21 @@ mod tests {
         );
         assert_eq!(fast.model, "grok-4-fast-non-reasoning");
         assert!(fast_body.get("reasoning_effort").is_none(), "{fast_body}");
+
+        let mut ultra = cfg.clone();
+        ultra.fast_model = "grok-4-ultra-fast".into();
+        ultra.reasoning_effort = "extra-high".into();
+        let ultra_on = ultra.with_mechanical_model();
+        assert_eq!(ultra_on.model, "grok-4-ultra-fast");
+        assert!(ultra_on.reasoning_effort_for_request().is_none());
+        let ultra_body = super::completion_request_body(
+            &ultra_on.model,
+            &msgs,
+            &[],
+            ultra_on.reasoning_effort_for_request(),
+        );
+        assert!(ultra_body.get("reasoning_effort").is_none(), "{ultra_body}");
+        assert_eq!(ultra.reasoning_effort_for_request(), Some("extra-high"));
 
         let mut cfg = cfg;
         cfg.apply_public(&json!({"reasoning_effort": "low"}))
