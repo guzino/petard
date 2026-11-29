@@ -272,6 +272,7 @@ pub fn draw_agents_page(
                         None => {}
                     }
                 } else {
+                    view.stream.turn_continuing = busy;
                     stream::show(
                         ui,
                         t,
@@ -769,6 +770,97 @@ mod tests {
                 .join("\n");
         }
         painted
+    }
+
+    /// Text on the page, and whether the busy-turn stop square is painted.
+    fn page_paint(chat: &ChatState) -> (String, bool) {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let slot = Arc::new(Mutex::new(chat.clone()));
+        let mut view = ChatViewState::default();
+        let mut draft = String::new();
+        let mut painted = String::new();
+        let mut stop = false;
+        let stop_fill = egui::Color32::from_rgb(0x1D, 0x13, 0x18);
+        for _ in 0..2 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(1152.0, 760.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let page = ChatPage {
+                            chat,
+                            run: None,
+                            mode_enabled: true,
+                            mode_tooltip: String::new(),
+                            stop_enabled: true,
+                            model_label: "grok-4".into(),
+                            model_tooltip: String::new(),
+                            target_label: None,
+                            surface_label: "127.0.0.1:7410".into(),
+                            mentions: Vec::new(),
+                        };
+                        draw_agents_page(ui, &t, &page, &mut view, &mut draft, &slot, false);
+                    });
+                },
+            );
+            painted = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            stop = out.shapes.iter().any(|c| match &c.shape {
+                egui::Shape::Rect(r) => {
+                    r.fill == stop_fill
+                        && (r.rect.width() - 28.0).abs() < 1.0
+                        && (r.rect.height() - 28.0).abs() < 1.0
+                }
+                _ => false,
+            });
+        }
+        (painted, stop)
+    }
+
+    #[test]
+    fn continuing_turn_keeps_the_promise_in_progress_and_the_stop_control() {
+        let mut chat = ready_chat(true);
+        chat.messages[1].text = "I'll investigate the crash.".into();
+        chat.messages[1].status = Some("final".into());
+        let (painted, stop) = page_paint(&chat);
+        assert!(painted.contains("Working..."), "{painted}");
+        assert!(
+            !painted.contains("investigate"),
+            "the closer is not the end of the turn: {painted}"
+        );
+        assert!(stop, "stop stays while the turn continues");
+
+        let mut done = ready_chat(false);
+        done.messages[1].text = "I'll investigate the crash.".into();
+        done.messages[1].status = Some("final".into());
+        let (painted, stop) = page_paint(&done);
+        assert!(painted.contains("I'll investigate the crash."), "{painted}");
+        assert!(painted.contains("Copy"), "{painted}");
+        assert!(!stop, "an idle turn has no stop control");
+
+        let mut answer = ready_chat(true);
+        answer.messages[1].text = "Fixed the clamp in decode.".into();
+        answer.messages[1].status = Some("final".into());
+        let (painted, stop) = page_paint(&answer);
+        assert!(painted.contains("Fixed the clamp in decode."), "{painted}");
+        assert!(painted.contains("Copy"), "{painted}");
+        assert!(
+            stop,
+            "a finished answer while the host is busy still has stop"
+        );
     }
 
     #[test]

@@ -204,9 +204,10 @@ impl ChatMessage {
     }
 
     /// True for the in-flight assistant line a turn rewrites when it finishes.
+    /// `continuing` is that same line while the host keeps the turn open.
     pub fn is_placeholder(&self) -> bool {
         match self.status.as_deref() {
-            Some("running" | "placeholder") => self.role == "assistant",
+            Some("running" | "placeholder" | "continuing") => self.role == "assistant",
             Some(_) => false,
             None => {
                 self.role == "assistant"
