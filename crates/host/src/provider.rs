@@ -70,7 +70,7 @@ pub const TOOL_RESULT_MAX_CHARS_WORKSPACE_READ: usize = 32_000;
 pub fn tool_result_max_chars(tool_name: &str, mechanical: bool) -> usize {
     if matches!(
         tool_name,
-        "workspace_read" | "facts_read" | "web_fetch" | "github_read"
+        "workspace_read" | "facts_read" | "web_fetch" | "github_read" | "terminal"
     ) {
         TOOL_RESULT_MAX_CHARS_WORKSPACE_READ
     } else if mechanical {
@@ -1155,7 +1155,9 @@ async fn post_chat_completion(
                 let text = resp.text().await.context("read completions body")?;
                 if !status.is_success() {
                     let snippet: String = text.chars().take(400).collect();
-                    return Err(anyhow!("chat completions HTTP {status} for {url}: {snippet}"));
+                    return Err(anyhow!(
+                        "chat completions HTTP {status} for {url}: {snippet}"
+                    ));
                 }
                 let parsed: Value =
                     serde_json::from_str(&text).context("parse completions JSON")?;
@@ -1266,7 +1268,13 @@ pub fn is_host_local_tool(name: &str) -> bool {
     is_workspace_tool(name)
         || matches!(
             name,
-            "exec_build" | "exec_test" | "run_binary" | "facts_read" | "web_fetch" | "github_read"
+            "exec_build"
+                | "exec_test"
+                | "run_binary"
+                | "facts_read"
+                | "web_fetch"
+                | "github_read"
+                | "terminal"
         )
 }
 
@@ -1357,6 +1365,7 @@ pub fn host_local_tool_schemas() -> Vec<Value> {
             }
         }),
         facts_read_tool_schema(),
+        crate::terminal::tool_schema(),
     ]);
     if crate::web_fetch::is_enabled() {
         tools.push(crate::web_fetch::tool_schema());
@@ -1393,6 +1402,7 @@ pub fn system_prompt(
          - Workspace: workspace_list/read/write (paths relative to project root)\n\
          - Web: web_fetch (read public HTTP/HTTPS URLs)\n\
          - GitHub: github_read (read public or private GitHub issues, PRs, comments, and repo metadata)\n\
+         - Terminal: terminal (run a shell command in the sandbox and read stdout/stderr)\n\
          - Evidence: snapshot_ir / project\n\
          \n\
          Required loop (do not skip steps):\n\

@@ -151,6 +151,7 @@ pub fn classify(tool: &str) -> ToolClass {
         }
         "apply_constraint" | "snapshot_sandbox" | "restore_snapshot" => ("knowledge", true, false),
         "web_fetch" | "github_read" => ("network", false, false),
+        "terminal" => ("terminal", false, false),
         "project" => ("propose", true, false),
         _ => ("unknown", true, true),
     };
@@ -924,6 +925,7 @@ mod tests {
         "exec_build",
         "exec_test",
         "run_binary",
+        "terminal",
     ];
 
     fn req(action: &str, turn: Option<&str>, pause: Option<u64>) -> Request {
