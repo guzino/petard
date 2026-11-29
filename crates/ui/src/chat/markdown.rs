@@ -5,8 +5,8 @@
 //!
 //! Supports headings, paragraphs, blockquotes, horizontal rules, pipe tables, bullet/numbered
 //! lists, fenced code blocks with zero-dependency syntax tinting (Rust, C/C++, Python, ASM/x86,
-//! Shell, JSON, Diff), 28-line collapse/expand bars, one-click copy, inline code, bold/italic,
-//! `[label](url)` links, and clickable Petard deep links (`0x...`, `op-NNNN`, `Rev #N`).
+//! Shell, JSON, Diff), 28-line collapse/expand bars, one-click copy, inline code, file-path
+//! tags, bold/italic, `[label](url)` links, and clickable Petard deep links (`0x...`, `op-NNNN`, `Rev #N`).
 
 use crate::icons;
 use crate::theme::Tokens;
@@ -63,7 +63,12 @@ pub enum Inline {
     Bold(String),
     Italic(String),
     Code(String),
-    Link { label: String, url: String },
+    /// Backtick span that is a file path, painted as a `file` tag.
+    Path(String),
+    Link {
+        label: String,
+        url: String,
+    },
     DeepLink(DeepLinkToken),
 }
 
@@ -980,6 +985,8 @@ pub fn parse_inlines(text: &str) -> Vec<Inline> {
                     flush_buf(&mut buf, &mut out);
                     if let Some(dl) = exact_deep_link(code) {
                         out.push(Inline::DeepLink(dl));
+                    } else if is_inline_file_path(code) {
+                        out.push(Inline::Path(code.trim().to_string()));
                     } else {
                         out.push(Inline::Code(code.to_string()));
                     }
@@ -1050,6 +1057,75 @@ fn parse_link(s: &str) -> Option<(&str, &str, usize)> {
     }
     let consumed = 1 + close_bracket + 2 + close_paren + 1;
     Some((label, url, consumed))
+}
+
+/// True when a backtick span is a file path, such as `docs/info.md`.
+/// Ordinary code (`uint32_t`, `main.rs`, `foo()`) stays inline code.
+fn is_inline_file_path(raw: &str) -> bool {
+    let s = raw.trim();
+    if !(3..=300).contains(&s.len()) || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if s.contains("://") || s.starts_with("//") {
+        return false;
+    }
+    let body = if let Some(rest) = windows_drive_rest(s) {
+        rest
+    } else if s.contains(':') {
+        return false;
+    } else {
+        s
+    };
+    if !body.contains('/') && !body.contains('\\') {
+        return false;
+    }
+    if !s.chars().any(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let mut names = Vec::new();
+    for (idx, seg) in body.split(['/', '\\']).enumerate() {
+        if seg.is_empty() {
+            if idx == 0 {
+                continue;
+            }
+            return false;
+        }
+        names.push(seg);
+    }
+    if names.len() < 2 {
+        return false;
+    }
+    let last = names.len() - 1;
+    names
+        .iter()
+        .enumerate()
+        .all(|(i, seg)| path_segment_ok(seg, i == last))
+}
+
+fn windows_drive_rest(s: &str) -> Option<&str> {
+    let mut chars = s.chars();
+    let drive = chars.next()?;
+    if !drive.is_ascii_alphabetic() || chars.next()? != ':' {
+        return None;
+    }
+    let rest = &s[drive.len_utf8() + 1..];
+    if rest.starts_with(['/', '\\']) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn path_segment_ok(seg: &str, last: bool) -> bool {
+    if matches!(seg, "." | ".." | "~") {
+        return !last;
+    }
+    if seg.starts_with('~') || seg.ends_with('.') || seg.is_empty() {
+        return false;
+    }
+    seg.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        && seg.chars().any(|c| c.is_ascii_alphanumeric())
 }
 
 /// Checks whether a standalone token (such as an inline-code span) is a Petard deep link.
@@ -1388,6 +1464,40 @@ fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput)
                                     egui::TextWrapMode::Wrap
                                 }),
                             );
+                        });
+                }
+                Inline::Path(path) => {
+                    let accent = t.cyan;
+                    let label_w =
+                        chip_label_w(ui, "file", 9.5) + 4.0 + chip_label_w(ui, &path, 12.0);
+                    let fits = make_room_for_chip(ui, label_w);
+                    Frame::NONE
+                        .fill(accent.gamma_multiply(0.14))
+                        .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.40)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    RichText::new("file")
+                                        .font(FontId::monospace(9.5))
+                                        .color(accent.gamma_multiply(0.85)),
+                                );
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&path)
+                                            .font(FontId::monospace(12.0))
+                                            .color(t.ink),
+                                    )
+                                    .wrap_mode(if fits {
+                                        egui::TextWrapMode::Extend
+                                    } else {
+                                        egui::TextWrapMode::Wrap
+                                    }),
+                                )
+                                .on_hover_text(format!("file: {path}"));
+                            });
                         });
                 }
                 Inline::Link { label, url } => {
@@ -1737,6 +1847,80 @@ Go to Developer settings.
         assert!(inlines.iter().any(
             |t| matches!(t, Inline::Link { label, url } if label == "docs" && url == "https://example.com")
         ));
+    }
+
+    #[test]
+    fn backtick_paths_become_file_tags_and_other_code_stays_code() {
+        let inlines = parse_inlines(
+            "Read `docs/info.md`, `crates/ui/src/main.rs`, `./README.md`, `../docs/info.md`, \
+             and `C:\\repos\\petard\\README.md`. Keep `main.rs`, `uint32_t`, `std::vector`, \
+             `foo()`, and `https://example.com/docs/info.md` as code. `op-0012` stays a link.",
+        );
+        let paths: Vec<&str> = inlines
+            .iter()
+            .filter_map(|t| match t {
+                Inline::Path(p) => Some(p.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "docs/info.md",
+                "crates/ui/src/main.rs",
+                "./README.md",
+                "../docs/info.md",
+                "C:\\repos\\petard\\README.md",
+            ]
+        );
+        let code: Vec<&str> = inlines
+            .iter()
+            .filter_map(|t| match t {
+                Inline::Code(c) => Some(c.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            code,
+            [
+                "main.rs",
+                "uint32_t",
+                "std::vector",
+                "foo()",
+                "https://example.com/docs/info.md",
+            ]
+        );
+        assert!(inlines
+            .iter()
+            .any(|t| matches!(t, Inline::DeepLink(DeepLinkToken::OpId(id)) if id == "op-0012")));
+    }
+
+    #[test]
+    fn file_path_tag_paints_a_file_label_and_leaves_plain_code() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut expanded = HashSet::new();
+        let md = "See `docs/info.md` and `uint32_t`.";
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render(ui, &t, "m", md, None, &mut expanded);
+            });
+        });
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|s| s.trim() == "file"), "{texts:?}");
+        assert!(
+            texts.iter().any(|s| s.contains("docs/info.md")),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|s| s.contains("uint32_t")), "{texts:?}");
+        assert_eq!(texts.iter().filter(|s| s.trim() == "file").count(), 1);
     }
 
     #[test]
