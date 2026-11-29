@@ -92,8 +92,8 @@ pub struct ComposerControls {
     pub pinned: bool,
     /// One-shot model waiting for the next turn. Empty when there is none.
     pub turn_model: String,
-    /// Session model New chat restores when the override is not pinned.
-    pub baseline_model: String,
+    /// Session is using `fast_model` until the toggle is turned off.
+    pub fast_active: bool,
 }
 
 impl Default for ComposerControls {
@@ -108,7 +108,7 @@ impl Default for ComposerControls {
             context_pack_chars: 0,
             pinned: false,
             turn_model: String::new(),
-            baseline_model: String::new(),
+            fast_active: false,
         }
     }
 }
@@ -160,6 +160,7 @@ pub fn effort_label(effort: &str, provider: &str) -> &'static str {
         "low" => "Low",
         "medium" => "Med",
         "high" => "High",
+        "extra-high" => "Extra High",
         _ => "Off",
     }
 }
@@ -185,8 +186,6 @@ pub struct ComposerModel<'a> {
     pub model_label: String,
     pub model_tooltip: String,
     pub controls: ComposerControls,
-    /// `(used, budget)` model rounds for the ring; hidden when budget is 0.
-    pub rounds: Option<(u32, u32)>,
     pub stop_enabled: bool,
     pub tier: Tier,
     /// `@` candidates from the live UI snapshots.
@@ -204,14 +203,12 @@ pub struct ComposerOutput {
     pub open_run_settings: bool,
     /// Primary model id chosen from the menu.
     pub set_model: Option<ScopedValue>,
-    /// Restore the session model to the baseline.
-    pub reset_model: bool,
-    /// Drop a one-shot model and effort without touching the session model.
-    pub reset_turn: bool,
-    /// `low`, `medium`, or `high`.
+    /// `low`, `medium`, `high`, or `extra-high`.
     pub set_effort: Option<ScopedValue>,
     /// Pin the session override across New chat.
     pub set_pin: Option<bool>,
+    /// Use the configured fast model for the session, or return to the session model.
+    pub set_fast: Option<bool>,
     /// Context meter click at 90% or more. Summarize itself is not implemented.
     pub summarize: bool,
     /// Toolbar control rects in paint order: left cluster then right cluster.
@@ -328,16 +325,6 @@ fn mode_color(t: &Tokens, mode: StepMode) -> Color32 {
         StepMode::SemanticStep => t.purple,
         StepMode::ToolStep => t.cyan,
         StepMode::MutationGate => t.amber,
-    }
-}
-
-fn round_color(t: &Tokens, ratio: f32) -> Color32 {
-    if ratio >= 1.0 {
-        t.danger
-    } else if ratio >= 0.75 {
-        t.amber
-    } else {
-        t.purple
     }
 }
 
@@ -601,17 +588,6 @@ fn toolbar_ui(
     } else {
         Some(format!("{context_pct}%"))
     };
-    let ring_label = m
-        .rounds
-        .filter(|(_, b)| *b > 0)
-        .map(|(u, b)| format!("{u}/{b}"));
-    let ring_w = ring_label.as_ref().map(|l| {
-        20.0 + if compact {
-            0.0
-        } else {
-            4.0 + text_w(ui, l, 11.0)
-        }
-    });
     let show_stop = m.busy;
     let show_queue = m.busy && has_text;
     let show_send = !m.busy;
@@ -622,9 +598,6 @@ fn toolbar_ui(
             .map(|l| 4.0 + text_w(ui, l, 11.0))
             .unwrap_or(0.0);
         widths.push(20.0 + label_w);
-    }
-    if let Some(w) = ring_w {
-        widths.push(w);
     }
     for show in [show_stop, show_queue, show_send] {
         if show {
@@ -691,11 +664,17 @@ fn toolbar_ui(
     let model_enabled = m.controls.live();
     let effort_text = effort_label(&m.controls.reasoning_effort, &m.controls.provider);
     let effort_w = text_w(ui, effort_text, 11.5) + 22.0;
+    let show_fast = !m.controls.fast_model.trim().is_empty();
+    let fast_w = if show_fast {
+        text_w(ui, "Fast", 11.5) + 22.0
+    } else {
+        0.0
+    };
     if !m.model_label.is_empty() {
-        let reserved = effort_w + GAP;
-        let room = (left_clip.right() - x - reserved).max(28.0);
-        let max_label = room.min(if compact { 72.0 } else { 120.0 }).max(24.0);
-        let label = truncate_to_width(ui, &m.model_label, 11.5, (max_label - 22.0).max(12.0));
+        let reserved = effort_w + GAP + fast_w + if show_fast { GAP } else { 0.0 };
+        let room = (left_clip.right() - x - reserved).max(0.0);
+        let max_label = room.min(if compact { 72.0 } else { 120.0 });
+        let label = truncate_to_width(ui, &m.model_label, 11.5, (max_label - 22.0).max(0.0));
         let w = (text_w(ui, &label, 11.5) + 22.0).min(room);
         let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(w, PILL_H));
         let resp = pill_button(
@@ -736,34 +715,52 @@ fn toolbar_ui(
             if let Some(pin) = menu.pin {
                 out.set_pin = Some(pin);
             }
-            match menu.pick {
-                Some(ModelPick::Use(id)) => {
-                    out.set_model = Some(ScopedValue {
-                        value: id,
-                        this_turn: state.this_turn_only,
-                    });
-                    state.model_menu_open = false;
-                }
-                Some(ModelPick::Reset) => {
-                    if state.this_turn_only {
-                        out.reset_turn = true;
-                    } else {
-                        out.reset_model = true;
-                    }
-                    state.model_menu_open = false;
-                }
-                Some(ModelPick::Settings) => {
-                    out.open_run_settings = true;
-                    state.model_menu_open = false;
-                }
-                None if ui.input(|i| i.pointer.any_click())
-                    && !resp.clicked()
-                    && !menu_hovered(ui, model_menu_id()) =>
-                {
-                    state.model_menu_open = false;
-                }
-                None => {}
+            if let Some(id) = menu.pick {
+                out.set_model = Some(ScopedValue {
+                    value: id,
+                    this_turn: state.this_turn_only,
+                });
+                state.model_menu_open = false;
+            } else if ui.input(|i| i.pointer.any_click())
+                && !resp.clicked()
+                && !menu_hovered(ui, model_menu_id())
+            {
+                state.model_menu_open = false;
             }
+        }
+        out.left_rects.push(r);
+        x = r.right() + GAP;
+    }
+    if show_fast {
+        let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(fast_w, PILL_H));
+        let fast_id = m.controls.fast_model.trim();
+        let tip = if m.controls.fast_active {
+            format!("Using the fast model ({fast_id}). Click to use the session model.")
+        } else {
+            format!("Use the fast model ({fast_id}).")
+        };
+        let resp =
+            pill_button(ui, r.intersect(left_clip), "agents_fast_toggle", true).on_hover_text(tip);
+        let p = ui.painter().with_clip_rect(left_clip);
+        if resp.hovered() || m.controls.fast_active {
+            p.rect_filled(r, CornerRadius::same(6), t.bg_elevated);
+        }
+        p.text(
+            Pos2::new(r.left() + 8.0, cy),
+            Align2::LEFT_CENTER,
+            "Fast",
+            FontId::proportional(11.5),
+            if m.controls.fast_active {
+                t.cyan
+            } else {
+                t.ink
+            },
+        );
+        if resp.clicked() {
+            out.set_fast = Some(!m.controls.fast_active);
+            state.model_menu_open = false;
+            state.mode_menu_open = false;
+            state.effort_menu_open = false;
         }
         out.left_rects.push(r);
         x = r.right() + GAP;
@@ -827,7 +824,7 @@ fn toolbar_ui(
         let w = 20.0 + label_w;
         let r = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(w, 20.0));
         let tip = format!(
-            "Context about {} of {} tokens ({}%). Pack about {} tokens. Rounds stay on the other ring.",
+            "Context about {} of {} tokens ({}%). Pack about {} tokens.",
             m.controls.context_used,
             m.controls.context_window,
             context_pct,
@@ -855,32 +852,6 @@ fn toolbar_ui(
         }
         if resp.clicked() && context_ratio >= 0.90 {
             out.summarize = true;
-        }
-        out.right_rects.push(r);
-        x = r.right() + GAP;
-    }
-    if let (Some(w), Some(label)) = (ring_w, ring_label.as_ref()) {
-        let (used, budget) = m.rounds.unwrap_or_default();
-        let ratio = used as f32 / budget.max(1) as f32;
-        let r = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(w, 20.0));
-        ui.interact(r, ui.id().with("agents_round_ring"), Sense::hover())
-            .on_hover_text(format!("Model rounds this turn: {used} of {budget}"));
-        let p = ui.painter();
-        icons::paint_context_ring(
-            p,
-            Pos2::new(r.left() + 10.0, cy),
-            ratio,
-            Color32::from_rgb(0x22, 0x27, 0x36),
-            round_color(t, ratio),
-        );
-        if !compact {
-            p.text(
-                Pos2::new(r.left() + 24.0, cy),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::proportional(11.0),
-                t.muted,
-            );
         }
         out.right_rects.push(r);
         x = r.right() + GAP;
@@ -1021,14 +992,8 @@ fn context_color(t: &Tokens, ratio: f32) -> Color32 {
     }
 }
 
-enum ModelPick {
-    Use(String),
-    Reset,
-    Settings,
-}
-
 struct ModelMenuOut {
-    pick: Option<ModelPick>,
+    pick: Option<String>,
     pin: Option<bool>,
 }
 
@@ -1090,7 +1055,7 @@ fn model_menu(
                             .selectable_label(id == &m.model_label, id.as_str())
                             .clicked()
                         {
-                            out.pick = Some(ModelPick::Use(id.clone()));
+                            out.pick = Some(id.clone());
                         }
                     }
                     ui.horizontal(|ui| {
@@ -1105,7 +1070,7 @@ fn model_menu(
                             .clicked()
                         {
                             if let Some(id) = ready {
-                                out.pick = Some(ModelPick::Use(id));
+                                out.pick = Some(id);
                                 state.custom_model.clear();
                             }
                         }
@@ -1122,24 +1087,13 @@ fn model_menu(
                     {
                         out.pin = Some(!m.controls.pinned);
                     }
-                    let reset = if m.controls.baseline_model.is_empty() {
-                        "Reset to default".to_string()
-                    } else {
-                        format!("Reset to {}", m.controls.baseline_model)
-                    };
-                    if ui.button(reset).clicked() {
-                        out.pick = Some(ModelPick::Reset);
-                    }
-                    if ui.button("Settings").clicked() {
-                        out.pick = Some(ModelPick::Settings);
-                    }
                 });
         });
     out
 }
 
 fn effort_menu(ui: &Ui, t: &Tokens, current: &str, anchor: Rect) -> Option<String> {
-    let choices = ["low", "medium", "high"];
+    let choices = ["low", "medium", "high", "extra-high"];
     let mut picked = None;
     egui::Area::new(effort_menu_id())
         .order(egui::Order::Foreground)
@@ -1148,7 +1102,7 @@ fn effort_menu(ui: &Ui, t: &Tokens, current: &str, anchor: Rect) -> Option<Strin
         .constrain(true)
         .show(ui.ctx(), |ui| {
             let row_h = 28.0_f32;
-            let size = Vec2::new(160.0, row_h * choices.len() as f32 + 8.0);
+            let size = Vec2::new(176.0, row_h * choices.len() as f32 + 8.0);
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             ui.painter().rect(
                 rect,
@@ -1160,7 +1114,7 @@ fn effort_menu(ui: &Ui, t: &Tokens, current: &str, anchor: Rect) -> Option<Strin
             for (i, id) in choices.iter().enumerate() {
                 let r = Rect::from_min_size(
                     rect.min + Vec2::new(4.0, 4.0 + row_h * i as f32),
-                    Vec2::new(152.0, row_h),
+                    Vec2::new(168.0, row_h),
                 );
                 let resp = ui
                     .interact(r, ui.id().with(("effort_row", i)), Sense::click())
@@ -1358,9 +1312,8 @@ mod tests {
                 context_pack_chars: 4_000,
                 pinned: false,
                 turn_model: String::new(),
-                baseline_model: "grok-4.7".into(),
+                fast_active: false,
             },
-            rounds: Some((3, 8)),
             stop_enabled: true,
             tier,
             mentions: &[],
@@ -1561,11 +1514,11 @@ mod tests {
                 for r in out.right_rects.iter() {
                     assert!(r.right() <= width, "{r:?} inside {width}");
                 }
-                let expected_right = if busy { 4 } else { 3 };
+                let expected_right = if busy { 3 } else { 2 };
                 assert_eq!(
                     out.right_rects.len(),
                     expected_right,
-                    "context + round ring + buttons"
+                    "context ring + buttons"
                 );
                 for left in &out.left_rects {
                     for right in &out.right_rects {
@@ -1676,6 +1629,7 @@ mod tests {
         assert_eq!(context_ratio(10, 0), 0.0);
         assert_eq!(effort_label("", "openai"), "Off");
         assert_eq!(effort_label("high", "xai"), "High");
+        assert_eq!(effort_label("extra-high", "xai"), "Extra High");
         assert_eq!(model_presets("stub"), &[] as &[&str]);
         assert!(model_presets("xai").contains(&"grok-4.7"));
     }

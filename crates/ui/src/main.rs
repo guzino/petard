@@ -117,9 +117,9 @@ pub(crate) struct HostStatus {
     #[serde(default)]
     pub(crate) last_context_pack_chars: u32,
     #[serde(default)]
-    pub(crate) model_baseline: String,
-    #[serde(default)]
     pub(crate) model_pinned: bool,
+    #[serde(default)]
+    pub(crate) fast_active: bool,
     #[serde(default)]
     pub(crate) turn_model: Option<String>,
     #[serde(default)]
@@ -2203,22 +2203,6 @@ impl PetardApp {
                         serde_json::json!({ "scope": scope, "model": choice.value }),
                     );
                 }
-                chat::ChatAction::ResetModel => {
-                    dispatch_model_patch(
-                        ctx.clone(),
-                        serde_json::json!({ "scope": "session", "model": serde_json::Value::Null }),
-                    );
-                }
-                chat::ChatAction::ResetTurn => {
-                    dispatch_model_patch(
-                        ctx.clone(),
-                        serde_json::json!({
-                            "scope": "turn",
-                            "model": serde_json::Value::Null,
-                            "reasoning_effort": serde_json::Value::Null
-                        }),
-                    );
-                }
                 chat::ChatAction::SetEffort(choice) => {
                     let scope = if choice.this_turn { "turn" } else { "session" };
                     dispatch_model_patch(
@@ -2228,6 +2212,9 @@ impl PetardApp {
                 }
                 chat::ChatAction::SetPin(on) => {
                     dispatch_model_patch(ctx.clone(), serde_json::json!({ "pin": on }));
+                }
+                chat::ChatAction::SetFast(on) => {
+                    dispatch_model_patch(ctx.clone(), serde_json::json!({ "fast": on }));
                 }
                 chat::ChatAction::SummarizeContext => {
                     self.toast = Some(("Summarize is not available yet.".into(), Instant::now()));
@@ -3221,7 +3208,7 @@ fn composer_controls(host: Option<&HostStatus>) -> chat::composer::ComposerContr
         context_pack_chars: host.last_context_pack_chars,
         pinned: host.model_pinned,
         turn_model: host.turn_model.clone().unwrap_or_default(),
-        baseline_model: host.model_baseline.clone(),
+        fast_active: host.fast_active,
     }
 }
 
@@ -3245,6 +3232,13 @@ fn chat_model_label(host: Option<&HostStatus>, chat: &ChatState) -> String {
         .filter(|id| !id.is_empty())
     {
         return turn.to_string();
+    }
+    if let Some(fast) = host
+        .filter(|h| h.fast_active)
+        .map(|h| h.fast_model.trim())
+        .filter(|id| !id.is_empty())
+    {
+        return fast.to_string();
     }
     let model = host.map(|h| h.model.trim()).unwrap_or("");
     if !model.is_empty() {
@@ -3272,7 +3266,7 @@ fn chat_model_tooltip(host: Option<&HostStatus>, chat: &ChatState) -> String {
         .filter(|effort| !effort.is_empty())
         .map(|effort| format!(", reasoning {effort}"))
         .unwrap_or_default();
-    let base = format!("Provider {provider} ({key}{reasoning}). Choose a model here, or open Settings from the menu.");
+    let base = format!("Provider {provider} ({key}{reasoning}). Choose a model here.");
     let Some(host) = host else {
         return base;
     };

@@ -46,12 +46,11 @@ pub enum ChatAction {
     SetMode(StepMode),
     OpenRunSettings,
     SetModel(composer::ScopedValue),
-    ResetModel,
-    /// Clear a one-shot model without changing the session model.
-    ResetTurn,
     SetEffort(composer::ScopedValue),
     /// Keep or drop the session override on New chat.
     SetPin(bool),
+    /// Use the fast model for the session, or return to the session model.
+    SetFast(bool),
     SummarizeContext,
     OpenConnectionSettings,
     OpenMemory,
@@ -362,7 +361,6 @@ pub fn draw_agents_page(
             model_label: page.model_label.clone(),
             model_tooltip: page.model_tooltip.clone(),
             controls: page.controls.clone(),
-            rounds: page.run.map(|r| (r.rounds.used, r.rounds.budget)),
             stop_enabled: page.stop_enabled,
             tier,
             mentions: &page.mentions,
@@ -393,17 +391,14 @@ pub fn draw_agents_page(
         if let Some(model) = out.set_model.clone() {
             actions.push(ChatAction::SetModel(model));
         }
-        if out.reset_model {
-            actions.push(ChatAction::ResetModel);
-        }
-        if out.reset_turn {
-            actions.push(ChatAction::ResetTurn);
-        }
         if let Some(effort) = out.set_effort.clone() {
             actions.push(ChatAction::SetEffort(effort));
         }
         if let Some(pin) = out.set_pin {
             actions.push(ChatAction::SetPin(pin));
+        }
+        if let Some(fast) = out.set_fast {
+            actions.push(ChatAction::SetFast(fast));
         }
         if out.summarize {
             actions.push(ChatAction::SummarizeContext);
