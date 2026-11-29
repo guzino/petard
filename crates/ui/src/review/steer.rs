@@ -336,6 +336,40 @@ pub fn draw_steer_action_row(
             state.open_reject_form();
         }
 
+        let can_reset = reset_changes_button_enabled(
+            view.status,
+            view.working_tree_dirty,
+            !view.files.is_empty(),
+            busy,
+        );
+        let reset_btn = egui::Button::new(
+            RichText::new("Reset changes")
+                .size(12.0)
+                .color(if can_reset { t.ink } else { t.muted }),
+        )
+        .fill(t.bg_elevated)
+        .stroke(Stroke::new(
+            1.0_f32,
+            if can_reset {
+                t.border
+            } else {
+                t.border.gamma_multiply(0.5)
+            },
+        ))
+        .corner_radius(CornerRadius::same(5))
+        .min_size(Vec2::new(108.0, 30.0));
+        let reset_resp = ui.add_enabled(can_reset, reset_btn);
+        if reset_resp.clicked() {
+            actions.push(ReviewAction::ResetChanges);
+        }
+        if !can_reset {
+            reset_resp.on_disabled_hover_text(if busy {
+                "Action in flight"
+            } else {
+                "Working tree already matches the review baseline"
+            });
+        }
+
         let constraint_btn =
             egui::Button::new(RichText::new("+ Constraint").size(12.0).color(t.cyan))
                 .fill(t.bg_elevated)
@@ -385,6 +419,40 @@ pub fn draw_steer_action_row(
                     };
                     resp.on_disabled_hover_text(tip);
                 }
+
+                let can_force =
+                    force_approve_button_enabled(view, state.stale_approve_error.is_some(), busy);
+                let force_btn = egui::Button::new(
+                    RichText::new("Force approve")
+                        .size(12.0)
+                        .color(if can_force { t.ink } else { t.muted }),
+                )
+                .fill(t.bg_elevated)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if can_force {
+                        t.border
+                    } else {
+                        t.border.gamma_multiply(0.5)
+                    },
+                ))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(112.0, 30.0));
+                let force_resp = ui.add_enabled(can_force, force_btn);
+                if force_resp.clicked() {
+                    actions.push(ReviewAction::ForceApprove {
+                        revision: view.revision,
+                    });
+                }
+                if !can_force {
+                    force_resp.on_disabled_hover_text(if busy {
+                        "Action in flight"
+                    } else if view.revision == 0 {
+                        "Nothing changed since the review baseline"
+                    } else {
+                        "Force approve is for a stale or unproposed tree"
+                    });
+                }
             }
         });
     });
@@ -403,6 +471,59 @@ pub fn approve_button_enabled(
         && !working_tree_dirty
         && !has_stale_error
         && !action_in_flight
+}
+
+/// Secondary override next to Approve. Enabled only for the cases the normal
+/// gate still rejects: a dirty Proposed revision, or a live diff with no revision yet.
+pub fn force_approve_button_enabled(
+    view: &ProjectionViewDto,
+    has_stale_error: bool,
+    action_in_flight: bool,
+) -> bool {
+    if action_in_flight {
+        return false;
+    }
+    let latest = view
+        .history
+        .iter()
+        .map(|h| h.rev)
+        .max()
+        .unwrap_or(view.revision);
+    if view.revision != latest {
+        return false;
+    }
+    if let Some(decision) = view
+        .history
+        .iter()
+        .find(|h| h.rev == latest)
+        .map(|h| h.status)
+    {
+        if decision != ProjectionStatus::Proposed {
+            return false;
+        }
+        return view.working_tree_dirty
+            || has_stale_error
+            || view.status == ProjectionStatus::Evolving;
+    }
+    if view.revision > 0 {
+        if view.status != ProjectionStatus::Proposed && view.status != ProjectionStatus::Evolving {
+            return false;
+        }
+        return view.working_tree_dirty
+            || has_stale_error
+            || view.status == ProjectionStatus::Evolving;
+    }
+    view.status == ProjectionStatus::Evolving
+}
+
+/// Restore the workspace to the review baseline. Idle with no diff has nothing to discard.
+pub fn reset_changes_button_enabled(
+    status: ProjectionStatus,
+    working_tree_dirty: bool,
+    files_changed: bool,
+    action_in_flight: bool,
+) -> bool {
+    !action_in_flight && (status != ProjectionStatus::Idle || working_tree_dirty || files_changed)
 }
 
 fn draw_constraint_chip(
@@ -972,6 +1093,92 @@ mod tests {
             false,
             false,
             false
+        ));
+    }
+
+    fn brief(rev: u32, status: ProjectionStatus) -> crate::review::feed::RevisionBriefDto {
+        crate::review::feed::RevisionBriefDto {
+            rev,
+            status,
+            ..Default::default()
+        }
+    }
+
+    fn view_at(revision: u32, status: ProjectionStatus) -> ProjectionViewDto {
+        ProjectionViewDto {
+            revision,
+            status,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn force_approve_is_only_the_override_and_reset_discards_a_real_diff() {
+        let mut stale = view_at(1, ProjectionStatus::Evolving);
+        stale.working_tree_dirty = true;
+        stale.history = vec![brief(1, ProjectionStatus::Proposed)];
+        assert!(force_approve_button_enabled(&stale, false, false));
+        assert!(!approve_button_enabled(
+            1,
+            ProjectionStatus::Evolving,
+            true,
+            false,
+            false
+        ));
+
+        let mut clean = view_at(1, ProjectionStatus::Proposed);
+        clean.history = vec![brief(1, ProjectionStatus::Proposed)];
+        assert!(!force_approve_button_enabled(&clean, false, false));
+        assert!(approve_button_enabled(
+            1,
+            ProjectionStatus::Proposed,
+            false,
+            false,
+            false
+        ));
+
+        let mut unproposed = view_at(0, ProjectionStatus::Evolving);
+        assert!(force_approve_button_enabled(&unproposed, false, false));
+        unproposed.status = ProjectionStatus::Idle;
+        assert!(!force_approve_button_enabled(&unproposed, false, false));
+
+        let mut rejected = view_at(1, ProjectionStatus::Evolving);
+        rejected.working_tree_dirty = true;
+        rejected.history = vec![brief(1, ProjectionStatus::NeedsRevision)];
+        assert!(!force_approve_button_enabled(&rejected, false, false));
+
+        let mut older = view_at(1, ProjectionStatus::Proposed);
+        older.working_tree_dirty = true;
+        older.history = vec![
+            brief(1, ProjectionStatus::Proposed),
+            brief(2, ProjectionStatus::Proposed),
+        ];
+        assert!(!force_approve_button_enabled(&older, true, false));
+        assert!(!force_approve_button_enabled(&stale, false, true));
+
+        assert!(reset_changes_button_enabled(
+            ProjectionStatus::Evolving,
+            true,
+            true,
+            false
+        ));
+        assert!(reset_changes_button_enabled(
+            ProjectionStatus::Approved,
+            false,
+            true,
+            false
+        ));
+        assert!(!reset_changes_button_enabled(
+            ProjectionStatus::Idle,
+            false,
+            false,
+            false
+        ));
+        assert!(!reset_changes_button_enabled(
+            ProjectionStatus::Evolving,
+            true,
+            true,
+            true
         ));
     }
 }

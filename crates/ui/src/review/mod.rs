@@ -133,6 +133,12 @@ pub enum ReviewAction {
         revision: u32,
         note: Option<String>,
     },
+    /// Human override of a stale proposal or an unproposed live diff.
+    ForceApprove {
+        revision: u32,
+    },
+    /// Restore workspace files to the review baseline.
+    ResetChanges,
     Reject {
         revision: u32,
         reason: String,
@@ -508,6 +514,14 @@ impl ReviewViewState {
             ReviewAction::Approve { revision, note } => {
                 self.action_in_flight = true;
                 feed::post_approve_async(revision, tree_hash, note, Arc::clone(dirty), inbox);
+            }
+            ReviewAction::ForceApprove { revision } => {
+                self.action_in_flight = true;
+                feed::post_force_approve_async(revision, Arc::clone(dirty), inbox);
+            }
+            ReviewAction::ResetChanges => {
+                self.action_in_flight = true;
+                feed::post_reset_changes_async(Arc::clone(dirty), inbox);
             }
             ReviewAction::Reject {
                 revision,

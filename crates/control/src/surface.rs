@@ -650,6 +650,7 @@ async fn review_api(
         ("POST", "/api/review/touch") => post_touch(body, state).await,
         ("POST", "/api/review/approve") => post_approve(body, state).await,
         ("POST", "/api/review/force-approve") => post_force_approve(body, state).await,
+        ("POST", "/api/review/reset") => post_reset(state).await,
         ("POST", "/api/review/reject") => post_reject(body, state).await,
         ("POST", "/api/review/export") => post_export(body, state).await,
         ("GET", "/api/constraints") => {
@@ -872,6 +873,16 @@ async fn post_force_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed
         "feedback": feedback,
         "host_feedback": host_feedback,
     })))
+}
+
+async fn post_reset(state: &Arc<Mutex<AppState>>) -> Routed {
+    let out = with_app(state, |app| {
+        let out = app.review.reset_changes().map_err(Reply::error)?;
+        app.emit_projection();
+        Ok(out)
+    })
+    .await??;
+    Ok(Reply::ok(out))
 }
 
 async fn post_reject(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
@@ -2192,6 +2203,24 @@ mod tests {
 
         let (status, _) = call(&state, "POST", "/api/review/approve/now", Value::Null).await;
         assert_eq!(status, 404);
+
+        std::fs::write(root.join("src/a.c"), "int a = 9;\n").unwrap();
+        std::fs::write(root.join("src/extra.c"), "int extra;\n").unwrap();
+        let (status, body) = call(&state, "POST", "/api/review/reset", Value::Null).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["matches_baseline"], true);
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/a.c")).unwrap(),
+            "int a;\n"
+        );
+        assert!(!root.join("src/extra.c").exists());
+        assert!(base.join("review/projects/p1/baseline.json").is_file());
+        assert!(base
+            .join("review/projects/p1/revs/rev-1/rev.json")
+            .is_file());
+        let (status, snaps) = call(&state, "GET", "/api/snapshots", Value::Null).await;
+        assert_eq!(status, 200, "{snaps}");
+        assert_eq!(snaps["snapshots"][0]["id"], "before");
     }
 
     #[tokio::test]
