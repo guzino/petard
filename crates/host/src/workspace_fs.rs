@@ -49,25 +49,45 @@ fn resolve_under_project(project_root: &Path, rel: &str) -> Result<(PathBuf, Pat
     let root = project_root
         .canonicalize()
         .unwrap_or_else(|_| project_root.to_path_buf());
-    // If target does not exist yet (write), canonicalize parent.
-    let check = if full.exists() {
-        full.canonicalize().unwrap_or(full.clone())
-    } else if let Some(parent) = full.parent() {
-        let parent_c = if parent.exists() {
-            parent
-                .canonicalize()
-                .unwrap_or_else(|_| parent.to_path_buf())
-        } else {
-            parent.to_path_buf()
-        };
-        parent_c.join(full.file_name().unwrap_or_default())
-    } else {
-        full.clone()
-    };
+    // A path that does not exist yet still has to be judged against the
+    // canonical project root. Canonicalize the nearest existing ancestor,
+    // then put the missing suffix back. Comparing the raw path to a
+    // canonical root rejects a new file (Windows `\\?\` prefix, or a
+    // root that canonicalize rewrites) before create_dir_all runs.
+    let check = jail_check_path(&full);
     if !check.starts_with(&root) && check != root {
         bail!("path escapes project workspace");
     }
     Ok((full, clean))
+}
+
+/// Path used for the workspace jail. Existing paths are canonical. Missing
+/// paths canonicalize the nearest existing ancestor and rejoin the suffix.
+fn jail_check_path(full: &Path) -> PathBuf {
+    if full.exists() {
+        return full.canonicalize().unwrap_or_else(|_| full.to_path_buf());
+    }
+    let mut missing = Vec::new();
+    let mut cursor = full.to_path_buf();
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name().map(|s| s.to_os_string()) else {
+            break;
+        };
+        missing.push(name);
+        match cursor.parent() {
+            Some(parent) if parent != cursor => cursor = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    let mut check = if cursor.exists() {
+        cursor.canonicalize().unwrap_or(cursor)
+    } else {
+        cursor
+    };
+    for name in missing.into_iter().rev() {
+        check.push(name);
+    }
+    check
 }
 
 pub fn list_dir(project_root: &Path, rel: &str) -> Result<Value> {
@@ -567,6 +587,29 @@ mod tests {
             fs::read(root.join("lib.rs")).unwrap(),
             b"alpha\nbeta\ndelta\n"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_file_creates_a_new_file_in_a_new_directory() {
+        let root = scratch("write-new");
+        let rel = "docs/github-integration-design.md";
+        let body = "new file landed\n";
+        let written = write_file(&root, rel, body).unwrap();
+        assert_eq!(written["ok"], true);
+        assert_eq!(written["path"], rel);
+        let path = root.join(rel);
+        assert!(path.is_file(), "new file must appear on disk");
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+
+        let sibling = "notes.md";
+        write_file(&root, sibling, "sibling\n").unwrap();
+        assert!(root.join(sibling).is_file());
+
+        let escaped = write_file(&root, "../escape.md", "nope\n").unwrap_err();
+        assert!(escaped.to_string().contains("escape"), "{escaped}");
+        assert!(!root.join("../escape.md").exists());
 
         let _ = fs::remove_dir_all(&root);
     }
