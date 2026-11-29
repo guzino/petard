@@ -350,6 +350,287 @@ fn is_blank_reply(content: Option<&str>) -> bool {
     content.is_none_or(|c| c.trim().is_empty())
 }
 
+/// Model rounds in one user turn, including a tool-less closer.
+const MAX_TURN_MODEL_ROUNDS: u32 = 64;
+/// Tool bursts started after an idle closer. The next reply is a real final.
+const MAX_CONTINUATIONS: u32 = 4;
+const CONTINUE_NUDGE: &str =
+    "Continue this same turn. Call tools to investigate, fix, or verify. Do not stop after a plan.";
+const PROJECT_STOP_TEXT: &str = "Project proposed; stopping for review.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloserDecision {
+    /// Tools come back for another burst on this same turn.
+    Resume,
+    /// Cap hit while tools were still offered. One real final with tools removed.
+    StripFinal,
+    /// Keep this text and stop.
+    Accept,
+}
+
+/// Another tool burst, or a hard stop. `tools_removed` is the budget closer.
+fn closer_decision(
+    text: &str,
+    continuations: u32,
+    model_rounds: u32,
+    tools_removed: bool,
+    project_ok: bool,
+) -> CloserDecision {
+    if project_ok || !closer_asks_for_tools(text) {
+        return CloserDecision::Accept;
+    }
+    if continuations < MAX_CONTINUATIONS && model_rounds < MAX_TURN_MODEL_ROUNDS {
+        CloserDecision::Resume
+    } else if tools_removed {
+        CloserDecision::Accept
+    } else {
+        CloserDecision::StripFinal
+    }
+}
+
+fn arm_continuation(messages: &mut Vec<ChatMsg>, final_text: &mut String, continuations: &mut u32) {
+    *continuations = continuations.saturating_add(1);
+    tracing::info!(
+        continuations,
+        "continuing chat turn with another tool burst"
+    );
+    messages.push(ChatMsg::assistant_text(std::mem::take(final_text)));
+    messages.push(ChatMsg::user(CONTINUE_NUDGE.to_string()));
+}
+
+fn closer_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_tool_intent_word(word: &str) -> bool {
+    matches!(
+        word,
+        "investigate"
+            | "investigating"
+            | "investigation"
+            | "verify"
+            | "verifying"
+            | "verification"
+            | "continue"
+            | "continuing"
+            | "continuation"
+            | "fixing"
+    )
+}
+
+fn is_fix_cue(word: &str) -> bool {
+    matches!(
+        word,
+        "will"
+            | "ll"
+            | "let"
+            | "lets"
+            | "going"
+            | "need"
+            | "should"
+            | "must"
+            | "please"
+            | "plan"
+            | "next"
+    )
+}
+
+/// The reply still asks to use tools. A finished sentence that only mentions "the fix" does not.
+fn closer_asks_for_tools(text: &str) -> bool {
+    let words = closer_words(text);
+    if words.iter().any(|w| is_tool_intent_word(w)) {
+        return true;
+    }
+    let Some(fix_at) = words.iter().position(|w| w == "fix") else {
+        return false;
+    };
+    if words.len() <= 4 && (fix_at == 0 || (fix_at == 1 && is_fix_cue(&words[0]))) {
+        return true;
+    }
+    words.iter().any(|w| is_fix_cue(w))
+}
+
+fn value_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+fn payload_views(result: &Value) -> Vec<&Value> {
+    let mut out = vec![result];
+    if let Some(review) = result.get("review") {
+        out.push(review);
+    }
+    if let Some(body) = result.get("structuredContent") {
+        out.push(body);
+        if let Some(review) = body.get("review") {
+            out.push(review);
+        }
+    }
+    out
+}
+
+fn positive_revision(v: &Value) -> Option<u64> {
+    ["revision", "rev"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_u64))
+        .filter(|n| *n > 0)
+}
+
+fn is_pass_token(s: &str) -> bool {
+    s.eq_ignore_ascii_case("pass") || s.eq_ignore_ascii_case("passed")
+}
+
+/// Review gate accepted this `project` call. A stub PASS or a refusal did not.
+fn project_accepted(result: &Value) -> bool {
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let views = payload_views(result);
+    if views
+        .iter()
+        .any(|v| v.get("error").is_some_and(|e| !e.is_null()))
+    {
+        return false;
+    }
+    if views.iter().any(|v| {
+        value_str(v, "reason").is_some_and(|r| {
+            matches!(
+                r,
+                "empty_diff" | "empty_evidence" | "failing_tests" | "not_proposed" | "no_session"
+            )
+        })
+    }) {
+        return false;
+    }
+    if views
+        .iter()
+        .any(|v| v.get("stub").and_then(Value::as_bool) == Some(true))
+    {
+        return false;
+    }
+    if views.iter().any(|v| {
+        value_str(v, "status").is_some_and(is_pass_token)
+            || value_str(v, "verdict").is_some_and(is_pass_token)
+    }) {
+        return false;
+    }
+    if views
+        .iter()
+        .any(|v| v.get("ok").and_then(Value::as_bool) == Some(false))
+    {
+        return false;
+    }
+    if views.iter().find_map(|v| positive_revision(v)).is_none() {
+        return false;
+    }
+    !views
+        .iter()
+        .any(|v| value_str(v, "status").is_some_and(|s| s != "proposed" && s != "accepted"))
+}
+
+/// Claimed pass that never ran: stub flag, stub source, or PASS with no exit code.
+fn is_stub_pass(result: &Value) -> bool {
+    if result.get("stub").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if value_str(result, "source").is_some_and(|s| s.eq_ignore_ascii_case("stub")) {
+        return true;
+    }
+    let token = value_str(result, "verdict").or_else(|| value_str(result, "status"));
+    token.is_some_and(is_pass_token) && result.get("exit_code").is_none()
+}
+
+/// Explicit review-gate refusal. A bare `{ok:true}` with no revision is not one:
+/// older control replies look like that, and the fix loop still treats them as project.
+fn project_refused(result: &Value) -> bool {
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let views = payload_views(result);
+    if views
+        .iter()
+        .any(|v| v.get("error").is_some_and(|e| !e.is_null()))
+    {
+        return true;
+    }
+    if views.iter().any(|v| {
+        value_str(v, "reason").is_some_and(|r| {
+            matches!(
+                r,
+                "empty_diff" | "empty_evidence" | "failing_tests" | "not_proposed" | "no_session"
+            )
+        })
+    }) {
+        return true;
+    }
+    if views
+        .iter()
+        .any(|v| v.get("stub").and_then(Value::as_bool) == Some(true))
+    {
+        return true;
+    }
+    if views.iter().any(|v| {
+        value_str(v, "status").is_some_and(is_pass_token)
+            || value_str(v, "verdict").is_some_and(is_pass_token)
+    }) {
+        return true;
+    }
+    views
+        .iter()
+        .any(|v| v.get("ok").and_then(Value::as_bool) == Some(false))
+}
+
+/// Drop a refused `project` so the fix loop cannot close on it.
+fn settle_project_tool(name: &str, result: &Value, tools: &mut Vec<String>) {
+    if name != "project" || !project_refused(result) {
+        return;
+    }
+    if tools.last().is_some_and(|t| t == "project") {
+        tools.pop();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stripped_final(
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    cfg: &ModelConfig,
+    messages: &[ChatMsg],
+    turn_tools: &[String],
+    assistant_msg_id: Option<u64>,
+    model_rounds: u32,
+    ops: u64,
+) -> Result<String> {
+    let summary_cfg = if provider::mechanical_phase(turn_tools) && cfg.uses_distinct_fast_model() {
+        cfg.with_mechanical_model()
+    } else {
+        cfg.clone()
+    };
+    let outcome = model_round(
+        state,
+        cancel,
+        &summary_cfg,
+        messages,
+        &[],
+        assistant_msg_id,
+        model_rounds,
+    )
+    .await;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(anyhow!("cancelled"));
+    }
+    Ok(match outcome {
+        Ok(o) => o.message.content.filter(|c| !c.trim().is_empty()),
+        Err(e) => {
+            tracing::warn!("summary model call failed: {e:#}");
+            None
+        }
+    }
+    .unwrap_or_else(|| format!("Completed {ops} tool call(s).")))
+}
+
 /// Live round meter for the bottom bar.
 async fn note_rounds(state: &Arc<Mutex<HostState>>, stats: &TurnStats) {
     let mut st = state.lock().await;
@@ -385,11 +666,13 @@ async fn end_call(state: &Arc<Mutex<HostState>>, name: &str, result: Option<(&Va
         return;
     }
     st.run.current_tool = None;
-    if let Some((v, true)) = result.filter(|_| name == "project") {
-        st.run.proposed = true;
-        st.run.proposed_revision = ["revision", "rev"]
-            .iter()
-            .find_map(|k| v.get(*k).and_then(Value::as_u64));
+    if name == "project" {
+        if let Some((v, true)) = result {
+            if project_accepted(v) {
+                st.run.proposed = true;
+                st.run.proposed_revision = payload_views(v).into_iter().find_map(positive_revision);
+            }
+        }
     }
     if matches!(st.run.state, RunState::Running | RunState::Pausing) {
         st.run.substate = st.run.resting_substate();
@@ -936,541 +1219,81 @@ async fn model_turn_inner(
 
     // Main rounds + optional host close-the-loop nudges with a few extra rounds.
     let is_scripted = cfg.kind == provider::ProviderKind::Scripted;
-    let mut round: u32 = 0;
+    let mut round: u32;
     let mut rounds_since_wm: u32 = 0;
     let mut saw_write_memory = false;
     let mut loop_closed = false;
+    let mut continuations: u32 = 0;
+    let mut project_ok = false;
+    let mut tools_removed = false;
+    let mut force_strip = false;
     let max_total = cfg.max_rounds.saturating_add(8);
-    while round < max_total {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(anyhow!("cancelled"));
-        }
-        if let Some(rev) = take_review_approval(state).await {
-            final_text = approved_text(rev);
-            loop_closed = true;
-            break;
-        }
-        if loop_closed
-            || (!is_scripted
-                && hard_break
-                && provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write))
-        {
-            loop_closed = true;
-            if final_text.is_empty() {
-                final_text = "Host closed the fix loop (promote verified + project).".into();
-            }
-            break;
-        }
-        // After the normal budget, only continue if we still have nudge budget used.
-        if round >= cfg.max_rounds && close_loop_nudges == 0 && stats.hot_path_nudges == 0 {
-            break;
-        }
-        // P4: after live proof, cap further LLM rounds; host-local closes when promote landed.
-        if !is_scripted
-            && saw_write_memory
-            && rounds_since_wm >= provider::POST_PROOF_MODEL_ROUND_CAP
-        {
-            if let Some(action) = provider::host_local_mechanical_action(
-                &turn_tools,
-                run_binary_ok_after_write,
-                last_build_args.is_some(),
-                last_run_binary_path.is_some(),
-            ) {
-                let n = run_host_local_mechanical(
-                    control,
-                    state,
-                    cancel,
-                    Some(&mut client),
-                    &action,
-                    &mut turn_tools,
-                    &mut saw_workspace_write,
-                    &mut run_binary_ok_after_write,
-                    &mut last_build_args,
-                    &mut last_run_binary_path,
-                    &mut messages,
-                    &mut stats,
-                    &mut speculative,
-                    false,
-                )
-                .await?;
-                tracing::info!(ops = n, ?action, "host-local after post-proof round cap");
-            }
-            if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
-                loop_closed = true;
-                final_text = "Host closed the fix loop after post-proof round cap.".into();
-                break;
-            }
-            // Leave main LLM loop; post-budget may still hot-path nudge for promote.
-            tracing::info!(
-                rounds_since_wm,
-                "post-proof model round cap; leaving main loop"
-            );
-            break;
-        }
-        let review = review_round(state, &surface, &mut seen_constraints).await;
-        if !review.rejections.is_empty() {
-            reopen_fix_loop(
-                &mut turn_tools,
-                &mut saw_workspace_write,
-                &mut run_binary_ok_after_write,
-            );
-        }
-        messages.extend(review.into_messages());
-        if let Some(nudge) = crate::facts::turn_checkpoint(state, &mut turn_facts).await {
-            messages.push(ChatMsg::user(nudge));
-        }
-        let use_fast = provider::mechanical_phase(&turn_tools) && cfg.uses_distinct_fast_model();
-        let active_cfg = if use_fast {
-            cfg.with_mechanical_model()
-        } else {
-            cfg.clone()
-        };
-        tracing::info!(
-            round,
-            model = %active_cfg.model,
-            fast = use_fast,
-            "model chat completions"
-        );
-        stats.model_rounds = stats.model_rounds.saturating_add(1);
-        if use_fast {
-            stats.fast_model_rounds = stats.fast_model_rounds.saturating_add(1);
-        }
-        if saw_write_memory {
-            rounds_since_wm = rounds_since_wm.saturating_add(1);
-        }
-        stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
-        note_rounds(state, &stats).await;
-        let round_tools =
-            crate::facts::tools::filter_openai(&openai_tools, turn_facts.detached_tools());
-        let outcome = model_round(
-            state,
-            cancel,
-            &active_cfg,
-            &messages,
-            &round_tools,
-            assistant_msg_id,
-            stats.model_rounds,
-        )
-        .await?;
-        let tool_calls = provider::extract_tool_calls(&outcome.message);
-
-        if tool_calls.is_empty() {
-            gate(state, cancel, Boundary::RoundEnd, None, None).await?;
-            // A fresh turn answered with nothing: retry once, nudge once, then fail loudly.
-            if !is_scripted && stats.ops == 0 && is_blank_reply(outcome.message.content.as_deref())
-            {
-                empty_replies += 1;
-                let reasoning_tokens = outcome.usage.as_ref().and_then(|u| u.reasoning_tokens);
-                if empty_replies > 2 {
-                    return Err(anyhow!(provider::empty_reply_error(
-                        &outcome.finish_reason,
-                        reasoning_tokens
-                    )));
-                }
-                let nudge = empty_replies == 2;
-                tracing::warn!(
-                    attempt = empty_replies,
-                    finish_reason = %outcome.finish_reason,
-                    reasoning_tokens = ?reasoning_tokens,
-                    nudge,
-                    "model returned an empty reply"
-                );
-                if nudge {
-                    messages.push(ChatMsg::user(provider::EMPTY_REPLY_NUDGE.to_string()));
-                }
-                round += 1;
-                continue;
-            }
-            final_text = outcome
-                .message
-                .content
-                .clone()
-                .unwrap_or_else(|| "(no assistant text)".into());
-            if is_scripted {
-                break;
-            }
-            // Prefer host-local close before spending another idle LLM nudge round.
-            if let Some(action) = provider::host_local_mechanical_action(
-                &turn_tools,
-                run_binary_ok_after_write,
-                last_build_args.is_some(),
-                last_run_binary_path.is_some(),
-            ) {
-                let n = run_host_local_mechanical(
-                    control,
-                    state,
-                    cancel,
-                    Some(&mut client),
-                    &action,
-                    &mut turn_tools,
-                    &mut saw_workspace_write,
-                    &mut run_binary_ok_after_write,
-                    &mut last_build_args,
-                    &mut last_run_binary_path,
-                    &mut messages,
-                    &mut stats,
-                    &mut speculative,
-                    false,
-                )
-                .await?;
-                if n > 0 {
-                    tracing::info!(ops = n, ?action, "host-local on idle");
-                }
-                if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
-                    loop_closed = true;
-                    final_text = "Host closed the fix loop (rebuild/golden/project).".into();
-                    break;
-                }
-            }
-            if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
-                break;
-            }
-            // Prefer hot-path chain after live proof before generic close-loop.
-            if !hot_path_fired {
-                if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
-                    tracing::info!("host hot-path nudge (idle)");
-                    hot_path_fired = true;
-                    stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
-                    close_loop_nudges = close_loop_nudges.saturating_add(1);
-                    messages.push(ChatMsg::assistant_text(final_text.clone()));
-                    messages.push(ChatMsg::user(nudge.to_string()));
-                    final_text.clear();
-                    round += 1;
-                    continue;
-                }
-            }
-            if close_loop_nudges < 2 {
-                if let Some(nudge) =
-                    provider::close_loop_gap(&turn_tools, run_binary_ok_after_write)
-                {
-                    tracing::info!(nudge = close_loop_nudges + 1, "host close-loop nudge");
-                    close_loop_nudges += 1;
-                    messages.push(ChatMsg::assistant_text(final_text.clone()));
-                    messages.push(ChatMsg::user(nudge.to_string()));
-                    final_text.clear();
-                    round += 1;
-                    continue;
-                }
-            }
-            break;
-        }
-
-        // Keep the assistant tool_calls message in the transcript.
-        messages.push(outcome.message);
-
-        if tool_calls.len() > 1
-            && tool_calls
-                .iter()
-                .all(|(_, name, _)| provider::is_parallel_safe_tool(name))
-        {
-            tracing::info!(
-                n = tool_calls.len(),
-                "multi-tool read-only batch (same model turn)"
-            );
-        }
-
-        set_pending_calls(state, tool_calls.len()).await;
-        let mut touched: Vec<String> = Vec::new();
-        for (call_id, name, args) in tool_calls {
+    'bursts: loop {
+        round = 0;
+        while round < max_total && stats.model_rounds < MAX_TURN_MODEL_ROUNDS {
             if cancel.load(Ordering::SeqCst) {
                 return Err(anyhow!("cancelled"));
-            }
-            touched.extend(crate::facts::compile::touched_paths(&name, &args));
-            // Remember launch binary before execute consumes args.
-            if name == "launch" {
-                if let Some(bin) = args.get("binary").and_then(|v| v.as_str()) {
-                    inspect.last_launch_binary = Some(bin.to_string());
-                }
-            }
-            let args_for_note = args.clone();
-            let empty_inspect = InspectFreshness::default();
-            let inspect_ref = if is_scripted {
-                &empty_inspect
-            } else {
-                &inspect
-            };
-            let (call_id, name, result, board_ok, board_err, args_summary, skipped) =
-                execute_one_tool(
-                    control,
-                    state,
-                    cancel,
-                    Some(&mut client),
-                    call_id,
-                    name,
-                    args,
-                    inspect_ref,
-                    assistant_msg_id,
-                    stats.model_rounds,
-                )
-                .await?;
-            if skipped {
-                stats.skipped_redundant_inspects =
-                    stats.skipped_redundant_inspects.saturating_add(1);
-            }
-            tracing::info!(tool = %name, skipped, "model tool call");
-            turn_tools.push(name.clone());
-            if name == "write_memory" && !saw_write_memory {
-                saw_write_memory = true;
-                rounds_since_wm = 0;
-            }
-            if name == "run_binary" {
-                last_run_binary_args = Some(args_for_note.clone());
-            }
-            note_tool_result(
-                &name,
-                &args_for_note,
-                &result,
-                &mut saw_workspace_write,
-                &mut run_binary_ok_after_write,
-                &mut inspect,
-                &mut last_build_args,
-                &mut last_run_binary_path,
-            );
-            note_verify(
-                &mut turn_tools,
-                saw_workspace_write,
-                &mut run_binary_ok_after_write,
-                &name,
-                &result,
-            );
-            if name == "exec_build" {
-                note_build_result(&mut stats, &result);
-            }
-            if name == "run_binary" {
-                record_run_outcome(&mut client, saw_workspace_write, &args_for_note, &result).await;
-            }
-            if name == "exec_test" {
-                record_exec_test_outcome(&mut client, &args_for_note, &result).await;
-            }
-            // P3: after live proof + promote, start background rebuild while other
-            // tools in this batch (and any model think) continue.
-            if provider::is_workspace_write_tool(&name)
-                && turn_tools.iter().any(|t| t == "write_memory")
-                && last_build_args.is_some()
-            {
-                maybe_spawn_speculative(
-                    state,
-                    &mut speculative,
-                    last_build_args.as_ref(),
-                    &mut stats,
-                )
-                .await;
-            } else if provider::is_workspace_write_tool(&name) {
-                // New promote without live proof yet: drop stale speculative work.
-                if let Some(prev) = speculative.take() {
-                    prev.handle.abort();
-                }
-            }
-            update_debugger_from_tool(state, &name, &args_for_note, &result).await;
-            let duration_ms = result
-                .get("build_ms")
-                .or_else(|| result.get("duration_ms"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            if provider::is_host_local_tool(&name) && !skipped {
-                emit_host_op(
-                    &name,
-                    &args_summary,
-                    board_ok,
-                    board_err.as_deref(),
-                    duration_ms,
-                )
-                .await;
-            }
-            {
-                let mut st = state.lock().await;
-                st.push_board_op(&name, board_ok, duration_ms);
-                st.ops_started = st.ops_started.saturating_add(1);
-                if let Some(ref b) = last_build_args {
-                    st.last_build_args = Some(b.clone());
-                }
-                if let Some(ref p) = last_run_binary_path {
-                    st.last_run_binary_path = Some(p.clone());
-                }
-                if let Some(ref a) = last_run_binary_args {
-                    st.last_run_binary_args = Some(a.clone());
-                }
-                if name == "exec_build" {
-                    st.last_build_ms = stats.last_build_ms;
-                    st.last_build_cache = stats.last_build_cache.clone();
-                    st.build_cache_hits = stats.build_cache_hits;
-                    st.build_cache_misses = stats.build_cache_misses;
-                    st.rebuilds_this_turn = stats.rebuilds_this_turn;
-                    st.speculative_rebuilds = stats.speculative_rebuilds;
-                    st.speculative_rebuild_joined = stats.speculative_rebuild_joined;
-                }
-            }
-            stats.ops = stats.ops.saturating_add(1);
-            let trunc =
-                provider::tool_result_max_chars(&name, provider::mechanical_phase(&turn_tools));
-            let content = provider::truncate_tool_content(&result, trunc);
-            let id = if call_id.is_empty() {
-                format!("call_{}", stats.ops)
-            } else {
-                call_id
-            };
-            messages.push(ChatMsg::tool_result(id, content));
-        }
-        if let Some(attached) = turn_facts.attach(&touched) {
-            messages.push(ChatMsg::user(attached));
-        }
-
-        if !is_scripted {
-            // P2/P4 host-local: after live proof + promote, rebuild/golden/project without LLM.
-            if let Some(action) = provider::host_local_mechanical_action(
-                &turn_tools,
-                run_binary_ok_after_write,
-                last_build_args.is_some(),
-                last_run_binary_path.is_some(),
-            ) {
-                let n = run_host_local_mechanical(
-                    control,
-                    state,
-                    cancel,
-                    Some(&mut client),
-                    &action,
-                    &mut turn_tools,
-                    &mut saw_workspace_write,
-                    &mut run_binary_ok_after_write,
-                    &mut last_build_args,
-                    &mut last_run_binary_path,
-                    &mut messages,
-                    &mut stats,
-                    &mut speculative,
-                    false,
-                )
-                .await?;
-                if n > 0 {
-                    tracing::info!(ops = n, ?action, "host-local mechanical policy");
-                }
-                if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
-                    loop_closed = true;
-                    final_text = "Host closed the fix loop (rebuild/golden/project).".into();
-                    break;
-                }
-            }
-
-            // Model closed the loop (promote + verify + project). Opt-in policy stops here;
-            // otherwise the model keeps its remaining steps and only the nudges go quiet.
-            let closed = provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write);
-            if closed && hard_break {
-                loop_closed = true;
-                final_text = "Fix loop already closed; skipping further model rounds.".into();
-                break;
-            }
-
-            // Mid-turn: launched and promoted with no live memory proof yet.
-            if close_loop_nudges < 2 && !closed {
-                let has_launch = turn_tools.iter().any(|t| t == "launch" || t == "attach");
-                let has_ww = turn_tools
-                    .iter()
-                    .any(|t| provider::is_workspace_write_tool(t));
-                let has_wm = turn_tools.iter().any(|t| t == "write_memory");
-                if has_launch && has_ww && !has_wm {
-                    tracing::info!("host mid-turn live-proof-before-promote nudge");
-                    close_loop_nudges += 1;
-                    messages.push(ChatMsg::user(
-                        "Host check: you promoted after launch/attach without write_memory. \
-                         If this is a wrong live value or trap, call write_memory NOW to prove \
-                         golden under the debugger before further workspace_write. Then promote \
-                         source to match; host will verify and project."
-                            .to_string(),
-                    ));
-                }
-            }
-
-            // Mid-turn hot-path: live proof done -- ask for promote only; host closes the rest.
-            if !hot_path_fired && !closed {
-                if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
-                    tracing::info!("host mid-turn hot-path nudge");
-                    hot_path_fired = true;
-                    stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
-                    close_loop_nudges = close_loop_nudges.saturating_add(1);
-                    let mut text = nudge.to_string();
-                    if cfg.uses_distinct_fast_model() {
-                        text.push_str(
-                            " Host will route this mechanical continue to the fast model.",
-                        );
-                    }
-                    messages.push(ChatMsg::user(text));
-                }
-            }
-        }
-
-        round += 1;
-        if outcome.finish_reason == "stop" && stats.ops > 0 {
-            // Some providers finish with stop after tools; ask once more without forcing tools.
-            continue;
-        }
-    }
-
-    // After tool budget: try host-local mechanical once more, then close-loop / hot-path nudges.
-    if !is_scripted && !loop_closed {
-        if let Some(action) = provider::host_local_mechanical_action(
-            &turn_tools,
-            run_binary_ok_after_write,
-            last_build_args.is_some(),
-            last_run_binary_path.is_some(),
-        ) {
-            let _ = run_host_local_mechanical(
-                control,
-                state,
-                cancel,
-                Some(&mut client),
-                &action,
-                &mut turn_tools,
-                &mut saw_workspace_write,
-                &mut run_binary_ok_after_write,
-                &mut last_build_args,
-                &mut last_run_binary_path,
-                &mut messages,
-                &mut stats,
-                &mut speculative,
-                false,
-            )
-            .await?;
-            if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
-                loop_closed = true;
-                if final_text.is_empty() {
-                    final_text = "Host closed the fix loop (rebuild/golden/project).".into();
-                }
-            }
-        }
-    }
-
-    while !is_scripted
-        && !loop_closed
-        && final_text.is_empty()
-        && close_loop_nudges < 2
-        && !provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write)
-        && !cancel.load(Ordering::SeqCst)
-    {
-        let nudge = if !hot_path_fired {
-            provider::hot_path_after_live_proof(&turn_tools)
-                .or_else(|| provider::close_loop_gap(&turn_tools, run_binary_ok_after_write))
-        } else {
-            provider::close_loop_gap(&turn_tools, run_binary_ok_after_write)
-        };
-        let Some(nudge) = nudge else {
-            break;
-        };
-        if nudge.contains("Host hot-path") {
-            hot_path_fired = true;
-            stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
-        }
-        tracing::info!(
-            nudge = close_loop_nudges + 1,
-            "host close-loop nudge after tool budget"
-        );
-        close_loop_nudges += 1;
-        messages.push(ChatMsg::user(nudge.to_string()));
-        for extra in 0..4u32 {
-            if cancel.load(Ordering::SeqCst) {
-                break;
             }
             if let Some(rev) = take_review_approval(state).await {
                 final_text = approved_text(rev);
                 loop_closed = true;
+                break;
+            }
+            if loop_closed
+                || (!is_scripted
+                    && hard_break
+                    && provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write))
+            {
+                loop_closed = true;
+                if final_text.is_empty() {
+                    final_text = "Host closed the fix loop (promote verified + project).".into();
+                }
+                break;
+            }
+            // After the normal budget, only continue if we still have nudge budget used.
+            if round >= cfg.max_rounds && close_loop_nudges == 0 && stats.hot_path_nudges == 0 {
+                break;
+            }
+            // P4: after live proof, cap further LLM rounds; host-local closes when promote landed.
+            if !is_scripted
+                && saw_write_memory
+                && rounds_since_wm >= provider::POST_PROOF_MODEL_ROUND_CAP
+            {
+                if let Some(action) = provider::host_local_mechanical_action(
+                    &turn_tools,
+                    run_binary_ok_after_write,
+                    last_build_args.is_some(),
+                    last_run_binary_path.is_some(),
+                ) {
+                    let n = run_host_local_mechanical(
+                        control,
+                        state,
+                        cancel,
+                        Some(&mut client),
+                        &action,
+                        &mut turn_tools,
+                        &mut saw_workspace_write,
+                        &mut run_binary_ok_after_write,
+                        &mut last_build_args,
+                        &mut last_run_binary_path,
+                        &mut messages,
+                        &mut stats,
+                        &mut speculative,
+                        false,
+                    )
+                    .await?;
+                    tracing::info!(ops = n, ?action, "host-local after post-proof round cap");
+                }
+                if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+                    loop_closed = true;
+                    final_text = "Host closed the fix loop after post-proof round cap.".into();
+                    break;
+                }
+                // Leave main LLM loop; post-budget may still hot-path nudge for promote.
+                tracing::info!(
+                    rounds_since_wm,
+                    "post-proof model round cap; leaving main loop"
+                );
                 break;
             }
             let review = review_round(state, &surface, &mut seen_constraints).await;
@@ -1482,6 +1305,9 @@ async fn model_turn_inner(
                 );
             }
             messages.extend(review.into_messages());
+            if let Some(nudge) = crate::facts::turn_checkpoint(state, &mut turn_facts).await {
+                messages.push(ChatMsg::user(nudge));
+            }
             let use_fast =
                 provider::mechanical_phase(&turn_tools) && cfg.uses_distinct_fast_model();
             let active_cfg = if use_fast {
@@ -1490,14 +1316,17 @@ async fn model_turn_inner(
                 cfg.clone()
             };
             tracing::info!(
-                extra,
+                round,
                 model = %active_cfg.model,
                 fast = use_fast,
-                "model chat completions (close-loop)"
+                "model chat completions"
             );
             stats.model_rounds = stats.model_rounds.saturating_add(1);
             if use_fast {
                 stats.fast_model_rounds = stats.fast_model_rounds.saturating_add(1);
+            }
+            if saw_write_memory {
+                rounds_since_wm = rounds_since_wm.saturating_add(1);
             }
             stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
             note_rounds(state, &stats).await;
@@ -1514,31 +1343,164 @@ async fn model_turn_inner(
             )
             .await?;
             let tool_calls = provider::extract_tool_calls(&outcome.message);
+
             if tool_calls.is_empty() {
                 gate(state, cancel, Boundary::RoundEnd, None, None).await?;
+                // A fresh turn answered with nothing: retry once, nudge once, then fail loudly.
+                if !is_scripted
+                    && stats.ops == 0
+                    && is_blank_reply(outcome.message.content.as_deref())
+                {
+                    empty_replies += 1;
+                    let reasoning_tokens = outcome.usage.as_ref().and_then(|u| u.reasoning_tokens);
+                    if empty_replies > 2 {
+                        return Err(anyhow!(provider::empty_reply_error(
+                            &outcome.finish_reason,
+                            reasoning_tokens
+                        )));
+                    }
+                    let nudge = empty_replies == 2;
+                    tracing::warn!(
+                        attempt = empty_replies,
+                        finish_reason = %outcome.finish_reason,
+                        reasoning_tokens = ?reasoning_tokens,
+                        nudge,
+                        "model returned an empty reply"
+                    );
+                    if nudge {
+                        messages.push(ChatMsg::user(provider::EMPTY_REPLY_NUDGE.to_string()));
+                    }
+                    round += 1;
+                    continue;
+                }
                 final_text = outcome
                     .message
                     .content
                     .clone()
-                    .unwrap_or_else(|| format!("Completed {} tool call(s).", stats.ops));
-                // Re-check gap for a second nudge on next while iteration.
-                if close_loop_nudges < 2
-                    && provider::close_loop_gap(&turn_tools, run_binary_ok_after_write).is_some()
-                {
-                    messages.push(ChatMsg::assistant_text(final_text.clone()));
-                    final_text.clear();
+                    .unwrap_or_else(|| "(no assistant text)".into());
+                if !is_scripted {
+                    // Prefer host-local close before spending another idle LLM nudge round.
+                    if let Some(action) = provider::host_local_mechanical_action(
+                        &turn_tools,
+                        run_binary_ok_after_write,
+                        last_build_args.is_some(),
+                        last_run_binary_path.is_some(),
+                    ) {
+                        let n = run_host_local_mechanical(
+                            control,
+                            state,
+                            cancel,
+                            Some(&mut client),
+                            &action,
+                            &mut turn_tools,
+                            &mut saw_workspace_write,
+                            &mut run_binary_ok_after_write,
+                            &mut last_build_args,
+                            &mut last_run_binary_path,
+                            &mut messages,
+                            &mut stats,
+                            &mut speculative,
+                            false,
+                        )
+                        .await?;
+                        if n > 0 {
+                            tracing::info!(ops = n, ?action, "host-local on idle");
+                        }
+                        if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+                            loop_closed = true;
+                            final_text =
+                                "Host closed the fix loop (rebuild/golden/project).".into();
+                            break;
+                        }
+                    }
+                    if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+                        break;
+                    }
+                    // Prefer hot-path chain after live proof before generic close-loop.
+                    if !hot_path_fired {
+                        if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
+                            tracing::info!("host hot-path nudge (idle)");
+                            hot_path_fired = true;
+                            stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
+                            close_loop_nudges = close_loop_nudges.saturating_add(1);
+                            messages.push(ChatMsg::assistant_text(final_text.clone()));
+                            messages.push(ChatMsg::user(nudge.to_string()));
+                            final_text.clear();
+                            round += 1;
+                            continue;
+                        }
+                    }
+                    if close_loop_nudges < 2 {
+                        if let Some(nudge) =
+                            provider::close_loop_gap(&turn_tools, run_binary_ok_after_write)
+                        {
+                            tracing::info!(nudge = close_loop_nudges + 1, "host close-loop nudge");
+                            close_loop_nudges += 1;
+                            messages.push(ChatMsg::assistant_text(final_text.clone()));
+                            messages.push(ChatMsg::user(nudge.to_string()));
+                            final_text.clear();
+                            round += 1;
+                            continue;
+                        }
+                    }
                 }
-                break;
+                match closer_decision(
+                    &final_text,
+                    continuations,
+                    stats.model_rounds,
+                    false,
+                    project_ok,
+                ) {
+                    CloserDecision::Resume => {
+                        if cancel.load(Ordering::SeqCst) {
+                            return Err(anyhow!("cancelled"));
+                        }
+                        arm_continuation(&mut messages, &mut final_text, &mut continuations);
+                        round = 0;
+                        continue;
+                    }
+                    CloserDecision::StripFinal => {
+                        force_strip = true;
+                        break;
+                    }
+                    CloserDecision::Accept => break,
+                }
             }
+
+            // Keep the assistant tool_calls message in the transcript.
             messages.push(outcome.message);
+
+            if tool_calls.len() > 1
+                && tool_calls
+                    .iter()
+                    .all(|(_, name, _)| provider::is_parallel_safe_tool(name))
+            {
+                tracing::info!(
+                    n = tool_calls.len(),
+                    "multi-tool read-only batch (same model turn)"
+                );
+            }
+
             set_pending_calls(state, tool_calls.len()).await;
+            let mut touched: Vec<String> = Vec::new();
             for (call_id, name, args) in tool_calls {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(anyhow!("cancelled"));
+                }
+                touched.extend(crate::facts::compile::touched_paths(&name, &args));
+                // Remember launch binary before execute consumes args.
                 if name == "launch" {
                     if let Some(bin) = args.get("binary").and_then(|v| v.as_str()) {
                         inspect.last_launch_binary = Some(bin.to_string());
                     }
                 }
                 let args_for_note = args.clone();
+                let empty_inspect = InspectFreshness::default();
+                let inspect_ref = if is_scripted {
+                    &empty_inspect
+                } else {
+                    &inspect
+                };
                 let (call_id, name, result, board_ok, board_err, args_summary, skipped) =
                     execute_one_tool(
                         control,
@@ -1548,7 +1510,7 @@ async fn model_turn_inner(
                         call_id,
                         name,
                         args,
-                        &inspect,
+                        inspect_ref,
                         assistant_msg_id,
                         stats.model_rounds,
                     )
@@ -1557,7 +1519,22 @@ async fn model_turn_inner(
                     stats.skipped_redundant_inspects =
                         stats.skipped_redundant_inspects.saturating_add(1);
                 }
+                tracing::info!(tool = %name, skipped, "model tool call");
                 turn_tools.push(name.clone());
+                settle_project_tool(&name, &result, &mut turn_tools);
+                if name == "project"
+                    && turn_tools.last().is_some_and(|t| t == "project")
+                    && project_accepted(&result)
+                {
+                    project_ok = true;
+                }
+                if name == "write_memory" && !saw_write_memory {
+                    saw_write_memory = true;
+                    rounds_since_wm = 0;
+                }
+                if name == "run_binary" {
+                    last_run_binary_args = Some(args_for_note.clone());
+                }
                 note_tool_result(
                     &name,
                     &args_for_note,
@@ -1575,6 +1552,9 @@ async fn model_turn_inner(
                     &name,
                     &result,
                 );
+                if name == "exec_build" {
+                    note_build_result(&mut stats, &result);
+                }
                 if name == "run_binary" {
                     record_run_outcome(&mut client, saw_workspace_write, &args_for_note, &result)
                         .await;
@@ -1582,17 +1562,67 @@ async fn model_turn_inner(
                 if name == "exec_test" {
                     record_exec_test_outcome(&mut client, &args_for_note, &result).await;
                 }
+                // P3: after live proof + promote, start background rebuild while other
+                // tools in this batch (and any model think) continue.
+                if provider::is_workspace_write_tool(&name)
+                    && turn_tools.iter().any(|t| t == "write_memory")
+                    && last_build_args.is_some()
+                {
+                    maybe_spawn_speculative(
+                        state,
+                        &mut speculative,
+                        last_build_args.as_ref(),
+                        &mut stats,
+                    )
+                    .await;
+                } else if provider::is_workspace_write_tool(&name) {
+                    // New promote without live proof yet: drop stale speculative work.
+                    if let Some(prev) = speculative.take() {
+                        prev.handle.abort();
+                    }
+                }
                 update_debugger_from_tool(state, &name, &args_for_note, &result).await;
+                let duration_ms = result
+                    .get("build_ms")
+                    .or_else(|| result.get("duration_ms"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 if provider::is_host_local_tool(&name) && !skipped {
-                    emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), 0).await;
+                    emit_host_op(
+                        &name,
+                        &args_summary,
+                        board_ok,
+                        board_err.as_deref(),
+                        duration_ms,
+                    )
+                    .await;
                 }
                 {
                     let mut st = state.lock().await;
-                    st.push_board_op(&name, board_ok, 0);
+                    st.push_board_op(&name, board_ok, duration_ms);
                     st.ops_started = st.ops_started.saturating_add(1);
+                    if let Some(ref b) = last_build_args {
+                        st.last_build_args = Some(b.clone());
+                    }
+                    if let Some(ref p) = last_run_binary_path {
+                        st.last_run_binary_path = Some(p.clone());
+                    }
+                    if let Some(ref a) = last_run_binary_args {
+                        st.last_run_binary_args = Some(a.clone());
+                    }
+                    if name == "exec_build" {
+                        st.last_build_ms = stats.last_build_ms;
+                        st.last_build_cache = stats.last_build_cache.clone();
+                        st.build_cache_hits = stats.build_cache_hits;
+                        st.build_cache_misses = stats.build_cache_misses;
+                        st.rebuilds_this_turn = stats.rebuilds_this_turn;
+                        st.speculative_rebuilds = stats.speculative_rebuilds;
+                        st.speculative_rebuild_joined = stats.speculative_rebuild_joined;
+                    }
                 }
                 stats.ops = stats.ops.saturating_add(1);
-                let trunc = provider::tool_result_max_chars(&name, true);
+                let trunc =
+                    provider::tool_result_max_chars(&name, provider::mechanical_phase(&turn_tools));
                 let content = provider::truncate_tool_content(&result, trunc);
                 let id = if call_id.is_empty() {
                     format!("call_{}", stats.ops)
@@ -1601,6 +1631,120 @@ async fn model_turn_inner(
                 };
                 messages.push(ChatMsg::tool_result(id, content));
             }
+            if let Some(attached) = turn_facts.attach(&touched) {
+                messages.push(ChatMsg::user(attached));
+            }
+
+            if !is_scripted {
+                // P2/P4 host-local: after live proof + promote, rebuild/golden/project without LLM.
+                if let Some(action) = provider::host_local_mechanical_action(
+                    &turn_tools,
+                    run_binary_ok_after_write,
+                    last_build_args.is_some(),
+                    last_run_binary_path.is_some(),
+                ) {
+                    let n = run_host_local_mechanical(
+                        control,
+                        state,
+                        cancel,
+                        Some(&mut client),
+                        &action,
+                        &mut turn_tools,
+                        &mut saw_workspace_write,
+                        &mut run_binary_ok_after_write,
+                        &mut last_build_args,
+                        &mut last_run_binary_path,
+                        &mut messages,
+                        &mut stats,
+                        &mut speculative,
+                        false,
+                    )
+                    .await?;
+                    if n > 0 {
+                        tracing::info!(ops = n, ?action, "host-local mechanical policy");
+                    }
+                    if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+                        loop_closed = true;
+                        final_text = "Host closed the fix loop (rebuild/golden/project).".into();
+                        break;
+                    }
+                }
+
+                // Model closed the loop (promote + verify + project). Opt-in policy stops here;
+                // otherwise the model keeps its remaining steps and only the nudges go quiet.
+                let closed = provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write);
+                if closed && hard_break {
+                    loop_closed = true;
+                    final_text = "Fix loop already closed; skipping further model rounds.".into();
+                    break;
+                }
+
+                // Mid-turn: launched and promoted with no live memory proof yet.
+                if close_loop_nudges < 2 && !closed {
+                    let has_launch = turn_tools.iter().any(|t| t == "launch" || t == "attach");
+                    let has_ww = turn_tools
+                        .iter()
+                        .any(|t| provider::is_workspace_write_tool(t));
+                    let has_wm = turn_tools.iter().any(|t| t == "write_memory");
+                    if has_launch && has_ww && !has_wm {
+                        tracing::info!("host mid-turn live-proof-before-promote nudge");
+                        close_loop_nudges += 1;
+                        messages.push(ChatMsg::user(
+                            "Host check: you promoted after launch/attach without write_memory. \
+                         If this is a wrong live value or trap, call write_memory NOW to prove \
+                         golden under the debugger before further workspace_write. Then promote \
+                         source to match; host will verify and project."
+                                .to_string(),
+                        ));
+                    }
+                }
+
+                // Mid-turn hot-path: live proof done -- ask for promote only; host closes the rest.
+                if !hot_path_fired && !closed {
+                    if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
+                        tracing::info!("host mid-turn hot-path nudge");
+                        hot_path_fired = true;
+                        stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
+                        close_loop_nudges = close_loop_nudges.saturating_add(1);
+                        let mut text = nudge.to_string();
+                        if cfg.uses_distinct_fast_model() {
+                            text.push_str(
+                                " Host will route this mechanical continue to the fast model.",
+                            );
+                        }
+                        messages.push(ChatMsg::user(text));
+                    }
+                }
+            }
+
+            round += 1;
+            if outcome.finish_reason == "stop" && stats.ops > 0 {
+                // Some providers finish with stop after tools; ask once more without forcing tools.
+                continue;
+            }
+        }
+
+        if force_strip {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(anyhow!("cancelled"));
+            }
+            stats.model_rounds = stats.model_rounds.saturating_add(1);
+            final_text = stripped_final(
+                state,
+                cancel,
+                cfg,
+                &messages,
+                &turn_tools,
+                assistant_msg_id,
+                stats.model_rounds,
+                stats.ops,
+            )
+            .await?;
+            break 'bursts;
+        }
+
+        // After tool budget: try host-local mechanical once more, then close-loop / hot-path nudges.
+        if !is_scripted && !loop_closed {
             if let Some(action) = provider::host_local_mechanical_action(
                 &turn_tools,
                 run_binary_ok_after_write,
@@ -1626,54 +1770,288 @@ async fn model_turn_inner(
                 .await?;
                 if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
                     loop_closed = true;
-                    final_text = "Host closed the fix loop (rebuild/golden/project).".into();
-                    break;
+                    if final_text.is_empty() {
+                        final_text = "Host closed the fix loop (rebuild/golden/project).".into();
+                    }
                 }
             }
         }
-    }
 
-    // Drop unused speculative work at end of turn.
-    if let Some(prev) = speculative.take() {
-        prev.handle.abort();
-    }
-
-    // P4: skip summary LLM round when the host already closed the fix loop.
-    if final_text.is_empty() {
-        if loop_closed {
-            final_text = "Host closed the fix loop (rebuild/golden/project).".into();
-        } else if !cancel.load(Ordering::SeqCst) {
-            // Cap reached with only tool rounds — one last completion without tools.
-            let summary_cfg =
-                if provider::mechanical_phase(&turn_tools) && cfg.uses_distinct_fast_model() {
+        while !is_scripted
+            && !loop_closed
+            && final_text.is_empty()
+            && close_loop_nudges < 2
+            && !provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write)
+            && !cancel.load(Ordering::SeqCst)
+        {
+            let nudge = if !hot_path_fired {
+                provider::hot_path_after_live_proof(&turn_tools)
+                    .or_else(|| provider::close_loop_gap(&turn_tools, run_binary_ok_after_write))
+            } else {
+                provider::close_loop_gap(&turn_tools, run_binary_ok_after_write)
+            };
+            let Some(nudge) = nudge else {
+                break;
+            };
+            if nudge.contains("Host hot-path") {
+                hot_path_fired = true;
+                stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
+            }
+            tracing::info!(
+                nudge = close_loop_nudges + 1,
+                "host close-loop nudge after tool budget"
+            );
+            close_loop_nudges += 1;
+            messages.push(ChatMsg::user(nudge.to_string()));
+            for extra in 0..4u32 {
+                if cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Some(rev) = take_review_approval(state).await {
+                    final_text = approved_text(rev);
+                    loop_closed = true;
+                    break;
+                }
+                let review = review_round(state, &surface, &mut seen_constraints).await;
+                if !review.rejections.is_empty() {
+                    reopen_fix_loop(
+                        &mut turn_tools,
+                        &mut saw_workspace_write,
+                        &mut run_binary_ok_after_write,
+                    );
+                }
+                messages.extend(review.into_messages());
+                let use_fast =
+                    provider::mechanical_phase(&turn_tools) && cfg.uses_distinct_fast_model();
+                let active_cfg = if use_fast {
                     cfg.with_mechanical_model()
                 } else {
                     cfg.clone()
                 };
-            let outcome = model_round(
-                state,
-                cancel,
-                &summary_cfg,
-                &messages,
-                &[],
-                assistant_msg_id,
-                stats.model_rounds,
-            )
-            .await;
-            if cancel.load(Ordering::SeqCst) {
-                return Err(anyhow!("cancelled"));
-            }
-            final_text = match outcome {
-                Ok(o) => o.message.content.filter(|c| !c.trim().is_empty()),
-                Err(e) => {
-                    tracing::warn!("summary model call failed: {e:#}");
-                    None
+                tracing::info!(
+                    extra,
+                    model = %active_cfg.model,
+                    fast = use_fast,
+                    "model chat completions (close-loop)"
+                );
+                stats.model_rounds = stats.model_rounds.saturating_add(1);
+                if use_fast {
+                    stats.fast_model_rounds = stats.fast_model_rounds.saturating_add(1);
+                }
+                stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
+                note_rounds(state, &stats).await;
+                let round_tools =
+                    crate::facts::tools::filter_openai(&openai_tools, turn_facts.detached_tools());
+                let outcome = model_round(
+                    state,
+                    cancel,
+                    &active_cfg,
+                    &messages,
+                    &round_tools,
+                    assistant_msg_id,
+                    stats.model_rounds,
+                )
+                .await?;
+                let tool_calls = provider::extract_tool_calls(&outcome.message);
+                if tool_calls.is_empty() {
+                    gate(state, cancel, Boundary::RoundEnd, None, None).await?;
+                    final_text = outcome
+                        .message
+                        .content
+                        .clone()
+                        .unwrap_or_else(|| format!("Completed {} tool call(s).", stats.ops));
+                    // Re-check gap for a second nudge on next while iteration.
+                    if close_loop_nudges < 2
+                        && provider::close_loop_gap(&turn_tools, run_binary_ok_after_write)
+                            .is_some()
+                    {
+                        messages.push(ChatMsg::assistant_text(final_text.clone()));
+                        final_text.clear();
+                    }
+                    break;
+                }
+                messages.push(outcome.message);
+                set_pending_calls(state, tool_calls.len()).await;
+                for (call_id, name, args) in tool_calls {
+                    if name == "launch" {
+                        if let Some(bin) = args.get("binary").and_then(|v| v.as_str()) {
+                            inspect.last_launch_binary = Some(bin.to_string());
+                        }
+                    }
+                    let args_for_note = args.clone();
+                    let (call_id, name, result, board_ok, board_err, args_summary, skipped) =
+                        execute_one_tool(
+                            control,
+                            state,
+                            cancel,
+                            Some(&mut client),
+                            call_id,
+                            name,
+                            args,
+                            &inspect,
+                            assistant_msg_id,
+                            stats.model_rounds,
+                        )
+                        .await?;
+                    if skipped {
+                        stats.skipped_redundant_inspects =
+                            stats.skipped_redundant_inspects.saturating_add(1);
+                    }
+                    turn_tools.push(name.clone());
+                    settle_project_tool(&name, &result, &mut turn_tools);
+                    if name == "project"
+                        && turn_tools.last().is_some_and(|t| t == "project")
+                        && project_accepted(&result)
+                    {
+                        project_ok = true;
+                    }
+                    note_tool_result(
+                        &name,
+                        &args_for_note,
+                        &result,
+                        &mut saw_workspace_write,
+                        &mut run_binary_ok_after_write,
+                        &mut inspect,
+                        &mut last_build_args,
+                        &mut last_run_binary_path,
+                    );
+                    note_verify(
+                        &mut turn_tools,
+                        saw_workspace_write,
+                        &mut run_binary_ok_after_write,
+                        &name,
+                        &result,
+                    );
+                    if name == "run_binary" {
+                        record_run_outcome(
+                            &mut client,
+                            saw_workspace_write,
+                            &args_for_note,
+                            &result,
+                        )
+                        .await;
+                    }
+                    if name == "exec_test" {
+                        record_exec_test_outcome(&mut client, &args_for_note, &result).await;
+                    }
+                    update_debugger_from_tool(state, &name, &args_for_note, &result).await;
+                    if provider::is_host_local_tool(&name) && !skipped {
+                        emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), 0).await;
+                    }
+                    {
+                        let mut st = state.lock().await;
+                        st.push_board_op(&name, board_ok, 0);
+                        st.ops_started = st.ops_started.saturating_add(1);
+                    }
+                    stats.ops = stats.ops.saturating_add(1);
+                    let trunc = provider::tool_result_max_chars(&name, true);
+                    let content = provider::truncate_tool_content(&result, trunc);
+                    let id = if call_id.is_empty() {
+                        format!("call_{}", stats.ops)
+                    } else {
+                        call_id
+                    };
+                    messages.push(ChatMsg::tool_result(id, content));
+                }
+                if let Some(action) = provider::host_local_mechanical_action(
+                    &turn_tools,
+                    run_binary_ok_after_write,
+                    last_build_args.is_some(),
+                    last_run_binary_path.is_some(),
+                ) {
+                    let _ = run_host_local_mechanical(
+                        control,
+                        state,
+                        cancel,
+                        Some(&mut client),
+                        &action,
+                        &mut turn_tools,
+                        &mut saw_workspace_write,
+                        &mut run_binary_ok_after_write,
+                        &mut last_build_args,
+                        &mut last_run_binary_path,
+                        &mut messages,
+                        &mut stats,
+                        &mut speculative,
+                        false,
+                    )
+                    .await?;
+                    if provider::fix_loop_closed(&turn_tools, run_binary_ok_after_write) {
+                        loop_closed = true;
+                        final_text = "Host closed the fix loop (rebuild/golden/project).".into();
+                        break;
+                    }
                 }
             }
-            .unwrap_or_else(|| format!("Completed {} tool call(s).", stats.ops));
-        } else {
+        }
+
+        if project_ok && final_text.is_empty() {
+            final_text = PROJECT_STOP_TEXT.into();
+        }
+        if loop_closed && final_text.is_empty() {
+            final_text = "Host closed the fix loop (rebuild/golden/project).".into();
+        }
+        if project_ok || loop_closed {
+            break 'bursts;
+        }
+        if cancel.load(Ordering::SeqCst) && final_text.is_empty() {
             return Err(anyhow!("cancelled"));
         }
+        if final_text.is_empty() {
+            stats.model_rounds = stats.model_rounds.saturating_add(1);
+            tools_removed = true;
+            final_text = stripped_final(
+                state,
+                cancel,
+                cfg,
+                &messages,
+                &turn_tools,
+                assistant_msg_id,
+                stats.model_rounds,
+                stats.ops,
+            )
+            .await?;
+        }
+        match closer_decision(
+            &final_text,
+            continuations,
+            stats.model_rounds,
+            tools_removed,
+            project_ok,
+        ) {
+            CloserDecision::Resume => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(anyhow!("cancelled"));
+                }
+                arm_continuation(&mut messages, &mut final_text, &mut continuations);
+                tools_removed = false;
+                force_strip = false;
+                continue 'bursts;
+            }
+            CloserDecision::StripFinal => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(anyhow!("cancelled"));
+                }
+                stats.model_rounds = stats.model_rounds.saturating_add(1);
+                final_text = stripped_final(
+                    state,
+                    cancel,
+                    cfg,
+                    &messages,
+                    &turn_tools,
+                    assistant_msg_id,
+                    stats.model_rounds,
+                    stats.ops,
+                )
+                .await?;
+                break 'bursts;
+            }
+            CloserDecision::Accept => break 'bursts,
+        }
+    }
+
+    if let Some(prev) = speculative.take() {
+        prev.handle.abort();
     }
     if close_loop_nudges > 0
         || stats.hot_path_nudges > 0
@@ -1793,6 +2171,10 @@ fn note_verify(
     result: &Value,
 ) {
     if !saw_ww {
+        return;
+    }
+    if matches!(name, "run_binary" | "exec_test") && is_stub_pass(result) {
+        *rb_ok = Some(false);
         return;
     }
     if let Some(ok) = provider::post_write_verdict(name, result) {
@@ -2082,6 +2464,7 @@ async fn host_local_exec_one(
     )
     .await?;
     turn_tools.push(name.clone());
+    settle_project_tool(&name, &result, turn_tools);
     if provider::is_workspace_write_tool(&name) {
         *saw_ww = true;
         *rb_ok = None;
@@ -3222,5 +3605,86 @@ mod tests {
         let cls = crate::run_control::classify("workspace_patch");
         assert_eq!(cls.class, "mutate-source");
         assert!(cls.checkpoint && cls.intrusive);
+    }
+
+    #[test]
+    fn closer_resumes_for_tool_intent_and_stops_when_the_sentence_is_done() {
+        for text in [
+            "I'll investigate",
+            "I will continue",
+            "I will fix this",
+            "Let me verify the build",
+            "Still fixing the crash",
+        ] {
+            assert!(closer_asks_for_tools(text), "{text}");
+            assert_eq!(
+                closer_decision(text, 0, 1, false, false),
+                CloserDecision::Resume,
+                "{text}"
+            );
+        }
+        for text in [
+            "done",
+            "ok",
+            "Here you go.",
+            "Registers read.",
+            "Summary after tools.",
+            "Tests pass; revision is up for review.",
+            "Compiles; stopping.",
+            "scripted provider: script complete",
+            "Regression test and fix are both in.",
+        ] {
+            assert!(!closer_asks_for_tools(text), "{text}");
+            assert_eq!(
+                closer_decision(text, 0, 1, false, false),
+                CloserDecision::Accept,
+                "{text}"
+            );
+        }
+        assert_eq!(
+            closer_decision("I will continue", 4, 2, true, false),
+            CloserDecision::Accept
+        );
+        assert_eq!(
+            closer_decision("I will continue", 0, 64, false, false),
+            CloserDecision::StripFinal
+        );
+        assert_eq!(
+            closer_decision("I will continue", 0, 10, false, true),
+            CloserDecision::Accept
+        );
+    }
+
+    #[test]
+    fn project_gate_rejects_a_failing_test_a_stub_pass_and_a_missing_revision() {
+        let accepted = json!({ "revision": 1, "ok": true });
+        assert!(project_accepted(&accepted));
+        assert!(!project_refused(&accepted));
+        assert!(!is_stub_pass(&accepted));
+
+        let failing = json!({ "ok": false, "reason": "failing_tests" });
+        assert!(!project_accepted(&failing));
+        assert!(project_refused(&failing));
+
+        let stub_pass = json!({ "ok": true, "status": "PASS" });
+        assert!(!project_accepted(&stub_pass));
+        assert!(project_refused(&stub_pass));
+        assert!(is_stub_pass(&stub_pass));
+        assert!(is_stub_pass(&json!({ "stub": true, "exit_code": 0 })));
+        assert!(is_stub_pass(
+            &json!({ "source": "stub", "verdict": "fail" })
+        ));
+        assert!(!is_stub_pass(&json!({ "status": "PASS", "exit_code": 0 })));
+
+        let bare = json!({ "ok": true, "tool": "project" });
+        assert!(!project_accepted(&bare));
+        assert!(!project_refused(&bare));
+
+        let mut tools = vec!["project".to_string()];
+        settle_project_tool("project", &failing, &mut tools);
+        assert!(tools.is_empty());
+        tools.push("project".into());
+        settle_project_tool("project", &bare, &mut tools);
+        assert_eq!(tools, vec!["project".to_string()]);
     }
 }

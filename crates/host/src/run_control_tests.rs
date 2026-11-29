@@ -849,7 +849,9 @@ async fn mutation_gate_holds_every_intrusive_call() {
     }
     let st = r.state.lock().await;
     assert_eq!(st.run.ungated_intrusive, 0);
-    assert_eq!(st.run_json()["state"], "awaiting_review", "project landed");
+    // The fake project reply is `{ok:true}` with no revision, so it does not propose.
+    assert!(!st.run.proposed);
+    assert_eq!(st.run_json()["state"], "idle");
     drop(st);
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -3662,4 +3664,312 @@ async fn turn_prompt_includes_indexed_agents_and_skips_secrets() {
     assert!(!sys.contains("fn secret_indexed_must_not_leak"));
     assert!(!index.contains(".env"));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn continue_text(text: &str) -> provider::ScriptStep {
+    provider::ScriptStep {
+        text: Some(text.into()),
+        ..Default::default()
+    }
+}
+
+fn continue_tool(name: &str, case: &str) -> provider::ScriptStep {
+    provider::ScriptStep {
+        tool_calls: vec![provider::ScriptToolCall {
+            id: None,
+            name: name.into(),
+            arguments: json!({ "case": case }),
+        }],
+        ..Default::default()
+    }
+}
+
+fn nudge_hits(log: &[Vec<provider::ChatMsg>]) -> usize {
+    log.iter()
+        .flat_map(|msgs| msgs.iter())
+        .filter(|m| {
+            m.content
+                .as_deref()
+                .unwrap_or("")
+                .contains("Continue this same turn.")
+        })
+        .count()
+}
+
+async fn project_case_mcp() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let result = match req["method"].as_str() {
+                        Some("tools/list") => json!({
+                            "tools": [
+                                { "name": "read_memory", "description": "", "inputSchema": { "type": "object" } },
+                                { "name": "project", "description": "", "inputSchema": { "type": "object" } }
+                            ]
+                        }),
+                        Some("tools/call") => {
+                            let name = req["params"]["name"].as_str().unwrap_or("");
+                            let case = req["params"]["arguments"]["case"].as_str().unwrap_or("");
+                            match (name, case) {
+                                ("project", "fail") => {
+                                    json!({ "ok": false, "reason": "failing_tests" })
+                                }
+                                ("project", "pass") => json!({ "ok": true, "status": "PASS" }),
+                                ("project", "bare") => json!({ "ok": true }),
+                                ("project", _) => json!({ "revision": 1, "ok": true }),
+                                _ => json!({ "ok": true }),
+                            }
+                        }
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+                    if w.write_all(format!("{resp}\n").as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+async fn run_scripted_chat(
+    control: String,
+    steps: Vec<provider::ScriptStep>,
+    max_rounds: u32,
+) -> (Arc<Mutex<HostState>>, ModelConfig, String) {
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let project = c0_chat_project("continue");
+    let root = project.workspace_path.clone();
+    let mut model_cfg = ModelConfig::scripted(steps);
+    model_cfg.max_rounds = max_rounds;
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.project = Some(project);
+    let state = Arc::new(Mutex::new(st));
+    let (code, body) = handle_chat_post(&state, &json!({ "message": "keep going" })).await;
+    assert_eq!(code, 200, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if state.lock().await.turn.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "turn never finished");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (state, model_cfg, root)
+}
+
+#[tokio::test]
+async fn scripted_turn_resumes_after_investigate_and_stops_on_done() {
+    let control = project_case_mcp().await;
+    let (state, model_cfg, root) = run_scripted_chat(
+        control,
+        vec![
+            continue_text("I'll investigate"),
+            continue_tool("read_memory", ""),
+            continue_text("done"),
+        ],
+        8,
+    )
+    .await;
+    let log = model_cfg.script_log_snapshot();
+    let tools = model_cfg.script_tools_snapshot();
+    assert_eq!(log.len(), 3);
+    assert_eq!(nudge_hits(&log[..1]), 0);
+    assert_eq!(nudge_hits(std::slice::from_ref(log.last().unwrap())), 1);
+    assert!(tools.iter().all(|t| !t.is_empty()));
+    let st = state.lock().await;
+    assert_eq!(st.chat.last().unwrap().text, "done");
+    assert!(!st.run.proposed);
+    assert_eq!(st.last_model_rounds, 3);
+    drop(st);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn finished_sentence_does_not_start_another_burst() {
+    let control = project_case_mcp().await;
+    let (state, model_cfg, root) = run_scripted_chat(
+        control,
+        vec![continue_text("Regression test and fix are both in.")],
+        8,
+    )
+    .await;
+    let log = model_cfg.script_log_snapshot();
+    assert_eq!(log.len(), 1);
+    assert_eq!(nudge_hits(&log), 0);
+    assert_eq!(model_cfg.pending_script_steps(), 0);
+    let st = state.lock().await;
+    assert_eq!(
+        st.chat.last().unwrap().text,
+        "Regression test and fix are both in."
+    );
+    drop(st);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn four_continuations_then_a_final_with_tools_removed() {
+    let control = project_case_mcp().await;
+    let mut steps = Vec::new();
+    for _ in 0..5 {
+        steps.push(continue_tool("read_memory", ""));
+        steps.push(continue_text("I will continue"));
+    }
+    let (state, model_cfg, root) = run_scripted_chat(control, steps, 1).await;
+    let log = model_cfg.script_log_snapshot();
+    let tools = model_cfg.script_tools_snapshot();
+    assert_eq!(log.len(), 10, "five tool rounds and five closers");
+    assert_eq!(tools.len(), 10);
+    assert!(tools[..9].iter().any(|t| t.is_empty()));
+    assert!(tools.last().unwrap().is_empty());
+    assert!(tools.iter().filter(|t| !t.is_empty()).count() >= 5);
+    let last_nudges = log
+        .last()
+        .unwrap()
+        .iter()
+        .filter(|m| {
+            m.content
+                .as_deref()
+                .unwrap_or("")
+                .contains("Continue this same turn.")
+        })
+        .count();
+    assert_eq!(last_nudges, 4);
+    let st = state.lock().await;
+    assert_eq!(st.chat.last().unwrap().text, "I will continue");
+    assert_eq!(st.last_model_rounds, 10);
+    assert!(!st.run.proposed);
+    drop(st);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn sixty_four_model_rounds_then_a_final_with_tools_removed() {
+    let control = project_case_mcp().await;
+    let mut steps = Vec::new();
+    for _ in 0..64 {
+        steps.push(continue_tool("read_memory", ""));
+    }
+    steps.push(continue_text("I will continue"));
+    let (state, model_cfg, root) = run_scripted_chat(control, steps, 64).await;
+    let log = model_cfg.script_log_snapshot();
+    let tools = model_cfg.script_tools_snapshot();
+    assert_eq!(log.len(), 65);
+    assert!(tools[..64].iter().all(|t| !t.is_empty()));
+    assert!(tools[64].is_empty());
+    assert_eq!(nudge_hits(&log), 0);
+    assert_eq!(model_cfg.pending_script_steps(), 0);
+    let st = state.lock().await;
+    assert_eq!(st.chat.last().unwrap().text, "I will continue");
+    assert_eq!(st.last_model_rounds, 65);
+    drop(st);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn user_stop_cancels_before_the_next_burst() {
+    let control = project_case_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let project = c0_chat_project("continue-stop");
+    let root = project.workspace_path.clone();
+    let mut model_cfg = ModelConfig::scripted(vec![
+        provider::ScriptStep {
+            text: Some("I will continue".into()),
+            delay_ms: Some(1500),
+            ..Default::default()
+        },
+        continue_text("done"),
+    ]);
+    model_cfg.max_rounds = 8;
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.project = Some(project);
+    let state = Arc::new(Mutex::new(st));
+    let (code, body) = handle_chat_post(&state, &json!({ "message": "go" })).await;
+    assert_eq!(code, 200, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if !model_cfg.script_log_snapshot().is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "model call never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    state.lock().await.cancel.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if state.lock().await.turn.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "stopped turn did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(model_cfg.script_log_snapshot().len(), 1);
+    assert_eq!(model_cfg.pending_script_steps(), 1);
+    let st = state.lock().await;
+    assert_eq!(st.chat.last().unwrap().text, "Turn stopped.");
+    assert_eq!(st.chat.last().unwrap().status.as_deref(), Some("stopped"));
+    drop(st);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn accepted_project_stops_the_turn_without_another_burst() {
+    let control = project_case_mcp().await;
+    let (state, model_cfg, root) = run_scripted_chat(
+        control,
+        vec![
+            continue_tool("project", "ok"),
+            continue_text("I'll investigate"),
+            continue_text("done"),
+        ],
+        8,
+    )
+    .await;
+    let log = model_cfg.script_log_snapshot();
+    assert_eq!(log.len(), 2);
+    assert_eq!(nudge_hits(&log), 0);
+    assert_eq!(model_cfg.pending_script_steps(), 1);
+    let st = state.lock().await;
+    assert_eq!(st.chat.last().unwrap().text, "I'll investigate");
+    assert!(st.run.proposed);
+    assert_eq!(st.run.proposed_revision, Some(1));
+    drop(st);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn failing_test_and_stub_pass_do_not_stop_or_propose() {
+    for case in ["fail", "pass", "bare"] {
+        let control = project_case_mcp().await;
+        let (state, model_cfg, root) = run_scripted_chat(
+            control,
+            vec![
+                continue_tool("project", case),
+                continue_text("I'll investigate"),
+                continue_text("done"),
+            ],
+            8,
+        )
+        .await;
+        let log = model_cfg.script_log_snapshot();
+        assert_eq!(log.len(), 3, "{case}");
+        assert_eq!(nudge_hits(&log), 1, "{case}");
+        assert_eq!(model_cfg.pending_script_steps(), 0, "{case}");
+        let st = state.lock().await;
+        assert_eq!(st.chat.last().unwrap().text, "done", "{case}");
+        assert!(!st.run.proposed, "{case}");
+        drop(st);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
