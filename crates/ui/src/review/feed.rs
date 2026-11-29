@@ -20,7 +20,7 @@ const REVIEW_CONTEXT_PATH: &str = "/api/review/context";
 const REVIEW_PATCH_PATH: &str = "/api/review/patch";
 const REVIEW_APPROVE_PATH: &str = "/api/review/approve";
 const REVIEW_FORCE_APPROVE_PATH: &str = "/api/review/force-approve";
-const REVIEW_RESET_PATH: &str = "/api/review/reset";
+const REVIEW_DELETE_LAST_PATH: &str = "/api/review/revisions/last";
 const REVIEW_REJECT_PATH: &str = "/api/review/reject";
 const REVIEW_EXPORT_PATH: &str = "/api/review/export";
 const CONSTRAINTS_PATH: &str = "/api/constraints";
@@ -714,24 +714,22 @@ pub fn post_force_approve_async(
         .ok();
 }
 
-pub fn post_reset_changes_async(
+pub fn post_delete_last_revision_async(
     dirty: Arc<AtomicBool>,
     inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
 ) {
     std::thread::Builder::new()
-        .name("petard-review-reset".into())
+        .name("petard-review-delete-last".into())
         .spawn(move || {
-            let outcome = match ureq::post(&surface(REVIEW_RESET_PATH))
+            let outcome = match ureq::post(&surface(REVIEW_DELETE_LAST_PATH))
                 .timeout(Duration::from_millis(4000))
                 .send_json(serde_json::json!({}))
             {
-                Ok(_) => ReviewMutationOutcome::ToastOk(
-                    "Reset working tree to the review baseline".into(),
-                ),
+                Ok(_) => ReviewMutationOutcome::ToastOk("Deleted the latest revision".into()),
                 Err(ureq::Error::Status(code, _)) => {
-                    ReviewMutationOutcome::ToastErr(format!("Reset failed (HTTP {code})"))
+                    ReviewMutationOutcome::ToastErr(format!("Delete failed (HTTP {code})"))
                 }
-                Err(_) => ReviewMutationOutcome::ToastErr("Reset failed (surface offline)".into()),
+                Err(_) => ReviewMutationOutcome::ToastErr("Delete failed (surface offline)".into()),
             };
             push_outcome(&inbox, Some(&dirty), outcome);
         })

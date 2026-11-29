@@ -137,8 +137,8 @@ pub enum ReviewAction {
     ForceApprove {
         revision: u32,
     },
-    /// Restore workspace files to the review baseline.
-    ResetChanges,
+    /// Delete the newest revision directory in the review store. No revision id.
+    DeleteLastRevision,
     Reject {
         revision: u32,
         reason: String,
@@ -202,6 +202,8 @@ pub struct ReviewViewState {
     pub snapshot_open: bool,
     pub snapshot_note: String,
     pub pending_restore_snap: Option<String>,
+    /// Confirmation popup for deleting the newest stored revision.
+    pub confirm_delete_last: bool,
     // Mutation status & 409 stale banner.
     pub stale_approve_error: Option<StaleApproveErrorDto>,
     pub action_in_flight: bool,
@@ -253,6 +255,7 @@ impl Default for ReviewViewState {
             snapshot_open: false,
             snapshot_note: String::new(),
             pending_restore_snap: None,
+            confirm_delete_last: false,
             stale_approve_error: None,
             action_in_flight: false,
             action_feedback: None,
@@ -324,6 +327,7 @@ impl ReviewViewState {
             || self.constraint_open
             || self.snapshot_open
             || self.pending_restore_snap.is_some()
+            || self.confirm_delete_last
     }
 
     pub fn close_inline_forms(&mut self) {
@@ -337,6 +341,7 @@ impl ReviewViewState {
         self.snapshot_open = false;
         self.snapshot_note.clear();
         self.pending_restore_snap = None;
+        self.confirm_delete_last = false;
     }
 
     pub fn open_reject_form(&mut self) {
@@ -519,9 +524,9 @@ impl ReviewViewState {
                 self.action_in_flight = true;
                 feed::post_force_approve_async(revision, Arc::clone(dirty), inbox);
             }
-            ReviewAction::ResetChanges => {
+            ReviewAction::DeleteLastRevision => {
                 self.action_in_flight = true;
-                feed::post_reset_changes_async(Arc::clone(dirty), inbox);
+                feed::post_delete_last_revision_async(Arc::clone(dirty), inbox);
             }
             ReviewAction::Reject {
                 revision,

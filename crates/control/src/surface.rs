@@ -700,7 +700,7 @@ async fn review_api(
         ("POST", "/api/review/touch") => post_touch(body, state).await,
         ("POST", "/api/review/approve") => post_approve(body, state).await,
         ("POST", "/api/review/force-approve") => post_force_approve(body, state).await,
-        ("POST", "/api/review/reset") => post_reset(state).await,
+        ("POST", "/api/review/revisions/last") => post_delete_last_revision(state).await,
         ("POST", "/api/review/reject") => post_reject(body, state).await,
         ("POST", "/api/review/export") => post_export(body, state).await,
         ("GET", "/api/constraints") => {
@@ -925,9 +925,9 @@ async fn post_force_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed
     })))
 }
 
-async fn post_reset(state: &Arc<Mutex<AppState>>) -> Routed {
+async fn post_delete_last_revision(state: &Arc<Mutex<AppState>>) -> Routed {
     let out = with_app(state, |app| {
-        let out = app.review.reset_changes().map_err(Reply::error)?;
+        let out = app.review.delete_last_revision().map_err(Reply::error)?;
         app.emit_projection();
         Ok(out)
     })
@@ -2269,18 +2269,26 @@ mod tests {
 
         std::fs::write(root.join("src/a.c"), "int a = 9;\n").unwrap();
         std::fs::write(root.join("src/extra.c"), "int extra;\n").unwrap();
-        let (status, body) = call(&state, "POST", "/api/review/reset", Value::Null).await;
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/api/review/revisions/last",
+            json!({ "revision": 999 }),
+        )
+        .await;
         assert_eq!(status, 200, "{body}");
-        assert_eq!(body["matches_baseline"], true);
+        assert_eq!(body["deleted_revision"], 1);
+        assert_eq!(body["latest_rev"], 0);
         assert_eq!(
             std::fs::read_to_string(root.join("src/a.c")).unwrap(),
-            "int a;\n"
+            "int a = 9;\n"
         );
-        assert!(!root.join("src/extra.c").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/extra.c")).unwrap(),
+            "int extra;\n"
+        );
         assert!(base.join("review/projects/p1/baseline.json").is_file());
-        assert!(base
-            .join("review/projects/p1/revs/rev-1/rev.json")
-            .is_file());
+        assert!(!base.join("review/projects/p1/revs/rev-1").exists());
         let (status, snaps) = call(&state, "GET", "/api/snapshots", Value::Null).await;
         assert_eq!(status, 200, "{snaps}");
         assert_eq!(snaps["snapshots"][0]["id"], "before");

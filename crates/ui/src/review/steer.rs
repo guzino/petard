@@ -291,9 +291,8 @@ pub fn draw_steer_upper_chrome(
 /// Island row gap. Same 6 pt as the silk gutter and the accountability strip.
 pub const STEER_ROW_GAP: f32 = 6.0;
 pub const STEER_BUTTON_H: f32 = 30.0;
-/// Widths that hold the full label. A narrower slot is what clipped "Reset changes" to "Res".
+/// Widths that hold the full label.
 pub const STEER_REJECT_W: f32 = 84.0;
-pub const STEER_RESET_W: f32 = 136.0;
 pub const STEER_CONSTRAINT_W: f32 = 108.0;
 pub const STEER_FORCE_W: f32 = 128.0;
 pub const STEER_APPROVE_W: f32 = 156.0;
@@ -303,7 +302,7 @@ const STEER_ROW_TOP: f32 = 4.0;
 
 /// How many lines the action row needs so every label stays intact at `inner_w`.
 pub fn steer_action_row_count(inner_w: f32, approved: bool) -> u32 {
-    let mut widths = vec![STEER_REJECT_W, STEER_RESET_W, STEER_CONSTRAINT_W];
+    let mut widths = vec![STEER_REJECT_W, STEER_CONSTRAINT_W];
     if approved {
         widths.push(STEER_APPROVED_W);
         widths.push(STEER_EXPORT_W);
@@ -338,7 +337,7 @@ pub fn steer_action_row_height(inner_w: f32, approved: bool) -> f32 {
     content.max(40.0)
 }
 
-/// Renders the sticky bottom Steer action row (`Reject`, `Reset changes`, `+ Constraint`,
+/// Renders the sticky bottom Steer action row (`Reject`, `+ Constraint`,
 /// `Force approve`, `Approve rev N`, or `Approved` + `Export`). Labels stay whole. A narrow
 /// pane wraps onto another line instead of overlapping.
 pub fn draw_steer_action_row(
@@ -360,7 +359,6 @@ pub fn draw_steer_action_row(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = STEER_ROW_GAP;
             draw_reject_button(ui, t, view, state, busy, is_approved);
-            draw_reset_button(ui, t, view, actions, busy);
             draw_constraint_button(ui, t, state, busy);
             let rest = ui.available_width().max(0.0);
             ui.allocate_ui_with_layout(
@@ -376,7 +374,6 @@ pub fn draw_steer_action_row(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(STEER_ROW_GAP, STEER_ROW_GAP);
             draw_reject_button(ui, t, view, state, busy, is_approved);
-            draw_reset_button(ui, t, view, actions, busy);
             draw_constraint_button(ui, t, state, busy);
             draw_decision_cluster_reading_order(ui, t, view, state, actions, busy, is_approved);
         });
@@ -410,48 +407,6 @@ fn draw_reject_button(
     .min_size(Vec2::new(STEER_REJECT_W, STEER_BUTTON_H));
     if ui.add_enabled(can_reject, reject_btn).clicked() {
         state.open_reject_form();
-    }
-}
-
-fn draw_reset_button(
-    ui: &mut Ui,
-    t: &Tokens,
-    view: &ProjectionViewDto,
-    actions: &mut Vec<ReviewAction>,
-    busy: bool,
-) {
-    let can_reset = reset_changes_button_enabled(
-        view.status,
-        view.working_tree_dirty,
-        !view.files.is_empty(),
-        busy,
-    );
-    let reset_btn = egui::Button::new(
-        RichText::new("Reset changes")
-            .size(12.0)
-            .color(if can_reset { t.ink } else { t.muted }),
-    )
-    .fill(t.bg_elevated)
-    .stroke(Stroke::new(
-        1.0_f32,
-        if can_reset {
-            t.border
-        } else {
-            t.border.gamma_multiply(0.5)
-        },
-    ))
-    .corner_radius(CornerRadius::same(5))
-    .min_size(Vec2::new(STEER_RESET_W, STEER_BUTTON_H));
-    let reset_resp = ui.add_enabled(can_reset, reset_btn);
-    if reset_resp.clicked() {
-        actions.push(ReviewAction::ResetChanges);
-    }
-    if !can_reset {
-        reset_resp.on_disabled_hover_text(if busy {
-            "Action in flight"
-        } else {
-            "Working tree already matches the review baseline"
-        });
     }
 }
 
@@ -660,16 +615,6 @@ pub fn force_approve_button_enabled(
             || view.status == ProjectionStatus::Evolving;
     }
     view.status == ProjectionStatus::Evolving
-}
-
-/// Restore the workspace to the review baseline. Idle with no diff has nothing to discard.
-pub fn reset_changes_button_enabled(
-    status: ProjectionStatus,
-    working_tree_dirty: bool,
-    files_changed: bool,
-    action_in_flight: bool,
-) -> bool {
-    !action_in_flight && (status != ProjectionStatus::Idle || working_tree_dirty || files_changed)
 }
 
 fn draw_constraint_chip(
@@ -1271,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn force_approve_is_only_the_override_and_reset_discards_a_real_diff() {
+    fn force_approve_is_only_the_override() {
         let mut stale = view_at(1, ProjectionStatus::Evolving);
         stale.working_tree_dirty = true;
         stale.history = vec![brief(1, ProjectionStatus::Proposed)];
@@ -1313,31 +1258,6 @@ mod tests {
         ];
         assert!(!force_approve_button_enabled(&older, true, false));
         assert!(!force_approve_button_enabled(&stale, false, true));
-
-        assert!(reset_changes_button_enabled(
-            ProjectionStatus::Evolving,
-            true,
-            true,
-            false
-        ));
-        assert!(reset_changes_button_enabled(
-            ProjectionStatus::Approved,
-            false,
-            true,
-            false
-        ));
-        assert!(!reset_changes_button_enabled(
-            ProjectionStatus::Idle,
-            false,
-            false,
-            false
-        ));
-        assert!(!reset_changes_button_enabled(
-            ProjectionStatus::Evolving,
-            true,
-            true,
-            true
-        ));
     }
 
     #[test]
@@ -1353,7 +1273,6 @@ mod tests {
 
         let widths = [
             STEER_REJECT_W,
-            STEER_RESET_W,
             STEER_CONSTRAINT_W,
             STEER_FORCE_W,
             STEER_APPROVE_W,

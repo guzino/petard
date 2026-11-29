@@ -464,7 +464,7 @@ fn draw_open_review_body(
         ui.set_min_width(header_inner_w);
         ui.set_max_width(header_inner_w);
         ui.spacing_mut().item_spacing.y = 4.0;
-        draw_header(ui, t, state, feed_slot, projection);
+        draw_header(ui, t, state, feed_slot, projection, actions);
         if let Some(view) = active_view {
             ui.add_space(4.0);
             draw_provenance_header(ui, t, view, state);
@@ -767,6 +767,7 @@ fn draw_header(
     state: &mut ReviewViewState,
     feed_slot: &Arc<Mutex<ReviewFeedState>>,
     projection: Option<&ProjectionViewDto>,
+    actions: &mut Vec<ReviewAction>,
 ) {
     let status = projection
         .map(|p| p.status)
@@ -826,6 +827,8 @@ fn draw_header(
             );
         }
 
+        draw_delete_last_button(ui, t, state, projection);
+
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let collapse_btn = ui
@@ -863,6 +866,8 @@ fn draw_header(
             }
         });
     });
+
+    draw_delete_last_popup(ui, t, state, feed_slot, actions);
 
     let Some(view) = projection else {
         return;
@@ -930,6 +935,106 @@ fn draw_header(
             );
         });
     });
+}
+
+fn draw_delete_last_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut ReviewViewState,
+    projection: Option<&ProjectionViewDto>,
+) {
+    let has_revision =
+        projection.is_some_and(|v| v.revision > 0 || v.history.iter().any(|h| h.rev > 0));
+    let can_delete = has_revision && !state.action_in_flight;
+    let button = egui::Button::new(
+        RichText::new("Delete last revision")
+            .size(11.0)
+            .color(if can_delete { t.ink } else { t.muted }),
+    )
+    .fill(t.bg_elevated)
+    .stroke(Stroke::new(
+        1.0_f32,
+        if can_delete {
+            t.border
+        } else {
+            t.border.gamma_multiply(0.5)
+        },
+    ))
+    .corner_radius(CornerRadius::same(4));
+    let resp = ui
+        .add_enabled(can_delete, button)
+        .on_hover_text("Delete the newest revision stored for this review");
+    if resp.clicked() {
+        state.close_inline_forms();
+        state.confirm_delete_last = true;
+    }
+    if !can_delete {
+        resp.on_disabled_hover_text(if state.action_in_flight {
+            "Action in flight"
+        } else {
+            "No revision to delete"
+        });
+    }
+}
+
+fn draw_delete_last_popup(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut ReviewViewState,
+    feed_slot: &Arc<Mutex<ReviewFeedState>>,
+    actions: &mut Vec<ReviewAction>,
+) {
+    if !state.confirm_delete_last {
+        return;
+    }
+    let mut open = true;
+    let mut dismiss = false;
+    egui::Window::new("Delete last revision")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_width(360.0)
+        .open(&mut open)
+        .show(ui.ctx(), |ui| {
+            ui.label(
+                RichText::new(
+                    "Delete the latest revision in the review store? Earlier revisions, the session, and the baseline stay. The working tree is not changed.",
+                )
+                .size(12.0)
+                .color(t.ink),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let confirm = ui
+                    .add_enabled(
+                        !state.action_in_flight,
+                        egui::Button::new(
+                            RichText::new("Delete revision")
+                                .size(12.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(t.danger.gamma_multiply(0.85))
+                        .corner_radius(CornerRadius::same(4)),
+                    )
+                    .clicked();
+                if confirm {
+                    if let Ok(mut g) = feed_slot.lock() {
+                        g.query.rev = None;
+                        g.query_dirty = true;
+                    }
+                    actions.push(ReviewAction::DeleteLastRevision);
+                    dismiss = true;
+                }
+                if ui
+                    .button(RichText::new("Cancel").size(12.0).color(t.muted))
+                    .clicked()
+                {
+                    dismiss = true;
+                }
+            });
+        });
+    state.confirm_delete_last = open && !dismiss;
 }
 
 fn seg_button(ui: &mut Ui, t: &Tokens, label: &str, active: bool) -> bool {
