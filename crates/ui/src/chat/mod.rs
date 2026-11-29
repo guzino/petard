@@ -352,6 +352,14 @@ pub fn draw_agents_page(
             });
         }
 
+        let chip = welcome::status_chip(&welcome::WelcomeModel {
+            reachable: chat.reachable,
+            has_project: chat.has_active_project(),
+            provider_ready: chat.provider_ready,
+            model_label: page.model_label.clone(),
+            surface_label: page.surface_label.clone(),
+            target_label: page.target_label.clone(),
+        });
         let cm = composer::ComposerModel {
             busy,
             ready,
@@ -360,6 +368,10 @@ pub fn draw_agents_page(
             mode_tooltip: page.mode_tooltip.clone(),
             model_label: page.model_label.clone(),
             model_tooltip: page.model_tooltip.clone(),
+            status_label: chip.label,
+            status_tooltip: chip.tooltip,
+            status_kind: chip.kind,
+            status_click: chip.action,
             controls: page.controls.clone(),
             stop_enabled: page.stop_enabled,
             tier,
@@ -387,6 +399,12 @@ pub fn draw_agents_page(
         }
         if out.open_run_settings {
             actions.push(ChatAction::OpenRunSettings);
+        }
+        if out.open_connection_settings {
+            actions.push(ChatAction::OpenConnectionSettings);
+        }
+        if out.init_chat {
+            client::start_new_chat(Arc::clone(slot));
         }
         if let Some(model) = out.set_model.clone() {
             actions.push(ChatAction::SetModel(model));
@@ -1363,8 +1381,61 @@ mod tests {
         );
         let painted = format!("{:?}", out.shapes);
         assert!(painted.contains("Map & Audit Memory"));
-        assert!(painted.contains("Ready - grok-4"));
+        assert!(painted.contains("No target attached yet"));
+        assert!(!painted.contains("Ready - grok-4"));
         assert!(!painted.contains("ready at /workspace"));
+    }
+
+    #[test]
+    fn readiness_lives_in_the_composer_at_686_and_375() {
+        for size in [Vec2::new(686.0, 700.0), Vec2::new(375.0, 533.0)] {
+            let ctx = egui::Context::default();
+            let mut chat = ready_chat(false);
+            chat.messages.clear();
+            let slot = Arc::new(Mutex::new(chat.clone()));
+            let mut view = ChatViewState::default();
+            let mut draft = String::new();
+            let t = Tokens::default();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let page = ChatPage {
+                            chat: &chat,
+                            run: None,
+                            mode_enabled: true,
+                            mode_tooltip: String::new(),
+                            stop_enabled: true,
+                            model_label: "grok-4".into(),
+                            model_tooltip: String::new(),
+                            target_label: Some("pid 40 hello".into()),
+                            surface_label: "127.0.0.1:7410".into(),
+                            controls: composer::ComposerControls::default(),
+                            mentions: Vec::new(),
+                        };
+                        draw_agents_page(ui, &t, &page, &mut view, &mut draft, &slot, false);
+                    });
+                },
+            );
+            let painted = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                painted.contains("pid 40 hello") || painted.contains("pid 40"),
+                "{size:?}: {painted}"
+            );
+            assert!(!painted.contains("Ready - grok-4"), "{size:?}");
+            assert!(painted.contains("Map & Audit Memory"), "{size:?}");
+        }
     }
 
     #[test]
