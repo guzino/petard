@@ -205,17 +205,11 @@ pub fn parse_blocks(input: &str) -> Vec<Block> {
             continue;
         }
 
-        // Unordered list: - item or * item
+        // Unordered list: - item or * item. Blank lines and wrapped sentences
+        // stay in the same list so a later item is not painted as its own list.
         if parse_unordered_item(trimmed).is_some() {
-            let mut items = Vec::new();
-            while i < lines.len() {
-                if let Some(item) = parse_unordered_item(lines[i].trim()) {
-                    items.push(item.to_string());
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
+            let (items, next) = collect_list(&lines, i, ListKind::Unordered);
+            i = next;
             blocks.push(Block::List {
                 ordered: false,
                 items,
@@ -223,17 +217,11 @@ pub fn parse_blocks(input: &str) -> Vec<Block> {
             continue;
         }
 
-        // Ordered list: 1. item
+        // Ordered list: 1. item. The source marker is not the counter. Models
+        // often write every step as "1." with a blank line or a sentence between.
         if parse_ordered_item(trimmed).is_some() {
-            let mut items = Vec::new();
-            while i < lines.len() {
-                if let Some(item) = parse_ordered_item(lines[i].trim()) {
-                    items.push(item.to_string());
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
+            let (items, next) = collect_list(&lines, i, ListKind::Ordered);
+            i = next;
             blocks.push(Block::List {
                 ordered: true,
                 items,
@@ -335,6 +323,93 @@ fn parse_ordered_item(trimmed: &str) -> Option<&str> {
     }
     let rest = &trimmed[digits..];
     rest.strip_prefix(". ").map(str::trim)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    Unordered,
+    Ordered,
+}
+
+/// One list, including items split by a blank line or a following sentence.
+/// A heading, fence, rule, quote, or the other list kind still ends it.
+fn collect_list(lines: &[&str], start: usize, kind: ListKind) -> (Vec<String>, usize) {
+    let Some(first) = item_text(lines[start], kind) else {
+        return (Vec::new(), start);
+    };
+    let mut items = vec![first.to_string()];
+    let mut i = start + 1;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim().is_empty() {
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim().is_empty() {
+                j += 1;
+            }
+            if j < lines.len() && sibling_item(lines[j], kind).is_some() {
+                i = j;
+                continue;
+            }
+            break;
+        }
+        if let Some(item) = sibling_item(line, kind) {
+            items.push(item.to_string());
+            i += 1;
+            continue;
+        }
+        if ends_list(line) {
+            break;
+        }
+        let extra = line.trim();
+        if let Some(last) = items.last_mut() {
+            if !extra.is_empty() {
+                if !last.is_empty() {
+                    last.push(' ');
+                }
+                last.push_str(extra);
+            }
+        }
+        i += 1;
+    }
+    (items, i)
+}
+
+fn item_text(line: &str, kind: ListKind) -> Option<&str> {
+    let trimmed = line.trim();
+    match kind {
+        ListKind::Unordered => parse_unordered_item(trimmed),
+        ListKind::Ordered => parse_ordered_item(trimmed),
+    }
+}
+
+/// A same-kind marker indented at most three spaces. Deeper markers stay
+/// inside the current item instead of starting a new counter.
+fn sibling_item(line: &str, kind: ListKind) -> Option<&str> {
+    if line.starts_with('\t') {
+        return None;
+    }
+    let indent = line.bytes().take_while(|b| *b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    item_text(line, kind)
+}
+
+fn ends_list(line: &str) -> bool {
+    if line.starts_with('\t') {
+        return false;
+    }
+    let indent = line.bytes().take_while(|b| *b == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let trimmed = line.trim();
+    trimmed.starts_with("```")
+        || trimmed.starts_with('>')
+        || is_horizontal_rule(trimmed)
+        || parse_heading(trimmed).is_some()
+        || parse_unordered_item(trimmed).is_some()
+        || parse_ordered_item(trimmed).is_some()
 }
 
 /// Tokenizes one line of code into `(slice, SyntaxRole)` spans for dark-neon tinting.
@@ -1117,6 +1192,8 @@ pub fn render(
                         for (n, item) in items.into_iter().enumerate() {
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
+                                // Count items in this list. Ignore the source marker so
+                                // a run of "1." lines still reads 1, 2, 3.
                                 let bullet = if ordered {
                                     format!("{}.", n + 1)
                                 } else {
@@ -1541,6 +1618,102 @@ int sum(int n) { return n; }
             &blocks[7],
             Block::CodeFence { lang: Some(l), .. } if l == "c"
         ));
+    }
+
+    #[test]
+    fn ordered_items_stay_one_list_when_split_by_blanks_or_sentences() {
+        let src = "\
+1. Create a fine-grained token
+Go to Developer settings.
+
+1. Store the token
+
+1. Use it for git push
+
+Not a step.
+
+- alpha
+
+- beta
+";
+        let blocks = parse_blocks(src);
+        assert!(
+            matches!(
+                &blocks[0],
+                Block::List { ordered: true, items }
+                    if items == &vec![
+                        "Create a fine-grained token Go to Developer settings.".to_string(),
+                        "Store the token".to_string(),
+                        "Use it for git push".to_string(),
+                    ]
+            ),
+            "{blocks:?}"
+        );
+        assert!(matches!(&blocks[1], Block::Paragraph(p) if p == "Not a step."));
+        assert!(matches!(
+            &blocks[2],
+            Block::List { ordered: false, items } if items == &vec!["alpha".to_string(), "beta".to_string()]
+        ));
+    }
+
+    #[test]
+    fn a_heading_starts_a_fresh_ordered_list() {
+        let src = "1. one\n\n1. two\n\n# Next\n\n1. again\n";
+        let blocks = parse_blocks(src);
+        assert!(matches!(
+            &blocks[0],
+            Block::List { ordered: true, items } if items.len() == 2
+        ));
+        assert!(matches!(&blocks[1], Block::Heading { level: 1, .. }));
+        assert!(matches!(
+            &blocks[2],
+            Block::List { ordered: true, items } if items == &vec!["again".to_string()]
+        ));
+    }
+
+    #[test]
+    fn ordered_list_counters_increment_and_bullets_stay_bullets() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let md = "\
+1. Create a fine-grained token
+Go to Developer settings.
+
+1. Store the token
+
+1. Use it for git push
+
+- alpha
+
+- beta
+";
+        let mut expanded = HashSet::new();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render(ui, &t, "m", md, None, &mut expanded);
+            });
+        });
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        let numbers: Vec<&str> = texts
+            .iter()
+            .filter_map(|s| {
+                let s = s.trim();
+                (s.ends_with('.') && s.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                    .then_some(s)
+            })
+            .collect();
+        assert_eq!(numbers, ["1.", "2.", "3."], "{texts:?}");
+        assert!(
+            texts.iter().filter(|s| s.trim() == "-").count() >= 2,
+            "{texts:?}"
+        );
     }
 
     #[test]
