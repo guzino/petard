@@ -70,7 +70,7 @@ pub const TOOL_RESULT_MAX_CHARS_WORKSPACE_READ: usize = 32_000;
 pub fn tool_result_max_chars(tool_name: &str, mechanical: bool) -> usize {
     if matches!(
         tool_name,
-        "workspace_read" | "facts_read" | "web_fetch"
+        "workspace_read" | "facts_read" | "web_fetch" | "github_read"
     ) {
         TOOL_RESULT_MAX_CHARS_WORKSPACE_READ
     } else if mechanical {
@@ -1266,7 +1266,7 @@ pub fn is_host_local_tool(name: &str) -> bool {
     is_workspace_tool(name)
         || matches!(
             name,
-            "exec_build" | "exec_test" | "run_binary" | "facts_read" | "web_fetch"
+            "exec_build" | "exec_test" | "run_binary" | "facts_read" | "web_fetch" | "github_read"
         )
 }
 
@@ -1361,6 +1361,9 @@ pub fn host_local_tool_schemas() -> Vec<Value> {
     if crate::web_fetch::is_enabled() {
         tools.push(crate::web_fetch::tool_schema());
     }
+    if crate::github::is_enabled() {
+        tools.push(crate::github::tool_schema());
+    }
     tools
 }
 
@@ -1389,6 +1392,7 @@ pub fn system_prompt(
          - State: get_regs/set_regs, read_memory/write_memory, maps, evaluate\n\
          - Workspace: workspace_list/read/write (paths relative to project root)\n\
          - Web: web_fetch (read public HTTP/HTTPS URLs)\n\
+         - GitHub: github_read (read public or private GitHub issues, PRs, comments, and repo metadata)\n\
          - Evidence: snapshot_ir / project\n\
          \n\
          Required loop (do not skip steps):\n\
@@ -1607,6 +1611,7 @@ pub fn is_parallel_safe_tool(name: &str) -> bool {
             | "workspace_read"
             | "facts_read"
             | "web_fetch"
+            | "github_read"
             | "get_regs"
             | "maps"
             | "read_memory"
