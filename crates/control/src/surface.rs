@@ -397,6 +397,12 @@ async fn handle_conn(
         .await;
         return write_http(&mut stream, reply.status, reply.content_type, &reply.body).await;
     }
+    if method_of(&req) == "GET" {
+        if let Some(rev) = export_files_rev(path) {
+            let reply = get_export_files(rev, query, &state).await;
+            return write_http(&mut stream, reply.status, reply.content_type, &reply.body).await;
+        }
+    }
     if let Some(rel) = path.strip_prefix("/review/") {
         return serve_review_file(&mut stream, &review, rel).await;
     }
@@ -413,6 +419,38 @@ fn index_status_subpath(path: &str) -> Option<&str> {
 /// containing `/` reach the host intact.
 fn facts_subpath(path: &str) -> Option<&str> {
     (path == "/api/facts" || path.starts_with("/api/facts/")).then(|| &path["/api".len()..])
+}
+
+fn export_files_rev(path: &str) -> Option<u32> {
+    let rest = path.strip_prefix("/review/revisions/")?;
+    let (rev, tail) = rest.split_once('/')?;
+    if tail != "export-files" {
+        return None;
+    }
+    rev.parse().ok().filter(|n: &u32| *n > 0)
+}
+
+async fn get_export_files(rev: u32, query: &str, state: &Arc<Mutex<AppState>>) -> Reply {
+    let params = parse_query(query);
+    let Some(project_id) = params.get("project_id").cloned().filter(|s| !s.is_empty()) else {
+        return Reply::bad("project_id required");
+    };
+    let Some(worktree_hash) = params
+        .get("worktree_hash")
+        .cloned()
+        .filter(|s| !s.is_empty())
+    else {
+        return Reply::bad("worktree_hash required");
+    };
+    match with_app(state, move |app| {
+        app.review.export_files(&project_id, rev, &worktree_hash)
+    })
+    .await
+    {
+        Ok(Ok(body)) => Reply::ok(body),
+        Ok(Err(err)) => Reply::error(err),
+        Err(reply) => reply,
+    }
 }
 
 fn is_review_api(path: &str) -> bool {
