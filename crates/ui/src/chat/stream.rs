@@ -383,6 +383,21 @@ fn message(
     }
 }
 
+/// `(floor, ceiling)` for a user bubble in a column of `col_w`.
+///
+/// A minimized window reports a column of 0 or a few points. The 48 pt floor must
+/// not sit above that ceiling: `f32::clamp` panics when `min > max`.
+fn user_bubble_span(col_w: f32) -> (f32, f32) {
+    let col_w = if col_w.is_finite() {
+        col_w.max(0.0)
+    } else {
+        0.0
+    };
+    let max_w = (col_w * USER_MAX_FRAC).max(120.0).min(col_w);
+    let floor = 48.0_f32.min(max_w);
+    (floor, max_w)
+}
+
 fn user_message(
     ui: &mut Ui,
     t: &Tokens,
@@ -391,10 +406,17 @@ fn user_message(
     col_w: f32,
     state: &mut StreamState,
 ) {
-    let max_w = (col_w * USER_MAX_FRAC).max(120.0).min(col_w);
+    let (floor, max_w) = user_bubble_span(col_w);
     let font = FontId::proportional(13.0);
     let text_w = ui
-        .fonts(|f| f.layout(msg.text.clone(), font.clone(), t.ink, max_w - 24.0))
+        .fonts(|f| {
+            f.layout(
+                msg.text.clone(),
+                font.clone(),
+                t.ink,
+                (max_w - 24.0).max(0.0),
+            )
+        })
         .size()
         .x;
     let badge = user_status_badge(msg, t);
@@ -405,8 +427,8 @@ fn user_message(
                 .x
         }) + 12.0
     });
-    let pill_w = (text_w.max(badge_w) + 24.0).clamp(48.0, max_w);
-    let inner_w = pill_w - 24.0;
+    let pill_w = (text_w.max(badge_w) + 24.0).clamp(floor, max_w.max(floor));
+    let inner_w = (pill_w - 24.0).max(0.0);
     let left_gap = (col_w - pill_w).max(0.0);
 
     ui.horizontal_top(|ui| {
@@ -1784,5 +1806,32 @@ mod tests {
         let shapes = format!("{:?}", out.shapes);
         assert!(shapes.contains("Approved write_memory 0x401000 (4B)"));
         assert!(shapes.contains("Rejected write_memory 0x402000 out of bounds"));
+    }
+
+    #[test]
+    fn user_bubble_survives_minimized_column() {
+        for col_w in [0.0_f32, 16.0, 32.0, 47.0, f32::NAN] {
+            let (floor, max_w) = user_bubble_span(col_w);
+            assert!(
+                floor <= max_w && floor.is_finite() && max_w.is_finite(),
+                "col {col_w}: floor {floor} ceiling {max_w}"
+            );
+        }
+        let (floor, max_w) = user_bubble_span(760.0);
+        assert!((floor - 48.0).abs() < 1e-3);
+        assert!((max_w - 760.0 * USER_MAX_FRAC).abs() < 1e-3);
+
+        let ctx = egui::Context::default();
+        let mut state = StreamState::default();
+        let msg = ChatMessage::local("user", "inspect the minimized window");
+        for col_w in [0.0_f32, 16.0, 32.0, 47.0, 760.0] {
+            run_stream_at(
+                &ctx,
+                Vec2::new(col_w.max(1.0), 400.0),
+                col_w,
+                std::slice::from_ref(&msg),
+                &mut state,
+            );
+        }
     }
 }
