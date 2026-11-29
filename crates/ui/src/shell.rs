@@ -37,15 +37,38 @@ pub const SHELL_OUTER_Y: f32 = 6.0;
 #[allow(dead_code)]
 pub const SUBHEADER_ISLAND_H: f32 = 38.0;
 
+/// Base obsidian-silk shell fill (`#131419`), lifted above `#09090C` recessed matte islands.
+pub const SHELL_BG: Color32 = Color32::from_rgb(0x13, 0x14, 0x19);
+/// Soft dark tonal fill for reusable islands controls, subtly lifted above `#09090C` islands.
+pub const CONTROL_BG: Color32 = Color32::from_rgb(0x11, 0x15, 0x1E);
+/// Subtle hover lift for reusable islands controls when idle.
+pub const CONTROL_HOVER_BG: Color32 = Color32::from_rgb(0x15, 0x1A, 0x25);
+/// Pressed / active tonal fill for reusable islands controls.
+pub const CONTROL_ACTIVE_BG: Color32 = Color32::from_rgb(0x1B, 0x21, 0x30);
+/// Disabled tonal fill for reusable islands controls.
+pub const CONTROL_DISABLED_BG: Color32 = Color32::from_rgb(0x0E, 0x11, 0x18);
+/// Borderless purple-tinted fill for selected pills (rail rows, segmented controls, dropdown rows).
+pub const CONTROL_SELECTED_BG: Color32 = Color32::from_rgb(0x23, 0x1E, 0x4A);
+/// Comfortable single-line height shared across islands controls.
+pub const CONTROL_HEIGHT: f32 = 28.0;
+
 /// Soft dark tonal fill for reusable themed search fields, subtly lifted above `#09090C` islands
 /// (matches the Chat composer idle dark pill aesthetic).
-pub const SEARCH_INPUT_BG: Color32 = Color32::from_rgb(0x11, 0x15, 0x1E);
+pub const SEARCH_INPUT_BG: Color32 = CONTROL_BG;
 /// Subtle hover lift for the themed search field when idle.
-pub const SEARCH_INPUT_HOVER_BG: Color32 = Color32::from_rgb(0x15, 0x1A, 0x25);
+pub const SEARCH_INPUT_HOVER_BG: Color32 = CONTROL_HOVER_BG;
 /// Rounded pill corner radius for themed search fields.
-pub const SEARCH_INPUT_RADIUS: u8 = 8;
+pub const SEARCH_INPUT_RADIUS: u8 = ISLAND_RADIUS;
 /// Comfortable single-line height for themed search fields.
-pub const SEARCH_INPUT_HEIGHT: f32 = 28.0;
+pub const SEARCH_INPUT_HEIGHT: f32 = CONTROL_HEIGHT;
+
+#[allow(unused_imports)]
+pub use crate::widgets::{
+    themed_button, themed_danger_button, themed_dropdown, themed_primary_button,
+    themed_secondary_button, themed_segmented_control, themed_slider_i32, themed_stepper_i32,
+    themed_text_input, themed_toggle, ButtonVariant, DropdownOption, DropdownResponse,
+    SegmentOption, SegmentedResponse, TextInputOptions, TextInputResponse,
+};
 
 /// Subdivided grid columns for the cached obsidian-silk backdrop mesh.
 pub const BACKDROP_COLS: usize = 32;

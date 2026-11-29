@@ -31,6 +31,7 @@ mod ssh_tunnel;
 mod theme;
 mod titlebar;
 mod transport;
+mod widgets;
 mod window_frame;
 mod workspace_ui;
 

@@ -1,0 +1,1677 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reusable obsidian-silk islands UI primitives shared across Settings, Memory, Facts, and
+//! future forms.
+//!
+//! All primitives follow Petard's islands rules (`docs/islands-design-guideline.md`):
+//! - Controls sit inside `#09090C` matte islands using `#11151E` (`CONTROL_BG`) tonal fills.
+//! - Zero border stroke (`Stroke::NONE`) at rest; a crisp 1 pt purple ring (`t.purple * 0.85`)
+//!   appears only when focused or open.
+//! - Shared `ISLAND_RADIUS` (8 pt) corners and `CONTROL_HEIGHT` (28 pt) single-line rhythm.
+
+use crate::icons::{self, ChevronDir};
+use crate::shell::{
+    CONTROL_ACTIVE_BG, CONTROL_BG, CONTROL_DISABLED_BG, CONTROL_HEIGHT, CONTROL_HOVER_BG,
+    CONTROL_SELECTED_BG, ISLAND_RADIUS, SHELL_BG,
+};
+use crate::theme::Tokens;
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout, Margin,
+    Modifiers, Order, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
+    UiBuilder, Vec2,
+};
+use std::hash::Hash;
+use std::ops::RangeInclusive;
+
+/// Visual emphasis variant for [`themed_button`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonVariant {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+/// Options for [`themed_text_input`].
+#[derive(Debug, Clone, Copy)]
+pub struct TextInputOptions<'a> {
+    pub placeholder: &'a str,
+    pub width: f32,
+    pub password: bool,
+    pub clearable: bool,
+    pub monospace: bool,
+}
+
+impl<'a> TextInputOptions<'a> {
+    pub fn new(placeholder: &'a str, width: f32) -> Self {
+        Self {
+            placeholder,
+            width,
+            password: false,
+            clearable: false,
+            monospace: false,
+        }
+    }
+
+    pub fn password(mut self, password: bool) -> Self {
+        self.password = password;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn clearable(mut self, clearable: bool) -> Self {
+        self.clearable = clearable;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn monospace(mut self, monospace: bool) -> Self {
+        self.monospace = monospace;
+        self
+    }
+}
+
+/// Output from [`themed_text_input`].
+#[derive(Debug)]
+pub struct TextInputResponse {
+    #[allow(dead_code)]
+    pub rect: Rect,
+    pub text_response: Response,
+    #[allow(dead_code)]
+    pub clear_rect: Option<Rect>,
+    #[allow(dead_code)]
+    pub cleared: bool,
+}
+
+/// Reusable islands-themed single-line text or password input.
+///
+/// Renders a `#11151E` tonal pill with `Stroke::NONE` at rest, hover lift `#151A25`, and a 1 pt
+/// purple focus ring when focused. Generalizes `shell::themed_search_input` for general forms.
+pub fn themed_text_input(
+    ui: &mut Ui,
+    t: &Tokens,
+    id_salt: impl Hash,
+    value: &mut String,
+    opts: TextInputOptions<'_>,
+) -> TextInputResponse {
+    let w = opts.width.max(88.0);
+    let (rect, outer_resp) = ui.allocate_exact_size(Vec2::new(w, CONTROL_HEIGHT), Sense::click());
+    let bg_idx = ui.painter().add(Shape::Noop);
+
+    let has_text = !value.is_empty();
+    let show_clear = opts.clearable && has_text;
+    let left_pad = 10.0;
+    let right_pad = if show_clear { 26.0 } else { 10.0 };
+    let edit_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + left_pad, rect.top() + 2.0),
+        Pos2::new(
+            (rect.right() - right_pad).max(rect.left() + left_pad + 16.0),
+            rect.bottom() - 2.0,
+        ),
+    );
+
+    let edit_id = ui.make_persistent_id(id_salt);
+    let font = if opts.monospace {
+        FontId::monospace(12.0)
+    } else {
+        FontId::proportional(12.5)
+    };
+    let mut edit_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(edit_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    edit_ui.set_clip_rect(edit_rect.intersect(ui.clip_rect()));
+    let text_response = edit_ui.add_sized(
+        edit_rect.size(),
+        egui::TextEdit::singleline(value)
+            .id(edit_id)
+            .password(opts.password)
+            .frame(false)
+            .font(font)
+            .text_color(t.ink)
+            .hint_text(
+                RichText::new(opts.placeholder)
+                    .size(12.5)
+                    .color(t.muted.gamma_multiply(0.85)),
+            ),
+    );
+
+    let mut cleared = false;
+    let mut clear_rect = None;
+    if show_clear {
+        let cr = Rect::from_center_size(
+            Pos2::new(rect.right() - 13.0, rect.center().y),
+            Vec2::splat(18.0),
+        );
+        clear_rect = Some(cr);
+        let clear_resp = ui
+            .interact(cr, edit_id.with("clear"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Clear");
+        if clear_resp.hovered() {
+            ui.painter()
+                .rect_filled(cr, CornerRadius::same(5), t.bg_elevated);
+        }
+        icons::paint_clear_x_icon(
+            ui.painter(),
+            cr.center(),
+            3.2,
+            if clear_resp.hovered() { t.ink } else { t.muted },
+        );
+        if clear_resp.clicked() {
+            value.clear();
+            cleared = true;
+            ui.memory_mut(|m| m.request_focus(edit_id));
+        }
+    }
+
+    if outer_resp.clicked() && !cleared {
+        ui.memory_mut(|m| m.request_focus(edit_id));
+    }
+
+    if (text_response.has_focus() || text_response.lost_focus())
+        && ui.input(|i| i.key_pressed(Key::Escape))
+    {
+        if opts.clearable && !value.is_empty() {
+            value.clear();
+            cleared = true;
+        }
+        ui.memory_mut(|m| m.surrender_focus(edit_id));
+    }
+
+    let has_focus = ui.memory(|m| m.has_focus(edit_id));
+    let hovered = outer_resp.hovered() || text_response.hovered() || ui.rect_contains_pointer(rect);
+    let fill = if has_focus || !hovered {
+        CONTROL_BG
+    } else {
+        CONTROL_HOVER_BG
+    };
+    let radius = CornerRadius::same(ISLAND_RADIUS);
+    ui.painter()
+        .set(bg_idx, Shape::rect_filled(rect, radius, fill));
+    if has_focus {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
+            StrokeKind::Inside,
+        );
+    }
+
+    TextInputResponse {
+        rect,
+        text_response,
+        clear_rect,
+        cleared,
+    }
+}
+
+/// Islands-themed switch with checkbox semantics (`checked` toggles on click or Space/Enter).
+pub fn themed_toggle(
+    ui: &mut Ui,
+    t: &Tokens,
+    id_salt: impl Hash,
+    checked: &mut bool,
+    label: &str,
+) -> Response {
+    const TRACK_W: f32 = 34.0;
+    const TRACK_H: f32 = 18.0;
+    const GAP: f32 = 8.0;
+
+    let avail_w = ui.available_width().max(TRACK_W);
+    let label_max_w = (avail_w - TRACK_W - GAP).max(0.0);
+    let font = FontId::proportional(12.5);
+    let galley = if label.is_empty() {
+        None
+    } else {
+        Some(
+            ui.painter()
+                .layout(label.to_string(), font, t.ink, label_max_w.max(60.0)),
+        )
+    };
+
+    let label_size = galley.as_ref().map_or(Vec2::ZERO, |g| g.size());
+    let total_w = if galley.is_some() {
+        (TRACK_W + GAP + label_size.x).min(avail_w)
+    } else {
+        TRACK_W
+    };
+    let total_h = label_size.y.max(CONTROL_HEIGHT);
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+    let id = ui.make_persistent_id(id_salt);
+    let mut resp = ui.interact(rect, id, Sense::click());
+    let clicked = resp.clicked()
+        || (resp.has_focus()
+            && ui.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter)));
+    if clicked {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+
+    let hovered = resp.hovered();
+    let focused = resp.has_focus();
+    if ui.is_rect_visible(rect) {
+        let track_rect = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.center().y - TRACK_H * 0.5),
+            Vec2::new(TRACK_W, TRACK_H),
+        );
+        let track_fill = if *checked {
+            if hovered {
+                Color32::from_rgb(0x8D, 0x70, 0xFF)
+            } else {
+                t.purple
+            }
+        } else if hovered {
+            CONTROL_HOVER_BG
+        } else {
+            CONTROL_BG
+        };
+        let track_radius = CornerRadius::same((TRACK_H * 0.5) as u8);
+        ui.painter()
+            .rect_filled(track_rect, track_radius, track_fill);
+        if focused {
+            ui.painter().rect_stroke(
+                track_rect.expand(1.0),
+                CornerRadius::same((TRACK_H * 0.5 + 1.0) as u8),
+                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
+                StrokeKind::Inside,
+            );
+        }
+
+        let thumb_x = if *checked {
+            track_rect.right() - TRACK_H * 0.5
+        } else {
+            track_rect.left() + TRACK_H * 0.5
+        };
+        let thumb_color = if *checked {
+            Color32::from_rgb(0xF6, 0xF7, 0xFB)
+        } else if hovered {
+            t.ink
+        } else {
+            t.muted
+        };
+        ui.painter()
+            .circle_filled(Pos2::new(thumb_x, track_rect.center().y), 6.5, thumb_color);
+
+        if let Some(g) = galley {
+            let text_pos = Pos2::new(track_rect.right() + GAP, rect.center().y - g.size().y * 0.5);
+            let text_col = if hovered || *checked {
+                t.ink
+            } else {
+                t.ink.gamma_multiply(0.88)
+            };
+            ui.painter().galley(text_pos, g, text_col);
+        }
+    }
+
+    resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    resp
+}
+
+/// One mutual-exclusion option in [`themed_segmented_control`].
+#[derive(Debug, Clone, Copy)]
+pub struct SegmentOption<'a, T: Copy + PartialEq> {
+    pub value: T,
+    pub label: &'a str,
+    pub short_label: Option<&'a str>,
+    pub tooltip: Option<&'a str>,
+}
+
+impl<'a, T: Copy + PartialEq> SegmentOption<'a, T> {
+    pub const fn new(value: T, label: &'a str) -> Self {
+        Self {
+            value,
+            label,
+            short_label: None,
+            tooltip: None,
+        }
+    }
+
+    pub const fn short(mut self, short_label: &'a str) -> Self {
+        self.short_label = Some(short_label);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub const fn tooltip(mut self, tooltip: &'a str) -> Self {
+        self.tooltip = Some(tooltip);
+        self
+    }
+}
+
+/// Output from [`themed_segmented_control`].
+#[derive(Debug)]
+pub struct SegmentedResponse {
+    #[allow(dead_code)]
+    pub rect: Rect,
+    pub changed: bool,
+    #[allow(dead_code)]
+    pub segment_rects: Vec<Rect>,
+}
+
+/// Borderless tonal mutual-exclusion segmented control.
+///
+/// Renders a `#11151E` container pill (`CornerRadius::same(ISLAND_RADIUS)`, `Stroke::NONE`) with
+/// a `#231E4A` selected segment pill. Automatically switches to `short_label` when full labels
+/// exceed available width (attaching the full label as a tooltip) and wraps cleanly onto a second
+/// row inside the container when narrow viewports cannot fit all segments on one line.
+pub fn themed_segmented_control<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    t: &Tokens,
+    id_salt: impl Hash,
+    current: &mut T,
+    options: &[SegmentOption<'_, T>],
+) -> SegmentedResponse {
+    if options.is_empty() {
+        return SegmentedResponse {
+            rect: Rect::NOTHING,
+            changed: false,
+            segment_rects: Vec::new(),
+        };
+    }
+
+    const PAD: f32 = 3.0;
+    const SEG_GAP: f32 = 2.0;
+    const SEG_H: f32 = CONTROL_HEIGHT - PAD * 2.0;
+    const SEG_PAD_X: f32 = 9.0;
+
+    let avail_w = ui.available_width().max(80.0);
+    let inner_avail = (avail_w - PAD * 2.0).max(60.0);
+    let font = FontId::proportional(12.0);
+
+    let measure = |text: &str| -> f32 {
+        ui.fonts(|f| {
+            f.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        }) + SEG_PAD_X * 2.0
+    };
+
+    let full_widths: Vec<f32> = options.iter().map(|o| measure(o.label)).collect();
+    let full_row_w: f32 =
+        full_widths.iter().sum::<f32>() + SEG_GAP * (options.len().saturating_sub(1) as f32);
+
+    let use_short = full_row_w > inner_avail && options.iter().any(|o| o.short_label.is_some());
+    let chosen_labels: Vec<&str> = options
+        .iter()
+        .map(|o| {
+            if use_short {
+                o.short_label.unwrap_or(o.label)
+            } else {
+                o.label
+            }
+        })
+        .collect();
+    let seg_widths: Vec<f32> = chosen_labels.iter().map(|lbl| measure(lbl)).collect();
+
+    // Pack segments into 1 or more rows so labels never clip or collide.
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut cur_row: Vec<usize> = Vec::new();
+    let mut cur_w = 0.0_f32;
+    for (idx, &w) in seg_widths.iter().enumerate() {
+        let next_w = if cur_row.is_empty() {
+            w
+        } else {
+            cur_w + SEG_GAP + w
+        };
+        if !cur_row.is_empty() && next_w > inner_avail {
+            rows.push(cur_row);
+            cur_row = vec![idx];
+            cur_w = w;
+        } else {
+            cur_row.push(idx);
+            cur_w = next_w;
+        }
+    }
+    if !cur_row.is_empty() {
+        rows.push(cur_row);
+    }
+
+    let max_row_w = rows
+        .iter()
+        .map(|r| {
+            r.iter().map(|&i| seg_widths[i]).sum::<f32>()
+                + SEG_GAP * (r.len().saturating_sub(1) as f32)
+        })
+        .fold(0.0_f32, f32::max);
+    let container_w = (max_row_w + PAD * 2.0).min(avail_w).max(60.0);
+    let container_h =
+        PAD * 2.0 + rows.len() as f32 * SEG_H + SEG_GAP * (rows.len().saturating_sub(1) as f32);
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(container_w, container_h), Sense::hover());
+    let base_id = ui.make_persistent_id(id_salt);
+    let radius = CornerRadius::same(ISLAND_RADIUS);
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, radius, CONTROL_BG);
+    }
+
+    let mut changed = false;
+    let mut segment_rects = vec![Rect::NOTHING; options.len()];
+    let inner_w = (rect.width() - PAD * 2.0).max(1.0);
+    let single_row_total = rows.len() == 1;
+
+    for (row_idx, row) in rows.iter().enumerate() {
+        let y = rect.top() + PAD + row_idx as f32 * (SEG_H + SEG_GAP);
+        let row_nat_w: f32 = row.iter().map(|&i| seg_widths[i]).sum::<f32>()
+            + SEG_GAP * (row.len().saturating_sub(1) as f32);
+        let scale = if row_nat_w > inner_w && row_nat_w > 0.0 {
+            inner_w / row_nat_w
+        } else {
+            1.0
+        };
+        let extra = if !single_row_total && row_nat_w < inner_w && !row.is_empty() {
+            (inner_w - row_nat_w) / row.len() as f32
+        } else {
+            0.0
+        };
+
+        let mut x = rect.left() + PAD;
+        for &idx in row {
+            let seg_w = (seg_widths[idx] * scale + extra).max(20.0);
+            let seg_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(seg_w, SEG_H));
+            x = seg_rect.right() + SEG_GAP;
+            segment_rects[idx] = seg_rect;
+
+            let opt = &options[idx];
+            let selected = *current == opt.value;
+            let seg_id = base_id.with(idx);
+            let mut resp = ui
+                .interact(seg_rect, seg_id, Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if let Some(tip) = opt.tooltip {
+                resp = resp.on_hover_text(tip);
+            } else if use_short && chosen_labels[idx] != opt.label {
+                resp = resp.on_hover_text(opt.label);
+            }
+
+            let activated = resp.clicked()
+                || (resp.has_focus()
+                    && ui.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter)));
+            if activated && !selected {
+                *current = opt.value;
+                changed = true;
+            }
+
+            if ui.is_rect_visible(seg_rect) {
+                let hovered = resp.hovered();
+                let seg_fill = if selected {
+                    CONTROL_SELECTED_BG
+                } else if hovered {
+                    CONTROL_HOVER_BG
+                } else {
+                    Color32::TRANSPARENT
+                };
+                if seg_fill != Color32::TRANSPARENT {
+                    ui.painter()
+                        .rect_filled(seg_rect, CornerRadius::same(6), seg_fill);
+                }
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        seg_rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
+                        StrokeKind::Inside,
+                    );
+                }
+                let text_col = if selected || hovered { t.ink } else { t.muted };
+                let label_text = fit_single_line(
+                    ui,
+                    chosen_labels[idx],
+                    &font,
+                    (seg_rect.width() - 6.0).max(8.0),
+                );
+                ui.painter().text(
+                    seg_rect.center(),
+                    Align2::CENTER_CENTER,
+                    label_text,
+                    font.clone(),
+                    text_col,
+                );
+            }
+        }
+    }
+
+    SegmentedResponse {
+        rect,
+        changed,
+        segment_rects,
+    }
+}
+
+/// One option in [`themed_dropdown`].
+#[derive(Debug, Clone, Copy)]
+pub struct DropdownOption<'a> {
+    pub value: &'a str,
+    pub label: &'a str,
+}
+
+impl<'a> DropdownOption<'a> {
+    pub const fn new(value: &'a str, label: &'a str) -> Self {
+        Self { value, label }
+    }
+}
+
+/// Output from [`themed_dropdown`].
+#[derive(Debug)]
+pub struct DropdownResponse {
+    #[allow(dead_code)]
+    pub rect: Rect,
+    pub changed: bool,
+    #[allow(dead_code)]
+    pub open: bool,
+}
+
+/// Borderless tonal select menu replacing raw `egui::ComboBox`.
+///
+/// Trigger pill uses `#11151E` (`CONTROL_BG`), `Stroke::NONE` at rest, purple focus/open ring,
+/// and a crisp geometric chevron. Popup menu floats without outer borders and highlights the
+/// selected option with `#231E4A` and a trailing geometric checkmark.
+pub fn themed_dropdown(
+    ui: &mut Ui,
+    t: &Tokens,
+    id_salt: impl Hash,
+    selected: &mut String,
+    options: &[DropdownOption<'_>],
+    width: f32,
+) -> DropdownResponse {
+    let w = width.max(96.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, CONTROL_HEIGHT), Sense::hover());
+    let trigger_id = ui.make_persistent_id(id_salt);
+    let popup_id = trigger_id.with("popup");
+
+    let resp = ui
+        .interact(rect, trigger_id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if resp.clicked()
+        || (resp.has_focus()
+            && ui.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter)))
+    {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+
+    let mut is_open = ui.memory(|m| m.is_popup_open(popup_id));
+    if is_open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        ui.memory_mut(|m| m.close_popup());
+        is_open = false;
+    }
+
+    let current_label = options
+        .iter()
+        .find(|o| o.value == selected.as_str())
+        .map_or(selected.as_str(), |o| o.label);
+
+    let radius = CornerRadius::same(ISLAND_RADIUS);
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let fill = if hovered && !is_open {
+            CONTROL_HOVER_BG
+        } else {
+            CONTROL_BG
+        };
+        ui.painter().rect_filled(rect, radius, fill);
+        if is_open || resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
+                StrokeKind::Inside,
+            );
+        }
+        let font = FontId::proportional(12.5);
+        let text_max_w = (rect.width() - 32.0).max(12.0);
+        let fitted = fit_single_line(ui, current_label, &font, text_max_w);
+        ui.painter().text(
+            Pos2::new(rect.left() + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            fitted,
+            font,
+            t.ink,
+        );
+        icons::paint_chevron(
+            ui.painter(),
+            Pos2::new(rect.right() - 13.0, rect.center().y),
+            if is_open {
+                ChevronDir::Up
+            } else {
+                ChevronDir::Down
+            },
+            7.0,
+            if is_open || hovered { t.ink } else { t.muted },
+        );
+    }
+
+    let mut changed = false;
+    if is_open {
+        let row_h = 26.0_f32;
+        let est_h = options.len() as f32 * row_h + 8.0;
+        let screen = ui.ctx().screen_rect();
+        let pos =
+            if rect.bottom() + 4.0 + est_h > screen.bottom() && rect.top() - 4.0 - est_h >= 0.0 {
+                Pos2::new(rect.left(), rect.top() - 4.0 - est_h)
+            } else {
+                Pos2::new(rect.left(), rect.bottom() + 4.0)
+            };
+        let popup_w = rect.width().max(140.0);
+
+        let area_resp = egui::Area::new(popup_id)
+            .order(Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(pos)
+            .show(ui.ctx(), |ui| {
+                Frame::NONE
+                    .fill(SHELL_BG)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(radius)
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 14,
+                        spread: 0,
+                        color: Color32::from_black_alpha(120),
+                    })
+                    .inner_margin(Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.set_min_width(popup_w - 8.0);
+                        ui.set_max_width(popup_w - 8.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                        for (idx, opt) in options.iter().enumerate() {
+                            let row_w = popup_w - 8.0;
+                            let (row_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+                            let row_resp = ui
+                                .interact(row_rect, popup_id.with(idx), Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            let is_sel = selected.as_str() == opt.value;
+                            let fill = if is_sel {
+                                CONTROL_SELECTED_BG
+                            } else if row_resp.hovered() {
+                                CONTROL_HOVER_BG
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            if fill != Color32::TRANSPARENT {
+                                ui.painter()
+                                    .rect_filled(row_rect, CornerRadius::same(6), fill);
+                            }
+                            let text_col = if is_sel || row_resp.hovered() {
+                                t.ink
+                            } else {
+                                t.muted
+                            };
+                            ui.painter().text(
+                                Pos2::new(row_rect.left() + 8.0, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                opt.label,
+                                FontId::proportional(12.5),
+                                text_col,
+                            );
+                            if is_sel {
+                                icons::paint_check_icon(
+                                    ui.painter(),
+                                    Pos2::new(row_rect.right() - 12.0, row_rect.center().y),
+                                    t.purple,
+                                );
+                            }
+                            if row_resp.clicked() {
+                                if selected.as_str() != opt.value {
+                                    *selected = opt.value.to_string();
+                                    changed = true;
+                                }
+                                ui.memory_mut(|m| m.close_popup());
+                                is_open = false;
+                            }
+                        }
+                    });
+            });
+
+        // Close on click outside both trigger and popup menu.
+        if is_open
+            && !resp.clicked()
+            && ui.input(|i| i.pointer.any_pressed())
+            && !ui.rect_contains_pointer(rect)
+            && !ui.rect_contains_pointer(area_resp.response.rect)
+        {
+            ui.memory_mut(|m| m.close_popup());
+            is_open = false;
+        }
+    }
+
+    DropdownResponse {
+        rect,
+        changed,
+        open: is_open,
+    }
+}
+
+/// Reusable islands-themed button (`Primary`, `Secondary`, or `Danger`).
+///
+/// Zero border at rest (`Stroke::NONE`), `ISLAND_RADIUS` corners, purple focus ring when focused.
+pub fn themed_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    label: &str,
+    variant: ButtonVariant,
+    enabled: bool,
+) -> Response {
+    let font = FontId::proportional(12.5);
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let w = (text_w + 24.0)
+        .min(ui.available_width().max(40.0))
+        .max(40.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, CONTROL_HEIGHT), sense);
+
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && resp.hovered();
+        let active = enabled && resp.is_pointer_button_down_on();
+        let (fill, text_col) = if !enabled {
+            match variant {
+                ButtonVariant::Primary => {
+                    (t.purple.gamma_multiply(0.22), t.muted.gamma_multiply(0.75))
+                }
+                ButtonVariant::Secondary | ButtonVariant::Danger => {
+                    (CONTROL_DISABLED_BG, t.muted.gamma_multiply(0.55))
+                }
+            }
+        } else {
+            match variant {
+                ButtonVariant::Primary => {
+                    let bg = if active {
+                        t.purple_deep
+                    } else if hovered {
+                        Color32::from_rgb(0x8D, 0x70, 0xFF)
+                    } else {
+                        t.purple
+                    };
+                    (bg, Color32::from_rgb(0xF6, 0xF7, 0xFB))
+                }
+                ButtonVariant::Secondary => {
+                    let bg = if active {
+                        CONTROL_ACTIVE_BG
+                    } else if hovered {
+                        CONTROL_HOVER_BG
+                    } else {
+                        CONTROL_BG
+                    };
+                    (bg, t.ink)
+                }
+                ButtonVariant::Danger => {
+                    let bg = if active {
+                        t.danger.gamma_multiply(0.42)
+                    } else if hovered {
+                        t.danger.gamma_multiply(0.30)
+                    } else {
+                        t.danger.gamma_multiply(0.18)
+                    };
+                    let fg = if hovered || active { t.ink } else { t.danger };
+                    (bg, fg)
+                }
+            }
+        };
+
+        let radius = CornerRadius::same(ISLAND_RADIUS);
+        ui.painter().rect_filled(rect, radius, fill);
+        if enabled && resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
+                StrokeKind::Inside,
+            );
+        }
+        let fitted = fit_single_line(ui, label, &font, (rect.width() - 12.0).max(12.0));
+        ui.painter()
+            .text(rect.center(), Align2::CENTER_CENTER, fitted, font, text_col);
+    }
+
+    if enabled {
+        resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Primary call-to-action button (purple fill, zero border at rest).
+pub fn themed_primary_button(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) -> Response {
+    themed_button(ui, t, label, ButtonVariant::Primary, enabled)
+}
+
+/// Secondary tonal button (`#11151E` fill, zero border at rest).
+pub fn themed_secondary_button(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) -> Response {
+    themed_button(ui, t, label, ButtonVariant::Secondary, enabled)
+}
+
+/// Destructive tonal button (crimson tint, zero border at rest).
+pub fn themed_danger_button(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) -> Response {
+    themed_button(ui, t, label, ButtonVariant::Danger, enabled)
+}
+
+/// Islands-themed stepped integer slider with inline readout (replaces raw `egui::Slider`).
+#[allow(clippy::too_many_arguments)]
+pub fn themed_slider_i32(
+    ui: &mut Ui,
+    t: &Tokens,
+    id_salt: impl Hash,
+    value: &mut i32,
+    range: RangeInclusive<i32>,
+    step: i32,
+    suffix: &str,
+    width: f32,
+) -> Response {
+    let min_v = *range.start();
+    let max_v = (*range.end()).max(min_v);
+    let step = step.max(1);
+    *value = (*value).clamp(min_v, max_v);
+
+    let readout = format!("{value}{suffix}");
+    let font = FontId::proportional(12.0);
+    let max_readout_w = ui
+        .fonts(|f| {
+            f.layout_no_wrap(format!("{max_v}{suffix}"), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+        .max(36.0);
+    let total_w = width
+        .max(max_readout_w + 64.0)
+        .min(ui.available_width().max(80.0));
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, CONTROL_HEIGHT), Sense::hover());
+    let id = ui.make_persistent_id(id_salt);
+    let track_left = rect.left() + 8.0;
+    let track_right = (rect.right() - max_readout_w - 14.0).max(track_left + 32.0);
+    let track_rect = Rect::from_min_max(
+        Pos2::new(track_left, rect.center().y - 2.5),
+        Pos2::new(track_right, rect.center().y + 2.5),
+    );
+
+    let mut resp = ui.interact(rect, id, Sense::click_and_drag());
+    let mut next_val = *value;
+    if (resp.dragged() || resp.clicked()) && max_v > min_v {
+        if let Some(pos) = resp
+            .interact_pointer_pos()
+            .or_else(|| ui.ctx().pointer_interact_pos())
+        {
+            let frac = ((pos.x - track_left) / (track_right - track_left).max(1.0)).clamp(0.0, 1.0);
+            let raw = min_v as f32 + frac * (max_v - min_v) as f32;
+            let snapped = min_v + (((raw - min_v as f32) / step as f32).round() as i32) * step;
+            next_val = snapped.clamp(min_v, max_v);
+        }
+    }
+    if resp.has_focus() {
+        if ui.input(|i| i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowDown)) {
+            next_val = (*value - step).clamp(min_v, max_v);
+        } else if ui.input(|i| i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowUp)) {
+            next_val = (*value + step).clamp(min_v, max_v);
+        }
+    }
+    if next_val != *value {
+        *value = next_val;
+        resp.mark_changed();
+    }
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let dragged = resp.dragged();
+        let frac = if max_v > min_v {
+            (*value - min_v) as f32 / (max_v - min_v) as f32
+        } else {
+            0.0
+        };
+        let thumb_x = track_left + frac * (track_right - track_left);
+
+        // Background track pill.
+        ui.painter().rect_filled(
+            track_rect,
+            CornerRadius::same(3),
+            if hovered {
+                CONTROL_HOVER_BG
+            } else {
+                CONTROL_BG
+            },
+        );
+        // Active filled track segment.
+        let active_rect = Rect::from_min_max(
+            track_rect.min,
+            Pos2::new(thumb_x.max(track_rect.left()), track_rect.bottom()),
+        );
+        if active_rect.width() > 0.5 {
+            ui.painter()
+                .rect_filled(active_rect, CornerRadius::same(3), t.purple);
+        }
+        // Subtle focus ring around the slider track when focused.
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(ISLAND_RADIUS),
+                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
+                StrokeKind::Inside,
+            );
+        }
+        // Crisp circular thumb.
+        if hovered || dragged {
+            ui.painter().circle_filled(
+                Pos2::new(thumb_x, rect.center().y),
+                8.5,
+                t.purple.gamma_multiply(0.28),
+            );
+        }
+        ui.painter().circle_filled(
+            Pos2::new(thumb_x, rect.center().y),
+            6.0,
+            if dragged || hovered {
+                Color32::from_rgb(0xF6, 0xF7, 0xFB)
+            } else {
+                t.ink
+            },
+        );
+
+        // Right-aligned readout text.
+        ui.painter().text(
+            Pos2::new(rect.right() - 2.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            readout,
+            font,
+            t.ink,
+        );
+    }
+
+    resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    resp
+}
+
+/// Unified islands-themed integer stepper pill (`-  value  +`) with zero borders at rest.
+///
+/// Replaces raw `-`/`+` button clusters and raw `egui::DragValue` controls.
+pub fn themed_stepper_i32(
+    ui: &mut Ui,
+    t: &Tokens,
+    id_salt: impl Hash,
+    value: &mut i32,
+    range: RangeInclusive<i32>,
+    suffix: &str,
+) -> Response {
+    let min_v = *range.start();
+    let max_v = (*range.end()).max(min_v);
+    *value = (*value).clamp(min_v, max_v);
+
+    let font = FontId::proportional(12.5);
+    let label = format!("{value}{suffix}");
+    let max_label_w = ui
+        .fonts(|f| {
+            f.layout_no_wrap(format!("{max_v}{suffix}"), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+        .max(34.0);
+    const BTN_W: f32 = 28.0;
+    let center_w = (max_label_w + 18.0).max(48.0);
+    let total_w = (BTN_W * 2.0 + center_w).min(ui.available_width().max(84.0));
+
+    let (rect, mut resp) =
+        ui.allocate_exact_size(Vec2::new(total_w, CONTROL_HEIGHT), Sense::hover());
+    let base_id = ui.make_persistent_id(id_salt);
+    let radius = CornerRadius::same(ISLAND_RADIUS);
+
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, radius, CONTROL_BG);
+    }
+
+    let dec_rect = Rect::from_min_size(rect.min, Vec2::new(BTN_W, CONTROL_HEIGHT));
+    let inc_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - BTN_W, rect.top()),
+        Vec2::new(BTN_W, CONTROL_HEIGHT),
+    );
+    let center_rect = Rect::from_min_max(
+        Pos2::new(dec_rect.right(), rect.top()),
+        Pos2::new(inc_rect.left(), rect.bottom()),
+    );
+
+    let can_dec = *value > min_v;
+    let can_inc = *value < max_v;
+
+    let mut dec_resp = ui.interact(
+        dec_rect,
+        base_id.with("dec"),
+        if can_dec {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if can_dec {
+        dec_resp = dec_resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    let mut inc_resp = ui.interact(
+        inc_rect,
+        base_id.with("inc"),
+        if can_inc {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if can_inc {
+        inc_resp = inc_resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
+
+    if can_dec && dec_resp.clicked() {
+        *value = (*value - 1).clamp(min_v, max_v);
+        resp.mark_changed();
+    }
+    if can_inc && inc_resp.clicked() {
+        *value = (*value + 1).clamp(min_v, max_v);
+        resp.mark_changed();
+    }
+
+    if ui.is_rect_visible(rect) {
+        for (btn_rect, btn_resp, enabled, glyph) in [
+            (dec_rect, &dec_resp, can_dec, "-"),
+            (inc_rect, &inc_resp, can_inc, "+"),
+        ] {
+            if enabled && btn_resp.hovered() {
+                let fill = if btn_resp.is_pointer_button_down_on() {
+                    CONTROL_ACTIVE_BG
+                } else {
+                    CONTROL_HOVER_BG
+                };
+                ui.painter()
+                    .rect_filled(btn_rect.shrink(2.0), CornerRadius::same(6), fill);
+            }
+            let fg = if !enabled {
+                t.muted.gamma_multiply(0.45)
+            } else if btn_resp.hovered() {
+                t.ink
+            } else {
+                t.muted
+            };
+            ui.painter().text(
+                btn_rect.center(),
+                Align2::CENTER_CENTER,
+                glyph,
+                FontId::proportional(14.0),
+                fg,
+            );
+        }
+
+        ui.painter().text(
+            center_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            font,
+            t.ink,
+        );
+
+        if dec_resp.has_focus() || inc_resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
+                StrokeKind::Inside,
+            );
+        }
+    }
+
+    resp
+}
+
+/// Shortens `text` with `...` only when it exceeds `max_w` at `font`.
+fn fit_single_line(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {
+    let measure = |s: &str| {
+        ui.fonts(|f| {
+            f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    if measure(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cand: String = chars[..mid].iter().collect::<String>() + "...";
+        if measure(&cand) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        "...".into()
+    } else {
+        chars[..lo].iter().collect::<String>() + "..."
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, PointerButton, RawInput};
+
+    fn click_events(pos: Pos2) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn themed_text_input_is_borderless_at_rest_and_paints_purple_focus_ring() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 120.0));
+        let input = RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        let mut text = String::new();
+        let mut pill_rect = Rect::NOTHING;
+        let mut edit_id = egui::Id::NULL;
+        let out_idle = ctx.run(input.clone(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(t.bg_island))
+                .show(ctx, |ui| {
+                    let resp = themed_text_input(
+                        ui,
+                        &t,
+                        "test_input",
+                        &mut text,
+                        TextInputOptions::new("https://", 200.0),
+                    );
+                    pill_rect = resp.rect;
+                    edit_id = resp.text_response.id;
+                });
+        });
+
+        let radius = CornerRadius::same(ISLAND_RADIUS);
+        assert!(out_idle.shapes.iter().any(|cs| matches!(
+            &cs.shape,
+            Shape::Rect(r)
+                if r.fill == CONTROL_BG
+                    && r.corner_radius == radius
+                    && r.stroke == Stroke::NONE
+                    && (r.rect.min - pill_rect.min).length() < 0.5
+        )));
+        assert!(!out_idle.shapes.iter().any(|cs| matches!(
+            &cs.shape,
+            Shape::Rect(r)
+                if r.stroke.width > 0.0
+                    && (r.rect.min - pill_rect.min).length() < 0.5
+        )));
+
+        ctx.memory_mut(|m| m.request_focus(edit_id));
+        let out_focused = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(t.bg_island))
+                .show(ctx, |ui| {
+                    let _ = themed_text_input(
+                        ui,
+                        &t,
+                        "test_input",
+                        &mut text,
+                        TextInputOptions::new("https://", 200.0),
+                    );
+                });
+        });
+        let expected_ring = t.purple.gamma_multiply(0.85);
+        assert!(out_focused.shapes.iter().any(|cs| matches!(
+            &cs.shape,
+            Shape::Rect(r)
+                if r.corner_radius == radius
+                    && r.stroke.width > 0.5
+                    && r.stroke.color == expected_ring
+                    && (r.rect.min - pill_rect.min).length() < 0.5
+        )));
+    }
+
+    #[test]
+    fn themed_toggle_toggles_on_click_and_paints_islands_fills() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 100.0));
+        let mut checked = false;
+        let mut toggle_rect = Rect::NOTHING;
+
+        let out_off = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        toggle_rect =
+                            themed_toggle(ui, &t, "test_toggle", &mut checked, "Enabled").rect;
+                    });
+            },
+        );
+        assert!(!checked);
+        assert!(out_off.shapes.iter().any(|cs| matches!(
+            &cs.shape,
+            Shape::Rect(r) if r.fill == CONTROL_BG && r.stroke == Stroke::NONE
+        )));
+
+        let mut changed = false;
+        let out_on = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events: click_events(toggle_rect.center()),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        changed =
+                            themed_toggle(ui, &t, "test_toggle", &mut checked, "Enabled").changed();
+                    });
+            },
+        );
+        assert!(changed);
+        assert!(checked);
+        assert!(out_on.shapes.iter().any(|cs| matches!(
+            &cs.shape,
+            Shape::Rect(r)
+                if (r.fill == t.purple || r.fill == Color32::from_rgb(0x8D, 0x70, 0xFF))
+                    && r.stroke == Stroke::NONE
+        )));
+    }
+
+    #[test]
+    fn themed_segmented_control_switches_selection_and_wraps_cleanly_when_narrow() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Choice {
+            A,
+            B,
+            C,
+        }
+        let opts = [
+            SegmentOption::new(Choice::A, "Semantic step").short("Semantic"),
+            SegmentOption::new(Choice::B, "Tool step").short("Tool"),
+            SegmentOption::new(Choice::C, "Mutation gate").short("Gate"),
+        ];
+
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 140.0));
+        let mut current = Choice::A;
+        let mut seg_rects = Vec::new();
+
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        let resp =
+                            themed_segmented_control(ui, &t, "seg_test", &mut current, &opts);
+                        seg_rects = resp.segment_rects;
+                    });
+            },
+        );
+        assert!(out.shapes.iter().any(|cs| matches!(
+            &cs.shape,
+            Shape::Rect(r)
+                if r.fill == CONTROL_BG
+                    && r.corner_radius == CornerRadius::same(ISLAND_RADIUS)
+                    && r.stroke == Stroke::NONE
+        )));
+        assert!(out.shapes.iter().any(|cs| matches!(
+            &cs.shape,
+            Shape::Rect(r) if r.fill == CONTROL_SELECTED_BG && r.stroke == Stroke::NONE
+        )));
+
+        // Click third segment -> selects Choice::C.
+        let mut changed = false;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events: click_events(seg_rects[2].center()),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        changed = themed_segmented_control(ui, &t, "seg_test", &mut current, &opts)
+                            .changed;
+                    });
+            },
+        );
+        assert!(changed);
+        assert_eq!(current, Choice::C);
+
+        // Narrow width: container and all segments stay inside available width without overlapping.
+        let narrow_ctx = egui::Context::default();
+        let narrow_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(150.0, 140.0));
+        let mut narrow_resp = None;
+        let _ = narrow_ctx.run(
+            RawInput {
+                screen_rect: Some(narrow_screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        narrow_resp = Some(themed_segmented_control(
+                            ui,
+                            &t,
+                            "seg_narrow",
+                            &mut current,
+                            &opts,
+                        ));
+                    });
+            },
+        );
+        let nr = narrow_resp.unwrap();
+        assert!(
+            nr.rect.right() <= narrow_screen.right() + 0.5,
+            "narrow segmented control overflowed: {:?}",
+            nr.rect
+        );
+        for (i, a) in nr.segment_rects.iter().enumerate() {
+            assert!(
+                nr.rect.expand(0.5).contains_rect(*a),
+                "segment {i} escaped container: {a:?} vs {:?}",
+                nr.rect
+            );
+            for b in &nr.segment_rects[i + 1..] {
+                assert!(
+                    !a.shrink(0.5).intersects(b.shrink(0.5)),
+                    "segments overlapped: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn themed_dropdown_opens_borderless_menu_and_selects_option() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let opts = [
+            DropdownOption {
+                value: "c-gnu",
+                label: "C (GCC)",
+            },
+            DropdownOption {
+                value: "rust-stable",
+                label: "Rust",
+            },
+        ];
+        let mut selected = "c-gnu".to_string();
+        let mut trigger_rect = Rect::NOTHING;
+
+        let out_closed = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        let resp = themed_dropdown(ui, &t, "dd_test", &mut selected, &opts, 160.0);
+                        trigger_rect = resp.rect;
+                        assert!(!resp.open);
+                    });
+            },
+        );
+        assert!(out_closed.shapes.iter().any(|cs| matches!(
+            &cs.shape,
+            Shape::Rect(r) if r.fill == CONTROL_BG && r.stroke == Stroke::NONE
+        )));
+
+        // Click trigger -> opens menu.
+        let mut opened = false;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events: click_events(trigger_rect.center()),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        let resp = themed_dropdown(ui, &t, "dd_test", &mut selected, &opts, 160.0);
+                        opened = resp.open;
+                    });
+            },
+        );
+        assert!(opened);
+        let out_open = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        let resp = themed_dropdown(ui, &t, "dd_test", &mut selected, &opts, 160.0);
+                        opened = resp.open;
+                    });
+            },
+        );
+        assert!(opened);
+        let rust_pos = out_open
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                Shape::Text(ts) if ts.galley.text() == "Rust" => {
+                    Some(ts.pos + ts.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("popup should render Rust option");
+
+        // Click "Rust" option -> updates selected and closes menu.
+        let mut changed = false;
+        let mut still_open = true;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events: click_events(rust_pos),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        let resp = themed_dropdown(ui, &t, "dd_test", &mut selected, &opts, 160.0);
+                        changed = resp.changed;
+                        still_open = resp.open;
+                    });
+            },
+        );
+        assert!(changed);
+        assert!(!still_open);
+        assert_eq!(selected, "rust-stable");
+    }
+
+    #[test]
+    fn themed_buttons_respect_variants_and_disabled_state() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 120.0));
+        let mut disabled_rect = Rect::NOTHING;
+
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            let _ = themed_primary_button(ui, &t, "Apply", true);
+                            let _ = themed_secondary_button(ui, &t, "Test", true);
+                            disabled_rect = themed_danger_button(ui, &t, "Reset", false).rect;
+                        });
+                    });
+            },
+        );
+        assert!(out.shapes.iter().any(|cs| matches!(
+            &cs.shape,
+            Shape::Rect(r) if r.fill == t.purple && r.stroke == Stroke::NONE
+        )));
+        assert!(out.shapes.iter().any(|cs| matches!(
+            &cs.shape,
+            Shape::Rect(r) if r.fill == CONTROL_BG && r.stroke == Stroke::NONE
+        )));
+
+        let mut clicked = false;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events: click_events(disabled_rect.center()),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            let _ = themed_primary_button(ui, &t, "Apply", true);
+                            let _ = themed_secondary_button(ui, &t, "Test", true);
+                            clicked = themed_danger_button(ui, &t, "Reset", false).clicked();
+                        });
+                    });
+            },
+        );
+        assert!(!clicked, "disabled button must ignore clicks");
+    }
+
+    #[test]
+    fn themed_stepper_and_slider_update_values_within_bounds() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 160.0));
+        let mut font_sz = 13;
+        let mut pct = 100;
+        let mut stepper_rect = Rect::NOTHING;
+        let mut slider_rect = Rect::NOTHING;
+
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        stepper_rect =
+                            themed_stepper_i32(ui, &t, "step_test", &mut font_sz, 11..=16, " pt")
+                                .rect;
+                        slider_rect = themed_slider_i32(
+                            ui,
+                            &t,
+                            "slider_test",
+                            &mut pct,
+                            80..=150,
+                            10,
+                            "%",
+                            180.0,
+                        )
+                        .rect;
+                    });
+            },
+        );
+
+        // Click '+' on the right side of the stepper.
+        let inc_pos = Pos2::new(stepper_rect.right() - 10.0, stepper_rect.center().y);
+        let mut stepper_changed = false;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events: click_events(inc_pos),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        stepper_changed =
+                            themed_stepper_i32(ui, &t, "step_test", &mut font_sz, 11..=16, " pt")
+                                .changed();
+                        let _ = themed_slider_i32(
+                            ui,
+                            &t,
+                            "slider_test",
+                            &mut pct,
+                            80..=150,
+                            10,
+                            "%",
+                            180.0,
+                        );
+                    });
+            },
+        );
+        assert!(stepper_changed);
+        assert_eq!(font_sz, 14);
+
+        // Click near left edge of slider track -> snaps to 80%.
+        let min_pos = Pos2::new(slider_rect.left() + 8.0, slider_rect.center().y);
+        let mut slider_changed = false;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events: click_events(min_pos),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.bg_island))
+                    .show(ctx, |ui| {
+                        let _ =
+                            themed_stepper_i32(ui, &t, "step_test", &mut font_sz, 11..=16, " pt");
+                        slider_changed = themed_slider_i32(
+                            ui,
+                            &t,
+                            "slider_test",
+                            &mut pct,
+                            80..=150,
+                            10,
+                            "%",
+                            180.0,
+                        )
+                        .changed();
+                    });
+            },
+        );
+        assert!(slider_changed);
+        assert_eq!(pct, 80);
+    }
+}
