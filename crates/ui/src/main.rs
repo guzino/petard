@@ -111,6 +111,12 @@ pub(crate) struct HostStatus {
     #[serde(default)]
     pub(crate) reasoning_effort: String,
     #[serde(default)]
+    pub(crate) context_window_tokens: u32,
+    #[serde(default)]
+    pub(crate) context_used_tokens: u32,
+    #[serde(default)]
+    pub(crate) last_context_pack_chars: u32,
+    #[serde(default)]
     pub(crate) provider_ready: bool,
     #[serde(default)]
     pub(crate) control: String,
@@ -2082,6 +2088,7 @@ impl PetardApp {
                                 stop_enabled: matrix.stop.enabled,
                                 model_label: chat_model_label(host, chat),
                                 model_tooltip: chat_model_tooltip(host, chat),
+                                controls: composer_controls(host),
                                 target_label: extract_live_target_labels(ir_feed)
                                     .into_iter()
                                     .next(),
@@ -2179,6 +2186,27 @@ impl PetardApp {
                 chat::ChatAction::OpenRunSettings => {
                     let cur = self.settings.get();
                     self.settings_modal.open_to(SettingsCategory::Run, &cur);
+                }
+                chat::ChatAction::SetModel(model) => {
+                    dispatch_model_patch(ctx.clone(), serde_json::json!({ "model": model }));
+                }
+                chat::ChatAction::ResetModel => {
+                    let saved = self.settings.get().model;
+                    let model = if saved.applied && !saved.model.is_empty() {
+                        serde_json::json!(saved.model)
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    dispatch_model_patch(ctx.clone(), serde_json::json!({ "model": model }));
+                }
+                chat::ChatAction::SetEffort(effort) => {
+                    dispatch_model_patch(
+                        ctx.clone(),
+                        serde_json::json!({ "reasoning_effort": effort }),
+                    );
+                }
+                chat::ChatAction::SummarizeContext => {
+                    self.toast = Some(("Summarize is not available yet.".into(), Instant::now()));
                 }
                 chat::ChatAction::OpenConnectionSettings => {
                     let cur = self.settings.get();
@@ -3155,7 +3183,34 @@ fn pending_write_link(store: &Arc<Mutex<RunControlStore>>) -> MemoryDeepLink {
     }
 }
 
-/// Read-only composer pill text: the host's model, else its provider, else a dash.
+fn composer_controls(host: Option<&HostStatus>) -> chat::composer::ComposerControls {
+    let Some(host) = host else {
+        return chat::composer::ComposerControls::default();
+    };
+    chat::composer::ComposerControls {
+        provider: host.provider.clone(),
+        provider_ready: host.provider_ready,
+        reasoning_effort: host.reasoning_effort.clone(),
+        fast_model: host.fast_model.clone(),
+        context_used: host.context_used_tokens,
+        context_window: host.context_window_tokens,
+        context_pack_chars: host.last_context_pack_chars,
+    }
+}
+
+fn dispatch_model_patch(ctx: egui::Context, body: serde_json::Value) {
+    std::thread::Builder::new()
+        .name("petard-model-override".into())
+        .spawn(move || {
+            if let Err(e) = transport::post_model(&body) {
+                eprintln!("[petard-ui] model override not applied: {e}");
+            }
+            ctx.request_repaint();
+        })
+        .ok();
+}
+
+/// Composer pill text: the host's model, else its provider, else a dash.
 fn chat_model_label(host: Option<&HostStatus>, chat: &ChatState) -> String {
     let model = host.map(|h| h.model.trim()).unwrap_or("");
     if !model.is_empty() {
@@ -3183,7 +3238,7 @@ fn chat_model_tooltip(host: Option<&HostStatus>, chat: &ChatState) -> String {
         .filter(|effort| !effort.is_empty())
         .map(|effort| format!(", reasoning {effort}"))
         .unwrap_or_default();
-    format!("Provider {provider} ({key}{reasoning}). Change it in Settings > Run.")
+    format!("Provider {provider} ({key}{reasoning}). Choose a model here, or open Settings from the menu.")
 }
 
 /// `@` mention candidates: live targets, the selected target's regions, IR nodes, and the files

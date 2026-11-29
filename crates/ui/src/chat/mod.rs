@@ -45,6 +45,10 @@ pub enum ChatAction {
     Stop,
     SetMode(StepMode),
     OpenRunSettings,
+    SetModel(String),
+    ResetModel,
+    SetEffort(String),
+    SummarizeContext,
     OpenConnectionSettings,
     OpenMemory,
     /// Inline gate band: approve once through the transport latch (same path as F10).
@@ -78,6 +82,7 @@ pub struct ChatPage<'a> {
     pub model_tooltip: String,
     pub target_label: Option<String>,
     pub surface_label: String,
+    pub controls: composer::ComposerControls,
     /// `@` mention candidates (built only while the draft contains `@`).
     pub mentions: Vec<popover::Mention>,
 }
@@ -352,6 +357,7 @@ pub fn draw_agents_page(
             mode_tooltip: page.mode_tooltip.clone(),
             model_label: page.model_label.clone(),
             model_tooltip: page.model_tooltip.clone(),
+            controls: page.controls.clone(),
             rounds: page.run.map(|r| (r.rounds.used, r.rounds.budget)),
             stop_enabled: page.stop_enabled,
             tier,
@@ -379,6 +385,18 @@ pub fn draw_agents_page(
         }
         if out.open_run_settings {
             actions.push(ChatAction::OpenRunSettings);
+        }
+        if let Some(model) = out.set_model.clone() {
+            actions.push(ChatAction::SetModel(model));
+        }
+        if out.reset_model {
+            actions.push(ChatAction::ResetModel);
+        }
+        if let Some(effort) = out.set_effort.clone() {
+            actions.push(ChatAction::SetEffort(effort));
+        }
+        if out.summarize {
+            actions.push(ChatAction::SummarizeContext);
         }
         if let Some(intent) = out.intent {
             submit(intent, busy, ready, turn_id, draft, view, slot);
@@ -713,6 +731,7 @@ mod tests {
                     model_tooltip: String::new(),
                     target_label: Some("pid 40 hello".into()),
                     surface_label: "127.0.0.1:7410".into(),
+                    controls: composer::ComposerControls::default(),
                     mentions: vec![popover::Mention::new(
                         popover::MentionKind::Target,
                         "pid 40 hello",
@@ -753,6 +772,7 @@ mod tests {
                             model_tooltip: String::new(),
                             target_label: None,
                             surface_label: "127.0.0.1:7410".into(),
+                            controls: composer::ComposerControls::default(),
                             mentions: Vec::new(),
                         };
                         draw_agents_page(ui, &t, &page, &mut view, &mut draft, &slot, false);
@@ -803,6 +823,7 @@ mod tests {
                             model_tooltip: String::new(),
                             target_label: None,
                             surface_label: "127.0.0.1:7410".into(),
+                            controls: composer::ComposerControls::default(),
                             mentions: Vec::new(),
                         };
                         draw_agents_page(ui, &t, &page, &mut view, &mut draft, &slot, false);
@@ -1020,6 +1041,7 @@ mod tests {
                         model_tooltip: String::new(),
                         target_label: None,
                         surface_label: String::new(),
+                        controls: composer::ComposerControls::default(),
                         mentions: Vec::new(),
                     };
                     actions = draw_agents_page(ui, &t, &page, &mut view, &mut draft, &slot, focus);
@@ -1327,6 +1349,7 @@ mod tests {
                         model_tooltip: String::new(),
                         target_label: None,
                         surface_label: "127.0.0.1:7410".into(),
+                        controls: composer::ComposerControls::default(),
                         mentions: Vec::new(),
                     };
                     draw_agents_page(ui, &t, &page, &mut view, &mut draft, &slot, false);
@@ -1373,6 +1396,7 @@ mod tests {
                                 model_tooltip: String::new(),
                                 target_label: None,
                                 surface_label: "127.0.0.1:7410".into(),
+                                controls: composer::ComposerControls::default(),
                                 mentions: Vec::new(),
                             };
                             draw_agents_page(ui, &t, &page, &mut view, &mut draft, &slot, false);
@@ -1433,6 +1457,7 @@ mod tests {
                                     model_tooltip: String::new(),
                                     target_label: Some("pid 40 hello".into()),
                                     surface_label: "127.0.0.1:7410".into(),
+                                    controls: composer::ComposerControls::default(),
                                     mentions: Vec::new(),
                                 };
                                 draw_agents_page(

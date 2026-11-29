@@ -48,6 +48,8 @@ pub struct ComposerState {
     /// True while an IME preedit is non-empty.
     pub ime_composing: bool,
     pub mode_menu_open: bool,
+    pub model_menu_open: bool,
+    pub effort_menu_open: bool,
     pub popover: PopoverState,
     /// Structured context chips attached above the composer.
     pub chips: ChipShelf,
@@ -61,10 +63,81 @@ impl Default for ComposerState {
             rows: 1,
             ime_composing: false,
             mode_menu_open: false,
+            model_menu_open: false,
+            effort_menu_open: false,
             popover: PopoverState::default(),
             chips: ChipShelf::default(),
             caret_rect: None,
         }
+    }
+}
+
+/// Live host facts the composer menus need. No secret fields.
+#[derive(Debug, Clone)]
+pub struct ComposerControls {
+    pub provider: String,
+    pub provider_ready: bool,
+    pub reasoning_effort: String,
+    pub fast_model: String,
+    pub context_used: u32,
+    pub context_window: u32,
+    pub context_pack_chars: u32,
+}
+
+impl Default for ComposerControls {
+    fn default() -> Self {
+        Self {
+            provider: "stub".into(),
+            provider_ready: false,
+            reasoning_effort: String::new(),
+            fast_model: String::new(),
+            context_used: 0,
+            context_window: 0,
+            context_pack_chars: 0,
+        }
+    }
+}
+
+impl ComposerControls {
+    pub fn live(&self) -> bool {
+        self.provider_ready && matches!(self.provider.as_str(), "openai" | "xai" | "openrouter")
+    }
+
+    pub fn effort_interactive(&self) -> bool {
+        self.live() && self.provider == "xai"
+    }
+}
+
+/// Preset model ids for the composer menu. The live id is added when it is not in this list.
+pub fn model_presets(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "xai" => &["grok-4.7", "grok-4", "grok-4-fast-non-reasoning"],
+        "openai" => &["gpt-4o-mini", "gpt-4o"],
+        "openrouter" => &["anthropic/claude-opus-4.5"],
+        _ => &[],
+    }
+}
+
+pub fn effort_label(effort: &str, provider: &str) -> &'static str {
+    let raw = if effort.is_empty() && provider == "xai" {
+        "high"
+    } else {
+        effort
+    };
+    match raw {
+        "low" => "Low",
+        "medium" => "Med",
+        "high" => "High",
+        _ => "Off",
+    }
+}
+
+/// Context meter color thresholds: ok under 70%, amber under 90%, danger at 90% and above.
+pub fn context_ratio(used: u32, window: u32) -> f32 {
+    if window == 0 {
+        0.0
+    } else {
+        used as f32 / window as f32
     }
 }
 
@@ -79,6 +152,7 @@ pub struct ComposerModel<'a> {
     pub mode_tooltip: String,
     pub model_label: String,
     pub model_tooltip: String,
+    pub controls: ComposerControls,
     /// `(used, budget)` model rounds for the ring; hidden when budget is 0.
     pub rounds: Option<(u32, u32)>,
     pub stop_enabled: bool,
@@ -96,6 +170,14 @@ pub struct ComposerOutput {
     pub stop: bool,
     pub set_mode: Option<StepMode>,
     pub open_run_settings: bool,
+    /// Primary model id chosen from the menu.
+    pub set_model: Option<String>,
+    /// Reset the session model to the Settings or provider default.
+    pub reset_model: bool,
+    /// `low`, `medium`, or `high`.
+    pub set_effort: Option<String>,
+    /// Context meter click at 90% or more. Summarize itself is not implemented.
+    pub summarize: bool,
     /// Toolbar control rects in paint order: left cluster then right cluster.
     pub left_rects: Vec<Rect>,
     pub right_rects: Vec<Rect>,
@@ -317,8 +399,12 @@ pub fn show(
             }
         }
     }
-    if state.mode_menu_open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape)) {
+    if (state.mode_menu_open || state.model_menu_open || state.effort_menu_open)
+        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape))
+    {
         state.mode_menu_open = false;
+        state.model_menu_open = false;
+        state.effort_menu_open = false;
     }
     let dropped_files = ui.input(|i| i.raw.dropped_files.clone());
     for file in dropped_files {
@@ -389,7 +475,12 @@ pub fn show(
     } else if !popover::pointer_over(&ctx) {
         state.popover.sync(None);
     }
-    if has_focus && (state.popover.is_open() || state.mode_menu_open) {
+    if has_focus
+        && (state.popover.is_open()
+            || state.mode_menu_open
+            || state.model_menu_open
+            || state.effort_menu_open)
+    {
         // Set after the editor, which installs its own filter every frame.
         ui.memory_mut(|mem| mem.set_focus_lock_filter(id, popover::focus_lock_filter()));
     }
@@ -466,6 +557,14 @@ fn toolbar_ui(
     let has_text = !draft.trim().is_empty() || !state.chips.is_empty();
 
     // Right cluster widths first so the left cluster can be clipped against it.
+    let show_context = m.controls.context_window > 0;
+    let context_ratio = context_ratio(m.controls.context_used, m.controls.context_window);
+    let context_pct = (context_ratio * 100.0).round().clamp(0.0, 999.0) as u32;
+    let context_label = if compact {
+        None
+    } else {
+        Some(format!("{context_pct}%"))
+    };
     let ring_label = m
         .rounds
         .filter(|(_, b)| *b > 0)
@@ -481,6 +580,13 @@ fn toolbar_ui(
     let show_queue = m.busy && has_text;
     let show_send = !m.busy;
     let mut widths = Vec::new();
+    if show_context {
+        let label_w = context_label
+            .as_ref()
+            .map(|l| 4.0 + text_w(ui, l, 11.0))
+            .unwrap_or(0.0);
+        widths.push(20.0 + label_w);
+    }
     if let Some(w) = ring_w {
         widths.push(w);
     }
@@ -528,13 +634,17 @@ fn toolbar_ui(
         );
         if resp.clicked() && m.mode_enabled {
             state.mode_menu_open = !state.mode_menu_open;
+            state.model_menu_open = false;
+            state.effort_menu_open = false;
         }
         if state.mode_menu_open {
             if let Some(picked) = mode_menu(ui, t, mode, r) {
                 out.set_mode = Some(picked);
                 state.mode_menu_open = false;
             } else if !m.mode_enabled
-                || (ui.input(|i| i.pointer.any_click()) && !resp.clicked() && !menu_hovered(ui))
+                || (ui.input(|i| i.pointer.any_click())
+                    && !resp.clicked()
+                    && !menu_hovered(ui, menu_id()))
             {
                 state.mode_menu_open = false;
             }
@@ -542,32 +652,163 @@ fn toolbar_ui(
         out.left_rects.push(r);
         x = r.right() + GAP;
     }
+    let model_enabled = m.controls.live();
+    let effort_text = effort_label(&m.controls.reasoning_effort, &m.controls.provider);
+    let effort_w = text_w(ui, effort_text, 11.5) + 22.0;
     if !m.model_label.is_empty() {
-        let max_label = if compact { 72.0 } else { 120.0 };
-        let label = truncate_to_width(ui, &m.model_label, 11.5, max_label);
-        let w = text_w(ui, &label, 11.5) + 16.0;
+        let reserved = effort_w + GAP;
+        let room = (left_clip.right() - x - reserved).max(28.0);
+        let max_label = room.min(if compact { 72.0 } else { 120.0 }).max(24.0);
+        let label = truncate_to_width(ui, &m.model_label, 11.5, (max_label - 22.0).max(12.0));
+        let w = (text_w(ui, &label, 11.5) + 22.0).min(room);
         let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(w, PILL_H));
-        let resp = pill_button(ui, r.intersect(left_clip), "agents_model_pill", true)
-            .on_hover_text(&m.model_tooltip);
+        let resp = pill_button(
+            ui,
+            r.intersect(left_clip),
+            "agents_model_pill",
+            model_enabled,
+        )
+        .on_hover_text(&m.model_tooltip);
         let p = ui.painter().with_clip_rect(left_clip);
-        if resp.hovered() {
+        if resp.hovered() || state.model_menu_open {
             p.rect_filled(r, CornerRadius::same(6), t.bg_elevated);
         }
+        let ink = if model_enabled { t.ink } else { t.muted };
         p.text(
             Pos2::new(r.left() + 8.0, cy),
             Align2::LEFT_CENTER,
             &label,
             FontId::proportional(11.5),
-            t.muted,
+            ink,
         );
-        if resp.clicked() {
-            out.open_run_settings = true;
+        if model_enabled {
+            icons::paint_chevron(
+                &p,
+                Pos2::new(r.right() - 10.0, cy),
+                ChevronDir::Up,
+                7.0,
+                t.muted,
+            );
+        }
+        if resp.clicked() && model_enabled {
+            state.model_menu_open = !state.model_menu_open;
+            state.mode_menu_open = false;
+            state.effort_menu_open = false;
+        }
+        if state.model_menu_open {
+            match model_menu(ui, t, m, r) {
+                Some(ModelPick::Use(id)) => {
+                    out.set_model = Some(id);
+                    state.model_menu_open = false;
+                }
+                Some(ModelPick::Reset) => {
+                    out.reset_model = true;
+                    state.model_menu_open = false;
+                }
+                Some(ModelPick::Settings) => {
+                    out.open_run_settings = true;
+                    state.model_menu_open = false;
+                }
+                None if ui.input(|i| i.pointer.any_click())
+                    && !resp.clicked()
+                    && !menu_hovered(ui, model_menu_id()) =>
+                {
+                    state.model_menu_open = false;
+                }
+                None => {}
+            }
+        }
+        out.left_rects.push(r);
+        x = r.right() + GAP;
+    }
+    {
+        let effort_on = m.controls.effort_interactive();
+        let tip = if !m.controls.live() {
+            if m.controls.provider_ready {
+                "Stub and scripted providers do not take a reasoning effort."
+            } else {
+                "key needed"
+            }
+        } else if effort_on {
+            "Reasoning effort for the next xAI turn."
+        } else {
+            "Reasoning effort is not sent for this provider."
+        };
+        let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(effort_w, PILL_H));
+        let resp = pill_button(ui, r.intersect(left_clip), "agents_effort_pill", effort_on)
+            .on_hover_text(tip);
+        let p = ui.painter().with_clip_rect(left_clip);
+        if resp.hovered() || state.effort_menu_open {
+            p.rect_filled(r, CornerRadius::same(6), t.bg_elevated);
+        }
+        p.text(
+            Pos2::new(r.left() + 8.0, cy),
+            Align2::LEFT_CENTER,
+            effort_text,
+            FontId::proportional(11.5),
+            if effort_on { t.ink } else { t.muted },
+        );
+        if resp.clicked() && effort_on {
+            state.effort_menu_open = !state.effort_menu_open;
+            state.mode_menu_open = false;
+            state.model_menu_open = false;
+        }
+        if state.effort_menu_open {
+            if let Some(picked) = effort_menu(ui, t, &m.controls.reasoning_effort, r) {
+                out.set_effort = Some(picked);
+                state.effort_menu_open = false;
+            } else if ui.input(|i| i.pointer.any_click())
+                && !resp.clicked()
+                && !menu_hovered(ui, effort_menu_id())
+            {
+                state.effort_menu_open = false;
+            }
         }
         out.left_rects.push(r);
     }
 
     // Right cluster, laid out left to right inside its reserved rect.
     let mut x = right_left;
+    if show_context {
+        let label_w = context_label
+            .as_ref()
+            .map(|l| 4.0 + text_w(ui, l, 11.0))
+            .unwrap_or(0.0);
+        let w = 20.0 + label_w;
+        let r = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(w, 20.0));
+        let tip = format!(
+            "Context about {} of {} tokens ({}%). Pack about {} tokens. Rounds stay on the other ring.",
+            m.controls.context_used,
+            m.controls.context_window,
+            context_pct,
+            m.controls.context_pack_chars / 4,
+        );
+        let resp = ui
+            .interact(r, ui.id().with("agents_context_ring"), Sense::click())
+            .on_hover_text(tip);
+        let p = ui.painter();
+        icons::paint_context_ring(
+            p,
+            Pos2::new(r.left() + 10.0, cy),
+            context_ratio.clamp(0.0, 1.0),
+            Color32::from_rgb(0x22, 0x27, 0x36),
+            context_color(t, context_ratio),
+        );
+        if let Some(label) = context_label.as_ref() {
+            p.text(
+                Pos2::new(r.left() + 24.0, cy),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(11.0),
+                t.muted,
+            );
+        }
+        if resp.clicked() && context_ratio >= 0.90 {
+            out.summarize = true;
+        }
+        out.right_rects.push(r);
+        x = r.right() + GAP;
+    }
     if let (Some(w), Some(label)) = (ring_w, ring_label.as_ref()) {
         let (used, budget) = m.rounds.unwrap_or_default();
         let ratio = used as f32 / budget.max(1) as f32;
@@ -706,10 +947,161 @@ fn menu_id() -> egui::Id {
     egui::Id::new("agents_mode_menu")
 }
 
-fn menu_hovered(ui: &Ui) -> bool {
-    let rect = ui.ctx().memory(|m| m.area_rect(menu_id()));
+fn model_menu_id() -> egui::Id {
+    egui::Id::new("agents_model_menu")
+}
+
+fn effort_menu_id() -> egui::Id {
+    egui::Id::new("agents_effort_menu")
+}
+
+fn menu_hovered(ui: &Ui, id: egui::Id) -> bool {
+    let rect = ui.ctx().memory(|m| m.area_rect(id));
     let pointer = ui.input(|i| i.pointer.interact_pos());
     matches!((rect, pointer), (Some(r), Some(p)) if r.contains(p))
+}
+
+fn context_color(t: &Tokens, ratio: f32) -> Color32 {
+    if ratio >= 0.90 {
+        t.danger
+    } else if ratio >= 0.70 {
+        t.amber
+    } else {
+        t.ok
+    }
+}
+
+enum ModelPick {
+    Use(String),
+    Reset,
+    Settings,
+}
+
+fn model_menu_rows(m: &ComposerModel<'_>) -> Vec<ModelPick> {
+    let mut rows = Vec::new();
+    let presets = model_presets(&m.controls.provider);
+    if !m.model_label.is_empty() && !presets.contains(&m.model_label.as_str()) {
+        rows.push(ModelPick::Use(m.model_label.clone()));
+    }
+    for id in presets {
+        rows.push(ModelPick::Use((*id).to_string()));
+    }
+    rows.push(ModelPick::Reset);
+    rows.push(ModelPick::Settings);
+    rows
+}
+
+fn model_menu(ui: &Ui, t: &Tokens, m: &ComposerModel<'_>, anchor: Rect) -> Option<ModelPick> {
+    let rows = model_menu_rows(m);
+    let mut picked = None;
+    egui::Area::new(model_menu_id())
+        .order(egui::Order::Foreground)
+        .pivot(Align2::LEFT_BOTTOM)
+        .fixed_pos(anchor.left_top() - Vec2::new(0.0, 4.0))
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            let row_h = 28.0_f32;
+            let fast = m.controls.fast_model.trim();
+            let caption_h = if fast.is_empty() { 0.0 } else { 32.0 };
+            let size = Vec2::new(MENU_W, caption_h + row_h * rows.len() as f32 + 8.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(8),
+                t.bg_elevated,
+                Stroke::new(1.0_f32, t.border),
+                StrokeKind::Inside,
+            );
+            if !fast.is_empty() {
+                ui.painter().text(
+                    Pos2::new(rect.left() + 12.0, rect.top() + 16.0),
+                    Align2::LEFT_CENTER,
+                    format!("Fast: {fast}"),
+                    FontId::proportional(11.0),
+                    t.muted,
+                );
+            }
+            for (i, row) in rows.iter().enumerate() {
+                let r = Rect::from_min_size(
+                    rect.min + Vec2::new(4.0, 4.0 + caption_h + row_h * i as f32),
+                    Vec2::new(MENU_W - 8.0, row_h),
+                );
+                let label = match row {
+                    ModelPick::Use(id) => id.clone(),
+                    ModelPick::Reset => "Reset to default".into(),
+                    ModelPick::Settings => "Settings".into(),
+                };
+                let current = matches!(row, ModelPick::Use(id) if id == &m.model_label);
+                let resp = ui
+                    .interact(r, ui.id().with(("model_row", i)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let p = ui.painter();
+                if resp.hovered() || current {
+                    p.rect_filled(r, CornerRadius::same(6), t.bg_panel);
+                }
+                p.text(
+                    Pos2::new(r.left() + 8.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    &label,
+                    FontId::proportional(12.0),
+                    t.ink,
+                );
+                if resp.clicked() {
+                    picked = Some(match row {
+                        ModelPick::Use(id) => ModelPick::Use(id.clone()),
+                        ModelPick::Reset => ModelPick::Reset,
+                        ModelPick::Settings => ModelPick::Settings,
+                    });
+                }
+            }
+        });
+    picked
+}
+
+fn effort_menu(ui: &Ui, t: &Tokens, current: &str, anchor: Rect) -> Option<String> {
+    let choices = ["low", "medium", "high"];
+    let mut picked = None;
+    egui::Area::new(effort_menu_id())
+        .order(egui::Order::Foreground)
+        .pivot(Align2::LEFT_BOTTOM)
+        .fixed_pos(anchor.left_top() - Vec2::new(0.0, 4.0))
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            let row_h = 28.0_f32;
+            let size = Vec2::new(160.0, row_h * choices.len() as f32 + 8.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(8),
+                t.bg_elevated,
+                Stroke::new(1.0_f32, t.border),
+                StrokeKind::Inside,
+            );
+            for (i, id) in choices.iter().enumerate() {
+                let r = Rect::from_min_size(
+                    rect.min + Vec2::new(4.0, 4.0 + row_h * i as f32),
+                    Vec2::new(152.0, row_h),
+                );
+                let resp = ui
+                    .interact(r, ui.id().with(("effort_row", i)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let p = ui.painter();
+                if resp.hovered() || *id == current {
+                    p.rect_filled(r, CornerRadius::same(6), t.bg_panel);
+                }
+                p.text(
+                    Pos2::new(r.left() + 8.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    effort_label(id, "xai"),
+                    FontId::proportional(12.0),
+                    t.ink,
+                );
+                if resp.clicked() {
+                    picked = Some((*id).to_string());
+                }
+            }
+        });
+    picked
 }
 
 /// Upward mode menu anchored on the pill; returns the picked mode.
@@ -876,6 +1268,15 @@ mod tests {
             mode_tooltip: String::new(),
             model_label: "grok-4-0709-very-long-model-name".into(),
             model_tooltip: String::new(),
+            controls: ComposerControls {
+                provider: "xai".into(),
+                provider_ready: true,
+                reasoning_effort: "high".into(),
+                fast_model: "grok-4-fast-non-reasoning".into(),
+                context_used: 20_000,
+                context_window: 256_000,
+                context_pack_chars: 4_000,
+            },
             rounds: Some((3, 8)),
             stop_enabled: true,
             tier,
@@ -1077,8 +1478,20 @@ mod tests {
                 for r in out.right_rects.iter() {
                     assert!(r.right() <= width, "{r:?} inside {width}");
                 }
-                let expected_right = if busy { 3 } else { 2 };
-                assert_eq!(out.right_rects.len(), expected_right, "ring + buttons");
+                let expected_right = if busy { 4 } else { 3 };
+                assert_eq!(
+                    out.right_rects.len(),
+                    expected_right,
+                    "context + round ring + buttons"
+                );
+                for left in &out.left_rects {
+                    for right in &out.right_rects {
+                        assert!(
+                            !left.shrink(1.0).intersects(*right),
+                            "{width} busy={busy}: {left:?} overlaps {right:?}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1142,5 +1555,45 @@ mod tests {
         });
         assert_eq!(h.state.chips.len(), 2);
         assert_eq!(h.state.chips.chips[1].label, "sample.elf");
+    }
+
+    #[test]
+    fn model_pill_opens_a_menu_instead_of_settings() {
+        let mut h = Harness::new(900.0);
+        let m = model(false, Tier::Wide);
+        let out = h.frame(&m, vec![], false);
+        let pill = out.left_rects[1];
+        assert!(!out.open_run_settings);
+        let click = |pressed| Event::PointerButton {
+            pos: pill.center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(
+            &m,
+            vec![Event::PointerMoved(pill.center()), click(true)],
+            false,
+        );
+        let out = h.frame(
+            &m,
+            vec![Event::PointerMoved(pill.center()), click(false)],
+            false,
+        );
+        assert!(h.state.model_menu_open);
+        assert!(!out.open_run_settings);
+        assert!(out.set_model.is_none());
+    }
+
+    #[test]
+    fn context_meter_thresholds_are_70_and_90() {
+        assert!(context_ratio(69, 100) < 0.70);
+        assert!(context_ratio(70, 100) >= 0.70);
+        assert!(context_ratio(90, 100) >= 0.90);
+        assert_eq!(context_ratio(10, 0), 0.0);
+        assert_eq!(effort_label("", "openai"), "Off");
+        assert_eq!(effort_label("high", "xai"), "High");
+        assert_eq!(model_presets("stub"), &[] as &[&str]);
+        assert!(model_presets("xai").contains(&"grok-4.7"));
     }
 }

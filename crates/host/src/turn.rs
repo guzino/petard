@@ -327,6 +327,9 @@ async fn model_round(
             round_ms,
             "model round outcome"
         );
+        if let Some(n) = usage.map(|u| u.prompt_tokens).filter(|n| *n > 0) {
+            state.lock().await.last_prompt_tokens = Some(n);
+        }
         record_round_outcome(state, assistant_msg_id, round, outcome, round_ms).await;
     }
     out

@@ -26,6 +26,26 @@ const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-opus-4.5";
 const DEFAULT_MAX_ROUNDS: u32 = 8;
 /// ~3k tokens at ~4 chars/token; hard ceiling stays inside the 2–4k pack budget.
 pub const CONTEXT_PACK_MAX_CHARS: usize = 12_000;
+
+/// Estimated context window for a model id. Unknown ids use 128000.
+pub fn context_window_tokens(model: &str) -> u32 {
+    let id = model.trim().to_ascii_lowercase();
+    if id.contains("grok-4") {
+        256_000
+    } else if id.contains("claude") && id.contains("opus") {
+        200_000
+    } else {
+        128_000
+    }
+}
+
+/// Tokens occupying the window: the last prompt size, else a 4-chars-per-token pack estimate.
+pub fn context_used_tokens(prompt_tokens: Option<u32>, pack_chars: u32) -> u32 {
+    if let Some(n) = prompt_tokens.filter(|n| *n > 0) {
+        return n;
+    }
+    pack_chars / 4
+}
 pub const CONTEXT_PACK_RECENT_OPS: usize = 8;
 pub const TOOL_RESULT_MAX_CHARS_DIAGNOSE: usize = 4_000;
 pub const TOOL_RESULT_MAX_CHARS_MECHANICAL: usize = 1_500;
@@ -1865,8 +1885,9 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
 mod tests {
     use super::{apply_key_body, ModelConfig, ModelInputs};
     use super::{
-        build_context_pack, close_loop_gap, constraint_change_nudge, constraints_section,
-        exec_test_verdict, fix_loop_closed, host_local_mechanical_action, host_local_tool_schemas,
+        build_context_pack, close_loop_gap, completion_request_body, constraint_change_nudge,
+        constraints_section, context_used_tokens, context_window_tokens, exec_test_verdict,
+        fix_loop_closed, host_local_mechanical_action, host_local_tool_schemas,
         hot_path_after_live_proof, is_host_local_tool, is_parallel_safe_tool, mechanical_phase,
         pack_workspace_outline, post_write_verdict, review_feedback_message, system_prompt,
         BoardOpBrief, Constraint, ConstraintSet, ContextPackInput, DebuggerBrief, HostLocalAction,
@@ -2077,6 +2098,29 @@ mod tests {
         assert_eq!(report["ok"], false);
         assert_eq!(report["message"], "No API key is set.");
         assert!(!report.to_string().contains(SENTINEL));
+    }
+
+    #[test]
+    fn composer_effort_override_reaches_the_request_body() {
+        let mut cfg = xai_from_env_key();
+        cfg.apply_public(&json!({"model": "grok-4.7", "reasoning_effort": "low"}))
+            .unwrap();
+        assert_eq!(cfg.reasoning_effort_for_request(), Some("low"));
+        let body =
+            completion_request_body(&cfg.model, &[], &[], cfg.reasoning_effort_for_request());
+        assert_eq!(body["model"], "grok-4.7");
+        assert_eq!(body["reasoning_effort"], "low");
+        let text = body.to_string();
+        assert!(!text.contains("api_key"));
+        assert!(!text.contains(SENTINEL));
+        cfg.apply_public(&json!({"provider": "openai"})).unwrap();
+        assert!(cfg.reasoning_effort_for_request().is_none());
+        assert_eq!(context_window_tokens("grok-4.7"), 256_000);
+        assert_eq!(context_window_tokens("gpt-4o-mini"), 128_000);
+        assert_eq!(context_window_tokens("anthropic/claude-opus-4.5"), 200_000);
+        assert_eq!(context_used_tokens(Some(1200), 4000), 1200);
+        assert_eq!(context_used_tokens(None, 4000), 1000);
+        assert_eq!(context_used_tokens(Some(0), 400), 100);
     }
 
     #[test]
