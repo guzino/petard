@@ -267,6 +267,8 @@ struct PetardApp {
     /// Review pane layout is app-global; its per-project state is reset on every project change.
     review_view: ReviewViewState,
     run_store: Arc<Mutex<RunControlStore>>,
+    /// Latest `GET /api/index/status`. `None` hides the bottom-bar indicator (including 404).
+    index_status: Arc<Mutex<Option<transport::IndexStatus>>>,
     settings_modal: SettingsModalState,
     last_poll: Option<Instant>,
     state: AppState,
@@ -358,12 +360,14 @@ impl PetardApp {
         let chat_dirty = Arc::new(AtomicBool::new(false));
         let chat_refresh_inflight = Arc::new(AtomicBool::new(false));
         let run_store = Arc::new(Mutex::new(RunControlStore::default()));
+        let index_status = Arc::new(Mutex::new(None));
         let host_up = Arc::new(Mutex::new(false));
         spawn_status_poller(
             Arc::clone(&status),
             Arc::clone(&chat),
             Arc::clone(&host_up),
             Arc::clone(&run_store),
+            Arc::clone(&index_status),
             settings.shared(),
             Some(cc.egui_ctx.clone()),
         );
@@ -409,6 +413,7 @@ impl PetardApp {
             chat_refresh_inflight,
             review_view,
             run_store,
+            index_status,
             settings_modal: SettingsModalState::default(),
             last_poll: None,
             state: AppState::new(intent, Instant::now()),
@@ -1828,10 +1833,12 @@ impl PetardApp {
             ws.focus_chat_composer = true;
         }
 
+        let index_status = self.index_status.lock().ok().and_then(|g| g.clone());
         let bar_ctx = BottomBarContext {
             latest_snapshot: extract_latest_snapshot(&self.review_feed),
             live_target_labels: extract_live_target_labels(ir_feed),
             project: Some(build_bottom_bar_project_info(&ws.project, snap)),
+            index_status,
         };
         let (bar_effect, _bar_report) = transport::show_bottom_bar(
             ctx,
@@ -3255,6 +3262,7 @@ fn spawn_status_poller(
     chat: Arc<Mutex<ChatState>>,
     host_up: Arc<Mutex<bool>>,
     run_store: Arc<Mutex<RunControlStore>>,
+    index_status: Arc<Mutex<Option<transport::IndexStatus>>>,
     settings: Arc<Mutex<UiSettings>>,
     egui_ctx: Option<egui::Context>,
 ) {
@@ -3301,12 +3309,24 @@ fn spawn_status_poller(
                         chat::mark_unreachable(&mut g);
                     }
                 }
+                let index_now = transport::fetch_index_status();
+                let indexing = index_now
+                    .as_ref()
+                    .is_some_and(|s| s.phase == transport::IndexPhase::Indexing);
+                if let Ok(mut g) = index_status.lock() {
+                    *g = index_now;
+                }
                 if let Some(ctx) = egui_ctx.as_ref() {
                     ctx.request_repaint();
                 }
                 // Pull full transcript; status payload may omit older turns.
                 chat::refresh_chat(&chat);
-                endpoints::sleep_unless_changed(Duration::from_secs(2), generation);
+                let pause = if indexing {
+                    Duration::from_millis(400)
+                } else {
+                    Duration::from_secs(2)
+                };
+                endpoints::sleep_unless_changed(pause, generation);
             }
         })
         .ok();

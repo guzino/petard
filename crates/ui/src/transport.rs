@@ -1192,6 +1192,8 @@ pub struct BottomBarState {
     pub stop_anchor: Option<Rect>,
     /// Brief `t.ok` checkmark confirmation window after clicking the project chip to copy.
     pub project_copied_until: Option<Instant>,
+    /// Session choice for the indexing strip. Not written to disk.
+    pub index_progress_hidden: bool,
 }
 
 impl BottomBarState {
@@ -1307,11 +1309,89 @@ impl BottomBarProjectInfo {
     }
 }
 
+/// `GET /api/index/status` phase. The UI does not walk the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexPhase {
+    Idle,
+    Indexing,
+    Ready,
+    Error,
+}
+
+/// Snapshot from `GET /api/index/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct IndexStatus {
+    pub phase: IndexPhase,
+    #[serde(default)]
+    pub done: u64,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub current_path: String,
+}
+
+/// `None` when the route is missing, not OK, or not the status object.
+/// A 404 hides the indicator even if the body looks like a live index.
+pub fn index_status_from_response(code: u16, body: &Value) -> Option<IndexStatus> {
+    if code == 404 || !(200..300).contains(&code) {
+        return None;
+    }
+    serde_json::from_value(body.clone()).ok()
+}
+
+pub fn index_progress_visible(status: Option<&IndexStatus>, hidden_by_user: bool) -> bool {
+    status.is_some_and(|s| s.phase == IndexPhase::Indexing) && !hidden_by_user
+}
+
+pub fn index_toggle_visible(status: Option<&IndexStatus>) -> bool {
+    status.is_some_and(|s| s.phase == IndexPhase::Indexing)
+}
+
+pub fn index_count_label(status: &IndexStatus) -> String {
+    let done = status.done;
+    let total = status.total;
+    format!("{done}/{total}")
+}
+
+pub fn index_hover_text(status: &IndexStatus) -> String {
+    let path = status.current_path.trim();
+    let done = status.done;
+    let total = status.total;
+    if path.is_empty() {
+        format!("Indexing {done}/{total}")
+    } else {
+        format!("Indexing {done}/{total}\n{path}")
+    }
+}
+
+/// Blocking poll of the surface route. 404 and transport failures hide the strip.
+pub fn fetch_index_status() -> Option<IndexStatus> {
+    let url = crate::endpoints::surface("/api/index/status");
+    let got = match ureq::get(&url).timeout(Duration::from_millis(800)).call() {
+        Ok(resp) => {
+            let code = resp.status();
+            let body = resp.into_json::<Value>().unwrap_or(Value::Null);
+            Ok((code, body))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_json::<Value>().unwrap_or(Value::Null);
+            Ok((code, body))
+        }
+        Err(_) => Err(()),
+    };
+    match got {
+        Ok((code, body)) => index_status_from_response(code, &body),
+        Err(()) => None,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BottomBarContext {
     pub latest_snapshot: Option<LatestSnapshotInfo>,
     pub live_target_labels: Vec<String>,
     pub project: Option<BottomBarProjectInfo>,
+    pub index_status: Option<IndexStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1334,6 +1414,8 @@ pub struct BottomBarLayoutReport {
     pub zone_dividers_drawn: usize,
     pub showed_meter: bool,
     pub compact_stop: bool,
+    pub index_rect: Option<Rect>,
+    pub index_toggle_rect: Option<Rect>,
 }
 
 impl Default for BottomBarLayoutReport {
@@ -1348,6 +1430,8 @@ impl Default for BottomBarLayoutReport {
             zone_dividers_drawn: 0,
             showed_meter: false,
             compact_stop: false,
+            index_rect: None,
+            index_toggle_rect: None,
         }
     }
 }
@@ -1737,6 +1821,7 @@ pub fn show_bottom_bar(
                 store,
                 review_dirty,
                 bar_ctx.project.as_ref(),
+                bar_ctx.index_status.as_ref(),
             );
             effect = eff;
             report = rep;
@@ -1778,6 +1863,12 @@ const PROJECT_PAD_X: f32 = 8.0;
 const PROJECT_ICON_W: f32 = 13.0;
 const PROJECT_ICON_GAP: f32 = 6.0;
 const PROJECT_COPIED_FLASH_MS: u64 = 1500;
+const INDEX_TRACK_W: f32 = 64.0;
+const INDEX_TRACK_H: f32 = 4.0;
+const INDEX_TEXT_GAP: f32 = 6.0;
+const INDEX_INNER_GAP: f32 = 6.0;
+const INDEX_TOGGLE: f32 = 22.0;
+const INDEX_AFTER_MODE: f32 = 12.0;
 
 fn project_tier_cap_width(total_w: f32) -> f32 {
     if total_w >= 1100.0 {
@@ -1799,6 +1890,7 @@ fn draw_bottom_bar_inner(
     store: &Arc<Mutex<RunControlStore>>,
     review_dirty: &Arc<AtomicBool>,
     project: Option<&BottomBarProjectInfo>,
+    index: Option<&IndexStatus>,
 ) -> (TransportUiEffect, BottomBarLayoutReport) {
     let mut effect = TransportUiEffect::None;
     let mut report = BottomBarLayoutReport::default();
@@ -1970,6 +2062,33 @@ fn draw_bottom_bar_inner(
                     0.0
                 };
 
+            if let Some(status) = index.filter(|s| index_toggle_visible(Some(s))) {
+                let full_w = index_cluster_width(ui, status, bar.index_progress_hidden);
+                let project_reserve = if project.is_some_and(|p| p.display_name().is_some()) {
+                    PROJECT_MIN_WIDTH + PROJECT_RIGHT_GAP
+                } else {
+                    0.0
+                };
+                let budget = (ui.available_width()
+                    - right_cluster_w
+                    - INDEX_AFTER_MODE
+                    - PROJECT_LEFT_MIN_GAP
+                    - project_reserve)
+                    .max(0.0);
+                if budget + 0.5 >= full_w {
+                    ui.add_space(INDEX_AFTER_MODE);
+                    let (progress, toggle) = draw_index_cluster(ui, t, bar, status);
+                    report.index_rect = progress;
+                    report.index_toggle_rect = toggle;
+                    if let Some(rect) = progress {
+                        report.control_rects.push(rect);
+                    }
+                    if let Some(rect) = toggle {
+                        report.control_rects.push(rect);
+                    }
+                }
+            }
+
             let remaining_budget =
                 (ui.available_width() - right_cluster_w - PROJECT_LEFT_MIN_GAP - PROJECT_RIGHT_GAP)
                     .max(0.0);
@@ -2125,6 +2244,107 @@ fn draw_project_chip(
         }
     }
     rect
+}
+
+fn index_progress_width(ui: &Ui, label: &str) -> f32 {
+    let font = FontId::proportional(11.5);
+    let text_w = ui
+        .fonts(|f| f.layout_no_wrap(label.to_string(), font, Color32::WHITE))
+        .size()
+        .x;
+    INDEX_TRACK_W + INDEX_TEXT_GAP + text_w
+}
+
+fn index_cluster_width(ui: &Ui, status: &IndexStatus, hidden: bool) -> f32 {
+    if hidden {
+        INDEX_TOGGLE
+    } else {
+        index_progress_width(ui, &index_count_label(status)) + INDEX_INNER_GAP + INDEX_TOGGLE
+    }
+}
+
+/// Quiet done/total track plus a borderless toggle. No stroke.
+fn draw_index_cluster(
+    ui: &mut Ui,
+    t: &Tokens,
+    bar: &mut BottomBarState,
+    status: &IndexStatus,
+) -> (Option<Rect>, Option<Rect>) {
+    let mut progress_rect = None;
+    if index_progress_visible(Some(status), bar.index_progress_hidden) {
+        let label = index_count_label(status);
+        let font = FontId::proportional(11.5);
+        let width = index_progress_width(ui, &label);
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(width, PROJECT_PILL_HEIGHT), Sense::hover());
+        let fg = if resp.hovered() { t.ink } else { t.muted };
+        if ui.is_rect_visible(rect) {
+            if resp.hovered() {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(8), crate::NAV_ITEM_HOVER_FILL);
+            }
+            let track = Rect::from_min_size(
+                Pos2::new(rect.left(), rect.center().y - INDEX_TRACK_H * 0.5),
+                Vec2::new(INDEX_TRACK_W, INDEX_TRACK_H),
+            );
+            ui.painter()
+                .rect_filled(track, CornerRadius::same(2), t.muted.gamma_multiply(0.28));
+            let frac = if status.total == 0 {
+                0.0
+            } else {
+                (status.done as f32 / status.total as f32).clamp(0.0, 1.0)
+            };
+            if frac > 0.0 {
+                let fill = Rect::from_min_size(
+                    track.min,
+                    Vec2::new((track.width() * frac).max(2.0), track.height()),
+                );
+                ui.painter()
+                    .rect_filled(fill, CornerRadius::same(2), t.muted.gamma_multiply(0.9));
+            }
+            let galley = ui.fonts(|f| f.layout_no_wrap(label, font, fg));
+            let text_pos = Pos2::new(
+                rect.left() + INDEX_TRACK_W + INDEX_TEXT_GAP,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, fg);
+        }
+        resp.on_hover_text(index_hover_text(status));
+        progress_rect = Some(rect);
+        ui.add_space(INDEX_INNER_GAP);
+    }
+
+    let (toggle_rect, toggle_resp) =
+        ui.allocate_exact_size(Vec2::splat(INDEX_TOGGLE), Sense::click());
+    if ui.is_rect_visible(toggle_rect) {
+        if toggle_resp.hovered() {
+            ui.painter().rect_filled(
+                toggle_rect,
+                CornerRadius::same(8),
+                crate::NAV_ITEM_HOVER_FILL,
+            );
+        }
+        let mark = if bar.index_progress_hidden { "+" } else { "-" };
+        ui.painter().text(
+            toggle_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            mark,
+            FontId::proportional(13.0),
+            t.muted,
+        );
+    }
+    let tip = if bar.index_progress_hidden {
+        "Show indexing progress"
+    } else {
+        "Hide indexing progress"
+    };
+    let toggle_resp = toggle_resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    if toggle_resp.clicked() {
+        bar.index_progress_hidden = !bar.index_progress_hidden;
+    }
+    (progress_rect, Some(toggle_rect))
 }
 
 fn transport_icon_btn(
@@ -3246,6 +3466,7 @@ mod tests {
             }),
             live_target_labels: vec!["pid 4242 bugsum".into()],
             project: None,
+            index_status: None,
         };
 
         let mut report = BottomBarLayoutReport::default();
@@ -3569,6 +3790,7 @@ mod tests {
             }),
             live_target_labels: vec!["pid 4242 bugsum".into()],
             project: None,
+            index_status: None,
         };
         let dirty = Arc::new(AtomicBool::new(false));
 
@@ -4654,5 +4876,246 @@ mod tests {
             !bar.is_project_copied(now + Duration::from_secs(2)),
             "copied confirmation must expire after 1.5 s"
         );
+    }
+
+    fn sample_project() -> BottomBarProjectInfo {
+        BottomBarProjectInfo {
+            name: "petard".into(),
+            id: "petard".into(),
+            workspace_path: Some("/workspace/petard".into()),
+            origin: Some("local".into()),
+        }
+    }
+
+    fn indexing_body() -> Value {
+        json!({
+            "phase": "indexing",
+            "done": 3,
+            "total": 10,
+            "current_path": "src/codec.c"
+        })
+    }
+
+    fn render_bar(
+        ctx: &egui::Context,
+        t: &Tokens,
+        bar: &mut BottomBarState,
+        store: &Arc<Mutex<RunControlStore>>,
+        dirty: &Arc<AtomicBool>,
+        status: Option<IndexStatus>,
+        events: Vec<egui::Event>,
+    ) -> BottomBarLayoutReport {
+        let bar_ctx = BottomBarContext {
+            project: Some(sample_project()),
+            index_status: status,
+            ..Default::default()
+        };
+        let mut report = BottomBarLayoutReport::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let (_, rep) = show_bottom_bar(ctx, t, bar, store, dirty, &bar_ctx);
+                report = rep;
+            },
+        );
+        report
+    }
+
+    #[test]
+    fn index_progress_shows_while_indexing_without_colliding() {
+        let body = indexing_body();
+        let status = index_status_from_response(200, &body).expect("status");
+        assert_eq!(status.phase, IndexPhase::Indexing);
+        assert!(index_hover_text(&status).contains("src/codec.c"));
+        assert!(index_progress_visible(Some(&status), false));
+
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        crate::theme::apply(&ctx, &t);
+        let view = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view,
+            last_notice: None,
+        }));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut bar = BottomBarState::default();
+        let rep = render_bar(&ctx, &t, &mut bar, &store, &dirty, Some(status), vec![]);
+        let progress = rep.index_rect.expect("progress while indexing");
+        let toggle = rep.index_toggle_rect.expect("toggle while indexing");
+        let project = rep.project_rect.expect("project chip");
+        let status_rect = rep.status_rect.expect("status");
+        let mode = bar.mode_anchor.expect("mode");
+        assert_eq!(rep.zone_dividers_drawn, 0);
+        assert!(progress.left() >= mode.right() + INDEX_AFTER_MODE - 0.5);
+        assert!(toggle.left() >= progress.right() - 0.5);
+        assert!(toggle.right() <= project.left() + 0.5);
+        assert!(project.right() <= status_rect.left() + 0.5);
+        assert!((rep.footer_rect.height() - FOOTER_HEIGHT).abs() <= 0.5);
+    }
+
+    #[test]
+    fn index_progress_hides_when_idle_ready_or_missing() {
+        let indexing = indexing_body();
+        assert!(
+            index_status_from_response(404, &indexing).is_none(),
+            "a 404 hides the indicator"
+        );
+        assert!(index_status_from_response(500, &indexing).is_none());
+
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        crate::theme::apply(&ctx, &t);
+        let view = parse_status_fixture(include_str!("../fixtures/bottom_bar/idle_never.json"));
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view,
+            last_notice: None,
+        }));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut bar = BottomBarState::default();
+        for phase in ["idle", "ready", "error"] {
+            let status = index_status_from_response(
+                200,
+                &json!({"phase": phase, "done": 4, "total": 4, "current_path": "src/a.c"}),
+            )
+            .unwrap_or_else(|| panic!("parse {phase}"));
+            assert!(!index_progress_visible(Some(&status), false));
+            assert!(!index_toggle_visible(Some(&status)));
+            let rep = render_bar(&ctx, &t, &mut bar, &store, &dirty, Some(status), vec![]);
+            assert_eq!(rep.index_rect, None, "{phase}");
+            assert_eq!(rep.index_toggle_rect, None, "{phase}");
+        }
+        let missing = render_bar(&ctx, &t, &mut bar, &store, &dirty, None, vec![]);
+        assert_eq!(missing.index_rect, None);
+        assert_eq!(missing.index_toggle_rect, None);
+    }
+
+    #[test]
+    fn index_progress_toggle_remembers_for_the_session() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        crate::theme::apply(&ctx, &t);
+        let view = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view,
+            last_notice: None,
+        }));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut bar = BottomBarState::default();
+        let live = index_status_from_response(200, &indexing_body()).unwrap();
+        let shown = render_bar(
+            &ctx,
+            &t,
+            &mut bar,
+            &store,
+            &dirty,
+            Some(live.clone()),
+            vec![],
+        );
+        let toggle = shown.index_toggle_rect.expect("toggle");
+        let center = toggle.center();
+        let press = |pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let _ = render_bar(
+            &ctx,
+            &t,
+            &mut bar,
+            &store,
+            &dirty,
+            Some(live.clone()),
+            press(true),
+        );
+        let _ = render_bar(
+            &ctx,
+            &t,
+            &mut bar,
+            &store,
+            &dirty,
+            Some(live.clone()),
+            press(false),
+        );
+        assert!(bar.index_progress_hidden);
+        let hidden = render_bar(
+            &ctx,
+            &t,
+            &mut bar,
+            &store,
+            &dirty,
+            Some(live.clone()),
+            vec![],
+        );
+        assert_eq!(hidden.index_rect, None);
+        assert!(hidden.index_toggle_rect.is_some());
+
+        let ready = IndexStatus {
+            phase: IndexPhase::Ready,
+            done: 10,
+            total: 10,
+            current_path: String::new(),
+        };
+        let idle_bar = render_bar(&ctx, &t, &mut bar, &store, &dirty, Some(ready), vec![]);
+        assert_eq!(idle_bar.index_rect, None);
+        assert_eq!(idle_bar.index_toggle_rect, None);
+        assert!(bar.index_progress_hidden, "the choice survives ready");
+
+        let again = render_bar(
+            &ctx,
+            &t,
+            &mut bar,
+            &store,
+            &dirty,
+            Some(live.clone()),
+            vec![],
+        );
+        assert_eq!(again.index_rect, None);
+        let show_at = again
+            .index_toggle_rect
+            .expect("toggle stays while indexing");
+        let center = show_at.center();
+        let press = |pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let _ = render_bar(
+            &ctx,
+            &t,
+            &mut bar,
+            &store,
+            &dirty,
+            Some(live.clone()),
+            press(true),
+        );
+        let _ = render_bar(
+            &ctx,
+            &t,
+            &mut bar,
+            &store,
+            &dirty,
+            Some(live.clone()),
+            press(false),
+        );
+        assert!(!bar.index_progress_hidden);
+        let restored = render_bar(&ctx, &t, &mut bar, &store, &dirty, Some(live), vec![]);
+        assert!(restored.index_rect.is_some());
     }
 }
