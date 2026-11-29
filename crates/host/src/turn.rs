@@ -475,7 +475,10 @@ fn arm_continuation(messages: &mut Vec<ChatMsg>, final_text: &mut String, contin
         continuations,
         "continuing chat turn with another tool burst"
     );
-    messages.push(ChatMsg::assistant_text(std::mem::take(final_text)));
+    let text = std::mem::take(final_text);
+    if !text.trim().is_empty() {
+        messages.push(ChatMsg::assistant_text(text));
+    }
     messages.push(ChatMsg::user(CONTINUE_NUDGE.to_string()));
 }
 
@@ -1290,7 +1293,9 @@ async fn model_turn_inner(
         }
     };
 
-    // Settings chat rounds are the whole turn budget. There is no extra nudge budget.
+    // One burst is `max_rounds`. A burst that ends still inside tool calls starts
+    // another, until the closer is done, the user stops, a project is accepted,
+    // or the hard cap (64 rounds / 4 continuations).
     let is_scripted = cfg.kind == provider::ProviderKind::Scripted;
     let mut round: u32;
     let mut rounds_since_wm: u32 = 0;
@@ -2069,6 +2074,15 @@ async fn model_turn_inner(
         }
         if cancel.load(Ordering::SeqCst) && final_text.is_empty() {
             return Err(anyhow!("cancelled"));
+        }
+        if final_text.is_empty()
+            && continuations < MAX_CONTINUATIONS
+            && stats.model_rounds < MAX_TURN_MODEL_ROUNDS
+        {
+            // Budget spent on tool calls. A tool-less summary is not a closer, so
+            // start another burst with tools still available.
+            arm_continuation(&mut messages, &mut final_text, &mut continuations);
+            continue 'bursts;
         }
         if final_text.is_empty() {
             stats.model_rounds = stats.model_rounds.saturating_add(1);
