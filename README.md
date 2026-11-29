@@ -93,9 +93,16 @@ PETARD_MODEL_API_KEY=sk-...
 # PETARD_MODEL_PROVIDER=openrouter
 # PETARD_MODEL_API_KEY=...   # or OPENROUTER_API_KEY
 # PETARD_MODEL=anthropic/claude-opus-4.5
+
+# Gemini - same path; default base https://generativelanguage.googleapis.com/v1beta/openai
+# Default model is gemini-4-neon with reasoning effort high. extra-high is sent as xhigh.
+# Fast mechanical rounds use gemini-4-hydrogen.
+# PETARD_MODEL_PROVIDER=gemini
+# GEMINI_API_KEY=...         # or GOOGLE_API_KEY or PETARD_MODEL_API_KEY
+# PETARD_MODEL=gemini-4-neon
 ```
 
-`OPENAI_API_KEY` / `XAI_API_KEY` / `OPENROUTER_API_KEY` are also accepted if `PETARD_MODEL_API_KEY` is empty. `PETARD_MODEL_NAME` is an alias for `PETARD_MODEL`. Never commit `.env` or paste keys into the repo.
+`OPENAI_API_KEY` / `XAI_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `GOOGLE_API_KEY` are also accepted if `PETARD_MODEL_API_KEY` is empty. The variable that matches the selected provider is used first. `PETARD_MODEL_NAME` is an alias for `PETARD_MODEL`. Never commit `.env` or paste keys into the repo.
 
 3. `docker compose up --build`. `/api/host/status` then reports the provider and `provider_ready=true`.
 

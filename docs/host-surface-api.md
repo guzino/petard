@@ -88,7 +88,7 @@ Any `/api/host/<rest>` is forwarded to host `/<rest>` (including query string).
   "ok": true,
   "project": null,
   "chat": [],
-  "provider": "stub|openai|xai|openrouter",
+  "provider": "stub|openai|xai|openrouter|gemini",
   "provider_ready": false,
   "model": "…"
 }

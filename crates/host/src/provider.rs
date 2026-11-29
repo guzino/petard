@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pluggable model provider for host chat turns (H2).
-//! Default is stub (offline). `openai` / `xai` / `openrouter` use OpenAI-compatible chat completions.
+//! Default is stub (offline). `openai` / `xai` / `openrouter` / `gemini` use OpenAI-compatible chat completions.
 
 use crate::review_client::{Constraint, ConstraintSet, Decision, ReviewFeedback};
 use anyhow::{anyhow, Context, Result};
@@ -16,6 +16,7 @@ use std::time::Duration;
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
 const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 /// Strong default for xAI diagnose + first live proof (P2).
 const DEFAULT_XAI_MODEL: &str = "grok-4.7";
@@ -23,6 +24,11 @@ const DEFAULT_XAI_FAST_MODEL: &str = "grok-4-fast-non-reasoning";
 /// Sent on xAI chat completions unless the selected model is non-reasoning.
 const DEFAULT_XAI_REASONING_EFFORT: &str = "high";
 const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-opus-4.5";
+/// Gemini 4 Neon. Thinking levels are low, medium, high (default), and xhigh.
+const DEFAULT_GEMINI_MODEL: &str = "gemini-4-neon";
+/// Faster Gemini 4 id for mechanical promote rounds. Same tool-calling path.
+const DEFAULT_GEMINI_FAST_MODEL: &str = "gemini-4-hydrogen";
+const DEFAULT_GEMINI_REASONING_EFFORT: &str = "high";
 const DEFAULT_MAX_ROUNDS: u32 = 8;
 /// Whole chat-completions call. grok-4.7 high reasoning can sit past two minutes
 /// with no HTTP status; 120s ended those rounds.
@@ -36,7 +42,9 @@ pub const CONTEXT_PACK_MAX_CHARS: usize = 12_000;
 /// Estimated context window for a model id. Unknown ids use 128000.
 pub fn context_window_tokens(model: &str) -> u32 {
     let id = model.trim().to_ascii_lowercase();
-    if id.contains("grok-4") {
+    if id.contains("gemini") {
+        1_000_000
+    } else if id.contains("grok-4") {
         256_000
     } else if id.contains("claude") && id.contains("opus") {
         200_000
@@ -161,7 +169,7 @@ pub enum KeySource {
 #[derive(Clone)]
 pub struct ModelConfig {
     pub kind: ProviderKind,
-    /// Status label: stub | openai | xai | openrouter | scripted
+    /// Status label: stub | openai | xai | openrouter | gemini | scripted
     pub label: String,
     pub api_key: Option<String>,
     pub key_source: KeySource,
@@ -170,7 +178,8 @@ pub struct ModelConfig {
     pub model: String,
     /// Cheaper/faster model for promote / golden / board tool-loop after live proof.
     pub fast_model: String,
-    /// xAI `reasoning_effort` (`low`, `medium`, `high`, or `extra-high`). Empty for other providers.
+    /// `low`, `medium`, `high`, or `extra-high`. Empty when the provider does not send it.
+    /// Gemini maps `extra-high` to `xhigh` on the wire.
     pub reasoning_effort: String,
     pub max_rounds: u32,
     /// True when scripted test provider mode was explicitly opted in via env.
@@ -242,11 +251,7 @@ impl ModelConfig {
     pub fn from_env() -> Self {
         let scripted_opt_in = env_flag("PETARD_SCRIPTED_PROVIDER");
         let provider = env::var("PETARD_MODEL_PROVIDER").unwrap_or_default();
-        let api_key = env::var("PETARD_MODEL_API_KEY")
-            .ok()
-            .or_else(|| env::var("OPENAI_API_KEY").ok())
-            .or_else(|| env::var("XAI_API_KEY").ok())
-            .or_else(|| env::var("OPENROUTER_API_KEY").ok());
+        let api_key = env_api_key(&provider);
         let base_url = env::var("PETARD_MODEL_BASE_URL").ok();
         // PETARD_MODEL preferred; PETARD_MODEL_NAME kept as alias.
         let model = env::var("PETARD_MODEL")
@@ -307,6 +312,7 @@ impl ModelConfig {
             }
             "xai" | "grok" => (ProviderKind::OpenaiCompatible, "xai".to_string()),
             "openrouter" | "or" => (ProviderKind::OpenaiCompatible, "openrouter".to_string()),
+            "gemini" | "google" => (ProviderKind::OpenaiCompatible, "gemini".to_string()),
             other => {
                 tracing::warn!(provider = %other, "unknown PETARD_MODEL_PROVIDER; using stub");
                 (ProviderKind::Stub, "stub".to_string())
@@ -514,6 +520,11 @@ fn provider_defaults(label: &str) -> (&'static str, &'static str, &'static str) 
             DEFAULT_OPENROUTER_MODEL,
             DEFAULT_OPENROUTER_MODEL,
         ),
+        "gemini" => (
+            DEFAULT_GEMINI_BASE_URL,
+            DEFAULT_GEMINI_MODEL,
+            DEFAULT_GEMINI_FAST_MODEL,
+        ),
         "scripted" => (DEFAULT_OPENAI_BASE_URL, "scripted", "scripted"),
         _ => (
             DEFAULT_OPENAI_BASE_URL,
@@ -532,6 +543,7 @@ fn parse_provider_strict(raw: &str) -> Result<(ProviderKind, String), String> {
         }
         "xai" | "grok" => Ok((ProviderKind::OpenaiCompatible, "xai".into())),
         "openrouter" | "or" => Ok((ProviderKind::OpenaiCompatible, "openrouter".into())),
+        "gemini" | "google" => Ok((ProviderKind::OpenaiCompatible, "gemini".into())),
         "" => Err("provider is empty".into()),
         other => {
             let shown: String = other.chars().take(40).collect();
@@ -555,11 +567,55 @@ fn parse_base_url(raw: &str) -> Result<String, String> {
 }
 
 fn default_reasoning_effort(label: &str) -> String {
-    if label == "xai" {
-        DEFAULT_XAI_REASONING_EFFORT.to_string()
-    } else {
-        String::new()
+    match label {
+        "xai" => DEFAULT_XAI_REASONING_EFFORT.to_string(),
+        "gemini" => DEFAULT_GEMINI_REASONING_EFFORT.to_string(),
+        _ => String::new(),
     }
+}
+
+fn nonempty_env(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// `PETARD_MODEL_API_KEY` wins. Otherwise the key named for that provider wins, so an
+/// xAI key already in the environment is not sent to Gemini. Any remaining key is the
+/// fallback when the provider-specific variable is unset.
+fn env_api_key(provider_raw: &str) -> Option<String> {
+    if let Some(key) = nonempty_env("PETARD_MODEL_API_KEY") {
+        return Some(key);
+    }
+    let raw = provider_raw.trim().to_ascii_lowercase();
+    let preferred: &[&str] = match raw.as_str() {
+        "gemini" | "google" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        "xai" | "grok" => &["XAI_API_KEY"],
+        "openai" | "openai_compatible" | "openai-compatible" => &["OPENAI_API_KEY"],
+        "openrouter" | "or" => &["OPENROUTER_API_KEY"],
+        _ => &[],
+    };
+    for name in preferred {
+        if let Some(key) = nonempty_env(name) {
+            return Some(key);
+        }
+    }
+    for name in [
+        "OPENAI_API_KEY",
+        "XAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ] {
+        if preferred.contains(&name) {
+            continue;
+        }
+        if let Some(key) = nonempty_env(name) {
+            return Some(key);
+        }
+    }
+    None
 }
 
 fn resolve_reasoning_effort(label: &str, raw: Option<&str>) -> String {
@@ -582,6 +638,8 @@ fn parse_reasoning_effort(raw: &str) -> Result<String, String> {
     let effort = raw.trim().to_ascii_lowercase();
     match effort.as_str() {
         "low" | "medium" | "high" | "extra-high" => Ok(effort),
+        // Gemini's wire name for the same top level. Stored as extra-high so the UI stays one list.
+        "xhigh" => Ok("extra-high".into()),
         "" => Err("reasoning_effort is empty".into()),
         _ => Err("reasoning_effort must be low, medium, high, or extra-high".into()),
     }
@@ -721,16 +779,36 @@ impl ModelConfig {
         !self.fast_model.is_empty() && self.fast_model != self.model
     }
 
-    /// xAI reasoning effort for the model this config will call. Omitted for other
-    /// providers, for a non-reasoning model, and whenever this call uses the fast model.
-    pub fn reasoning_effort_for_request(&self) -> Option<&str> {
-        if self.label != "xai" || self.omits_reasoning_effort() {
-            return None;
-        }
-        if self.reasoning_effort.is_empty() {
-            Some(DEFAULT_XAI_REASONING_EFFORT)
-        } else {
-            Some(self.reasoning_effort.as_str())
+    /// Reasoning effort for the model this config will call.
+    /// xAI omits it for a non-reasoning model and whenever this call uses the fast model.
+    /// Gemini always sends it. `extra-high` goes out as `xhigh`.
+    pub fn reasoning_effort_for_request(&self) -> Option<String> {
+        match self.label.as_str() {
+            "xai" => {
+                if self.omits_reasoning_effort() {
+                    return None;
+                }
+                let effort = if self.reasoning_effort.is_empty() {
+                    DEFAULT_XAI_REASONING_EFFORT
+                } else {
+                    self.reasoning_effort.as_str()
+                };
+                Some(effort.to_string())
+            }
+            "gemini" => {
+                let effort = if self.reasoning_effort.is_empty() {
+                    DEFAULT_GEMINI_REASONING_EFFORT
+                } else {
+                    self.reasoning_effort.as_str()
+                };
+                let wire = if effort == "extra-high" {
+                    "xhigh"
+                } else {
+                    effort
+                };
+                Some(wire.to_string())
+            }
+            _ => None,
         }
     }
 
@@ -995,7 +1073,7 @@ pub async fn chat_completions(
         .as_deref()
         .ok_or_else(|| {
             anyhow!(
-                "PETARD_MODEL_API_KEY (or OPENAI_API_KEY / XAI_API_KEY / OPENROUTER_API_KEY) is required"
+                "PETARD_MODEL_API_KEY (or OPENAI_API_KEY / XAI_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY) is required"
             )
         })?;
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
@@ -1003,7 +1081,7 @@ pub async fn chat_completions(
         &cfg.model,
         messages,
         tools,
-        cfg.reasoning_effort_for_request(),
+        cfg.reasoning_effort_for_request().as_deref(),
     );
 
     post_chat_completion(
@@ -1915,7 +1993,7 @@ pub fn host_local_mechanical_action(
     None
 }
 
-pub fn extract_tool_calls(msg: &ChatMsg) -> Vec<(String, String, Value)> {
+pub fn extract_tool_calls(msg: &ChatMsg) -> Vec<(String, String, Value, Option<Value>)> {
     let Some(calls) = msg.tool_calls.as_ref().and_then(|v| v.as_array()) else {
         return Vec::new();
     };
@@ -1940,7 +2018,9 @@ pub fn extract_tool_calls(msg: &ChatMsg) -> Vec<(String, String, Value)> {
             .and_then(|v| v.as_str())
             .unwrap_or("{}");
         let args: Value = serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
-        out.push((id, name, args));
+        // Gemini 3+ rejects the next tool round unless this object is echoed unchanged.
+        let extra = call.get("extra_content").filter(|v| !v.is_null()).cloned();
+        out.push((id, name, args, extra));
     }
     out
 }
@@ -2040,7 +2120,7 @@ mod tests {
         assert_eq!(cfg.reasoning_effort, "");
         assert_eq!(cfg.base_url, "https://example.test/v1");
         assert!(cfg.ready());
-        assert!(cfg.reasoning_effort_for_request().is_none());
+        assert!(cfg.reasoning_effort_for_request().as_deref().is_none());
     }
 
     #[test]
@@ -2051,7 +2131,7 @@ mod tests {
             &cfg.model,
             &msgs,
             &[],
-            cfg.reasoning_effort_for_request(),
+            cfg.reasoning_effort_for_request().as_deref(),
         );
         assert_eq!(body["model"], "grok-4.7");
         assert_eq!(body["reasoning_effort"], "high");
@@ -2061,7 +2141,7 @@ mod tests {
             &fast.model,
             &msgs,
             &[],
-            fast.reasoning_effort_for_request(),
+            fast.reasoning_effort_for_request().as_deref(),
         );
         assert_eq!(fast.model, "grok-4-fast-non-reasoning");
         assert!(fast_body.get("reasoning_effort").is_none(), "{fast_body}");
@@ -2071,20 +2151,23 @@ mod tests {
         ultra.reasoning_effort = "extra-high".into();
         let ultra_on = ultra.with_mechanical_model();
         assert_eq!(ultra_on.model, "grok-4-ultra-fast");
-        assert!(ultra_on.reasoning_effort_for_request().is_none());
+        assert!(ultra_on.reasoning_effort_for_request().as_deref().is_none());
         let ultra_body = super::completion_request_body(
             &ultra_on.model,
             &msgs,
             &[],
-            ultra_on.reasoning_effort_for_request(),
+            ultra_on.reasoning_effort_for_request().as_deref(),
         );
         assert!(ultra_body.get("reasoning_effort").is_none(), "{ultra_body}");
-        assert_eq!(ultra.reasoning_effort_for_request(), Some("extra-high"));
+        assert_eq!(
+            ultra.reasoning_effort_for_request().as_deref(),
+            Some("extra-high")
+        );
 
         let mut cfg = cfg;
         cfg.apply_public(&json!({"reasoning_effort": "low"}))
             .unwrap();
-        assert_eq!(cfg.reasoning_effort_for_request(), Some("low"));
+        assert_eq!(cfg.reasoning_effort_for_request().as_deref(), Some("low"));
         cfg.apply_public(&json!({
             "model": serde_json::Value::Null,
             "reasoning_effort": serde_json::Value::Null,
@@ -2115,7 +2198,7 @@ mod tests {
             &openai.model,
             &msgs,
             &[],
-            openai.reasoning_effort_for_request(),
+            openai.reasoning_effort_for_request().as_deref(),
         );
         assert!(
             openai_body.get("reasoning_effort").is_none(),
@@ -2193,28 +2276,109 @@ mod tests {
         let mut cfg = xai_from_env_key();
         cfg.apply_public(&json!({"model": "grok-4.7", "reasoning_effort": "low"}))
             .unwrap();
-        assert_eq!(cfg.reasoning_effort_for_request(), Some("low"));
-        let body =
-            completion_request_body(&cfg.model, &[], &[], cfg.reasoning_effort_for_request());
+        assert_eq!(cfg.reasoning_effort_for_request().as_deref(), Some("low"));
+        let body = completion_request_body(
+            &cfg.model,
+            &[],
+            &[],
+            cfg.reasoning_effort_for_request().as_deref(),
+        );
         assert_eq!(body["model"], "grok-4.7");
         assert_eq!(body["reasoning_effort"], "low");
         cfg.apply_public(&json!({"reasoning_effort": "extra-high"}))
             .unwrap();
-        assert_eq!(cfg.reasoning_effort_for_request(), Some("extra-high"));
-        let body =
-            completion_request_body(&cfg.model, &[], &[], cfg.reasoning_effort_for_request());
+        assert_eq!(
+            cfg.reasoning_effort_for_request().as_deref(),
+            Some("extra-high")
+        );
+        let body = completion_request_body(
+            &cfg.model,
+            &[],
+            &[],
+            cfg.reasoning_effort_for_request().as_deref(),
+        );
         assert_eq!(body["reasoning_effort"], "extra-high");
         let text = body.to_string();
         assert!(!text.contains("api_key"));
         assert!(!text.contains(SENTINEL));
         cfg.apply_public(&json!({"provider": "openai"})).unwrap();
-        assert!(cfg.reasoning_effort_for_request().is_none());
+        assert!(cfg.reasoning_effort_for_request().as_deref().is_none());
         assert_eq!(context_window_tokens("grok-4.7"), 256_000);
         assert_eq!(context_window_tokens("gpt-4o-mini"), 128_000);
         assert_eq!(context_window_tokens("anthropic/claude-opus-4.5"), 200_000);
         assert_eq!(context_used_tokens(Some(1200), 4000), 1200);
         assert_eq!(context_used_tokens(None, 4000), 1000);
         assert_eq!(context_used_tokens(Some(0), 400), 100);
+    }
+
+    #[test]
+    fn gemini_defaults_to_neon_and_sends_xhigh() {
+        let mut cfg = ModelConfig::from_inputs(ModelInputs {
+            provider: "gemini",
+            api_key: Some("AIza-sentinel"),
+            base_url: None,
+            model: None,
+            fast_model: None,
+            reasoning_effort: None,
+            max_rounds: None,
+            scripted_opt_in: false,
+        });
+        assert_eq!(cfg.label, "gemini");
+        assert_eq!(cfg.model, "gemini-4-neon");
+        assert_eq!(cfg.fast_model, "gemini-4-hydrogen");
+        assert_eq!(
+            cfg.base_url,
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+        assert_eq!(cfg.reasoning_effort, "high");
+        assert!(cfg.ready());
+        let body = completion_request_body(
+            &cfg.model,
+            &[],
+            &[],
+            cfg.reasoning_effort_for_request().as_deref(),
+        );
+        assert_eq!(body["reasoning_effort"], "high");
+        cfg.apply_public(&json!({"reasoning_effort": "xhigh"}))
+            .unwrap();
+        assert_eq!(cfg.reasoning_effort, "extra-high");
+        let body = completion_request_body(
+            &cfg.model,
+            &[],
+            &[],
+            cfg.reasoning_effort_for_request().as_deref(),
+        );
+        assert_eq!(body["reasoning_effort"], "xhigh");
+        let fast = cfg.with_mechanical_model();
+        assert_eq!(fast.model, "gemini-4-hydrogen");
+        assert_eq!(
+            fast.reasoning_effort_for_request().as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(context_window_tokens("gemini-4-neon"), 1_000_000);
+
+        let msg = super::ChatMsg {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: Some(json!([{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "read_memory", "arguments": "{\"addr\":1,\"len\":4}"},
+                "extra_content": {"google": {"thought_signature": "sig"}}
+            }])),
+            tool_call_id: None,
+            name: None,
+        };
+        let calls = super::extract_tool_calls(&msg);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "read_memory");
+        assert_eq!(
+            calls[0]
+                .3
+                .as_ref()
+                .and_then(|v| v.pointer("/google/thought_signature")),
+            Some(&json!("sig"))
+        );
     }
 
     #[test]

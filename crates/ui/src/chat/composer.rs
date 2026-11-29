@@ -113,16 +113,28 @@ impl Default for ComposerControls {
 
 impl ComposerControls {
     pub fn live(&self) -> bool {
-        self.provider_ready && matches!(self.provider.as_str(), "openai" | "xai" | "openrouter")
+        self.provider_ready
+            && matches!(
+                self.provider.as_str(),
+                "openai" | "xai" | "openrouter" | "gemini"
+            )
     }
 
     pub fn effort_interactive(&self) -> bool {
-        self.live() && self.provider == "xai" && !self.fast_active
+        if !self.live() {
+            return false;
+        }
+        match self.provider.as_str() {
+            // Gemini's fast id still accepts reasoning_effort.
+            "gemini" => true,
+            "xai" => !self.fast_active,
+            _ => false,
+        }
     }
 
-    /// Pill text. Fast models reject `reasoning_effort`, so the pill shows Off.
+    /// Pill text. xAI's fast model rejects `reasoning_effort`, so that pill shows Off.
     pub fn effort_pill_label(&self) -> &'static str {
-        if self.fast_active {
+        if self.fast_active && self.provider != "gemini" {
             "Off"
         } else {
             effort_label(&self.reasoning_effort, &self.provider)
@@ -136,6 +148,12 @@ pub fn model_presets(provider: &str) -> &'static [&'static str] {
         "xai" => &["grok-4.7", "grok-4", "grok-4-fast-non-reasoning"],
         "openai" => &["gpt-4o-mini", "gpt-4o"],
         "openrouter" => &["anthropic/claude-opus-4.5"],
+        "gemini" => &[
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "gemini-3.5-flash-lite",
+        ],
         _ => &[],
     }
 }
@@ -158,7 +176,7 @@ pub struct ScopedValue {
 }
 
 pub fn effort_label(effort: &str, provider: &str) -> &'static str {
-    let raw = if effort.is_empty() && provider == "xai" {
+    let raw = if effort.is_empty() && matches!(provider, "xai" | "gemini") {
         "high"
     } else {
         effort
@@ -828,7 +846,7 @@ fn toolbar_ui(
     }
     {
         let effort_on = m.controls.effort_interactive();
-        let tip = if m.controls.fast_active {
+        let tip = if m.controls.fast_active && m.controls.provider != "gemini" {
             "The fast model does not take a reasoning effort."
         } else if !m.controls.live() {
             if m.controls.provider_ready {
@@ -1825,6 +1843,8 @@ mod tests {
         assert!(fast.effort_interactive());
         assert_eq!(model_presets("stub"), &[] as &[&str]);
         assert!(model_presets("xai").contains(&"grok-4.7"));
+        assert!(model_presets("gemini").contains(&"gemini-4-neon"));
+        assert_eq!(effort_label("", "gemini"), "High");
     }
 
     #[test]
