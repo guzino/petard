@@ -150,7 +150,7 @@ pub fn classify(tool: &str) -> ToolClass {
             ("verify", true, false)
         }
         "apply_constraint" | "snapshot_sandbox" | "restore_snapshot" => ("knowledge", true, false),
-        "web_fetch" => ("network", false, false),
+        "web_fetch" | "github_read" => ("network", false, false),
         "project" => ("propose", true, false),
         _ => ("unknown", true, true),
     };

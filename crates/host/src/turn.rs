@@ -2965,10 +2965,10 @@ async fn execute_one_tool(
         let summary = host_local_args_summary(&name, &args);
         let op_id = Some(call_id.as_str()).filter(|s| !s.is_empty());
         let work = run_host_local_tool(state, &name, &args, op_id);
-        // Builds, runs, and web reads cancel promptly on Stop/Reset; a workspace write always lands whole.
+        // Builds, runs, and network reads cancel promptly on Stop/Reset; a workspace write always lands whole.
         let outcome = if matches!(
             name.as_str(),
-            "exec_build" | "exec_test" | "run_binary" | "web_fetch"
+            "exec_build" | "exec_test" | "run_binary" | "web_fetch" | "github_read"
         ) {
             cancellable(cancel, work).await
         } else {
@@ -3098,6 +3098,19 @@ fn host_local_args_summary(name: &str, args: &Value) -> String {
             let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("-");
             format!("url={url}")
         }
+        "github_read" => {
+            if let Some(u) = args.get("url").and_then(|v| v.as_str()) {
+                format!("url={u}")
+            } else {
+                let owner = args.get("owner").and_then(|v| v.as_str()).unwrap_or("-");
+                let repo = args.get("repo").and_then(|v| v.as_str()).unwrap_or("-");
+                let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("repo");
+                match args.get("number").and_then(|v| v.as_u64()) {
+                    Some(n) => format!("{owner}/{repo} {kind}#{n}"),
+                    None => format!("{owner}/{repo} {kind}"),
+                }
+            }
+        }
         _ => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             format!("path={path}")
@@ -3137,6 +3150,9 @@ async fn run_host_local_tool(
     }
     if name == crate::web_fetch::TOOL_NAME {
         return crate::web_fetch::run_tool(args).await;
+    }
+    if name == crate::github::TOOL_NAME {
+        return crate::github::run_tool(args).await;
     }
     let st = state.lock().await;
     let root = workspace_fs::require_project_root(st.project.as_ref())?;
