@@ -80,6 +80,12 @@ pub struct GithubFlow {
     pat: String,
     wipe_editor: bool,
     handoff: Option<AuthSource>,
+    /// One-shot PAT taken by Connect. `None` means the worker runs `gh auth token`.
+    session_offer: Option<TransientToken>,
+    session_text: String,
+    session_connected: bool,
+    session_busy: bool,
+    session_error: Option<String>,
 }
 
 impl Drop for GithubFlow {
@@ -113,6 +119,58 @@ impl GithubFlow {
             pat: String::new(),
             wipe_editor: false,
             handoff: None,
+            session_offer: None,
+            session_text: "Not connected".to_string(),
+            session_connected: false,
+            session_busy: false,
+            session_error: None,
+        }
+    }
+
+    /// Moves the one-shot fallback, if Connect captured one, into the worker.
+    pub fn take_session_offer(&mut self) -> Option<TransientToken> {
+        self.session_offer.take()
+    }
+
+    pub fn on_session(&mut self, update: crate::github_session::SessionUpdate) {
+        if update.refresh && self.session_busy {
+            return;
+        }
+        if !update.refresh {
+            self.session_busy = false;
+        }
+        match update.result {
+            Ok(view) => {
+                self.session_connected = view.connected;
+                self.session_text = view.text;
+                self.session_error = None;
+            }
+            Err(_) if update.refresh => {}
+            Err(err) => self.session_error = Some(err),
+        }
+    }
+
+    fn connect_clicked(&mut self) -> Option<FlowAction> {
+        let signed_in = matches!(
+            self.status,
+            Some(github::GhAuthStatus::Authenticated { .. })
+        );
+        match crate::github_session::take_connect_offer(signed_in, &mut self.pat) {
+            Ok(offer) => {
+                if offer.is_some() {
+                    self.wipe_editor = true;
+                }
+                self.session_offer = offer;
+                self.session_busy = true;
+                self.session_error = None;
+                Some(FlowAction::ConnectSession)
+            }
+            Err(err) => {
+                self.wipe_editor = true;
+                self.session_busy = false;
+                self.session_error = Some(err);
+                None
+            }
         }
     }
 
@@ -261,8 +319,52 @@ impl GithubFlow {
         self.handoff.take()
     }
 
-    pub fn show(&mut self, ui: &mut Ui, t: &Tokens, env: &FlowEnv<'_>) -> Vec<FlowAction> {
+    fn show_session_bar(&mut self, ui: &mut Ui, t: &Tokens) -> Vec<FlowAction> {
         let mut out = Vec::new();
+        egui::Frame::NONE
+            .fill(egui::Color32::from_rgb(0x0B, 0x0D, 0x11))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&self.session_text).size(12.5).color(t.ink));
+                    if self.session_busy {
+                        ui.add(egui::Spinner::new().size(12.0).color(t.purple));
+                    } else if self.session_connected {
+                        if ui.button("Disconnect").clicked() {
+                            self.session_busy = true;
+                            self.session_error = None;
+                            out.push(FlowAction::DisconnectSession);
+                        }
+                    } else if ui.button("Connect").clicked() {
+                        if let Some(action) = self.connect_clicked() {
+                            out.push(action);
+                        }
+                    }
+                });
+                if let Some(err) = &self.session_error {
+                    ui.add(egui::Label::new(RichText::new(err).size(12.0).color(t.danger)).wrap());
+                } else if !self.session_connected && !self.session_busy {
+                    let needs_pat = matches!(
+                        self.status,
+                        Some(
+                            github::GhAuthStatus::NotAuthenticated { .. }
+                                | github::GhAuthStatus::GhNotInstalled
+                        )
+                    );
+                    if needs_pat {
+                        ui.label(
+                            RichText::new("Uses gh auth token, or the one-shot token below.")
+                                .size(12.0)
+                                .color(t.muted),
+                        );
+                    }
+                }
+            });
+        out
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, t: &Tokens, env: &FlowEnv<'_>) -> Vec<FlowAction> {
+        let mut out = self.show_session_bar(ui, t);
         ui.spacing_mut().item_spacing.y = 6.0;
         match self.status.clone() {
             None => {
@@ -760,6 +862,43 @@ mod tests {
                 url: String::new(),
                 branch: None,
             }
+        );
+    }
+
+    #[test]
+    fn connect_posts_the_session_and_disconnect_clears_it_without_showing_a_token() {
+        let mut signed = GithubFlow::new();
+        signed.on_status(signed_in());
+        assert_eq!(signed.connect_clicked(), Some(FlowAction::ConnectSession));
+        assert!(signed.take_session_offer().is_none());
+        assert!(signed.pat_is_empty());
+        signed.on_session(crate::github_session::SessionUpdate {
+            refresh: false,
+            result: Ok(crate::github_session::SessionView {
+                text: "Connected as alice".into(),
+                connected: true,
+            }),
+        });
+        assert!(signed.session_connected);
+        assert_eq!(signed.session_text, "Connected as alice");
+        assert!(!signed.session_text.contains("ghp_"));
+
+        let mut manual = GithubFlow::new();
+        manual.on_status(GhAuthStatus::GhNotInstalled);
+        manual.set_pat("ghp_OneShotToken42");
+        assert_eq!(manual.connect_clicked(), Some(FlowAction::ConnectSession));
+        let offer = manual.take_session_offer().unwrap();
+        assert_eq!(offer.as_str(), "ghp_OneShotToken42");
+        assert!(manual.pat_is_empty());
+        drop(offer);
+        manual.on_session(crate::github_session::SessionUpdate {
+            refresh: false,
+            result: Err("session status included a token".into()),
+        });
+        assert!(!manual.session_connected);
+        assert_eq!(
+            manual.session_error.as_deref(),
+            Some("session status included a token")
         );
     }
 }

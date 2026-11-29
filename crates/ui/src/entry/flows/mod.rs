@@ -60,6 +60,10 @@ pub enum FlowAction {
         owner: Option<String>,
         limit: usize,
     },
+    /// Post `gh auth token`, or the masked one-shot PAT, to the host session.
+    ConnectSession,
+    /// `DELETE /api/github/session`.
+    DisconnectSession,
     /// Open the Clone sheet prefilled; any credential is taken from the GitHub flow.
     OpenClone {
         url: String,
