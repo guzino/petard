@@ -117,6 +117,15 @@ pub(crate) struct HostStatus {
     #[serde(default)]
     pub(crate) last_context_pack_chars: u32,
     #[serde(default)]
+    pub(crate) model_baseline: String,
+    #[serde(default)]
+    pub(crate) model_pinned: bool,
+    #[serde(default)]
+    pub(crate) turn_model: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) turn_reasoning_effort: Option<String>,
+    #[serde(default)]
     pub(crate) provider_ready: bool,
     #[serde(default)]
     pub(crate) control: String,
@@ -2187,23 +2196,38 @@ impl PetardApp {
                     let cur = self.settings.get();
                     self.settings_modal.open_to(SettingsCategory::Run, &cur);
                 }
-                chat::ChatAction::SetModel(model) => {
-                    dispatch_model_patch(ctx.clone(), serde_json::json!({ "model": model }));
-                }
-                chat::ChatAction::ResetModel => {
-                    let saved = self.settings.get().model;
-                    let model = if saved.applied && !saved.model.is_empty() {
-                        serde_json::json!(saved.model)
-                    } else {
-                        serde_json::Value::Null
-                    };
-                    dispatch_model_patch(ctx.clone(), serde_json::json!({ "model": model }));
-                }
-                chat::ChatAction::SetEffort(effort) => {
+                chat::ChatAction::SetModel(choice) => {
+                    let scope = if choice.this_turn { "turn" } else { "session" };
                     dispatch_model_patch(
                         ctx.clone(),
-                        serde_json::json!({ "reasoning_effort": effort }),
+                        serde_json::json!({ "scope": scope, "model": choice.value }),
                     );
+                }
+                chat::ChatAction::ResetModel => {
+                    dispatch_model_patch(
+                        ctx.clone(),
+                        serde_json::json!({ "scope": "session", "model": serde_json::Value::Null }),
+                    );
+                }
+                chat::ChatAction::ResetTurn => {
+                    dispatch_model_patch(
+                        ctx.clone(),
+                        serde_json::json!({
+                            "scope": "turn",
+                            "model": serde_json::Value::Null,
+                            "reasoning_effort": serde_json::Value::Null
+                        }),
+                    );
+                }
+                chat::ChatAction::SetEffort(choice) => {
+                    let scope = if choice.this_turn { "turn" } else { "session" };
+                    dispatch_model_patch(
+                        ctx.clone(),
+                        serde_json::json!({ "scope": scope, "reasoning_effort": choice.value }),
+                    );
+                }
+                chat::ChatAction::SetPin(on) => {
+                    dispatch_model_patch(ctx.clone(), serde_json::json!({ "pin": on }));
                 }
                 chat::ChatAction::SummarizeContext => {
                     self.toast = Some(("Summarize is not available yet.".into(), Instant::now()));
@@ -3195,6 +3219,9 @@ fn composer_controls(host: Option<&HostStatus>) -> chat::composer::ComposerContr
         context_used: host.context_used_tokens,
         context_window: host.context_window_tokens,
         context_pack_chars: host.last_context_pack_chars,
+        pinned: host.model_pinned,
+        turn_model: host.turn_model.clone().unwrap_or_default(),
+        baseline_model: host.model_baseline.clone(),
     }
 }
 
@@ -3212,6 +3239,13 @@ fn dispatch_model_patch(ctx: egui::Context, body: serde_json::Value) {
 
 /// Composer pill text: the host's model, else its provider, else a dash.
 fn chat_model_label(host: Option<&HostStatus>, chat: &ChatState) -> String {
+    if let Some(turn) = host
+        .and_then(|h| h.turn_model.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return turn.to_string();
+    }
     let model = host.map(|h| h.model.trim()).unwrap_or("");
     if !model.is_empty() {
         return model.to_string();
@@ -3238,7 +3272,25 @@ fn chat_model_tooltip(host: Option<&HostStatus>, chat: &ChatState) -> String {
         .filter(|effort| !effort.is_empty())
         .map(|effort| format!(", reasoning {effort}"))
         .unwrap_or_default();
-    format!("Provider {provider} ({key}{reasoning}). Choose a model here, or open Settings from the menu.")
+    let base = format!("Provider {provider} ({key}{reasoning}). Choose a model here, or open Settings from the menu.");
+    let Some(host) = host else {
+        return base;
+    };
+    let Some(turn) = host
+        .turn_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return base;
+    };
+    let session = host.model.trim();
+    let session = if session.is_empty() {
+        "the session model"
+    } else {
+        session
+    };
+    format!("Next turn uses {turn}. Session stays {session}. {base}")
 }
 
 /// `@` mention candidates: live targets, the selected target's regions, IR nodes, and the files

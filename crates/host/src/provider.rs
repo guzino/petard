@@ -581,6 +581,14 @@ fn parse_reasoning_effort(raw: &str) -> Result<String, String> {
     }
 }
 
+pub(crate) fn check_model_id(raw: &str) -> Result<String, String> {
+    parse_model_id(raw, "model")
+}
+
+pub(crate) fn check_reasoning_effort(raw: &str) -> Result<String, String> {
+    parse_reasoning_effort(raw)
+}
+
 fn parse_model_id(raw: &str, field: &str) -> Result<String, String> {
     let s = raw.trim();
     if s.is_empty() {

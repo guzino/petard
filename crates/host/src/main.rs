@@ -287,6 +287,15 @@ struct HostState {
     last_context_pack_chars: u32,
     /// Prompt tokens from the latest model round. `None` until a completion reports usage.
     last_prompt_tokens: Option<u32>,
+    /// Model id before composer session overrides. New chat restores this unless pinned.
+    model_baseline: String,
+    /// Reasoning effort paired with `model_baseline`.
+    effort_baseline: String,
+    /// When true, New chat keeps the composer session override.
+    composer_pinned: bool,
+    /// Next turn only. Taken when that turn spawns. Does not change `model`.
+    turn_model: Option<String>,
+    turn_effort: Option<String>,
     /// P3: fingerprint / object-cache hits on exec_build.
     build_cache_hits: u32,
     /// P3: real compiles (cache miss / partial / link).
@@ -406,6 +415,8 @@ pub(crate) struct Publish {
 impl HostState {
     fn new(control: String, workspace: PathBuf, model: ModelConfig) -> Self {
         let default_budget = model.max_rounds;
+        let model_baseline = model.model.clone();
+        let effort_baseline = model.reasoning_effort.clone();
         Self {
             status: HostStatus::Idle,
             session_id: new_session_id(),
@@ -420,6 +431,11 @@ impl HostState {
             host_local_mechanical_ops: 0,
             last_context_pack_chars: 0,
             last_prompt_tokens: None,
+            model_baseline,
+            effort_baseline,
+            composer_pinned: false,
+            turn_model: None,
+            turn_effort: None,
             build_cache_hits: 0,
             build_cache_misses: 0,
             last_build_ms: 0,
@@ -550,8 +566,161 @@ impl HostState {
         }
     }
 
+    /// Session model for the next turn, with a one-shot override applied to the clone only.
+    fn turn_config(&mut self) -> ModelConfig {
+        let mut model = self.model.clone();
+        if let Some(id) = self.turn_model.take() {
+            model.model = id;
+        }
+        if let Some(effort) = self.turn_effort.take() {
+            model.reasoning_effort = effort;
+        }
+        model
+    }
+
+    /// New chat drops a one-shot override. An unpinned session override returns to the baseline.
+    fn clear_chat_overrides(&mut self) {
+        self.turn_model = None;
+        self.turn_effort = None;
+        if !self.composer_pinned {
+            self.model.model = self.model_baseline.clone();
+            self.model.reasoning_effort = self.effort_baseline.clone();
+        }
+    }
+
+    /// Public model view plus pin and one-shot fields. Never includes the API key.
+    fn model_view(&self) -> Value {
+        let mut view = self.model.public_json();
+        if let Some(obj) = view.as_object_mut() {
+            obj.insert("model_baseline".into(), json!(self.model_baseline));
+            obj.insert("model_pinned".into(), json!(self.composer_pinned));
+            obj.insert("turn_model".into(), json!(self.turn_model));
+            obj.insert("turn_reasoning_effort".into(), json!(self.turn_effort));
+        }
+        view
+    }
+
+    /// `scope` is `settings` (missing counts as settings), `session`, or `turn`.
+    /// A pin-only body does not rewrite the baseline.
+    fn apply_model_post(&mut self, body: &Value) -> Result<(), String> {
+        let obj = body
+            .as_object()
+            .ok_or_else(|| "JSON object required".to_string())?;
+        if obj.contains_key("api_key") || obj.contains_key("key") || obj.contains_key("token") {
+            return Err("secrets are not accepted on this route".into());
+        }
+        let scope = match obj.get("scope") {
+            None => "settings",
+            Some(Value::String(s)) if matches!(s.as_str(), "settings" | "session" | "turn") => {
+                s.as_str()
+            }
+            Some(Value::String(_)) => {
+                return Err("scope must be settings, session, or turn".into());
+            }
+            Some(_) => return Err("scope must be a string".into()),
+        };
+        let pin = match obj.get("pin") {
+            None => None,
+            Some(Value::Bool(on)) => Some(*on),
+            Some(_) => return Err("pin must be a boolean".into()),
+        };
+        let touches_config = [
+            "provider",
+            "model",
+            "fast_model",
+            "base_url",
+            "max_rounds",
+            "reasoning_effort",
+        ]
+        .iter()
+        .any(|key| obj.contains_key(*key));
+        if touches_config {
+            match scope {
+                "turn" => self.apply_turn_fields(obj)?,
+                "session" => self.apply_session_fields(body)?,
+                _ => {
+                    self.model.apply_public(body)?;
+                    self.model_baseline = self.model.model.clone();
+                    self.effort_baseline = self.model.reasoning_effort.clone();
+                    self.turn_model = None;
+                    self.turn_effort = None;
+                }
+            }
+        }
+        if let Some(on) = pin {
+            self.composer_pinned = on;
+        }
+        Ok(())
+    }
+
+    fn apply_turn_fields(&mut self, obj: &serde_json::Map<String, Value>) -> Result<(), String> {
+        for key in ["provider", "fast_model", "base_url", "max_rounds"] {
+            if obj.contains_key(key) {
+                return Err("turn scope accepts only model and reasoning_effort".into());
+            }
+        }
+        if let Some(value) = obj.get("model") {
+            self.turn_model = match value {
+                Value::Null => None,
+                Value::String(id) => Some(provider::check_model_id(id)?),
+                _ => return Err("model must be a string".into()),
+            };
+        }
+        if let Some(value) = obj.get("reasoning_effort") {
+            self.turn_effort = match value {
+                Value::Null => None,
+                Value::String(effort) => Some(provider::check_reasoning_effort(effort)?),
+                _ => return Err("reasoning_effort must be a string".into()),
+            };
+        }
+        Ok(())
+    }
+
+    fn apply_session_fields(&mut self, body: &Value) -> Result<(), String> {
+        let obj = body
+            .as_object()
+            .ok_or_else(|| "JSON object required".to_string())?;
+        let restore_model = obj.get("model").is_some_and(Value::is_null);
+        let restore_effort = obj.get("reasoning_effort").is_some_and(Value::is_null);
+        let mut filtered = body.clone();
+        if let Some(copy) = filtered.as_object_mut() {
+            if restore_model {
+                copy.remove("model");
+            }
+            if restore_effort {
+                copy.remove("reasoning_effort");
+            }
+            copy.remove("scope");
+            copy.remove("pin");
+        }
+        let still = filtered.as_object().is_some_and(|copy| {
+            [
+                "provider",
+                "model",
+                "fast_model",
+                "base_url",
+                "max_rounds",
+                "reasoning_effort",
+            ]
+            .iter()
+            .any(|key| copy.contains_key(*key))
+        });
+        if still {
+            self.model.apply_public(&filtered)?;
+        }
+        if restore_model {
+            self.model.model = self.model_baseline.clone();
+        }
+        if restore_effort {
+            self.model.reasoning_effort = self.effort_baseline.clone();
+        }
+        self.turn_model = None;
+        self.turn_effort = None;
+        Ok(())
+    }
+
     fn snapshot(&self) -> Value {
-        json!({
+        let mut snap = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "status": self.status,
             "session_id": self.session_id,
@@ -600,7 +769,14 @@ impl HostState {
             "chat_rev": self.chat_rev,
             "project_rev": self.project_rev,
             "agent_id": DEFAULT_AGENT_ID,
-        })
+        });
+        if let Some(obj) = snap.as_object_mut() {
+            obj.insert("model_baseline".into(), json!(self.model_baseline));
+            obj.insert("model_pinned".into(), json!(self.composer_pinned));
+            obj.insert("turn_model".into(), json!(self.turn_model));
+            obj.insert("turn_reasoning_effort".into(), json!(self.turn_effort));
+        }
+        snap
     }
 
     pub(crate) fn persist_active_chat(&self) {
@@ -1415,7 +1591,7 @@ pub(crate) fn spawn_chat_turn_locked(
     spawn_guard_refresh(state, st.surface_url.clone());
     let control = st.control.clone();
     let cancel = Arc::clone(&st.cancel);
-    let model = st.model.clone();
+    let model = st.turn_config();
     let use_model = model.ready();
     let state_bg = Arc::clone(state);
     let handle = if use_model {
@@ -1468,7 +1644,10 @@ pub(crate) fn push_turn_placeholder(st: &mut HostState, model_ready: bool) -> u6
     };
     let id = st.push_chat_msg("assistant", text.into(), Some("running"), None);
     if model_ready {
-        let model_name = st.model.model.clone();
+        let model_name = st
+            .turn_model
+            .clone()
+            .unwrap_or_else(|| st.model.model.clone());
         if let Some(msg) = st.chat_msg_mut(id) {
             msg.model = Some(model_name);
         }
@@ -1683,6 +1862,7 @@ async fn handle_chat_clear(state: &Arc<Mutex<HostState>>) -> (u16, Value) {
         );
     }
     st.chat.clear();
+    st.clear_chat_overrides();
     st.bump_chat_rev();
     st.persist_active_chat();
     publish_chat_state(&mut st);
@@ -3595,8 +3775,8 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         }
         ("POST", "/model") => {
             let mut st = state.lock().await;
-            match st.model.apply_public(&body_json) {
-                Ok(()) => (200, st.model.public_json()),
+            match st.apply_model_post(&body_json) {
+                Ok(()) => (200, st.model_view()),
                 Err(e) => (400, json!({ "ok": false, "error": e })),
             }
         }
@@ -4118,6 +4298,70 @@ pub(crate) mod tests {
         assert_eq!(snap["context_used_tokens"], 12_000);
         assert_eq!(snap["model"], "grok-4.7");
         assert_eq!(snap["reasoning_effort"], "high");
+        assert_eq!(snap["model_baseline"], "grok-4.7");
+        assert_eq!(snap["model_pinned"], false);
+        assert!(snap["turn_model"].is_null());
+    }
+
+    #[test]
+    fn pin_keeps_a_session_override_and_a_turn_override_does_not() {
+        let mut cfg = model(true);
+        cfg.api_key = Some("sk-sentinel-do-not-leak".into());
+        cfg.model = "grok-4.7".into();
+        cfg.reasoning_effort = "high".into();
+        let mut st = HostState::new("127.0.0.1:1".into(), std::env::temp_dir(), cfg);
+
+        st.apply_model_post(&json!({"scope": "session", "model": "grok-4"}))
+            .unwrap();
+        assert_eq!(st.model.model, "grok-4");
+        assert_eq!(st.model_baseline, "grok-4.7");
+        st.clear_chat_overrides();
+        assert_eq!(st.model.model, "grok-4.7");
+
+        st.apply_model_post(&json!({
+            "scope": "session",
+            "model": "grok-4",
+            "pin": true
+        }))
+        .unwrap();
+        st.clear_chat_overrides();
+        assert_eq!(st.model.model, "grok-4");
+        assert!(st.composer_pinned);
+        assert!(st.turn_model.is_none());
+
+        st.apply_model_post(&json!({
+            "scope": "turn",
+            "model": "custom-grok",
+            "reasoning_effort": "low"
+        }))
+        .unwrap();
+        assert_eq!(st.model.model, "grok-4");
+        assert_eq!(st.model.reasoning_effort, "high");
+        let once = st.turn_config();
+        assert_eq!(once.model, "custom-grok");
+        assert_eq!(once.reasoning_effort, "low");
+        assert_eq!(st.model.model, "grok-4");
+        assert!(st.turn_model.is_none());
+        assert_eq!(st.turn_config().model, "grok-4");
+
+        let err = st
+            .apply_model_post(&json!({"scope": "turn", "model": "bad\nid"}))
+            .unwrap_err();
+        assert!(!err.contains("sk-sentinel"));
+        let view = st.model_view().to_string();
+        assert!(!view.contains("sk-sentinel"));
+        assert!(!view.contains("api_key"));
+
+        st.apply_model_post(&json!({"model": "gpt-4o-mini"}))
+            .unwrap();
+        assert_eq!(st.model.model, "gpt-4o-mini");
+        assert_eq!(st.model_baseline, "gpt-4o-mini");
+        st.apply_model_post(&json!({"pin": false})).unwrap();
+        assert!(!st.composer_pinned);
+        assert_eq!(st.model.model, "gpt-4o-mini");
+        assert!(st
+            .apply_model_post(&json!({"scope": "later", "model": "grok-4"}))
+            .is_err());
     }
 
     pub(crate) fn test_state(surface: &str) -> Arc<Mutex<HostState>> {
