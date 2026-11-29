@@ -17,6 +17,7 @@ use crate::settings::{
     ModelSettings, PopupKeys, RunSettings, SettingsStore, StartPage, StopBehavior, UiSettings,
     CODE_FONT_MAX, CODE_FONT_MIN, MODEL_PROVIDERS, MODEL_ROUNDS_MAX, UI_SCALE_MAX, UI_SCALE_MIN,
 };
+use crate::shell::{self, DropdownOption, SegmentOption, TextInputOptions};
 use crate::shortcuts::{ShortcutScope, SHORTCUTS};
 use crate::theme::Tokens;
 use crate::transport::{self, RunControlStore, StepMode};
@@ -328,9 +329,9 @@ pub fn show_modal(
 
     let t = mctx.t;
     let modal_frame = Frame::NONE
-        .fill(t.bg_chrome)
-        .stroke(Stroke::new(1.0_f32, t.border))
-        .corner_radius(CornerRadius::same(10))
+        .fill(shell::SHELL_BG)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(shell::ISLAND_RADIUS))
         .shadow(Shadow::NONE)
         .inner_margin(Margin::ZERO);
 
@@ -350,7 +351,7 @@ pub fn show_modal(
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.set_width(modal_w);
 
-                // 1. Header row (44 pt) with Settings title + close X.
+                // 1. Header row (44 pt) sitting directly on the obsidian-silk shell (no 1 px hairline).
                 let (hdr_rect, _) =
                     ui.allocate_exact_size(Vec2::new(modal_w, 44.0), Sense::hover());
                 let cy = hdr_rect.center().y;
@@ -379,53 +380,47 @@ pub fn show_modal(
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text("Close (Esc)");
                 if close_resp.hovered() {
-                    ui.painter()
-                        .rect_filled(close_rect, CornerRadius::same(6), t.caption_hover);
+                    ui.painter().rect_filled(
+                        close_rect,
+                        CornerRadius::same(6),
+                        shell::CONTROL_HOVER_BG,
+                    );
                 }
                 let x_col = if close_resp.hovered() { t.ink } else { t.muted };
-                let xc = close_rect.center();
-                let xs = 4.8;
-                ui.painter().line_segment(
-                    [xc + Vec2::new(-xs, -xs), xc + Vec2::new(xs, xs)],
-                    Stroke::new(1.4_f32, x_col),
-                );
-                ui.painter().line_segment(
-                    [xc + Vec2::new(xs, -xs), xc + Vec2::new(-xs, xs)],
-                    Stroke::new(1.4_f32, x_col),
-                );
+                icons::paint_clear_x_icon(ui.painter(), close_rect.center(), 4.5, x_col);
                 if close_resp.clicked() {
                     close_requested = true;
                 }
 
-                // 1 px bottom hairline under header.
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(hdr_rect.left(), hdr_rect.bottom() - 0.5),
-                        egui::pos2(hdr_rect.right(), hdr_rect.bottom() - 0.5),
-                    ],
-                    Stroke::new(1.0_f32, t.border),
-                );
-
-                // 2. Body: left category rail + 1 px divider + right scrollable content.
+                // 2. Body: transparent category rail on the obsidian-silk shell + recessed matte
+                // `#09090C` content island separated by negative space (no 1 px dividers).
                 // Both panes explicitly establish `Layout::top_down(Align::Min)` so child
                 // widgets never inherit `horizontal_top`'s horizontal flow.
                 let body_h = (modal_h - 44.0).max(200.0);
-                let content_w = (modal_w - rail_w - 1.0).max(200.0);
+                let island_bezel = shell::SHELL_GUTTER_X;
+                let content_outer_w = (modal_w - rail_w).max(200.0);
+                let content_island_w = (content_outer_w - island_bezel).max(180.0);
+                let content_island_h = (body_h - island_bezel).max(160.0);
 
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                    // Left category rail (`#0B0D11` fill).
+                    // Left category rail (transparent on `#131419` shell, borderless selection pill).
                     let rail_resp = ui.allocate_ui_with_layout(
                         Vec2::new(rail_w, body_h),
                         Layout::top_down(Align::Min),
                         |ui| {
                             Frame::NONE
-                                .fill(t.bg_deep)
-                                .inner_margin(Margin::symmetric(8, 10))
+                                .fill(Color32::TRANSPARENT)
+                                .inner_margin(Margin {
+                                    left: 8,
+                                    right: 8,
+                                    top: 2,
+                                    bottom: 8,
+                                })
                                 .show(ui, |ui| {
-                                    ui.set_min_size(Vec2::new(rail_w - 16.0, body_h - 20.0));
-                                    ui.set_max_size(Vec2::new(rail_w - 16.0, body_h - 20.0));
+                                    ui.set_min_size(Vec2::new(rail_w - 16.0, body_h - 10.0));
+                                    ui.set_max_size(Vec2::new(rail_w - 16.0, body_h - 10.0));
                                     ui.spacing_mut().item_spacing.y = 4.0;
                                     let item_w = rail_w - 16.0;
                                     for &(cat, icon, label) in SettingsCategory::ALL {
@@ -437,20 +432,20 @@ pub fn show_modal(
                                         let hovered = resp.hovered();
                                         if ui.is_rect_visible(rect) {
                                             let fill = if selected {
-                                                t.purple.gamma_multiply(0.18)
+                                                shell::CONTROL_SELECTED_BG
                                             } else if hovered {
-                                                t.bg_elevated
+                                                shell::CONTROL_HOVER_BG
                                             } else {
                                                 Color32::TRANSPARENT
                                             };
-                                            let stroke = if selected {
-                                                Stroke::new(1.0_f32, t.purple)
+                                            let stroke = if resp.has_focus() {
+                                                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85))
                                             } else {
                                                 Stroke::NONE
                                             };
                                             ui.painter().rect(
                                                 rect,
-                                                CornerRadius::same(7),
+                                                CornerRadius::same(shell::ISLAND_RADIUS),
                                                 fill,
                                                 stroke,
                                                 StrokeKind::Inside,
@@ -500,73 +495,96 @@ pub fn show_modal(
                     }
                     let _ = rail_resp;
 
-                    // Vertical 1 px divider between rail and content.
-                    let (div_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(1.0, body_h), Sense::hover());
-                    ui.painter()
-                        .rect_filled(div_rect, CornerRadius::ZERO, t.border);
-
-                    // Right scrollable content pane (explicit vertical layout).
+                    // Right recessed matte `#09090C` content island (explicit vertical layout).
                     let content_resp = ui.allocate_ui_with_layout(
-                        Vec2::new(content_w, body_h),
+                        Vec2::new(content_outer_w, body_h),
                         Layout::top_down(Align::Min),
                         |ui| {
                             Frame::NONE
-                                .inner_margin(Margin::symmetric(18, 14))
+                                .inner_margin(Margin {
+                                    left: 0,
+                                    right: island_bezel as i8,
+                                    top: 0,
+                                    bottom: island_bezel as i8,
+                                })
                                 .show(ui, |ui| {
-                                    let inner_w = (content_w - 36.0).max(160.0);
-                                    let inner_h = (body_h - 28.0).max(120.0);
-                                    ui.set_min_size(Vec2::new(inner_w, inner_h));
-                                    ui.set_max_size(Vec2::new(inner_w, inner_h));
-                                    ScrollArea::vertical()
-                                        .id_salt("settings_content_scroll")
-                                        .max_width(inner_w)
-                                        .max_height(inner_h)
-                                        .auto_shrink([false, false])
-                                        .show(ui, |ui| {
-                                            // Leave room for the floating/overlay scrollbar so
-                                            // right-aligned controls never clip.
-                                            let page_w = (inner_w - 10.0).max(140.0);
-                                            ui.vertical(|ui| {
-                                                ui.set_width(page_w);
-                                                ui.set_max_width(page_w);
-                                                ui.spacing_mut().item_spacing =
-                                                    Vec2::new(8.0, 12.0);
-                                                match state.category {
-                                                    SettingsCategory::Connection => {
-                                                        draw_connection_page(
-                                                            ui,
-                                                            state,
-                                                            mctx,
-                                                            &mut effect,
-                                                        );
-                                                    }
-                                                    SettingsCategory::Run => {
-                                                        draw_run_page(ui, state, mctx, &mut effect);
-                                                    }
-                                                    SettingsCategory::Display => {
-                                                        draw_display_page(ui, mctx, &mut effect);
-                                                    }
-                                                    SettingsCategory::Layout => {
-                                                        draw_layout_page(ui, mctx, &mut effect);
-                                                    }
-                                                    SettingsCategory::Projects => {
-                                                        draw_projects_page(ui, mctx, &mut effect);
-                                                    }
-                                                    SettingsCategory::Shortcuts => {
-                                                        draw_shortcuts_page(ui, mctx.t);
-                                                    }
-                                                    SettingsCategory::About => {
-                                                        draw_about_page(
-                                                            ui,
-                                                            state,
-                                                            mctx,
-                                                            &mut effect,
-                                                        );
-                                                    }
-                                                }
-                                            });
-                                        });
+                                    shell::island_frame(t, Margin::symmetric(18, 14)).show(
+                                        ui,
+                                        |ui| {
+                                            let inner_w = (content_island_w - 36.0).max(140.0);
+                                            let inner_h = (content_island_h - 28.0).max(120.0);
+                                            ui.set_min_size(Vec2::new(inner_w, inner_h));
+                                            ui.set_max_size(Vec2::new(inner_w, inner_h));
+                                            ScrollArea::vertical()
+                                                .id_salt("settings_content_scroll")
+                                                .max_width(inner_w)
+                                                .max_height(inner_h)
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    // Leave room for the floating/overlay scrollbar
+                                                    // so right-aligned controls never clip.
+                                                    let page_w = (inner_w - 10.0).max(120.0);
+                                                    ui.vertical(|ui| {
+                                                        ui.set_width(page_w);
+                                                        ui.set_max_width(page_w);
+                                                        ui.style_mut().wrap_mode =
+                                                            Some(egui::TextWrapMode::Wrap);
+                                                        ui.spacing_mut().item_spacing =
+                                                            Vec2::new(8.0, 14.0);
+                                                        match state.category {
+                                                            SettingsCategory::Connection => {
+                                                                draw_connection_page(
+                                                                    ui,
+                                                                    state,
+                                                                    mctx,
+                                                                    &mut effect,
+                                                                );
+                                                            }
+                                                            SettingsCategory::Run => {
+                                                                draw_run_page(
+                                                                    ui,
+                                                                    state,
+                                                                    mctx,
+                                                                    &mut effect,
+                                                                );
+                                                            }
+                                                            SettingsCategory::Display => {
+                                                                draw_display_page(
+                                                                    ui,
+                                                                    mctx,
+                                                                    &mut effect,
+                                                                );
+                                                            }
+                                                            SettingsCategory::Layout => {
+                                                                draw_layout_page(
+                                                                    ui,
+                                                                    mctx,
+                                                                    &mut effect,
+                                                                );
+                                                            }
+                                                            SettingsCategory::Projects => {
+                                                                draw_projects_page(
+                                                                    ui,
+                                                                    mctx,
+                                                                    &mut effect,
+                                                                );
+                                                            }
+                                                            SettingsCategory::Shortcuts => {
+                                                                draw_shortcuts_page(ui, mctx.t);
+                                                            }
+                                                            SettingsCategory::About => {
+                                                                draw_about_page(
+                                                                    ui,
+                                                                    state,
+                                                                    mctx,
+                                                                    &mut effect,
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                        },
+                                    );
                                 });
                         },
                     );
@@ -596,13 +614,21 @@ pub fn show_modal(
 /// One unbreakable chip: a wrapping row moves it to the next line whole instead of squeezing
 /// it into a column of single letters.
 fn source_tag(ui: &mut Ui, t: &Tokens, tag: SourceTag) {
-    let (text, color, framed) = match tag {
-        SourceTag::Local => (RichText::new("Local").color(t.muted), t.muted, true),
-        SourceTag::Host => (RichText::new("Host").color(t.cyan), t.cyan, false),
+    let (text, color, bg) = match tag {
+        SourceTag::Local => (
+            RichText::new("Local").color(t.muted),
+            t.muted,
+            Some(shell::CONTROL_BG),
+        ),
+        SourceTag::Host => (
+            RichText::new("Host").color(t.cyan),
+            t.cyan,
+            Some(t.cyan.gamma_multiply(0.12)),
+        ),
         SourceTag::ReadOnly => (
             RichText::new("Read-only").italics().color(t.muted),
             t.muted,
-            false,
+            None,
         ),
     };
     let galley = egui::WidgetText::from(text.size(10.5)).into_galley(
@@ -611,19 +637,14 @@ fn source_tag(ui: &mut Ui, t: &Tokens, tag: SourceTag) {
         f32::INFINITY,
         egui::TextStyle::Body,
     );
-    let pad = if framed {
-        Vec2::new(5.0, 1.0)
+    let pad = if bg.is_some() {
+        Vec2::new(6.0, 1.5)
     } else {
         Vec2::ZERO
     };
     let (rect, _) = ui.allocate_exact_size(galley.size() + 2.0 * pad, Sense::hover());
-    if framed {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(4),
-            Stroke::new(1.0_f32, t.border),
-            egui::StrokeKind::Inside,
-        );
+    if let Some(fill) = bg {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
     }
     ui.painter().galley(rect.min + pad, galley, color);
 }
@@ -639,9 +660,9 @@ fn setting_row(
     description: &str,
     control: impl FnOnce(&mut Ui),
 ) {
-    const GAP: f32 = 12.0;
+    const GAP: f32 = 14.0;
     let total_w = ui.available_width().max(1.0);
-    let control_w = 220.0_f32.min(total_w * 0.45);
+    let control_w = 232.0_f32.min(total_w * 0.48);
     let side_by_side = total_w - control_w - GAP >= SETTING_TEXT_MIN_W;
     let text_w = if side_by_side {
         total_w - control_w - GAP
@@ -666,7 +687,7 @@ fn setting_row(
         let w = if side_by_side {
             control_w
         } else {
-            total_w.min(220.0)
+            total_w.min(280.0)
         };
         ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::Min), |ui| {
             ui.set_width(w);
@@ -683,13 +704,11 @@ fn setting_row(
         });
     } else {
         text(ui);
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         control(ui);
     }
-    ui.add_space(2.0);
-    let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 1.0), Sense::hover());
-    ui.painter()
-        .rect_filled(sep_rect, CornerRadius::ZERO, t.border.gamma_multiply(0.4));
+    // Negative-space separation between setting rows (no 1 px hairline dividers).
+    ui.add_space(4.0);
 }
 
 fn draw_connection_page(
@@ -710,20 +729,20 @@ fn draw_connection_page(
         SourceTag::Local,
         "Control surface HTTP/WS base. Staged until you click Apply and reconnect.",
         |ui| {
-            let edit_w = (ui.available_width() - 4.0).clamp(120.0, 212.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.staged_surface_url)
-                    .desired_width(edit_w)
-                    .hint_text(endpoints::DEFAULT_SURFACE),
+            let edit_w = (ui.available_width() - 2.0).clamp(120.0, 260.0);
+            shell::themed_text_input(
+                ui,
+                t,
+                "settings_surface_url",
+                &mut state.staged_surface_url,
+                TextInputOptions::new(endpoints::DEFAULT_SURFACE, edit_w),
             );
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 let testing = state.test_in_flight.load(Ordering::Acquire);
                 let valid_ok = validation.is_ok();
-                if ui
-                    .add_enabled(valid_ok && !testing, egui::Button::new("Test"))
-                    .clicked()
-                {
+                if shell::themed_secondary_button(ui, t, "Test", valid_ok && !testing).clicked() {
                     if let Ok(v) = &validation {
                         spawn_test_surface(
                             v.base.clone(),
@@ -737,11 +756,7 @@ fn draw_connection_page(
                     .as_ref()
                     .map(|v| v.base != prefs.connection.surface_url)
                     .unwrap_or(false);
-                if ui
-                    .add_enabled(
-                        valid_ok && changed,
-                        egui::Button::new("Apply and reconnect"),
-                    )
+                if shell::themed_primary_button(ui, t, "Apply and reconnect", valid_ok && changed)
                     .clicked()
                 {
                     if let Ok(v) = &validation {
@@ -798,21 +813,31 @@ fn draw_connection_page(
         SourceTag::Local,
         "Off by default. When enabled, falls back to direct petard-host HTTP if the surface is unreachable.",
         |ui| {
-            if ui.checkbox(&mut fallback, "Enable :7420 fallback").changed() {
+            if shell::themed_toggle(
+                ui,
+                t,
+                "settings_direct_host_fallback",
+                &mut fallback,
+                "Enable :7420 fallback",
+            )
+            .changed()
+            {
                 mctx.store
                     .update(|s| s.connection.direct_host_fallback = fallback);
                 endpoints::configure(mctx.store.get().connection.endpoints());
                 effect.settings_changed = true;
             }
             if fallback {
-                ui.add_space(4.0);
-                let host_w = (ui.available_width() - 4.0).clamp(120.0, 212.0);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut state.staged_host_url)
-                        .desired_width(host_w)
-                        .hint_text(endpoints::DEFAULT_HOST),
+                ui.add_space(6.0);
+                let host_w = (ui.available_width() - 2.0).clamp(120.0, 260.0);
+                let resp = shell::themed_text_input(
+                    ui,
+                    t,
+                    "settings_host_url",
+                    &mut state.staged_host_url,
+                    TextInputOptions::new(endpoints::DEFAULT_HOST, host_w),
                 );
-                if resp.lost_focus() {
+                if resp.text_response.lost_focus() {
                     if let Ok(v) = endpoints::validate(&state.staged_host_url) {
                         mctx.store.update(|s| s.connection.host_url = v.base);
                         endpoints::configure(mctx.store.get().connection.endpoints());
@@ -831,7 +856,7 @@ fn draw_connection_page(
         SourceTag::Local,
         "Drops the WebSocket and re-polls /health and /api/host/status immediately.",
         |ui| {
-            if ui.button("Reconnect").clicked() {
+            if shell::themed_secondary_button(ui, t, "Reconnect", true).clicked() {
                 endpoints::bump();
                 effect.toast = Some("Reconnecting to control surface...".into());
             }
@@ -918,7 +943,7 @@ fn draw_connection_page(
         },
     );
 
-    if ui.button("Reset section to defaults").clicked() {
+    if shell::themed_secondary_button(ui, t, "Reset section to defaults", true).clicked() {
         let def = ConnectionSettings::default();
         state.staged_surface_url = def.surface_url.clone();
         state.staged_host_url = def.host_url.clone();
@@ -990,6 +1015,13 @@ fn draw_run_page(
         .unwrap_or_default();
     let mode_op = state.mode_op.lock().map(|g| g.clone()).unwrap_or_default();
 
+    let step_mode_options = [
+        SegmentOption::new(StepMode::SemanticStep, StepMode::SemanticStep.label())
+            .short("Semantic"),
+        SegmentOption::new(StepMode::ToolStep, StepMode::ToolStep.label()).short("Tool"),
+        SegmentOption::new(StepMode::MutationGate, StepMode::MutationGate.label()).short("Gate"),
+    ];
+
     setting_row(
         ui,
         t,
@@ -1000,28 +1032,28 @@ fn draw_run_page(
             if !has_project {
                 ui.label(RichText::new("No project").size(12.0).color(t.muted));
             } else {
-                ui.horizontal_wrapped(|ui| {
-                    for mode in [
-                        StepMode::SemanticStep,
-                        StepMode::ToolStep,
-                        StepMode::MutationGate,
-                    ] {
-                        let selected = active_mode == mode;
-                        if ui.selectable_label(selected, mode.label()).clicked() && !selected {
-                            let store = Arc::clone(mctx.run_store);
-                            let op_slot = Arc::clone(&state.mode_op);
-                            let ctx = ui.ctx().clone();
-                            if let Ok(mut g) = op_slot.lock() {
-                                *g = HostOpState::Applying;
-                            }
-                            transport::dispatch_mode_async(store, mode, ctx.clone());
-                            // Reflect applied state on next status update.
-                            if let Ok(mut g) = op_slot.lock() {
-                                *g = HostOpState::Applied;
-                            };
-                        }
+                let mut selected_mode = active_mode;
+                if shell::themed_segmented_control(
+                    ui,
+                    t,
+                    "settings_active_step_mode",
+                    &mut selected_mode,
+                    &step_mode_options,
+                )
+                .changed
+                {
+                    let store = Arc::clone(mctx.run_store);
+                    let op_slot = Arc::clone(&state.mode_op);
+                    let ctx = ui.ctx().clone();
+                    if let Ok(mut g) = op_slot.lock() {
+                        *g = HostOpState::Applying;
                     }
-                });
+                    transport::dispatch_mode_async(store, selected_mode, ctx.clone());
+                    // Reflect applied state on next status update.
+                    if let Ok(mut g) = op_slot.lock() {
+                        *g = HostOpState::Applied;
+                    };
+                }
                 draw_host_op_status(ui, t, &mode_op);
             }
         },
@@ -1040,38 +1072,39 @@ fn draw_run_page(
         SourceTag::Host,
         "Saved locally and applied to host via scope=default for every newly created project.",
         |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for mode in [
-                    StepMode::SemanticStep,
-                    StepMode::ToolStep,
-                    StepMode::MutationGate,
-                ] {
-                    let selected = prefs.run.default_step_mode == mode;
-                    if ui.selectable_label(selected, mode.label()).clicked() && !selected {
-                        mctx.store.update(|s| s.run.default_step_mode = mode);
-                        effect.settings_changed = true;
-                        let store = Arc::clone(mctx.run_store);
-                        let op_slot = Arc::clone(&state.default_mode_op);
-                        let ctx = ui.ctx().clone();
-                        if let Ok(mut g) = op_slot.lock() {
-                            *g = HostOpState::Applying;
-                        }
-                        std::thread::Builder::new()
-                            .name("petard-default-mode".into())
-                            .spawn(move || {
-                                let res = transport::apply_default_mode_blocking(&store, mode);
-                                if let Ok(mut g) = op_slot.lock() {
-                                    *g = match res {
-                                        Ok(()) => HostOpState::Applied,
-                                        Err(e) => HostOpState::Error(e),
-                                    };
-                                }
-                                ctx.request_repaint();
-                            })
-                            .ok();
-                    }
+            let mut default_mode = prefs.run.default_step_mode;
+            if shell::themed_segmented_control(
+                ui,
+                t,
+                "settings_default_step_mode",
+                &mut default_mode,
+                &step_mode_options,
+            )
+            .changed
+            {
+                mctx.store
+                    .update(|s| s.run.default_step_mode = default_mode);
+                effect.settings_changed = true;
+                let store = Arc::clone(mctx.run_store);
+                let op_slot = Arc::clone(&state.default_mode_op);
+                let ctx = ui.ctx().clone();
+                if let Ok(mut g) = op_slot.lock() {
+                    *g = HostOpState::Applying;
                 }
-            });
+                std::thread::Builder::new()
+                    .name("petard-default-mode".into())
+                    .spawn(move || {
+                        let res = transport::apply_default_mode_blocking(&store, default_mode);
+                        if let Ok(mut g) = op_slot.lock() {
+                            *g = match res {
+                                Ok(()) => HostOpState::Applied,
+                                Err(e) => HostOpState::Error(e),
+                            };
+                        }
+                        ctx.request_repaint();
+                    })
+                    .ok();
+            }
             draw_host_op_status(ui, t, &default_mode_op);
         },
     );
@@ -1090,7 +1123,14 @@ fn draw_run_page(
         SourceTag::Host,
         HARD_BREAK_DESCRIPTION,
         |ui| {
-            if ui.checkbox(&mut hard_break, "Enabled").changed()
+            if shell::themed_toggle(
+                ui,
+                t,
+                "settings_hard_break_fix_loop",
+                &mut hard_break,
+                "Enabled",
+            )
+            .changed()
                 && select_hard_break(mctx.store, hard_break, &state.fix_loop_op)
             {
                 effect.settings_changed = true;
@@ -1123,27 +1163,30 @@ fn draw_run_page(
         SourceTag::Local,
         "Ask opens the Keep / Kill popover; Keep frozen or Kill dispatches directly.",
         |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (val, lbl) in [
-                    (StopBehavior::Ask, "Ask"),
-                    (StopBehavior::KeepFrozen, "Keep frozen"),
-                    (StopBehavior::Kill, "Kill"),
-                ] {
-                    if ui
-                        .selectable_label(prefs.run.stop_behavior == val, lbl)
-                        .clicked()
-                    {
-                        mctx.store.update(|s| s.run.stop_behavior = val);
-                        effect.settings_changed = true;
-                    }
-                }
-            });
+            let mut stop_behavior = prefs.run.stop_behavior;
+            let stop_opts = [
+                SegmentOption::new(StopBehavior::Ask, "Ask"),
+                SegmentOption::new(StopBehavior::KeepFrozen, "Keep frozen").short("Keep"),
+                SegmentOption::new(StopBehavior::Kill, "Kill"),
+            ];
+            if shell::themed_segmented_control(
+                ui,
+                t,
+                "settings_stop_behavior",
+                &mut stop_behavior,
+                &stop_opts,
+            )
+            .changed
+            {
+                mctx.store.update(|s| s.run.stop_behavior = stop_behavior);
+                effect.settings_changed = true;
+            }
         },
     );
 
     draw_model_section(ui, state, mctx, effect);
 
-    if ui.button("Reset section to defaults").clicked() {
+    if shell::themed_secondary_button(ui, t, "Reset section to defaults", true).clicked() {
         mctx.store.update(|s| {
             s.run = RunSettings::default();
             s.model = ModelSettings::default();
@@ -1216,16 +1259,20 @@ fn draw_model_section(
         "Saved in settings.json and applied to the host. Env is used until you Apply.",
         |ui| {
             ui.label(RichText::new(live_line).size(12.0).color(t.ink));
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             let before = state.staged_provider.clone();
-            egui::ComboBox::from_id_salt("settings_model_provider")
-                .selected_text(&state.staged_provider)
-                .width(ui.available_width().min(180.0))
-                .show_ui(ui, |ui| {
-                    for id in MODEL_PROVIDERS {
-                        ui.selectable_value(&mut state.staged_provider, (*id).to_string(), *id);
-                    }
-                });
+            let provider_opts: Vec<DropdownOption<'_>> = MODEL_PROVIDERS
+                .iter()
+                .map(|id| DropdownOption::new(id, id))
+                .collect();
+            shell::themed_dropdown(
+                ui,
+                t,
+                "settings_model_provider",
+                &mut state.staged_provider,
+                &provider_opts,
+                ui.available_width().min(192.0),
+            );
             clear_draft_if_provider_changed(state, &before);
         },
     );
@@ -1237,11 +1284,13 @@ fn draw_model_section(
         SourceTag::Host,
         "Primary model id. Leave empty to use the provider default.",
         |ui| {
-            let w = (ui.available_width() - 4.0).clamp(120.0, 280.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.staged_model)
-                    .desired_width(w)
-                    .hint_text("provider default"),
+            let w = (ui.available_width() - 2.0).clamp(120.0, 280.0);
+            shell::themed_text_input(
+                ui,
+                t,
+                "settings_model_id",
+                &mut state.staged_model,
+                TextInputOptions::new("provider default", w),
             );
         },
     );
@@ -1252,11 +1301,13 @@ fn draw_model_section(
         SourceTag::Host,
         "Faster model used after the first live proof. Leave empty for the provider default.",
         |ui| {
-            let w = (ui.available_width() - 4.0).clamp(120.0, 280.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.staged_fast)
-                    .desired_width(w)
-                    .hint_text("provider default"),
+            let w = (ui.available_width() - 2.0).clamp(120.0, 280.0);
+            shell::themed_text_input(
+                ui,
+                t,
+                "settings_fast_model_id",
+                &mut state.staged_fast,
+                TextInputOptions::new("provider default", w),
             );
         },
     );
@@ -1267,11 +1318,13 @@ fn draw_model_section(
         SourceTag::Host,
         "Optional API base. Leave empty for the provider default.",
         |ui| {
-            let w = (ui.available_width() - 4.0).clamp(120.0, 280.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.staged_base)
-                    .desired_width(w)
-                    .hint_text("https://"),
+            let w = (ui.available_width() - 2.0).clamp(120.0, 280.0);
+            shell::themed_text_input(
+                ui,
+                t,
+                "settings_model_base_url",
+                &mut state.staged_base,
+                TextInputOptions::new("https://", w),
             );
         },
     );
@@ -1282,19 +1335,26 @@ fn draw_model_section(
         SourceTag::Host,
         "The whole budget for one chat turn. The next turn uses this number. No restart.",
         |ui| {
-            let mut rounds = state.staged_rounds;
-            if ui
-                .add(egui::DragValue::new(&mut rounds).range(1..=MODEL_ROUNDS_MAX))
-                .changed()
-                && rounds != state.staged_rounds
+            let mut rounds = state.staged_rounds as i32;
+            if shell::themed_stepper_i32(
+                ui,
+                t,
+                "settings_chat_rounds",
+                &mut rounds,
+                1..=(MODEL_ROUNDS_MAX as i32),
+                "",
+            )
+            .changed()
+                && rounds as u32 != state.staged_rounds
             {
-                state.staged_rounds = rounds;
+                let next_rounds = rounds as u32;
+                state.staged_rounds = next_rounds;
                 mctx.store.update(|s| {
-                    s.model.max_rounds = rounds;
+                    s.model.max_rounds = next_rounds;
                     s.model.rounds_set = true;
                 });
                 effect.settings_changed = true;
-                spawn_rounds_post(rounds, ui.ctx().clone());
+                spawn_rounds_post(next_rounds, ui.ctx().clone());
             }
         },
     );
@@ -1308,12 +1368,13 @@ fn draw_model_section(
         "Posts the fields above. The key, if this window has one for the provider, is sent on its own route.",
         |ui| {
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 let ctx = ui.ctx().clone();
-                if ui.add_enabled(!busy, egui::Button::new("Apply")).clicked() {
+                if shell::themed_primary_button(ui, t, "Apply", !busy).clicked() {
                     apply_staged_model(state, mctx, ctx.clone());
                     effect.settings_changed = true;
                 }
-                if ui.add_enabled(!busy, egui::Button::new("Test")).clicked() {
+                if shell::themed_secondary_button(ui, t, "Test", !busy).clicked() {
                     spawn_model_test(state, ctx);
                 }
             });
@@ -1332,22 +1393,21 @@ fn draw_model_section(
             |ui| {
                 let key_status = key_status_line(state, live.as_ref());
                 ui.label(RichText::new(key_status).size(12.0).color(t.ink));
-                ui.add_space(4.0);
-                let w = (ui.available_width() - 4.0).clamp(120.0, 280.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.key_draft)
-                        .password(true)
-                        .desired_width(w)
-                        .hint_text("API key"),
+                ui.add_space(6.0);
+                let w = (ui.available_width() - 2.0).clamp(120.0, 280.0);
+                shell::themed_text_input(
+                    ui,
+                    t,
+                    "settings_model_api_key",
+                    &mut state.key_draft,
+                    TextInputOptions::new("API key", w).password(true),
                 );
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     let ctx = ui.ctx().clone();
                     let can_save = !busy && !state.key_draft.trim().is_empty();
-                    if ui
-                        .add_enabled(can_save, egui::Button::new("Save key"))
-                        .clicked()
-                    {
+                    if shell::themed_primary_button(ui, t, "Save key", can_save).clicked() {
                         let key = std::mem::take(&mut state.key_draft);
                         let provider = state.staged_provider.clone();
                         let remembered = state
@@ -1359,10 +1419,7 @@ fn draw_model_section(
                             spawn_model_key(state, ctx.clone(), &provider, Some(key));
                         }
                     }
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Clear key"))
-                        .clicked()
-                    {
+                    if shell::themed_secondary_button(ui, t, "Clear key", !busy).clicked() {
                         state.key_draft.clear();
                         let provider = state.staged_provider.clone();
                         if let Ok(mut keys) = state.provider_keys.lock() {
@@ -1737,21 +1794,27 @@ fn draw_display_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Sett
         "Live zoom factor synced with Ctrl+= / Ctrl+- / Ctrl+0.",
         |ui| {
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 let min_p = (UI_SCALE_MIN * 100.0).round() as i32;
                 let max_p = (UI_SCALE_MAX * 100.0).round() as i32;
-                if ui
-                    .add(
-                        egui::Slider::new(&mut pct, min_p..=max_p)
-                            .step_by(10.0)
-                            .suffix("%"),
-                    )
-                    .changed()
+                let slider_w = (ui.available_width() - 68.0).clamp(110.0, 172.0);
+                if shell::themed_slider_i32(
+                    ui,
+                    t,
+                    "settings_ui_scale",
+                    &mut pct,
+                    min_p..=max_p,
+                    10,
+                    "%",
+                    slider_w,
+                )
+                .changed()
                 {
                     let scale = settings::clamp_ui_scale(pct as f32 / 100.0);
                     mctx.store.update(|s| s.display.ui_scale = scale);
                     effect.settings_changed = true;
                 }
-                if ui.button("Reset").clicked() {
+                if shell::themed_secondary_button(ui, t, "Reset", true).clicked() {
                     mctx.store.update(|s| s.display.ui_scale = 1.0);
                     effect.settings_changed = true;
                 }
@@ -1768,33 +1831,22 @@ fn draw_display_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Sett
         SourceTag::Local,
         "Monospace font size in the Review diff pane (11-16 pt).",
         |ui| {
-            ui.horizontal(|ui| {
-                let min_f = CODE_FONT_MIN as i32;
-                let max_f = CODE_FONT_MAX as i32;
-                if ui
-                    .add_enabled(font_sz > min_f, egui::Button::new("-"))
-                    .clicked()
-                {
-                    font_sz -= 1;
-                    mctx.store
-                        .update(|s| s.display.code_font_size = font_sz as f32);
-                    effect.settings_changed = true;
-                }
-                ui.label(
-                    RichText::new(format!("{font_sz} pt"))
-                        .size(12.5)
-                        .color(t.ink),
-                );
-                if ui
-                    .add_enabled(font_sz < max_f, egui::Button::new("+"))
-                    .clicked()
-                {
-                    font_sz += 1;
-                    mctx.store
-                        .update(|s| s.display.code_font_size = font_sz as f32);
-                    effect.settings_changed = true;
-                }
-            });
+            let min_f = CODE_FONT_MIN as i32;
+            let max_f = CODE_FONT_MAX as i32;
+            if shell::themed_stepper_i32(
+                ui,
+                t,
+                "settings_code_font_size",
+                &mut font_sz,
+                min_f..=max_f,
+                " pt",
+            )
+            .changed()
+            {
+                mctx.store
+                    .update(|s| s.display.code_font_size = font_sz as f32);
+                effect.settings_changed = true;
+            }
         },
     );
 
@@ -1806,7 +1858,9 @@ fn draw_display_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Sett
         SourceTag::Local,
         "Shows dashed derived containment edges between addresses and memory regions.",
         |ui| {
-            if ui.checkbox(&mut derived, "Enabled").changed() {
+            if shell::themed_toggle(ui, t, "settings_ir_derived_edges", &mut derived, "Enabled")
+                .changed()
+            {
                 mctx.store
                     .update(|s| s.display.show_derived_edges = derived);
                 effect.settings_changed = true;
@@ -1822,7 +1876,9 @@ fn draw_display_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Sett
         SourceTag::Local,
         "Automatically refits the IR graph viewport when the node set changes.",
         |ui| {
-            if ui.checkbox(&mut auto_fit, "Enabled").changed() {
+            if shell::themed_toggle(ui, t, "settings_ir_auto_fit", &mut auto_fit, "Enabled")
+                .changed()
+            {
                 mctx.store.update(|s| s.display.auto_fit = auto_fit);
                 effect.settings_changed = true;
             }
@@ -1837,7 +1893,9 @@ fn draw_display_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Sett
         SourceTag::Local,
         "Initial visibility for exited/reset processes in the IR graph.",
         |ui| {
-            if ui.checkbox(&mut past, "Enabled").changed() {
+            if shell::themed_toggle(ui, t, "settings_ir_past_processes", &mut past, "Enabled")
+                .changed()
+            {
                 mctx.store.update(|s| s.display.show_past_processes = past);
                 effect.settings_changed = true;
                 effect.show_past_processes_changed = Some(past);
@@ -1845,20 +1903,13 @@ fn draw_display_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Sett
         },
     );
 
-    if ui.button("Reset section to defaults").clicked() {
+    if shell::themed_secondary_button(ui, t, "Reset section to defaults", true).clicked() {
         let def = DisplaySettings::default();
         let past_def = def.show_past_processes;
         mctx.store.update(|s| s.display = def);
         effect.settings_changed = true;
         effect.show_past_processes_changed = Some(past_def);
     }
-}
-
-fn toolchain_label(id: &str) -> &str {
-    crate::entry::flows::TOOLCHAINS
-        .iter()
-        .find(|(tid, _)| *tid == id)
-        .map_or(id, |(_, label)| *label)
 }
 
 fn draw_projects_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut SettingsModalEffect) {
@@ -1872,22 +1923,25 @@ fn draw_projects_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Set
         SourceTag::Local,
         "Preselected in New Project. Clone Repo detects the toolchain from the repository.",
         |ui| {
-            let current = toolchain_label(&prefs.projects.default_toolchain);
-            egui::ComboBox::from_id_salt("settings_default_toolchain")
-                .selected_text(current)
-                .width(ui.available_width().min(160.0))
-                .show_ui(ui, |ui| {
-                    for (id, label) in crate::entry::flows::TOOLCHAINS {
-                        if ui
-                            .selectable_label(prefs.projects.default_toolchain == *id, *label)
-                            .clicked()
-                        {
-                            mctx.store
-                                .update(|s| s.projects.default_toolchain = (*id).to_string());
-                            effect.settings_changed = true;
-                        }
-                    }
-                });
+            let mut toolchain = prefs.projects.default_toolchain.clone();
+            let tc_opts: Vec<DropdownOption<'_>> = crate::entry::flows::TOOLCHAINS
+                .iter()
+                .map(|(id, label)| DropdownOption::new(id, label))
+                .collect();
+            if shell::themed_dropdown(
+                ui,
+                t,
+                "settings_default_toolchain",
+                &mut toolchain,
+                &tc_opts,
+                ui.available_width().min(192.0),
+            )
+            .changed
+            {
+                mctx.store
+                    .update(|s| s.projects.default_toolchain = toolchain);
+                effect.settings_changed = true;
+            }
         },
     );
 
@@ -1899,7 +1953,15 @@ fn draw_projects_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Set
         SourceTag::Local,
         "Skips Entry and opens the most recent project of this sandbox. --entry still shows Entry.",
         |ui| {
-            if ui.checkbox(&mut reopen, "Enabled").changed() {
+            if shell::themed_toggle(
+                ui,
+                t,
+                "settings_projects_reopen_last",
+                &mut reopen,
+                "Enabled",
+            )
+            .changed()
+            {
                 mctx.store
                     .update(|s| s.projects.reopen_last_on_startup = reopen);
                 effect.settings_changed = true;
@@ -1915,7 +1977,15 @@ fn draw_projects_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Set
         SourceTag::Local,
         "Saves an unsent Agents message with the project in recents.json and restores it on reopen.",
         |ui| {
-            if ui.checkbox(&mut drafts, "Enabled").changed() {
+            if shell::themed_toggle(
+                ui,
+                t,
+                "settings_projects_keep_drafts",
+                &mut drafts,
+                "Enabled",
+            )
+            .changed()
+            {
                 mctx.store
                     .update(|s| s.projects.keep_drafts_in_recents = drafts);
                 effect.settings_changed = true;
@@ -1923,7 +1993,7 @@ fn draw_projects_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Set
         },
     );
 
-    if ui.button("Reset section to defaults").clicked() {
+    if shell::themed_secondary_button(ui, t, "Reset section to defaults", true).clicked() {
         mctx.store
             .update(|s| s.projects = crate::settings::ProjectsSettings::default());
         effect.settings_changed = true;
@@ -1941,22 +2011,25 @@ fn draw_layout_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Setti
         SourceTag::Local,
         "Synced with the titlebar panel-left toggle and Ctrl+B.",
         |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (val, lbl) in [
-                    (None, "Auto"),
-                    (Some(false), "Expanded"),
-                    (Some(true), "Collapsed"),
-                ] {
-                    if ui
-                        .selectable_label(prefs.layout.sidebar_collapsed == val, lbl)
-                        .clicked()
-                    {
-                        mctx.store.update(|s| s.layout.sidebar_collapsed = val);
-                        effect.settings_changed = true;
-                        effect.sidebar_changed = Some(val);
-                    }
-                }
-            });
+            let mut sidebar = prefs.layout.sidebar_collapsed;
+            let opts = [
+                SegmentOption::new(None, "Auto"),
+                SegmentOption::new(Some(false), "Expanded").short("Expand"),
+                SegmentOption::new(Some(true), "Collapsed").short("Collapse"),
+            ];
+            if shell::themed_segmented_control(
+                ui,
+                t,
+                "settings_layout_sidebar",
+                &mut sidebar,
+                &opts,
+            )
+            .changed
+            {
+                mctx.store.update(|s| s.layout.sidebar_collapsed = sidebar);
+                effect.settings_changed = true;
+                effect.sidebar_changed = Some(sidebar);
+            }
         },
     );
 
@@ -1967,22 +2040,25 @@ fn draw_layout_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Setti
         SourceTag::Local,
         "Initial navigation page on launch (PETARD_UI_NAV still overrides).",
         |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (val, lbl) in [
-                    (StartPage::IrGraph, "IR Graph"),
-                    (StartPage::Memory, "Memory"),
-                    (StartPage::Agents, "Agents"),
-                    (StartPage::Console, "Console"),
-                ] {
-                    if ui
-                        .selectable_label(prefs.layout.start_page == val, lbl)
-                        .clicked()
-                    {
-                        mctx.store.update(|s| s.layout.start_page = val);
-                        effect.settings_changed = true;
-                    }
-                }
-            });
+            let mut start_page = prefs.layout.start_page;
+            let opts = [
+                SegmentOption::new(StartPage::IrGraph, "IR Graph").short("IR"),
+                SegmentOption::new(StartPage::Memory, "Memory").short("Mem"),
+                SegmentOption::new(StartPage::Agents, "Agents"),
+                SegmentOption::new(StartPage::Console, "Console"),
+            ];
+            if shell::themed_segmented_control(
+                ui,
+                t,
+                "settings_layout_start_page",
+                &mut start_page,
+                &opts,
+            )
+            .changed
+            {
+                mctx.store.update(|s| s.layout.start_page = start_page);
+                effect.settings_changed = true;
+            }
         },
     );
 
@@ -1994,7 +2070,15 @@ fn draw_layout_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Setti
         SourceTag::Local,
         "Persists Review pane docked/expanded mode and width across relaunches.",
         |ui| {
-            if ui.checkbox(&mut remember_review, "Enabled").changed() {
+            if shell::themed_toggle(
+                ui,
+                t,
+                "settings_layout_remember_review",
+                &mut remember_review,
+                "Enabled",
+            )
+            .changed()
+            {
                 mctx.store
                     .update(|s| s.layout.remember_review_layout = remember_review);
                 effect.settings_changed = true;
@@ -2010,7 +2094,15 @@ fn draw_layout_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Setti
         SourceTag::Local,
         "Applies on next launch. PETARD_UI_FRESH_WINDOW=1 always opens 1280x800 centered.",
         |ui| {
-            if ui.checkbox(&mut restore_win, "Enabled").changed() {
+            if shell::themed_toggle(
+                ui,
+                t,
+                "settings_layout_restore_window",
+                &mut restore_win,
+                "Enabled",
+            )
+            .changed()
+            {
                 mctx.store
                     .update(|s| s.layout.restore_window_geometry = restore_win);
                 effect.settings_changed = true;
@@ -2018,7 +2110,7 @@ fn draw_layout_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Setti
         },
     );
 
-    if ui.button("Reset section to defaults").clicked() {
+    if shell::themed_secondary_button(ui, t, "Reset section to defaults", true).clicked() {
         let def = LayoutSettings::default();
         let sb_def = def.sidebar_collapsed;
         mctx.store.update(|s| s.layout = def);
@@ -2044,17 +2136,25 @@ fn draw_shortcuts_page(ui: &mut Ui, t: &Tokens) {
     for &scope in ShortcutScope::ALL {
         ui.label(
             RichText::new(scope.title())
-                .size(12.5)
+                .size(12.0)
                 .strong()
                 .color(t.purple),
         );
         for entry in SHORTCUTS.iter().filter(|e| e.scope == scope) {
+            let row_w = ui.available_width().max(1.0);
+            let chord_galley = ui.painter().layout_no_wrap(
+                entry.chord.to_string(),
+                egui::FontId::monospace(11.5),
+                t.ink,
+            );
+            let chip_w = chord_galley.size().x + 14.0;
+            let action_w = (row_w - chip_w - 14.0).max(80.0);
             ui.horizontal(|ui| {
                 Frame::NONE
-                    .fill(t.bg_deep)
-                    .stroke(Stroke::new(1.0_f32, t.border))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::symmetric(6, 2))
+                    .fill(shell::CONTROL_BG)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(7, 3))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(entry.chord)
@@ -2064,10 +2164,21 @@ fn draw_shortcuts_page(ui: &mut Ui, t: &Tokens) {
                         );
                     });
                 ui.add_space(6.0);
-                ui.label(RichText::new(entry.action).size(12.0).color(t.muted));
+                ui.allocate_ui_with_layout(
+                    Vec2::new(action_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_max_width(action_w);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                        ui.add(
+                            egui::Label::new(RichText::new(entry.action).size(12.0).color(t.muted))
+                                .wrap(),
+                        );
+                    },
+                );
             });
         }
-        ui.add_space(6.0);
+        ui.add_space(8.0);
     }
 }
 
@@ -2157,7 +2268,8 @@ fn draw_about_page(
                     .color(t.muted),
             );
             if let Some(path) = settings_path_owned.as_deref() {
-                if ui.button("Open folder").clicked() {
+                ui.add_space(4.0);
+                if shell::themed_secondary_button(ui, t, "Open folder", true).clicked() {
                     open_settings_folder(path);
                 }
             }
@@ -2171,7 +2283,7 @@ fn draw_about_page(
         SourceTag::ReadOnly,
         "Copies plain-text JSON with UI/host/control versions, guard state, and local settings (no tokens).",
         |ui| {
-            if ui.button("Copy diagnostics").clicked() {
+            if shell::themed_secondary_button(ui, t, "Copy diagnostics", true).clicked() {
                 let diag =
                     build_diagnostics_json(snap, mctx.ir_feed, mctx.bus, &mctx.store.get());
                 ui.ctx().copy_text(
@@ -2198,15 +2310,13 @@ fn draw_about_page(
         "Deletes settings.json and restores all local settings to defaults.",
         |ui| {
             if !state.confirm_reset_all {
-                if ui.button("Reset all settings").clicked() {
+                if shell::themed_danger_button(ui, t, "Reset all settings", true).clicked() {
                     state.confirm_reset_all = true;
                 }
             } else {
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(RichText::new("Confirm reset").color(t.danger))
-                        .clicked()
-                    {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    if shell::themed_danger_button(ui, t, "Confirm reset", true).clicked() {
                         mctx.store.reset_all();
                         let def = mctx.store.get();
                         state.staged_surface_url = def.connection.surface_url.clone();
@@ -2218,7 +2328,7 @@ fn draw_about_page(
                         effect.show_past_processes_changed = Some(def.display.show_past_processes);
                         effect.toast = Some("All local settings reset to defaults.".into());
                     }
-                    if ui.button("Cancel").clicked() {
+                    if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
                         state.confirm_reset_all = false;
                     }
                 });
@@ -2783,17 +2893,44 @@ mod tests {
         }
     }
 
+    fn collect_rect_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<&egui::epaint::RectShape> {
+        fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(rs) => out.push(rs),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
     #[test]
-    fn all_categories_fit_within_viewport_and_stack_vertically_at_1280_and_760() {
+    fn all_categories_fit_within_viewport_and_stack_vertically_at_wide_medium_and_narrow() {
         let t = Tokens::default();
         let snap = StatusSnapshot::default();
         let ir = IrFeedState::default();
         let bus = BusState::default();
         let run_store = Arc::new(Mutex::new(RunControlStore::default()));
 
-        for (vp_w, vp_h) in [(1280.0_f32, 800.0_f32), (760.0_f32, 700.0_f32)] {
+        // Wide (~720 modal), medium (~608 compact-rail modal), and narrow (360 stacked modal).
+        let viewports = [
+            (1280.0_f32, 800.0_f32),
+            (640.0_f32, 700.0_f32),
+            (392.0_f32, 700.0_f32),
+        ];
+
+        for (vp_w, vp_h) in viewports {
             for &(cat, _, cat_name) in SettingsCategory::ALL {
                 let ctx = egui::Context::default();
+                ctx.style_mut(|s| s.animation_time = 0.0);
                 let (mut store, _) = SettingsStore::open(None);
                 let mut state = SettingsModalState::default();
                 state.open_to(cat, &store.get());
@@ -2801,9 +2938,10 @@ mod tests {
                 let mut last_effect = SettingsModalEffect::default();
                 let mut last_shapes = Vec::new();
                 // Run 2 frames so egui's Modal settles its centered rect.
-                for _ in 0..2 {
+                for frame_idx in 0..2 {
                     let raw = RawInput {
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(vp_w, vp_h))),
+                        time: Some(frame_idx as f64),
                         ..Default::default()
                     };
                     let out = ctx.run(raw, |ctx| {
@@ -2829,6 +2967,7 @@ mod tests {
                 let crect = last_effect
                     .content_rect
                     .unwrap_or_else(|| panic!("{cat_name}@{vp_w}x{vp_h} missing content_rect"));
+                let rect_shapes = collect_rect_shapes(&last_shapes);
 
                 assert!(
                     mrect.width() <= 760.0,
@@ -2855,36 +2994,179 @@ mod tests {
                     mrect.width()
                 );
 
-                // Verify rows inside the content pane stack vertically (separator rects
-                // inside `crect` have strictly increasing `y` and stay within `crect` width).
-                let mut sep_ys: Vec<f32> = last_shapes
+                // Islands check 1: no harsh 1 px outer chrome border or 1 px hairline dividers.
+                let has_hairline = rect_shapes.iter().any(|rs| {
+                    let is_row_hairline = (rs.rect.height() - 1.0).abs() < 0.25
+                        && rs.rect.width() > 80.0
+                        && rs.rect.left() >= mrect.left() - 1.0
+                        && rs.rect.right() <= mrect.right() + 1.0;
+                    let is_rail_divider = (rs.rect.width() - 1.0).abs() < 0.25
+                        && rs.rect.height() > 100.0
+                        && rs.rect.left() >= mrect.left() - 1.0
+                        && rs.rect.right() <= mrect.right() + 1.0;
+                    is_row_hairline || is_rail_divider
+                }) || last_shapes.iter().any(|cs| match &cs.shape {
+                    egui::Shape::LineSegment { points, stroke } => {
+                        (stroke.width - 1.0).abs() < 0.25
+                            && (points[0].y - points[1].y).abs() < 0.5
+                            && (points[1].x - points[0].x).abs() > 100.0
+                    }
+                    _ => false,
+                });
+                assert!(
+                    !has_hairline,
+                    "{cat_name}@{vp_w}x{vp_h}: Settings modal should not paint legacy 1 px hairline dividers"
+                );
+
+                // Islands check 2: recessed `#09090C` matte content island with ISLAND_RADIUS & zero stroke.
+                let has_content_island = rect_shapes.iter().any(|rs| {
+                    rs.fill == t.bg_island
+                        && rs.stroke.width == 0.0
+                        && rs.corner_radius == CornerRadius::same(shell::ISLAND_RADIUS)
+                        && rs.rect.width() > 120.0
+                        && rs.rect.height() > 120.0
+                        && rs.rect.left() >= crect.left() - 2.0
+                        && rs.rect.right() <= crect.right() + 2.0
+                });
+                assert!(
+                    has_content_island,
+                    "{cat_name}@{vp_w}x{vp_h}: expected recessed #09090C matte content island with ISLAND_RADIUS and zero stroke"
+                );
+
+                // Islands check 3: selected category rail pill uses borderless tonal fill `#231E4A`.
+                let has_borderless_selected_rail = rect_shapes.iter().any(|rs| {
+                    rs.fill == shell::CONTROL_SELECTED_BG
+                        && rs.stroke.width == 0.0
+                        && rs.rect.left() >= rrect.left() - 1.0
+                        && rs.rect.right() <= rrect.right() + 1.0
+                });
+                assert!(
+                    has_borderless_selected_rail,
+                    "{cat_name}@{vp_w}x{vp_h}: expected borderless selected rail pill"
+                );
+
+                // Islands check 4: controls painted inside the content island stay within crect width.
+                let clipped_control = rect_shapes.iter().find_map(|rs| {
+                    if (rs.fill == shell::CONTROL_BG || rs.fill == t.purple)
+                        && rs.rect.center().x >= crect.left()
+                        && rs.rect.center().y >= crect.top()
+                        && (rs.rect.left() < crect.left() - 2.0
+                            || rs.rect.right() > crect.right() + 2.0)
+                    {
+                        Some(rs.rect)
+                    } else {
+                        None
+                    }
+                });
+                assert!(
+                    clipped_control.is_none(),
+                    "{cat_name}@{vp_w}x{vp_h}: control rect {clipped_control:?} clipped outside content pane {crect:?}"
+                );
+
+                // Verify rows inside the content pane stack vertically (source tag chips inside
+                // `crect` have strictly increasing `y`).
+                let mut tag_ys: Vec<f32> = last_shapes
                     .iter()
                     .filter_map(|cs| match &cs.shape {
-                        egui::Shape::Rect(rs)
-                            if (rs.rect.height() - 1.0).abs() < 0.2
-                                && rs.rect.left() >= crect.left() - 1.0
-                                && rs.rect.right() <= crect.right() + 1.0
-                                && rs.rect.width() > 100.0 =>
+                        egui::Shape::Text(ts)
+                            if matches!(ts.galley.text(), "Local" | "Host" | "Read-only")
+                                && ts.pos.x >= crect.left() - 1.0
+                                && ts.pos.x <= crect.right() + 1.0
+                                && ts.pos.y >= crect.top() - 1.0
+                                && ts.pos.y <= crect.bottom() + 1.0 =>
                         {
-                            Some(rs.rect.top())
+                            Some(ts.pos.y)
                         }
                         _ => None,
                     })
                     .collect();
-                sep_ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+                tag_ys.sort_by(|a, b| a.total_cmp(b));
+                tag_ys.dedup_by(|a, b| (*a - *b).abs() < 1.0);
                 if cat != SettingsCategory::Shortcuts {
                     assert!(
-                        sep_ys.len() >= 2,
-                        "{cat_name}@{vp_w}x{vp_h}: expected >=2 stacked row separators, got {sep_ys:?}"
+                        tag_ys.len() >= 2,
+                        "{cat_name}@{vp_w}x{vp_h}: expected >=2 stacked setting rows, got tag ys {tag_ys:?}"
                     );
-                    for pair in sep_ys.windows(2) {
+                    for pair in tag_ys.windows(2) {
                         assert!(
                             pair[1] > pair[0] + 16.0,
-                            "{cat_name}@{vp_w}x{vp_h}: rows did not stack vertically: {sep_ys:?}"
+                            "{cat_name}@{vp_w}x{vp_h}: rows did not stack vertically: {tag_ys:?}"
                         );
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn islands_controls_render_with_obsidian_silk_tokens_and_zero_rest_borders() {
+        let t = Tokens::default();
+        let snap = StatusSnapshot::default();
+        let ir = IrFeedState::default();
+        let bus = BusState::default();
+        let run_store = Arc::new(Mutex::new(RunControlStore::default()));
+
+        // Layout page has segmented controls (`Sidebar`, `Start page`), toggles, and a secondary button.
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let (mut store, _) = SettingsStore::open(None);
+        let mut state = SettingsModalState::default();
+        state.open_to(SettingsCategory::Layout, &store.get());
+
+        let mut last_effect = SettingsModalEffect::default();
+        let mut shapes = Vec::new();
+        for frame_idx in 0..2 {
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    time: Some(frame_idx as f64),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut mctx = ModalContext {
+                        t: &t,
+                        snap: &snap,
+                        ir_feed: &ir,
+                        bus: &bus,
+                        run_store: &run_store,
+                        store: &mut store,
+                    };
+                    last_effect = show_modal(ctx, &mut state, &mut mctx);
+                },
+            );
+            shapes = out.shapes;
+        }
+        let crect = last_effect.content_rect.expect("content_rect");
+        let rect_shapes = collect_rect_shapes(&shapes);
+        let control_rects: Vec<_> = rect_shapes
+            .iter()
+            .copied()
+            .filter(|rs| {
+                rs.fill == shell::CONTROL_BG
+                    && rs.rect.left() >= crect.left()
+                    && rs.rect.right() <= crect.right()
+            })
+            .collect();
+        assert!(
+            control_rects.len() >= 3,
+            "Layout page should render themed #11151E controls inside content island"
+        );
+        assert!(
+            control_rects.iter().all(|rs| rs.stroke.width == 0.0),
+            "themed controls must have zero border stroke at rest"
+        );
+        let selected_segment_pills = rect_shapes
+            .iter()
+            .filter(|rs| {
+                rs.fill == shell::CONTROL_SELECTED_BG
+                    && rs.stroke.width == 0.0
+                    && rs.rect.left() >= crect.left()
+                    && rs.rect.right() <= crect.right()
+            })
+            .count();
+        assert!(
+            selected_segment_pills >= 2,
+            "Layout page should paint borderless #231E4A selected pills for Sidebar and Start page, got {selected_segment_pills}"
+        );
     }
 }
