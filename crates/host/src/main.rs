@@ -3,6 +3,7 @@
 
 //! Petard agent host: session, stub/model turns (H2), project mounts, chat → MCP tools.
 
+mod context_index;
 mod exec_test;
 mod facts;
 mod mount;
@@ -351,6 +352,8 @@ struct HostState {
     jobs: std::collections::BTreeMap<String, ProjectJobEntry>,
     /// Last Facts index for the active project (`GET /facts`).
     facts: facts::FactsCache,
+    /// Background source and guidance index (`GET /index/status`).
+    context_index: context_index::IndexState,
 }
 
 const MAX_RETAINED_JOBS: usize = 32;
@@ -458,6 +461,7 @@ impl HostState {
             gate_ack: None,
             jobs: std::collections::BTreeMap::new(),
             facts: facts::FactsCache::default(),
+            context_index: context_index::IndexState::default(),
         }
     }
 
@@ -2507,6 +2511,7 @@ async fn activate_created_project(state: &Arc<Mutex<HostState>>, project: Projec
                 tracing::warn!(project = %mounted.id, "review session not registered: {e:#}");
             }
         });
+        context_index::kick(Arc::clone(state));
     }
     (
         200,
@@ -3355,6 +3360,11 @@ async fn handle_project_open(state: &Arc<Mutex<HostState>>, body_json: &Value) -
             tracing::warn!(project = %mounted.id, "review session not registered: {e:#}");
         }
     });
+    if matches!(project.mount_status.as_str(), "ready" | "sandbox_ready") {
+        context_index::kick(Arc::clone(state));
+    } else {
+        st.context_index.reset_idle();
+    }
     (
         200,
         json!({
@@ -3438,6 +3448,7 @@ async fn handle_project_close(state: &Arc<Mutex<HostState>>, body_json: &Value) 
             None
         };
         st.chat.clear();
+        st.context_index.reset_idle();
         st.review_session = None;
         st.last_review = None;
         st.turn_inbox.clear();
@@ -3645,6 +3656,10 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         ("POST", "/chat") => handle_chat_post(&state, &body_json).await,
         ("POST", "/chat/steer") => handle_chat_steer(&state, &body_json).await,
         ("POST", "/chat/clear") => handle_chat_clear(&state).await,
+        ("GET", "/index/status") => {
+            let st = state.lock().await;
+            (200, context_index::status_for(&st))
+        }
         (m, p) if facts::is_route(p) => facts::handle(&state, m, p, &query, &body_json).await,
         ("GET", "/workspace/list") => {
             let rel = query_param(&query, "path").unwrap_or_else(|| ".".into());
@@ -3705,6 +3720,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     tokio::spawn(async move {
                         review_touch(&state_bg, &path, None, rationale.as_deref()).await;
                     });
+                    context_index::kick(Arc::clone(&state));
                     (200, v)
                 }
                 Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
@@ -3929,7 +3945,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     "/health", "/status", "/start", "/stop", "/last_error",
                     "/run/control", "/run/mode", "/run/policy",
                     "/projects", "/project", "/project/open", "/project/close", "/chat", "/chat/clear",
-                    "/workspace/list", "/workspace/read", "/workspace/write",
+                    "/workspace/list", "/workspace/read", "/workspace/write", "/index/status",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",
                     "/test/script"
                 ]
@@ -4019,6 +4035,7 @@ async fn main() -> Result<()> {
     let surface = state.lock().await.surface_url.clone();
     spawn_guard_refresh(&state, surface);
     facts::spawn_ticker(Arc::clone(&state));
+    context_index::spawn_ticker(Arc::clone(&state));
     serve_http(&bind, state).await
 }
 
@@ -4056,7 +4073,7 @@ pub(crate) mod tests {
         Arc::new(Mutex::new(st))
     }
 
-    fn project(id: &str, root: &Path) -> Project {
+    pub(crate) fn project(id: &str, root: &Path) -> Project {
         Project {
             id: id.into(),
             name: id.into(),
