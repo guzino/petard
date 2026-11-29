@@ -55,6 +55,10 @@ pub struct ComposerState {
     pub chips: ChipShelf,
     /// Screen rect of the caret last frame (popover anchor).
     pub caret_rect: Option<Rect>,
+    /// Draft custom model id in the model menu.
+    pub custom_model: String,
+    /// The next model or effort pick applies to one turn, then the session model stays.
+    pub this_turn_only: bool,
 }
 
 impl Default for ComposerState {
@@ -68,6 +72,8 @@ impl Default for ComposerState {
             popover: PopoverState::default(),
             chips: ChipShelf::default(),
             caret_rect: None,
+            custom_model: String::new(),
+            this_turn_only: false,
         }
     }
 }
@@ -82,6 +88,12 @@ pub struct ComposerControls {
     pub context_used: u32,
     pub context_window: u32,
     pub context_pack_chars: u32,
+    /// New chat keeps the session override while this is true.
+    pub pinned: bool,
+    /// One-shot model waiting for the next turn. Empty when there is none.
+    pub turn_model: String,
+    /// Session model New chat restores when the override is not pinned.
+    pub baseline_model: String,
 }
 
 impl Default for ComposerControls {
@@ -94,6 +106,9 @@ impl Default for ComposerControls {
             context_used: 0,
             context_window: 0,
             context_pack_chars: 0,
+            pinned: false,
+            turn_model: String::new(),
+            baseline_model: String::new(),
         }
     }
 }
@@ -116,6 +131,23 @@ pub fn model_presets(provider: &str) -> &'static [&'static str] {
         "openrouter" => &["anthropic/claude-opus-4.5"],
         _ => &[],
     }
+}
+
+/// Trimmed model id the composer will post. The host checks it again.
+pub fn custom_model_id(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().count() > 200 || s.chars().any(char::is_control) {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+/// A model id or reasoning effort, plus whether it applies to one turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedValue {
+    pub value: String,
+    pub this_turn: bool,
 }
 
 pub fn effort_label(effort: &str, provider: &str) -> &'static str {
@@ -171,11 +203,15 @@ pub struct ComposerOutput {
     pub set_mode: Option<StepMode>,
     pub open_run_settings: bool,
     /// Primary model id chosen from the menu.
-    pub set_model: Option<String>,
-    /// Reset the session model to the Settings or provider default.
+    pub set_model: Option<ScopedValue>,
+    /// Restore the session model to the baseline.
     pub reset_model: bool,
+    /// Drop a one-shot model and effort without touching the session model.
+    pub reset_turn: bool,
     /// `low`, `medium`, or `high`.
-    pub set_effort: Option<String>,
+    pub set_effort: Option<ScopedValue>,
+    /// Pin the session override across New chat.
+    pub set_pin: Option<bool>,
     /// Context meter click at 90% or more. Summarize itself is not implemented.
     pub summarize: bool,
     /// Toolbar control rects in paint order: left cluster then right cluster.
@@ -696,13 +732,24 @@ fn toolbar_ui(
             state.effort_menu_open = false;
         }
         if state.model_menu_open {
-            match model_menu(ui, t, m, r) {
+            let menu = model_menu(ui, t, m, state, r);
+            if let Some(pin) = menu.pin {
+                out.set_pin = Some(pin);
+            }
+            match menu.pick {
                 Some(ModelPick::Use(id)) => {
-                    out.set_model = Some(id);
+                    out.set_model = Some(ScopedValue {
+                        value: id,
+                        this_turn: state.this_turn_only,
+                    });
                     state.model_menu_open = false;
                 }
                 Some(ModelPick::Reset) => {
-                    out.reset_model = true;
+                    if state.this_turn_only {
+                        out.reset_turn = true;
+                    } else {
+                        out.reset_model = true;
+                    }
                     state.model_menu_open = false;
                 }
                 Some(ModelPick::Settings) => {
@@ -755,7 +802,10 @@ fn toolbar_ui(
         }
         if state.effort_menu_open {
             if let Some(picked) = effort_menu(ui, t, &m.controls.reasoning_effort, r) {
-                out.set_effort = Some(picked);
+                out.set_effort = Some(ScopedValue {
+                    value: picked,
+                    this_turn: state.this_turn_only,
+                });
                 state.effort_menu_open = false;
             } else if ui.input(|i| i.pointer.any_click())
                 && !resp.clicked()
@@ -977,85 +1027,115 @@ enum ModelPick {
     Settings,
 }
 
-fn model_menu_rows(m: &ComposerModel<'_>) -> Vec<ModelPick> {
-    let mut rows = Vec::new();
-    let presets = model_presets(&m.controls.provider);
-    if !m.model_label.is_empty() && !presets.contains(&m.model_label.as_str()) {
-        rows.push(ModelPick::Use(m.model_label.clone()));
-    }
-    for id in presets {
-        rows.push(ModelPick::Use((*id).to_string()));
-    }
-    rows.push(ModelPick::Reset);
-    rows.push(ModelPick::Settings);
-    rows
+struct ModelMenuOut {
+    pick: Option<ModelPick>,
+    pin: Option<bool>,
 }
 
-fn model_menu(ui: &Ui, t: &Tokens, m: &ComposerModel<'_>, anchor: Rect) -> Option<ModelPick> {
-    let rows = model_menu_rows(m);
-    let mut picked = None;
+fn model_ids(m: &ComposerModel<'_>) -> Vec<String> {
+    let presets = model_presets(&m.controls.provider);
+    let mut ids = Vec::new();
+    if !m.model_label.is_empty() && !presets.contains(&m.model_label.as_str()) {
+        ids.push(m.model_label.clone());
+    }
+    for id in presets {
+        ids.push((*id).to_string());
+    }
+    ids
+}
+
+fn model_menu(
+    ui: &Ui,
+    t: &Tokens,
+    m: &ComposerModel<'_>,
+    state: &mut ComposerState,
+    anchor: Rect,
+) -> ModelMenuOut {
+    let ids = model_ids(m);
+    let mut out = ModelMenuOut {
+        pick: None,
+        pin: None,
+    };
     egui::Area::new(model_menu_id())
         .order(egui::Order::Foreground)
         .pivot(Align2::LEFT_BOTTOM)
         .fixed_pos(anchor.left_top() - Vec2::new(0.0, 4.0))
         .constrain(true)
         .show(ui.ctx(), |ui| {
-            let row_h = 28.0_f32;
-            let fast = m.controls.fast_model.trim();
-            let caption_h = if fast.is_empty() { 0.0 } else { 32.0 };
-            let size = Vec2::new(MENU_W, caption_h + row_h * rows.len() as f32 + 8.0);
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(8),
-                t.bg_elevated,
-                Stroke::new(1.0_f32, t.border),
-                StrokeKind::Inside,
-            );
-            if !fast.is_empty() {
-                ui.painter().text(
-                    Pos2::new(rect.left() + 12.0, rect.top() + 16.0),
-                    Align2::LEFT_CENTER,
-                    format!("Fast: {fast}"),
-                    FontId::proportional(11.0),
-                    t.muted,
-                );
-            }
-            for (i, row) in rows.iter().enumerate() {
-                let r = Rect::from_min_size(
-                    rect.min + Vec2::new(4.0, 4.0 + caption_h + row_h * i as f32),
-                    Vec2::new(MENU_W - 8.0, row_h),
-                );
-                let label = match row {
-                    ModelPick::Use(id) => id.clone(),
-                    ModelPick::Reset => "Reset to default".into(),
-                    ModelPick::Settings => "Settings".into(),
-                };
-                let current = matches!(row, ModelPick::Use(id) if id == &m.model_label);
-                let resp = ui
-                    .interact(r, ui.id().with(("model_row", i)), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                let p = ui.painter();
-                if resp.hovered() || current {
-                    p.rect_filled(r, CornerRadius::same(6), t.bg_panel);
-                }
-                p.text(
-                    Pos2::new(r.left() + 8.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    &label,
-                    FontId::proportional(12.0),
-                    t.ink,
-                );
-                if resp.clicked() {
-                    picked = Some(match row {
-                        ModelPick::Use(id) => ModelPick::Use(id.clone()),
-                        ModelPick::Reset => ModelPick::Reset,
-                        ModelPick::Settings => ModelPick::Settings,
+            egui::Frame::NONE
+                .fill(t.bg_elevated)
+                .stroke(Stroke::new(1.0_f32, t.border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(MENU_W - 16.0);
+                    ui.set_max_width(MENU_W - 16.0);
+                    let fast = m.controls.fast_model.trim();
+                    if !fast.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("Fast: {fast}"))
+                                .size(11.0)
+                                .color(t.muted),
+                        );
+                    }
+                    if !m.controls.turn_model.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("Next turn: {}", m.controls.turn_model))
+                                .size(11.0)
+                                .color(t.muted),
+                        );
+                    }
+                    for id in &ids {
+                        if ui
+                            .selectable_label(id == &m.model_label, id.as_str())
+                            .clicked()
+                        {
+                            out.pick = Some(ModelPick::Use(id.clone()));
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.custom_model)
+                                .hint_text("Custom model id")
+                                .desired_width(MENU_W - 96.0),
+                        );
+                        let ready = custom_model_id(&state.custom_model);
+                        if ui
+                            .add_enabled(ready.is_some(), egui::Button::new("Use"))
+                            .clicked()
+                        {
+                            if let Some(id) = ready {
+                                out.pick = Some(ModelPick::Use(id));
+                                state.custom_model.clear();
+                            }
+                        }
                     });
-                }
-            }
+                    if ui
+                        .selectable_label(state.this_turn_only, "This turn only")
+                        .clicked()
+                    {
+                        state.this_turn_only = !state.this_turn_only;
+                    }
+                    if ui
+                        .selectable_label(m.controls.pinned, "Pin for New chat")
+                        .clicked()
+                    {
+                        out.pin = Some(!m.controls.pinned);
+                    }
+                    let reset = if m.controls.baseline_model.is_empty() {
+                        "Reset to default".to_string()
+                    } else {
+                        format!("Reset to {}", m.controls.baseline_model)
+                    };
+                    if ui.button(reset).clicked() {
+                        out.pick = Some(ModelPick::Reset);
+                    }
+                    if ui.button("Settings").clicked() {
+                        out.pick = Some(ModelPick::Settings);
+                    }
+                });
         });
-    picked
+    out
 }
 
 fn effort_menu(ui: &Ui, t: &Tokens, current: &str, anchor: Rect) -> Option<String> {
@@ -1276,6 +1356,9 @@ mod tests {
                 context_used: 20_000,
                 context_window: 256_000,
                 context_pack_chars: 4_000,
+                pinned: false,
+                turn_model: String::new(),
+                baseline_model: "grok-4.7".into(),
             },
             rounds: Some((3, 8)),
             stop_enabled: true,
@@ -1595,5 +1678,16 @@ mod tests {
         assert_eq!(effort_label("high", "xai"), "High");
         assert_eq!(model_presets("stub"), &[] as &[&str]);
         assert!(model_presets("xai").contains(&"grok-4.7"));
+    }
+
+    #[test]
+    fn custom_model_id_rejects_empty_and_control_characters() {
+        assert_eq!(
+            custom_model_id("  grok-custom  ").as_deref(),
+            Some("grok-custom")
+        );
+        assert!(custom_model_id("   ").is_none());
+        assert!(custom_model_id("bad\nid").is_none());
+        assert!(custom_model_id(&"x".repeat(201)).is_none());
     }
 }
