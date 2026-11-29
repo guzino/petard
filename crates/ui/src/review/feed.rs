@@ -19,6 +19,8 @@ const REVIEW_PATH: &str = "/api/review";
 const REVIEW_CONTEXT_PATH: &str = "/api/review/context";
 const REVIEW_PATCH_PATH: &str = "/api/review/patch";
 const REVIEW_APPROVE_PATH: &str = "/api/review/approve";
+const REVIEW_FORCE_APPROVE_PATH: &str = "/api/review/force-approve";
+const REVIEW_RESET_PATH: &str = "/api/review/reset";
 const REVIEW_REJECT_PATH: &str = "/api/review/reject";
 const REVIEW_EXPORT_PATH: &str = "/api/review/export";
 const CONSTRAINTS_PATH: &str = "/api/constraints";
@@ -675,6 +677,61 @@ pub fn post_approve_async(
                 Err(_) => {
                     ReviewMutationOutcome::ToastErr("Approve failed (surface offline)".into())
                 }
+            };
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
+pub fn post_force_approve_async(
+    revision: u32,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-force-approve".into())
+        .spawn(move || {
+            let body = serde_json::json!({ "revision": revision });
+            let ok_msg = if revision == 0 {
+                "Force approved the working tree".to_string()
+            } else {
+                format!("Force approved rev {revision}")
+            };
+            let outcome = match ureq::post(&surface(REVIEW_FORCE_APPROVE_PATH))
+                .timeout(Duration::from_millis(2500))
+                .send_json(body)
+            {
+                Ok(_) => ReviewMutationOutcome::ToastOk(ok_msg),
+                Err(ureq::Error::Status(code, _)) => {
+                    ReviewMutationOutcome::ToastErr(format!("Force approve failed (HTTP {code})"))
+                }
+                Err(_) => {
+                    ReviewMutationOutcome::ToastErr("Force approve failed (surface offline)".into())
+                }
+            };
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
+pub fn post_reset_changes_async(
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-reset".into())
+        .spawn(move || {
+            let outcome = match ureq::post(&surface(REVIEW_RESET_PATH))
+                .timeout(Duration::from_millis(4000))
+                .send_json(serde_json::json!({}))
+            {
+                Ok(_) => ReviewMutationOutcome::ToastOk(
+                    "Reset working tree to the review baseline".into(),
+                ),
+                Err(ureq::Error::Status(code, _)) => {
+                    ReviewMutationOutcome::ToastErr(format!("Reset failed (HTTP {code})"))
+                }
+                Err(_) => ReviewMutationOutcome::ToastErr("Reset failed (surface offline)".into()),
             };
             push_outcome(&inbox, Some(&dirty), outcome);
         })
