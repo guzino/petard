@@ -3278,6 +3278,7 @@ fn spawn_status_poller(
         .spawn(move || {
             let mut default_mode_attempt: Option<(String, transport::StepMode)> = None;
             let mut fix_loop_policy_attempt: Option<(String, bool)> = None;
+            let mut model_session: Option<String> = None;
             loop {
                 let generation = endpoints::generation();
                 let eps = endpoints::current();
@@ -3305,6 +3306,7 @@ fn spawn_status_poller(
                         &run_store,
                         &mut fix_loop_policy_attempt,
                     );
+                    sync_saved_model(value, &settings, &mut model_session);
                 }
                 if let Ok(mut g) = slot.lock() {
                     *g = next;
@@ -3392,6 +3394,48 @@ fn sync_default_mode(
     if let Err(e) = transport::apply_default_mode_blocking(run_store, desired) {
         if let Ok(mut g) = run_store.lock() {
             g.set_notice(format!("Default step mode not applied: {e}"), true);
+        }
+    }
+}
+
+/// Re-posts saved model prefs once per host session. Skipped until the user has Applied,
+/// so a fresh install leaves the env config alone. The body has no API key.
+fn sync_saved_model(
+    status: &serde_json::Value,
+    settings: &Arc<Mutex<UiSettings>>,
+    last_session: &mut Option<String>,
+) {
+    let session = status
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if session.is_empty() || last_session.as_deref() == Some(session.as_str()) {
+        return;
+    }
+    let prefs = match settings.lock() {
+        Ok(g) => g.model.clone(),
+        Err(_) => return,
+    };
+    if !prefs.applied {
+        *last_session = Some(session);
+        return;
+    }
+    match transport::post_model(&prefs.post_body()) {
+        Ok((code, _)) if (200..300).contains(&code) => {
+            *last_session = Some(session);
+        }
+        Ok((code, val)) => {
+            let err = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("request rejected");
+            eprintln!("[petard-ui] model settings not applied: HTTP {code}: {err}");
+            *last_session = Some(session);
+        }
+        Err(e) => {
+            eprintln!("[petard-ui] model settings not applied: {e}");
+            *last_session = Some(session);
         }
     }
 }

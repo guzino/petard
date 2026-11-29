@@ -3596,6 +3596,10 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
             let mut st = state.lock().await;
             provider::apply_key_body(&mut st.model, &mut body_json)
         }
+        ("POST", "/model/test") => {
+            let st = state.lock().await;
+            (200, st.model.test_report())
+        }
         ("GET", "/projects") => handle_projects_list(&state).await,
         ("GET", "/project") => {
             let st = state.lock().await;
@@ -3959,7 +3963,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 "error": "not found",
                 "paths": [
                     "/health", "/status", "/start", "/stop", "/last_error",
-                    "/run/control", "/run/mode", "/run/policy", "/model", "/model/key",
+                    "/run/control", "/run/mode", "/run/policy", "/model", "/model/key", "/model/test",
                     "/projects", "/project", "/project/open", "/project/close", "/chat", "/chat/clear",
                     "/workspace/list", "/workspace/read", "/workspace/write", "/index/status",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",

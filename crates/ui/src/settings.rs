@@ -8,11 +8,12 @@
 use crate::endpoints::{self, Endpoints};
 use crate::transport::StepMode;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const SETTINGS_VERSION: u32 = 1;
+pub const SETTINGS_VERSION: u32 = 2;
 pub const FILE_NAME: &str = "settings.json";
 pub const UI_SCALE_MIN: f32 = 0.8;
 pub const UI_SCALE_MAX: f32 = 1.5;
@@ -29,6 +30,8 @@ pub struct UiSettings {
     pub display: DisplaySettings,
     pub layout: LayoutSettings,
     pub projects: ProjectsSettings,
+    /// Non-secret model prefs. The API key is never a field here.
+    pub model: ModelSettings,
 }
 
 impl Default for UiSettings {
@@ -40,12 +43,133 @@ impl Default for UiSettings {
             display: DisplaySettings::default(),
             layout: LayoutSettings::default(),
             projects: ProjectsSettings::default(),
+            model: ModelSettings::default(),
         }
     }
 }
 
 /// Toolchains New Project offers; anything else in `settings.json` falls back to `none`.
 pub const PROJECT_TOOLCHAINS: &[&str] = &["none", "c-gnu", "python3", "node22", "rust-stable"];
+
+/// Providers the Settings model row can apply. Anything else falls back to `stub`.
+pub const MODEL_PROVIDERS: &[&str] = &["stub", "scripted", "openai", "xai", "openrouter"];
+
+pub const MODEL_ROUNDS_MAX: u32 = 64;
+
+/// Saved model prefs. `applied` is false until the user clicks Apply, so a fresh
+/// install does not override the host's env config.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelSettings {
+    pub provider: String,
+    pub model: String,
+    pub fast_model: String,
+    pub base_url: String,
+    pub max_rounds: u32,
+    pub applied: bool,
+}
+
+impl Default for ModelSettings {
+    fn default() -> Self {
+        Self {
+            provider: "stub".into(),
+            model: String::new(),
+            fast_model: String::new(),
+            base_url: String::new(),
+            max_rounds: 8,
+            applied: false,
+        }
+    }
+}
+
+impl ModelSettings {
+    /// Body for `POST /model`. Empty model fields are JSON null (provider default).
+    /// Never includes an API key.
+    pub fn post_body(&self) -> Value {
+        let field = |value: &str| {
+            if value.is_empty() {
+                Value::Null
+            } else {
+                json!(value)
+            }
+        };
+        json!({
+            "provider": self.provider,
+            "model": field(&self.model),
+            "fast_model": field(&self.fast_model),
+            "base_url": field(&self.base_url),
+            "max_rounds": self.max_rounds,
+        })
+    }
+}
+
+/// Public host model view. There is no key field; `key_configured` is only a bool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPublicView {
+    pub provider: String,
+    pub model: String,
+    pub fast_model: String,
+    pub base_url: String,
+    pub max_rounds: u32,
+    pub provider_ready: bool,
+    pub key_configured: bool,
+    pub key_source: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+impl ModelPublicView {
+    pub fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            provider: v.get("provider")?.as_str().unwrap_or("stub").to_string(),
+            model: v
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            fast_model: v
+                .get("fast_model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            base_url: v
+                .get("base_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            max_rounds: v.get("max_rounds").and_then(Value::as_u64).unwrap_or(8) as u32,
+            provider_ready: v
+                .get("provider_ready")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            key_configured: v
+                .get("key_configured")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            key_source: v
+                .get("key_source")
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .to_string(),
+            ok: v.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            message: v
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(200)
+                .collect(),
+        })
+    }
+
+    pub fn key_label(&self) -> &'static str {
+        if self.key_configured {
+            "Key set"
+        } else {
+            "No key"
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -196,7 +320,47 @@ impl UiSettings {
         if !PROJECT_TOOLCHAINS.contains(&self.projects.default_toolchain.as_str()) {
             self.projects.default_toolchain = "none".into();
         }
+        self.model = clamp_model(self.model);
         self
+    }
+}
+
+fn clamp_model(mut model: ModelSettings) -> ModelSettings {
+    let provider = model.provider.trim().to_ascii_lowercase();
+    model.provider = if MODEL_PROVIDERS.contains(&provider.as_str()) {
+        provider
+    } else {
+        "stub".into()
+    };
+    model.model = clamp_model_text(&model.model, 200);
+    model.fast_model = clamp_model_text(&model.fast_model, 200);
+    model.base_url = clamp_base_url(&model.base_url);
+    if model.max_rounds == 0 {
+        model.max_rounds = 8;
+    } else if model.max_rounds > MODEL_ROUNDS_MAX {
+        model.max_rounds = MODEL_ROUNDS_MAX;
+    }
+    model
+}
+
+fn clamp_model_text(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
+}
+
+fn clamp_base_url(raw: &str) -> String {
+    let s = clamp_model_text(raw, 300);
+    let s = s.trim_end_matches('/').to_string();
+    if s.is_empty() {
+        return s;
+    }
+    if s.starts_with("https://") || s.starts_with("http://") {
+        s
+    } else {
+        String::new()
     }
 }
 
@@ -425,7 +589,11 @@ mod tests {
         s.layout.sidebar_collapsed = Some(true);
         s.layout.start_page = StartPage::Console;
         let json = to_json(&s);
-        assert!(json.contains("\"version\": 1"));
+        assert!(json.contains("\"version\": 2"));
+        s.model.provider = "xai".into();
+        s.model.model = "grok-4".into();
+        s.model.applied = true;
+        let json = to_json(&s);
         assert!(json.contains("\"stop_behavior\": \"kill\""));
         assert!(json.contains("\"default_step_mode\": \"mutation_gate\""));
         assert!(json.contains("\"hard_break_on_fix_loop_close\": true"));
@@ -556,14 +724,66 @@ mod tests {
         let path = scratch("token");
         std::fs::write(
             &path,
-            r#"{"version": 1, "token": "s3cret", "connection": {"host_token": "s3cret"}}"#,
+            r#"{"version": 1, "token": "s3cret", "connection": {"host_token": "s3cret"},
+                "model": {"provider": "xai", "api_key": "sk-sentinel-do-not-leak", "password": "s3cret"}}"#,
         )
         .unwrap();
         let loaded = load(&path);
         assert!(loaded.notice.is_none());
-        let json = to_json(&loaded.settings);
-        assert!(!json.to_ascii_lowercase().contains("token"), "{json}");
+        assert_eq!(loaded.settings.model.provider, "xai");
+        let clamped = loaded.settings.clamp();
+        let json = to_json(&clamped);
+        let lower = json.to_ascii_lowercase();
+        assert!(!lower.contains("token"), "{json}");
+        assert!(!lower.contains("api_key"), "{json}");
+        assert!(!lower.contains("password"), "{json}");
         assert!(!json.contains("s3cret"));
+        assert!(!json.contains("sk-sentinel-do-not-leak"));
+        assert_eq!(clamped.version, SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn model_prefs_clamp_and_post_body_has_no_secret_field() {
+        let s = UiSettings {
+            model: ModelSettings {
+                provider: "nope".into(),
+                max_rounds: 0,
+                base_url: "ftp://keys.example/v1".into(),
+                model: " grok-4 \n".into(),
+                ..ModelSettings::default()
+            },
+            ..UiSettings::default()
+        };
+        let c = s.clamp();
+        assert_eq!(c.model.provider, "stub");
+        assert_eq!(c.model.max_rounds, 8);
+        assert!(c.model.base_url.is_empty());
+        assert_eq!(c.model.model, "grok-4");
+        assert!(!c.model.applied);
+        let live = ModelSettings {
+            provider: "openai".into(),
+            model: "gpt-4o-mini".into(),
+            applied: true,
+            ..ModelSettings::default()
+        };
+        let body = live.post_body();
+        assert_eq!(body["provider"], "openai");
+        assert_eq!(body["model"], "gpt-4o-mini");
+        assert!(body["fast_model"].is_null());
+        assert!(body.get("api_key").is_none());
+        assert!(!body.to_string().contains("api_key"));
+        let view = ModelPublicView::from_json(&serde_json::json!({
+            "provider": "xai",
+            "model": "grok-4",
+            "api_key": "sk-sentinel-do-not-leak",
+            "key_configured": true,
+            "provider_ready": true,
+            "ok": true,
+            "message": "Key is set.",
+        }))
+        .unwrap();
+        assert_eq!(view.key_label(), "Key set");
+        assert!(!format!("{view:?}").contains("sk-sentinel"));
     }
 
     #[test]
