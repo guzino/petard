@@ -15,6 +15,7 @@ mod endpoints;
 mod entry;
 mod facts;
 mod github;
+mod github_session;
 mod icons;
 mod ir_graph;
 mod memory;
@@ -336,6 +337,7 @@ struct PetardApp {
     key_pick_result: PickSlot,
     gh_status_result: Arc<Mutex<Option<github::GhAuthStatus>>>,
     gh_repos_result: RepoListSlot,
+    gh_session_result: Arc<Mutex<Option<github_session::SessionUpdate>>>,
     /// `Reopen last project on startup` has had its one chance.
     reopen_checked: bool,
 }
@@ -465,6 +467,7 @@ impl PetardApp {
             key_pick_result: Arc::new(Mutex::new(None)),
             gh_status_result: Arc::new(Mutex::new(None)),
             gh_repos_result: Arc::new(Mutex::new(None)),
+            gh_session_result: Arc::new(Mutex::new(None)),
             reopen_checked: false,
         };
         app.apply_settings(&cc.egui_ctx, &prefs);
@@ -1078,6 +1081,7 @@ impl PetardApp {
         self.open_flow(entry::flows::Flow::Github(entry::flows::GithubFlow::new()));
         if matches!(self.flow, Some(entry::flows::Flow::Github(_))) {
             self.spawn_gh_status(ctx);
+            self.spawn_session_status(ctx);
         }
     }
 
@@ -1090,6 +1094,64 @@ impl PetardApp {
                 let status = github::check_gh_auth_status();
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(status);
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn spawn_session_connect(
+        &self,
+        ctx: &egui::Context,
+        offer: Option<github::TransientToken>,
+    ) {
+        let slot = Arc::clone(&self.gh_session_result);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("petard-gh-session".into())
+            .spawn(move || {
+                let result = github_session::run_session_connect(offer);
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(github_session::SessionUpdate {
+                        refresh: false,
+                        result,
+                    });
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn spawn_session_disconnect(&self, ctx: &egui::Context) {
+        let slot = Arc::clone(&self.gh_session_result);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("petard-gh-session".into())
+            .spawn(move || {
+                let result = github_session::run_session_disconnect();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(github_session::SessionUpdate {
+                        refresh: false,
+                        result,
+                    });
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn spawn_session_status(&self, ctx: &egui::Context) {
+        let slot = Arc::clone(&self.gh_session_result);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("petard-gh-session".into())
+            .spawn(move || {
+                let result = github_session::run_session_status();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(github_session::SessionUpdate {
+                        refresh: true,
+                        result,
+                    });
                 }
                 ctx.request_repaint();
             })
@@ -1357,6 +1419,14 @@ impl PetardApp {
             }
             A::GhStatus => self.spawn_gh_status(ctx),
             A::GhList { owner, limit } => self.spawn_gh_list(ctx, owner, limit),
+            A::ConnectSession => {
+                let offer = match self.flow.as_mut() {
+                    Some(entry::flows::Flow::Github(f)) => f.take_session_offer(),
+                    _ => None,
+                };
+                self.spawn_session_connect(ctx, offer);
+            }
+            A::DisconnectSession => self.spawn_session_disconnect(ctx),
             A::OpenClone { url, branch } => {
                 let auth = match self.flow.as_mut() {
                     Some(entry::flows::Flow::Github(f)) => f.take_auth(),
@@ -1429,6 +1499,14 @@ impl PetardApp {
         let repos = self.gh_repos_result.lock().ok().and_then(|mut g| g.take());
         if let (Some(repos), Some(Flow::Github(f))) = (repos, self.flow.as_mut()) {
             f.on_repos(repos);
+        }
+        let session = self
+            .gh_session_result
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let (Some(session), Some(Flow::Github(f))) = (session, self.flow.as_mut()) {
+            f.on_session(session);
         }
     }
 
@@ -2341,6 +2419,10 @@ impl eframe::App for PetardApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.review_view.save_to_storage(storage);
         self.settings.flush();
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = github_session::delete_github_session();
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
