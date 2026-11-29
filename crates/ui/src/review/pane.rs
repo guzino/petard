@@ -9,7 +9,8 @@ use crate::icons;
 use crate::review::chrome::{draw_accountability_strip, draw_provenance_header};
 use crate::review::diff_view::{draw_ir_diff_tab, draw_source_diff, FoldExpandRequest};
 use crate::review::feed::{
-    fetch_context_lines_async, DiffScope, ProjectionStatus, ProjectionViewDto, ReviewFeedState,
+    fetch_context_lines_async, shows_stored_revision_diff, DiffScope, ProjectionStatus,
+    ProjectionViewDto, ReviewFeedState,
 };
 use crate::review::layout::{
     build_change_units, is_drawer_mode, max_side_panel_width, resolve_diff_layout,
@@ -73,7 +74,7 @@ pub fn show_review_panel(
     feed_slot: &Arc<Mutex<ReviewFeedState>>,
 ) -> Vec<ReviewAction> {
     state.drain_context_results();
-    state.drain_action_results(ctx);
+    state.drain_action_results(ctx, feed_slot);
 
     let projection = feed_slot.lock().ok().and_then(|g| g.projection.clone());
     state.sync_projection_pulse(projection.as_ref());
@@ -369,6 +370,7 @@ fn draw_collapsed_strip(
 
     // `+A` / `-D` mono 11 counters.
     let (adds, dels) = projection
+        .filter(|p| shows_stored_revision_diff(p))
         .map(|p| (p.stats.additions, p.stats.deletions))
         .unwrap_or((0, 0));
     painter.text(
@@ -451,8 +453,7 @@ fn draw_open_review_body(
         state.resolved_split,
     );
 
-    let active_view =
-        projection.filter(|p| !(p.status == ProjectionStatus::Idle && p.files.is_empty()));
+    let active_view = projection.filter(|p| shows_stored_revision_diff(p));
 
     // Zero vertical item spacing on the outer transparent column so every gap between borderless
     // islands is an exact `SHELL_GUTTER_Y` (6 pt) silk gutter.
@@ -867,7 +868,7 @@ fn draw_header(
         });
     });
 
-    draw_delete_last_popup(ui, t, state, feed_slot, actions);
+    draw_delete_last_popup(ui, t, state, actions);
 
     let Some(view) = projection else {
         return;
@@ -981,7 +982,6 @@ fn draw_delete_last_popup(
     ui: &mut Ui,
     t: &Tokens,
     state: &mut ReviewViewState,
-    feed_slot: &Arc<Mutex<ReviewFeedState>>,
     actions: &mut Vec<ReviewAction>,
 ) {
     if !state.confirm_delete_last {
@@ -1019,10 +1019,6 @@ fn draw_delete_last_popup(
                     )
                     .clicked();
                 if confirm {
-                    if let Ok(mut g) = feed_slot.lock() {
-                        g.query.rev = None;
-                        g.query_dirty = true;
-                    }
                     actions.push(ReviewAction::DeleteLastRevision);
                     dismiss = true;
                 }
@@ -1151,7 +1147,7 @@ mod tests {
     fn sample_active_projection() -> ProjectionViewDto {
         use crate::review::feed::{
             DiffFileDto, DiffHunkDto, DiffLineDto, DiffLineKind, FileChangeKind,
-            ProjectionProvenanceDto,
+            ProjectionProvenanceDto, RevisionBriefDto,
         };
         ProjectionViewDto {
             revision: 3,
@@ -1193,6 +1189,11 @@ mod tests {
                     ],
                     ..Default::default()
                 }],
+                ..Default::default()
+            }],
+            history: vec![RevisionBriefDto {
+                rev: 3,
+                status: ProjectionStatus::Proposed,
                 ..Default::default()
             }],
             ..Default::default()
