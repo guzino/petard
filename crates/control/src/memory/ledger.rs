@@ -1203,7 +1203,10 @@ mod tests {
             json!({ "type": "op_started", "op_id": "op-0001", "tool": "write_memory", "args_summary": "addr=0x404000" }),
             json!({ "type": "op_ended", "op_id": "op-0001", "tool": "write_memory", "status": "done", "t1_unix_ms": u64::MAX }),
         ];
-        let args = crate::review::ProposeArgs::default();
+        let args = crate::review::ProposeArgs {
+            evidence_node_ids: vec!["evidence:cited".into()],
+            ..crate::review::ProposeArgs::default()
+        };
         store
             .propose_with_ledger(&ir, &events, &args, Some(&ledger))
             .unwrap();

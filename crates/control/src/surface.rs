@@ -172,15 +172,13 @@ async fn handle_conn(
         Some((p, q)) => (p, q),
         None => (raw_path, ""),
     };
-    let content_len = header_value(&head_str, "content-length")
-        .and_then(|v| v.trim().parse::<usize>().ok());
+    let content_len =
+        header_value(&head_str, "content-length").and_then(|v| v.trim().parse::<usize>().ok());
 
-    if method == "POST"
-        && (path == "/api/project/upload" || path == "/api/host/project/upload")
-    {
+    if method == "POST" && (path == "/api/project/upload" || path == "/api/host/project/upload") {
         let sub = with_query("/project/upload", query);
-        let content_type = header_value(&head_str, "content-type")
-            .unwrap_or_else(|| "application/zip".into());
+        let content_type =
+            header_value(&head_str, "content-type").unwrap_or_else(|| "application/zip".into());
         return proxy_host_upload_stream(
             &mut stream,
             &sub,
@@ -1324,8 +1322,8 @@ async fn proxy_host_upload_stream(
     let mut raw = Vec::new();
     up.read_to_end(&mut raw).await?;
     let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        let body = json!({ "ok": false, "error": "host response missing header terminator" })
-            .to_string();
+        let body =
+            json!({ "ok": false, "error": "host response missing header terminator" }).to_string();
         return write_http(
             stream,
             502,
@@ -1994,7 +1992,14 @@ mod tests {
                 session, review, ..
             } = &mut *app;
             review
-                .propose(&session.ir, &[], &Default::default())
+                .propose(
+                    &session.ir,
+                    &[],
+                    &crate::review::ProposeArgs {
+                        evidence_node_ids: vec!["evidence:cited".into()],
+                        ..Default::default()
+                    },
+                )
                 .unwrap();
         }
 
@@ -2330,13 +2335,22 @@ mod tests {
             "POST /api/project/upload?name=big HTTP/1.1\r\nHost: x\r\nContent-Type: application/zip\r\nContent-Length: {}\r\n\r\n",
             MAX_UPLOAD_BODY_BYTES + 1
         );
-        let (code, body) =
-            send_surface(&bus, &review, &state, &host, &memory, &health, &req_over_64m).await;
+        let (code, body) = send_surface(
+            &bus,
+            &review,
+            &state,
+            &host,
+            &memory,
+            &health,
+            &req_over_64m,
+        )
+        .await;
         assert_eq!(code, 413, "{body}");
         assert_eq!(body["error"], "payload_too_large");
 
         // Upload missing Content-Length -> 400.
-        let req_no_cl = "POST /api/project/upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/zip\r\n\r\n";
+        let req_no_cl =
+            "POST /api/project/upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/zip\r\n\r\n";
         let (code, body) =
             send_surface(&bus, &review, &state, &host, &memory, &health, req_no_cl).await;
         assert_eq!(code, 400, "{body}");
