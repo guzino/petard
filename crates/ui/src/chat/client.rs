@@ -762,8 +762,40 @@ pub fn clone_request_body(spec: &crate::app_state::ProjectSpec, auth: Option<&Cl
 
 /// Overwrites the token copy inside a request body once the request has been sent.
 fn wipe_body_token(body: &mut Value) {
-    if let Some(Value::String(s)) = body.pointer_mut("/auth/token") {
-        drop(TransientToken::new(std::mem::take(s)));
+    for pointer in ["/auth/token", "/token"] {
+        if let Some(Value::String(s)) = body.pointer_mut(pointer) {
+            drop(TransientToken::new(std::mem::take(s)));
+        }
+    }
+}
+
+/// `POST /api/github/session`. The body is wiped and the serialized bytes are zeroized
+/// when the request returns. The response is refused if it echoes the token.
+#[allow(dead_code)]
+pub fn post_github_session(token: &crate::github::TransientToken) -> Result<Value, String> {
+    let mut body = json!({ "token": token.as_str() });
+    let result = post_secret_json("/api/github/session", "/github/session", &mut body);
+    let wiped = body.to_string();
+    if !token.is_empty() && wiped.contains(token.as_str()) {
+        return Err("session request kept a token copy".into());
+    }
+    match result {
+        Ok((code, value)) => {
+            let rendered = value.to_string();
+            if !token.is_empty() && rendered.contains(token.as_str()) {
+                return Err("session response included a token".into());
+            }
+            if code >= 400 {
+                let message = value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("session handoff failed");
+                Err(message.to_string())
+            } else {
+                Ok(value)
+            }
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -1256,6 +1288,17 @@ mod tests {
         assert!(buf.as_str().contains("abc"));
         buf.clear();
         assert!(buf.as_bytes().is_empty());
+
+        let session_secret = "ghp_session_body_sentinel";
+        let mut session = json!({ "token": session_secret });
+        let session_bytes = serde_json::to_vec(&session).unwrap();
+        wipe_body_token(&mut session);
+        assert_eq!(session["token"], "");
+        assert!(!session.to_string().contains(session_secret));
+        let mut session_buf = TransientToken::from_bytes(session_bytes);
+        assert!(session_buf.as_str().contains(session_secret));
+        session_buf.clear();
+        assert!(session_buf.as_bytes().is_empty());
     }
 
     #[test]

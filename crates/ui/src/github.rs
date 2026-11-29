@@ -382,6 +382,16 @@ pub fn fetch_transient_token_for_private_repo(
     Ok(Some(TransientToken::new(token)))
 }
 
+/// Sends `token` to the host session route, then clears this local copy.
+/// The host keeps it in RAM. This does not write a file or a `.env`.
+/// The Connect control calls this; until that ships, tests cover the wipe path.
+#[allow(dead_code)]
+pub fn handoff_session(mut token: TransientToken) -> Result<Value, String> {
+    let result = crate::chat::client::post_github_session(&token);
+    token.clear();
+    result
+}
+
 /// Validates a one-shot masked Personal Access Token entered by the user when `gh` is absent.
 /// Wraps it in `TransientToken` (never stored on disk).
 pub fn validate_one_shot_pat(raw: &str) -> Result<TransientToken, String> {

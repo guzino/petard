@@ -374,6 +374,10 @@ struct HostState {
     facts: facts::FactsCache,
     /// Background source and guidance index (`GET /index/status`).
     context_index: context_index::IndexState,
+    /// Desktop GitHub session. RAM only. Dropped with this state.
+    github_session: Arc<github_auth::DesktopSessionStore>,
+    /// User lookup base for the session handoff. Production is `https://api.github.com`.
+    github_api_base: String,
 }
 
 const MAX_RETAINED_JOBS: usize = 32;
@@ -491,6 +495,8 @@ impl HostState {
             jobs: std::collections::BTreeMap::new(),
             facts: facts::FactsCache::default(),
             context_index: context_index::IndexState::default(),
+            github_session: Arc::new(github_auth::DesktopSessionStore::new()),
+            github_api_base: "https://api.github.com".to_string(),
         }
     }
 
@@ -2467,6 +2473,14 @@ fn authorize_scripted_request(
     Ok(())
 }
 
+fn github_human_route(path: &str) -> Option<github_auth::SessionRoute> {
+    match path {
+        "/github/session" | "/api/github/session" => Some(github_auth::SessionRoute::Session),
+        "/github/status" | "/api/github/status" => Some(github_auth::SessionRoute::Status),
+        _ => None,
+    }
+}
+
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if pair.is_empty() {
@@ -3782,7 +3796,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         return write_json(stream, status, &body).await;
     }
 
-    let body_bytes = match read_http_body_bounded(
+    let mut body_bytes = match read_http_body_bounded(
         stream,
         body_prefix,
         content_length.unwrap_or(0),
@@ -4160,6 +4174,27 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 Err((code, err)) => (code, json!({ "ok": false, "error": err })),
             }
         }
+        (method, path) if github_human_route(path).is_some() => {
+            let route = github_human_route(path).expect("route");
+            let (store, workspace, api_base) = {
+                let st = state.lock().await;
+                (
+                    Arc::clone(&st.github_session),
+                    st.workspace.clone(),
+                    st.github_api_base.clone(),
+                )
+            };
+            github_auth::ingest_github_session(
+                &store,
+                &workspace,
+                method,
+                route,
+                &mut body_json,
+                &mut body_bytes,
+                &api_base,
+            )
+            .await
+        }
         ("POST", "/test/script") => {
             let mut st = state.lock().await;
             match authorize_scripted_request(
@@ -4207,7 +4242,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     "/projects", "/project", "/project/open", "/project/close", "/chat", "/chat/clear",
                     "/workspace/list", "/workspace/read", "/workspace/write", "/index/status",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",
-                    "/test/script"
+                    "/github/session", "/github/status", "/test/script"
                 ]
             }),
         ),
@@ -4346,6 +4381,10 @@ pub(crate) mod tests {
         let text = snap.to_string();
         assert!(!text.contains("sk-sentinel"));
         assert!(!text.contains("api_key"));
+        st.github_session
+            .set("ghp_snapshot_sentinel", "guzino");
+        let with_session = st.snapshot().to_string();
+        assert!(!with_session.contains("ghp_snapshot_sentinel"));
         assert_eq!(snap["context_window_tokens"], 256_000);
         assert_eq!(snap["context_used_tokens"], 12_000);
         assert_eq!(snap["model"], "grok-4.7");
