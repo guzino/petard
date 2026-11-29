@@ -14,6 +14,7 @@ mod review_client;
 mod run_control;
 #[cfg(test)]
 mod run_control_tests;
+mod terminal;
 mod toolchain;
 mod turn;
 mod web_fetch;

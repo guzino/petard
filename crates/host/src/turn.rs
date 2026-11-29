@@ -2968,7 +2968,7 @@ async fn execute_one_tool(
         // Builds, runs, and network reads cancel promptly on Stop/Reset; a workspace write always lands whole.
         let outcome = if matches!(
             name.as_str(),
-            "exec_build" | "exec_test" | "run_binary" | "web_fetch" | "github_read"
+            "exec_build" | "exec_test" | "run_binary" | "web_fetch" | "github_read" | "terminal"
         ) {
             cancellable(cancel, work).await
         } else {
@@ -3111,6 +3111,11 @@ fn host_local_args_summary(name: &str, args: &Value) -> String {
                 }
             }
         }
+        "terminal" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("-");
+            let shown: String = cmd.chars().take(80).collect();
+            format!("command={shown}")
+        }
         _ => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             format!("path={path}")
@@ -3240,6 +3245,10 @@ async fn run_host_local_tool(
                 "exec_test" => toolchain::exec_test(&root, profile, args).await,
                 _ => toolchain::run_binary(&root, profile, args).await,
             }
+        }
+        "terminal" => {
+            drop(st);
+            crate::terminal::run_tool(&root, args).await
         }
         other => Err(anyhow!("not a host-local tool: {other}")),
     }
