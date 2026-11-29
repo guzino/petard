@@ -274,6 +274,10 @@ async fn handle_conn(
         let sub = with_query(sub, query);
         return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
     }
+    if let Some(sub) = index_status_subpath(path) {
+        let sub = with_query(sub, query);
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+    }
     if let Some(sub) = facts_subpath(path) {
         let sub = with_query(sub, query);
         return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
@@ -398,6 +402,11 @@ async fn handle_conn(
     }
     write_http(&mut stream, 404, "text/plain; charset=utf-8", b"not found").await?;
     Ok(())
+}
+
+/// Host route for `GET /api/index/status`. The `/api` prefix is stripped, same as facts.
+fn index_status_subpath(path: &str) -> Option<&str> {
+    (path == "/api/index/status").then(|| &path["/api".len()..])
 }
 
 /// Host route for a `/api/facts*` request. The path stays percent-encoded so item ids
@@ -2186,6 +2195,15 @@ mod tests {
     }
 
     #[test]
+    fn index_status_route_maps_to_host_path() {
+        assert_eq!(
+            index_status_subpath("/api/index/status"),
+            Some("/index/status")
+        );
+        assert_eq!(index_status_subpath("/api/index"), None);
+        assert_eq!(index_status_subpath("/api/facts"), None);
+    }
+
     fn facts_routes_map_to_host_paths_verbatim() {
         assert_eq!(facts_subpath("/api/facts"), Some("/facts"));
         assert_eq!(facts_subpath("/api/facts/rescan"), Some("/facts/rescan"));

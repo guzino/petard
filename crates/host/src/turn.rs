@@ -2674,6 +2674,7 @@ async fn run_host_local_tool(
             let rel = written["path"].as_str().unwrap_or(path);
             let rationale = args.get("rationale").and_then(|v| v.as_str());
             crate::review_touch(state, rel, op_id, rationale).await;
+            crate::context_index::kick(Arc::clone(state));
             Ok(written)
         }
         "workspace_patch" => {
@@ -2699,6 +2700,7 @@ async fn run_host_local_tool(
             let rel = patched["path"].as_str().unwrap_or(path);
             let rationale = args.get("rationale").and_then(|v| v.as_str());
             crate::review_touch(state, rel, op_id, rationale).await;
+            crate::context_index::kick(Arc::clone(state));
             Ok(patched)
         }
         "exec_build" | "exec_test" | "run_binary" => {
