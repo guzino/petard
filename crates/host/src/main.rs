@@ -1594,7 +1594,7 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
             400,
             json!({
                 "ok": false,
-                "error": "live model provider selected but PETARD_MODEL_API_KEY (or OPENAI_API_KEY / XAI_API_KEY / OPENROUTER_API_KEY) is unset",
+                "error": "live model provider selected but no API key is set",
                 "provider": st.model.label(),
                 "provider_ready": false,
             }),
@@ -3552,7 +3552,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         Ok(b) => b,
         Err((status, body)) => return write_json(stream, status, &body).await,
     };
-    let body_json: Value = if body_bytes.is_empty() {
+    let mut body_json: Value = if body_bytes.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice(&body_bytes).unwrap_or(Value::Null)
@@ -3580,6 +3580,21 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         ("POST", "/run/control") => handle_run_control(&state, &body_json).await,
         ("POST", "/run/mode") => handle_run_mode(&state, &body_json).await,
         ("POST", "/run/policy") => handle_run_policy(&state, &body_json).await,
+        ("GET", "/model") => {
+            let st = state.lock().await;
+            (200, st.model.public_json())
+        }
+        ("POST", "/model") => {
+            let mut st = state.lock().await;
+            match st.model.apply_public(&body_json) {
+                Ok(()) => (200, st.model.public_json()),
+                Err(e) => (400, json!({ "ok": false, "error": e })),
+            }
+        }
+        ("POST", "/model/key") => {
+            let mut st = state.lock().await;
+            provider::apply_key_body(&mut st.model, &mut body_json)
+        }
         ("GET", "/projects") => handle_projects_list(&state).await,
         ("GET", "/project") => {
             let st = state.lock().await;
@@ -3943,7 +3958,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 "error": "not found",
                 "paths": [
                     "/health", "/status", "/start", "/stop", "/last_error",
-                    "/run/control", "/run/mode", "/run/policy",
+                    "/run/control", "/run/mode", "/run/policy", "/model", "/model/key",
                     "/projects", "/project", "/project/open", "/project/close", "/chat", "/chat/clear",
                     "/workspace/list", "/workspace/read", "/workspace/write", "/index/status",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",
@@ -4054,6 +4069,11 @@ pub(crate) mod tests {
             },
             label: "test".into(),
             api_key: ready.then(|| "k".to_string()),
+            key_source: if ready {
+                provider::KeySource::Env
+            } else {
+                provider::KeySource::None
+            },
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "m".into(),
             fast_model: String::new(),
