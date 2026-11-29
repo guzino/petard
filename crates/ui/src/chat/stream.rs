@@ -867,7 +867,8 @@ pub fn placeholder_fallback(text: &str) -> &str {
 
 /// What the active turn is doing right now, for the line under its timeline, for example
 /// `Running exec_test: filter=issue_98... (round 12 / 8 +4, 6s)` or
-/// `Waiting for your approval: write_memory 0x1000 +4 B... (round 3 / 8)`. `elapsed` is how
+/// `Waiting for your approval: write_memory 0x1000 +4 B... (round 3 / 8)`. A model wait is
+/// shorter: `Waiting...  8, 5s` keeps the round count and elapsed seconds. `elapsed` is how
 /// long the current model wait or tool call has run. `None` once the run is no longer in a
 /// turn, so the placeholder fallback shows instead.
 pub fn live_status_line(
@@ -905,7 +906,9 @@ pub fn live_status_line(
         (RunState::Pausing, _) => "Pausing".to_string(),
         (RunState::Paused, _) => run.pause.as_ref().map_or_else(|| "Paused".into(), paused),
         (RunState::Stopping, _) => "Stopping".to_string(),
-        (RunState::Running, Some(RunSubstate::WaitingModel)) => "Waiting for the model".into(),
+        (RunState::Running, Some(RunSubstate::WaitingModel)) => {
+            return Some(model_wait_line(run, elapsed));
+        }
         (RunState::Running, Some(RunSubstate::WaitingTool)) => {
             running_tool().unwrap_or_else(|| "Running tools".into())
         }
@@ -929,6 +932,25 @@ pub fn live_status_line(
     } else {
         format!("{activity}... ({})", meta.join(", "))
     })
+}
+
+/// Model wait: `Waiting...  8, 5s`. Round count and elapsed seconds stay. The budget,
+/// the word "round", and the parentheses do not.
+fn model_wait_line(run: &LiveRun, elapsed: Option<Duration>) -> String {
+    let mut parts = Vec::new();
+    match (run.used, run.nudge) {
+        (0, _) => {}
+        (used, 0) => parts.push(used.to_string()),
+        (used, nudge) => parts.push(format!("{used} +{nudge}")),
+    }
+    if let Some(secs) = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 1) {
+        parts.push(format!("{secs}s"));
+    }
+    if parts.is_empty() {
+        "Waiting...".into()
+    } else {
+        format!("Waiting...  {}", parts.join(", "))
+    }
 }
 
 /// Formats optional assistant footer metadata (`rounds`, `duration_ms`, token `usage`).
@@ -1067,7 +1089,7 @@ mod tests {
         );
         assert_eq!(
             line(&run(Some(RunSubstate::WaitingModel), 5, 0), &msg).as_deref(),
-            Some("Waiting for the model... (round 5 / 8)")
+            Some("Waiting...  5")
         );
         assert_eq!(
             line(&run(Some(RunSubstate::Starting), 0, 0), &msg).as_deref(),
@@ -1111,11 +1133,21 @@ mod tests {
         let model = live(RunState::Running, Some(RunSubstate::WaitingModel), 5, 0);
         assert_eq!(
             live_status_line(&model, &msg, Some(Duration::from_millis(300))).as_deref(),
-            Some("Waiting for the model... (round 5 / 8)")
+            Some("Waiting...  5")
         );
         assert_eq!(
             live_status_line(&model, &msg, Some(Duration::from_secs(12))).as_deref(),
-            Some("Waiting for the model... (round 5 / 8, 12s)")
+            Some("Waiting...  5, 12s")
+        );
+        let at_cap = live(RunState::Running, Some(RunSubstate::WaitingModel), 8, 0);
+        assert_eq!(
+            live_status_line(&at_cap, &msg, Some(Duration::from_secs(5))).as_deref(),
+            Some("Waiting...  8, 5s")
+        );
+        let nudged = live(RunState::Running, Some(RunSubstate::WaitingModel), 12, 4);
+        assert_eq!(
+            live_status_line(&nudged, &msg, Some(Duration::from_secs(6))).as_deref(),
+            Some("Waiting...  12 +4, 6s")
         );
         let paused = live(RunState::Paused, None, 5, 0);
         assert_eq!(
