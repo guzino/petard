@@ -15,6 +15,7 @@ mod run_control;
 mod run_control_tests;
 mod toolchain;
 mod turn;
+mod web_fetch;
 mod workspace_fs;
 
 use anyhow::{anyhow, Context, Result};
