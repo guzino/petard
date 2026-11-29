@@ -1,8 +1,9 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Human Review projection: per-project baselines, live working tree, immutable revisions,
+//! Human Review projection: per-project baselines, live working tree, stored revisions,
 //! the stale-approval guard, and export from frozen revision trees.
+//! The newest `revs/rev-<N>` directory can be deleted. Earlier revisions stay.
 //!
 //! Layout under `/review/projects/<project_id>/`:
 //! `state.json`, `baseline/` + `baseline.json`, `revs/rev-<N>/{rev.json, tree/, DIFF.patch}`.
@@ -465,7 +466,18 @@ impl ReviewStore {
         let mut revs = BTreeMap::new();
         for n in 1..=state.latest_rev {
             let path = dir.join("revs").join(format!("rev-{n}")).join("rev.json");
-            let rec: RevisionRecord = serde_json::from_str(&fs::read_to_string(path)?)?;
+            let raw = match fs::read_to_string(&path) {
+                Ok(raw) => raw,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            // A revision another build wrote may not match this schema. Skip it
+            // so session load does not wipe the project. The directory number
+            // stays the store key; delete does not need this record.
+            let Ok(mut rec) = serde_json::from_str::<RevisionRecord>(&raw) else {
+                continue;
+            };
+            rec.rev = n;
             revs.insert(n, rec);
         }
         Ok(Session {
@@ -1210,66 +1222,42 @@ impl ReviewStore {
         }))
     }
 
-    /// `POST /api/review/reset`: put workspace files back on the review baseline.
+    /// `POST /api/review/revisions/last`: delete the newest revision directory.
     ///
-    /// Discards modified bytes, added files, and deletions versus that baseline.
-    /// Leaves the session, baseline record, constraints, snapshots, and frozen
-    /// revisions in place. Does not approve or reject.
-    pub fn reset_changes(&mut self) -> ReviewResult<Value> {
+    /// The number is the highest `revs/rev-<N>` folder in the session store.
+    /// Callers do not pass a revision id, and this does not use a counter only
+    /// the current process minted. Earlier revisions, the session, the baseline,
+    /// snapshots, and the working tree stay.
+    pub fn delete_last_revision(&mut self) -> ReviewResult<Value> {
         self.require_session()?;
-        let (root, baseline_dir, baseline) = {
-            let session = self.session.as_ref().expect("session");
-            (
-                session.state.root.clone(),
-                session.dir.join("baseline"),
-                session.baseline.clone(),
-            )
+        let session_dir = self.session.as_ref().expect("session").dir.clone();
+        let stored = stored_revision_numbers(&session_dir)?;
+        let Some(n) = stored.last().copied() else {
+            return Err(ReviewError::conflict(json!({
+                "reason": "no_revision",
+                "error": "no review revision to delete",
+            })));
         };
-        let live = scan_tree(&root)?;
-        let mut removed = Vec::new();
-        for path in live.keys() {
-            if baseline.contains_key(path) || !rel_inside(&root, path) {
-                continue;
-            }
-            let abs = root.join(path);
-            if abs.is_file() {
-                fs::remove_file(&abs)?;
-                removed.push(path.clone());
-                remove_empty_parents(&root, &abs)?;
-            }
+        let dir = rev_dir(&session_dir, n);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
         }
-        let mut restored = Vec::new();
-        for path in baseline.keys() {
-            if !rel_inside(&root, path) {
-                continue;
-            }
-            let dest = root.join(path);
-            let src = baseline_dir.join(path);
-            if dest.is_dir() {
-                fs::remove_dir_all(&dest)?;
-            }
-            let same = dest.is_file() && fs::read(&dest).ok() == fs::read(&src).ok();
-            if !same {
-                copy_rel(&baseline_dir, &root, path)?;
-                restored.push(path.clone());
-            }
-        }
+        let session = self.session.as_mut().expect("session");
+        session.revs.remove(&n);
+        session.state.history.retain(|h| h.rev != n);
+        let remaining = stored_revision_numbers(&session.dir)?;
+        session
+            .revs
+            .retain(|k, _| remaining.binary_search(k).is_ok());
+        session.state.latest_rev = remaining.last().copied().unwrap_or(0);
+        write_json(&session.dir.join("state.json"), &session.state)?;
         self.dirty = true;
         self.refresh_live(true)?;
-        let live_hash = self.live.as_ref().expect("refreshed").tree_hash.clone();
-        let baseline_hash = self
-            .session
-            .as_ref()
-            .expect("session")
-            .baseline_hash
-            .clone();
         Ok(json!({
             "ok": true,
-            "restored": restored,
-            "removed": removed,
-            "tree_hash": live_hash,
-            "baseline_tree_hash": baseline_hash,
-            "matches_baseline": live_hash == baseline_hash,
+            "deleted_revision": n,
+            "latest_rev": self.latest_rev(),
+            "status": self.status().as_str(),
         }))
     }
 
@@ -1609,6 +1597,37 @@ fn etag(rev: u32, status: ProjectionStatus, tree_hash: &str) -> String {
 
 fn rev_dir(session_dir: &Path, n: u32) -> PathBuf {
     session_dir.join("revs").join(format!("rev-{n}"))
+}
+
+/// Directory names under `revs/`, not `rev.json` and not an in-memory counter.
+fn stored_revision_numbers(session_dir: &Path) -> ReviewResult<Vec<u32>> {
+    let revs = session_dir.join("revs");
+    if !revs.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut nums = Vec::new();
+    for entry in fs::read_dir(&revs)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("rev-") else {
+            continue;
+        };
+        let Ok(n) = rest.parse::<u32>() else {
+            continue;
+        };
+        if n > 0 {
+            nums.push(n);
+        }
+    }
+    nums.sort_unstable();
+    nums.dedup();
+    Ok(nums)
 }
 
 fn apply_propose_args(rec: &mut RevisionRecord, args: &ProposeArgs) {
@@ -2244,34 +2263,6 @@ fn sha256_hex(data: &[u8]) -> String {
         }
     }
     h.iter().map(|word| format!("{word:08x}")).collect()
-}
-
-fn rel_inside(root: &Path, rel: &str) -> bool {
-    if rel.is_empty()
-        || rel.starts_with('/')
-        || rel.starts_with('\\')
-        || rel
-            .split(['/', '\\'])
-            .any(|p| p.is_empty() || p == "." || p == "..")
-    {
-        return false;
-    }
-    root.join(rel).starts_with(root)
-}
-
-fn remove_empty_parents(root: &Path, file: &Path) -> std::io::Result<()> {
-    let mut dir = file.parent().map(Path::to_path_buf);
-    while let Some(d) = dir {
-        if d == root || !d.starts_with(root) {
-            break;
-        }
-        if fs::read_dir(&d)?.next().is_some() {
-            break;
-        }
-        fs::remove_dir(&d)?;
-        dir = d.parent().map(Path::to_path_buf);
-    }
-    Ok(())
 }
 
 fn copy_rel(src_root: &Path, dst_root: &Path, rel: &str) -> std::io::Result<()> {
@@ -3003,93 +2994,80 @@ mod tests {
     }
 
     #[test]
-    fn reset_changes_restores_the_baseline_and_keeps_history() {
-        let env = Env::new("review-reset-plain");
+    fn delete_last_revision_uses_the_newest_store_directory() {
+        let env = Env::new("review-delete-last");
         env.write("src/a.c", &c_source("<="));
         let ir = IrGraph::new();
         let mut store = env.store();
-        let err = store.reset_changes().unwrap_err();
-        assert_eq!(reason(&err), "no_session");
-        store.register_session("p1", &env.root, None, &ir).unwrap();
-        env.write("src/a.c", &c_source("<"));
-        env.write("src/extra.c", "int extra(void) { return 1; }\n");
-        fs::remove_file(env.root.join("src/a.c")).unwrap();
-        let ok = store.reset_changes().unwrap();
-        assert_eq!(ok["matches_baseline"], true);
         assert_eq!(
-            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
-            c_source("<=")
+            reason(&store.delete_last_revision().unwrap_err()),
+            "no_session"
         );
-        assert!(!env.root.join("src/extra.c").exists());
-        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
-        assert_eq!(view.status, ProjectionStatus::Idle);
-        assert!(!view.working_tree_dirty);
-
-        let env = Env::new("review-reset-keep");
-        env.write("src/a.c", &c_source("<="));
-        env.write("src/keep.c", "int keep(void) { return 1; }\n");
-        let mut ir = IrGraph::new();
-        ir.apply_constraint(
-            "bounds",
-            "intent",
-            "Prefer a strict bound",
-            None,
-            None,
-            ConstraintSource::Human,
-            Some("p1"),
-        )
-        .unwrap();
-        let mut store = env.store();
         store.register_session("p1", &env.root, None, &ir).unwrap();
+        assert_eq!(
+            reason(&store.delete_last_revision().unwrap_err()),
+            "no_revision"
+        );
+
         env.write("src/a.c", &c_source("<"));
-        store.propose(&ir, &[], &args("fix bound")).unwrap();
-        store.approve(1, Some("ship it")).unwrap();
-        let frozen = fs::read(env.review.join("projects/p1/revs/rev-1/tree/src/a.c")).unwrap();
-        let baseline_json = fs::read(env.review.join("projects/p1/baseline.json")).unwrap();
+        store.propose(&ir, &[], &args("first")).unwrap();
         env.write("src/a.c", &c_source("!="));
-        env.write("src/nested/extra.c", "int extra(void) { return 2; }\n");
-        fs::remove_file(env.root.join("src/keep.c")).unwrap();
-        fs::create_dir_all(env.root.join(".git")).unwrap();
-        fs::write(env.root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::create_dir_all(env.root.join("target")).unwrap();
-        fs::write(env.root.join("target/a.o"), b"obj").unwrap();
-        fs::create_dir_all(env.review.join("snapshots")).unwrap();
-        fs::write(env.review.join("snapshots/before.txt"), "keep\n").unwrap();
+        store.propose(&ir, &[], &args("second")).unwrap();
+        let workspace = fs::read(env.root.join("src/a.c")).unwrap();
+        let baseline = fs::read(env.review.join("projects/p1/baseline.json")).unwrap();
+        let rev1 = env.review.join("projects/p1/revs/rev-1");
+        assert!(rev1.join("rev.json").is_file());
 
-        let ok = store.reset_changes().unwrap();
-        assert_eq!(ok["matches_baseline"], true);
-        assert_eq!(
-            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
-            c_source("<=")
-        );
-        assert_eq!(
-            fs::read_to_string(env.root.join("src/keep.c")).unwrap(),
-            "int keep(void) { return 1; }\n"
-        );
-        assert!(!env.root.join("src/nested/extra.c").exists());
-        assert!(!env.root.join("src/nested").exists());
-        assert_eq!(
-            fs::read_to_string(env.root.join(".git/HEAD")).unwrap(),
-            "ref: refs/heads/main\n"
-        );
-        assert_eq!(fs::read(env.root.join("target/a.o")).unwrap(), b"obj");
-        assert_eq!(
-            fs::read(env.review.join("projects/p1/revs/rev-1/tree/src/a.c")).unwrap(),
-            frozen
-        );
+        let ok = store.delete_last_revision().unwrap();
+        assert_eq!(ok["deleted_revision"], 2);
+        assert_eq!(ok["latest_rev"], 1);
+        assert!(!env.review.join("projects/p1/revs/rev-2").exists());
+        assert!(rev1.join("rev.json").is_file());
+        assert_eq!(fs::read(env.root.join("src/a.c")).unwrap(), workspace);
         assert_eq!(
             fs::read(env.review.join("projects/p1/baseline.json")).unwrap(),
-            baseline_json
+            baseline
         );
-        assert_eq!(
-            fs::read_to_string(env.review.join("snapshots/before.txt")).unwrap(),
-            "keep\n"
-        );
-        assert_eq!(constraint_items(&ir, Some("p1")).len(), 1);
         let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
-        assert_eq!(view.history[0].status, ProjectionStatus::Approved);
-        assert_eq!(view.history[0].note.as_deref(), Some("ship it"));
-        assert_eq!(view.constraints.len(), 1);
+        assert_eq!(view.history.len(), 1);
+        assert_eq!(view.history[0].rev, 1);
+
+        // Another build wrote a newer directory. This process still has latest_rev 1.
+        let rev9 = env.review.join("projects/p1/revs/rev-9");
+        fs::create_dir_all(rev9.join("tree")).unwrap();
+        fs::write(rev9.join("rev.json"), br#"{"id":"minted-by-other-build"}"#).unwrap();
+        fs::write(rev9.join("tree/marker.txt"), b"foreign").unwrap();
+        let ok = store.delete_last_revision().unwrap();
+        assert_eq!(ok["deleted_revision"], 9);
+        assert_eq!(ok["latest_rev"], 1);
+        assert!(!rev9.exists());
+        assert!(rev1.join("rev.json").is_file());
+        assert_eq!(fs::read(env.root.join("src/a.c")).unwrap(), workspace);
+
+        // state.json names that foreign revision, and its rev.json does not parse.
+        fs::create_dir_all(rev9.join("tree")).unwrap();
+        fs::write(rev9.join("rev.json"), br#"{"id":"minted-by-other-build"}"#).unwrap();
+        let state_path = env.review.join("projects/p1/state.json");
+        let mut state: Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        state["latest_rev"] = json!(9);
+        fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+        let mut store = env.store();
+        let summary = store.register_session("p1", &env.root, None, &ir).unwrap();
+        assert_eq!(summary["captured"], false);
+        assert!(rev1.join("rev.json").is_file());
+        assert!(rev9.join("rev.json").is_file());
+        let ok = store.delete_last_revision().unwrap();
+        assert_eq!(ok["deleted_revision"], 9);
+        assert_eq!(ok["latest_rev"], 1);
+        assert!(!rev9.exists());
+        assert!(rev1.join("rev.json").is_file());
+        assert_eq!(
+            fs::read(env.review.join("projects/p1/baseline.json")).unwrap(),
+            baseline
+        );
+        assert_eq!(fs::read(env.root.join("src/a.c")).unwrap(), workspace);
+        assert!(store.view(&ir, vec![], ViewQuery::default()).is_ok());
     }
 
     #[test]
