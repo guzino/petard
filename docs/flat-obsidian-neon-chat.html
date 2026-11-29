@@ -1,0 +1,2379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Petard — Flat Obsidian-Neon Chat</title>
+  <style>
+    :root {
+      /* === PETARD FLAT TONAL PALETTE (Zero Borders, Zero Lines) === */
+      --shell-bg:       #14151e;   /* Outer Petard chrome / gutters */
+      --well-bg:        #08090d;   /* Deep recessed island canvas */
+      --surface-1:      #11131b;   /* Cards, tool blocks, composer base */
+      --surface-2:      #171a25;   /* Elevated pills, active tabs, user bubble */
+      --surface-3:      #202433;   /* Hover states, active segment */
+      --inset-bg:       #0b0d13;   /* Nested code/diff/JSON & rail wells */
+
+      /* Text hierarchy */
+      --text-primary:   #e4e7f0;
+      --text-secondary: #98a0b5;
+      --text-muted:     #5c637a;
+
+      /* Flat semantic tints */
+      --violet-solid:   #7c4dff;
+      --violet-text:    #c4a5ff;
+      --violet-tint:    #1d1833;
+      --violet-tint-hi: #272045;
+
+      --teal-text:      #5eead4;
+      --teal-tint:      #0f2326;
+      --teal-tint-hi:   #143035;
+
+      --green-text:     #34d399;
+      --green-tint:     #10261e;
+
+      --amber-text:     #fbbf24;
+      --amber-tint:     #262012;
+      --amber-tint-hi:  #332a16;
+
+      --rose-text:      #fb7185;
+      --rose-tint:      #28141c;
+      --rose-tint-hi:   #361924;
+
+      --r-island:       12px;
+      --r-card:         10px;
+      --r-ctrl:         7px;
+      --r-chip:         5px;
+
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      border: none; /* Strictly borderless */
+    }
+
+    body {
+      background: var(--shell-bg);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      line-height: 1.6;
+      height: 100vh;
+      display: flex;
+      justify-content: center;
+      padding: 8px 10px 10px;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .petard-chat-shell {
+      width: 100%;
+      max-width: 980px;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      position: relative;
+    }
+
+    /* ===== MULTI-AGENT TOP BAR ===== */
+    .agent-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 2px 2px;
+      flex-shrink: 0;
+    }
+
+    .agent-tabs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      flex: 1;
+    }
+    .agent-tabs::-webkit-scrollbar { display: none; }
+
+    .agent-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 11px;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 12.2px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.14s, color 0.14s;
+    }
+    .agent-tab:hover {
+      background: #1b1d29;
+      color: var(--text-secondary);
+    }
+    .agent-tab.active {
+      background: var(--well-bg);
+      color: var(--text-primary);
+    }
+
+    .tab-flame-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 14px;
+      height: 18px;
+    }
+    .tab-flame-wrap::before {
+      content: "";
+      position: absolute;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      pointer-events: none;
+      filter: blur(6px);
+      animation: auraColor 4.5s ease-in-out infinite, auraPulse 1.8s ease-in-out infinite;
+    }
+    .tab-flame-wrap svg {
+      position: relative;
+      z-index: 1;
+    }
+
+    .agent-tag {
+      font-size: 10.5px;
+      font-family: var(--font-mono);
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--surface-2);
+      color: var(--text-muted);
+    }
+    .agent-tab.active .agent-tag {
+      background: var(--violet-tint);
+      color: var(--violet-text);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .dot.ok   { background: var(--green-text); }
+    .dot.err  { background: var(--rose-text); }
+    .dot.idle { background: #464c61; }
+    .dot.run  {
+      background: var(--amber-text);
+      animation: pulseDot 1.4s ease-in-out infinite;
+    }
+    @keyframes pulseDot {
+      0%,100% { opacity: 1; }
+      50%     { opacity: 0.35; }
+    }
+
+    .tab-close {
+      opacity: 0;
+      font-size: 13px;
+      line-height: 1;
+      color: var(--text-muted);
+      padding: 0 2px;
+      transition: opacity 0.12s, color 0.12s;
+    }
+    .agent-tab:hover .tab-close,
+    .agent-tab.active .tab-close { opacity: 0.65; }
+    .tab-close:hover { opacity: 1 !important; color: var(--text-primary); }
+
+    .new-agent-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 5px 10px;
+      border-radius: var(--r-ctrl);
+      background: var(--violet-solid);
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: filter 0.14s;
+    }
+    .new-agent-btn:hover { filter: brightness(1.12); }
+
+    .bar-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .flat-pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 10px;
+      border-radius: var(--r-ctrl);
+      background: #1b1d29;
+      color: var(--text-secondary);
+      font-size: 11.8px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.14s, color 0.14s;
+    }
+    .flat-pill-btn:hover {
+      background: #242737;
+      color: var(--text-primary);
+    }
+
+    /* ===== MAIN DEEP RECESSED CHAT ISLAND (#08090d) ===== */
+    .chat-well {
+      flex: 1;
+      background: var(--well-bg);
+      border-radius: var(--r-island);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      min-height: 0;
+    }
+
+    .timeline-stage {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      position: relative;
+    }
+
+    .timeline {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px 14px 26px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
+      scrollbar-width: none;
+    }
+    .timeline::-webkit-scrollbar { display: none; }
+
+    .turn-flash {
+      animation: turnFlash 0.9s ease-out;
+      border-radius: 10px;
+    }
+    @keyframes turnFlash {
+      0%   { background: rgba(124, 77, 255, 0.14); }
+      100% { background: transparent; }
+    }
+
+    /* ===== RUST-FEASIBLE SEMANTIC TURN-RAIL SCROLLBAR ===== */
+    .rail-column {
+      width: 34px;
+      flex-shrink: 0;
+      padding: 12px 9px 12px 4px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      user-select: none;
+      position: relative;
+    }
+
+    .rail-step-btn {
+      width: 20px;
+      height: 18px;
+      border-radius: 5px;
+      background: var(--surface-1);
+      color: var(--text-muted);
+      font-size: 9px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.14s, color 0.14s;
+    }
+    .rail-step-btn:hover {
+      background: var(--surface-2);
+      color: var(--violet-text);
+    }
+
+    .rail-track {
+      flex: 1;
+      width: 18px;
+      border-radius: 9px;
+      background: var(--inset-bg);
+      position: relative;
+      cursor: pointer;
+      overflow: hidden;
+      transition: width 0.16s ease, background 0.16s ease;
+    }
+    .rail-column:hover .rail-track,
+    .rail-track.dragging {
+      width: 21px;
+      background: #0e1018;
+    }
+
+    .rail-markers {
+      position: absolute;
+      inset: 3px 0;
+      pointer-events: none;
+    }
+
+    .rail-span {
+      position: absolute;
+      left: 4px;
+      width: 3px;
+      border-radius: 2px;
+      background: rgba(152, 160, 181, 0.16);
+      transition: opacity 0.15s, background 0.15s;
+    }
+    .rail-span.diff { background: rgba(124, 77, 255, 0.45); }
+    .rail-span.active { opacity: 1; background: var(--violet-text); }
+
+    .rail-user-tick {
+      position: absolute;
+      left: 3px;
+      right: 5px;
+      height: 3.5px;
+      border-radius: 2px;
+      background: rgba(94, 234, 212, 0.72);
+      transition: background 0.15s, transform 0.15s;
+    }
+    .rail-user-tick.active {
+      background: var(--teal-text);
+      transform: scaleY(1.25);
+    }
+
+    .rail-pip {
+      position: absolute;
+      right: 3px;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      transform: translateY(-50%);
+    }
+    .rail-pip.err { background: var(--rose-text); }
+    .rail-pip.ok  { background: var(--green-text); }
+    .rail-pip.live {
+      width: 6px;
+      height: 6px;
+      right: 2.5px;
+      background: var(--amber-text);
+      animation: pulseDot 1.3s ease-in-out infinite;
+    }
+
+    .rail-lens {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 0;
+      min-height: 24px;
+      border-radius: 8px;
+      background: rgba(124, 77, 255, 0.15);
+      pointer-events: none;
+      transition: background 0.14s;
+    }
+    .rail-lens::after {
+      content: "";
+      position: absolute;
+      top: 4px;
+      bottom: 4px;
+      right: 2px;
+      width: 2.5px;
+      border-radius: 99px;
+      background: rgba(196, 165, 255, 0.72);
+      transition: background 0.14s;
+    }
+    .rail-column:hover .rail-lens,
+    .rail-track.dragging .rail-lens {
+      background: rgba(124, 77, 255, 0.24);
+    }
+    .rail-column:hover .rail-lens::after,
+    .rail-track.dragging .rail-lens::after {
+      background: var(--violet-text);
+    }
+
+    .rail-preview {
+      position: absolute;
+      right: 40px;
+      width: 256px;
+      padding: 9px 11px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      pointer-events: none;
+      opacity: 0;
+      transform: translateX(6px);
+      transition: opacity 0.13s, transform 0.13s;
+      z-index: 25;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+    }
+    .rail-preview.show {
+      opacity: 1;
+      transform: translateX(0);
+    }
+
+    .rail-preview-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+    }
+    .rail-preview-role {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+    }
+    .rail-preview-role.user { color: var(--teal-text); }
+    .rail-preview-role.petard { color: var(--violet-text); }
+    .rail-preview-badges {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+    }
+    .rp-badge {
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--surface-3);
+      color: var(--text-secondary);
+    }
+    .rp-badge.diff { background: var(--violet-tint); color: var(--violet-text); }
+    .rp-badge.err  { background: var(--rose-tint);   color: var(--rose-text); }
+    .rp-badge.ok   { background: var(--green-tint);  color: var(--green-text); }
+    .rp-badge.live { background: var(--amber-tint);  color: var(--amber-text); }
+
+    .rail-preview-text {
+      font-size: 11.8px;
+      line-height: 1.42;
+      color: var(--text-secondary);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .jump-live-pill {
+      position: absolute;
+      right: 42px;
+      bottom: 14px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      color: var(--violet-text);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 0.16s, transform 0.16s, background 0.14s;
+      z-index: 15;
+    }
+    .jump-live-pill.show {
+      opacity: 1;
+      transform: translateY(0);
+      pointer-events: auto;
+    }
+    .jump-live-pill:hover {
+      background: var(--violet-tint-hi);
+    }
+
+    /* ===== USER TURN ===== */
+    .user-turn {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
+      padding: 4px 6px;
+    }
+
+    .reply-quote-tag {
+      max-width: 72%;
+      font-size: 11.5px;
+      color: var(--violet-text);
+      background: var(--violet-tint);
+      padding: 4px 10px;
+      border-radius: 7px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .user-stack {
+      max-width: 76%;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
+    }
+
+    .selection-card {
+      width: 100%;
+      background: var(--surface-1);
+      border-radius: var(--r-card);
+      overflow: hidden;
+    }
+
+    .selection-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 10px;
+      background: var(--violet-tint);
+      font-family: var(--font-mono);
+      font-size: 11.2px;
+      color: var(--violet-text);
+    }
+
+    .selection-code {
+      padding: 8px 11px;
+      background: var(--inset-bg);
+      font-family: var(--font-mono);
+      font-size: 11.3px;
+      line-height: 1.52;
+      color: var(--text-secondary);
+      overflow-x: auto;
+    }
+
+    .user-bubble {
+      background: var(--surface-2);
+      color: var(--text-primary);
+      padding: 10px 14px;
+      border-radius: 11px 11px 4px 11px;
+      font-size: 13.5px;
+    }
+
+    .msg-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      opacity: 0.48;
+      transition: opacity 0.14s;
+    }
+    .user-turn:hover .msg-actions,
+    .assistant-turn:hover .turn-footer { opacity: 1; }
+
+    .subtle-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 8px;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 11.4px;
+      font-family: var(--font-sans);
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s;
+    }
+    .subtle-btn:hover {
+      background: var(--surface-2);
+      color: var(--text-primary);
+    }
+
+    /* ===== ASSISTANT TURN ===== */
+    .assistant-turn {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-width: 840px;
+      padding: 4px 6px;
+    }
+
+    .assistant-header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .brand-name {
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--violet-text);
+    }
+
+    .flat-tag {
+      font-size: 11px;
+      font-family: var(--font-mono);
+      padding: 1px 7px;
+      border-radius: 5px;
+      background: var(--surface-1);
+      color: var(--text-muted);
+    }
+
+    .thought-btn {
+      font-size: 11.4px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s;
+    }
+    .thought-btn:hover {
+      background: var(--violet-tint);
+      color: var(--violet-text);
+    }
+
+    /* ===== TOOL CALLS ===== */
+    .tool-group {
+      background: var(--surface-1);
+      border-radius: var(--r-card);
+      overflow: hidden;
+    }
+
+    .tool-group > summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 12px;
+      cursor: pointer;
+      font-size: 12px;
+      color: var(--text-secondary);
+      transition: background 0.12s;
+    }
+    .tool-group > summary::-webkit-details-marker { display: none; }
+    .tool-group > summary:hover { background: var(--surface-2); }
+
+    .summary-left { display: flex; align-items: center; gap: 7px; font-weight: 500; }
+    .chevron { font-size: 10px; color: var(--text-muted); transition: transform 0.14s; }
+    details[open] > summary .chevron { transform: rotate(90deg); }
+
+    .err-tag {
+      font-size: 10.8px;
+      padding: 1px 7px;
+      border-radius: 5px;
+      background: var(--rose-tint);
+      color: var(--rose-text);
+    }
+
+    .tool-list {
+      padding: 4px 6px 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .tool-row {
+      border-radius: 7px;
+      transition: background 0.12s;
+    }
+    .tool-row:hover { background: var(--surface-2); }
+
+    .tool-row-main {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 8px;
+      font-family: var(--font-mono);
+      font-size: 11.8px;
+      cursor: pointer;
+    }
+
+    .tool-name { color: var(--text-primary); font-weight: 500; }
+    .tool-arg  { color: var(--text-muted); flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tool-ms   { font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 6px; }
+
+    .tool-json {
+      display: none;
+      margin: 0 8px 6px 22px;
+      padding: 7px 10px;
+      border-radius: 6px;
+      background: var(--inset-bg);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      overflow-x: auto;
+    }
+    .tool-row.expanded .tool-json { display: block; }
+
+    /* ===== PROSE & FLAT INLINE CHIPS ===== */
+    .prose {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      color: var(--text-primary);
+    }
+
+    code.inline {
+      font-family: var(--font-mono);
+      font-size: 11.8px;
+      padding: 1px 6px;
+      border-radius: var(--r-chip);
+      background: var(--surface-2);
+      color: #cbd5e1;
+    }
+
+    button.file-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--font-mono);
+      font-size: 11.6px;
+      padding: 1px 7px;
+      border-radius: var(--r-chip);
+      background: var(--teal-tint);
+      color: var(--teal-text);
+      cursor: pointer;
+      transition: background 0.12s;
+    }
+    button.file-chip:hover { background: var(--teal-tint-hi); }
+
+    /* ===== ARTIFACTS ===== */
+    .artifact-grid {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 10px;
+    }
+    @media (max-width: 720px) {
+      .artifact-grid { grid-template-columns: 1fr; }
+    }
+
+    .artifact-card {
+      background: var(--surface-1);
+      border-radius: var(--r-card);
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .artifact-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 3px 6px;
+    }
+
+    .artifact-title {
+      font-family: var(--font-mono);
+      font-size: 11.8px;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .diff-stats {
+      display: inline-flex;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+    .diff-add { color: var(--green-text); }
+    .diff-del { color: var(--rose-text); }
+
+    .code-well {
+      flex: 1;
+      background: var(--inset-bg);
+      border-radius: 7px;
+      padding: 8px 0;
+      font-family: var(--font-mono);
+      font-size: 11.3px;
+      line-height: 1.55;
+      overflow-x: auto;
+    }
+    .diff-line { padding: 0 10px; white-space: pre; color: var(--text-secondary); }
+    .diff-line.add { background: rgba(52, 211, 153, 0.09); color: #a7f3d0; }
+    .diff-line.del { background: rgba(251, 113, 133, 0.09); color: #fecdd3; }
+
+    /* Generated Image Well with Color-Synced Ambient Illumination */
+    .image-well {
+      flex: 1;
+      min-height: 126px;
+      border-radius: 7px;
+      background: var(--inset-bg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      padding: 12px;
+      cursor: pointer;
+      overflow: hidden;
+    }
+    .image-well-aura {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 170px;
+      height: 140px;
+      transform: translate(-50%, -50%);
+      border-radius: 50%;
+      pointer-events: none;
+      filter: blur(22px);
+      opacity: 0.42;
+      animation: auraColor 4.5s ease-in-out infinite, wellAuraSurge 2.1s ease-in-out infinite;
+    }
+    .image-well svg {
+      position: relative;
+      z-index: 1;
+    }
+
+    .image-badge {
+      position: absolute;
+      bottom: 7px;
+      right: 7px;
+      z-index: 2;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: var(--surface-2);
+      color: var(--text-secondary);
+    }
+
+    .artifact-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 1px 2px;
+    }
+
+    .btn-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+
+    .ide-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      background: var(--surface-2);
+      color: var(--text-secondary);
+      font-size: 11.3px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s;
+    }
+    .ide-pill:hover { background: var(--surface-3); color: var(--text-primary); }
+
+    .ide-pill.violet { background: var(--violet-tint); color: var(--violet-text); }
+    .ide-pill.violet:hover { background: var(--violet-tint-hi); }
+
+    .ide-pill.amber { background: var(--amber-tint); color: var(--amber-text); }
+    .ide-pill.amber:hover { background: var(--amber-tint-hi); }
+
+    /* Console / Build Result Strip */
+    .console-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 11px;
+      border-radius: var(--r-card);
+      background: var(--surface-1);
+      flex-wrap: wrap;
+    }
+
+    .console-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11.8px;
+    }
+
+    .pass-pill {
+      font-size: 10.8px;
+      padding: 1px 7px;
+      border-radius: 5px;
+      background: var(--green-tint);
+      color: var(--green-text);
+    }
+
+    .turn-footer {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.4px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+      opacity: 0.72;
+      transition: opacity 0.14s;
+    }
+    .sep { width: 3px; height: 3px; border-radius: 50%; background: #2d3247; }
+
+    /* ===== LIVE BURNING FLAME THINKING PILL WITH COLOR-SYNCED ILLUMINATION ===== */
+    .live-status {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 7px 14px 7px 11px;
+      width: fit-content;
+      border-radius: 999px;
+      background: var(--surface-1);
+      font-size: 12.5px;
+      color: #e4ddf7;
+      animation: livePillLuminate 4.5s ease-in-out infinite;
+    }
+
+    /* Soft localized halo right behind the flame, bleeding onto pill + well */
+    .flame-stage {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 28px;
+      flex-shrink: 0;
+    }
+    .flame-aura {
+      position: absolute;
+      left: 50%;
+      top: 52%;
+      width: 64px;
+      height: 54px;
+      transform: translate(-50%, -50%);
+      border-radius: 50%;
+      pointer-events: none;
+      filter: blur(11px);
+      z-index: 0;
+      animation: auraColor 4.5s ease-in-out infinite, auraPulse 1.65s ease-in-out infinite;
+    }
+    /* Secondary quick electric flash pool */
+    .flame-flash-aura {
+      position: absolute;
+      left: 50%;
+      top: 45%;
+      width: 82px;
+      height: 62px;
+      transform: translate(-50%, -50%);
+      border-radius: 50%;
+      pointer-events: none;
+      filter: blur(14px);
+      z-index: 0;
+      opacity: 0;
+      animation: auraColor 4.5s ease-in-out infinite, lightningAmbientSurge 2.8s linear infinite;
+    }
+    .flame-stage svg {
+      position: relative;
+      z-index: 1;
+      overflow: visible;
+    }
+
+    .live-status-text {
+      position: relative;
+      z-index: 1;
+    }
+
+    /* ===== COMPOSER ===== */
+    .composer-wrap {
+      padding: 0 12px 12px;
+      position: relative;
+      flex-shrink: 0;
+    }
+
+    .slash-palette {
+      display: none;
+      position: absolute;
+      left: 12px;
+      right: 12px;
+      bottom: calc(100% + 6px);
+      background: var(--surface-2);
+      border-radius: 11px;
+      padding: 8px;
+      z-index: 20;
+    }
+    .slash-palette.open { display: block; }
+
+    .palette-title {
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      padding: 2px 6px 7px;
+    }
+
+    .palette-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 5px;
+    }
+
+    .palette-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 10px;
+      border-radius: 7px;
+      background: var(--surface-1);
+      color: var(--text-primary);
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.12s;
+    }
+    .palette-item:hover { background: var(--surface-3); }
+    .palette-cmd  { font-family: var(--font-mono); color: var(--violet-text); font-size: 11.6px; }
+    .palette-desc { color: var(--text-muted); font-size: 11.2px; }
+
+    .composer-box {
+      background: var(--surface-1);
+      border-radius: 12px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: background 0.16s;
+    }
+    .composer-box:focus-within { background: #131620; }
+
+    .composer-reply {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: var(--violet-tint);
+      font-size: 12px;
+      color: var(--violet-text);
+    }
+    .composer-reply.active { display: flex; }
+    .reply-snippet {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--text-secondary);
+    }
+
+    .composer-shelf {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .ctx-group {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .ctx-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: var(--surface-2);
+      color: var(--text-secondary);
+    }
+    .ctx-chip.sel {
+      background: var(--violet-tint);
+      color: var(--violet-text);
+    }
+    .ctx-chip button {
+      background: none;
+      color: inherit;
+      opacity: 0.65;
+      cursor: pointer;
+      font-size: 12px;
+      line-height: 1;
+    }
+    .ctx-chip button:hover { opacity: 1; }
+
+    .composer-input-well {
+      background: var(--inset-bg);
+      border-radius: 8px;
+      padding: 9px 11px;
+    }
+
+    .composer-input {
+      width: 100%;
+      background: transparent;
+      outline: none;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      resize: none;
+      min-height: 24px;
+      line-height: 1.5;
+    }
+    .composer-input::placeholder { color: var(--text-muted); }
+
+    .composer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .composer-left, .composer-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .mode-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: var(--r-ctrl);
+      background: var(--surface-2);
+      color: var(--text-secondary);
+      font-size: 11.8px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s;
+    }
+    .mode-pill:hover { background: var(--surface-3); color: var(--text-primary); }
+
+    .violet-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--violet-solid);
+    }
+
+    .segmented {
+      display: inline-flex;
+      background: var(--inset-bg);
+      border-radius: var(--r-ctrl);
+      padding: 2px;
+      gap: 2px;
+    }
+    .seg-btn {
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 11.4px;
+      font-weight: 500;
+      padding: 4px 9px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s;
+    }
+    .seg-btn.active {
+      background: var(--violet-tint);
+      color: var(--violet-text);
+    }
+
+    .kbd-hint {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-right: 4px;
+    }
+    .kbd-hint kbd {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--surface-2);
+      color: var(--text-secondary);
+    }
+
+    .ctx-meter {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 11.3px;
+      color: var(--text-muted);
+      padding: 0 4px;
+    }
+
+    .stop-btn {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: var(--rose-tint);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 0.12s;
+    }
+    .stop-btn:hover { background: var(--rose-tint-hi); }
+    .stop-sq { width: 9px; height: 9px; border-radius: 2px; background: var(--rose-text); }
+
+    /* ===== FLOATING SELECTION POPOVER & TOAST ===== */
+    .sel-popover {
+      display: none;
+      position: fixed;
+      z-index: 40;
+      background: var(--surface-3);
+      border-radius: 8px;
+      padding: 4px;
+      gap: 4px;
+    }
+    .sel-popover.show { display: inline-flex; }
+
+    .ide-toast {
+      position: absolute;
+      right: 16px;
+      bottom: 146px;
+      background: var(--surface-3);
+      color: var(--violet-text);
+      padding: 8px 13px;
+      border-radius: 8px;
+      font-size: 11.8px;
+      font-family: var(--font-mono);
+      opacity: 0;
+      transform: translateY(6px);
+      pointer-events: none;
+      transition: opacity 0.18s, transform 0.18s;
+      z-index: 30;
+    }
+    .ide-toast.show { opacity: 1; transform: translateY(0); }
+
+    /* ===== BURNING FLAME + SYNCED LIGHTNING & AMBIENT ILLUMINATION ===== */
+    .flame-glow  { animation: flameGlow 4.5s ease-in-out infinite; }
+    .flame-outer { transform-origin: 100px 255px; animation: outerBurn 1.8s ease-in-out infinite; }
+    .flame-mid   { transform-origin: 100px 255px; animation: midBurn 1.35s ease-in-out infinite; }
+    .flame-core  { transform-origin: 100px 250px; animation: coreBurn 1.05s ease-in-out infinite; }
+
+    .outer-stop-1 { animation: outerTop 4.5s ease-in-out infinite; }
+    .outer-stop-2 { animation: outerMid 4.5s ease-in-out infinite; }
+    .outer-stop-3 { animation: outerBot 4.5s ease-in-out infinite; }
+    .mid-stop-1   { animation: midTop 4.5s ease-in-out infinite; }
+    .mid-stop-2   { animation: midMid 4.5s ease-in-out infinite; }
+    .mid-stop-3   { animation: midBot 4.5s ease-in-out infinite; }
+    .core-stop-1  { animation: coreTop 4.5s ease-in-out infinite; }
+    .core-stop-2  { animation: coreMid 4.5s ease-in-out infinite; }
+    .core-stop-3  { animation: coreBot 4.5s ease-in-out infinite; }
+
+    .spark { transform-box: fill-box; transform-origin: center; opacity: 0; }
+    .spark-1 { animation: rise1 1.6s ease-out infinite, sparkColor 4.5s ease-in-out infinite; }
+    .spark-2 { animation: rise2 1.9s ease-out 0.45s infinite, sparkColor 4.5s ease-in-out infinite; }
+    .spark-3 { animation: rise3 1.5s ease-out 0.9s infinite, sparkColor 4.5s ease-in-out infinite; }
+    .spark-4 { animation: rise4 2.1s ease-out 1.25s infinite, sparkColor 4.5s ease-in-out infinite; }
+
+    /* Lightning Arcs synced to flame color frames */
+    .arc {
+      fill: none;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      opacity: 0;
+      stroke-dasharray: 160;
+      stroke-dashoffset: 160;
+    }
+    .arc-main { stroke-width: 3.1; }
+    .arc-fork { stroke-width: 1.9; }
+
+    .arc-1 {
+      animation:
+        arcStrike1 2.8s linear infinite,
+        arcColor 4.5s ease-in-out infinite;
+    }
+    .arc-2 {
+      animation:
+        arcStrike2 3.3s linear 0.7s infinite,
+        arcColor 4.5s ease-in-out infinite;
+    }
+    .arc-3 {
+      animation:
+        arcStrike3 2.4s linear 1.35s infinite,
+        arcColor 4.5s ease-in-out infinite;
+    }
+
+    @keyframes flameGlow {
+      0%,100% { filter: drop-shadow(0 0 7px rgba(168,85,247,.72)); }
+      33%     { filter: drop-shadow(0 0 9px rgba(236,56,108,.80)); }
+      62%     { filter: drop-shadow(0 0 11px rgba(255,98,28,.88)); }
+      82%     { filter: drop-shadow(0 0 8px rgba(196,62,209,.75)); }
+    }
+
+    /* Ambient lighting synced 1:1 to flame frames */
+    @keyframes auraColor {
+      0%,100% { background: radial-gradient(circle, rgba(185,117,245,0.72) 0%, rgba(124,77,255,0.22) 55%, transparent 75%); }
+      33%     { background: radial-gradient(circle, rgba(255,105,155,0.76) 0%, rgba(230,57,115,0.24) 55%, transparent 75%); }
+      62%     { background: radial-gradient(circle, rgba(255,155,64,0.82) 0%, rgba(255,94,26,0.26) 55%, transparent 75%); }
+      82%     { background: radial-gradient(circle, rgba(226,112,235,0.74) 0%, rgba(184,50,168,0.22) 55%, transparent 75%); }
+    }
+
+    @keyframes auraPulse {
+      0%,100% { opacity: 0.42; transform: translate(-50%, -50%) scale(0.95); }
+      45%     { opacity: 0.62; transform: translate(-50%, -50%) scale(1.08); }
+      72%     { opacity: 0.48; transform: translate(-50%, -50%) scale(0.99); }
+    }
+
+    @keyframes wellAuraSurge {
+      0%,100% { opacity: 0.36; transform: translate(-50%, -50%) scale(0.96); }
+      30%     { opacity: 0.52; transform: translate(-50%, -50%) scale(1.06); }
+      34%     { opacity: 0.72; transform: translate(-50%, -50%) scale(1.12); }
+      40%     { opacity: 0.40; transform: translate(-50%, -50%) scale(1.00); }
+      76%     { opacity: 0.65; transform: translate(-50%, -50%) scale(1.10); }
+      82%     { opacity: 0.38; transform: translate(-50%, -50%) scale(0.97); }
+    }
+
+    /* Sudden bright light spill synchronized with arc strikes */
+    @keyframes lightningAmbientSurge {
+      0%, 6%, 13%, 48%, 54%, 100% { opacity: 0; transform: translate(-50%, -50%) scale(0.9); }
+      8%  { opacity: 0.78; transform: translate(-50%, -50%) scale(1.18); }
+      10% { opacity: 0.25; transform: translate(-50%, -50%) scale(1.05); }
+      11% { opacity: 0.85; transform: translate(-50%, -50%) scale(1.22); }
+      50% { opacity: 0.68; transform: translate(-50%, -50%) scale(1.15); }
+    }
+
+    @keyframes livePillLuminate {
+      0%,100% {
+        background: radial-gradient(circle at 22px 50%, rgba(168, 85, 247, 0.20) 0%, rgba(17, 19, 27, 0.96) 56%), var(--surface-1);
+        box-shadow: 0 0 26px -6px rgba(168, 85, 247, 0.34);
+      }
+      33% {
+        background: radial-gradient(circle at 22px 50%, rgba(236, 56, 108, 0.22) 0%, rgba(17, 19, 27, 0.96) 56%), var(--surface-1);
+        box-shadow: 0 0 28px -6px rgba(236, 56, 108, 0.38);
+      }
+      62% {
+        background: radial-gradient(circle at 22px 50%, rgba(255, 110, 35, 0.25) 0%, rgba(17, 19, 27, 0.96) 56%), var(--surface-1);
+        box-shadow: 0 0 30px -5px rgba(255, 110, 35, 0.42);
+      }
+      82% {
+        background: radial-gradient(circle at 22px 50%, rgba(196, 62, 209, 0.21) 0%, rgba(17, 19, 27, 0.96) 56%), var(--surface-1);
+        box-shadow: 0 0 26px -6px rgba(196, 62, 209, 0.36);
+      }
+    }
+
+    /* Lightning bolt color frames match core/spark highlight */
+    @keyframes arcColor {
+      0%,100% { stroke: #f2dcff; }
+      33%     { stroke: #ff9ec0; }
+      62%     { stroke: #ffe184; }
+      82%     { stroke: #f7b8eb; }
+    }
+
+    /* Quick double-flicker strike envelopes */
+    @keyframes arcStrike1 {
+      0%, 5%  { opacity: 0; stroke-dashoffset: 160; }
+      7%      { opacity: 1; stroke-dashoffset: 40; }
+      9%      { opacity: 0.25; stroke-dashoffset: 0; }
+      11%     { opacity: 1; stroke-dashoffset: 0; }
+      16%,100%{ opacity: 0; stroke-dashoffset: -120; }
+    }
+    @keyframes arcStrike2 {
+      0%, 28% { opacity: 0; stroke-dashoffset: 160; }
+      30%     { opacity: 1; stroke-dashoffset: 20; }
+      33%     { opacity: 0.9; stroke-dashoffset: 0; }
+      38%,100%{ opacity: 0; stroke-dashoffset: -130; }
+    }
+    @keyframes arcStrike3 {
+      0%, 46% { opacity: 0; stroke-dashoffset: 160; }
+      48%     { opacity: 1; stroke-dashoffset: 30; }
+      51%     { opacity: 0.2; stroke-dashoffset: 0; }
+      53%     { opacity: 0.95; stroke-dashoffset: 0; }
+      58%,100%{ opacity: 0; stroke-dashoffset: -140; }
+    }
+
+    @keyframes outerTop   { 0%,100%{stop-color:#e3b8ff} 33%{stop-color:#ff85b3} 62%{stop-color:#ffbd59} 82%{stop-color:#f285d0} }
+    @keyframes outerMid   { 0%,100%{stop-color:#b975f5} 33%{stop-color:#e63973} 62%{stop-color:#ff5e1a} 82%{stop-color:#b832a8} }
+    @keyframes outerBot   { 0%,100%{stop-color:#621db3} 33%{stop-color:#8a1246} 62%{stop-color:#a81523} 82%{stop-color:#6a147a} }
+    @keyframes midTop     { 0%,100%{stop-color:#c07af8} 33%{stop-color:#ff5277} 62%{stop-color:#ff7b29} 82%{stop-color:#d94eb8} }
+    @keyframes midMid     { 0%,100%{stop-color:#8b35de} 33%{stop-color:#c9184a} 62%{stop-color:#e62e00} 82%{stop-color:#8e2499} }
+    @keyframes midBot     { 0%,100%{stop-color:#5816a3} 33%{stop-color:#6e0d33} 62%{stop-color:#800f1f} 82%{stop-color:#591278} }
+    @keyframes coreTop    { 0%,100%{stop-color:#edd1ff} 33%{stop-color:#ffd6c9} 62%{stop-color:#fff3b0} 82%{stop-color:#ffc8e6} }
+    @keyframes coreMid    { 0%,100%{stop-color:#cf94ff} 33%{stop-color:#ff758f} 62%{stop-color:#ffaa33} 82%{stop-color:#d66ef5} }
+    @keyframes coreBot    { 0%,100%{stop-color:#9e54e8} 33%{stop-color:#c9184a} 62%{stop-color:#ff4d00} 82%{stop-color:#8a2be2} }
+    @keyframes sparkColor { 0%,100%{fill:#e9c8ff} 33%{fill:#ff7a9c} 62%{fill:#ffcc5c} 82%{fill:#f29ce0} }
+
+    @keyframes outerBurn {
+      0%,100% { transform: scaleY(1) scaleX(1) skewX(0deg); }
+      25%     { transform: scaleY(1.05) scaleX(0.97) skewX(-2deg); }
+      50%     { transform: scaleY(0.97) scaleX(1.02) skewX(1.5deg); }
+      75%     { transform: scaleY(1.03) scaleX(0.985) skewX(-1deg); }
+    }
+    @keyframes midBurn {
+      0%,100% { transform: scaleY(1) skewX(0deg); }
+      33%     { transform: scaleY(1.06) skewX(2.2deg); }
+      66%     { transform: scaleY(0.96) skewX(-2deg); }
+    }
+    @keyframes coreBurn {
+      0%,100% { transform: scale(1) skewX(0deg); opacity: .92; }
+      40%     { transform: scale(.96,1.08) skewX(-2.5deg); opacity: 1; }
+      70%     { transform: scale(1.03,.97) skewX(2deg); opacity: .88; }
+    }
+    @keyframes rise1 { 0%{transform:translate(0,0) scale(1);opacity:0} 20%{opacity:.95} 100%{transform:translate(-8px,-55px) scale(.2);opacity:0} }
+    @keyframes rise2 { 0%{transform:translate(0,0) scale(1);opacity:0} 20%{opacity:.95} 100%{transform:translate(-12px,-55px) scale(.2);opacity:0} }
+    @keyframes rise3 { 0%{transform:translate(0,0) scale(1);opacity:0} 20%{opacity:.95} 100%{transform:translate(10px,-55px) scale(.2);opacity:0} }
+    @keyframes rise4 { 0%{transform:translate(0,0) scale(1);opacity:0} 20%{opacity:.95} 100%{transform:translate(7px,-55px) scale(.2);opacity:0} }
+  </style>
+</head>
+<body>
+
+  <!-- Text-selection popover -->
+  <div id="selPopover" class="sel-popover">
+    <button class="ide-pill violet" onclick="quoteSelection()">↩ Reply</button>
+    <button class="ide-pill" onclick="copySelection()">Copy</button>
+  </div>
+
+  <div class="petard-chat-shell">
+
+    <!-- ===== MULTI-AGENT TOP BAR ===== -->
+    <header class="agent-bar">
+      <div class="agent-tabs" id="agentTabs">
+        <button class="agent-tab active" onclick="selectAgent(this, 'UI Primitives #160')">
+          <span class="tab-flame-wrap">
+            <svg viewBox="-35 -55 270 345" width="13" height="17">
+              <g class="flame-glow">
+                <g class="flame-outer">
+                  <path fill="url(#outerGrad)" d="M100 264C86 264 52 246 26 218 6 196 1 164 15 128 16 148 28 159 37 157 39 151 26 132 28 112 30 92 48 84 42 68 56 76 56 96 61 106 67 116 76 110 73 96 64 70 72 48 86 30 94 20 97 12 94 6 115 24 121 48 117 69 115 80 124 89 132 86 138 83 134 65 151 54 146 68 156 80 166 98 176 116 173 137 164 150 161 157 169 160 175 155 182 149 185 138 185 128 199 164 194 196 174 218 148 246 114 264 100 264Z"></path>
+                  <path class="flame-core" fill="url(#coreGrad)" d="M99 256C95 236 65 224 61 195 58 170 75 153 92 141 106 130 110 110 95 92 122 108 134 134 121 159 111 177 88 184 86 204 85 223 102 232 104 244 104 250 101 254 99 256Z"></path>
+                </g>
+              </g>
+            </svg>
+          </span>
+          <span>UI Primitives #160</span>
+          <span class="agent-tag">Coder</span>
+          <span class="tab-close" onclick="event.stopPropagation(); closeAgent(this)">×</span>
+        </button>
+
+        <button class="agent-tab" onclick="selectAgent(this, 'exec_test · widgets')">
+          <span class="dot run"></span>
+          <span>exec_test · widgets</span>
+          <span class="agent-tag">Runner</span>
+          <span class="tab-close" onclick="event.stopPropagation(); closeAgent(this)">×</span>
+        </button>
+
+        <button class="agent-tab" onclick="selectAgent(this, 'Memory &amp; IR Trace')">
+          <span class="dot ok"></span>
+          <span>Memory &amp; IR Trace</span>
+          <span class="agent-tag">Debug</span>
+          <span class="tab-close" onclick="event.stopPropagation(); closeAgent(this)">×</span>
+        </button>
+
+        <button class="new-agent-btn" onclick="spawnAgent()">+ Agent</button>
+      </div>
+
+      <div class="bar-actions">
+        <button class="flat-pill-btn" onclick="triggerCmd('chat.export()')">Export</button>
+      </div>
+    </header>
+
+    <!-- ===== DEEP RECESSED CHAT ISLAND (#08090d) ===== -->
+    <main class="chat-well">
+      <div class="timeline-stage">
+        <section class="timeline" id="timeline">
+
+          <!-- USER TURN 1 -->
+          <div class="user-turn">
+            <div class="user-stack">
+              <div class="selection-card">
+                <div class="selection-head">
+                  <span>⌖ Selection · crates/ui/src/settings_modal.rs :112–118</span>
+                  <button class="ide-pill" onclick="triggerCmd('petard.open_file_tab(&quot;crates/ui/src/settings_modal.rs&quot;, 112)')">Open Tab</button>
+                </div>
+                <pre class="selection-code">ui.horizontal(|ui| {
+    ui.selectable_value(&amp;mut cfg.mode, Mode::Fast, "Fast");
+    ui.selectable_value(&amp;mut cfg.mode, Mode::High, "High");
+});</pre>
+              </div>
+              <div class="user-bubble">
+                Replace these unstyled controls with flat Petard primitives and generate a transparent flame asset for the thinking state.
+              </div>
+            </div>
+            <div class="msg-actions">
+              <button class="subtle-btn" onclick="startReply('You', 'Replace these unstyled controls with flat Petard primitives...')">↩ Reply</button>
+              <button class="subtle-btn" onclick="reusePrompt('Replace these unstyled controls with flat Petard primitives and generate a transparent flame asset.')">Reuse</button>
+              <button class="subtle-btn" onclick="copyText(this, 'Replace these unstyled controls with flat Petard primitives and generate a transparent flame asset for the thinking state.')">Copy</button>
+            </div>
+          </div>
+
+          <!-- ASSISTANT TURN 1 -->
+          <article class="assistant-turn">
+            <div class="assistant-header">
+              <span class="brand-name">Petard</span>
+              <span class="flat-tag">gemini-4-neon</span>
+              <button class="thought-btn" onclick="triggerCmd('petard.open_popup(&quot;thinking_trace&quot;)')">▶ Thought 2.1s</button>
+            </div>
+
+            <details class="tool-group">
+              <summary>
+                <span class="summary-left">
+                  <span class="chevron">▶</span>
+                  <span>3 tool calls</span>
+                </span>
+                <span class="tool-ms">412 ms</span>
+              </summary>
+              <div class="tool-list">
+                <div class="tool-row" onclick="this.classList.toggle('expanded')">
+                  <div class="tool-row-main">
+                    <span class="dot ok"></span>
+                    <span class="tool-name">workspace_read</span>
+                    <span class="tool-arg">crates/ui/src/shell.rs :1–240</span>
+                    <span class="tool-ms">8 ms</span>
+                  </div>
+                  <pre class="tool-json">{"path": "crates/ui/src/shell.rs", "start_line": 1, "max_lines": 240}</pre>
+                </div>
+                <div class="tool-row" onclick="this.classList.toggle('expanded')">
+                  <div class="tool-row-main">
+                    <span class="dot ok"></span>
+                    <span class="tool-name">workspace_patch</span>
+                    <span class="tool-arg">crates/ui/src/primitives.rs (+142 -18)</span>
+                    <span class="tool-ms">14 ms</span>
+                  </div>
+                  <pre class="tool-json">{"path": "crates/ui/src/primitives.rs", "hunks": 4}</pre>
+                </div>
+                <div class="tool-row" onclick="this.classList.toggle('expanded')">
+                  <div class="tool-row-main">
+                    <span class="dot ok"></span>
+                    <span class="tool-name">asset_generate</span>
+                    <span class="tool-arg">assets/petard-flame.svg (transparent)</span>
+                    <span class="tool-ms">390 ms</span>
+                  </div>
+                  <pre class="tool-json">{"out": "assets/petard-flame.svg", "transparent": true}</pre>
+                </div>
+              </div>
+            </details>
+
+            <div class="prose">
+              <p>
+                Added borderless <code class="inline">themed_segmented_control</code> and <code class="inline">themed_toggle</code> in
+                <button class="file-chip" onclick="triggerCmd('petard.open_file_tab(&quot;crates/ui/src/primitives.rs&quot;)')">crates/ui/src/primitives.rs</button>,
+                matching the flat <code class="inline">#08090d</code> / <code class="inline">#14151e</code> tonal stack.
+              </p>
+            </div>
+
+            <div class="artifact-grid">
+              <div class="artifact-card">
+                <div class="artifact-head">
+                  <span class="artifact-title">crates/ui/src/primitives.rs</span>
+                  <span class="diff-stats"><span class="diff-add">+142</span><span class="diff-del">-18</span></span>
+                </div>
+                <div class="code-well">
+                  <div class="diff-line">pub fn themed_segmented_control&lt;T: PartialEq&gt;(</div>
+                  <div class="diff-line del">-   ui.selectable_value(current, val, label);</div>
+                  <div class="diff-line add">+   Frame::none().fill(INSET_BG).rounding(7.0)</div>
+                  <div class="diff-line add">+       .inner_margin(Margin::same(2.0))</div>
+                  <div class="diff-line add">+       .show(ui, |ui| render_flat_segments(ui));</div>
+                  <div class="diff-line">}</div>
+                </div>
+                <div class="artifact-bar">
+                  <div class="btn-row">
+                    <button class="ide-pill violet" onclick="triggerCmd('petard.open_diff(&quot;crates/ui/src/primitives.rs&quot;)')">Diff View</button>
+                  </div>
+                  <button class="subtle-btn" onclick="copyText(this, 'pub fn themed_segmented_control...')">Copy</button>
+                </div>
+              </div>
+
+              <div class="artifact-card">
+                <div class="artifact-head">
+                  <span class="artifact-title">petard-flame.svg</span>
+                  <span class="flat-tag">Generated</span>
+                </div>
+                <div class="image-well" onclick="triggerCmd('petard.open_popup(&quot;image_preview:petard-flame.svg&quot;)')" title="Open in Petard Popup">
+                  <span class="image-well-aura"></span>
+                  <span class="flame-flash-aura"></span>
+                  <svg viewBox="-35 -55 270 345" width="76" height="96">
+                    <g class="flame-glow">
+                      <!-- Synced Lightning Arcs -->
+                      <path class="arc arc-main arc-1" d="M 18 148 L 6 122 L 22 106 L 8 78 L 28 54" />
+                      <path class="arc arc-fork arc-1" d="M 22 106 L 35 94" />
+                      <path class="arc arc-main arc-2" d="M 178 156 L 198 130 L 182 110 L 204 82 L 184 54" />
+                      <path class="arc arc-fork arc-2" d="M 182 110 L 166 98" />
+                      <path class="arc arc-main arc-3" d="M 80 34 L 70 8 L 92 -10 L 84 -32 L 106 -44" />
+                      <path class="arc arc-fork arc-3" d="M 124 38 L 142 16 L 130 -4 L 148 -24" />
+
+                      <circle class="spark spark-1" cx="95" cy="28" r="4.5" fill="#e9c8ff"></circle>
+                      <circle class="spark spark-2" cx="46" cy="76" r="3.5" fill="#d396ff"></circle>
+                      <circle class="spark spark-3" cx="148" cy="64" r="3.8" fill="#e2b4ff"></circle>
+                      <circle class="spark spark-4" cx="114" cy="42" r="3" fill="#f3dcff"></circle>
+                      <g class="flame-outer">
+                        <path fill="url(#outerGrad)" d="M100 264C86 264 52 246 26 218 6 196 1 164 15 128 16 148 28 159 37 157 39 151 26 132 28 112 30 92 48 84 42 68 56 76 56 96 61 106 67 116 76 110 73 96 64 70 72 48 86 30 94 20 97 12 94 6 115 24 121 48 117 69 115 80 124 89 132 86 138 83 134 65 151 54 146 68 156 80 166 98 176 116 173 137 164 150 161 157 169 160 175 155 182 149 185 138 185 128 199 164 194 196 174 218 148 246 114 264 100 264Z"></path>
+                        <path class="flame-mid" fill="url(#midGrad)" d="M100 264C89 264 72 256 68 246 55 215 42 190 52 164 60 144 82 138 88 116 92 100 82 78 96 56 104 48 105 64 114 78 128 98 152 118 150 148 148 168 124 176 128 194 132 206 162 200 184 166 188 158 193 156 194 166 194 188 184 208 172 220 147 246 114 264 100 264Z"></path>
+                        <path class="flame-core" fill="url(#coreGrad)" d="M99 256C95 236 65 224 61 195 58 170 75 153 92 141 106 130 110 110 95 92 122 108 134 134 121 159 111 177 88 184 86 204 85 223 102 232 104 244 104 250 101 254 99 256Z"></path>
+                      </g>
+                    </g>
+                  </svg>
+                  <span class="image-badge">SVG · Transparent</span>
+                </div>
+                <div class="artifact-bar">
+                  <div class="btn-row">
+                    <button class="ide-pill violet" onclick="triggerCmd('petard.open_popup(&quot;image_preview:petard-flame.svg&quot;)')">Open Popup</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="console-strip">
+              <div class="console-left">
+                <span class="dot ok"></span>
+                <span>exec_build · petard-ui</span>
+                <span class="pass-pill">exit=0 · 1.4s</span>
+              </div>
+              <div class="btn-row">
+                <button class="ide-pill amber" onclick="triggerCmd('petard.run(&quot;rebuild_and_launch&quot;)')">⚡ Launch</button>
+              </div>
+            </div>
+
+            <div class="turn-footer">
+              <button class="subtle-btn" onclick="startReply('Petard', 'Added borderless themed_segmented_control and themed_toggle...')">↩ Reply</button>
+              <button class="subtle-btn" onclick="copyText(this, 'Added borderless themed_segmented_control and themed_toggle in crates/ui/src/primitives.rs')">Copy</button>
+              <span class="sep"></span>
+              <span>2 rounds</span>
+              <span class="sep"></span>
+              <span>12.4s</span>
+              <span class="sep"></span>
+              <span>19.2k tok</span>
+            </div>
+          </article>
+
+          <!-- USER TURN 2 -->
+          <div class="user-turn">
+            <div class="user-bubble">
+              Check the IR Graph well &amp; Facts bar contrast tokens—make sure no egui default strokes leak onto focus rings or scrollbars.
+            </div>
+            <div class="msg-actions">
+              <button class="subtle-btn" onclick="startReply('You', 'Check the IR Graph well &amp; Facts bar contrast tokens...')">↩ Reply</button>
+              <button class="subtle-btn" onclick="copyText(this, 'Check the IR Graph well &amp; Facts bar contrast tokens—make sure no egui default strokes leak onto focus rings or scrollbars.')">Copy</button>
+            </div>
+          </div>
+
+          <!-- ASSISTANT TURN 2 -->
+          <article class="assistant-turn">
+            <div class="assistant-header">
+              <span class="brand-name">Petard</span>
+              <span class="flat-tag">gemini-4-neon</span>
+              <button class="thought-btn" onclick="triggerCmd('petard.open_popup(&quot;thinking_trace&quot;)')">▶ Thought 1.3s</button>
+            </div>
+
+            <details class="tool-group">
+              <summary>
+                <span class="summary-left">
+                  <span class="chevron">▶</span>
+                  <span>2 tool calls</span>
+                </span>
+                <span class="tool-ms">31 ms</span>
+              </summary>
+              <div class="tool-list">
+                <div class="tool-row" onclick="this.classList.toggle('expanded')">
+                  <div class="tool-row-main">
+                    <span class="dot ok"></span>
+                    <span class="tool-name">grep_search</span>
+                    <span class="tool-arg">Stroke::new crates/ui/src</span>
+                    <span class="tool-ms">19 ms</span>
+                  </div>
+                  <pre class="tool-json">{"matches": 3, "files": ["crates/ui/src/tokens.rs", "crates/ui/src/scroll.rs"]}</pre>
+                </div>
+                <div class="tool-row" onclick="this.classList.toggle('expanded')">
+                  <div class="tool-row-main">
+                    <span class="dot ok"></span>
+                    <span class="tool-name">workspace_patch</span>
+                    <span class="tool-arg">crates/ui/src/tokens.rs (+38 -9)</span>
+                    <span class="tool-ms">12 ms</span>
+                  </div>
+                  <pre class="tool-json">{"path": "crates/ui/src/tokens.rs", "hunks": 2}</pre>
+                </div>
+              </div>
+            </details>
+
+            <div class="prose">
+              <p>
+                Zeroed out <code class="inline">visuals.widgets.*.bg_stroke</code> in
+                <button class="file-chip" onclick="triggerCmd('petard.open_file_tab(&quot;crates/ui/src/tokens.rs&quot;)')">crates/ui/src/tokens.rs</button>
+                and switched active focus rings to flat surface step-ups (<code class="inline">#131620</code> / <code class="inline">rgba(124,77,255,0.16)</code>).
+              </p>
+            </div>
+
+            <div class="artifact-card">
+              <div class="artifact-head">
+                <span class="artifact-title">crates/ui/src/tokens.rs</span>
+                <span class="diff-stats"><span class="diff-add">+38</span><span class="diff-del">-9</span></span>
+              </div>
+              <div class="code-well">
+                <div class="diff-line">pub fn apply_flat_obsidian(visuals: &amp;mut egui::Visuals) {</div>
+                <div class="diff-line del">-   visuals.widgets.active.bg_stroke = Stroke::new(1.0, Color32::WHITE);</div>
+                <div class="diff-line add">+   visuals.widgets.active.bg_stroke = Stroke::NONE;</div>
+                <div class="diff-line add">+   visuals.widgets.hovered.bg_stroke = Stroke::NONE;</div>
+                <div class="diff-line add">+   visuals.selection.stroke = Stroke::NONE;</div>
+                <div class="diff-line">}</div>
+              </div>
+              <div class="artifact-bar">
+                <div class="btn-row">
+                  <button class="ide-pill violet" onclick="triggerCmd('petard.open_diff(&quot;crates/ui/src/tokens.rs&quot;)')">Diff View</button>
+                </div>
+                <button class="subtle-btn" onclick="copyText(this, 'pub fn apply_flat_obsidian...')">Copy</button>
+              </div>
+            </div>
+
+            <div class="turn-footer">
+              <button class="subtle-btn" onclick="startReply('Petard', 'Zeroed out visuals.widgets.*.bg_stroke in tokens.rs...')">↩ Reply</button>
+              <span class="sep"></span>
+              <span>1 round</span>
+              <span class="sep"></span>
+              <span>4.6s</span>
+              <span class="sep"></span>
+              <span>8.1k tok</span>
+            </div>
+          </article>
+
+          <!-- USER TURN 3 -->
+          <div class="user-turn">
+            <div class="user-bubble">
+              Run the widget layout tests and check if the new semantic scroll rail preserves hit-testing at 125% DPI.
+            </div>
+            <div class="msg-actions">
+              <button class="subtle-btn" onclick="startReply('You', 'Run the widget layout tests and check 125% DPI...')">↩ Reply</button>
+              <button class="subtle-btn" onclick="copyText(this, 'Run the widget layout tests and check if the new semantic scroll rail preserves hit-testing at 125% DPI.')">Copy</button>
+            </div>
+          </div>
+
+          <!-- ASSISTANT TURN 3 -->
+          <article class="assistant-turn">
+            <div class="assistant-header">
+              <span class="brand-name">Petard</span>
+              <span class="flat-tag">gemini-4-neon</span>
+              <button class="thought-btn" onclick="triggerCmd('petard.open_popup(&quot;thinking_trace&quot;)')">▶ Thought 1.8s</button>
+            </div>
+
+            <details class="tool-group">
+              <summary>
+                <span class="summary-left">
+                  <span class="chevron">▶</span>
+                  <span>3 tool calls</span>
+                  <span class="err-tag">1 error</span>
+                </span>
+                <span class="tool-ms">940 ms</span>
+              </summary>
+              <div class="tool-list">
+                <div class="tool-row" onclick="this.classList.toggle('expanded')">
+                  <div class="tool-row-main">
+                    <span class="dot err"></span>
+                    <span class="tool-name">exec_test</span>
+                    <span class="tool-arg">cargo test -p petard-ui -- rail_hit_test</span>
+                    <span class="tool-ms">
+                      <button class="ide-pill" onclick="event.stopPropagation(); triggerCmd('petard.open_console(&quot;test_fail&quot;)')">Console</button>
+                      410 ms
+                    </span>
+                  </div>
+                  <pre class="tool-json">{"exit": 101, "failed": "rail_hit_test_125_dpi: expected 18.0pt, got 14.4pt"}</pre>
+                </div>
+                <div class="tool-row" onclick="this.classList.toggle('expanded')">
+                  <div class="tool-row-main">
+                    <span class="dot ok"></span>
+                    <span class="tool-name">workspace_patch</span>
+                    <span class="tool-arg">crates/ui/src/scroll.rs (+11 -4)</span>
+                    <span class="tool-ms">10 ms</span>
+                  </div>
+                  <pre class="tool-json">{"path": "crates/ui/src/scroll.rs", "fix": "use logical points before pixels_per_point scaling"}</pre>
+                </div>
+                <div class="tool-row" onclick="this.classList.toggle('expanded')">
+                  <div class="tool-row-main">
+                    <span class="dot ok"></span>
+                    <span class="tool-name">exec_test</span>
+                    <span class="tool-arg">cargo test -p petard-ui -- rail_hit_test</span>
+                    <span class="tool-ms">520 ms</span>
+                  </div>
+                  <pre class="tool-json">{"exit": 0, "passed": 14, "failed": 0}</pre>
+                </div>
+              </div>
+            </details>
+
+            <div class="prose">
+              <p>
+                Caught a logical-point rounding mismatch at <code class="inline">1.25</code> DPI in
+                <button class="file-chip" onclick="triggerCmd('petard.open_file_tab(&quot;crates/ui/src/scroll.rs&quot;)')">crates/ui/src/scroll.rs</button>.
+                Normalized the rail pointer hit-box to <code class="inline">Sense::click_and_drag()</code> before scaling—all 14 widget tests pass.
+              </p>
+            </div>
+
+            <div class="console-strip">
+              <div class="console-left">
+                <span class="dot ok"></span>
+                <span>exec_test · petard-ui (14/14)</span>
+                <span class="pass-pill">exit=0 · 0.5s</span>
+              </div>
+              <div class="btn-row">
+                <button class="ide-pill" onclick="triggerCmd('petard.open_console(&quot;exec_test&quot;)')">Console</button>
+              </div>
+            </div>
+
+            <div class="turn-footer">
+              <button class="subtle-btn" onclick="startReply('Petard', 'Caught a logical-point rounding mismatch at 1.25 DPI...')">↩ Reply</button>
+              <span class="sep"></span>
+              <span>2 rounds</span>
+              <span class="sep"></span>
+              <span>6.9s</span>
+              <span class="sep"></span>
+              <span>11.4k tok</span>
+            </div>
+          </article>
+
+          <!-- USER TURN 4 -->
+          <div class="user-turn">
+            <div class="reply-quote-tag">↳ Replying to Petard: "Added borderless themed_segmented_control..."</div>
+            <div class="user-bubble">
+              Wire them across all 7 settings pages and open the diff view when ready.
+            </div>
+            <div class="msg-actions">
+              <button class="subtle-btn" onclick="startReply('You', 'Wire them across all 7 settings pages...')">↩ Reply</button>
+              <button class="subtle-btn" onclick="copyText(this, 'Wire them across all 7 settings pages and open the diff view when ready.')">Copy</button>
+            </div>
+          </div>
+
+          <!-- ASSISTANT TURN 4 (Live Thinking with Burning Flame + Synced Lightning & Ambient Illumination) -->
+          <article class="assistant-turn">
+            <div class="assistant-header">
+              <span class="brand-name">Petard</span>
+              <span class="flat-tag">gemini-4-neon</span>
+            </div>
+
+            <details class="tool-group" open>
+              <summary>
+                <span class="summary-left">
+                  <span class="chevron">▶</span>
+                  <span>2 tool calls</span>
+                  <span class="err-tag">1 error</span>
+                </span>
+                <span class="tool-ms">20 ms</span>
+              </summary>
+              <div class="tool-list">
+                <div class="tool-row" onclick="this.classList.toggle('expanded')">
+                  <div class="tool-row-main">
+                    <span class="dot err"></span>
+                    <span class="tool-name">workspace_read</span>
+                    <span class="tool-arg">docs/islands-design-guideline.md</span>
+                    <span class="tool-ms">
+                      <button class="ide-pill" onclick="event.stopPropagation(); triggerCmd('petard.open_console(&quot;tool_error&quot;)')">Console</button>
+                      3 ms
+                    </span>
+                  </div>
+                  <pre class="tool-json">{"error": "ENOENT: docs/islands-design-guideline.md"}</pre>
+                </div>
+                <div class="tool-row" onclick="this.classList.toggle('expanded')">
+                  <div class="tool-row-main">
+                    <span class="dot ok"></span>
+                    <span class="tool-name">workspace_read</span>
+                    <span class="tool-arg">crates/ui/src/settings_modal.rs :1–400</span>
+                    <span class="tool-ms">17 ms</span>
+                  </div>
+                  <pre class="tool-json">{"path": "crates/ui/src/settings_modal.rs", "start_line": 1, "max_lines": 400}</pre>
+                </div>
+              </div>
+            </details>
+
+            <!-- Live Animated Burning Flame + Lightning & Ambient Illumination -->
+            <div class="live-status">
+              <span class="flame-stage">
+                <span class="flame-aura"></span>
+                <span class="flame-flash-aura"></span>
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="-35 -55 270 345" width="22" height="28">
+                  <defs>
+                    <linearGradient id="outerGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+                      <stop class="outer-stop-1" offset="0%" stop-color="#e3b8ff"></stop>
+                      <stop class="outer-stop-2" offset="45%" stop-color="#b975f5"></stop>
+                      <stop class="outer-stop-3" offset="100%" stop-color="#621db3"></stop>
+                    </linearGradient>
+                    <linearGradient id="midGrad" x1="50%" y1="15%" x2="50%" y2="100%">
+                      <stop class="mid-stop-1" offset="0%" stop-color="#c07af8" stop-opacity="0.85"></stop>
+                      <stop class="mid-stop-2" offset="55%" stop-color="#8b35de"></stop>
+                      <stop class="mid-stop-3" offset="100%" stop-color="#5816a3"></stop>
+                    </linearGradient>
+                    <linearGradient id="coreGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+                      <stop class="core-stop-1" offset="0%" stop-color="#edd1ff"></stop>
+                      <stop class="core-stop-2" offset="60%" stop-color="#cf94ff"></stop>
+                      <stop class="core-stop-3" offset="100%" stop-color="#9e54e8"></stop>
+                    </linearGradient>
+                  </defs>
+                  <g class="flame-glow">
+                    <!-- Synced Lightning Arcs -->
+                    <path class="arc arc-main arc-1" d="M 16 146 L 4 120 L 20 104 L 6 76 L 26 52" />
+                    <path class="arc arc-fork arc-1" d="M 20 104 L 34 92" />
+                    <path class="arc arc-main arc-2" d="M 180 154 L 200 128 L 184 108 L 206 80 L 186 52" />
+                    <path class="arc arc-fork arc-2" d="M 184 108 L 168 96" />
+                    <path class="arc arc-main arc-3" d="M 80 34 L 70 8 L 92 -10 L 84 -32 L 106 -44" />
+                    <path class="arc arc-fork arc-3" d="M 124 38 L 142 16 L 130 -4 L 148 -24" />
+
+                    <circle class="spark spark-1" cx="95" cy="28" r="4.5" fill="#e9c8ff"></circle>
+                    <circle class="spark spark-2" cx="46" cy="76" r="3.5" fill="#d396ff"></circle>
+                    <circle class="spark spark-3" cx="148" cy="64" r="3.8" fill="#e2b4ff"></circle>
+                    <circle class="spark spark-4" cx="114" cy="42" r="3" fill="#f3dcff"></circle>
+                    <g class="flame-outer">
+                      <path fill="url(#outerGrad)" d="M100 264C86 264 52 246 26 218 6 196 1 164 15 128 16 148 28 159 37 157 39 151 26 132 28 112 30 92 48 84 42 68 56 76 56 96 61 106 67 116 76 110 73 96 64 70 72 48 86 30 94 20 97 12 94 6 115 24 121 48 117 69 115 80 124 89 132 86 138 83 134 65 151 54 146 68 156 80 166 98 176 116 173 137 164 150 161 157 169 160 175 155 182 149 185 138 185 128 199 164 194 196 174 218 148 246 114 264 100 264Z"></path>
+                      <path class="flame-mid" fill="url(#midGrad)" d="M100 264C89 264 72 256 68 246 55 215 42 190 52 164 60 144 82 138 88 116 92 100 82 78 96 56 104 48 105 64 114 78 128 98 152 118 150 148 148 168 124 176 128 194 132 206 162 200 184 166 188 158 193 156 194 166 194 188 184 208 172 220 147 246 114 264 100 264Z"></path>
+                      <path class="flame-core" fill="url(#coreGrad)" d="M99 256C95 236 65 224 61 195 58 170 75 153 92 141 106 130 110 110 95 92 122 108 134 134 121 159 111 177 88 184 86 204 85 223 102 232 104 244 104 250 101 254 99 256Z"></path>
+                    </g>
+                  </g>
+                </svg>
+              </span>
+              <span class="live-status-text">Patching settings_modal.rs…</span>
+              <span class="tool-ms live-status-text">2.2s</span>
+            </div>
+          </article>
+
+        </section>
+
+        <!-- ===== RUST-FEASIBLE SEMANTIC TURN-RAIL SCROLLBAR ===== -->
+        <aside class="rail-column" id="railColumn" aria-label="Conversation structure scrollbar">
+          <button class="rail-step-btn" title="Previous User Prompt" onclick="stepUserPrompt(-1)">▲</button>
+          <div class="rail-track" id="railTrack">
+            <div class="rail-markers" id="railMarkers"></div>
+            <div class="rail-lens" id="railLens"></div>
+          </div>
+          <button class="rail-step-btn" title="Next User Prompt" onclick="stepUserPrompt(1)">▼</button>
+
+          <div class="rail-preview" id="railPreview">
+            <div class="rail-preview-head">
+              <span class="rail-preview-role" id="rpRole"></span>
+              <div class="rail-preview-badges" id="rpBadges"></div>
+            </div>
+            <div class="rail-preview-text" id="rpText"></div>
+          </div>
+        </aside>
+
+        <button class="jump-live-pill" id="jumpLivePill" onclick="scrollToLive()">
+          <span class="dot run"></span>
+          <span>↓ Live</span>
+        </button>
+      </div>
+
+      <!-- ===== CREATIVE FLAT COMPOSER ===== -->
+      <footer class="composer-wrap">
+        <div class="slash-palette" id="slashPalette">
+          <div class="palette-title">Fast Petard Commands (Zero-Reasoning Instant Dispatch)</div>
+          <div class="palette-grid">
+            <button class="palette-item" onclick="runPalette('petard.run(&quot;rebuild_and_launch&quot;)')">
+              <span class="palette-cmd">/rebuild</span>
+              <span class="palette-desc">Rebuild &amp; launch target</span>
+            </button>
+            <button class="palette-item" onclick="runPalette('petard.open_diff()')">
+              <span class="palette-cmd">/diff</span>
+              <span class="palette-desc">Open projected diff view</span>
+            </button>
+            <button class="palette-item" onclick="runPalette('petard.open_console()')">
+              <span class="palette-cmd">/console</span>
+              <span class="palette-desc">Focus build &amp; test console</span>
+            </button>
+            <button class="palette-item" onclick="runPalette('petard.open_popup(&quot;settings_modal&quot;)')">
+              <span class="palette-cmd">/popup settings</span>
+              <span class="palette-desc">Open Settings popup</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="composer-box">
+          <div class="composer-reply" id="replyBar">
+            <div style="display:flex;align-items:center;gap:8px;overflow:hidden;">
+              <strong id="replyWho">↩ Replying</strong>
+              <span class="reply-snippet" id="replySnippet"></span>
+            </div>
+            <button class="subtle-btn" onclick="clearReply()">✕</button>
+          </div>
+
+          <div class="composer-shelf">
+            <div class="ctx-group">
+              <span class="ctx-chip sel">
+                ⌖ shell.rs:44–61
+                <button onclick="this.parentElement.remove()">×</button>
+              </span>
+              <span class="ctx-chip">
+                settings_modal.rs
+                <button onclick="this.parentElement.remove()">×</button>
+              </span>
+              <button class="ide-pill violet" onclick="togglePalette()">/ Commands</button>
+            </div>
+
+            <div class="btn-row">
+              <button class="ide-pill amber" onclick="triggerCmd('petard.run(&quot;rebuild_and_launch&quot;)')">⚡ Rebuild</button>
+              <button class="ide-pill" onclick="triggerCmd('petard.open_diff()')">Diff</button>
+              <button class="ide-pill" onclick="triggerCmd('petard.open_console()')">Console</button>
+            </div>
+          </div>
+
+          <div class="composer-input-well">
+            <textarea id="composerInput" class="composer-input" rows="1" placeholder="Ask Petard, type / for instant commands, or @ to attach files/memory…"></textarea>
+          </div>
+
+          <div class="composer-bar">
+            <div class="composer-left">
+              <button class="mode-pill" onclick="triggerCmd('agent.switch_mode()')">
+                <span class="violet-dot"></span>
+                Semantic Step ▾
+              </button>
+              <button class="mode-pill" onclick="triggerCmd('agent.switch_model()')">gemini-4-neon ▾</button>
+              <div class="segmented">
+                <button class="seg-btn" onclick="setSeg(this)">Fast</button>
+                <button class="seg-btn active" onclick="setSeg(this)">High</button>
+              </div>
+            </div>
+
+            <div class="composer-right">
+              <span class="kbd-hint"><kbd>⏎</kbd> queue · <kbd>⌃⏎</kbd> steer</span>
+              <span class="ctx-meter" title="Context usage">
+                <svg width="15" height="15" viewBox="0 0 20 20">
+                  <circle cx="10" cy="10" r="7.5" fill="none" stroke="#1e2230" stroke-width="2.4"></circle>
+                  <circle cx="10" cy="10" r="7.5" fill="none" stroke="#a78bfa" stroke-width="2.4" stroke-dasharray="47.1" stroke-dashoffset="42" stroke-linecap="round" transform="rotate(-90 10 10)"></circle>
+                </svg>
+                4%
+              </span>
+              <button class="stop-btn" title="Stop active agent" onclick="triggerCmd('agent.stop()')">
+                <span class="stop-sq"></span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- Flat Toast Feedback -->
+    <div class="ide-toast" id="ideToast"></div>
+  </div>
+
+  <script>
+    const input = document.getElementById('composerInput');
+    const palette = document.getElementById('slashPalette');
+    const toast = document.getElementById('ideToast');
+    const selPopover = document.getElementById('selPopover');
+    const timeline = document.getElementById('timeline');
+    const railColumn = document.getElementById('railColumn');
+    const railTrack = document.getElementById('railTrack');
+    const railMarkers = document.getElementById('railMarkers');
+    const railLens = document.getElementById('railLens');
+    const railPreview = document.getElementById('railPreview');
+    const jumpLivePill = document.getElementById('jumpLivePill');
+
+    let toastTimer, selectedText = '', agentIdx = 4;
+    let turnIndex = [];
+    let isDragging = false, dragMoved = false, dragStartY = 0, dragStartScroll = 0;
+
+    function triggerCmd(cmd) {
+      toast.textContent = '→ ' + cmd;
+      toast.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.remove('show'), 2200);
+    }
+
+    function setSeg(btn) {
+      btn.parentElement.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }
+
+    function selectAgent(tab, name) {
+      document.querySelectorAll('.agent-tab').forEach(t => t.classList.remove('active'));
+      tab.classList.add('active');
+      triggerCmd(`agent.focus("${name}")`);
+    }
+
+    function closeAgent(el) {
+      const tab = el.closest('.agent-tab');
+      if (document.querySelectorAll('.agent-tab').length > 1) tab.remove();
+    }
+
+    function spawnAgent() {
+      const tabs = document.getElementById('agentTabs');
+      const plus = tabs.querySelector('.new-agent-btn');
+      const btn = document.createElement('button');
+      btn.className = 'agent-tab';
+      const name = `Agent #${agentIdx++}`;
+      btn.innerHTML = `<span class="dot idle"></span><span>${name}</span><span class="agent-tag">Ready</span><span class="tab-close" onclick="event.stopPropagation(); closeAgent(this)">×</span>`;
+      btn.onclick = () => selectAgent(btn, name);
+      tabs.insertBefore(btn, plus);
+      selectAgent(btn, name);
+    }
+
+    function startReply(who, text) {
+      document.getElementById('replyWho').textContent = `↩ Replying to ${who}`;
+      document.getElementById('replySnippet').textContent = `"${text}"`;
+      document.getElementById('replyBar').classList.add('active');
+      input.focus();
+    }
+
+    function clearReply() {
+      document.getElementById('replyBar').classList.remove('active');
+    }
+
+    function reusePrompt(text) {
+      input.value = text;
+      input.focus();
+    }
+
+    function copyText(btn, text) {
+      navigator.clipboard?.writeText(text);
+      const orig = btn.textContent;
+      btn.textContent = 'Copied ✓';
+      setTimeout(() => btn.textContent = orig, 1300);
+    }
+
+    function togglePalette() { palette.classList.toggle('open'); }
+    function runPalette(cmd) {
+      palette.classList.remove('open');
+      if (input.value.startsWith('/')) input.value = '';
+      triggerCmd(cmd);
+    }
+
+    input.addEventListener('input', () => {
+      palette.classList.toggle('open', input.value.startsWith('/'));
+    });
+
+    timeline.addEventListener('mouseup', () => {
+      const sel = window.getSelection();
+      const txt = sel.toString().trim();
+      if (txt.length > 3) {
+        selectedText = txt;
+        const r = sel.getRangeAt(0).getBoundingClientRect();
+        selPopover.style.left = Math.max(16, r.left) + 'px';
+        selPopover.style.top = Math.max(12, r.top - 40) + 'px';
+        selPopover.classList.add('show');
+      } else {
+        selPopover.classList.remove('show');
+      }
+    });
+
+    function quoteSelection() {
+      startReply('Selection', selectedText.slice(0, 90));
+      selPopover.classList.remove('show');
+      window.getSelection().removeAllRanges();
+    }
+
+    function copySelection() {
+      navigator.clipboard?.writeText(selectedText);
+      selPopover.classList.remove('show');
+      triggerCmd('clipboard.copy(selection)');
+    }
+
+    /* ===== SEMANTIC TURN-RAIL SCROLLBAR ENGINE ===== */
+    function buildSemanticRail() {
+      const totalH = Math.max(1, timeline.scrollHeight);
+      const nodes = Array.from(timeline.children).filter(
+        el => el.classList.contains('user-turn') || el.classList.contains('assistant-turn')
+      );
+
+      railMarkers.innerHTML = '';
+      turnIndex = [];
+
+      nodes.forEach((el, idx) => {
+        const isUser = el.classList.contains('user-turn');
+        const topPct = (el.offsetTop / totalH) * 100;
+        const heightPct = Math.max(1.2, (el.offsetHeight / totalH) * 100);
+
+        const hasDiff = !!el.querySelector('.artifact-card, .code-well');
+        const errEl = el.querySelector('.dot.err, .err-tag');
+        const okStrip = el.querySelector('.pass-pill');
+        const liveEl = el.querySelector('.live-status');
+        const diffStats = el.querySelector('.diff-stats');
+
+        let snippet = '';
+        if (isUser) {
+          snippet = el.querySelector('.user-bubble')?.textContent.trim() || 'Selection attached';
+        } else {
+          snippet = el.querySelector('.prose p')?.textContent.trim()
+            || el.querySelector('.live-status-text')?.textContent.trim()
+            || 'Tool execution turn';
+        }
+
+        const entry = {
+          idx: idx + 1,
+          el,
+          isUser,
+          top: el.offsetTop,
+          bottom: el.offsetTop + el.offsetHeight,
+          topPct,
+          bottomPct: topPct + heightPct,
+          hasDiff,
+          hasErr: !!errEl,
+          hasPass: !!okStrip,
+          isLive: !!liveEl,
+          diffLabel: diffStats ? diffStats.textContent.trim().replace(/\s+/g, ' ') : (hasDiff ? 'diff' : ''),
+          snippet
+        };
+
+        if (isUser) {
+          const tick = document.createElement('div');
+          tick.className = 'rail-user-tick';
+          tick.style.top = topPct + '%';
+          railMarkers.appendChild(tick);
+          entry.markerEl = tick;
+        } else {
+          const span = document.createElement('div');
+          span.className = 'rail-span' + (hasDiff ? ' diff' : '');
+          span.style.top = topPct + '%';
+          span.style.height = heightPct + '%';
+          railMarkers.appendChild(span);
+          entry.markerEl = span;
+
+          if (errEl) {
+            const pip = document.createElement('div');
+            pip.className = 'rail-pip err';
+            const errTop = el.offsetTop + Math.min(el.offsetHeight * 0.45, 54);
+            pip.style.top = ((errTop / totalH) * 100) + '%';
+            railMarkers.appendChild(pip);
+          }
+          if (okStrip) {
+            const pip = document.createElement('div');
+            pip.className = 'rail-pip ok';
+            const okTop = el.offsetTop + el.offsetHeight - 26;
+            pip.style.top = ((okTop / totalH) * 100) + '%';
+            railMarkers.appendChild(pip);
+          }
+          if (liveEl) {
+            const pip = document.createElement('div');
+            pip.className = 'rail-pip live';
+            const liveTop = el.offsetTop + el.offsetHeight - 16;
+            pip.style.top = ((liveTop / totalH) * 100) + '%';
+            railMarkers.appendChild(pip);
+          }
+        }
+
+        turnIndex.push(entry);
+      });
+
+      syncRailLens();
+    }
+
+    function syncRailLens() {
+      const H = timeline.scrollHeight;
+      const V = timeline.clientHeight;
+      const T = railTrack.clientHeight;
+      if (H <= 0 || T <= 0) return;
+
+      const maxScroll = Math.max(1, H - V);
+      const ratio = Math.min(1, V / H);
+      const lensH = Math.max(24, ratio * T);
+      const scrollFrac = Math.min(1, Math.max(0, timeline.scrollTop / maxScroll));
+      const lensTop = scrollFrac * (T - lensH);
+
+      railLens.style.height = lensH + 'px';
+      railLens.style.top = lensTop + 'px';
+
+      const viewCenter = timeline.scrollTop + V * 0.35;
+      turnIndex.forEach(t => {
+        const active = viewCenter >= t.top && viewCenter <= t.bottom;
+        t.markerEl?.classList.toggle('active', active);
+      });
+
+      const distFromBottom = H - (timeline.scrollTop + V);
+      jumpLivePill.classList.toggle('show', distFromBottom > 110);
+    }
+
+    function jumpToTurn(entry) {
+      timeline.scrollTo({ top: Math.max(0, entry.top - 14), behavior: 'smooth' });
+      entry.el.classList.remove('turn-flash');
+      void entry.el.offsetWidth;
+      entry.el.classList.add('turn-flash');
+    }
+
+    function stepUserPrompt(dir) {
+      const userTurns = turnIndex.filter(t => t.isUser);
+      if (!userTurns.length) return;
+      const curY = timeline.scrollTop + 26;
+      let target;
+      if (dir < 0) {
+        const prev = userTurns.filter(t => t.top < curY - 24);
+        target = prev.length ? prev[prev.length - 1] : userTurns[0];
+      } else {
+        target = userTurns.find(t => t.top > curY + 12) || userTurns[userTurns.length - 1];
+      }
+      jumpToTurn(target);
+    }
+
+    function scrollToLive() {
+      timeline.scrollTo({ top: timeline.scrollHeight, behavior: 'smooth' });
+    }
+
+    function findTurnAtTrackY(y) {
+      const T = Math.max(1, railTrack.clientHeight);
+      const pct = Math.min(100, Math.max(0, (y / T) * 100));
+      let best = turnIndex[0], bestDist = Infinity;
+      for (const t of turnIndex) {
+        if (pct >= t.topPct && pct <= t.bottomPct) return t;
+        const mid = (t.topPct + t.bottomPct) * 0.5;
+        const d = Math.abs(pct - mid);
+        if (d < bestDist) { bestDist = d; best = t; }
+      }
+      return best;
+    }
+
+    function showPreviewAt(clientY) {
+      if (!turnIndex.length) return;
+      const trackRect = railTrack.getBoundingClientRect();
+      const colRect = railColumn.getBoundingClientRect();
+      const yInTrack = Math.min(trackRect.height, Math.max(0, clientY - trackRect.top));
+      const entry = findTurnAtTrackY(yInTrack);
+      if (!entry) return;
+
+      const roleEl = document.getElementById('rpRole');
+      roleEl.className = 'rail-preview-role ' + (entry.isUser ? 'user' : 'petard');
+      roleEl.textContent = `#${entry.idx} · ${entry.isUser ? 'You' : 'Petard'}`;
+
+      const badgesEl = document.getElementById('rpBadges');
+      let badgesHtml = '';
+      if (entry.diffLabel) badgesHtml += `<span class="rp-badge diff">${entry.diffLabel}</span>`;
+      if (entry.hasErr)    badgesHtml += `<span class="rp-badge err">err</span>`;
+      if (entry.hasPass)   badgesHtml += `<span class="rp-badge ok">pass</span>`;
+      if (entry.isLive)    badgesHtml += `<span class="rp-badge live">live</span>`;
+      badgesEl.innerHTML = badgesHtml;
+
+      document.getElementById('rpText').textContent = entry.snippet;
+
+      const previewH = railPreview.offsetHeight || 66;
+      const rawTop = clientY - colRect.top - previewH * 0.5;
+      const clampedTop = Math.max(6, Math.min(colRect.height - previewH - 6, rawTop));
+      railPreview.style.top = clampedTop + 'px';
+      railPreview.classList.add('show');
+    }
+
+    railTrack.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      isDragging = true;
+      dragMoved = false;
+      dragStartY = e.clientY;
+      dragStartScroll = timeline.scrollTop;
+      railTrack.classList.add('dragging');
+      railTrack.setPointerCapture(e.pointerId);
+    });
+
+    railTrack.addEventListener('pointermove', e => {
+      showPreviewAt(e.clientY);
+      if (!isDragging) return;
+      const dy = e.clientY - dragStartY;
+      if (Math.abs(dy) > 3) dragMoved = true;
+      if (dragMoved) {
+        const T = Math.max(1, railTrack.clientHeight);
+        const lensH = railLens.offsetHeight || 24;
+        const maxLensTravel = Math.max(1, T - lensH);
+        const maxScroll = Math.max(1, timeline.scrollHeight - timeline.clientHeight);
+        timeline.scrollTop = dragStartScroll + (dy / maxLensTravel) * maxScroll;
+      }
+    });
+
+    railTrack.addEventListener('pointerup', e => {
+      if (!isDragging) return;
+      isDragging = false;
+      railTrack.classList.remove('dragging');
+      if (railTrack.hasPointerCapture(e.pointerId)) {
+        railTrack.releasePointerCapture(e.pointerId);
+      }
+      if (!dragMoved) {
+        const rect = railTrack.getBoundingClientRect();
+        const entry = findTurnAtTrackY(e.clientY - rect.top);
+        if (entry) jumpToTurn(entry);
+      }
+    });
+
+    railTrack.addEventListener('pointerleave', () => {
+      if (!isDragging) railPreview.classList.remove('show');
+    });
+
+    timeline.addEventListener('scroll', syncRailLens);
+    timeline.addEventListener('toggle', () => requestAnimationFrame(buildSemanticRail), true);
+    new ResizeObserver(() => buildSemanticRail()).observe(timeline);
+
+    window.addEventListener('load', () => {
+      buildSemanticRail();
+      // Scroll near the bottom so the live flame + lightning pill is immediately visible
+      timeline.scrollTop = Math.max(0, timeline.scrollHeight - timeline.clientHeight);
+      syncRailLens();
+    });
+  </script>
+</body>
+</html>
