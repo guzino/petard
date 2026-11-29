@@ -686,13 +686,37 @@ impl ReviewStore {
         args: &ProposeArgs,
         ledger: Option<&MemoryLedger>,
     ) -> ReviewResult<Value> {
+        self.propose_inner(ir, recent_events, args, ledger, false)
+    }
+
+    /// `skip_grounding` still refuses an empty diff. It freezes a revision when
+    /// evidence is missing or the live tree has a failing test.
+    fn propose_inner(
+        &mut self,
+        ir: &IrGraph,
+        recent_events: &[Value],
+        args: &ProposeArgs,
+        ledger: Option<&MemoryLedger>,
+        skip_grounding: bool,
+    ) -> ReviewResult<Value> {
         if self.session.is_none() {
             let workspace = self.workspace.clone();
             fs::create_dir_all(&workspace)?;
             self.register_session("workspace", &workspace, None, ir)?;
         }
         self.refresh_live(true)?;
-        self.refuse_ungrounded_proposal(ir, args)?;
+        if skip_grounding {
+            let live = self.live.as_ref().expect("refreshed");
+            let session = self.session.as_ref().expect("session");
+            if live.tree_hash == session.baseline_hash {
+                return Err(ReviewError::conflict(json!({
+                    "reason": "empty_diff",
+                    "error": "working tree diff is empty",
+                })));
+            }
+        } else {
+            self.refuse_ungrounded_proposal(ir, args)?;
+        }
         let live = self.live.as_ref().expect("refreshed");
         let session = self.session.as_mut().expect("session");
         let latest = session.state.latest_rev;
@@ -947,23 +971,128 @@ impl ReviewStore {
         if current != ProjectionStatus::Proposed {
             return Err(not_proposed(latest, current));
         }
+        self.finish_approve(revision, note, false, &[])
+    }
+
+    /// Human override of the project and approve gates.
+    ///
+    /// Accepts a latest Proposed revision whose live tree has moved (`stale`),
+    /// and a live tree with no revision yet when evidence is empty or a Test
+    /// failed. Still refuses `empty_diff`, `not_proposed`, `no_session`, and a
+    /// revision that is not the latest.
+    pub fn force_approve(
+        &mut self,
+        ir: &IrGraph,
+        revision: Option<u32>,
+        note: Option<&str>,
+    ) -> ReviewResult<Value> {
+        self.require_session()?;
+        self.refresh_live(true)?;
+        let live_hash = self.live.as_ref().expect("refreshed").tree_hash.clone();
+        let latest = self.session.as_ref().expect("session").state.latest_rev;
+        if latest == 0 {
+            if revision.is_some_and(|asked| asked != 0) {
+                return Err(ReviewError::conflict(json!({
+                    "reason": "stale",
+                    "current_rev": 0,
+                    "changed_files": [],
+                })));
+            }
+            return self.force_approve_live(ir, note);
+        }
+        let current = history_status(
+            &self.session.as_ref().expect("session").state.history,
+            latest,
+        );
+        if current != ProjectionStatus::Proposed {
+            return Err(not_proposed(latest, current));
+        }
+        if revision.is_some_and(|asked| asked != latest) {
+            let rec = self
+                .session
+                .as_ref()
+                .expect("session")
+                .revs
+                .get(&latest)
+                .expect("latest rev");
+            let live = self.live.as_ref().expect("refreshed");
+            return Err(ReviewError::conflict(json!({
+                "reason": "stale",
+                "current_rev": latest,
+                "changed_files": changed_paths(&rec.manifest, &live.manifest),
+            })));
+        }
+        let frozen = self
+            .session
+            .as_ref()
+            .expect("session")
+            .revs
+            .get(&latest)
+            .expect("latest rev")
+            .tree_hash
+            .clone();
+        let overrides: &[&str] = if frozen != live_hash { &["stale"] } else { &[] };
+        self.finish_approve(latest, note, true, overrides)
+    }
+
+    /// Freeze the live tree and approve it, skipping evidence and failing-test checks.
+    fn force_approve_live(&mut self, ir: &IrGraph, note: Option<&str>) -> ReviewResult<Value> {
+        let live_hash = self.live.as_ref().expect("refreshed").tree_hash.clone();
+        let project_id = self
+            .session
+            .as_ref()
+            .expect("session")
+            .state
+            .project_id
+            .clone();
+        let failing = current_failing_tests(ir, project_id.as_str(), &live_hash);
+        let summary = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Force approved");
+        let args = ProposeArgs {
+            summary: Some(summary.to_string()),
+            ..ProposeArgs::default()
+        };
+        let created = self.propose_inner(ir, &[], &args, None, true)?;
+        let rev = created["revision"].as_u64().unwrap_or(0) as u32;
+        let mut overrides = vec!["empty_evidence"];
+        if !failing.is_empty() {
+            overrides.push("failing_tests");
+        }
+        self.finish_approve(rev, note, true, &overrides)
+    }
+
+    fn finish_approve(
+        &mut self,
+        revision: u32,
+        note: Option<&str>,
+        forced: bool,
+        overrides: &[&str],
+    ) -> ReviewResult<Value> {
+        let session = self.session.as_mut().expect("session");
         let note = clean_note(note);
         set_history(
             &mut session.state.history,
-            latest,
+            revision,
             ProjectionStatus::Approved,
             note.clone(),
         );
         session.state.status = ProjectionStatus::Approved;
         write_json(&session.dir.join("state.json"), &session.state)?;
-        Ok(json!({
+        let mut out = json!({
             "project_id": session.state.project_id,
             "decision": "approve",
             "revision": revision,
             "note": note,
             "hunk_ids": [],
             "constraint_id": null,
-        }))
+        });
+        if forced {
+            out["forced"] = json!(true);
+            out["overrides"] = json!(overrides);
+        }
+        Ok(out)
     }
 
     /// `POST /api/review/reject`: the note lands in `history`, not in the constraint list.
@@ -2338,6 +2467,94 @@ mod tests {
         assert_eq!(err.body["tests"], json!([id]));
         assert_eq!(store.latest_rev(), 0);
         assert!(!env.review.join("projects/p1/revs/rev-1").exists());
+    }
+
+    #[test]
+    fn force_approve_accepts_refusals_the_normal_gate_keeps() {
+        let env = Env::new("review-force-empty");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        let err = store.force_approve(&ir, None, None).unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "empty_diff"));
+        assert_eq!(store.latest_rev(), 0);
+
+        let env = Env::new("review-force-evidence");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let blank = ProposeArgs {
+            summary: Some("fix bound".into()),
+            ..ProposeArgs::default()
+        };
+        let err = store.propose(&ir, &[], &blank).unwrap_err();
+        assert_eq!(reason(&err), "empty_evidence");
+        let ok = store
+            .force_approve(&ir, None, Some("looked at it"))
+            .unwrap();
+        assert_eq!(ok["decision"], "approve");
+        assert_eq!(ok["forced"], true);
+        assert_eq!(ok["overrides"], json!(["empty_evidence"]));
+        assert_eq!(ok["revision"], 1);
+        assert_eq!(store.latest_rev(), 1);
+        let again = store.force_approve(&ir, None, None).unwrap_err();
+        assert_eq!(reason(&again), "not_proposed");
+
+        let env = Env::new("review-force-failing");
+        env.write("src/a.c", &c_source("<="));
+        let mut ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let stamp = stamp_live(&mut store);
+        let (id, _) = ir
+            .record_test(
+                "run-sealbox",
+                "run sealbox",
+                "fail",
+                None,
+                Some("exit 1"),
+                &stamp,
+            )
+            .unwrap();
+        let err = store
+            .propose(&ir, &[], &cited("claimed fix", &[&id]))
+            .unwrap_err();
+        assert_eq!(reason(&err), "failing_tests");
+        let ok = store.force_approve(&ir, None, None).unwrap();
+        assert_eq!(ok["overrides"], json!(["empty_evidence", "failing_tests"]));
+        assert_eq!(store.latest_rev(), 1);
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(view.status, ProjectionStatus::Approved);
+
+        let env = Env::new("review-force-stale");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        store.propose(&ir, &[], &args("fix bound")).unwrap();
+        env.write("src/a.c", &c_source("!="));
+        let err = store.approve(1, None).unwrap_err();
+        assert_eq!(reason(&err), "stale");
+        let wrong = store.force_approve(&ir, Some(9), None).unwrap_err();
+        assert_eq!(
+            (reason(&wrong), wrong.body["current_rev"].as_u64()),
+            ("stale", Some(1))
+        );
+        let ok = store
+            .force_approve(&ir, Some(1), Some("frozen tree"))
+            .unwrap();
+        assert_eq!(ok["forced"], true);
+        assert_eq!(ok["overrides"], json!(["stale"]));
+        assert_eq!(ok["note"], "frozen tree");
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(view.status, ProjectionStatus::Approved);
+        assert!(view.working_tree_dirty);
+        assert_eq!(reason(&store.approve(1, None).unwrap_err()), "not_proposed");
     }
 
     #[test]

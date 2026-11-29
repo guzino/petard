@@ -533,6 +533,13 @@ struct ApproveReq {
 }
 
 #[derive(Deserialize)]
+struct ForceApproveReq {
+    #[serde(default)]
+    revision: Option<u32>,
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RejectReq {
     revision: u32,
     #[serde(default)]
@@ -642,6 +649,7 @@ async fn review_api(
         ("POST", "/api/review/session") => post_session(body, state).await,
         ("POST", "/api/review/touch") => post_touch(body, state).await,
         ("POST", "/api/review/approve") => post_approve(body, state).await,
+        ("POST", "/api/review/force-approve") => post_force_approve(body, state).await,
         ("POST", "/api/review/reject") => post_reject(body, state).await,
         ("POST", "/api/review/export") => post_export(body, state).await,
         ("GET", "/api/constraints") => {
@@ -834,6 +842,35 @@ async fn post_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
         "feedback": feedback,
         "host_feedback": host_feedback,
         "snapshot": snapshot,
+    })))
+}
+
+async fn post_force_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+    let req: ForceApproveReq = parse_body(body)?;
+    let feedback = with_app(state, move |app| {
+        let ir = app.session.ir.clone();
+        let feedback = app
+            .review
+            .force_approve(&ir, req.revision, req.note.as_deref())
+            .map_err(Reply::error)?;
+        let decided = feedback["revision"].as_u64().unwrap_or(0) as u32;
+        app.events
+            .emit_review_decided(decided, "approve", feedback["note"].as_str());
+        app.emit_projection();
+        Ok::<_, Reply>(feedback)
+    })
+    .await??;
+    let revision = feedback["revision"].clone();
+    let overrides = feedback["overrides"].clone();
+    let host_feedback = forward_feedback(&host_base(), &feedback).await;
+    Ok(Reply::ok(json!({
+        "ok": true,
+        "revision": revision,
+        "status": "approved",
+        "forced": true,
+        "overrides": overrides,
+        "feedback": feedback,
+        "host_feedback": host_feedback,
     })))
 }
 
@@ -2127,6 +2164,17 @@ mod tests {
             body,
             json!({ "reason": "stale", "current_rev": 1, "changed_files": ["src/a.c"] })
         );
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/api/review/force-approve",
+            json!({ "revision": 1, "note": "accept the frozen snapshot" }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["forced"], true);
+        assert_eq!(body["overrides"], json!(["stale"]));
+        assert_eq!(body["status"], "approved");
 
         let (status, body) = call(&state, "POST", "/api/snapshots/nope/restore", Value::Null).await;
         assert_eq!(
