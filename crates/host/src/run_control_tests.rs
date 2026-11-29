@@ -3928,11 +3928,14 @@ async fn four_continuations_then_a_final_with_tools_removed() {
     let (state, model_cfg, root) = run_scripted_chat(control, steps, 1).await;
     let log = model_cfg.script_log_snapshot();
     let tools = model_cfg.script_tools_snapshot();
-    assert_eq!(log.len(), 10, "five tool rounds and five closers");
-    assert_eq!(tools.len(), 10);
-    assert!(tools[..9].iter().any(|t| t.is_empty()));
+    assert_eq!(
+        log.len(),
+        6,
+        "three tool rounds, two closers, then a stripped final"
+    );
+    assert_eq!(tools.len(), 6);
+    assert!(tools[..5].iter().all(|t| !t.is_empty()));
     assert!(tools.last().unwrap().is_empty());
-    assert!(tools.iter().filter(|t| !t.is_empty()).count() >= 5);
     let last_nudges = log
         .last()
         .unwrap()
@@ -3947,7 +3950,8 @@ async fn four_continuations_then_a_final_with_tools_removed() {
     assert_eq!(last_nudges, 4);
     let st = state.lock().await;
     assert_eq!(st.chat.last().unwrap().text, "I will continue");
-    assert_eq!(st.last_model_rounds, 10);
+    assert_eq!(st.last_model_rounds, 6);
+    assert_eq!(model_cfg.pending_script_steps(), 4);
     assert!(!st.run.proposed);
     drop(st);
     let _ = std::fs::remove_dir_all(root);
@@ -4075,21 +4079,31 @@ async fn failing_test_and_stub_pass_do_not_stop_or_propose() {
 }
 
 #[tokio::test]
-async fn chat_rounds_are_the_whole_turn_budget() {
+async fn tool_calls_past_the_budget_start_another_burst() {
     let control = project_case_mcp().await;
     let mut steps = Vec::new();
     for _ in 0..6 {
         steps.push(continue_tool("read_memory", ""));
     }
+    steps.push(continue_text("done"));
     let (state, model_cfg, root) = run_scripted_chat(control, steps, 2).await;
+    let log = model_cfg.script_log_snapshot();
     let tools = model_cfg.script_tools_snapshot();
-    assert_eq!(tools.len(), 3, "two budget rounds plus one closer, not +8");
-    assert!(!tools[0].is_empty() && !tools[1].is_empty());
-    assert!(tools[2].is_empty());
-    assert_eq!(model_cfg.pending_script_steps(), 3);
+    assert_eq!(
+        log.len(),
+        7,
+        "three bursts of two tool rounds, then the closer"
+    );
+    assert!(
+        tools.iter().all(|t| !t.is_empty()),
+        "tools stay on after the budget"
+    );
+    assert_eq!(nudge_hits(std::slice::from_ref(log.last().unwrap())), 3);
+    assert_eq!(model_cfg.pending_script_steps(), 0);
     let st = state.lock().await;
+    assert_eq!(st.chat.last().unwrap().text, "done");
     assert_eq!(st.run.rounds.budget, 2);
-    assert_eq!(st.last_model_rounds, 3);
+    assert_eq!(st.last_model_rounds, 7);
     drop(st);
     let _ = std::fs::remove_dir_all(root);
 }
