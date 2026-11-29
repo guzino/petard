@@ -1991,6 +1991,18 @@ impl PetardApp {
             .and_then(|g| g.active_process_id.as_ref())
             .is_some();
 
+        if let Ok(snap) = self.status.lock() {
+            let project = snap.host.as_ref().and_then(|host| host.project.as_ref());
+            self.review_view.github_backed = project
+                .and_then(|project| project.source.as_deref())
+                .is_some_and(review::pr::is_github_source);
+            if !self.review_view.pr_open {
+                self.review_view.default_base_branch = project
+                    .and_then(|project| project.git_branch.clone())
+                    .filter(|branch| !branch.trim().is_empty())
+                    .unwrap_or_else(|| "main".to_string());
+            }
+        }
         let review_actions = review::show_review_panel(
             ctx,
             t,

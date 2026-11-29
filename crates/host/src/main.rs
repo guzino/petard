@@ -8,6 +8,7 @@ mod exec_test;
 mod facts;
 mod github;
 mod github_auth;
+mod github_pr;
 mod mount;
 mod project_store;
 mod provider;
@@ -3761,6 +3762,60 @@ async fn handle_project_close(state: &Arc<Mutex<HostState>>, body_json: &Value) 
     )
 }
 
+async fn handle_github_pr(
+    state: &Arc<Mutex<HostState>>,
+    project_id: &str,
+    body: &mut Value,
+    raw: &mut Vec<u8>,
+) -> (u16, Value) {
+    let (workspace, surface, api_base, session, installs) = {
+        let st = state.lock().await;
+        (
+            st.workspace.clone(),
+            st.surface_url.clone(),
+            st.github_api_base.clone(),
+            Arc::clone(&st.github_session),
+            Arc::clone(&st.github_installs),
+        )
+    };
+    let meta = match project_store::find_project(&workspace, project_id) {
+        Ok(Some((meta, _))) => meta,
+        Ok(None) => {
+            return (
+                404,
+                json!({ "ok": false, "reason": "not_found", "error": "project not found" }),
+            )
+        }
+        Err(err) => {
+            return (
+                400,
+                json!({ "ok": false, "reason": "bad_request", "error": err.to_string() }),
+            )
+        }
+    };
+    let stored = workspace.join("projects").join(&meta.id);
+    let project_dir = if stored.is_dir() {
+        stored
+    } else {
+        PathBuf::from(&meta.workspace_path)
+    };
+    github_pr::handle(
+        github_pr::PrEnv {
+            project_id: meta.id,
+            source: meta.source_display,
+            git_branch: meta.git_branch,
+            surface,
+            api_base,
+            session,
+            installs,
+            project_dir,
+        },
+        body,
+        raw,
+    )
+    .await
+}
+
 async fn handle_project_delete(state: &Arc<Mutex<HostState>>, raw_id: &str) -> (u16, Value) {
     let id = match project_store::validate_project_id(raw_id) {
         Ok(id) => id,
@@ -4185,6 +4240,10 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 Err((code, err)) => (code, json!({ "ok": false, "error": err })),
             }
         }
+        (method, path) if github_pr::route_project_id(method, path).is_some() => {
+            let id = github_pr::route_project_id(method, path).expect("project id");
+            handle_github_pr(&state, &id, &mut body_json, &mut body_bytes).await
+        }
         (method, path) if github_install_route(path) => {
             let installs = Arc::clone(&state.lock().await.github_installs);
             github_auth::ingest_github_installation(
@@ -4266,7 +4325,8 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     "/projects", "/project", "/project/open", "/project/close", "/chat", "/chat/clear",
                     "/workspace/list", "/workspace/read", "/workspace/write", "/index/status",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",
-                    "/github/session", "/github/status", "/github/installation", "/test/script"
+                    "/github/session", "/github/status", "/github/installation",
+                    "/projects/:id/github/pr", "/test/script"
                 ]
             }),
         ),

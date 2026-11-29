@@ -500,7 +500,8 @@ fn draw_open_review_body(
         view.status,
         ProjectionStatus::Approved | ProjectionStatus::Exported
     );
-    let action_need = steer_action_row_height(bottom_inner_w, approved);
+    let show_pr = state.github_backed && view.status == ProjectionStatus::Approved;
+    let action_need = steer_action_row_height(bottom_inner_w, approved, show_pr);
     let (body_outer_h, upper_cap_h, action_h) =
         split_review_vertical_budget(usable_h, state.measured_upper_bottom_h, action_need);
 
@@ -1147,7 +1148,7 @@ mod tests {
         assert_eq!(upper, 0.0);
         assert_eq!(body, 80.0);
 
-        let tall = crate::review::steer::steer_action_row_height(300.0, false);
+        let tall = crate::review::steer::steer_action_row_height(300.0, false, false);
         assert!(tall > STEER_ACTION_ROW_HEIGHT);
         let (body, upper, action) = split_review_vertical_budget(560.0, 96.0, tall);
         assert!((body + upper + action - 560.0).abs() < 1e-4);

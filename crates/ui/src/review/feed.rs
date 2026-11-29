@@ -691,6 +691,142 @@ pub fn post_approve_async(
         .ok();
 }
 
+pub fn post_create_pr_async(
+    project_id: String,
+    revision: u32,
+    worktree_hash: String,
+    base_branch: String,
+    head_branch: String,
+    commit_message: String,
+    title: String,
+    body: String,
+    draft: bool,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-pr".into())
+        .spawn(move || {
+            let outcome = create_pr_outcome(
+                &project_id,
+                revision,
+                &worktree_hash,
+                &base_branch,
+                &head_branch,
+                &commit_message,
+                &title,
+                &body,
+                draft,
+            );
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
+fn create_pr_outcome(
+    project_id: &str,
+    revision: u32,
+    worktree_hash: &str,
+    base_branch: &str,
+    head_branch: &str,
+    commit_message: &str,
+    title: &str,
+    body: &str,
+    draft: bool,
+) -> ReviewMutationOutcome {
+    let source = crate::github_session::get_github_status()
+        .ok()
+        .and_then(|value| {
+            value
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "none".into());
+    let token = if source == "desktop_session" || source == "github_app" {
+        None
+    } else {
+        crate::github_session::fetch_gh_auth_token().ok()
+    };
+    let view = ProjectionViewDto {
+        project_id: project_id.to_string(),
+        revision,
+        tree_hash: worktree_hash.to_string(),
+        ..ProjectionViewDto::default()
+    };
+    let draft_fields = crate::review::pr::PrDraft {
+        base_branch: base_branch.to_string(),
+        head_branch: head_branch.to_string(),
+        commit_message: commit_message.to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+        draft,
+    };
+    let mut payload = crate::review::pr::confirmed_request(
+        &draft_fields,
+        &view,
+        token.as_ref().map(|item| item.as_str()),
+    );
+    drop(token);
+    let endpoints = crate::endpoints::current();
+    let host_path = format!("/projects/{project_id}/github/pr");
+    let url = endpoints
+        .host(&host_path)
+        .unwrap_or_else(|| endpoints.surface(&format!("/api/projects/{project_id}/github/pr")));
+    let sent = ureq::post(&url)
+        .timeout(Duration::from_secs(120))
+        .send_json(&payload);
+    wipe_pr_token(&mut payload);
+    match sent {
+        Ok(resp) => match resp.into_json::<serde_json::Value>() {
+            Ok(value) => {
+                let number = value.get("pr_number").and_then(|v| v.as_u64()).unwrap_or(0);
+                let link = value.get("pr_url").and_then(|v| v.as_str()).unwrap_or("");
+                if link.is_empty() || number == 0 {
+                    ReviewMutationOutcome::ToastErr(
+                        "Commit and pull request did not return a link".into(),
+                    )
+                } else {
+                    ReviewMutationOutcome::ToastOk(format!("Opened pull request #{number}: {link}"))
+                }
+            }
+            Err(_) => ReviewMutationOutcome::ToastErr(
+                "Commit and pull request returned an unreadable response".into(),
+            ),
+        },
+        Err(ureq::Error::Status(code, resp)) => {
+            let text = resp.into_string().unwrap_or_default();
+            ReviewMutationOutcome::ToastErr(pr_failure(code, &text))
+        }
+        Err(_) => ReviewMutationOutcome::ToastErr(
+            "Commit and pull request failed (surface offline)".into(),
+        ),
+    }
+}
+
+fn wipe_pr_token(body: &mut serde_json::Value) {
+    if let Some(serde_json::Value::String(text)) = body.get_mut("token") {
+        drop(crate::github::TransientToken::new(std::mem::take(text)));
+    }
+    body["token"] = serde_json::Value::Null;
+}
+
+fn pr_failure(code: u16, text: &str) -> String {
+    if text.contains("ghp_") || text.contains("github_pat_") {
+        return format!("Commit and pull request failed (HTTP {code})");
+    }
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|item| item.as_str())
+                .map(str::to_string)
+        })
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| format!("Commit and pull request failed (HTTP {code})"))
+}
+
 pub fn post_force_approve_async(
     revision: u32,
     dirty: Arc<AtomicBool>,

@@ -1,0 +1,234 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Defaults for the Commit and Create PR sheet. The sheet starts from the approved
+//! revision. The request posts the text the human confirmed.
+
+use crate::review::feed::ProjectionViewDto;
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrDraft {
+    pub base_branch: String,
+    pub head_branch: String,
+    pub commit_message: String,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+}
+
+pub fn is_github_source(source: &str) -> bool {
+    let source = source.trim();
+    let path = if let Some(rest) = source.strip_prefix("git@github.com:") {
+        rest
+    } else if let Some(rest) = source.strip_prefix("ssh://git@github.com/") {
+        rest
+    } else if let Some(rest) = source
+        .strip_prefix("https://github.com/")
+        .or_else(|| source.strip_prefix("http://github.com/"))
+    {
+        if source.contains('@') {
+            return false;
+        }
+        rest
+    } else {
+        return false;
+    };
+    let mut parts = path.trim_matches('/').split('/');
+    let owner = parts.next().unwrap_or("");
+    let repo = parts.next().unwrap_or("").trim_end_matches(".git");
+    parts.next().is_none() && segment_ok(owner) && segment_ok(repo)
+}
+
+fn segment_ok(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn pr_defaults(view: &ProjectionViewDto, base_branch: &str) -> PrDraft {
+    let summary = view.provenance.summary.trim();
+    let title = if summary.is_empty() {
+        format!("Revision {}", view.revision)
+    } else {
+        summary.to_string()
+    };
+    let base = {
+        let base = base_branch.trim();
+        if base.is_empty() {
+            "main".to_string()
+        } else {
+            base.to_string()
+        }
+    };
+    PrDraft {
+        base_branch: base,
+        head_branch: format!("petard/rev-{}-{}", view.revision, slug(summary)),
+        commit_message: title.clone(),
+        title: title.clone(),
+        body: default_body(view, &title),
+        draft: false,
+    }
+}
+
+/// The JSON the confirm button posts. A token is included only when the caller
+/// has one, and this value is wiped after the request is sent.
+pub fn confirmed_request(draft: &PrDraft, view: &ProjectionViewDto, token: Option<&str>) -> Value {
+    let mut body = json!({
+        "revision": view.revision,
+        "worktree_hash": view.tree_hash,
+        "tree_hash": view.tree_hash,
+        "base_branch": draft.base_branch,
+        "head_branch": draft.head_branch,
+        "commit_message": draft.commit_message,
+        "title": draft.title,
+        "body": draft.body,
+        "draft": draft.draft,
+    });
+    if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
+        body["token"] = json!(token);
+    }
+    body
+}
+
+fn default_body(view: &ProjectionViewDto, title: &str) -> String {
+    let mut body = String::new();
+    let rationale = view.provenance.rationale.trim();
+    if !rationale.is_empty() {
+        body.push_str(rationale);
+        body.push_str("\n\n");
+    }
+    if !view.tests.is_empty()
+        || !view.provenance.ir_node_ids.is_empty()
+        || !view.provenance.evidence_ops.is_empty()
+    {
+        body.push_str("## Verification\n");
+        for test in &view.tests {
+            body.push_str(&format!("- {} {}\n", test.result, test.name));
+        }
+        for chip in &view.provenance.ir_node_ids {
+            body.push_str(&format!("- {} {}\n", chip.kind, chip.label));
+        }
+        for op in &view.provenance.evidence_ops {
+            body.push_str(&format!("- {} {}\n", op.tool, op.summary));
+        }
+        body.push('\n');
+    }
+    if let Some(number) = issue_number(&format!("{title}\n{rationale}")) {
+        let line = format!("Closes #{number}");
+        if !body.contains(&line) {
+            body.push_str(&line);
+            body.push('\n');
+        }
+    }
+    body
+}
+
+fn issue_number(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'#' {
+            let start = index + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start {
+                if let Ok(number) = std::str::from_utf8(&bytes[start..end])
+                    .unwrap_or("")
+                    .parse::<u64>()
+                {
+                    if number > 0 {
+                        return Some(number);
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn slug(summary: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for ch in summary.chars() {
+        if out.len() >= 40 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            dash = false;
+        } else if !out.is_empty() && !dash {
+            out.push('-');
+            dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "change".to_string()
+    } else {
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review::feed::{EvidenceChipDto, OpChipDto, TestResultItemDto};
+
+    #[test]
+    fn sheet_starts_from_the_revision_and_posts_the_human_text() {
+        let mut view = ProjectionViewDto::default();
+        view.revision = 4;
+        view.tree_hash = "5fbd6dc6aa6b".into();
+        view.provenance.summary = "Fix issue 160".into();
+        view.provenance.rationale = "The gate was wrong. See #160.".into();
+        view.tests.push(TestResultItemDto {
+            id: "t1".into(),
+            name: "gate".into(),
+            result: "pass".into(),
+            ..TestResultItemDto::default()
+        });
+        view.provenance.ir_node_ids.push(EvidenceChipDto {
+            id: "n1".into(),
+            kind: "test".into(),
+            label: "gate passed".into(),
+            ..EvidenceChipDto::default()
+        });
+        view.provenance.evidence_ops.push(OpChipDto {
+            op_id: "op1".into(),
+            tool: "exec_test".into(),
+            summary: "cargo test gate".into(),
+        });
+        let mut draft = pr_defaults(&view, "main");
+        assert_eq!(draft.title, "Fix issue 160");
+        assert_eq!(draft.commit_message, "Fix issue 160");
+        assert_eq!(draft.head_branch, "petard/rev-4-fix-issue-160");
+        assert!(draft.body.contains("The gate was wrong."));
+        assert!(draft.body.contains("- pass gate"));
+        assert!(draft.body.contains("- test gate passed"));
+        assert!(draft.body.contains("- exec_test cargo test gate"));
+        assert!(draft.body.contains("Closes #160"));
+        draft.title = "Human title".into();
+        draft.body = "Human body".into();
+        let posted = confirmed_request(&draft, &view, None);
+        assert_eq!(posted["title"], "Human title");
+        assert_eq!(posted["body"], "Human body");
+        assert_eq!(posted["commit_message"], "Fix issue 160");
+        assert_eq!(posted["worktree_hash"], "5fbd6dc6aa6b");
+        assert!(posted.get("token").is_none());
+        assert!(!format!("{draft:?}").contains("ghp_"));
+        assert!(is_github_source("https://github.com/guzino/petard.git"));
+        assert!(!is_github_source(
+            "https://user:ghp_secret@github.com/guzino/petard.git"
+        ));
+        assert!(!is_github_source("https://example.com/guzino/petard"));
+    }
+}

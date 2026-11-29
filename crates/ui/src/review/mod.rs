@@ -11,6 +11,7 @@ pub mod feed;
 pub mod layout;
 pub mod navigator;
 pub mod pane;
+pub mod pr;
 pub mod steer;
 
 pub use feed::{spawn_review_poller, ReviewFeedState};
@@ -158,6 +159,18 @@ pub enum ReviewAction {
         revision: u32,
         mode: ExportMode,
     },
+    /// Human confirm of Commit and Create PR. The token is not stored here.
+    CreatePr {
+        project_id: String,
+        revision: u32,
+        worktree_hash: String,
+        base_branch: String,
+        head_branch: String,
+        commit_message: String,
+        title: String,
+        body: String,
+        draft: bool,
+    },
     Refresh,
 }
 
@@ -204,6 +217,17 @@ pub struct ReviewViewState {
     pub pending_restore_snap: Option<String>,
     /// Confirmation popup for deleting the newest stored revision.
     pub confirm_delete_last: bool,
+    /// The open project origin is a GitHub repository.
+    pub github_backed: bool,
+    /// Default base branch from the project, used when the sheet opens.
+    pub default_base_branch: String,
+    pub pr_open: bool,
+    pub pr_base: String,
+    pub pr_head: String,
+    pub pr_message: String,
+    pub pr_title: String,
+    pub pr_body: String,
+    pub pr_draft: bool,
     // Mutation status & 409 stale banner.
     pub stale_approve_error: Option<StaleApproveErrorDto>,
     pub action_in_flight: bool,
@@ -256,6 +280,15 @@ impl Default for ReviewViewState {
             snapshot_note: String::new(),
             pending_restore_snap: None,
             confirm_delete_last: false,
+            github_backed: false,
+            default_base_branch: "main".to_string(),
+            pr_open: false,
+            pr_base: String::new(),
+            pr_head: String::new(),
+            pr_message: String::new(),
+            pr_title: String::new(),
+            pr_body: String::new(),
+            pr_draft: false,
             stale_approve_error: None,
             action_in_flight: false,
             action_feedback: None,
@@ -328,6 +361,7 @@ impl ReviewViewState {
             || self.snapshot_open
             || self.pending_restore_snap.is_some()
             || self.confirm_delete_last
+            || self.pr_open
     }
 
     pub fn close_inline_forms(&mut self) {
@@ -342,6 +376,25 @@ impl ReviewViewState {
         self.snapshot_note.clear();
         self.pending_restore_snap = None;
         self.confirm_delete_last = false;
+        self.pr_open = false;
+        self.pr_base.clear();
+        self.pr_head.clear();
+        self.pr_message.clear();
+        self.pr_title.clear();
+        self.pr_body.clear();
+        self.pr_draft = false;
+    }
+
+    pub fn open_pr_form(&mut self, view: &ProjectionViewDto) {
+        let draft = pr::pr_defaults(view, &self.default_base_branch);
+        self.close_inline_forms();
+        self.pr_base = draft.base_branch;
+        self.pr_head = draft.head_branch;
+        self.pr_message = draft.commit_message;
+        self.pr_title = draft.title;
+        self.pr_body = draft.body;
+        self.pr_draft = draft.draft;
+        self.pr_open = true;
     }
 
     pub fn open_reject_form(&mut self) {
@@ -578,6 +631,32 @@ impl ReviewViewState {
                     ExportMode::Branch => "branch",
                 };
                 feed::post_export_async(revision, mode_str, Arc::clone(dirty), inbox);
+            }
+            ReviewAction::CreatePr {
+                project_id,
+                revision,
+                worktree_hash,
+                base_branch,
+                head_branch,
+                commit_message,
+                title,
+                body,
+                draft,
+            } => {
+                self.action_in_flight = true;
+                feed::post_create_pr_async(
+                    project_id,
+                    revision,
+                    worktree_hash,
+                    base_branch,
+                    head_branch,
+                    commit_message,
+                    title,
+                    body,
+                    draft,
+                    Arc::clone(dirty),
+                    inbox,
+                );
             }
             ReviewAction::Refresh => {
                 dirty.store(true, std::sync::atomic::Ordering::Release);
