@@ -3243,6 +3243,106 @@ async fn history_replay_skips_host_synthesized_assistant_texts() {
     }
 }
 
+// A later turn sees the prior tool calls and their results. Host tool-count lines are
+// not answers. "Turn failed" is replayed only when that turn's status is error.
+#[tokio::test]
+async fn history_replay_includes_tool_calls_and_a_real_failure() {
+    let (reply, bodies) = capture(script(vec![text_reply("ok")]));
+    let r = rig(reply, false, false).await;
+    {
+        let mut st = r.state.lock().await;
+        let prior = st.push_chat_msg(
+            "assistant",
+            "Completed 3 tool call(s).".into(),
+            Some("final"),
+            None,
+        );
+        let msg = st.chat_msg_mut(prior).unwrap();
+        msg.tool_steps = vec![
+            tool_step("launch", r#"{"binary":"a.out"}"#, r#"{"ok":true,"pid":7}"#),
+            tool_step("get_regs", "{}", r#"{"rax":"1"}"#),
+            tool_step("read_memory", r#"{"addr":"0x10"}"#, r#"{"bytes":"ab"}"#),
+        ];
+        st.push_chat_msg("user", "second ask".into(), None, None);
+        st.push_chat_msg(
+            "assistant",
+            "Turn failed: not really".into(),
+            Some("final"),
+            None,
+        );
+        st.push_chat_msg("user", "third ask".into(), None, None);
+        st.push_chat_msg(
+            "assistant",
+            "Turn failed: disk full".into(),
+            Some("error"),
+            None,
+        );
+    }
+    r.start("now").await;
+    r.finished().await;
+    let bodies = bodies.lock().unwrap().clone();
+    let raw = bodies[0].to_string();
+    assert!(!raw.contains("Completed 3 tool call(s)."), "{raw}");
+    assert!(!raw.contains("Turn failed: not really"), "{raw}");
+    assert!(raw.contains("Turn failed: disk full"), "{raw}");
+    for name in ["launch", "get_regs", "read_memory"] {
+        assert!(raw.contains(name), "{name} missing: {raw}");
+    }
+    assert!(raw.contains("rax"), "{raw}");
+    assert!(raw.contains("bytes"), "{raw}");
+}
+
+fn tool_step(name: &str, args: &str, output: &str) -> ChatToolStep {
+    ChatToolStep {
+        id: format!("c-{name}"),
+        op_id: None,
+        round: 1,
+        name: name.into(),
+        status: "ok".into(),
+        duration_ms: Some(1),
+        args_preview: Some(args.into()),
+        output_preview: Some(output.into()),
+    }
+}
+
+// get_regs does not stand in for maps or runtime_info. Each call hits the control
+// and returns that tool's payload, not the empty inspect stub.
+#[tokio::test]
+async fn maps_and_runtime_info_run_after_get_regs() {
+    let r = rig(
+        script(vec![
+            tools(&["launch", "get_regs", "maps", "runtime_info"]),
+            text_reply("done"),
+        ]),
+        false,
+        false,
+    )
+    .await;
+    r.start("inspect the target").await;
+    r.finished().await;
+    assert_eq!(r.executed(), ["launch", "get_regs", "maps", "runtime_info"]);
+    let st = r.state.lock().await;
+    let asst = st
+        .chat
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .expect("assistant");
+    for name in ["get_regs", "maps", "runtime_info"] {
+        let step = asst
+            .tool_steps
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("{name} missing: {:?}", asst.tool_steps));
+        let out = step.output_preview.as_deref().unwrap_or("");
+        assert!(
+            !out.contains("inspect context fresh"),
+            "{name} stubbed: {out}"
+        );
+        assert!(out.contains(name), "{name} payload: {out}");
+    }
+}
+
 // Facts H2/H3: compiled section after the playbook, facts_read, scoped attach after tool
 // results, and the change nudge after the agent edits AGENTS.md mid-turn.
 #[tokio::test]
