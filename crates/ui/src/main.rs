@@ -46,7 +46,7 @@ use ir_graph::IrFeedState;
 use memory::{MemoryAction, MemoryDeepLink};
 use review::{ReviewAction, ReviewFeedState, ReviewMode, ReviewViewState};
 use serde::Deserialize;
-use settings::{SettingsStore, StartPage, UiSettings};
+use settings::{ModelSettings, SettingsStore, StartPage, UiSettings};
 use settings_modal::{ModalContext, SettingsCategory, SettingsModalState};
 use shortcuts::ModalShortcutAction;
 use std::path::{Path, PathBuf};
@@ -3500,7 +3500,8 @@ fn sync_default_mode(
 }
 
 /// Re-posts saved model prefs once per host session. Skipped until the user has Applied,
-/// so a fresh install leaves the env config alone. The body has no API key.
+/// except a chat-rounds change, which is posted on its own. A fresh install leaves the
+/// env config alone. The body has no API key.
 fn sync_saved_model(
     status: &serde_json::Value,
     settings: &Arc<Mutex<UiSettings>>,
@@ -3518,11 +3519,15 @@ fn sync_saved_model(
         Ok(g) => g.model.clone(),
         Err(_) => return,
     };
-    if !prefs.applied {
+    let body = if prefs.applied {
+        prefs.post_body()
+    } else if prefs.rounds_set {
+        ModelSettings::chat_rounds_body(prefs.max_rounds)
+    } else {
         *last_session = Some(session);
         return;
-    }
-    match transport::post_model(&prefs.post_body()) {
+    };
+    match transport::post_model(&body) {
         Ok((code, _)) if (200..300).contains(&code) => {
             *last_session = Some(session);
         }
