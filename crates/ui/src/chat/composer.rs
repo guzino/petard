@@ -12,6 +12,7 @@
 use super::chips::{ChipKind, ChipShelf, ContextChip};
 use super::layout::{self, ComposerMetrics, Tier};
 use super::popover::{self, Mention, PopoverKey, PopoverState, SlashCommand};
+use super::welcome::{Readiness, WelcomeAction};
 use super::ComposerIntent;
 use crate::icons::{self, ChevronDir};
 use crate::theme::Tokens;
@@ -191,6 +192,11 @@ pub struct ComposerModel<'a> {
     pub mode_tooltip: String,
     pub model_label: String,
     pub model_tooltip: String,
+    /// Short status beside the model pill. Does not repeat the model name.
+    pub status_label: String,
+    pub status_tooltip: String,
+    pub status_kind: Readiness,
+    pub status_click: Option<WelcomeAction>,
     pub controls: ComposerControls,
     pub stop_enabled: bool,
     pub tier: Tier,
@@ -207,6 +213,8 @@ pub struct ComposerOutput {
     pub stop: bool,
     pub set_mode: Option<StepMode>,
     pub open_run_settings: bool,
+    pub open_connection_settings: bool,
+    pub init_chat: bool,
     /// Primary model id chosen from the menu.
     pub set_model: Option<ScopedValue>,
     /// `low`, `medium`, `high`, or `extra-high`.
@@ -614,7 +622,7 @@ fn toolbar_ui(
     let right_left = bar.right() - right_w;
     let left_clip = Rect::from_min_max(bar.min, Pos2::new(right_left - GAP, bar.max.y));
 
-    // Left cluster: mode pill, then read-only model label.
+    // Left cluster: mode, model, then the readiness dot and target.
     let mut x = bar.left();
     if let Some(mode) = m.mode {
         let label = mode_short_label(mode, m.tier);
@@ -676,8 +684,17 @@ fn toolbar_ui(
     } else {
         0.0
     };
+    let tail = effort_w + GAP + fast_w + if show_fast { GAP } else { 0.0 };
+    let avail = (left_clip.right() - x).max(0.0);
+    let status_room = (avail - tail - GAP).max(0.0);
+    let status = status_layout(ui, &m.status_label, compact, status_room);
+    let status_reserve = if status.width > 0.0 {
+        status.width + GAP
+    } else {
+        0.0
+    };
     if !m.model_label.is_empty() {
-        let reserved = effort_w + GAP + fast_w + if show_fast { GAP } else { 0.0 };
+        let reserved = tail + status_reserve;
         let room = (left_clip.right() - x - reserved).max(0.0);
         let max_label = room.min(if compact { 72.0 } else { 120.0 });
         let label = truncate_to_width(ui, &m.model_label, 11.5, (max_label - 22.0).max(0.0));
@@ -732,6 +749,44 @@ fn toolbar_ui(
                 && !menu_hovered(ui, model_menu_id())
             {
                 state.model_menu_open = false;
+            }
+        }
+        out.left_rects.push(r);
+        x = r.right() + GAP;
+    }
+    if status.width > 0.0 {
+        let r = Rect::from_min_size(
+            Pos2::new(x, cy - PILL_H * 0.5),
+            Vec2::new(status.width, PILL_H),
+        );
+        let clickable = m.status_click.is_some();
+        let resp = pill_button(ui, r.intersect(left_clip), "agents_status_pill", clickable)
+            .on_hover_text(&m.status_tooltip);
+        let p = ui.painter().with_clip_rect(left_clip);
+        if resp.hovered() {
+            p.rect_filled(r, CornerRadius::same(6), t.bg_elevated);
+        }
+        p.circle_filled(
+            Pos2::new(r.left() + 12.0, cy),
+            3.5,
+            status_color(t, m.status_kind),
+        );
+        if !status.label.is_empty() {
+            p.text(
+                Pos2::new(r.left() + 22.0, cy),
+                Align2::LEFT_CENTER,
+                &status.label,
+                FontId::proportional(11.5),
+                t.ink,
+            );
+        }
+        if resp.clicked() {
+            match m.status_click {
+                Some(WelcomeAction::OpenConnectionSettings) => {
+                    out.open_connection_settings = true;
+                }
+                Some(WelcomeAction::InitChat) => out.init_chat = true,
+                _ => {}
             }
         }
         out.left_rects.push(r);
@@ -951,6 +1006,46 @@ fn toolbar_ui(
             out.intent = Some(ComposerIntent::Send);
         }
         out.right_rects.push(r);
+    }
+}
+
+fn status_color(t: &Tokens, kind: Readiness) -> Color32 {
+    match kind {
+        Readiness::Offline => t.danger,
+        Readiness::NoSession => t.cyan,
+        Readiness::KeyNeeded => t.amber,
+        Readiness::Ready => t.ok,
+    }
+}
+
+struct StatusLayout {
+    width: f32,
+    label: String,
+}
+
+/// Dot plus a truncated label, capped like the other composer pills. A tight row
+/// keeps the dot and drops the words.
+fn status_layout(ui: &Ui, label: &str, compact: bool, max_w: f32) -> StatusLayout {
+    if label.is_empty() || max_w < 18.0 {
+        return StatusLayout {
+            width: 0.0,
+            label: String::new(),
+        };
+    }
+    let cap = if compact { 72.0 } else { 160.0 };
+    let budget = max_w.min(cap);
+    let text_room = (budget - 26.0).max(0.0);
+    if text_room < 12.0 {
+        return StatusLayout {
+            width: 22.0_f32.min(max_w),
+            label: String::new(),
+        };
+    }
+    let shown = truncate_to_width(ui, label, 11.5, text_room);
+    let width = (8.0 + 10.0 + 4.0 + text_w(ui, &shown, 11.5) + 8.0).min(budget);
+    StatusLayout {
+        width,
+        label: shown,
     }
 }
 
@@ -1290,6 +1385,10 @@ mod tests {
             mode_tooltip: String::new(),
             model_label: "grok-4-0709-very-long-model-name".into(),
             model_tooltip: String::new(),
+            status_label: "No target attached yet".into(),
+            status_tooltip: "Ready. No target attached yet".into(),
+            status_kind: Readiness::Ready,
+            status_click: None,
             controls: ComposerControls {
                 provider: "xai".into(),
                 provider_ready: true,
@@ -1606,6 +1705,100 @@ mod tests {
         assert!(h.state.model_menu_open);
         assert!(!out.open_run_settings);
         assert!(out.set_model.is_none());
+    }
+
+    fn painted_text(width: f32, m: &ComposerModel<'_>) -> (ComposerOutput, String) {
+        let mut h = Harness::new(width);
+        let t = Tokens::default();
+        let mut result = ComposerOutput::default();
+        let state = &mut h.state;
+        let draft = &mut h.draft;
+        let out = h.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 700.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let row_h = ui.fonts(|f| f.row_height(&text_font()));
+                    let metrics = layout::composer_metrics(state.rows, row_h, 700.0);
+                    let w = layout::column_width(ui.available_width());
+                    result = show(ui, &t, m, state, draft, false, metrics, w);
+                });
+            },
+        );
+        let mut texts = String::new();
+        for shape in out.shapes {
+            if let egui::Shape::Text(ts) = shape.shape {
+                texts.push_str(ts.galley.text());
+                texts.push('\n');
+            }
+        }
+        (result, texts)
+    }
+
+    #[test]
+    fn status_sits_beside_the_model_and_omits_the_model_name() {
+        for width in [686.0, 375.0] {
+            let mut m = model(
+                false,
+                if width < 620.0 {
+                    Tier::Compact
+                } else {
+                    Tier::Medium
+                },
+            );
+            m.status_label = "pid 40 hello-a-very-long-target-name".into();
+            m.status_tooltip = "Ready. pid 40 hello-a-very-long-target-name".into();
+            let (out, texts) = painted_text(width, &m);
+            assert!(
+                texts.contains("pid 40") || texts.contains("..."),
+                "{width}: {texts}"
+            );
+            assert!(!texts.contains("Ready - "), "{width}: {texts}");
+            assert!(out.left_rects.len() >= 3, "{width}: {:?}", out.left_rects);
+            let model_pill = out.left_rects[1];
+            let status = out.left_rects[2];
+            assert!(
+                status.left() >= model_pill.right() - 1.0,
+                "{width}: status {status:?} is not beside model {model_pill:?}"
+            );
+            for right in &out.right_rects {
+                assert!(
+                    !status.shrink(1.0).intersects(*right),
+                    "{width}: status overlaps {right:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn offline_status_opens_connection_settings() {
+        let mut h = Harness::new(900.0);
+        let mut m = model(false, Tier::Wide);
+        m.status_label = "Offline".into();
+        m.status_kind = Readiness::Offline;
+        m.status_click = Some(WelcomeAction::OpenConnectionSettings);
+        let out = h.frame(&m, vec![], false);
+        let status = out.left_rects[2];
+        let click = |pressed| Event::PointerButton {
+            pos: status.center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(
+            &m,
+            vec![Event::PointerMoved(status.center()), click(true)],
+            false,
+        );
+        let out = h.frame(
+            &m,
+            vec![Event::PointerMoved(status.center()), click(false)],
+            false,
+        );
+        assert!(out.open_connection_settings);
+        assert!(!out.init_chat);
     }
 
     #[test]
