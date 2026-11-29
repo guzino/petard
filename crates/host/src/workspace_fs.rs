@@ -180,6 +180,58 @@ pub fn read_file_range(
     }))
 }
 
+/// Uniform newline style. Mixed or newline-free text has no style.
+#[derive(Clone, Copy)]
+enum NewlineStyle {
+    Lf,
+    Crlf,
+}
+
+/// `Some` when every newline in `text` is the same style.
+fn newline_style(text: &str) -> Option<NewlineStyle> {
+    let crlf = text.matches("\r\n").count();
+    let line_feeds = text.matches('\n').count();
+    let carriage_returns = text.matches('\r').count();
+    if crlf > 0 && line_feeds == crlf && carriage_returns == crlf {
+        Some(NewlineStyle::Crlf)
+    } else if line_feeds > 0 && carriage_returns == 0 {
+        Some(NewlineStyle::Lf)
+    } else {
+        None
+    }
+}
+
+/// Rewrite `text` to `style` without doubling an existing CRLF.
+fn to_newline_style(text: &str, style: NewlineStyle) -> String {
+    match style {
+        NewlineStyle::Crlf => text.replace("\r\n", "\n").replace('\n', "\r\n"),
+        NewlineStyle::Lf => text.replace("\r\n", "\n"),
+    }
+}
+
+/// When an exact search misses only because line endings differ, return the
+/// search and replacement rewritten to the file's endings.
+fn normalized_line_endings(
+    existing: &str,
+    old_string: &str,
+    new_string: &str,
+) -> Option<(String, String)> {
+    let style = newline_style(existing)?;
+    let retry = match style {
+        // CRLF file, LF-only search (the ranged-read case: lines() drops CR).
+        NewlineStyle::Crlf => old_string.contains('\n') && !old_string.contains('\r'),
+        // LF file, CRLF search.
+        NewlineStyle::Lf => old_string.contains("\r\n"),
+    };
+    if !retry {
+        return None;
+    }
+    Some((
+        to_newline_style(old_string, style),
+        to_newline_style(new_string, style),
+    ))
+}
+
 pub fn patch_file(
     project_root: &Path,
     rel: &str,
@@ -210,7 +262,22 @@ pub fn patch_file(
     }
     let existing =
         fs::read_to_string(&full).with_context(|| format!("read UTF-8 {}", full.display()))?;
-    let matches = existing.matches(old_string).count();
+    // Exact match first. Only a total miss retries, and only by rewriting the
+    // search and replacement to the file's line endings. Disk bytes outside
+    // the edit, including the file's own endings, stay as they were.
+    let normalized = if existing.contains(old_string) {
+        None
+    } else {
+        normalized_line_endings(&existing, old_string, new_string)
+    };
+    let (search, replacement) = match &normalized {
+        Some((search, replacement)) => (search.as_str(), replacement.as_str()),
+        None => (old_string, new_string),
+    };
+    if search == replacement {
+        bail!("new_string must differ from old_string");
+    }
+    let matches = existing.matches(search).count();
     if matches == 0 {
         bail!("old_string not found in {}", display_rel(&clean));
     }
@@ -222,9 +289,9 @@ pub fn patch_file(
         );
     }
     let (updated, replacements) = if replace_all {
-        (existing.replace(old_string, new_string), matches)
+        (existing.replace(search, replacement), matches)
     } else {
-        (existing.replacen(old_string, new_string, 1), 1)
+        (existing.replacen(search, replacement, 1), 1)
     };
     if updated.len() > MAX_WRITE_BYTES {
         bail!(
@@ -444,6 +511,62 @@ mod tests {
 
         // Path traversal is rejected.
         assert!(patch_file(&root, "../escape.rs", "a", "b", false).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patch_file_aligns_search_to_file_line_endings() {
+        let root = scratch("patch-newlines");
+
+        // CRLF file. A ranged read drops CR, then an LF patch must keep CRLF.
+        fs::write(root.join("codec.c"), "alpha\r\nbeta\r\ngamma\r\n").unwrap();
+        let ranged = read_file_range(&root, "codec.c", Some(2), Some(2)).unwrap();
+        assert_eq!(ranged["content"], "beta\ngamma");
+        let patched = patch_file(
+            &root,
+            "codec.c",
+            ranged["content"].as_str().unwrap(),
+            "beta\ndelta",
+            false,
+        )
+        .unwrap();
+        assert_eq!(patched["replacements"], 1);
+        assert_eq!(
+            fs::read(root.join("codec.c")).unwrap(),
+            b"alpha\r\nbeta\r\ndelta\r\n"
+        );
+
+        // Exact CRLF search still wins and is not rewritten.
+        fs::write(root.join("exact.c"), "one\r\ntwo\r\n").unwrap();
+        patch_file(&root, "exact.c", "one\r\ntwo", "one\r\nTWO", false).unwrap();
+        assert_eq!(fs::read(root.join("exact.c")).unwrap(), b"one\r\nTWO\r\n");
+
+        // Ambiguous LF matches on a CRLF file fail unless replace_all.
+        fs::write(root.join("dup.c"), "keep foo();\r\nkeep foo();\r\n").unwrap();
+        let ambig = patch_file(&root, "dup.c", "keep foo();\n", "keep bar();\n", false)
+            .unwrap_err()
+            .to_string();
+        assert!(ambig.contains("matched 2 times"), "{ambig}");
+        assert_eq!(
+            fs::read(root.join("dup.c")).unwrap(),
+            b"keep foo();\r\nkeep foo();\r\n"
+        );
+        let all = patch_file(&root, "dup.c", "keep foo();\n", "keep bar();\n", true).unwrap();
+        assert_eq!(all["replacements"], 2);
+        assert_eq!(
+            fs::read(root.join("dup.c")).unwrap(),
+            b"keep bar();\r\nkeep bar();\r\n"
+        );
+
+        // LF file patched with CRLF strings keeps LF.
+        fs::write(root.join("lib.rs"), "alpha\nbeta\ngamma\n").unwrap();
+        let lf = patch_file(&root, "lib.rs", "beta\r\ngamma", "beta\r\ndelta", false).unwrap();
+        assert_eq!(lf["replacements"], 1);
+        assert_eq!(
+            fs::read(root.join("lib.rs")).unwrap(),
+            b"alpha\nbeta\ndelta\n"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
