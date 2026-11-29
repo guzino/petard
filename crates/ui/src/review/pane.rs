@@ -19,6 +19,7 @@ use crate::review::layout::{
 use crate::review::navigator::draw_change_story;
 use crate::review::steer::{
     draw_steer_action_row, draw_steer_upper_chrome, handle_review_shortcuts,
+    steer_action_row_height,
 };
 use crate::review::{DiffLayoutPref, ReviewAction, ReviewMode, ReviewTab, ReviewViewState};
 use crate::theme::Tokens;
@@ -31,8 +32,8 @@ use std::time::Duration;
 
 const TOP_BAR_HEIGHT: f32 = 52.0;
 const FOOTER_HEIGHT: f32 = 56.0;
-/// Exact fixed height reserved at the very bottom for the sticky Steer action row (`Reject`,
-/// `+ Constraint`, `Approve rev N` / `Approved + Export v`) + its top hairline.
+/// One-line height of the sticky Steer action row. A narrow pane uses
+/// `steer_action_row_height`, which is at least this tall.
 pub const STEER_ACTION_ROW_HEIGHT: f32 = 40.0;
 /// Minimum diff viewport height preserved whenever the panel has room above the sticky action row.
 pub const MIN_DIFF_BODY_HEIGHT: f32 = 96.0;
@@ -41,14 +42,17 @@ pub const MIN_DIFF_BODY_HEIGHT: f32 = 96.0;
 /// `(body_h, upper_bottom_cap_h, action_row_h)` with the strict invariant:
 /// `body_h + upper_bottom_cap_h + action_row_h <= avail_h`.
 ///
-/// The sticky Steer action row ALWAYS receives `STEER_ACTION_ROW_HEIGHT` (clamped only if the
-/// entire remaining panel is shorter than 40 px), the diff body retains at least
-/// `MIN_DIFF_BODY_HEIGHT` whenever possible, and the growable accountability + inline-form strip
-/// gets its exact last-frame measured height up to the remaining budget (scrolling smoothly if
-/// constrained). Zero hardcoded form/row height guesses, zero footer clipping.
-pub fn split_review_vertical_budget(avail_h: f32, measured_upper_h: f32) -> (f32, f32, f32) {
+/// The sticky Steer action row receives at least `STEER_ACTION_ROW_HEIGHT`. A narrow pane passes
+/// a taller `action_need` so wrapped labels are not clipped. The diff body retains at least
+/// `MIN_DIFF_BODY_HEIGHT` whenever possible, and the growable accountability strip gets its
+/// last-frame measured height up to the remaining budget.
+pub fn split_review_vertical_budget(
+    avail_h: f32,
+    measured_upper_h: f32,
+    action_need: f32,
+) -> (f32, f32, f32) {
     let avail = avail_h.max(0.0);
-    let action_h = STEER_ACTION_ROW_HEIGHT.min(avail);
+    let action_h = action_need.max(STEER_ACTION_ROW_HEIGHT).min(avail);
     let rem_after_action = (avail - action_h).max(0.0);
     let max_upper = (rem_after_action - MIN_DIFF_BODY_HEIGHT).max(0.0);
     let upper_h = measured_upper_h.max(0.0).min(max_upper);
@@ -490,8 +494,14 @@ fn draw_open_review_body(
     //   3) Bottom accountability + Steer island (`bottom_margin.sum().y + upper_cap_h + action_h`)
     let avail_h = ui.available_height();
     let usable_h = (avail_h - gutter_y - bottom_margin.sum().y).max(0.0);
+    let bottom_inner_w = (body_w - bottom_margin.sum().x).max(1.0);
+    let approved = matches!(
+        view.status,
+        ProjectionStatus::Approved | ProjectionStatus::Exported
+    );
+    let action_need = steer_action_row_height(bottom_inner_w, approved);
     let (body_outer_h, upper_cap_h, action_h) =
-        split_review_vertical_budget(usable_h, state.measured_upper_bottom_h);
+        split_review_vertical_budget(usable_h, state.measured_upper_bottom_h, action_need);
 
     let mut fold_req: Option<FoldExpandRequest> = None;
     let mut measured_upper_h = 0.0_f32;
@@ -657,7 +667,6 @@ fn draw_open_review_body(
     ui.add_space(gutter_y);
 
     // Island 3: Bottom Accountability strip + upper Steer chrome + sticky primary Steer row.
-    let bottom_inner_w = (body_w - bottom_margin.sum().x).max(1.0);
     let bottom_inner_h = (upper_cap_h + action_h).max(1.0);
     crate::shell::island_frame(t, bottom_margin).show(ui, |ui| {
         ui.set_min_size(Vec2::new(bottom_inner_w, bottom_inner_h));
@@ -990,14 +999,16 @@ mod tests {
     #[test]
     fn vertical_budget_never_overflows_or_clips_steer_action_row() {
         // Resting docked panel at 1280x800 (~560 px available below header + provenance).
-        let (body, upper, action) = split_review_vertical_budget(560.0, 96.0);
+        let (body, upper, action) =
+            split_review_vertical_budget(560.0, 96.0, STEER_ACTION_ROW_HEIGHT);
         assert!((body + upper + action - 560.0).abs() < 1e-4);
         assert_eq!(action, STEER_ACTION_ROW_HEIGHT);
         assert_eq!(upper, 96.0);
         assert!(body >= 400.0);
 
         // Tall expanded bottom chrome (+ Constraint + 2-row evidence + 12 tests = 420 px).
-        let (body, upper, action) = split_review_vertical_budget(560.0, 420.0);
+        let (body, upper, action) =
+            split_review_vertical_budget(560.0, 420.0, STEER_ACTION_ROW_HEIGHT);
         assert!((body + upper + action - 560.0).abs() < 1e-4);
         assert_eq!(action, STEER_ACTION_ROW_HEIGHT);
         assert!(body >= MIN_DIFF_BODY_HEIGHT);
@@ -1006,7 +1017,8 @@ mod tests {
         // Extreme overflow case (650 px measured bottom chrome in a 460 px viewport):
         // upper chrome is capped so diff body keeps MIN_DIFF_BODY_HEIGHT and Steer action row
         // still receives its full STEER_ACTION_ROW_HEIGHT with zero overflow.
-        let (body, upper, action) = split_review_vertical_budget(460.0, 650.0);
+        let (body, upper, action) =
+            split_review_vertical_budget(460.0, 650.0, STEER_ACTION_ROW_HEIGHT);
         assert!((body + upper + action - 460.0).abs() < 1e-4);
         assert_eq!(action, STEER_ACTION_ROW_HEIGHT);
         assert_eq!(body, MIN_DIFF_BODY_HEIGHT);
@@ -1016,11 +1028,19 @@ mod tests {
         );
 
         // Very short window (120 px remaining): action row still fits without overflowing.
-        let (body, upper, action) = split_review_vertical_budget(120.0, 260.0);
+        let (body, upper, action) =
+            split_review_vertical_budget(120.0, 260.0, STEER_ACTION_ROW_HEIGHT);
         assert!(body + upper + action <= 120.0 + 1e-4);
         assert_eq!(action, STEER_ACTION_ROW_HEIGHT);
         assert_eq!(upper, 0.0);
         assert_eq!(body, 80.0);
+
+        let tall = crate::review::steer::steer_action_row_height(300.0, false);
+        assert!(tall > STEER_ACTION_ROW_HEIGHT);
+        let (body, upper, action) = split_review_vertical_budget(560.0, 96.0, tall);
+        assert!((body + upper + action - 560.0).abs() < 1e-4);
+        assert_eq!(action, tall);
+        assert_eq!(upper, 96.0);
     }
 
     fn sample_active_projection() -> ProjectionViewDto {
