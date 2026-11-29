@@ -890,6 +890,7 @@ pub fn post_model_key_clear() -> Result<(u16, Value), String> {
 }
 
 /// `POST /api/host/model/key`. Takes ownership of the key so the caller can drop its copy.
+/// The returned error never includes the key text.
 pub fn post_model_key(mut key: String) -> Result<(u16, Value), String> {
     let trimmed = key.trim().to_string();
     key.clear();
@@ -898,11 +899,47 @@ pub fn post_model_key(mut key: String) -> Result<(u16, Value), String> {
     if trimmed.is_empty() {
         return Err("api_key is empty".into());
     }
-    post_host_json(
+    let result = post_host_json(
         "/api/host/model/key",
         "/model/key",
-        json!({ "api_key": trimmed }),
-    )
+        json!({ "api_key": trimmed.clone() }),
+    );
+    match result {
+        Ok((code, val)) => {
+            if response_echoes_secret(&val, &trimmed) {
+                Err("response included a secret".into())
+            } else {
+                Ok((code, val))
+            }
+        }
+        Err(e) => Err(scrub_secret(&e, &trimmed)),
+    }
+}
+
+fn response_echoes_secret(val: &Value, secret: &str) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    ["error", "message"].iter().any(|name| {
+        obj.get(*name)
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains(secret))
+    })
+}
+
+fn scrub_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() || !text.contains(secret) {
+        return text.to_string();
+    }
+    let shown = text.replace(secret, "[redacted]");
+    if shown.trim().is_empty() {
+        "request failed".into()
+    } else {
+        shown
+    }
 }
 
 fn post_host_json(
@@ -3417,6 +3454,24 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("secret"), "{err}");
         assert!(!err.contains("sk-sentinel"), "{err}");
+    }
+
+    #[test]
+    fn scrub_secret_strips_the_key_from_an_error() {
+        let shown = scrub_secret(
+            "connection failed for sk-sentinel-do-not-leak",
+            "sk-sentinel-do-not-leak",
+        );
+        assert!(!shown.contains("sk-sentinel"), "{shown}");
+        assert!(shown.contains("[redacted]"), "{shown}");
+        assert!(!response_echoes_secret(
+            &json!({ "provider": "xai", "message": "Key is set." }),
+            "xai",
+        ));
+        assert!(response_echoes_secret(
+            &json!({ "error": "rejected sk-sentinel-do-not-leak" }),
+            "sk-sentinel-do-not-leak",
+        ));
     }
 
     fn glyph_bounds(kind: TransportButtonKind) -> Rect {

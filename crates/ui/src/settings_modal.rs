@@ -13,9 +13,9 @@ use crate::endpoints;
 use crate::icons;
 use crate::ir_graph::IrFeedState;
 use crate::settings::{
-    self, ConnectionSettings, DisplaySettings, LayoutSettings, ModelPublicView, ModelSettings,
-    RunSettings, SettingsStore, StartPage, StopBehavior, UiSettings, CODE_FONT_MAX, CODE_FONT_MIN,
-    MODEL_PROVIDERS, MODEL_ROUNDS_MAX, UI_SCALE_MAX, UI_SCALE_MIN,
+    self, ConnectionSettings, DisplaySettings, KeyPost, LayoutSettings, ModelPublicView,
+    ModelSettings, PopupKeys, RunSettings, SettingsStore, StartPage, StopBehavior, UiSettings,
+    CODE_FONT_MAX, CODE_FONT_MIN, MODEL_PROVIDERS, MODEL_ROUNDS_MAX, UI_SCALE_MAX, UI_SCALE_MIN,
 };
 use crate::shortcuts::{ShortcutScope, SHORTCUTS};
 use crate::theme::Tokens;
@@ -155,8 +155,11 @@ pub struct SettingsModalState {
     pub staged_fast: String,
     pub staged_base: String,
     pub staged_rounds: u32,
-    /// Typed key. Cleared on Save, Clear, and when the modal closes. Never written to settings.
+    /// Unsent key text. Cleared on Save, Clear, a provider change, and when the modal closes.
+    /// Never written to settings.
     pub key_draft: String,
+    /// Keys already saved in this window, one per provider. Not settings.json and not an OS store.
+    pub provider_keys: Arc<Mutex<PopupKeys>>,
     pub model_in_flight: Arc<AtomicBool>,
     pub model_result: Arc<Mutex<Option<TestOutcome>>>,
     pub model_live: Arc<Mutex<Option<ModelPublicView>>>,
@@ -183,6 +186,7 @@ impl Default for SettingsModalState {
             staged_base: String::new(),
             staged_rounds: 8,
             key_draft: String::new(),
+            provider_keys: Arc::new(Mutex::new(PopupKeys::default())),
             model_in_flight: Arc::new(AtomicBool::new(false)),
             model_result: Arc::new(Mutex::new(None)),
             model_live: Arc::new(Mutex::new(None)),
@@ -1146,8 +1150,16 @@ fn draw_run_page(
         });
         state.stage_model(&ModelSettings::default());
         state.key_draft.clear();
+        let clear_host_key = state
+            .provider_keys
+            .lock()
+            .map(|mut keys| keys.forget_all())
+            .unwrap_or(false);
         effect.settings_changed = true;
         spawn_rounds_post(8, ui.ctx().clone());
+        if clear_host_key {
+            spawn_model_key(state, ui.ctx().clone(), "stub", None);
+        }
     }
 }
 
@@ -1205,6 +1217,7 @@ fn draw_model_section(
         |ui| {
             ui.label(RichText::new(live_line).size(12.0).color(t.ink));
             ui.add_space(4.0);
+            let before = state.staged_provider.clone();
             egui::ComboBox::from_id_salt("settings_model_provider")
                 .selected_text(&state.staged_provider)
                 .width(ui.available_width().min(180.0))
@@ -1213,6 +1226,7 @@ fn draw_model_section(
                         ui.selectable_value(&mut state.staged_provider, (*id).to_string(), *id);
                     }
                 });
+            clear_draft_if_provider_changed(state, &before);
         },
     );
 
@@ -1291,7 +1305,7 @@ fn draw_model_section(
         t,
         "Apply model",
         SourceTag::Host,
-        "Posts the fields above. The API key is not included.",
+        "Posts the fields above. The key, if this window has one for the provider, is sent on its own route.",
         |ui| {
             ui.horizontal_wrapped(|ui| {
                 let ctx = ui.ctx().clone();
@@ -1314,12 +1328,9 @@ fn draw_model_section(
             t,
             "API key",
             SourceTag::Host,
-            "Masked. Save sends it to the host and clears this box. It is not stored in settings.json.",
+            "Masked. Save keeps it in this window for the selected provider and sends it to the host. It is not written to settings.json or an OS keystore.",
             |ui| {
-                let key_status = live
-                    .as_ref()
-                    .map(ModelPublicView::key_label)
-                    .unwrap_or("No key");
+                let key_status = key_status_line(state, live.as_ref());
                 ui.label(RichText::new(key_status).size(12.0).color(t.ink));
                 ui.add_space(4.0);
                 let w = (ui.available_width() - 4.0).clamp(120.0, 280.0);
@@ -1338,16 +1349,36 @@ fn draw_model_section(
                         .clicked()
                     {
                         let key = std::mem::take(&mut state.key_draft);
-                        spawn_model_key(state, ctx.clone(), Some(key));
+                        let provider = state.staged_provider.clone();
+                        let remembered = state
+                            .provider_keys
+                            .lock()
+                            .map(|mut keys| keys.remember(&provider, &key))
+                            .unwrap_or(false);
+                        if remembered {
+                            spawn_model_key(state, ctx.clone(), &provider, Some(key));
+                        }
                     }
                     if ui
                         .add_enabled(!busy, egui::Button::new("Clear key"))
                         .clicked()
                     {
                         state.key_draft.clear();
-                        spawn_model_key(state, ctx, None);
+                        let provider = state.staged_provider.clone();
+                        if let Ok(mut keys) = state.provider_keys.lock() {
+                            keys.forget(&provider);
+                        }
+                        spawn_model_key(state, ctx, &provider, None);
                     }
                 });
+                if let Some(caption) = state
+                    .provider_keys
+                    .lock()
+                    .ok()
+                    .and_then(|keys| keys.held_caption())
+                {
+                    ui.label(RichText::new(caption).size(11.0).color(t.muted));
+                }
             },
         );
     }
@@ -1390,10 +1421,50 @@ fn apply_staged_model(
     mctx.store.update(|s| s.model = saved.clone());
     mctx.store.flush();
     state.stage_model(&saved);
-    spawn_model_post(state, ctx, saved.post_body());
+    let provider = saved.provider.clone();
+    let source = state
+        .model_live
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|v| v.key_source.clone()));
+    let follow = state
+        .provider_keys
+        .lock()
+        .map(|keys| keys.on_apply(&provider, source.as_deref()))
+        .unwrap_or(KeyPost::Leave);
+    spawn_model_post(state, ctx, saved.post_body(), follow, provider);
 }
 
-fn spawn_model_post(state: &SettingsModalState, ctx: egui::Context, body: serde_json::Value) {
+fn clear_draft_if_provider_changed(state: &mut SettingsModalState, before: &str) {
+    if state.staged_provider != before {
+        state.key_draft.clear();
+    }
+}
+
+fn key_status_line(state: &SettingsModalState, live: Option<&ModelPublicView>) -> String {
+    let held = state
+        .provider_keys
+        .lock()
+        .map(|keys| keys.has(&state.staged_provider))
+        .unwrap_or(false);
+    if held {
+        return "Key set".into();
+    }
+    if let Some(view) = live {
+        if view.provider == state.staged_provider && view.key_configured {
+            return view.key_label().to_string();
+        }
+    }
+    "No key".into()
+}
+
+fn spawn_model_post(
+    state: &SettingsModalState,
+    ctx: egui::Context,
+    body: serde_json::Value,
+    follow: KeyPost,
+    provider: String,
+) {
     if state
         .model_in_flight
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1407,6 +1478,7 @@ fn spawn_model_post(state: &SettingsModalState, ctx: egui::Context, body: serde_
     let in_flight = Arc::clone(&state.model_in_flight);
     let slot = Arc::clone(&state.model_result);
     let live = Arc::clone(&state.model_live);
+    let keys = Arc::clone(&state.provider_keys);
     std::thread::spawn(move || {
         let outcome = match crate::transport::post_model(&body) {
             Ok((code, val)) if (200..300).contains(&code) => {
@@ -1415,7 +1487,10 @@ fn spawn_model_post(state: &SettingsModalState, ctx: egui::Context, body: serde_
                         *g = Some(view);
                     }
                 }
-                TestOutcome::Ok("Applied".into())
+                match follow_key(&keys, &live, &provider, follow) {
+                    Ok(()) => TestOutcome::Ok("Applied".into()),
+                    Err(e) => TestOutcome::Err(e),
+                }
             }
             Ok((code, val)) => {
                 let err = val
@@ -1432,6 +1507,50 @@ fn spawn_model_post(state: &SettingsModalState, ctx: egui::Context, body: serde_
         in_flight.store(false, Ordering::Release);
         ctx.request_repaint();
     });
+}
+
+fn follow_key(
+    keys: &Arc<Mutex<PopupKeys>>,
+    live: &Arc<Mutex<Option<ModelPublicView>>>,
+    provider: &str,
+    follow: KeyPost,
+) -> Result<(), String> {
+    let result = match follow {
+        KeyPost::Leave => return Ok(()),
+        KeyPost::Set(key) => crate::transport::post_model_key(key),
+        KeyPost::Clear => crate::transport::post_model_key_clear(),
+    };
+    match result {
+        Ok((code, val)) if (200..300).contains(&code) => {
+            if let Some(view) = ModelPublicView::from_json(&val) {
+                if let Ok(mut g) = live.lock() {
+                    *g = Some(view);
+                }
+            }
+            if let Ok(mut g) = keys.lock() {
+                if follow_was_clear(&val) {
+                    g.note_cleared();
+                } else {
+                    g.note_posted(provider);
+                }
+            }
+            Ok(())
+        }
+        Ok((code, val)) => {
+            let err = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("request rejected");
+            Err(format!("HTTP {code}: {err}"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn follow_was_clear(val: &serde_json::Value) -> bool {
+    val.get("key_configured")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
 }
 
 fn spawn_model_test(state: &SettingsModalState, ctx: egui::Context) {
@@ -1479,7 +1598,12 @@ fn spawn_model_test(state: &SettingsModalState, ctx: egui::Context) {
     });
 }
 
-fn spawn_model_key(state: &SettingsModalState, ctx: egui::Context, key: Option<String>) {
+fn spawn_model_key(
+    state: &SettingsModalState,
+    ctx: egui::Context,
+    provider: &str,
+    key: Option<String>,
+) {
     if state
         .model_in_flight
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1490,6 +1614,9 @@ fn spawn_model_key(state: &SettingsModalState, ctx: egui::Context, key: Option<S
     let in_flight = Arc::clone(&state.model_in_flight);
     let slot = Arc::clone(&state.model_result);
     let live = Arc::clone(&state.model_live);
+    let keys = Arc::clone(&state.provider_keys);
+    let provider = provider.to_string();
+    let clearing = key.is_none();
     std::thread::spawn(move || {
         let result = match key {
             Some(k) => crate::transport::post_model_key(k),
@@ -1501,6 +1628,13 @@ fn spawn_model_key(state: &SettingsModalState, ctx: egui::Context, key: Option<S
                     let message = view.key_label().to_string();
                     if let Ok(mut g) = live.lock() {
                         *g = Some(view);
+                    }
+                    if let Ok(mut g) = keys.lock() {
+                        if clearing {
+                            g.note_cleared();
+                        } else {
+                            g.note_posted(&provider);
+                        }
                     }
                     TestOutcome::Ok(message)
                 } else {
@@ -2578,6 +2712,49 @@ mod tests {
         let saved = serde_json::to_string(&store.get()).unwrap();
         assert!(!saved.contains("sk-sentinel"));
         assert!(!saved.contains("api_key"));
+    }
+
+    #[test]
+    fn run_page_keeps_one_key_per_provider_in_the_window_only() {
+        let (mut store, _) = SettingsStore::open(None);
+        store.update(|s| s.model.provider = "openai".into());
+        let mut state = SettingsModalState::default();
+        state.open_to(SettingsCategory::Run, &store.get());
+        state.staged_provider = "xai".into();
+        state.key_draft = "sk-draft-sentinel".into();
+        clear_draft_if_provider_changed(&mut state, "openai");
+        assert!(state.key_draft.is_empty());
+        {
+            let mut keys = state.provider_keys.lock().expect("keys");
+            assert!(keys.remember("openai", "sk-openai-sentinel"));
+            assert!(keys.remember("xai", "sk-xai-sentinel"));
+            assert!(keys.remember("openrouter", "sk-openrouter-sentinel"));
+        }
+        state.staged_provider = "openai".into();
+        let texts = run_page_full_texts(&mut store, &mut state);
+        assert!(texts.iter().any(|s| s == "Key set"), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|s| s == "In this window: openai, xai, openrouter"),
+            "{texts:?}"
+        );
+        for secret in [
+            "sk-openai-sentinel",
+            "sk-xai-sentinel",
+            "sk-openrouter-sentinel",
+            "sk-draft-sentinel",
+        ] {
+            assert!(
+                texts.iter().all(|s| !s.contains(secret)),
+                "{secret} leaked into the page: {texts:?}"
+            );
+        }
+        let saved = serde_json::to_string(&store.get()).unwrap();
+        assert!(!saved.contains("sk-"));
+        assert!(!saved.contains("api_key"));
+        let dumped = format!("{:?}", state.provider_keys.lock().expect("keys"));
+        assert!(!dumped.contains("sk-"), "{dumped}");
     }
 
     #[test]

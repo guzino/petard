@@ -9,6 +9,7 @@ use crate::endpoints::{self, Endpoints};
 use crate::transport::StepMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -185,6 +186,138 @@ impl ModelPublicView {
             "Key set"
         } else {
             "No key"
+        }
+    }
+}
+
+/// What Apply should do with the host key after the non-secret model post.
+/// `Set` owns a copy of the key. `Debug` redacts it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum KeyPost {
+    Leave,
+    Set(String),
+    Clear,
+}
+
+impl std::fmt::Debug for KeyPost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeyPost::Leave => f.write_str("Leave"),
+            KeyPost::Clear => f.write_str("Clear"),
+            KeyPost::Set(_) => f.write_str("Set(redacted)"),
+        }
+    }
+}
+
+/// Keys typed in the Settings popup, one per live provider.
+///
+/// This is the key store until a concrete cross-platform secret store exists.
+/// It is process memory only: not `settings.json`, not an OS credential manager,
+/// and not written to logs. `Debug` lists provider names and omits the values.
+#[derive(Clone, Default)]
+pub struct PopupKeys {
+    by_provider: BTreeMap<String, String>,
+    /// Provider whose key this popup last successfully posted. `None` after a clear.
+    posted_provider: Option<String>,
+}
+
+impl std::fmt::Debug for PopupKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PopupKeys")
+            .field("providers", &self.held())
+            .field("posted_provider", &self.posted_provider)
+            .finish()
+    }
+}
+
+fn popup_provider(provider: &str) -> String {
+    provider.trim().to_ascii_lowercase()
+}
+
+fn popup_provider_takes_a_key(provider: &str) -> bool {
+    matches!(provider, "openai" | "xai" | "openrouter")
+}
+
+impl PopupKeys {
+    /// Remember `key` for `provider`. Returns false when the provider takes no key
+    /// or the value is empty, too long, or has a control character.
+    pub fn remember(&mut self, provider: &str, key: &str) -> bool {
+        let provider = popup_provider(provider);
+        if !popup_provider_takes_a_key(&provider) {
+            return false;
+        }
+        let key = key.trim();
+        if key.is_empty() || key.len() > 512 || key.chars().any(char::is_control) {
+            return false;
+        }
+        self.by_provider.insert(provider, key.to_string());
+        true
+    }
+
+    /// Drop the remembered key. The posted marker stays until `note_cleared`, so a
+    /// failed clear can be retried.
+    pub fn forget(&mut self, provider: &str) {
+        self.by_provider.remove(&popup_provider(provider));
+    }
+
+    /// Drop every remembered key. True when the host may still hold one we posted.
+    pub fn forget_all(&mut self) -> bool {
+        self.by_provider.clear();
+        self.posted_provider.is_some()
+    }
+
+    pub fn has(&self, provider: &str) -> bool {
+        self.by_provider.contains_key(&popup_provider(provider))
+    }
+
+    pub fn held(&self) -> Vec<&'static str> {
+        MODEL_PROVIDERS
+            .iter()
+            .copied()
+            .filter(|id| self.by_provider.contains_key(*id))
+            .collect()
+    }
+
+    pub fn held_caption(&self) -> Option<String> {
+        let names = self.held();
+        if names.is_empty() {
+            None
+        } else {
+            Some(format!("In this window: {}", names.join(", ")))
+        }
+    }
+
+    pub fn note_posted(&mut self, provider: &str) {
+        let provider = popup_provider(provider);
+        if popup_provider_takes_a_key(&provider) {
+            self.posted_provider = Some(provider);
+        }
+    }
+
+    pub fn note_cleared(&mut self) {
+        self.posted_provider = None;
+    }
+
+    /// After a non-secret Apply. `host_key_source` is the public `key_source`
+    /// (`env`, `settings`, `none`), or `None` when the host view has not arrived.
+    /// A remembered key is sent unless this popup already posted it and the host
+    /// still reports `settings`. A posted key is cleared when this provider has
+    /// none, so one provider's key is not reused for another. Env is left alone
+    /// when this popup never posted a key.
+    pub fn on_apply(&self, provider: &str, host_key_source: Option<&str>) -> KeyPost {
+        let provider = popup_provider(provider);
+        if let Some(key) = self.by_provider.get(&provider) {
+            let already = self.posted_provider.as_deref() == Some(provider.as_str())
+                && host_key_source == Some("settings");
+            if already {
+                KeyPost::Leave
+            } else {
+                KeyPost::Set(key.clone())
+            }
+        } else if self.posted_provider.is_some() {
+            KeyPost::Clear
+        } else {
+            KeyPost::Leave
         }
     }
 }
@@ -831,6 +964,54 @@ mod tests {
         assert!(fresh_window_requested(Some(" TRUE ")));
         assert!(!fresh_window_requested(Some("0")));
         assert!(!fresh_window_requested(None));
+    }
+
+    #[test]
+    fn popup_keys_stay_out_of_debug_and_swap_on_apply() {
+        let mut keys = PopupKeys::default();
+        assert!(!keys.remember("stub", "sk-openai-sentinel"));
+        assert!(keys.remember("openai", "sk-openai-sentinel"));
+        assert!(keys.remember("xai", "  sk-xai-sentinel  "));
+        assert!(!keys.remember("openrouter", "bad\nkey"));
+        assert_eq!(keys.held(), vec!["openai", "xai"]);
+        assert_eq!(
+            keys.held_caption().as_deref(),
+            Some("In this window: openai, xai")
+        );
+        let dumped = format!("{keys:?}");
+        assert!(!dumped.contains("sk-openai-sentinel"), "{dumped}");
+        assert!(!dumped.contains("sk-xai-sentinel"), "{dumped}");
+        assert!(
+            dumped.contains("openai") && dumped.contains("xai"),
+            "{dumped}"
+        );
+
+        match keys.on_apply("openai", Some("env")) {
+            KeyPost::Set(k) => assert_eq!(k, "sk-openai-sentinel"),
+            other => panic!("expected set, got {other:?}"),
+        }
+        keys.note_posted("openai");
+        assert_eq!(keys.on_apply("openai", Some("settings")), KeyPost::Leave);
+        assert!(
+            matches!(keys.on_apply("openai", Some("none")), KeyPost::Set(_)),
+            "a host that lost the key is posted again"
+        );
+        match keys.on_apply("xai", Some("settings")) {
+            KeyPost::Set(k) => assert_eq!(k, "sk-xai-sentinel"),
+            other => panic!("expected the xai key, got {other:?}"),
+        }
+        assert_eq!(keys.on_apply("stub", Some("settings")), KeyPost::Clear);
+        keys.forget("xai");
+        keys.note_cleared();
+        match keys.on_apply("openai", Some("env")) {
+            KeyPost::Set(k) => assert_eq!(k, "sk-openai-sentinel"),
+            other => panic!("openai is still held, got {other:?}"),
+        }
+        keys.forget("openai");
+        assert_eq!(keys.on_apply("openai", Some("env")), KeyPost::Leave);
+        let saved = serde_json::to_string(&UiSettings::default()).unwrap();
+        assert!(!saved.contains("sk-openai-sentinel"));
+        assert!(!saved.contains("sk-xai-sentinel"));
     }
 
     #[test]
