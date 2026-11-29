@@ -90,6 +90,7 @@ async fn record_tool_step_start(
     call_id: &str,
     name: &str,
     args: &Value,
+    extra_content: Option<Value>,
 ) {
     let args_preview = serde_json::to_string(args)
         .ok()
@@ -106,6 +107,7 @@ async fn record_tool_step_start(
             duration_ms: None,
             args_preview,
             output_preview: None,
+            extra_content,
         });
         changed = true;
     }
@@ -382,14 +384,18 @@ fn replay_prior_turns(messages: &mut Vec<ChatMsg>, prior: &[ChatMessage]) {
                         .as_deref()
                         .filter(|raw| serde_json::from_str::<Value>(raw).is_ok())
                         .unwrap_or("{}");
-                    json!({
+                    let mut call = json!({
                         "id": id,
                         "type": "function",
                         "function": {
                             "name": step.name,
                             "arguments": arguments,
                         }
-                    })
+                    });
+                    if let Some(extra) = &step.extra_content {
+                        call["extra_content"] = extra.clone();
+                    }
+                    call
                 })
                 .collect();
             messages.push(ChatMsg {
@@ -1550,7 +1556,7 @@ async fn model_turn_inner(
             if tool_calls.len() > 1
                 && tool_calls
                     .iter()
-                    .all(|(_, name, _)| provider::is_parallel_safe_tool(name))
+                    .all(|(_, name, _, _)| provider::is_parallel_safe_tool(name))
             {
                 tracing::info!(
                     n = tool_calls.len(),
@@ -1560,7 +1566,7 @@ async fn model_turn_inner(
 
             set_pending_calls(state, tool_calls.len()).await;
             let mut touched: Vec<String> = Vec::new();
-            for (call_id, name, args) in tool_calls {
+            for (call_id, name, args, extra) in tool_calls {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(anyhow!("cancelled"));
                 }
@@ -1587,6 +1593,7 @@ async fn model_turn_inner(
                         call_id,
                         name,
                         args,
+                        extra,
                         inspect_ref,
                         assistant_msg_id,
                         stats.model_rounds,
@@ -1950,7 +1957,7 @@ async fn model_turn_inner(
                 }
                 messages.push(outcome.message);
                 set_pending_calls(state, tool_calls.len()).await;
-                for (call_id, name, args) in tool_calls {
+                for (call_id, name, args, extra) in tool_calls {
                     if name == "launch" {
                         if let Some(bin) = args.get("binary").and_then(|v| v.as_str()) {
                             inspect.last_launch_binary = Some(bin.to_string());
@@ -1966,6 +1973,7 @@ async fn model_turn_inner(
                             call_id,
                             name,
                             args,
+                            extra,
                             &inspect,
                             assistant_msg_id,
                             stats.model_rounds,
@@ -2545,6 +2553,7 @@ async fn host_local_exec_one(
         format!("host_local_{}", stats.ops + 1),
         name.to_string(),
         args.clone(),
+        None,
         &inspect,
         None,
         stats.model_rounds,
@@ -2836,6 +2845,7 @@ async fn execute_one_tool(
     call_id: String,
     name: String,
     args: Value,
+    extra_content: Option<Value>,
     inspect: &InspectFreshness,
     assistant_msg_id: Option<u64>,
     round: u32,
@@ -2845,7 +2855,16 @@ async fn execute_one_tool(
     }
 
     if assistant_msg_id.is_some() {
-        record_tool_step_start(state, assistant_msg_id, round, &call_id, &name, &args).await;
+        record_tool_step_start(
+            state,
+            assistant_msg_id,
+            round,
+            &call_id,
+            &name,
+            &args,
+            extra_content,
+        )
+        .await;
     }
 
     if crate::facts::is_tool_detached(&*state.lock().await, &name) {

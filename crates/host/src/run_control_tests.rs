@@ -3302,6 +3302,7 @@ fn tool_step(name: &str, args: &str, output: &str) -> ChatToolStep {
         duration_ms: Some(1),
         args_preview: Some(args.into()),
         output_preview: Some(output.into()),
+        extra_content: None,
     }
 }
 

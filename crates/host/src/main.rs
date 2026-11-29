@@ -149,6 +149,9 @@ pub(crate) struct ChatToolStep {
     pub args_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_preview: Option<String>,
+    /// Gemini `tool_calls[].extra_content`, echoed on later turns. Not shown in the UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4429,11 +4432,14 @@ pub(crate) mod tests {
             &once.model,
             &[],
             &[],
-            once.reasoning_effort_for_request(),
+            once.reasoning_effort_for_request().as_deref(),
         );
         assert!(body.get("reasoning_effort").is_none(), "{body}");
         assert_eq!(st.model.model, "grok-4.7");
-        assert_eq!(st.model.reasoning_effort_for_request(), Some("high"));
+        assert_eq!(
+            st.model.reasoning_effort_for_request().as_deref(),
+            Some("high")
+        );
         assert!(st.composer_fast);
 
         st.apply_model_post(&json!({"scope": "session", "model": "grok-4"}))
@@ -4678,6 +4684,7 @@ pub(crate) mod tests {
             duration_ms: None,
             args_preview: None,
             output_preview: None,
+            extra_content: None,
         }
     }
 

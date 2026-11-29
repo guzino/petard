@@ -53,7 +53,7 @@ impl Default for UiSettings {
 pub const PROJECT_TOOLCHAINS: &[&str] = &["none", "c-gnu", "python3", "node22", "rust-stable"];
 
 /// Providers the Settings model row can apply. Anything else falls back to `stub`.
-pub const MODEL_PROVIDERS: &[&str] = &["stub", "scripted", "openai", "xai", "openrouter"];
+pub const MODEL_PROVIDERS: &[&str] = &["stub", "scripted", "openai", "xai", "openrouter", "gemini"];
 
 pub const MODEL_ROUNDS_MAX: u32 = 64;
 
@@ -235,7 +235,7 @@ fn popup_provider(provider: &str) -> String {
 }
 
 fn popup_provider_takes_a_key(provider: &str) -> bool {
-    matches!(provider, "openai" | "xai" | "openrouter")
+    matches!(provider, "openai" | "xai" | "openrouter" | "gemini")
 }
 
 impl PopupKeys {
