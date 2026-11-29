@@ -4415,7 +4415,7 @@ pub(crate) mod tests {
         cfg.api_key = Some("sk-sentinel-do-not-leak".into());
         cfg.label = "xai".into();
         cfg.model = "grok-4.7".into();
-        cfg.fast_model = "grok-4-fast-non-reasoning".into();
+        cfg.fast_model = "grok-4-ultra-fast".into();
         cfg.reasoning_effort = "high".into();
         let mut st = HostState::new("127.0.0.1:1".into(), std::env::temp_dir(), cfg);
         st.apply_model_post(&json!({"fast": true})).unwrap();
@@ -4423,8 +4423,15 @@ pub(crate) mod tests {
         assert_eq!(st.model.model, "grok-4.7");
         assert_eq!(st.model_baseline, "grok-4.7");
         let once = st.turn_config();
-        assert_eq!(once.model, "grok-4-fast-non-reasoning");
+        assert_eq!(once.model, "grok-4-ultra-fast");
         assert!(once.reasoning_effort_for_request().is_none());
+        let body = provider::completion_request_body(
+            &once.model,
+            &[],
+            &[],
+            once.reasoning_effort_for_request(),
+        );
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
         assert_eq!(st.model.model, "grok-4.7");
         assert_eq!(st.model.reasoning_effort_for_request(), Some("high"));
         assert!(st.composer_fast);
@@ -4434,7 +4441,7 @@ pub(crate) mod tests {
         assert!(!st.composer_fast);
         assert_eq!(st.model.model, "grok-4");
         st.apply_model_post(&json!({"fast": true})).unwrap();
-        assert_eq!(st.active_model_id(), "grok-4-fast-non-reasoning");
+        assert_eq!(st.active_model_id(), "grok-4-ultra-fast");
         st.apply_model_post(&json!({"fast": false})).unwrap();
         assert_eq!(st.turn_config().model, "grok-4");
 

@@ -117,6 +117,7 @@ pub(crate) struct HostStatus {
     #[serde(default)]
     pub(crate) last_context_pack_chars: u32,
     #[serde(default)]
+    #[allow(dead_code)]
     pub(crate) model_pinned: bool,
     #[serde(default)]
     pub(crate) fast_active: bool,
@@ -3206,7 +3207,6 @@ fn composer_controls(host: Option<&HostStatus>) -> chat::composer::ComposerContr
         context_used: host.context_used_tokens,
         context_window: host.context_window_tokens,
         context_pack_chars: host.last_context_pack_chars,
-        pinned: host.model_pinned,
         turn_model: host.turn_model.clone().unwrap_or_default(),
         fast_active: host.fast_active,
     }
