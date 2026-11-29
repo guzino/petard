@@ -24,6 +24,12 @@ const DEFAULT_XAI_FAST_MODEL: &str = "grok-4-fast-non-reasoning";
 const DEFAULT_XAI_REASONING_EFFORT: &str = "high";
 const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-opus-4.5";
 const DEFAULT_MAX_ROUNDS: u32 = 8;
+/// Whole chat-completions call. grok-4.7 high reasoning can sit past two minutes
+/// with no HTTP status; 120s ended those rounds.
+const CHAT_COMPLETIONS_TIMEOUT: Duration = Duration::from_secs(600);
+/// First try plus two retries when the provider sends no status.
+const CHAT_COMPLETION_ATTEMPTS: u32 = 3;
+const CHAT_COMPLETION_RETRY_GAP: Duration = Duration::from_millis(250);
 /// ~3k tokens at ~4 chars/token; hard ceiling stays inside the 2–4k pack budget.
 pub const CONTEXT_PACK_MAX_CHARS: usize = 12_000;
 
@@ -990,28 +996,77 @@ pub async fn chat_completions(
         cfg.reasoning_effort_for_request(),
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+    post_chat_completion(
+        &url,
+        key,
+        &body,
+        CHAT_COMPLETIONS_TIMEOUT,
+        CHAT_COMPLETION_ATTEMPTS,
+    )
+    .await
+}
+
+fn completion_client(timeout: Duration) -> Result<reqwest::Client> {
+    let connect = Duration::from_secs(20).min(timeout);
+    reqwest::Client::builder()
+        .connect_timeout(connect)
+        .timeout(timeout)
         .build()
-        .context("build HTTP client")?;
+        .context("build HTTP client")
+}
 
-    let resp = client
-        .post(&url)
-        .bearer_auth(key)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .with_context(|| format!("POST {url}"))?;
-
-    let status = resp.status();
-    let text = resp.text().await.context("read completions body")?;
-    if !status.is_success() {
-        let snippet: String = text.chars().take(400).collect();
-        return Err(anyhow!("chat completions HTTP {status}: {snippet}"));
+/// POST one completion. A call that ends with no HTTP status is tried `attempts` times.
+/// The error names the URL and the timeout. It does not include the key or the request body.
+async fn post_chat_completion(
+    url: &str,
+    key: &str,
+    body: &Value,
+    timeout: Duration,
+    attempts: u32,
+) -> Result<CompletionOutcome> {
+    let attempts = attempts.max(1);
+    let client = completion_client(timeout)?;
+    let mut attempt = 1u32;
+    loop {
+        match client
+            .post(url)
+            .bearer_auth(key)
+            .header("Content-Type", "application/json")
+            .json(body)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.context("read completions body")?;
+                if !status.is_success() {
+                    let snippet: String = text.chars().take(400).collect();
+                    return Err(anyhow!("chat completions HTTP {status}: {snippet}"));
+                }
+                let parsed: Value =
+                    serde_json::from_str(&text).context("parse completions JSON")?;
+                return parse_completion_response(&parsed);
+            }
+            Err(_) if attempt < attempts => {
+                tracing::warn!(
+                    attempt,
+                    attempts,
+                    timeout_secs = timeout.as_secs(),
+                    "chat completions got no status; retrying"
+                );
+                attempt += 1;
+                tokio::time::sleep(CHAT_COMPLETION_RETRY_GAP).await;
+            }
+            Err(err) => {
+                let why = if err.is_timeout() {
+                    "timed out"
+                } else {
+                    "failed before a status"
+                };
+                return Err(err).context(format!("POST {url} {why} after {attempts} attempts"));
+            }
+        }
     }
-    let parsed: Value = serde_json::from_str(&text).context("parse completions JSON")?;
-    parse_completion_response(&parsed)
 }
 
 pub fn workspace_tool_schemas() -> Vec<Value> {
@@ -2844,5 +2899,102 @@ mod tests {
         let serialized = super::truncate_tool_content(&payload, cap);
         assert!(serialized.len() > 12_000);
         assert!(!serialized.ends_with("(truncated)"));
+    }
+
+    #[test]
+    fn chat_completions_timeout_covers_a_long_reasoning_round() {
+        assert_eq!(
+            super::CHAT_COMPLETIONS_TIMEOUT,
+            std::time::Duration::from_secs(600)
+        );
+        assert_eq!(super::CHAT_COMPLETION_ATTEMPTS, 3);
+    }
+
+    #[tokio::test]
+    async fn chat_completions_retries_when_the_provider_sends_no_status() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                seen.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buf = [0u8; 2048];
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(50),
+                        sock.read(&mut buf),
+                    )
+                    .await;
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/chat/completions");
+        let err = super::post_chat_completion(
+            &url,
+            SENTINEL,
+            &json!({ "model": "grok-4.7" }),
+            std::time::Duration::from_millis(200),
+            3,
+        )
+        .await
+        .expect_err("a silent server must fail");
+        let text = format!("{err:#}");
+        assert!(text.contains("timed out after 3 attempts"), "{text}");
+        assert!(text.contains(&url), "{text}");
+        assert!(!text.contains(SENTINEL), "{text}");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn chat_completions_does_not_retry_an_http_status() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                seen.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = b"nope";
+                    let head = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/chat/completions");
+        let err = super::post_chat_completion(
+            &url,
+            SENTINEL,
+            &json!({ "model": "grok-4.7" }),
+            std::time::Duration::from_secs(2),
+            3,
+        )
+        .await
+        .expect_err("400 must fail");
+        let text = format!("{err:#}");
+        assert!(text.contains("HTTP 400"), "{text}");
+        assert!(text.contains("nope"), "{text}");
+        assert!(!text.contains(SENTINEL), "{text}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }
