@@ -37,6 +37,8 @@ const IGNORED_DIRS: [&str; 9] = [
     ".pytest_cache",
 ];
 const IGNORED_EXTS: [&str; 6] = ["o", "so", "a", "obj", "pyc", "d"];
+const MAX_EXPORT_FILES: usize = 200;
+const MAX_EXPORT_BYTES: u64 = 25 * 1024 * 1024;
 const EVIDENCE_TOOLS: [&str; 10] = [
     "write_memory",
     "set_regs",
@@ -1095,6 +1097,119 @@ impl ReviewStore {
         Ok(out)
     }
 
+    /// Host-only snapshot of an approved revision for the VM file transport.
+    /// Reads no GitHub token and returns none.
+    pub fn export_files(
+        &mut self,
+        project_id: &str,
+        revision: u32,
+        worktree_hash: &str,
+    ) -> ReviewResult<Value> {
+        self.require_session()?;
+        self.refresh_live(true)?;
+        let session = self.session.as_ref().expect("session");
+        if session.state.project_id != project_id {
+            return Err(ReviewError::not_found(
+                "project",
+                "revision is not in this project",
+            ));
+        }
+        let Some(rec) = session.revs.get(&revision) else {
+            return Err(ReviewError::not_found("revision", "revision not found"));
+        };
+        let status = history_status(&session.state.history, revision);
+        if status != ProjectionStatus::Approved {
+            return Err(ReviewError::conflict(json!({
+                "reason": "not_approved",
+                "status": status.as_str(),
+                "revision": revision,
+            })));
+        }
+        let frozen = rec.tree_hash.clone();
+        let live_hash = self.live.as_ref().expect("refreshed").tree_hash.clone();
+        if worktree_hash != frozen || live_hash != frozen {
+            return Err(ReviewError::conflict(json!({
+                "reason": "tree_mismatch",
+                "revision": revision,
+                "worktree_hash": frozen,
+                "live_worktree_hash": live_hash,
+            })));
+        }
+        let root = session.state.root.clone();
+        if let Some(path) = escaping_symlink(&root) {
+            return Err(ReviewError::conflict(json!({
+                "reason": "symlink_escape",
+                "path": path,
+            })));
+        }
+        let base_sha = session.state.git_head.clone().unwrap_or_default();
+        let baseline = session.baseline.clone();
+        let manifest = rec.manifest.clone();
+        let mut files = Vec::new();
+        let mut deleted = Vec::new();
+        let mut total: u64 = 0;
+        for path in changed_paths(&baseline, &manifest) {
+            if !export_path_ok(&path) {
+                return Err(ReviewError::bad_request(format!("rejected path {path}")));
+            }
+            if files.len() + deleted.len() >= MAX_EXPORT_FILES {
+                return Err(export_too_large(files.len() + deleted.len(), total));
+            }
+            if manifest.contains_key(&path) {
+                let bytes =
+                    read_tree_file(session, TreeRef::Rev(revision), &path).ok_or_else(|| {
+                        ReviewError::internal(format!("missing frozen bytes for {path}"))
+                    })?;
+                total = total.saturating_add(bytes.len() as u64);
+                if total > MAX_EXPORT_BYTES {
+                    return Err(export_too_large(files.len() + 1, total));
+                }
+                let mode = if manifest[&path].exec {
+                    "100755"
+                } else {
+                    "100644"
+                };
+                files.push(json!({
+                    "path": path,
+                    "mode": mode,
+                    "encoding": "base64",
+                    "content_base64": base64_encode(&bytes),
+                    "sha256": sha256_hex(&bytes),
+                }));
+            } else {
+                deleted.push(path);
+            }
+        }
+        for link in safe_symlinks(&root) {
+            if baseline.contains_key(&link.rel) || manifest.contains_key(&link.rel) {
+                continue;
+            }
+            if files.len() + deleted.len() >= MAX_EXPORT_FILES {
+                return Err(export_too_large(files.len() + deleted.len(), total));
+            }
+            let bytes = link.target.into_bytes();
+            total = total.saturating_add(bytes.len() as u64);
+            if total > MAX_EXPORT_BYTES {
+                return Err(export_too_large(files.len() + 1, total));
+            }
+            files.push(json!({
+                "path": link.rel,
+                "mode": "120000",
+                "encoding": "base64",
+                "content_base64": base64_encode(&bytes),
+                "sha256": sha256_hex(&bytes),
+            }));
+        }
+        Ok(json!({
+            "ok": true,
+            "revision": revision,
+            "base_sha": base_sha,
+            "worktree_hash": frozen,
+            "files": files,
+            "deleted": deleted,
+        }))
+    }
+
     /// `POST /api/review/reset`: put workspace files back on the review baseline.
     ///
     /// Discards modified bytes, added files, and deletions versus that baseline.
@@ -1890,6 +2005,245 @@ fn is_exec(meta: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn is_exec(_meta: &fs::Metadata) -> bool {
     false
+}
+
+fn export_too_large(files: usize, bytes: u64) -> ReviewError {
+    ReviewError {
+        status: 413,
+        body: json!({
+            "reason": "payload_too_large",
+            "error": "export exceeds 200 files or 25 MiB; use the bundle transport",
+            "files": files,
+            "bytes": bytes,
+        }),
+    }
+}
+
+fn export_path_ok(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\0') || rel.starts_with('/') || rel.starts_with('\\') {
+        return false;
+    }
+    rel.split(['/', '\\']).all(|part| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part != ".git"
+            && part != ".petard"
+            && part != "review"
+    })
+}
+
+struct ExportLink {
+    rel: String,
+    target: String,
+}
+
+fn escaping_symlink(root: &Path) -> Option<String> {
+    fn walk(root: &Path, dir: &Path, prefix: &str) -> Option<String> {
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if prefix.is_empty() && IGNORED_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{}", entry.file_name().to_string_lossy())
+            };
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                if link_escapes(root, &entry.path()) {
+                    return Some(rel);
+                }
+                continue;
+            }
+            if meta.is_dir() {
+                if let Some(hit) = walk(root, &entry.path(), &rel) {
+                    return Some(hit);
+                }
+            }
+        }
+        None
+    }
+    walk(root, root, "")
+}
+
+fn safe_symlinks(root: &Path) -> Vec<ExportLink> {
+    fn walk(root: &Path, dir: &Path, prefix: &str, out: &mut Vec<ExportLink>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if prefix.is_empty() && IGNORED_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{}", entry.file_name().to_string_lossy())
+            };
+            if !export_path_ok(&rel) {
+                continue;
+            }
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(&entry.path()) {
+                    if !link_escapes(root, &entry.path()) {
+                        out.push(ExportLink {
+                            rel,
+                            target: target.to_string_lossy().replace('\\', "/"),
+                        });
+                    }
+                }
+                continue;
+            }
+            if meta.is_dir() {
+                walk(root, &entry.path(), &rel, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, "", &mut out);
+    out
+}
+
+fn link_escapes(root: &Path, link: &Path) -> bool {
+    let Ok(target) = fs::read_link(link) else {
+        return true;
+    };
+    if target.as_os_str().is_empty() {
+        return true;
+    }
+    if target.is_absolute() {
+        let Ok(root_canon) = root.canonicalize() else {
+            return true;
+        };
+        let Ok(target_canon) = target.canonicalize() else {
+            return true;
+        };
+        return !target_canon.starts_with(&root_canon);
+    }
+    let mut depth = link
+        .parent()
+        .and_then(|p| p.strip_prefix(root).ok())
+        .map(|p| p.components().count())
+        .unwrap_or(0);
+    for component in target.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    false
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        let n = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8) | data[i + 2] as u32;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    if i < data.len() {
+        let rem = data.len() - i;
+        let mut n = (data[i] as u32) << 16;
+        if rem == 2 {
+            n |= (data[i + 1] as u32) << 8;
+        }
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if rem == 2 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push('=');
+        } else {
+            out.push('=');
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let mut a = h;
+        for i in 0..64 {
+            let s1 = a[4].rotate_right(6) ^ a[4].rotate_right(11) ^ a[4].rotate_right(25);
+            let ch = (a[4] & a[5]) ^ (!a[4] & a[6]);
+            let t1 = a[7]
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a[0].rotate_right(2) ^ a[0].rotate_right(13) ^ a[0].rotate_right(22);
+            let maj = (a[0] & a[1]) ^ (a[0] & a[2]) ^ (a[1] & a[2]);
+            let t2 = s0.wrapping_add(maj);
+            a[7] = a[6];
+            a[6] = a[5];
+            a[5] = a[4];
+            a[4] = a[3].wrapping_add(t1);
+            a[3] = a[2];
+            a[2] = a[1];
+            a[1] = a[0];
+            a[0] = t1.wrapping_add(t2);
+        }
+        for i in 0..8 {
+            h[i] = h[i].wrapping_add(a[i]);
+        }
+    }
+    h.iter().map(|word| format!("{word:08x}")).collect()
 }
 
 fn rel_inside(root: &Path, rel: &str) -> bool {
@@ -3682,5 +4036,89 @@ mod tests {
         store.propose(&ir, &[], &args("rev 2")).unwrap();
         let app = store.approve(2, Some("lgtm")).unwrap();
         assert_eq!(app["project_id"], "proj-x");
+    }
+
+    #[test]
+    fn export_files_requires_an_approved_matching_tree() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9c51622a3b0a6c1c0d"
+        );
+        assert_eq!(base64_encode(b"a"), "YQ==");
+        assert_eq!(base64_encode(b"ab"), "YWI=");
+        assert_eq!(base64_encode(b"abc"), "YWJj");
+        assert!(!export_path_ok("../escape.rs"));
+        assert!(!export_path_ok(".git/config"));
+        assert!(!export_path_ok("/etc/passwd"));
+        assert!(!export_path_ok("review/secret.md"));
+
+        let env = Env::new("review-export-files");
+        env.write("src/a.c", &c_source("<="));
+        env.write("src/gone.c", "int gone(void) { return 0; }\n");
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some("abc123"), &ir)
+            .unwrap();
+        let missing = store.export_files("p1", 1, "nope").unwrap_err();
+        assert_eq!(reason(&missing), "revision");
+
+        env.write("src/a.c", &c_source("<"));
+        env.write("src/new.c", "int neu(void) { return 2; }\n");
+        fs::remove_file(env.root.join("src/gone.c")).unwrap();
+        store.propose(&ir, &[], &args("export me")).unwrap();
+        let hash = store.test_stamp().1.unwrap();
+        let proposed = store.export_files("p1", 1, &hash).unwrap_err();
+        assert_eq!(reason(&proposed), "not_approved");
+
+        store.approve(1, None).unwrap();
+        env.write("src/a.c", &c_source("!="));
+        let drifted = store.export_files("p1", 1, &hash).unwrap_err();
+        assert_eq!(reason(&drifted), "tree_mismatch");
+
+        env.write("src/a.c", &c_source("<"));
+        let body = store.export_files("p1", 1, &hash).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["base_sha"], "abc123");
+        assert_eq!(body["worktree_hash"], hash);
+        assert!(body.get("token").is_none());
+        let files = body["files"].as_array().unwrap();
+        let paths: Vec<&str> = files.iter().filter_map(|f| f["path"].as_str()).collect();
+        assert!(paths.contains(&"src/a.c"));
+        assert!(paths.contains(&"src/new.c"));
+        assert!(body["deleted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "src/gone.c"));
+        let changed = files.iter().find(|f| f["path"] == "src/a.c").unwrap();
+        assert_eq!(changed["mode"], "100644");
+        assert_eq!(changed["sha256"], sha256_hex(c_source("<").as_bytes()));
+        assert_eq!(
+            changed["content_base64"],
+            base64_encode(c_source("<").as_bytes())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_files_rejects_an_escaping_symlink() {
+        use std::os::unix::fs::symlink;
+        let env = Env::new("review-export-symlink");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        store.propose(&ir, &[], &args("export me")).unwrap();
+        store.approve(1, None).unwrap();
+        let hash = store.test_stamp().1.unwrap();
+        symlink("/etc/passwd", env.root.join("src/leak")).unwrap();
+        let err = store.export_files("p1", 1, &hash).unwrap_err();
+        assert_eq!(reason(&err), "symlink_escape");
     }
 }
