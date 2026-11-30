@@ -7,7 +7,7 @@
 //! Rule: zero strokes and zero hairline dividers at rest; depth comes purely from surface steps
 //! (`SHELL_BG -> WELL_BG -> SURFACE_1 -> SURFACE_2 -> SURFACE_3`) and nested `INSET_BG` wells.
 
-use eframe::egui::{Color32, CornerRadius, FontId, Painter, Pos2, Rect, Ui, Vec2};
+use eframe::egui::{Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, Ui, Vec2};
 
 // ── Tonal background ramp ─────────────────────────────────────────────────────
 
@@ -35,10 +35,17 @@ pub const RAIL_TRACK_HOVER: Color32 = Color32::from_rgb(0x0E, 0x10, 0x18);
 
 // ── Text ramp ─────────────────────────────────────────────────────────────────
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE4, 0xE7, 0xF0);
+/// Bright heading / active tab / user bubble / tool name ink (`--text-heading`).
+pub const TEXT_HEADING: Color32 = Color32::from_rgb(0xF0, 0xF2, 0xF8);
+/// Editorial prose body ink (`--text-primary`).
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xD9, 0xDD, 0xE8);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x98, 0xA0, 0xB5);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x5C, 0x63, 0x7A);
 pub const CODE_TEXT: Color32 = Color32::from_rgb(0xCB, 0xD5, 0xE1);
+/// Subtle circular bullet dot in editorial prose lists (`#737B92`).
+pub const BULLET_DOT: Color32 = Color32::from_rgb(0x73, 0x7B, 0x92);
+/// Illuminated text color inside the live burning flame pill (`#E6E0F8`).
+pub const LIVE_TEXT: Color32 = Color32::from_rgb(0xE6, 0xE0, 0xF8);
 pub const DOT_IDLE: Color32 = Color32::from_rgb(0x46, 0x4C, 0x61);
 pub const DOT_SEP: Color32 = Color32::from_rgb(0x2D, 0x32, 0x47);
 
@@ -85,13 +92,181 @@ pub const R_CTRL: CornerRadius = CornerRadius::same(7);
 pub const R_CHIP: CornerRadius = CornerRadius::same(5);
 pub const R_PILL: CornerRadius = CornerRadius::same(255);
 
-/// Asymmetric user message bubble rounding (`11 11 4 11`).
+/// Asymmetric user message bubble rounding (`12 12 4 12`).
 pub const R_USER_BUBBLE: CornerRadius = CornerRadius {
-    nw: 11,
-    ne: 11,
+    nw: 12,
+    ne: 12,
     se: 4,
-    sw: 11,
+    sw: 12,
 };
+
+// ── Geometric Vector Glyphs (zero font-fallback dependency) ──────────────────
+
+/// Crisp vector UI glyphs that replace Unicode symbols missing from egui's bundled fonts
+/// (`↩`, `↳`, `⌖`, `⚡`, `▶`, `▼`, `▲`, `✕`, `↓`, `→`, `⏎`, `✓`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlyphIcon {
+    /// Curved return-left arrow (`↩ Reply`).
+    Reply,
+    /// Right-angle branch arrow (`↳ Replying to ...`).
+    ReplyBranch,
+    /// Precision target crosshair (`⌖ Selection`).
+    Target,
+    /// Crisp lightning bolt (`⚡ Rebuild` / `⚡ Launch`).
+    Bolt,
+    /// Solid small right triangle (`▶`).
+    TriRight,
+    /// Solid small down triangle (`▼`).
+    TriDown,
+    /// Solid small up triangle (`▲`).
+    TriUp,
+    /// Crisp close cross (`✕` / `×`).
+    Close,
+    /// Downward scroll arrow (`↓ Live`).
+    ScrollDown,
+    /// Rightward arrow (`→` toast prefix).
+    ArrowRight,
+    /// Return/Enter key arrow (`⏎`).
+    ReturnKey,
+    /// Crisp checkmark (`✓ Copied`).
+    Check,
+}
+
+/// Paint a crisp geometric `GlyphIcon` centered at `c` (roughly 10×10 pt visual bounds).
+pub fn paint_glyph_icon(p: &Painter, c: Pos2, icon: GlyphIcon, color: Color32) {
+    let s = Stroke::new(1.35_f32, color);
+    match icon {
+        GlyphIcon::Reply => {
+            // Left-pointing arrowhead at (-4.0, -1.5) + curved hook down to (+3.5, +3.0).
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-1.3, -4.0),
+                    c + Vec2::new(-4.0, -1.5),
+                    c + Vec2::new(-1.3, 1.0),
+                ],
+                s,
+            ));
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-3.6, -1.5),
+                    c + Vec2::new(1.8, -1.5),
+                    c + Vec2::new(3.5, -0.3),
+                    c + Vec2::new(3.8, 1.4),
+                    c + Vec2::new(2.6, 3.0),
+                    c + Vec2::new(0.4, 3.3),
+                ],
+                s,
+            ));
+        }
+        GlyphIcon::ReplyBranch => {
+            // L-shaped down-then-right arrow (`↳`).
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-3.2, -3.5),
+                    c + Vec2::new(-3.2, 1.5),
+                    c + Vec2::new(3.4, 1.5),
+                ],
+                s,
+            ));
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(1.0, -1.0),
+                    c + Vec2::new(3.6, 1.5),
+                    c + Vec2::new(1.0, 4.0),
+                ],
+                s,
+            ));
+        }
+        GlyphIcon::Target => {
+            // Crosshair circle + 4 cardinal ticks (`⌖`).
+            let thin = Stroke::new(1.2_f32, color);
+            p.circle_stroke(c, 3.1, thin);
+            p.line_segment([c + Vec2::new(0.0, -5.0), c + Vec2::new(0.0, -2.2)], thin);
+            p.line_segment([c + Vec2::new(0.0, 2.2), c + Vec2::new(0.0, 5.0)], thin);
+            p.line_segment([c + Vec2::new(-5.0, 0.0), c + Vec2::new(-2.2, 0.0)], thin);
+            p.line_segment([c + Vec2::new(2.2, 0.0), c + Vec2::new(5.0, 0.0)], thin);
+        }
+        GlyphIcon::Bolt => {
+            // Two-triangle solid lightning bolt (`⚡`).
+            let top = vec![
+                c + Vec2::new(1.0, -5.2),
+                c + Vec2::new(-3.6, 0.5),
+                c + Vec2::new(0.4, 0.5),
+            ];
+            let bot = vec![
+                c + Vec2::new(3.6, -0.5),
+                c + Vec2::new(-0.4, -0.5),
+                c + Vec2::new(-1.0, 5.2),
+            ];
+            p.add(Shape::convex_polygon(top, color, Stroke::NONE));
+            p.add(Shape::convex_polygon(bot, color, Stroke::NONE));
+        }
+        GlyphIcon::TriRight => {
+            let pts = vec![
+                c + Vec2::new(-2.4, -3.4),
+                c + Vec2::new(3.0, 0.0),
+                c + Vec2::new(-2.4, 3.4),
+            ];
+            p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        GlyphIcon::TriDown => {
+            let pts = vec![
+                c + Vec2::new(-3.4, -2.2),
+                c + Vec2::new(3.4, -2.2),
+                c + Vec2::new(0.0, 3.0),
+            ];
+            p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        GlyphIcon::TriUp => {
+            let pts = vec![
+                c + Vec2::new(-3.4, 2.2),
+                c + Vec2::new(3.4, 2.2),
+                c + Vec2::new(0.0, -3.0),
+            ];
+            p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        GlyphIcon::Close => {
+            crate::icons::paint_clear_x_icon(p, c, 3.3, color);
+        }
+        GlyphIcon::ScrollDown => {
+            crate::icons::paint_scroll_down(p, c, color);
+        }
+        GlyphIcon::ArrowRight => {
+            p.line_segment([c + Vec2::new(-4.0, 0.0), c + Vec2::new(3.6, 0.0)], s);
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(1.0, -2.8),
+                    c + Vec2::new(3.8, 0.0),
+                    c + Vec2::new(1.0, 2.8),
+                ],
+                s,
+            ));
+        }
+        GlyphIcon::ReturnKey => {
+            // Down-from-right then left arrowhead (`⏎`).
+            let thin = Stroke::new(1.25_f32, color);
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(3.4, -3.2),
+                    c + Vec2::new(3.4, 1.2),
+                    c + Vec2::new(-3.2, 1.2),
+                ],
+                thin,
+            ));
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-1.0, -1.0),
+                    c + Vec2::new(-3.4, 1.2),
+                    c + Vec2::new(-1.0, 3.4),
+                ],
+                thin,
+            ));
+        }
+        GlyphIcon::Check => {
+            crate::icons::paint_check_icon(p, c, color);
+        }
+    }
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -102,7 +277,7 @@ pub fn paint_status_dot(painter: &Painter, center: Pos2, radius: f32, color: Col
 
 /// Paint a tiny `3×3` footer dot separator (`#2D3247`).
 pub fn paint_footer_dot(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 14.0), eframe::egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(5.0, 14.0), eframe::egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 1.5, DOT_SEP);
 }
 
@@ -119,12 +294,44 @@ pub fn flat_pill_button(
     pad: Vec2,
     rounding: CornerRadius,
 ) -> eframe::egui::Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, Color32::WHITE);
+    flat_icon_pill_button(
+        ui, None, label, font, bg, bg_hover, fg, fg_hover, pad, rounding,
+    )
+}
+
+/// Draw a flat borderless clickable pill button with an optional leading geometric `GlyphIcon`.
+#[allow(clippy::too_many_arguments)]
+pub fn flat_icon_pill_button(
+    ui: &mut Ui,
+    icon: Option<GlyphIcon>,
+    label: &str,
+    font: FontId,
+    bg: Color32,
+    bg_hover: Color32,
+    fg: Color32,
+    fg_hover: Color32,
+    pad: Vec2,
+    rounding: CornerRadius,
+) -> eframe::egui::Response {
+    let galley = if label.is_empty() {
+        None
+    } else {
+        Some(
+            ui.painter()
+                .layout_no_wrap(label.to_string(), font, Color32::WHITE),
+        )
+    };
+    let icon_w = if icon.is_some() { 11.0 } else { 0.0 };
+    let icon_gap = if icon.is_some() && galley.is_some() {
+        4.5
+    } else {
+        0.0
+    };
+    let text_w = galley.as_ref().map_or(0.0, |g| g.size().x);
+    let text_h = galley.as_ref().map_or(12.0, |g| g.size().y);
     let size = Vec2::new(
-        (galley.size().x + pad.x * 2.0).ceil(),
-        (galley.size().y + pad.y * 2.0).max(20.0).ceil(),
+        (icon_w + icon_gap + text_w + pad.x * 2.0).ceil(),
+        (text_h + pad.y * 2.0).max(20.0).ceil(),
     );
     let (rect, resp) = ui.allocate_exact_size(size, eframe::egui::Sense::click());
     if ui.is_rect_visible(rect) {
@@ -134,11 +341,20 @@ pub fn flat_pill_button(
         if fill != Color32::TRANSPARENT {
             ui.painter().rect_filled(rect, rounding, fill);
         }
-        let pos = Pos2::new(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        );
-        ui.painter().galley(pos, galley, ink);
+        let mut x = rect.left() + pad.x;
+        if let Some(ic) = icon {
+            paint_glyph_icon(
+                ui.painter(),
+                Pos2::new(x + icon_w * 0.5, rect.center().y),
+                ic,
+                ink,
+            );
+            x += icon_w + icon_gap;
+        }
+        if let Some(g) = galley {
+            let pos = Pos2::new(x, rect.center().y - g.size().y * 0.5);
+            ui.painter().galley(pos, g, ink);
+        }
     }
     if resp.hovered() {
         ui.ctx()
@@ -147,8 +363,28 @@ pub fn flat_pill_button(
     resp
 }
 
+/// Flat `.subtle-btn` (transparent at rest, `SURFACE_2` hover, `TEXT_MUTED` -> `TEXT_HEADING`).
+pub fn subtle_icon_button(
+    ui: &mut Ui,
+    icon: Option<GlyphIcon>,
+    label: &str,
+    fg: Color32,
+) -> eframe::egui::Response {
+    flat_icon_pill_button(
+        ui,
+        icon,
+        label,
+        FontId::proportional(11.5),
+        Color32::TRANSPARENT,
+        SURFACE_2,
+        fg,
+        TEXT_HEADING,
+        Vec2::new(7.0, 3.0),
+        R_CHIP,
+    )
+}
+
 /// Compact token formatting for turn footers (`19.2k tok`, `840 tok`).
-#[allow(dead_code)]
 pub fn format_compact_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000 {
         format!("{:.1}M tok", tokens as f64 / 1_000_000.0)

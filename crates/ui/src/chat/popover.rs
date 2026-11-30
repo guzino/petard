@@ -17,7 +17,7 @@ use eframe::egui::{self, Align2, CornerRadius, Event, FontId, Key, Pos2, Rect, S
 
 /// Foreground `Area` id; listed in `transport::CHAT_POPOVER_AREA_IDS` so `Esc` reaches it first.
 pub const POPOVER_AREA_ID: &str = "agents_composer_popover";
-pub const MAX_W: f32 = 560.0;
+pub const MAX_W: f32 = 840.0;
 const HEADER_H: f32 = 24.0;
 const ROW_H: f32 = 30.0;
 const GRID_CELL_H: f32 = 30.0;
@@ -494,7 +494,8 @@ pub fn show(
     selected: usize,
 ) -> (Option<usize>, Rect) {
     let mut clicked = None;
-    let w = width.clamp(220.0, MAX_W);
+    let screen_max = (ctx.screen_rect().width() - 16.0).max(220.0);
+    let w = width.min(screen_max).clamp(220.0, MAX_W);
     let two_col = kind == PopoverKind::Slash && w >= 400.0 && !rows.is_empty();
     let resp = egui::Area::new(area_id())
         .order(egui::Order::Foreground)
@@ -579,20 +580,25 @@ pub fn show(
                     };
                     p.rect_filled(r, palette::R_CTRL, bg);
                     let label_r = p.text(
-                        Pos2::new(r.left() + 9.0, r.center().y),
+                        Pos2::new(r.left() + 10.0, r.center().y),
                         Align2::LEFT_CENTER,
                         &row.label,
-                        FontId::monospace(11.5),
+                        FontId::monospace(11.6),
                         palette::VIOLET_TEXT,
                     );
-                    let detail_x = (label_r.right() + 8.0).min(r.right() - 24.0);
-                    p.text(
-                        Pos2::new(detail_x, r.center().y),
-                        Align2::LEFT_CENTER,
-                        &row.detail,
-                        FontId::proportional(10.5),
-                        palette::TEXT_MUTED,
+                    let desc_clip = Rect::from_min_max(
+                        Pos2::new((label_r.right() + 8.0).min(r.right() - 10.0), r.top()),
+                        Pos2::new(r.right() - 10.0, r.bottom()),
                     );
+                    if desc_clip.width() > 20.0 {
+                        p.with_clip_rect(desc_clip).text(
+                            Pos2::new(r.right() - 10.0, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            &row.detail,
+                            FontId::proportional(11.2),
+                            palette::TEXT_MUTED,
+                        );
+                    }
                     if resp.clicked() {
                         clicked = Some(idx);
                     }

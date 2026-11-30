@@ -904,23 +904,23 @@ fn classify_word(lang: SyntaxLang, word: &str) -> SyntaxRole {
     }
 }
 
-fn role_color(role: SyntaxRole, t: &Tokens) -> Color32 {
+fn role_color(role: SyntaxRole, _t: &Tokens) -> Color32 {
     match role {
-        SyntaxRole::Plain => t.ink,
-        SyntaxRole::Keyword => t.purple,
-        SyntaxRole::TypeOrReg => t.cyan,
-        SyntaxRole::StringLit => t.ok,
-        SyntaxRole::Number => t.amber,
-        SyntaxRole::Comment => t.muted,
-        SyntaxRole::DiffAdd => t.ok,
-        SyntaxRole::DiffDel => t.danger,
-        SyntaxRole::DiffHunk => t.purple,
+        SyntaxRole::Plain => palette::CODE_TEXT,
+        SyntaxRole::Keyword => palette::VIOLET_TEXT,
+        SyntaxRole::TypeOrReg => palette::TEAL_TEXT,
+        SyntaxRole::StringLit => palette::GREEN_TEXT,
+        SyntaxRole::Number => palette::AMBER_TEXT,
+        SyntaxRole::Comment => palette::TEXT_MUTED,
+        SyntaxRole::DiffAdd => palette::DIFF_ADD_TEXT,
+        SyntaxRole::DiffDel => palette::DIFF_DEL_TEXT,
+        SyntaxRole::DiffHunk => palette::VIOLET_TEXT,
     }
 }
 
 fn build_code_layout_job(lang: SyntaxLang, lines: &[&str], t: &Tokens) -> LayoutJob {
     let mut job = LayoutJob::default();
-    let font = FontId::monospace(12.0);
+    let font = FontId::monospace(11.6);
     for (idx, line) in lines.iter().enumerate() {
         let spans = highlight_code_line(lang, line);
         if spans.is_empty() {
@@ -929,7 +929,8 @@ fn build_code_layout_job(lang: SyntaxLang, lines: &[&str], t: &Tokens) -> Layout
                 0.0,
                 TextFormat {
                     font_id: font.clone(),
-                    color: t.ink,
+                    color: palette::CODE_TEXT,
+                    line_height: Some(18.0),
                     ..Default::default()
                 },
             );
@@ -939,12 +940,13 @@ fn build_code_layout_job(lang: SyntaxLang, lines: &[&str], t: &Tokens) -> Layout
                     font_id: font.clone(),
                     color: role_color(role, t),
                     italics: role == SyntaxRole::Comment,
+                    line_height: Some(18.0),
                     ..Default::default()
                 };
                 if role == SyntaxRole::DiffAdd {
-                    fmt.background = t.ok.gamma_multiply(0.10);
+                    fmt.background = palette::DIFF_ADD_BG;
                 } else if role == SyntaxRole::DiffDel {
-                    fmt.background = t.danger.gamma_multiply(0.10);
+                    fmt.background = palette::DIFF_DEL_BG;
                 }
                 job.append(&text, 0.0, fmt);
             }
@@ -955,7 +957,8 @@ fn build_code_layout_job(lang: SyntaxLang, lines: &[&str], t: &Tokens) -> Layout
                 0.0,
                 TextFormat {
                     font_id: font.clone(),
-                    color: t.ink,
+                    color: palette::CODE_TEXT,
+                    line_height: Some(18.0),
                     ..Default::default()
                 },
             );
@@ -998,13 +1001,24 @@ pub fn parse_inlines(text: &str) -> Vec<Inline> {
             }
         }
 
-        // Bold: **...**
+        // Bold: **...** (unwrap **`code`** cleanly so models don't render raw backticks)
         if text[i..].starts_with("**") {
             if let Some(end_rel) = text[i + 2..].find("**") {
                 let inner = &text[i + 2..i + 2 + end_rel];
                 if !inner.is_empty() {
                     flush_buf(&mut buf, &mut out);
-                    out.push(Inline::Bold(inner.to_string()));
+                    if inner.starts_with('`') && inner.ends_with('`') && inner.len() > 2 {
+                        let code = &inner[1..inner.len() - 1];
+                        if let Some(dl) = exact_deep_link(code) {
+                            out.push(Inline::DeepLink(dl));
+                        } else if is_inline_file_path(code) {
+                            out.push(Inline::Path(code.trim().to_string()));
+                        } else {
+                            out.push(Inline::Code(code.to_string()));
+                        }
+                    } else {
+                        out.push(Inline::Bold(inner.to_string()));
+                    }
                     i = i + 4 + end_rel;
                     continue;
                 }
@@ -1072,11 +1086,13 @@ fn is_inline_file_path(raw: &str) -> bool {
         return false;
     }
     let body = if let Some(rest) = windows_drive_rest(s) {
-        rest
-    } else if s.contains(':') {
-        return false;
+        strip_optional_line_suffix(rest)
     } else {
-        s
+        let stripped = strip_optional_line_suffix(s);
+        if stripped.contains(':') {
+            return false;
+        }
+        stripped
     };
     if !body.contains('/') && !body.contains('\\') {
         return false;
@@ -1102,6 +1118,19 @@ fn is_inline_file_path(raw: &str) -> bool {
         .iter()
         .enumerate()
         .all(|(i, seg)| path_segment_ok(seg, i == last))
+}
+
+fn strip_optional_line_suffix(s: &str) -> &str {
+    if let Some((base, tail)) = s.rsplit_once(':') {
+        if !base.is_empty()
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            && tail.bytes().any(|b| b.is_ascii_digit())
+        {
+            return base;
+        }
+    }
+    s
 }
 
 fn windows_drive_rest(s: &str) -> Option<&str> {
@@ -1220,6 +1249,51 @@ fn match_deep_link_at(s: &str) -> Option<(DeepLinkToken, usize)> {
     None
 }
 
+/// Extracts a clean plain-text preview snippet (stripping markdown markers) for the Turn Rail.
+pub fn plain_snippet(markdown: &str) -> String {
+    let blocks = parse_blocks(markdown);
+    for b in &blocks {
+        if let Block::Paragraph(p) = b {
+            return strip_inline_markers(p);
+        }
+    }
+    for b in &blocks {
+        match b {
+            Block::Heading { text, .. } => return strip_inline_markers(text),
+            Block::List { items, .. } if !items.is_empty() => {
+                return strip_inline_markers(&items[0]);
+            }
+            Block::Blockquote(q) => return strip_inline_markers(q),
+            _ => {}
+        }
+    }
+    strip_inline_markers(markdown)
+}
+
+fn strip_inline_markers(text: &str) -> String {
+    let mut out = String::new();
+    for tok in parse_inlines(text) {
+        match tok {
+            Inline::Text(s)
+            | Inline::Bold(s)
+            | Inline::Italic(s)
+            | Inline::Code(s)
+            | Inline::Path(s) => {
+                out.push_str(&s);
+            }
+            Inline::Link { label, .. } => out.push_str(&label),
+            Inline::DeepLink(dl) => match dl {
+                DeepLinkToken::Address { raw, .. } | DeepLinkToken::ReviewRev { raw, .. } => {
+                    out.push_str(&raw);
+                }
+                DeepLinkToken::OpId(id) => out.push_str(&id),
+                DeepLinkToken::FilePath { path, .. } => out.push_str(&path),
+            },
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Renders Markdown into `ui` and reports clicked deep-link chips and copied code blocks.
 pub fn render(
     ui: &mut Ui,
@@ -1236,16 +1310,21 @@ pub fn render(
     }
 
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.spacing_mut().item_spacing.y = 10.0;
         for (idx, block) in blocks.into_iter().enumerate() {
             match block {
                 Block::Heading { level, text } => {
-                    let size = match level {
-                        1 => 16.5,
-                        2 => 15.0,
-                        _ => 14.0,
+                    if idx > 0 {
+                        ui.add_space(4.0);
+                    }
+                    let (size, lh) = match level {
+                        1 => (19.0, 25.0),
+                        2 => (17.5, 23.0),
+                        3 => (17.0, 22.5),
+                        _ => (15.5, 20.5),
                     };
-                    ui.add(Label::new(RichText::new(text).size(size).strong().color(t.ink)).wrap());
+                    let job = build_heading_layout_job(&text, size, lh);
+                    ui.add(Label::new(job).wrap());
                 }
                 Block::Paragraph(text) => {
                     render_inlines(ui, t, &text, &mut out);
@@ -1267,23 +1346,45 @@ pub fn render(
                 }
                 Block::List { ordered, items } => {
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().item_spacing.y = 7.0;
                         for (n, item) in items.into_iter().enumerate() {
+                            let avail = ui.available_width();
                             ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                // Count items in this list. Ignore the source marker so
-                                // a run of "1." lines still reads 1, 2, 3.
-                                let bullet = if ordered {
-                                    format!("{}.", n + 1)
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                if ordered {
+                                    let gutter_w = 24.0;
+                                    let (g_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(gutter_w, 22.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(g_rect.right() - 6.0, g_rect.top() + 11.0),
+                                        egui::Align2::RIGHT_CENTER,
+                                        format!("{}.", n + 1),
+                                        FontId::monospace(12.5),
+                                        palette::TEXT_MUTED,
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.set_width((avail - gutter_w).max(40.0));
+                                        render_inlines(ui, t, &item, &mut out);
+                                    });
                                 } else {
-                                    "-".to_string()
-                                };
-                                ui.label(
-                                    RichText::new(bullet)
-                                        .font(FontId::monospace(12.5))
-                                        .color(t.muted),
-                                );
-                                render_inlines(ui, t, &item, &mut out);
+                                    // Match HTML `.prose li`: 18pt left indent, 4.5pt `#737B92` dot.
+                                    let gutter_w = 20.0;
+                                    let (g_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(gutter_w, 22.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        egui::pos2(g_rect.left() + 8.0, g_rect.top() + 11.0),
+                                        2.25,
+                                        palette::BULLET_DOT,
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.set_width((avail - gutter_w).max(40.0));
+                                        render_inlines(ui, t, &item, &mut out);
+                                    });
+                                }
                             });
                         }
                     });
@@ -1324,19 +1425,101 @@ pub fn render(
     out
 }
 
+fn build_heading_layout_job(text: &str, size: f32, line_height: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let base_font = FontId::proportional(size);
+    let code_font = FontId::monospace((size - 1.5).max(11.5));
+    for tok in parse_inlines(text) {
+        match tok {
+            Inline::Text(s) | Inline::Bold(s) => {
+                job.append(
+                    &s,
+                    0.0,
+                    TextFormat {
+                        font_id: base_font.clone(),
+                        color: palette::TEXT_HEADING,
+                        line_height: Some(line_height),
+                        ..Default::default()
+                    },
+                );
+            }
+            Inline::Italic(s) => {
+                job.append(
+                    &s,
+                    0.0,
+                    TextFormat {
+                        font_id: base_font.clone(),
+                        color: palette::TEXT_HEADING,
+                        italics: true,
+                        line_height: Some(line_height),
+                        ..Default::default()
+                    },
+                );
+            }
+            Inline::Code(s) | Inline::Path(s) => {
+                job.append(
+                    &format!(" {s} "),
+                    0.0,
+                    TextFormat {
+                        font_id: code_font.clone(),
+                        color: palette::CODE_TEXT,
+                        background: palette::SURFACE_2,
+                        line_height: Some(line_height),
+                        ..Default::default()
+                    },
+                );
+            }
+            Inline::Link { label, .. } => {
+                job.append(
+                    &label,
+                    0.0,
+                    TextFormat {
+                        font_id: base_font.clone(),
+                        color: palette::TEAL_TEXT,
+                        line_height: Some(line_height),
+                        ..Default::default()
+                    },
+                );
+            }
+            Inline::DeepLink(dl) => {
+                let raw = match dl {
+                    DeepLinkToken::Address { raw, .. } | DeepLinkToken::ReviewRev { raw, .. } => {
+                        raw
+                    }
+                    DeepLinkToken::OpId(id) => id,
+                    DeepLinkToken::FilePath { path, .. } => path,
+                };
+                job.append(
+                    &format!(" {raw} "),
+                    0.0,
+                    TextFormat {
+                        font_id: code_font.clone(),
+                        color: palette::TEAL_TEXT,
+                        background: palette::TEAL_TINT,
+                        line_height: Some(line_height),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+    job
+}
+
 fn render_blockquote(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput) {
-    Frame::NONE
+    let resp = Frame::NONE
         .fill(palette::SURFACE_1)
         .corner_radius(palette::R_CTRL)
         .inner_margin(egui::Margin {
-            left: 12,
-            right: 10,
-            top: 6,
-            bottom: 6,
+            left: 14,
+            right: 12,
+            top: 8,
+            bottom: 8,
         })
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
                 for line in text.lines() {
                     if line.trim().is_empty() {
                         continue;
@@ -1345,6 +1528,12 @@ fn render_blockquote(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutp
                 }
             });
         });
+    let bar = egui::Rect::from_min_size(
+        resp.response.rect.min + Vec2::new(3.0, 5.0),
+        Vec2::new(2.5, (resp.response.rect.height() - 10.0).max(4.0)),
+    );
+    ui.painter()
+        .rect_filled(bar, CornerRadius::same(2), palette::VIOLET);
 }
 
 fn render_table(
@@ -1358,9 +1547,10 @@ fn render_table(
 ) {
     Frame::NONE
         .fill(CODE_BG)
-        .corner_radius(palette::R_CTRL)
-        .inner_margin(egui::Margin::same(6))
+        .corner_radius(palette::R_CARD)
+        .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             egui::ScrollArea::horizontal()
                 .id_salt(("md_table", msg_key, block_idx))
                 .show(ui, |ui| {
@@ -1371,10 +1561,15 @@ fn render_table(
                             for h in headers {
                                 Frame::NONE
                                     .fill(TABLE_HEADER_BG)
-                                    .corner_radius(CornerRadius::same(3))
-                                    .inner_margin(egui::Margin::symmetric(6, 3))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(egui::Margin::symmetric(8, 4))
                                     .show(ui, |ui| {
-                                        ui.label(RichText::new(h).size(12.0).strong().color(t.ink));
+                                        ui.label(
+                                            RichText::new(h)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(palette::TEXT_HEADING),
+                                        );
                                     });
                             }
                             ui.end_row();
@@ -1387,7 +1582,8 @@ fn render_table(
                                 for cell in row.iter().take(headers.len()) {
                                     Frame::NONE
                                         .fill(bg)
-                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .corner_radius(CornerRadius::same(3))
+                                        .inner_margin(egui::Margin::symmetric(8, 3))
                                         .show(ui, |ui| {
                                             render_inlines(ui, t, cell, out);
                                         });
@@ -1399,7 +1595,7 @@ fn render_table(
         });
 }
 
-/// Extra width a chip frame adds around its label (inner margin, stroke, item spacing).
+/// Extra width a chip frame adds around its label (inner margin, padding).
 const CHIP_CHROME_W: f32 = 16.0;
 
 /// Moves a non-wrapping chip of label width `label_w` to a new wrapped row when it would run
@@ -1424,40 +1620,155 @@ fn chip_label_w(ui: &Ui, text: &str, size: f32) -> f32 {
     })
 }
 
-fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput) {
-    let tokens = parse_inlines(text);
-    // Fast path: plain text with no rich spans wraps cleanly as one Label.
-    if tokens.len() == 1 {
-        if let Inline::Text(plain) = &tokens[0] {
-            ui.add(Label::new(RichText::new(plain).size(13.5).color(t.ink)).wrap());
-            return;
+/// Splits text into word-sized chunks (preserving trailing whitespace on each chunk) so
+/// `horizontal_wrapped` flows words naturally across lines and wraps back to `x = 0`.
+fn split_word_runs(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && !s[i..].chars().next().unwrap().is_whitespace() {
+            i += s[i..].chars().next().unwrap().len_utf8();
         }
+        while i < bytes.len() && s[i..].chars().next().unwrap().is_whitespace() {
+            i += s[i..].chars().next().unwrap().len_utf8();
+        }
+        out.push(&s[start..i]);
     }
+    out
+}
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        ui.spacing_mut().item_spacing.y = 3.0;
+fn render_inlines(ui: &mut Ui, _t: &Tokens, text: &str, out: &mut MarkdownOutput) {
+    let tokens = parse_inlines(text);
+    let has_interactive = tokens.iter().any(|tok| {
+        matches!(
+            tok,
+            Inline::Path(_) | Inline::Link { .. } | Inline::DeepLink(_)
+        )
+    });
+
+    // Single-LayoutJob path for non-interactive prose (plain text, bold, italic, inline code):
+    // wraps natively with editorial 1.6x line height and zero jagged sub-columns.
+    if !has_interactive {
+        let mut job = LayoutJob::default();
+        let body_font = FontId::proportional(14.0);
+        let code_font = FontId::monospace(12.0);
         for tok in tokens {
             match tok {
                 Inline::Text(s) => {
-                    ui.label(RichText::new(s).size(13.5).color(t.ink));
+                    job.append(
+                        &s,
+                        0.0,
+                        TextFormat {
+                            font_id: body_font.clone(),
+                            color: palette::TEXT_PRIMARY,
+                            line_height: Some(22.5),
+                            ..Default::default()
+                        },
+                    );
                 }
                 Inline::Bold(s) => {
-                    ui.label(RichText::new(s).size(13.5).strong().color(t.ink));
+                    job.append(
+                        &s,
+                        0.0,
+                        TextFormat {
+                            font_id: body_font.clone(),
+                            color: palette::TEXT_HEADING,
+                            line_height: Some(22.5),
+                            ..Default::default()
+                        },
+                    );
                 }
                 Inline::Italic(s) => {
-                    ui.label(RichText::new(s).size(13.5).italics().color(t.ink));
+                    job.append(
+                        &s,
+                        0.0,
+                        TextFormat {
+                            font_id: body_font.clone(),
+                            color: palette::TEXT_PRIMARY,
+                            italics: true,
+                            line_height: Some(22.5),
+                            ..Default::default()
+                        },
+                    );
+                }
+                Inline::Code(s) => {
+                    job.append(
+                        &format!(" {s} "),
+                        0.0,
+                        TextFormat {
+                            font_id: code_font.clone(),
+                            color: palette::CODE_TEXT,
+                            background: INLINE_CODE_BG,
+                            line_height: Some(22.5),
+                            ..Default::default()
+                        },
+                    );
+                }
+                Inline::Path(_) | Inline::Link { .. } | Inline::DeepLink(_) => {}
+            }
+        }
+        ui.add(Label::new(job).wrap());
+        return;
+    }
+
+    // Mixed interactive path (contains clickable file chips, links, or deep links):
+    // emit word-level runs with `item_spacing.x = 0.0` so text wraps seamlessly back to left edge
+    // and punctuation hugs adjacent chips cleanly.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for tok in tokens {
+            match tok {
+                Inline::Text(s) => {
+                    for chunk in split_word_runs(&s) {
+                        ui.add(
+                            Label::new(
+                                RichText::new(chunk).size(14.0).color(palette::TEXT_PRIMARY),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    }
+                }
+                Inline::Bold(s) => {
+                    for chunk in split_word_runs(&s) {
+                        ui.add(
+                            Label::new(
+                                RichText::new(chunk)
+                                    .size(14.0)
+                                    .strong()
+                                    .color(palette::TEXT_HEADING),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    }
+                }
+                Inline::Italic(s) => {
+                    for chunk in split_word_runs(&s) {
+                        ui.add(
+                            Label::new(
+                                RichText::new(chunk)
+                                    .size(14.0)
+                                    .italics()
+                                    .color(palette::TEXT_PRIMARY),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    }
                 }
                 Inline::Code(s) => {
                     let fits = make_room_for_chip(ui, chip_label_w(ui, &s, 12.0));
                     Frame::NONE
                         .fill(INLINE_CODE_BG)
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(5, 1))
+                        .corner_radius(palette::R_CHIP)
+                        .inner_margin(egui::Margin::symmetric(6, 1))
                         .show(ui, |ui| {
                             ui.add(
                                 Label::new(
-                                    RichText::new(s).font(FontId::monospace(12.0)).color(t.cyan),
+                                    RichText::new(s)
+                                        .font(FontId::monospace(12.0))
+                                        .color(palette::CODE_TEXT),
                                 )
                                 .wrap_mode(if fits {
                                     egui::TextWrapMode::Extend
@@ -1468,17 +1779,17 @@ fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput)
                         });
                 }
                 Inline::Path(path) => {
-                    let label_w = chip_label_w(ui, &path, 12.0) + 12.0;
+                    let label_w = chip_label_w(ui, &path, 11.8) + 14.0;
                     let _ = make_room_for_chip(ui, label_w);
                     let resp = palette::flat_pill_button(
                         ui,
                         &path,
-                        FontId::monospace(12.0),
+                        FontId::monospace(11.8),
                         palette::TEAL_TINT,
                         palette::TEAL_TINT_HI,
                         palette::TEAL_TEXT,
                         palette::TEAL_TEXT,
-                        Vec2::new(6.0, 1.5),
+                        Vec2::new(7.0, 1.5),
                         palette::R_CHIP,
                     )
                     .on_hover_text(format!("Open {path}"));
@@ -1497,8 +1808,9 @@ fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput)
                                 RichText::new(label)
                                     .color(palette::TEAL_TEXT)
                                     .underline()
-                                    .size(13.5),
+                                    .size(14.0),
                             )
+                            .wrap_mode(egui::TextWrapMode::Extend)
                             .sense(Sense::click()),
                         )
                         .on_hover_cursor(CursorIcon::PointingHand)
@@ -1538,16 +1850,16 @@ fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput)
                             "Open file",
                         ),
                     };
-                    make_room_for_chip(ui, chip_label_w(ui, label, 12.0));
+                    make_room_for_chip(ui, chip_label_w(ui, label, 11.8));
                     let resp = palette::flat_pill_button(
                         ui,
                         label,
-                        FontId::monospace(12.0),
+                        FontId::monospace(11.8),
                         bg,
                         bg_hover,
                         fg,
                         fg,
-                        Vec2::new(6.0, 1.5),
+                        Vec2::new(7.0, 1.5),
                         palette::R_CHIP,
                     )
                     .on_hover_text(tip);
@@ -1562,7 +1874,8 @@ fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput)
 
 fn split_path_and_line(raw: &str) -> (String, Option<usize>) {
     if let Some((base, tail)) = raw.rsplit_once(':') {
-        if let Ok(line) = tail.parse::<usize>() {
+        let first = tail.split('-').next().unwrap_or(tail);
+        if let Ok(line) = first.parse::<usize>() {
             if !base.is_empty() {
                 return (base.to_string(), Some(line));
             }
@@ -1593,100 +1906,83 @@ fn render_code_fence(
     };
 
     Frame::NONE
-        .fill(CODE_BG)
+        .fill(CODE_HEADER_BG)
         .corner_radius(palette::R_CARD)
+        .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            // Header strip: language label + line count (if long) + Copy button.
-            Frame::NONE
-                .fill(CODE_HEADER_BG)
-                .corner_radius(CornerRadius {
-                    nw: 5,
-                    ne: 5,
-                    sw: 0,
-                    se: 0,
-                })
-                .inner_margin(egui::Margin::symmetric(10, 4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let tag = lang.unwrap_or("text");
-                        ui.label(
-                            RichText::new(tag)
-                                .font(FontId::monospace(11.0))
-                                .color(t.muted),
-                        );
-                        if collapsible {
-                            ui.label(
-                                RichText::new(format!("| {total_lines} lines"))
-                                    .font(FontId::monospace(10.5))
-                                    .color(t.muted.gamma_multiply(0.75)),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let label = if just_copied { "Copied" } else { "Copy" };
-                            let color = if just_copied { t.ok } else { t.muted };
-                            let btn = ui
-                                .add(
-                                    egui::Button::new(RichText::new(label).size(11.0).color(color))
-                                        .frame(false),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Copy code block");
-                            let (icon_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                            icons::paint_copy_icon(
-                                ui.painter(),
-                                icon_rect.center(),
-                                color,
-                                CODE_HEADER_BG,
-                            );
-                            if btn.clicked() {
-                                copied = true;
-                            }
-                        });
-                    });
+            ui.spacing_mut().item_spacing.y = 6.0;
+            // Header strip matching `.artifact-head`: lang tag + line count + flat Copy button.
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                let tag = lang.unwrap_or("text");
+                ui.label(
+                    RichText::new(tag)
+                        .font(FontId::monospace(11.4))
+                        .color(palette::TEXT_SECONDARY),
+                );
+                if collapsible {
+                    ui.label(
+                        RichText::new(format!("{total_lines} lines"))
+                            .font(FontId::monospace(10.5))
+                            .color(palette::TEXT_MUTED),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (icon, label, fg) = if just_copied {
+                        (
+                            Some(palette::GlyphIcon::Check),
+                            "Copied",
+                            palette::GREEN_TEXT,
+                        )
+                    } else {
+                        (None, "Copy", palette::TEXT_MUTED)
+                    };
+                    if palette::subtle_icon_button(ui, icon, label, fg)
+                        .on_hover_text("Copy code block")
+                        .clicked()
+                    {
+                        copied = true;
+                    }
                 });
+            });
 
-            let job = build_code_layout_job(syntax, visible_lines, t);
-            egui::ScrollArea::horizontal()
-                .id_salt(("md_code", copy_key))
+            // Nested recessed `#0B0D13` code well (`r=7`).
+            Frame::NONE
+                .fill(CODE_BG)
+                .corner_radius(palette::R_CTRL)
+                .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    Frame::NONE
-                        .inner_margin(egui::Margin::symmetric(10, 8))
+                    ui.set_min_width(ui.available_width());
+                    let job = build_code_layout_job(syntax, visible_lines, t);
+                    egui::ScrollArea::horizontal()
+                        .id_salt(("md_code", copy_key))
                         .show(ui, |ui| {
                             ui.add(Label::new(job));
                         });
                 });
 
             if collapsible {
-                Frame::NONE
-                    .fill(CODE_HEADER_BG)
-                    .corner_radius(CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        sw: 5,
-                        se: 5,
-                    })
-                    .inner_margin(egui::Margin::symmetric(10, 4))
-                    .show(ui, |ui| {
-                        let bar_label = if expanded {
-                            "Collapse".to_string()
-                        } else {
-                            format!("Show all {total_lines} lines")
-                        };
-                        let resp = icons::disclosure_button(
-                            ui,
-                            expanded,
-                            RichText::new(bar_label)
-                                .font(FontId::monospace(11.0))
-                                .color(t.cyan),
-                            t.cyan,
-                            t.ink,
-                        );
-                        if resp.clicked() {
-                            toggle_expand = true;
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    ui.add_space(2.0);
+                    let bar_label = if expanded {
+                        "Collapse".to_string()
+                    } else {
+                        format!("Show all {total_lines} lines")
+                    };
+                    let resp = icons::disclosure_button(
+                        ui,
+                        expanded,
+                        RichText::new(bar_label)
+                            .font(FontId::monospace(11.0))
+                            .color(palette::VIOLET_TEXT),
+                        palette::VIOLET_TEXT,
+                        palette::TEXT_HEADING,
+                    );
+                    if resp.clicked() {
+                        toggle_expand = true;
+                    }
+                });
             }
         });
     (copied, toggle_expand)
@@ -1839,9 +2135,19 @@ Go to Developer settings.
             })
             .collect();
         assert_eq!(numbers, ["1.", "2.", "3."], "{texts:?}");
+        let bullet_dots = out
+            .shapes
+            .iter()
+            .filter(|c| {
+                matches!(
+                    &c.shape,
+                    egui::Shape::Circle(circle) if circle.fill == palette::BULLET_DOT
+                )
+            })
+            .count();
         assert!(
-            texts.iter().filter(|s| s.trim() == "-").count() >= 2,
-            "{texts:?}"
+            bullet_dots >= 2,
+            "expected painted circular bullet dots: {bullet_dots}"
         );
     }
 

@@ -10,7 +10,9 @@
 
 use super::palette;
 use crate::theme::Tokens;
-use eframe::egui::{self, Color32, CursorIcon, FontId, Frame, Label, RichText, Sense, Ui};
+use eframe::egui::{
+    self, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, RichText, Sense, Ui, Vec2,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -18,6 +20,7 @@ use std::path::Path;
 /// Multi-line pastes exceeding this many lines are converted into a compact snippet chip.
 pub const PASTE_SNIPPET_LINE_THRESHOLD: usize = 12;
 const CHIP_LABEL_MAX_CHARS: usize = 28;
+#[allow(dead_code)]
 const SHELF_RESERVED_H: f32 = 30.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -55,7 +58,7 @@ impl ChipKind {
             ChipKind::IrNode => "ir",
             ChipKind::ReviewRev => "rev",
             ChipKind::Target => "target",
-            ChipKind::Selection => "⌖",
+            ChipKind::Selection => "sel",
         }
     }
 
@@ -292,6 +295,7 @@ impl ChipShelf {
         self.chips.is_empty()
     }
 
+    #[allow(dead_code)]
     pub fn reserved_height(&self) -> f32 {
         if self.chips.is_empty() {
             0.0
@@ -336,70 +340,102 @@ impl ChipShelf {
     }
 
     /// Renders the horizontal-wrapped removable chip shelf above the composer.
+    #[allow(dead_code)]
     pub fn show(&mut self, ui: &mut Ui, t: &Tokens) {
         if self.chips.is_empty() {
             return;
         }
-        let mut remove_idx: Option<usize> = None;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = 5.0;
             ui.spacing_mut().item_spacing.y = 4.0;
-            for (idx, chip) in self.chips.iter().enumerate() {
-                let accent = chip.kind.accent(t);
-                let display_label = truncate_chars(&chip.label, CHIP_LABEL_MAX_CHARS);
-                let tip = if chip.detail.is_empty() {
-                    format!("{}: {}", chip.kind.tag(), chip.label)
-                } else {
-                    format!("{}: {}", chip.kind.tag(), chip.detail)
-                };
-                let fill = if chip.kind == ChipKind::Selection {
-                    palette::VIOLET_TINT
-                } else {
-                    palette::SURFACE_2
-                };
-                Frame::NONE
-                    .fill(fill)
-                    .corner_radius(palette::R_CHIP)
-                    .inner_margin(egui::Margin::symmetric(7, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
+            self.show_inline(ui, t);
+        });
+    }
+
+    /// Renders removable context chips inline inside `.composer-shelf` `.ctx-group` (flat
+    /// `SURFACE_2` pills; `Selection` chips use `VIOLET_TINT` with vector crosshair icon).
+    pub fn show_inline(&mut self, ui: &mut Ui, t: &Tokens) {
+        if self.chips.is_empty() {
+            return;
+        }
+        let mut remove_idx: Option<usize> = None;
+        for (idx, chip) in self.chips.iter().enumerate() {
+            let accent = chip.kind.accent(t);
+            let display_label = truncate_chars(&chip.label, CHIP_LABEL_MAX_CHARS);
+            let tip = if chip.detail.is_empty() {
+                format!("{}: {}", chip.kind.tag(), chip.label)
+            } else {
+                format!("{}: {}", chip.kind.tag(), chip.detail)
+            };
+            let is_sel = chip.kind == ChipKind::Selection;
+            let fill = if is_sel {
+                palette::VIOLET_TINT
+            } else {
+                palette::SURFACE_2
+            };
+            let label_col = if is_sel {
+                palette::VIOLET_TEXT
+            } else {
+                palette::TEXT_SECONDARY
+            };
+            Frame::NONE
+                .fill(fill)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if is_sel {
+                            let (ic_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                            palette::paint_glyph_icon(
+                                ui.painter(),
+                                ic_r.center(),
+                                palette::GlyphIcon::Target,
+                                palette::VIOLET_TEXT,
+                            );
+                        } else if chip.kind != ChipKind::File {
                             ui.label(
                                 RichText::new(chip.kind.tag())
                                     .font(FontId::monospace(10.0))
                                     .color(accent),
                             );
-                            ui.add(
-                                Label::new(
-                                    RichText::new(&display_label)
-                                        .font(FontId::monospace(10.5))
-                                        .color(if chip.kind == ChipKind::Selection {
-                                            palette::VIOLET_TEXT
-                                        } else {
-                                            palette::TEXT_SECONDARY
-                                        }),
-                                )
-                                .sense(Sense::hover()),
+                        }
+                        ui.add(
+                            Label::new(
+                                RichText::new(&display_label)
+                                    .font(FontId::monospace(11.0))
+                                    .color(label_col),
                             )
-                            .on_hover_text(&tip);
-                            let close = ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("×")
-                                            .font(FontId::proportional(11.5))
-                                            .color(palette::TEXT_MUTED),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Remove attached context");
-                            if close.clicked() {
-                                remove_idx = Some(idx);
-                            }
-                        });
+                            .sense(Sense::hover()),
+                        )
+                        .on_hover_text(&tip);
+                        let (x_r, x_resp) =
+                            ui.allocate_exact_size(Vec2::splat(12.0), Sense::click());
+                        let x_resp = x_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Remove attached context");
+                        if ui.is_rect_visible(x_r) {
+                            let x_col = if x_resp.hovered() {
+                                palette::TEXT_HEADING
+                            } else if is_sel {
+                                palette::VIOLET_TEXT.gamma_multiply(0.75)
+                            } else {
+                                palette::TEXT_MUTED
+                            };
+                            palette::paint_glyph_icon(
+                                ui.painter(),
+                                x_r.center(),
+                                palette::GlyphIcon::Close,
+                                x_col,
+                            );
+                        }
+                        if x_resp.clicked() {
+                            remove_idx = Some(idx);
+                        }
                     });
-            }
-        });
+                });
+        }
         if let Some(idx) = remove_idx {
             self.remove(idx);
         }

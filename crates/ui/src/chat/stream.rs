@@ -23,7 +23,6 @@ use super::popups::{self, ActiveTextSelection, SelectionPopoverState};
 use super::reveal::{RevealTracker, REVEAL_REPAINT};
 use super::timeline::{self, TimelineLink};
 use super::turn_rail::{self, TurnRailEntry, TurnRailState, RAIL_COL_W};
-use crate::icons;
 use crate::theme::Tokens;
 use crate::transport::{PauseBoundary, PauseReason, RunSnapshot, RunState, RunSubstate};
 use eframe::egui::{
@@ -42,8 +41,8 @@ pub const USER_MSG_BG: Color32 = palette::SURFACE_2;
 pub const CULL_THRESHOLD: usize = 100;
 const DEFAULT_EST_MSG_H: f32 = 72.0;
 const CULL_OVERSCAN_PX: f32 = 420.0;
-const TURN_GAP: f32 = 20.0;
-const BOTTOM_PAD: f32 = 16.0;
+const TURN_GAP: f32 = 24.0;
+const BOTTOM_PAD: f32 = 26.0;
 const USER_MAX_FRAC: f32 = 0.76;
 const PILL_H: f32 = 28.0;
 const COPY_FLASH: Duration = Duration::from_millis(1400);
@@ -448,8 +447,10 @@ pub fn show(
                 let has_pass = !is_user && artifacts::turn_has_passing_strip(&m.tool_steps);
                 let snippet = if m.text.trim().is_empty() && is_live {
                     "Working…".to_string()
+                } else if is_user {
+                    m.text.trim().to_string()
                 } else {
-                    m.text.clone()
+                    markdown::plain_snippet(&m.text)
                 };
                 rail_entries.push(TurnRailEntry {
                     msg_idx: i,
@@ -528,7 +529,7 @@ pub fn show(
                                 }
                                 let before_y = ui.cursor().top();
                                 ui.add_space(if Some(i) == first_shown {
-                                    12.0
+                                    20.0
                                 } else {
                                     TURN_GAP
                                 });
@@ -744,14 +745,14 @@ fn user_message(
     state: &mut StreamState,
 ) {
     let (floor, max_w) = user_bubble_span(col_w);
-    let font = FontId::proportional(13.5);
+    let font = FontId::proportional(14.0);
     let text_w = ui
         .fonts(|f| {
             f.layout(
                 msg.text.clone(),
                 font.clone(),
-                palette::TEXT_PRIMARY,
-                (max_w - 28.0).max(0.0),
+                palette::TEXT_HEADING,
+                (max_w - 30.0).max(0.0),
             )
         })
         .size()
@@ -764,211 +765,236 @@ fn user_message(
                 .x
         }) + 12.0
     });
-    let pill_w = (text_w.max(badge_w) + 28.0).clamp(floor, max_w.max(floor));
-    let inner_w = (pill_w - 28.0).max(0.0);
+    let pill_w = (text_w.max(badge_w) + 30.0).clamp(floor, max_w.max(floor));
+    let inner_w = (pill_w - 30.0).max(0.0);
     let left_gap = (col_w - pill_w).max(0.0);
 
-    // 1. Optional Reply Quote Tag (`↳ Replying to Petard: "..."`) above bubble.
-    if let Some(reply) = msg.reply_to.as_ref() {
-        let tag_txt = format!(
-            "↳ Replying to {}: \"{}\"",
-            reply.author,
-            clip(&reply.snippet, 64)
-        );
+    ui.vertical(|ui| {
+        ui.set_width(col_w);
+        ui.spacing_mut().item_spacing.y = 6.0;
+
+        // 1. Optional Reply Quote Tag (`Replying to Petard: "..."`) above bubble.
+        if let Some(reply) = msg.reply_to.as_ref() {
+            let tag_txt = format!(
+                "Replying to {}: \"{}\"",
+                reply.author,
+                clip(&reply.snippet, 64)
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(col_w, 24.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let resp = palette::flat_icon_pill_button(
+                        ui,
+                        Some(palette::GlyphIcon::ReplyBranch),
+                        &tag_txt,
+                        FontId::proportional(11.5),
+                        palette::VIOLET_TINT,
+                        palette::VIOLET_TINT_HI,
+                        palette::VIOLET_TEXT,
+                        palette::VIOLET_TEXT,
+                        Vec2::new(10.0, 4.0),
+                        CornerRadius::same(7),
+                    )
+                    .on_hover_text("Jump to referenced turn");
+                    if resp.clicked() {
+                        if let Some(target_id) = reply.msg_id.as_deref() {
+                            if let Some(target_idx) = all_messages
+                                .iter()
+                                .enumerate()
+                                .position(|(idx, m)| msg_key(idx, m) == target_id)
+                            {
+                                let y: f32 = all_messages[..target_idx]
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, m)| {
+                                        state
+                                            .measured_heights
+                                            .get(&msg_key(idx, m))
+                                            .copied()
+                                            .unwrap_or(DEFAULT_EST_MSG_H + TURN_GAP)
+                                    })
+                                    .sum();
+                                state.pending_scroll_y = Some((y - 14.0).max(0.0));
+                                state.rail.trigger_flash(target_idx);
+                            }
+                        }
+                    }
+                },
+            );
+        }
+
+        // 2. Optional Selection Attachment Card (flush `.selection-head` + `.selection-code`).
+        if let Some(sel) = msg.selection.as_ref() {
+            let card_w = max_w.min(560.0);
+            let card_gap = (col_w - card_w).max(0.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space(card_gap);
+                Frame::NONE
+                    .fill(palette::SURFACE_1)
+                    .corner_radius(palette::R_CARD)
+                    .inner_margin(egui::Margin::ZERO)
+                    .show(ui, |ui| {
+                        ui.set_width(card_w.max(120.0));
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let head_round = if sel.code.trim().is_empty() {
+                            palette::R_CARD
+                        } else {
+                            CornerRadius {
+                                nw: 10,
+                                ne: 10,
+                                sw: 0,
+                                se: 0,
+                            }
+                        };
+                        let head_resp = Frame::NONE
+                            .fill(palette::VIOLET_TINT)
+                            .corner_radius(head_round)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (ic_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                                    palette::paint_glyph_icon(
+                                        ui.painter(),
+                                        ic_r.center(),
+                                        palette::GlyphIcon::Target,
+                                        palette::VIOLET_TEXT,
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Selection · {} :{}–{}",
+                                            sel.path, sel.start_line, sel.end_line
+                                        ))
+                                        .monospace()
+                                        .size(11.2)
+                                        .color(palette::VIOLET_TEXT),
+                                    );
+                                });
+                            })
+                            .response
+                            .interact(Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Open selection in file viewer");
+                        if head_resp.clicked() {
+                            state.pending_links.push(StreamDeepLink::FilePath {
+                                path: sel.path.clone(),
+                                line: Some(sel.start_line),
+                            });
+                        }
+                        if !sel.code.trim().is_empty() {
+                            Frame::NONE
+                                .fill(palette::INSET_BG)
+                                .corner_radius(CornerRadius {
+                                    nw: 0,
+                                    ne: 0,
+                                    sw: 10,
+                                    se: 10,
+                                })
+                                .inner_margin(egui::Margin::symmetric(11, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let preview: String =
+                                        sel.code.lines().take(8).collect::<Vec<_>>().join("\n");
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(preview)
+                                                .font(FontId::monospace(11.3))
+                                                .color(palette::TEXT_SECONDARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
+                    });
+            });
+        }
+
+        // 3. Asymmetric `SURFACE_2` (`12 12 4 12`) user bubble (`TEXT_HEADING`, `14pt`).
+        ui.horizontal_top(|ui| {
+            ui.add_space(left_gap);
+            Frame::NONE
+                .fill(USER_MSG_BG)
+                .corner_radius(palette::R_USER_BUBBLE)
+                .inner_margin(egui::Margin::symmetric(15, 10))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        if let Some((label, color)) = badge {
+                            steer_pill(ui, label, color);
+                        }
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(
+                            &msg.text,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: font.clone(),
+                                color: palette::TEXT_HEADING,
+                                line_height: Some(22.0),
+                                ..Default::default()
+                            },
+                        );
+                        ui.add(Label::new(job).wrap());
+                    });
+                });
+        });
+
+        // 4. Quiet right-aligned `Reply · Reuse · Copy` action strip beneath user bubble.
         ui.allocate_ui_with_layout(
             Vec2::new(col_w, 22.0),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                let resp = palette::flat_pill_button(
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let copy_key = format!("user_copy:{key}");
+                let just_copied = state
+                    .copied_feedback
+                    .as_ref()
+                    .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
+                let (c_ic, c_lbl, c_col) = if just_copied {
+                    (
+                        Some(palette::GlyphIcon::Check),
+                        "Copied",
+                        palette::GREEN_TEXT,
+                    )
+                } else {
+                    (None, "Copy", palette::TEXT_MUTED)
+                };
+                if palette::subtle_icon_button(ui, c_ic, c_lbl, c_col)
+                    .on_hover_text("Copy prompt")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(msg.text.clone());
+                    state.copied_feedback = Some((copy_key, Instant::now()));
+                }
+                if palette::subtle_icon_button(ui, None, "Reuse", palette::TEXT_MUTED)
+                    .on_hover_text("Load prompt into composer")
+                    .clicked()
+                {
+                    state.pending_reuse = Some(msg.text.clone());
+                }
+                if palette::subtle_icon_button(
                     ui,
-                    &tag_txt,
-                    FontId::proportional(11.5),
-                    palette::VIOLET_TINT,
-                    palette::VIOLET_TINT_HI,
-                    palette::VIOLET_TEXT,
-                    palette::VIOLET_TEXT,
-                    Vec2::new(9.0, 3.0),
-                    CornerRadius::same(7),
+                    Some(palette::GlyphIcon::Reply),
+                    "Reply",
+                    palette::TEXT_MUTED,
                 )
-                .on_hover_text("Jump to referenced turn");
-                if resp.clicked() {
-                    if let Some(target_id) = reply.msg_id.as_deref() {
-                        if let Some(target_idx) = all_messages
-                            .iter()
-                            .enumerate()
-                            .position(|(idx, m)| msg_key(idx, m) == target_id)
-                        {
-                            let y: f32 = all_messages[..target_idx]
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, m)| {
-                                    state
-                                        .measured_heights
-                                        .get(&msg_key(idx, m))
-                                        .copied()
-                                        .unwrap_or(DEFAULT_EST_MSG_H + TURN_GAP)
-                                })
-                                .sum();
-                            state.pending_scroll_y = Some((y - 12.0).max(0.0));
-                            state.rail.trigger_flash(target_idx);
-                        }
-                    }
+                .on_hover_text("Quote this prompt in composer")
+                .clicked()
+                {
+                    state
+                        .pending_actions
+                        .push(StreamAction::ReplyTo(ChatReplyQuote {
+                            author: "You".into(),
+                            snippet: clip(&msg.text, 90),
+                            msg_id: Some(key.to_string()),
+                        }));
                 }
             },
         );
-    }
-
-    // 2. Optional Selection Attachment Card (`⌖ Selection · path :start–end` + inset code well).
-    if let Some(sel) = msg.selection.as_ref() {
-        let card_w = max_w.min(540.0);
-        let card_gap = (col_w - card_w).max(0.0);
-        ui.horizontal_top(|ui| {
-            ui.add_space(card_gap);
-            Frame::NONE
-                .fill(palette::SURFACE_1)
-                .corner_radius(palette::R_CARD)
-                .inner_margin(egui::Margin::same(6))
-                .show(ui, |ui| {
-                    ui.set_width((card_w - 12.0).max(100.0));
-                    Frame::NONE
-                        .fill(palette::VIOLET_TINT)
-                        .corner_radius(palette::R_CTRL)
-                        .inner_margin(egui::Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "⌖ Selection · {} :{}–{}",
-                                        sel.path, sel.start_line, sel.end_line
-                                    ))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(palette::VIOLET_TEXT),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if palette::flat_pill_button(
-                                            ui,
-                                            "Open Tab",
-                                            FontId::proportional(10.5),
-                                            palette::VIOLET_TINT_HI,
-                                            palette::VIOLET,
-                                            palette::VIOLET_TEXT,
-                                            Color32::WHITE,
-                                            Vec2::new(7.0, 2.0),
-                                            palette::R_CHIP,
-                                        )
-                                        .clicked()
-                                        {
-                                            state.pending_links.push(StreamDeepLink::FilePath {
-                                                path: sel.path.clone(),
-                                                line: Some(sel.start_line),
-                                            });
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                    if !sel.code.trim().is_empty() {
-                        ui.add_space(4.0);
-                        Frame::NONE
-                            .fill(palette::INSET_BG)
-                            .corner_radius(palette::R_CTRL)
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let preview: String =
-                                    sel.code.lines().take(8).collect::<Vec<_>>().join("\n");
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(preview)
-                                            .font(FontId::monospace(11.0))
-                                            .color(palette::CODE_TEXT),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                    }
-                });
-        });
-    }
-
-    // 3. Asymmetric `SURFACE_2` (`11 11 4 11`) user bubble.
-    ui.horizontal_top(|ui| {
-        ui.add_space(left_gap);
-        Frame::NONE
-            .fill(USER_MSG_BG)
-            .corner_radius(palette::R_USER_BUBBLE)
-            .inner_margin(egui::Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(inner_w);
-                    ui.spacing_mut().item_spacing.y = 5.0;
-                    if let Some((label, color)) = badge {
-                        steer_pill(ui, label, color);
-                    }
-                    ui.add(
-                        Label::new(
-                            RichText::new(&msg.text)
-                                .font(font)
-                                .color(palette::TEXT_PRIMARY),
-                        )
-                        .wrap(),
-                    );
-                });
-            });
     });
-
-    // 4. Quiet right-aligned `↩ Reply · Reuse · Copy` action strip beneath user bubble.
-    let strip_h = ui.spacing().interact_size.y;
-    ui.allocate_ui_with_layout(
-        Vec2::new(col_w, strip_h),
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let copy_key = format!("user_copy:{key}");
-            let just_copied = state
-                .copied_feedback
-                .as_ref()
-                .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
-            if copy_action_button(ui, t, just_copied, palette::WELL_BG, "Copy prompt") {
-                ui.ctx().copy_text(msg.text.clone());
-                state.copied_feedback = Some((copy_key, Instant::now()));
-            }
-            let reuse = ui
-                .add(
-                    egui::Button::new(RichText::new("Reuse").size(11.0).color(palette::TEXT_MUTED))
-                        .frame(false),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Load prompt into composer");
-            if reuse.clicked() {
-                state.pending_reuse = Some(msg.text.clone());
-            }
-            let reply = ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("↩ Reply")
-                            .size(11.0)
-                            .color(palette::TEXT_MUTED),
-                    )
-                    .frame(false),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Quote this prompt in composer");
-            if reply.clicked() {
-                state
-                    .pending_actions
-                    .push(StreamAction::ReplyTo(ChatReplyQuote {
-                        author: "You".into(),
-                        snippet: clip(&msg.text, 90),
-                        msg_id: Some(key.to_string()),
-                    }));
-            }
-        },
-    );
 }
 
 fn steer_pill(ui: &mut Ui, label: &str, color: Color32) {
@@ -1140,277 +1166,283 @@ fn assistant_message(
         (!state.active_model_label.is_empty()).then_some(state.active_model_label.as_str())
     });
 
-    let mut open_thought_popup = false;
-    // 1. Flat Obsidian-Neon Assistant Header: `Petard` + model pill + inline `▶ Thought` button.
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.label(
-            RichText::new("Petard")
-                .color(palette::VIOLET_TEXT)
-                .strong()
-                .size(13.0),
-        );
-        if let Some(model) = model_str {
-            Frame::NONE
-                .fill(palette::SURFACE_1)
-                .corner_radius(palette::R_CHIP)
-                .inner_margin(egui::Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(model)
-                            .font(FontId::monospace(10.5))
-                            .color(palette::TEXT_MUTED),
-                    );
-                });
-        }
-        if timeline::render_thought_button(
+    ui.vertical(|ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 11.0;
+
+        let mut open_thought_popup = false;
+        // 1. Flat Obsidian-Neon Assistant Header: `Petard` + model pill + inline Thought button.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                RichText::new("Petard")
+                    .color(palette::VIOLET_TEXT)
+                    .strong()
+                    .size(13.5),
+            );
+            if let Some(model) = model_str {
+                Frame::NONE
+                    .fill(palette::SURFACE_1)
+                    .corner_radius(palette::R_CHIP)
+                    .inner_margin(egui::Margin::symmetric(7, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(model)
+                                .font(FontId::monospace(11.0))
+                                .color(palette::TEXT_MUTED),
+                        );
+                    });
+            }
+            if timeline::render_thought_button(
+                ui,
+                key,
+                msg,
+                waiting_elapsed,
+                &mut state.expanded_thinking,
+            ) {
+                open_thought_popup = true;
+            }
+        });
+
+        // 2. Expanded Thinking Body + Borderless `SURFACE_1` Collapsible Tool Group.
+        let (tl_links, popup_from_body) = timeline::show_rich_with_header_thought(
             ui,
+            t,
             key,
             msg,
             waiting_elapsed,
             &mut state.expanded_thinking,
-        ) {
-            open_thought_popup = true;
-        }
-    });
-
-    // 2. Expanded Thinking Body + Borderless `SURFACE_1` Collapsible Tool Group.
-    let (tl_links, popup_from_body) = timeline::show_rich_with_header_thought(
-        ui,
-        t,
-        key,
-        msg,
-        waiting_elapsed,
-        &mut state.expanded_thinking,
-        &mut state.expanded_groups,
-        &mut state.expanded_steps,
-    );
-    if open_thought_popup || popup_from_body {
-        let total_ms: u64 = msg.thinking.iter().filter_map(|s| s.duration_ms).sum();
-        state.pending_actions.push(StreamAction::OpenThinkingPopup {
-            title: "Thinking Trace".into(),
-            model: model_str.unwrap_or("").to_string(),
-            segments: msg.thinking.clone(),
-            total_ms,
-        });
-    }
-    for link in tl_links {
-        match link {
-            TimelineLink::MemoryAddr { raw, addr } => {
-                state
-                    .pending_links
-                    .push(StreamDeepLink::MemoryAddr { raw, addr });
-            }
-            TimelineLink::ConsoleOp { op_id, tool } => {
-                state
-                    .pending_links
-                    .push(StreamDeepLink::ConsoleOp { op_id, tool });
-            }
-        }
-    }
-
-    let live_delegations: &[crate::transport::AgentRunSummary] = if !msg.delegations.is_empty() {
-        &msg.delegations
-    } else if is_active_assistant {
-        &state.live_agents
-    } else {
-        &[]
-    };
-    if !live_delegations.is_empty() {
-        render_delegations(
-            ui,
-            t,
-            key,
-            live_delegations,
-            &mut state.expanded_delegations,
+            &mut state.expanded_groups,
+            &mut state.expanded_steps,
         );
-    }
-
-    render_gate_resolutions(ui, t, &msg.gate_resolutions, &mut state.pending_links);
-
-    // Placeholders and an open promise closer share the live Burning Flame pill.
-    let in_progress = msg.is_placeholder()
-        || (is_active_assistant && state.turn_continuing && is_open_promise(msg));
-    if in_progress {
-        let mut elapsed_secs: Option<f32> = None;
-        let live = if is_active_assistant {
-            let step_key =
-                running_step(msg).map(|s| s.id.clone().unwrap_or_else(|| s.name.clone()));
-            if state.running_step.as_ref().map(|(k, _)| k) != step_key.as_ref() {
-                state.running_step = step_key.map(|k| (k, Instant::now()));
-            }
-            let elapsed =
-                waiting_elapsed.or_else(|| state.running_step.as_ref().map(|(_, at)| at.elapsed()));
-            elapsed_secs = elapsed.map(|d| d.as_secs_f32());
-            state
-                .live_run
-                .as_ref()
-                .and_then(|run| live_status_line(run, msg, elapsed))
-        } else {
-            None
-        };
-        let text = live.unwrap_or_else(|| placeholder_fallback(&msg.text).to_string());
-        flame::paint_live_flame_pill(ui, &text, elapsed_secs, crate::motion::reduce_motion());
-    } else if msg.is_steer_segment() {
-        ui.add(
-            Label::new(
-                RichText::new(&msg.text)
-                    .size(12.0)
-                    .color(palette::TEXT_MUTED)
-                    .italics(),
-            )
-            .wrap(),
-        );
-    } else {
-        let reveal_slice = state.reveal.slice(key, &msg.text);
-        let md_out = markdown::render(
-            ui,
-            t,
-            key,
-            reveal_slice.text,
-            state.copied_feedback.as_ref(),
-            &mut state.expanded_code,
-        );
-        if let Some(copied) = md_out.copied_key {
-            state.copied_feedback = Some((copied, Instant::now()));
+        if open_thought_popup || popup_from_body {
+            let total_ms: u64 = msg.thinking.iter().filter_map(|s| s.duration_ms).sum();
+            state.pending_actions.push(StreamAction::OpenThinkingPopup {
+                title: "Thinking Trace".into(),
+                model: model_str.unwrap_or("").to_string(),
+                segments: msg.thinking.clone(),
+                total_ms,
+            });
         }
-        for tok in md_out.clicked_links {
-            match tok {
-                DeepLinkToken::Address { raw, addr } => {
+        for link in tl_links {
+            match link {
+                TimelineLink::MemoryAddr { raw, addr } => {
                     state
                         .pending_links
                         .push(StreamDeepLink::MemoryAddr { raw, addr });
                 }
-                DeepLinkToken::OpId(op_id) => {
+                TimelineLink::ConsoleOp { op_id, tool } => {
+                    state
+                        .pending_links
+                        .push(StreamDeepLink::ConsoleOp { op_id, tool });
+                }
+            }
+        }
+
+        let live_delegations: &[crate::transport::AgentRunSummary] = if !msg.delegations.is_empty()
+        {
+            &msg.delegations
+        } else if is_active_assistant {
+            &state.live_agents
+        } else {
+            &[]
+        };
+        if !live_delegations.is_empty() {
+            render_delegations(
+                ui,
+                t,
+                key,
+                live_delegations,
+                &mut state.expanded_delegations,
+            );
+        }
+
+        render_gate_resolutions(ui, t, &msg.gate_resolutions, &mut state.pending_links);
+
+        // Placeholders and an open promise closer share the live Burning Flame pill.
+        let in_progress = msg.is_placeholder()
+            || (is_active_assistant && state.turn_continuing && is_open_promise(msg));
+        if in_progress {
+            let mut elapsed_secs: Option<f32> = None;
+            let live = if is_active_assistant {
+                let step_key =
+                    running_step(msg).map(|s| s.id.clone().unwrap_or_else(|| s.name.clone()));
+                if state.running_step.as_ref().map(|(k, _)| k) != step_key.as_ref() {
+                    state.running_step = step_key.map(|k| (k, Instant::now()));
+                }
+                let elapsed = waiting_elapsed
+                    .or_else(|| state.running_step.as_ref().map(|(_, at)| at.elapsed()));
+                elapsed_secs = elapsed.map(|d| d.as_secs_f32());
+                state
+                    .live_run
+                    .as_ref()
+                    .and_then(|run| live_status_line(run, msg, elapsed))
+            } else {
+                None
+            };
+            let text = live.unwrap_or_else(|| placeholder_fallback(&msg.text).to_string());
+            flame::paint_live_flame_pill(ui, &text, elapsed_secs, crate::motion::reduce_motion());
+        } else if msg.is_steer_segment() {
+            ui.add(
+                Label::new(
+                    RichText::new(&msg.text)
+                        .size(12.5)
+                        .color(palette::TEXT_MUTED)
+                        .italics(),
+                )
+                .wrap(),
+            );
+        } else {
+            let reveal_slice = state.reveal.slice(key, &msg.text);
+            let md_out = markdown::render(
+                ui,
+                t,
+                key,
+                reveal_slice.text,
+                state.copied_feedback.as_ref(),
+                &mut state.expanded_code,
+            );
+            if let Some(copied) = md_out.copied_key {
+                state.copied_feedback = Some((copied, Instant::now()));
+            }
+            for tok in md_out.clicked_links {
+                match tok {
+                    DeepLinkToken::Address { raw, addr } => {
+                        state
+                            .pending_links
+                            .push(StreamDeepLink::MemoryAddr { raw, addr });
+                    }
+                    DeepLinkToken::OpId(op_id) => {
+                        state.pending_links.push(StreamDeepLink::ConsoleOp {
+                            op_id,
+                            tool: String::new(),
+                        });
+                    }
+                    DeepLinkToken::ReviewRev { rev, .. } => {
+                        state.pending_links.push(StreamDeepLink::ReviewRev(rev));
+                    }
+                    DeepLinkToken::FilePath { path, line } => {
+                        state
+                            .pending_links
+                            .push(StreamDeepLink::FilePath { path, line });
+                    }
+                }
+            }
+
+            // 3. Rich Inline Artifacts (Diff Cards + Image/SVG Cards) & Console Build/Test Strips.
+            let (diffs, images, strips) = artifacts::extract_turn_extras(&msg.tool_steps);
+            if !diffs.is_empty() || !images.is_empty() || !strips.is_empty() {
+                let mut art_out = artifacts::render_artifacts(
+                    ui,
+                    &diffs,
+                    &images,
+                    state.workspace_root.as_deref(),
+                    &mut state.image_cache,
+                );
+                if !strips.is_empty() {
+                    artifacts::render_console_strips(ui, &strips, &mut art_out);
+                }
+                if let Some(path) = art_out.open_diff {
+                    state
+                        .pending_actions
+                        .push(StreamAction::OpenDiff(Some(path)));
+                }
+                if let Some((title, path)) = art_out.open_image_popup {
+                    state
+                        .pending_actions
+                        .push(StreamAction::OpenImagePopup { title, path });
+                }
+                if let Some(op_id) = art_out.open_console {
                     state.pending_links.push(StreamDeepLink::ConsoleOp {
-                        op_id,
+                        op_id: op_id.unwrap_or_default(),
                         tool: String::new(),
                     });
                 }
-                DeepLinkToken::ReviewRev { rev, .. } => {
-                    state.pending_links.push(StreamDeepLink::ReviewRev(rev));
+                if art_out.rebuild_and_launch {
+                    state.pending_actions.push(StreamAction::RebuildAndLaunch);
                 }
-                DeepLinkToken::FilePath { path, line } => {
-                    state
-                        .pending_links
-                        .push(StreamDeepLink::FilePath { path, line });
+                if let Some(toast) = art_out.copied {
+                    state.pending_actions.push(StreamAction::Toast(toast));
                 }
             }
-        }
 
-        // 3. Rich Inline Artifacts (Diff Cards + Image/SVG Cards) & Console Build/Test Strips.
-        let (diffs, images, strips) = artifacts::extract_turn_extras(&msg.tool_steps);
-        if !diffs.is_empty() || !images.is_empty() || !strips.is_empty() {
-            ui.add_space(4.0);
-            let mut art_out = artifacts::render_artifacts(
-                ui,
-                &diffs,
-                &images,
-                state.workspace_root.as_deref(),
-                &mut state.image_cache,
-            );
-            if !strips.is_empty() {
-                if !diffs.is_empty() || !images.is_empty() {
-                    ui.add_space(6.0);
-                }
-                artifacts::render_console_strips(ui, &strips, &mut art_out);
-            }
-            if let Some(path) = art_out.open_diff {
-                state
-                    .pending_actions
-                    .push(StreamAction::OpenDiff(Some(path)));
-            }
-            if let Some((title, path)) = art_out.open_image_popup {
-                state
-                    .pending_actions
-                    .push(StreamAction::OpenImagePopup { title, path });
-            }
-            if let Some(op_id) = art_out.open_console {
-                state.pending_links.push(StreamDeepLink::ConsoleOp {
-                    op_id: op_id.unwrap_or_default(),
-                    tool: String::new(),
+            if reveal_slice.revealing {
+                // Subtle Obsidian-Neon streaming caret + one-click Skip while revealing.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let time_s = ui.input(|i| i.time);
+                    let alpha = crate::motion::pulse_alpha(time_s, crate::motion::reduce_motion());
+                    let (caret_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        caret_rect,
+                        CornerRadius::same(1),
+                        palette::TEAL_TEXT.gamma_multiply(alpha),
+                    );
+                    if palette::subtle_icon_button(ui, None, "Skip", palette::TEXT_MUTED)
+                        .on_hover_text("Show full response immediately")
+                        .clicked()
+                    {
+                        state.reveal.finish_key(key);
+                        ui.ctx().request_repaint();
+                    }
+                });
+            } else {
+                // 4. Flat Obsidian-Neon Turn Footer: `Reply · Copy · N rounds · 12.4s · 19.2k tok`.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if palette::subtle_icon_button(
+                        ui,
+                        Some(palette::GlyphIcon::Reply),
+                        "Reply",
+                        palette::TEXT_MUTED,
+                    )
+                    .on_hover_text("Reply to this response")
+                    .clicked()
+                    {
+                        state
+                            .pending_actions
+                            .push(StreamAction::ReplyTo(ChatReplyQuote {
+                                author: "Petard".into(),
+                                snippet: clip(&msg.text, 90),
+                                msg_id: Some(key.to_string()),
+                            }));
+                    }
+
+                    let copy_key = format!("asst_copy:{key}");
+                    let just_copied = state
+                        .copied_feedback
+                        .as_ref()
+                        .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
+                    let (c_ic, c_lbl, c_col) = if just_copied {
+                        (
+                            Some(palette::GlyphIcon::Check),
+                            "Copied",
+                            palette::GREEN_TEXT,
+                        )
+                    } else {
+                        (None, "Copy", palette::TEXT_MUTED)
+                    };
+                    if palette::subtle_icon_button(ui, c_ic, c_lbl, c_col)
+                        .on_hover_text("Copy response")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(msg.text.clone());
+                        state.copied_feedback = Some((copy_key, Instant::now()));
+                    }
+
+                    for part in assistant_footer_parts(msg) {
+                        palette::paint_footer_dot(ui);
+                        ui.label(
+                            RichText::new(part)
+                                .font(FontId::proportional(11.5))
+                                .color(palette::TEXT_MUTED),
+                        );
+                    }
                 });
             }
-            if art_out.rebuild_and_launch {
-                state.pending_actions.push(StreamAction::RebuildAndLaunch);
-            }
-            if let Some(toast) = art_out.copied {
-                state.pending_actions.push(StreamAction::Toast(toast));
-            }
         }
-
-        if reveal_slice.revealing {
-            // Subtle Obsidian-Neon streaming caret + one-click Skip while revealing.
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let time_s = ui.input(|i| i.time);
-                let alpha = crate::motion::pulse_alpha(time_s, crate::motion::reduce_motion());
-                let (caret_rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
-                ui.painter().rect_filled(
-                    caret_rect,
-                    CornerRadius::same(1),
-                    palette::TEAL_TEXT.gamma_multiply(alpha),
-                );
-                let skip = ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Skip").size(11.0).color(palette::TEXT_MUTED),
-                        )
-                        .frame(false),
-                    )
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Show full response immediately");
-                if skip.clicked() {
-                    state.reveal.finish_key(key);
-                    ui.ctx().request_repaint();
-                }
-            });
-        } else {
-            // 4. Flat Obsidian-Neon Turn Footer: `↩ Reply · Copy · N rounds · 12.4s · 19.2k tok`.
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let reply = ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("↩ Reply")
-                                .size(11.0)
-                                .color(palette::TEXT_MUTED),
-                        )
-                        .frame(false),
-                    )
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Reply to this response");
-                if reply.clicked() {
-                    state
-                        .pending_actions
-                        .push(StreamAction::ReplyTo(ChatReplyQuote {
-                            author: "Petard".into(),
-                            snippet: clip(&msg.text, 90),
-                            msg_id: Some(key.to_string()),
-                        }));
-                }
-
-                let copy_key = format!("asst_copy:{key}");
-                let just_copied = state
-                    .copied_feedback
-                    .as_ref()
-                    .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
-                if copy_action_button(ui, t, just_copied, palette::WELL_BG, "Copy response") {
-                    ui.ctx().copy_text(msg.text.clone());
-                    state.copied_feedback = Some((copy_key, Instant::now()));
-                }
-
-                if let Some(meta) = assistant_footer_meta(msg) {
-                    palette::paint_footer_dot(ui);
-                    ui.label(
-                        RichText::new(meta)
-                            .font(FontId::monospace(10.5))
-                            .color(palette::TEXT_MUTED),
-                    );
-                }
-            });
-        }
-    }
+    });
 }
 
 /// Run fields behind the active turn's status line.
@@ -1598,54 +1630,33 @@ fn model_wait_line(run: &LiveRun, elapsed: Option<Duration>) -> String {
 }
 
 /// Formats optional assistant footer metadata (`rounds`, `duration_ms`, token `usage`).
-pub fn assistant_footer_meta(msg: &ChatMessage) -> Option<String> {
+/// Individual metadata tokens for an assistant turn footer (`2 rounds`, `12.4s`, `19.2k tok`).
+pub fn assistant_footer_parts(msg: &ChatMessage) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(rounds) = msg.rounds.filter(|&r| r > 0) {
         let noun = if rounds == 1 { "round" } else { "rounds" };
         parts.push(format!("{rounds} {noun}"));
     }
     if let Some(ms) = msg.duration_ms.filter(|&m| m > 0) {
-        if ms >= 1000 {
-            parts.push(format!("{:.1}s", ms as f32 / 1000.0));
-        } else {
-            parts.push(format!("{ms} ms"));
-        }
+        parts.push(palette::format_compact_duration(ms));
     }
     if let Some(u) = msg.usage.filter(|u| u.total_tokens > 0) {
-        parts.push(format!("{} tok", u.total_tokens));
+        parts.push(palette::format_compact_tokens(u.total_tokens));
     }
+    parts
+}
+
+/// Formats optional assistant footer metadata (`rounds`, `duration_ms`, token `usage`).
+#[allow(dead_code)]
+pub fn assistant_footer_meta(msg: &ChatMessage) -> Option<String> {
+    let parts = assistant_footer_parts(msg);
     (!parts.is_empty()).then(|| parts.join(" | "))
 }
 
-fn copy_action_button(
-    ui: &mut Ui,
-    t: &Tokens,
-    just_copied: bool,
-    bg_fill: Color32,
-    tip: &str,
-) -> bool {
-    let label = if just_copied { "Copied" } else { "Copy" };
-    let color = if just_copied { t.ok } else { t.muted };
-    let mut clicked = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        let (icon_rect, icon_resp) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::click());
-        icons::paint_copy_icon(ui.painter(), icon_rect.center(), color, bg_fill);
-        let btn = ui
-            .add(egui::Button::new(RichText::new(label).size(10.5).color(color)).frame(false))
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(tip);
-        if btn.clicked() || icon_resp.clicked() {
-            clicked = true;
-        }
-    });
-    clicked
-}
-
-/// Collapsible obsidian-silk Agent Run Cards for delegated worker agents.
+/// Collapsible Flat Obsidian-Neon Agent Run Cards for delegated worker agents.
 fn render_delegations(
     ui: &mut Ui,
-    t: &Tokens,
+    _t: &Tokens,
     msg_key: &str,
     delegations: &[crate::transport::AgentRunSummary],
     expanded: &mut HashSet<String>,
@@ -1654,38 +1665,59 @@ fn render_delegations(
         let card_key = format!("deleg:{msg_key}:{}", d.agent_id);
         let is_open = expanded.contains(&card_key);
         let dot_color = match d.status.as_str() {
-            "running" | "waiting_gate" => t.cyan,
-            "completed" => t.ok,
-            "failed" => t.danger,
-            _ => t.muted,
+            "running" | "waiting_gate" => palette::AMBER_TEXT,
+            "completed" => palette::GREEN_TEXT,
+            "failed" => palette::ROSE_TEXT,
+            _ => palette::DOT_IDLE,
         };
         let fill = if d.holds_debugger_lease {
-            crate::shell::CONTROL_SELECTED_BG
+            palette::VIOLET_TINT
         } else {
-            crate::shell::CONTROL_BG
+            palette::SURFACE_1
         };
         egui::Frame::NONE
             .fill(fill)
             .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(crate::shell::ISLAND_RADIUS))
-            .inner_margin(egui::Margin::symmetric(10, 6))
+            .corner_radius(palette::R_CARD)
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let hdr = ui
                     .horizontal(|ui| {
-                        let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                        ui.painter().circle_filled(dot_r.center(), 3.2, dot_color);
-                        ui.label(RichText::new(&d.agent_id).size(11.5).strong().color(t.ink));
-                        ui.label(RichText::new(&d.role).size(11.0).color(t.muted));
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                        palette::paint_status_dot(ui.painter(), dot_r.center(), 3.5, dot_color);
+                        ui.label(
+                            RichText::new(&d.agent_id)
+                                .size(12.2)
+                                .strong()
+                                .color(palette::TEXT_HEADING),
+                        );
+                        Frame::NONE
+                            .fill(palette::SURFACE_2)
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&d.role)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(palette::TEXT_MUTED),
+                                );
+                            });
                         if d.holds_debugger_lease {
                             egui::Frame::NONE
-                                .fill(t.purple.gamma_multiply(0.25))
+                                .fill(palette::TEAL_TINT)
                                 .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(4))
                                 .inner_margin(egui::Margin::symmetric(5, 1))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new("DBG").size(9.5).strong().color(t.purple),
+                                        RichText::new("DBG")
+                                            .monospace()
+                                            .size(9.5)
+                                            .strong()
+                                            .color(palette::TEAL_TEXT),
                                     );
                                 });
                         }
@@ -1694,11 +1726,16 @@ fn render_delegations(
                                 RichText::new(format!("{}/{}", d.rounds_used, d.rounds_budget))
                                     .size(10.5)
                                     .monospace()
-                                    .color(t.muted),
+                                    .color(palette::TEXT_MUTED),
                             );
                         }
                         if let Some(tool) = d.active_tool.as_deref() {
-                            ui.label(RichText::new(tool).size(10.5).monospace().color(t.cyan));
+                            ui.label(
+                                RichText::new(tool)
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(palette::TEAL_TEXT),
+                            );
                         }
                     })
                     .response
@@ -1712,28 +1749,43 @@ fn render_delegations(
                     }
                 }
                 if !d.task_summary.is_empty() && !is_open {
+                    ui.add_space(3.0);
                     ui.add(
-                        Label::new(RichText::new(&d.task_summary).size(11.0).color(t.muted))
-                            .truncate(),
+                        Label::new(
+                            RichText::new(&d.task_summary)
+                                .size(11.5)
+                                .color(palette::TEXT_MUTED),
+                        )
+                        .truncate(),
                     );
                 }
                 if is_open {
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     if !d.task_summary.is_empty() {
                         ui.add(
                             Label::new(
                                 RichText::new(format!("Task: {}", d.task_summary))
-                                    .size(11.0)
-                                    .color(t.muted),
+                                    .size(11.5)
+                                    .color(palette::TEXT_MUTED),
                             )
                             .wrap(),
                         );
                     }
                     if let Some(summary) = d.summary.as_deref().filter(|s| !s.is_empty()) {
-                        ui.add(Label::new(RichText::new(summary).size(11.5).color(t.ink)).wrap());
+                        ui.add(
+                            Label::new(
+                                RichText::new(summary)
+                                    .size(12.0)
+                                    .color(palette::TEXT_PRIMARY),
+                            )
+                            .wrap(),
+                        );
                     }
                     if let Some(err) = d.error.as_deref().filter(|s| !s.is_empty()) {
-                        ui.add(Label::new(RichText::new(err).size(11.5).color(t.danger)).wrap());
+                        ui.add(
+                            Label::new(RichText::new(err).size(12.0).color(palette::ROSE_TEXT))
+                                .wrap(),
+                        );
                     }
                     if !d.touched_files.is_empty() || !d.evidence_node_ids.is_empty() {
                         ui.label(
@@ -1744,29 +1796,25 @@ fn render_delegations(
                             ))
                             .size(10.5)
                             .monospace()
-                            .color(t.muted),
+                            .color(palette::TEXT_MUTED),
                         );
                     }
                 }
             });
-        ui.add_space(4.0);
     }
 }
 
-/// Floating `↓ Live` / `↓ Jump to latest` pill anchored bottom-right inside the stream (clear of the Turn Rail).
+/// Floating `Live` / `Jump to latest` pill anchored bottom-right inside the stream (clear of the Turn Rail).
 fn jump_pill(ui: &mut Ui, _t: &Tokens, stream: Rect, new_output: bool) -> bool {
-    let label = if new_output {
-        "↓ Live"
-    } else {
-        "↓ Jump to latest"
-    };
+    let label = if new_output { "Live" } else { "Jump to latest" };
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         FontId::proportional(11.5),
-        palette::TEXT_PRIMARY,
+        palette::VIOLET_TEXT,
     );
     let dot_slot = if new_output { 12.0 } else { 0.0 };
-    let w = galley.size().x + dot_slot + 22.0;
+    let arrow_slot = 14.0;
+    let w = galley.size().x + dot_slot + arrow_slot + 22.0;
     let rect = Rect::from_min_size(
         egui::pos2(
             (stream.right() - w - 12.0).max(stream.left() + 8.0),
@@ -1782,11 +1830,7 @@ fn jump_pill(ui: &mut Ui, _t: &Tokens, stream: Rect, new_output: bool) -> bool {
     } else {
         palette::SURFACE_2
     };
-    let fg = if resp.hovered() {
-        palette::VIOLET_TEXT
-    } else {
-        palette::TEXT_PRIMARY
-    };
+    let fg = palette::VIOLET_TEXT;
     let p = ui.painter();
     palette::paint_soft_shadow(p, rect, palette::R_PILL);
     p.rect_filled(rect, palette::R_PILL, fill);
@@ -1801,8 +1845,8 @@ fn jump_pill(ui: &mut Ui, _t: &Tokens, stream: Rect, new_output: bool) -> bool {
             ((0.6 + 0.4 * (now_t * 4.5).sin()) * 255.0) as u8
         };
         p.circle_filled(
-            egui::pos2(tx + 3.0, rect.center().y),
-            3.0,
+            egui::pos2(tx + 3.5, rect.center().y),
+            3.5,
             Color32::from_rgba_unmultiplied(
                 palette::AMBER_TEXT.r(),
                 palette::AMBER_TEXT.g(),
@@ -1812,6 +1856,13 @@ fn jump_pill(ui: &mut Ui, _t: &Tokens, stream: Rect, new_output: bool) -> bool {
         );
         tx += 12.0;
     }
+    palette::paint_glyph_icon(
+        p,
+        egui::pos2(tx + 4.5, rect.center().y),
+        palette::GlyphIcon::ScrollDown,
+        fg,
+    );
+    tx += arrow_slot;
     p.galley(
         egui::pos2(tx, rect.center().y - galley.size().y * 0.5),
         galley,

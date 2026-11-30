@@ -6,10 +6,10 @@
 
 use super::client::{ChatMessage, ChatToolStep};
 use super::palette;
-use crate::icons;
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, RichText, Sense, Ui, Vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Pos2, Rect, RichText,
+    Sense, Ui, Vec2,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -57,12 +57,63 @@ pub fn thinking_label(msg: &ChatMessage, waiting_elapsed: Option<Duration>) -> O
     }
     let total_ms: u64 = msg.thinking.iter().filter_map(|s| s.duration_ms).sum();
     if total_ms > 0 {
-        Some(format!("Thought for {:.1}s", total_ms as f32 / 1000.0))
+        Some(format!("Thought {:.1}s", total_ms as f32 / 1000.0))
     } else if msg.thinking.len() == 1 {
-        Some("Thinking".to_string())
+        Some("Thought".to_string())
     } else {
-        Some(format!("Thinking ({} rounds)", msg.thinking.len()))
+        Some(format!("Thought ({} rounds)", msg.thinking.len()))
     }
+}
+
+/// Concise human-readable argument preview for a tool row (`.tool-arg`), formatting common
+/// JSON payloads cleanly (`path :start-end`, `command`, `package`) while falling back to
+/// `step_inline_text`.
+pub fn step_display_arg(step: &ChatToolStep) -> Option<String> {
+    if let Some(summary) = step.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        return Some(summary.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    if let Some(raw) = step
+        .args_preview
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Ok(v) = serde_json::from_str::<Value>(raw.trim()) {
+            if let Some(obj) = v.as_object() {
+                if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
+                    return Some(cmd.split_whitespace().collect::<Vec<_>>().join(" "));
+                }
+                if let Some(path) = obj.get("path").and_then(Value::as_str) {
+                    if let Some(start) = obj.get("start_line").and_then(Value::as_u64) {
+                        let end = obj
+                            .get("max_lines")
+                            .and_then(Value::as_u64)
+                            .map(|n| start.saturating_add(n.saturating_sub(1)));
+                        return Some(match end {
+                            Some(e) => format!("{path} :{start}–{e}"),
+                            None => format!("{path} :{start}"),
+                        });
+                    }
+                    if let (Some(old_s), Some(new_s)) = (
+                        obj.get("old_string").and_then(Value::as_str),
+                        obj.get("new_string").and_then(Value::as_str),
+                    ) {
+                        let del = old_s.lines().count();
+                        let add = new_s.lines().count();
+                        return Some(format!("{path} (+{add} -{del})"));
+                    }
+                    return Some(path.to_string());
+                }
+                if let Some(pkg) = obj.get("package").and_then(Value::as_str) {
+                    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("test");
+                    return Some(match obj.get("filter").and_then(Value::as_str) {
+                        Some(flt) => format!("cargo {kind} -p {pkg} -- {flt}"),
+                        None => format!("cargo {kind} -p {pkg}"),
+                    });
+                }
+            }
+        }
+    }
+    step_inline_text(step)
 }
 
 /// One-line inline text for a tool row: the host summary when present, else the args preview
@@ -226,8 +277,11 @@ pub fn render_thought_button(
     let key = format!("think:{msg_key}");
     let open = expanded_thinking.contains(&key);
     let waiting = waiting_elapsed.is_some();
-    let arrow = if open { "▼" } else { "▶" };
-    let text = format!("{arrow} {label}");
+    let icon = if open {
+        palette::GlyphIcon::TriDown
+    } else {
+        palette::GlyphIcon::TriRight
+    };
     let (bg, bg_hover, fg, fg_hover) = if waiting || open {
         (
             palette::VIOLET_TINT,
@@ -243,9 +297,10 @@ pub fn render_thought_button(
             palette::VIOLET_TEXT,
         )
     };
-    let resp = palette::flat_pill_button(
+    let resp = palette::flat_icon_pill_button(
         ui,
-        &text,
+        Some(icon),
+        &label,
         FontId::proportional(11.5),
         bg,
         bg_hover,
@@ -431,17 +486,28 @@ fn render_tool_group(
     Frame::NONE
         .fill(ROW_BG)
         .corner_radius(palette::R_CARD)
-        .inner_margin(egui::Margin::same(6))
+        .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            // Summary header bar (padding 6 6 inside card -> ~8 12 visual)
+            ui.spacing_mut().item_spacing.y = 0.0;
+            // Summary header bar (`padding: 8px 12px`, hover `SURFACE_2`).
             let hdr_w = ui.available_width();
             let (hdr_rect, hdr_resp) =
-                ui.allocate_exact_size(Vec2::new(hdr_w, 26.0), Sense::click());
+                ui.allocate_exact_size(Vec2::new(hdr_w, 33.0), Sense::click());
             if hdr_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                let hdr_round = if open {
+                    CornerRadius {
+                        nw: 10,
+                        ne: 10,
+                        sw: 0,
+                        se: 0,
+                    }
+                } else {
+                    palette::R_CARD
+                };
                 ui.painter()
-                    .rect_filled(hdr_rect, palette::R_CTRL, palette::SURFACE_2);
+                    .rect_filled(hdr_rect, hdr_round, palette::SURFACE_2);
             }
             if hdr_resp.clicked() {
                 if expanded_groups.contains(&group_key) {
@@ -453,34 +519,26 @@ fn render_tool_group(
             if ui.is_rect_visible(hdr_rect) {
                 let p = ui.painter();
                 let cy = hdr_rect.center().y;
-                let mut x = hdr_rect.left() + 6.0;
-                let arrow = if open { "▼" } else { "▶" };
-                p.text(
-                    egui::Pos2::new(x, cy),
-                    egui::Align2::LEFT_CENTER,
-                    arrow,
-                    FontId::proportional(9.5),
-                    palette::TEXT_MUTED,
-                );
-                x += 14.0;
-                let count_galley = p.layout_no_wrap(
-                    count_label.clone(),
-                    FontId::proportional(12.0),
-                    if any_active {
-                        palette::AMBER_TEXT
-                    } else {
-                        palette::TEXT_SECONDARY
-                    },
-                );
+                let mut x = hdr_rect.left() + 12.0;
+                let tri = if open {
+                    palette::GlyphIcon::TriDown
+                } else {
+                    palette::GlyphIcon::TriRight
+                };
+                palette::paint_glyph_icon(p, Pos2::new(x + 4.0, cy), tri, palette::TEXT_MUTED);
+                x += 15.0;
+                let count_col = if any_active {
+                    palette::AMBER_TEXT
+                } else {
+                    palette::TEXT_SECONDARY
+                };
+                let count_galley =
+                    p.layout_no_wrap(count_label.clone(), FontId::proportional(12.2), count_col);
                 let cw = count_galley.size().x;
                 p.galley(
-                    egui::Pos2::new(x, cy - count_galley.size().y * 0.5),
+                    Pos2::new(x, cy - count_galley.size().y * 0.5),
                     count_galley,
-                    if any_active {
-                        palette::AMBER_TEXT
-                    } else {
-                        palette::TEXT_SECONDARY
-                    },
+                    count_col,
                 );
                 x += cw + 8.0;
 
@@ -490,14 +548,15 @@ fn render_tool_group(
                     } else {
                         format!("{err_count} errors")
                     };
-                    let eg = p.layout_no_wrap(err_txt, FontId::monospace(10.0), palette::ROSE_TEXT);
-                    let er = egui::Rect::from_min_size(
-                        egui::Pos2::new(x, cy - 8.5),
-                        Vec2::new(eg.size().x + 10.0, 17.0),
+                    let eg =
+                        p.layout_no_wrap(err_txt, FontId::proportional(10.8), palette::ROSE_TEXT);
+                    let er = Rect::from_min_size(
+                        Pos2::new(x, cy - 9.0),
+                        Vec2::new(eg.size().x + 14.0, 18.0),
                     );
                     p.rect_filled(er, palette::R_CHIP, palette::ROSE_TINT);
                     p.galley(
-                        egui::Pos2::new(er.left() + 5.0, cy - eg.size().y * 0.5),
+                        Pos2::new(er.left() + 7.0, cy - eg.size().y * 0.5),
                         eg,
                         palette::ROSE_TEXT,
                     );
@@ -506,23 +565,40 @@ fn render_tool_group(
                 if total_ms > 0 {
                     let dur_txt = palette::format_compact_duration(total_ms);
                     p.text(
-                        egui::Pos2::new(hdr_rect.right() - 6.0, cy),
-                        egui::Align2::RIGHT_CENTER,
+                        Pos2::new(hdr_rect.right() - 12.0, cy),
+                        Align2::RIGHT_CENTER,
                         dur_txt,
-                        FontId::monospace(10.5),
+                        FontId::monospace(11.0),
                         palette::TEXT_MUTED,
                     );
                 }
             }
 
             if open {
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    for (idx, step) in msg.tool_steps.iter().enumerate() {
-                        render_tool_step(ui, t, msg_key, idx, msg, step, expanded_steps, links);
-                    }
-                });
+                Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: 6,
+                        right: 6,
+                        top: 4,
+                        bottom: 6,
+                    })
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            for (idx, step) in msg.tool_steps.iter().enumerate() {
+                                render_tool_step(
+                                    ui,
+                                    t,
+                                    msg_key,
+                                    idx,
+                                    msg,
+                                    step,
+                                    expanded_steps,
+                                    links,
+                                );
+                            }
+                        });
+                    });
             }
         });
 }
@@ -530,7 +606,7 @@ fn render_tool_group(
 #[allow(clippy::too_many_arguments)]
 fn render_tool_step(
     ui: &mut Ui,
-    t: &Tokens,
+    _t: &Tokens,
     msg_key: &str,
     idx: usize,
     msg: &ChatMessage,
@@ -558,10 +634,10 @@ fn render_tool_step(
 
     let status = step_display_status(msg, step);
     let dot_color = match status {
-        "ok" => t.ok,
-        "error" => t.danger,
-        "running" | "gated" => t.amber,
-        _ => t.muted,
+        "ok" => palette::GREEN_TEXT,
+        "error" => palette::ROSE_TEXT,
+        "running" | "gated" => palette::AMBER_TEXT,
+        _ => palette::DOT_IDLE,
     };
     let tool_name = if step.name.is_empty() {
         "tool"
@@ -569,121 +645,189 @@ fn render_tool_step(
         step.name.as_str()
     };
 
-    let duration = step.duration_ms.map(|ms| format!("{ms} ms"));
+    let duration = step.duration_ms.map(palette::format_compact_duration);
+    let is_err = status == "error";
+    let console_btn_w = if is_err { 62.0 } else { 0.0 };
     let meta_w = {
-        let mut w = 8.0;
+        let mut w = 10.0 + console_btn_w;
         if let Some(d) = duration.as_deref() {
-            w += mono_w(ui, d, 10.5) + 6.0;
+            w += mono_w(ui, d, 11.0) + 6.0;
         }
-        if status != "ok" {
+        if status != "ok" && !is_err {
             w += mono_w(ui, status, 10.5) + 6.0;
         }
         w
     };
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-        ui.painter()
-            .circle_filled(dot_rect.center(), 3.0, dot_color);
+    let row_w = ui.available_width();
+    let row_h = 26.0;
+    let row_origin = ui.cursor().min;
+    let row_rect = Rect::from_min_size(row_origin, Vec2::new(row_w, row_h));
+    let bg_shape = ui.painter().add(egui::Shape::Noop);
 
-        if has_detail {
-            let resp = icons::disclosure_button(
-                ui,
-                open,
-                RichText::new(tool_name)
-                    .font(FontId::monospace(11.5))
-                    .color(t.ink),
-                t.muted,
-                t.ink,
-            );
-            if resp.clicked() {
-                if open {
-                    expanded_steps.remove(&step_key);
-                } else {
-                    expanded_steps.insert(step_key.clone());
+    let mut row_clicked = false;
+    let mut chip_clicked = false;
+    let row_resp = ui
+        .allocate_ui_with_layout(
+            Vec2::new(row_w, row_h),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(row_w);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(8.0);
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                palette::paint_status_dot(ui.painter(), dot_rect.center(), 3.5, dot_color);
+
+                let name_resp = ui.add(
+                    Label::new(
+                        RichText::new(tool_name)
+                            .font(FontId::monospace(11.8))
+                            .color(palette::TEXT_HEADING),
+                    )
+                    .sense(if has_detail {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    }),
+                );
+                if name_resp.clicked() {
+                    row_clicked = true;
                 }
-            }
-        } else {
-            ui.label(
-                RichText::new(tool_name)
-                    .font(FontId::monospace(11.5))
-                    .color(t.ink),
-            );
-        }
 
-        // Chips only go in while they leave room for the right-aligned status / duration, so
-        // the row never runs past the column edge.
-        let chip_fits = |ui: &Ui, label: &str| {
-            ui.available_width() - (mono_w(ui, label, 10.5) + CHIP_CHROME_W) >= meta_w
-        };
-        if let Some((raw, addr)) = extract_step_addr(step).filter(|(raw, _)| chip_fits(ui, raw)) {
-            if link_chip(ui, &raw, t.cyan, "Inspect address in Memory") {
-                links.push(TimelineLink::MemoryAddr { raw, addr });
-            }
-        }
+                // Optional clickable deep-link chips (`0x...`, `op-NNNN`) when room permits.
+                let chip_fits = |ui: &Ui, label: &str| {
+                    ui.available_width() - (mono_w(ui, label, 10.5) + CHIP_CHROME_W) >= meta_w
+                };
+                if let Some((raw, addr)) =
+                    extract_step_addr(step).filter(|(raw, _)| chip_fits(ui, raw))
+                {
+                    if link_chip(ui, &raw, palette::TEAL_TEXT, "Inspect address in Memory") {
+                        links.push(TimelineLink::MemoryAddr { raw, addr });
+                        chip_clicked = true;
+                    }
+                }
 
-        if let Some(op_id) = step
-            .op_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty() && chip_fits(ui, s))
-        {
-            if link_chip(ui, op_id, t.purple, "Reveal op in Console") {
-                links.push(TimelineLink::ConsoleOp {
-                    op_id: op_id.to_string(),
-                    tool: tool_name.to_string(),
-                });
-            }
-        }
+                if let Some(op_id) = step
+                    .op_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty() && chip_fits(ui, s))
+                {
+                    if link_chip(ui, op_id, palette::VIOLET_TEXT, "Reveal op in Console") {
+                        links.push(TimelineLink::ConsoleOp {
+                            op_id: op_id.to_string(),
+                            tool: tool_name.to_string(),
+                        });
+                        chip_clicked = true;
+                    }
+                }
 
-        if let Some(inline) = step_inline_text(step) {
-            let w = ui.available_width() - meta_w;
-            if w > 24.0 {
-                let h = ui.spacing().interact_size.y;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(w, h),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.add(
-                            Label::new(
-                                RichText::new(inline)
-                                    .font(FontId::monospace(11.0))
-                                    .color(t.muted),
-                            )
-                            .truncate(),
+                if let Some(inline) = step_display_arg(step) {
+                    let w = (ui.available_width() - meta_w).max(0.0);
+                    if w > 24.0 {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(w, row_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let arg_resp = ui.add(
+                                    Label::new(
+                                        RichText::new(inline)
+                                            .font(FontId::monospace(11.8))
+                                            .color(palette::TEXT_MUTED),
+                                    )
+                                    .truncate()
+                                    .sense(if has_detail {
+                                        Sense::click()
+                                    } else {
+                                        Sense::hover()
+                                    }),
+                                );
+                                if arg_resp.clicked() {
+                                    row_clicked = true;
+                                }
+                            },
                         );
-                    },
-                );
-            }
-        }
+                    }
+                }
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(d) = duration {
-                ui.label(
-                    RichText::new(d)
-                        .font(FontId::monospace(10.5))
-                        .color(t.muted),
-                );
-            }
-            if status != "ok" {
-                ui.label(
-                    RichText::new(status)
-                        .font(FontId::monospace(10.5))
-                        .color(dot_color),
-                );
-            }
-        });
-    });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some(d) = duration {
+                        ui.label(
+                            RichText::new(d)
+                                .font(FontId::monospace(11.0))
+                                .color(palette::TEXT_MUTED),
+                        );
+                    }
+                    if is_err {
+                        if palette::flat_pill_button(
+                            ui,
+                            "Console",
+                            FontId::proportional(11.0),
+                            palette::SURFACE_2,
+                            palette::SURFACE_3,
+                            palette::TEXT_SECONDARY,
+                            palette::TEXT_HEADING,
+                            Vec2::new(8.0, 2.0),
+                            CornerRadius::same(6),
+                        )
+                        .on_hover_text("Inspect failed tool output in Console")
+                        .clicked()
+                        {
+                            links.push(TimelineLink::ConsoleOp {
+                                op_id: step.op_id.clone().unwrap_or_default(),
+                                tool: tool_name.to_string(),
+                            });
+                            chip_clicked = true;
+                        }
+                    } else if status != "ok" {
+                        ui.label(
+                            RichText::new(status)
+                                .font(FontId::monospace(10.5))
+                                .color(dot_color),
+                        );
+                    }
+                });
+            },
+        )
+        .response;
+
+    let bg_interact = ui.interact(
+        row_rect,
+        ui.id().with(("tool_row_bg", msg_key, idx)),
+        if has_detail {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hovered = row_resp.hovered() || bg_interact.hovered() || ui.rect_contains_pointer(row_rect);
+    if hovered {
+        ui.painter().set(
+            bg_shape,
+            egui::Shape::rect_filled(row_rect, palette::R_CTRL, palette::SURFACE_2),
+        );
+        if has_detail {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+    }
+    if has_detail && !chip_clicked && (row_clicked || bg_interact.clicked()) {
+        if open {
+            expanded_steps.remove(&step_key);
+        } else {
+            expanded_steps.insert(step_key.clone());
+        }
+    }
 
     if open && has_detail {
         ui.horizontal(|ui| {
-            ui.add_space(18.0);
+            ui.add_space(22.0);
             Frame::NONE
                 .fill(DETAIL_BG)
                 .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(10, 8))
+                .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                    ui.set_min_width((ui.available_width() - 8.0).max(40.0));
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         if let Some(args) = step
@@ -803,10 +947,7 @@ mod tests {
             text: "checked loop bounds".into(),
             duration_ms: Some(1500),
         }];
-        assert_eq!(
-            thinking_label(&msg, None).as_deref(),
-            Some("Thought for 1.5s")
-        );
+        assert_eq!(thinking_label(&msg, None).as_deref(), Some("Thought 1.5s"));
     }
 
     #[test]

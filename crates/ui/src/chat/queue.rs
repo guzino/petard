@@ -336,20 +336,24 @@ impl QueueState {
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     let title = format!("Queued next ({})", self.items.len());
-                    ui.label(RichText::new(title).color(t.muted).size(11.5));
+                    ui.label(
+                        RichText::new(title)
+                            .color(super::palette::TEXT_MUTED)
+                            .size(11.5),
+                    );
                     if let Some(cause) = self.paused {
                         ui.label(
                             RichText::new(format!("Queue paused - {}", cause.label()))
-                                .color(t.amber)
+                                .color(super::palette::AMBER_TEXT)
                                 .size(11.5),
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small_button(ui, t, "Clear all", t.muted).clicked() {
+                        if small_button(ui, t, "Clear all", super::palette::TEXT_MUTED).clicked() {
                             self.clear();
                         }
                         if self.paused.is_some()
-                            && small_button(ui, t, "Resume", t.cyan)
+                            && small_button(ui, t, "Resume", super::palette::TEAL_TEXT)
                                 .on_hover_text("Send the next queued follow-up now")
                                 .clicked()
                         {
@@ -368,7 +372,7 @@ impl QueueState {
                         let actions_w = row_actions_width(tier);
                         ui.label(
                             RichText::new(format!("[{}]", idx + 1))
-                                .color(t.muted)
+                                .color(super::palette::TEXT_MUTED)
                                 .monospace()
                                 .size(11.0),
                         );
@@ -381,7 +385,9 @@ impl QueueState {
                                 ui.set_min_width(label_w);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(preview).color(t.ink).size(12.0),
+                                        RichText::new(preview)
+                                            .color(super::palette::TEXT_PRIMARY)
+                                            .size(12.0),
                                     )
                                     .truncate(),
                                 )
@@ -390,16 +396,31 @@ impl QueueState {
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if in_flight == Some(item.id) {
-                                ui.label(RichText::new("sending").color(t.muted).size(11.0));
+                                ui.label(
+                                    RichText::new("sending")
+                                        .color(super::palette::TEXT_MUTED)
+                                        .size(11.0),
+                                );
                                 return;
                             }
-                            if small_button(ui, t, "x", t.muted)
-                                .on_hover_text("Remove from queue")
-                                .clicked()
+                            if super::palette::flat_icon_pill_button(
+                                ui,
+                                Some(super::palette::GlyphIcon::Close),
+                                "",
+                                eframe::egui::FontId::proportional(11.0),
+                                super::palette::SURFACE_2,
+                                super::palette::SURFACE_3,
+                                super::palette::TEXT_MUTED,
+                                super::palette::TEXT_HEADING,
+                                Vec2::new(5.0, 3.0),
+                                super::palette::R_CHIP,
+                            )
+                            .on_hover_text("Remove from queue")
+                            .clicked()
                             {
                                 self.remove(item.id);
                             }
-                            if small_button(ui, t, "Edit", t.muted)
+                            if small_button(ui, t, "Edit", super::palette::TEXT_SECONDARY)
                                 .on_hover_text("Move back into the composer")
                                 .clicked()
                             {
@@ -409,7 +430,7 @@ impl QueueState {
                             }
                             if idx > 0
                                 && tier != Tier::Compact
-                                && small_button(ui, t, "Up", t.muted)
+                                && small_button(ui, t, "Up", super::palette::TEXT_SECONDARY)
                                     .on_hover_text("Move earlier in the queue")
                                     .clicked()
                             {
@@ -420,7 +441,7 @@ impl QueueState {
                             } else {
                                 ("Send now", "Send this follow-up now")
                             };
-                            if small_button(ui, t, label, t.cyan)
+                            if small_button(ui, t, label, super::palette::TEAL_TEXT)
                                 .on_hover_text(tip)
                                 .clicked()
                             {

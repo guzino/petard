@@ -319,33 +319,33 @@ pub fn render_console_strips(ui: &mut Ui, strips: &[ConsoleStrip], out: &mut Art
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if strip.is_build
-                            && strip.status_ok
-                            && palette::flat_pill_button(
+                        if strip.is_build && strip.status_ok {
+                            if palette::flat_icon_pill_button(
                                 ui,
-                                "⚡ Launch",
-                                FontId::proportional(11.0),
+                                Some(palette::GlyphIcon::Bolt),
+                                "Launch",
+                                FontId::proportional(11.5),
                                 palette::AMBER_TINT,
                                 palette::AMBER_TINT_HI,
                                 palette::AMBER_TEXT,
                                 palette::AMBER_TEXT,
-                                Vec2::new(8.0, 3.0),
-                                palette::R_CHIP,
+                                Vec2::new(9.0, 4.0),
+                                CornerRadius::same(6),
                             )
                             .clicked()
-                        {
-                            out.rebuild_and_launch = true;
-                        }
-                        if palette::flat_pill_button(
+                            {
+                                out.rebuild_and_launch = true;
+                            }
+                        } else if palette::flat_pill_button(
                             ui,
                             "Console",
-                            FontId::proportional(11.0),
+                            FontId::proportional(11.5),
                             palette::SURFACE_2,
                             palette::SURFACE_3,
                             palette::TEXT_SECONDARY,
-                            palette::TEXT_PRIMARY,
-                            Vec2::new(8.0, 3.0),
-                            palette::R_CHIP,
+                            palette::TEXT_HEADING,
+                            Vec2::new(9.0, 4.0),
+                            CornerRadius::same(6),
                         )
                         .clicked()
                         {
@@ -366,15 +366,15 @@ fn render_diff_card(ui: &mut Ui, diff: &DiffArtifact, out: &mut ArtifactOutput) 
             ui.set_width(ui.available_width());
             // Header row: file path + +add / -del stats
             ui.horizontal(|ui| {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new(&diff.path)
                         .monospace()
-                        .size(11.5)
-                        .color(palette::TEXT_PRIMARY),
+                        .size(11.8)
+                        .color(palette::TEXT_HEADING),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if diff.deletions > 0 {
                         ui.label(
@@ -395,16 +395,16 @@ fn render_diff_card(ui: &mut Ui, diff: &DiffArtifact, out: &mut ArtifactOutput) 
                 });
             });
 
-            ui.add_space(5.0);
+            ui.add_space(6.0);
 
-            // Recessed `#0B0D13` code well
+            // Recessed `#0B0D13` code well with full-bleed diff line tints (`padding: 8px 0`).
             Frame::NONE
                 .fill(palette::INSET_BG)
                 .corner_radius(palette::R_CTRL)
-                .inner_margin(egui::Margin::symmetric(8, 6))
+                .inner_margin(egui::Margin::symmetric(0, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     for line in diff.lines.iter().take(10) {
                         let (bg, fg, prefix) = match line.kind {
                             DiffLineKind::Add => {
@@ -419,17 +419,17 @@ fn render_diff_card(ui: &mut Ui, diff: &DiffArtifact, out: &mut ArtifactOutput) 
                         };
                         let text = format!("{prefix}{}", line.text);
                         let row_w = ui.available_width();
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(row_w, 16.0), Sense::hover());
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(row_w, 17.5), Sense::hover());
                         if ui.is_rect_visible(r) {
                             if bg != Color32::TRANSPARENT {
-                                ui.painter().rect_filled(r, CornerRadius::same(3), bg);
+                                ui.painter().rect_filled(r, CornerRadius::ZERO, bg);
                             }
                             let clipped = truncate_line(&text, 88);
                             ui.painter().text(
-                                Pos2::new(r.left() + 4.0, r.center().y),
+                                Pos2::new(r.left() + 10.0, r.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 clipped,
-                                FontId::monospace(11.0),
+                                FontId::monospace(11.4),
                                 fg,
                             );
                         }
@@ -438,41 +438,34 @@ fn render_diff_card(ui: &mut Ui, diff: &DiffArtifact, out: &mut ArtifactOutput) 
 
             ui.add_space(6.0);
 
-            // Footer action row: `Diff View` (violet pill) + `Copy`
+            // Footer action row: `Diff View` (violet pill) on left, subtle `Copy` on right.
             ui.horizontal(|ui| {
                 ui.add_space(2.0);
-                ui.spacing_mut().item_spacing.x = 6.0;
                 if palette::flat_pill_button(
                     ui,
                     "Diff View",
-                    FontId::proportional(11.0),
+                    FontId::proportional(11.5),
                     palette::VIOLET_TINT,
                     palette::VIOLET_TINT_HI,
                     palette::VIOLET_TEXT,
                     palette::VIOLET_TEXT,
-                    Vec2::new(9.0, 3.0),
-                    palette::R_CHIP,
+                    Vec2::new(9.0, 4.0),
+                    CornerRadius::same(6),
                 )
                 .clicked()
                 {
                     out.open_diff = Some(diff.path.clone());
                 }
-                if palette::flat_pill_button(
-                    ui,
-                    "Copy",
-                    FontId::proportional(11.0),
-                    palette::SURFACE_2,
-                    palette::SURFACE_3,
-                    palette::TEXT_SECONDARY,
-                    palette::TEXT_PRIMARY,
-                    Vec2::new(8.0, 3.0),
-                    palette::R_CHIP,
-                )
-                .clicked()
-                {
-                    ui.ctx().copy_text(diff.raw_text.clone());
-                    out.copied = Some(format!("Copied diff · {}", diff.path));
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(2.0);
+                    if palette::subtle_icon_button(ui, None, "Copy", palette::TEXT_MUTED)
+                        .on_hover_text("Copy diff preview")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(diff.raw_text.clone());
+                        out.copied = Some(format!("Copied diff · {}", diff.path));
+                    }
+                });
             });
         });
 }
@@ -492,24 +485,25 @@ fn render_image_card(
             ui.set_width(ui.available_width());
             // Header: filename + Generated tag
             ui.horizontal(|ui| {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new(&img.title)
                         .monospace()
-                        .size(11.5)
-                        .color(palette::TEXT_PRIMARY),
+                        .size(11.8)
+                        .color(palette::TEXT_HEADING),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     Frame::NONE
-                        .fill(palette::VIOLET_TINT)
+                        .fill(palette::SURFACE_2)
                         .corner_radius(palette::R_CHIP)
-                        .inner_margin(egui::Margin::symmetric(5, 1))
+                        .inner_margin(egui::Margin::symmetric(7, 1))
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new("Generated")
-                                    .size(10.0)
-                                    .color(palette::VIOLET_TEXT),
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(palette::TEXT_MUTED),
                             );
                         });
                 });

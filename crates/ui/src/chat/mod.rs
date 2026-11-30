@@ -239,7 +239,6 @@ pub fn draw_agents_page(
     let composer_total_h = metrics.box_h + composer::extra_chrome_height(&view.composer);
     let gate_h = gate_card::reserved_height(page.run, col_w);
     let queue_h = view.queue.reserved_height();
-    let chips_h = view.composer.chips.reserved_height();
     let notice_h = if view.notice.is_some() {
         layout::NOTICE_H
     } else {
@@ -248,9 +247,8 @@ pub fn draw_agents_page(
     view.stream.live_agents = page.run.map(|r| r.agents.clone()).unwrap_or_default();
     view.stream.active_model_label = page.model_label.clone();
 
-    let dock_h =
-        (gate_h + queue_h + chips_h + composer_total_h + notice_h + layout::DOCK_GAP + 12.0)
-            .min((page_h - layout::STREAM_MIN_H).max(0.0));
+    let dock_h = (gate_h + queue_h + composer_total_h + notice_h + layout::DOCK_GAP + 12.0)
+        .min((page_h - layout::STREAM_MIN_H).max(0.0));
     let stream_h = (page_h - dock_h).max(layout::STREAM_MIN_H);
     let stream_region = egui::Rect::from_min_size(content.min, Vec2::new(page_w, stream_h));
     let dock_region = egui::Rect::from_min_size(
@@ -357,11 +355,11 @@ pub fn draw_agents_page(
             client::start_new_chat(Arc::clone(slot));
             view.stream = stream::StreamState::default();
             view.active_tab_id = "primary".into();
-            view.show_toast("→ session.new()");
+            view.show_toast("session.new()");
         }
         Some(header::HeaderAction::Export) => {
             ui.ctx().copy_text(client::export_markdown(&chat.messages));
-            view.show_toast("→ clipboard.export_markdown()");
+            view.show_toast("clipboard.export_markdown()");
         }
         Some(header::HeaderAction::OpenTarget) => actions.push(ChatAction::OpenMemory),
         Some(header::HeaderAction::SelectTab(id)) => {
@@ -383,7 +381,7 @@ pub fn draw_agents_page(
                 role: "Ready".into(),
             });
             view.active_tab_id = id;
-            view.show_toast(format!("→ agent.new_tab(#{seq})"));
+            view.show_toast(format!("agent.new_tab(#{seq})"));
             request_focus = true;
         }
         None => {}
@@ -552,8 +550,8 @@ pub fn draw_agents_page(
             }
             stream::StreamAction::OpenDiff(path) => {
                 view.show_toast(match path.as_deref() {
-                    Some(p) => format!("→ petard.open_diff(\"{p}\")"),
-                    None => "→ petard.open_diff()".into(),
+                    Some(p) => format!("petard.open_diff(\"{p}\")"),
+                    None => "petard.open_diff()".into(),
                 });
                 actions.push(ChatAction::OpenDiff(path));
             }
@@ -579,7 +577,7 @@ pub fn draw_agents_page(
                 });
             }
             stream::StreamAction::RebuildAndLaunch => {
-                view.show_toast("→ petard.rebuild_and_launch()");
+                view.show_toast("petard.rebuild_and_launch()");
                 actions.push(ChatAction::RebuildAndLaunch);
             }
             stream::StreamAction::Toast(msg) => {
@@ -598,7 +596,7 @@ pub fn draw_agents_page(
                         path.clone(),
                         line,
                     ));
-                    view.show_toast(format!("→ petard.open_file(\"{path}\")"));
+                    view.show_toast(format!("petard.open_file(\"{path}\")"));
                 }
                 other => passthrough.push(other),
             }
@@ -675,12 +673,6 @@ pub fn draw_agents_page(
             None => {}
         }
 
-        if chips_h > 0.0 {
-            centered(ui, &mut |ui| {
-                view.composer.chips.show(ui, t);
-            });
-        }
-
         let cm = composer::ComposerModel {
             busy,
             ready,
@@ -733,15 +725,15 @@ pub fn draw_agents_page(
             actions.push(ChatAction::SummarizeContext);
         }
         if out.rebuild_and_launch {
-            view.show_toast("→ petard.rebuild_and_launch()");
+            view.show_toast("petard.rebuild_and_launch()");
             actions.push(ChatAction::RebuildAndLaunch);
         }
         if out.open_diff {
-            view.show_toast("→ petard.open_diff()");
+            view.show_toast("petard.open_diff()");
             actions.push(ChatAction::OpenDiff(None));
         }
         if out.open_console {
-            view.show_toast("→ petard.open_console()");
+            view.show_toast("petard.open_console()");
             actions.push(ChatAction::OpenConsole(None));
         }
         if let Some(intent) = out.intent {
@@ -851,19 +843,19 @@ fn run_slash_command(
     view.notice = None;
     match cmd {
         C::Rebuild => {
-            view.show_toast("→ petard.rebuild_and_launch()");
+            view.show_toast("petard.rebuild_and_launch()");
             actions.push(ChatAction::RebuildAndLaunch);
         }
         C::Diff => {
-            view.show_toast("→ petard.open_diff()");
+            view.show_toast("petard.open_diff()");
             actions.push(ChatAction::OpenDiff(None));
         }
         C::Console => {
-            view.show_toast("→ petard.open_console()");
+            view.show_toast("petard.open_console()");
             actions.push(ChatAction::OpenConsole(None));
         }
         C::Settings => {
-            view.show_toast("→ petard.open_popup(\"settings\")");
+            view.show_toast("petard.open_popup(\"settings\")");
             actions.push(ChatAction::OpenSettings);
         }
         C::New if busy => {
@@ -1252,8 +1244,8 @@ mod tests {
             stop = out.shapes.iter().any(|c| match &c.shape {
                 egui::Shape::Rect(r) => {
                     r.fill == stop_fill
-                        && (r.rect.width() - 28.0).abs() < 1.0
-                        && (r.rect.height() - 28.0).abs() < 1.0
+                        && (r.rect.width() - 30.0).abs() < 1.0
+                        && (r.rect.height() - 30.0).abs() < 1.0
                 }
                 _ => false,
             });
@@ -1311,7 +1303,7 @@ mod tests {
                 let painted = painted_text(&chat);
                 assert!(!painted.contains("Init Chat"), "{kind}: {painted}");
                 assert!(
-                    painted.contains("Ask Petard, type /"),
+                    painted.contains("Type / for instant commands"),
                     "{kind}: composer enabled: {painted}"
                 );
                 assert!(!painted.contains("Start a chat session"), "{kind}");
@@ -2043,5 +2035,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn flat_obsidian_chat_renders_no_unrendered_unicode_icon_glyphs() {
+        let mut chat = ready_chat(false);
+        chat.messages[0].reply_to = Some(client::ChatReplyQuote {
+            author: "Petard".into(),
+            snippet: "Earlier explanation".into(),
+            msg_id: None,
+        });
+        chat.messages[0].selection = Some(client::ChatSelectionAttachment {
+            path: "crates/ui/src/chat/composer.rs".into(),
+            start_line: 10,
+            end_line: 14,
+            code: "let x = 1;".into(),
+        });
+        chat.messages[1].text =
+            "#### Editorial Heading\nUpdated **`foo`** in `crates/ui/src/chat/stream.rs:42`.\n\n- Bullet one\n- Bullet two"
+                .into();
+        chat.messages[1].rounds = Some(2);
+        chat.messages[1].duration_ms = Some(12_400);
+        chat.messages[1].usage = Some(client::TokenUsage {
+            prompt_tokens: 18_000,
+            completion_tokens: 1_240,
+            total_tokens: 19_240,
+        });
+        chat.messages[1].thinking = vec![client::ThinkingSegment {
+            round: 1,
+            text: "Checking layout".into(),
+            duration_ms: Some(2_100),
+        }];
+        chat.messages[1].tool_steps = vec![
+            client::ChatToolStep {
+                id: Some("c1".into()),
+                name: "workspace_read".into(),
+                status: Some("ok".into()),
+                duration_ms: Some(12),
+                args_preview: Some(
+                    r#"{"path":"crates/ui/src/chat/mod.rs","start_line":1,"max_lines":100}"#.into(),
+                ),
+                ..Default::default()
+            },
+            client::ChatToolStep {
+                id: Some("c2".into()),
+                name: "exec_build".into(),
+                status: Some("ok".into()),
+                duration_ms: Some(1_400),
+                args_preview: Some(r#"{"package":"petard-ui"}"#.into()),
+                ..Default::default()
+            },
+        ];
+
+        let painted = painted_text(&chat);
+        for forbidden in ['↩', '↳', '⌖', '⚡', '⌃', '⏎', '✕', '▶', '▼', '▲', '↓']
+        {
+            assert!(
+                !painted.contains(forbidden),
+                "unrendered Unicode glyph U+{:04X} ({forbidden}) found in painted text:\n{painted}",
+                forbidden as u32
+            );
+        }
+        assert!(painted.contains("19.2k tok"), "{painted}");
+        assert!(painted.contains("12.4s"), "{painted}");
+        assert!(painted.contains("Thought 2.1s"), "{painted}");
+    }
+
+    #[test]
+    fn composer_chrome_height_has_no_double_counting_and_helpers_format_cleanly() {
+        let mut st = composer::ComposerState::default();
+        assert_eq!(composer::extra_chrome_height(&st), 0.0);
+        st.reply_to = Some(client::ChatReplyQuote {
+            author: "You".into(),
+            snippet: "quoted".into(),
+            msg_id: None,
+        });
+        assert!(composer::extra_chrome_height(&st) > 28.0);
+
+        assert_eq!(
+            stream::markdown::plain_snippet(
+                "#### Heading\nFixed **`foo`** in `crates/ui/src/a.rs:12`."
+            ),
+            "Fixed foo in crates/ui/src/a.rs:12."
+        );
+        let step = client::ChatToolStep {
+            name: "workspace_read".into(),
+            args_preview: Some(
+                r#"{"path":"crates/ui/src/shell.rs","start_line":1,"max_lines":240}"#.into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            timeline::step_display_arg(&step).as_deref(),
+            Some("crates/ui/src/shell.rs :1–240")
+        );
     }
 }
