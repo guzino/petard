@@ -17,6 +17,7 @@ pub mod header;
 pub mod layout;
 pub mod popover;
 pub mod queue;
+pub mod reveal;
 pub mod stream;
 pub mod timeline;
 pub mod welcome;
