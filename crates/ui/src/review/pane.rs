@@ -500,8 +500,8 @@ fn draw_open_review_body(
         view.status,
         ProjectionStatus::Approved | ProjectionStatus::Exported
     );
-    let show_pr = state.github_backed && view.status == ProjectionStatus::Approved;
-    let action_need = steer_action_row_height(bottom_inner_w, approved, show_pr);
+    let show_github = crate::review::steer::offers_github_publish(state.github_backed, view.status);
+    let action_need = steer_action_row_height(bottom_inner_w, approved, show_github);
     let (body_outer_h, upper_cap_h, action_h) =
         split_review_vertical_budget(usable_h, state.measured_upper_bottom_h, action_need);
 

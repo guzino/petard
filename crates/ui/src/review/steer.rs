@@ -268,9 +268,17 @@ pub fn draw_steer_upper_chrome(
     } else if state.snapshot_open {
         draw_snapshot_form(ui, t, state, actions);
         ui.add_space(4.0);
-    } else if state.pr_open {
-        draw_pr_form(ui, t, view, state, actions);
-        ui.add_space(4.0);
+    } else if state.commit_open || state.pr_open {
+        if !offers_github_publish(state.github_backed, view.status) {
+            state.commit_open = false;
+            state.pr_open = false;
+        } else if state.commit_open {
+            draw_commit_form(ui, t, view, state, actions);
+            ui.add_space(4.0);
+        } else {
+            draw_pr_form(ui, t, view, state, actions);
+            ui.add_space(4.0);
+        }
     }
 
     // 4. Transient action feedback toast (if any).
@@ -300,17 +308,25 @@ pub const STEER_CONSTRAINT_W: f32 = 108.0;
 pub const STEER_FORCE_W: f32 = 128.0;
 pub const STEER_APPROVE_W: f32 = 156.0;
 pub const STEER_EXPORT_W: f32 = 96.0;
-pub const STEER_PR_W: f32 = 176.0;
+pub const STEER_COMMIT_W: f32 = 84.0;
+pub const STEER_PR_W: f32 = 200.0;
 pub const STEER_APPROVED_W: f32 = 180.0;
+
+/// GitHub Commit and Commit and Create PR are drawn only while the host will
+/// accept them. An exported revision is refused with 409, so it is not offered.
+pub fn offers_github_publish(github_backed: bool, status: ProjectionStatus) -> bool {
+    github_backed && status == ProjectionStatus::Approved
+}
 const STEER_ROW_TOP: f32 = 4.0;
 
 /// How many lines the action row needs so every label stays intact at `inner_w`.
-pub fn steer_action_row_count(inner_w: f32, approved: bool, show_pr: bool) -> u32 {
+pub fn steer_action_row_count(inner_w: f32, approved: bool, show_github: bool) -> u32 {
     let mut widths = vec![STEER_REJECT_W, STEER_CONSTRAINT_W];
     if approved {
         widths.push(STEER_APPROVED_W);
         widths.push(STEER_EXPORT_W);
-        if show_pr {
+        if show_github {
+            widths.push(STEER_COMMIT_W);
             widths.push(STEER_PR_W);
         }
     } else {
@@ -336,8 +352,8 @@ pub fn steer_action_row_count(inner_w: f32, approved: bool, show_pr: bool) -> u3
 
 /// One line stays 40 px, matching `pane::STEER_ACTION_ROW_HEIGHT`. A narrow pane grows by full
 /// button rows plus the 6 pt gap.
-pub fn steer_action_row_height(inner_w: f32, approved: bool, show_pr: bool) -> f32 {
-    let rows = steer_action_row_count(inner_w, approved, show_pr).max(1);
+pub fn steer_action_row_height(inner_w: f32, approved: bool, show_github: bool) -> f32 {
+    let rows = steer_action_row_count(inner_w, approved, show_github).max(1);
     let content = STEER_ROW_TOP
         + STEER_BUTTON_H * rows as f32
         + STEER_ROW_GAP * rows.saturating_sub(1) as f32;
@@ -345,8 +361,9 @@ pub fn steer_action_row_height(inner_w: f32, approved: bool, show_pr: bool) -> f
 }
 
 /// Renders the sticky bottom Steer action row (`Reject`, `+ Constraint`,
-/// `Force approve`, `Approve rev N`, or `Approved` + `Export`). Labels stay whole. A narrow
-/// pane wraps onto another line instead of overlapping.
+/// `Force approve`, `Approve rev N`, or `Approved` + `Export` + `Commit` +
+/// `Commit and Create PR`). Labels stay whole. A narrow pane wraps onto another
+/// line instead of overlapping.
 pub fn draw_steer_action_row(
     ui: &mut Ui,
     t: &Tokens,
@@ -361,9 +378,9 @@ pub fn draw_steer_action_row(
         view.status,
         ProjectionStatus::Approved | ProjectionStatus::Exported
     );
-    let show_pr = state.github_backed && view.status == ProjectionStatus::Approved;
+    let show_github = offers_github_publish(state.github_backed, view.status);
     let width = ui.available_width();
-    if steer_action_row_count(width, is_approved, show_pr) <= 1 {
+    if steer_action_row_count(width, is_approved, show_github) <= 1 {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = STEER_ROW_GAP;
             draw_reject_button(ui, t, view, state, busy, is_approved);
@@ -441,6 +458,7 @@ fn draw_decision_cluster(
 ) {
     if is_approved {
         draw_pr_button(ui, t, view, state, busy);
+        draw_commit_button(ui, t, view, state, busy);
         draw_export_menu_and_badge(ui, t, view.revision, busy, actions);
     } else {
         draw_approve_button(ui, t, view, state, actions, busy);
@@ -468,6 +486,7 @@ fn draw_decision_cluster_reading_order(
             );
         });
         draw_export_button(ui, view.revision, busy, actions);
+        draw_commit_button(ui, t, view, state, busy);
         draw_pr_button(ui, t, view, state, busy);
     } else {
         draw_force_button(ui, t, view, state, actions, busy);
@@ -1028,6 +1047,35 @@ fn draw_restore_confirm_form(
         });
 }
 
+fn draw_commit_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    busy: bool,
+) {
+    if !offers_github_publish(state.github_backed, view.status) {
+        return;
+    }
+    let enabled = !busy && view.revision > 0 && !view.working_tree_dirty;
+    let button = egui::Button::new(
+        RichText::new("Commit")
+            .size(12.0)
+            .strong()
+            .color(if enabled { Color32::WHITE } else { t.muted }),
+    )
+    .fill(if enabled {
+        t.purple_deep
+    } else {
+        t.bg_elevated
+    })
+    .corner_radius(CornerRadius::same(5))
+    .min_size(Vec2::new(STEER_COMMIT_W, STEER_BUTTON_H));
+    if ui.add_enabled(enabled, button).clicked() {
+        state.open_commit_form(view);
+    }
+}
+
 fn draw_pr_button(
     ui: &mut Ui,
     t: &Tokens,
@@ -1035,15 +1083,12 @@ fn draw_pr_button(
     state: &mut ReviewViewState,
     busy: bool,
 ) {
-    if !state.github_backed {
+    if !offers_github_publish(state.github_backed, view.status) {
         return;
     }
-    let enabled = !busy
-        && view.revision > 0
-        && view.status == ProjectionStatus::Approved
-        && !view.working_tree_dirty;
+    let enabled = !busy && view.revision > 0 && !view.working_tree_dirty;
     let button = egui::Button::new(
-        RichText::new("Commit & Create PR")
+        RichText::new("Commit and Create PR")
             .size(12.0)
             .strong()
             .color(if enabled { Color32::WHITE } else { t.muted }),
@@ -1060,6 +1105,69 @@ fn draw_pr_button(
     }
 }
 
+fn draw_commit_form(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+) {
+    egui::Frame::NONE
+        .fill(t.bg_elevated)
+        .stroke(Stroke::new(1.0_f32, t.border))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.label(RichText::new("Commit").strong().size(11.5).color(t.ink));
+            ui.add_space(4.0);
+            ui.label(RichText::new("Base branch").size(10.5).color(t.muted));
+            ui.add(egui::TextEdit::singleline(&mut state.pr_base).desired_width(f32::INFINITY));
+            ui.label(RichText::new("Head branch").size(10.5).color(t.muted));
+            ui.add(egui::TextEdit::singleline(&mut state.pr_head).desired_width(f32::INFINITY));
+            ui.label(RichText::new("Commit message").size(10.5).color(t.muted));
+            ui.add(
+                egui::TextEdit::multiline(&mut state.pr_message)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let ready = !state.pr_base.trim().is_empty()
+                    && !state.pr_head.trim().is_empty()
+                    && !state.pr_message.trim().is_empty();
+                if ui
+                    .add_enabled(
+                        ready,
+                        egui::Button::new(RichText::new("Commit").size(11.0).color(if ready {
+                            Color32::WHITE
+                        } else {
+                            t.muted
+                        }))
+                        .fill(if ready { t.purple_deep } else { t.bg_elevated })
+                        .corner_radius(CornerRadius::same(4)),
+                    )
+                    .clicked()
+                {
+                    actions.push(ReviewAction::Commit {
+                        project_id: view.project_id.clone(),
+                        revision: view.revision,
+                        worktree_hash: view.tree_hash.clone(),
+                        base_branch: state.pr_base.trim().to_string(),
+                        head_branch: state.pr_head.trim().to_string(),
+                        commit_message: state.pr_message.clone(),
+                    });
+                    state.close_inline_forms();
+                }
+                if ui
+                    .button(RichText::new("Cancel").size(11.0).color(t.muted))
+                    .clicked()
+                {
+                    state.close_inline_forms();
+                }
+            });
+        });
+}
+
 fn draw_pr_form(
     ui: &mut Ui,
     t: &Tokens,
@@ -1074,7 +1182,7 @@ fn draw_pr_form(
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.label(
-                RichText::new("Commit & Create PR")
+                RichText::new("Commit and Create PR")
                     .strong()
                     .size(11.5)
                     .color(t.ink),
@@ -1116,7 +1224,7 @@ fn draw_pr_form(
                     .add_enabled(
                         ready,
                         egui::Button::new(
-                            RichText::new("Create pull request")
+                            RichText::new("Commit and Create PR")
                                 .size(11.0)
                                 .color(if ready { Color32::WHITE } else { t.muted }),
                         )
@@ -1427,5 +1535,21 @@ mod tests {
         }
         assert_eq!(line, rows);
         assert!((STEER_ROW_GAP - 6.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn exported_revision_is_not_offered_a_github_commit() {
+        assert!(offers_github_publish(true, ProjectionStatus::Approved));
+        assert!(!offers_github_publish(true, ProjectionStatus::Exported));
+        assert!(!offers_github_publish(true, ProjectionStatus::Proposed));
+        assert!(!offers_github_publish(false, ProjectionStatus::Approved));
+        let approved = steer_action_row_count(2000.0, true, true);
+        let exported = steer_action_row_count(2000.0, true, false);
+        assert_eq!(approved, 1);
+        assert_eq!(exported, 1);
+        assert!(
+            steer_action_row_height(360.0, true, true)
+                >= steer_action_row_height(360.0, true, false)
+        );
     }
 }

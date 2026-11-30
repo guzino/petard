@@ -3806,6 +3806,7 @@ async fn handle_project_close(state: &Arc<Mutex<HostState>>, body_json: &Value) 
 async fn handle_github_pr(
     state: &Arc<Mutex<HostState>>,
     project_id: &str,
+    kind: github_pr::PublishKind,
     body: &mut Value,
     raw: &mut Vec<u8>,
 ) -> (u16, Value) {
@@ -3850,6 +3851,7 @@ async fn handle_github_pr(
             session,
             installs,
             project_dir,
+            kind,
         },
         body,
         raw,
@@ -4281,9 +4283,9 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 Err((code, err)) => (code, json!({ "ok": false, "error": err })),
             }
         }
-        (method, path) if github_pr::route_project_id(method, path).is_some() => {
-            let id = github_pr::route_project_id(method, path).expect("project id");
-            handle_github_pr(&state, &id, &mut body_json, &mut body_bytes).await
+        (method, path) if github_pr::route_publish(method, path).is_some() => {
+            let (id, kind) = github_pr::route_publish(method, path).expect("publish route");
+            handle_github_pr(&state, &id, kind, &mut body_json, &mut body_bytes).await
         }
         (method, path) if github_install_route(path) => {
             let installs = Arc::clone(&state.lock().await.github_installs);
@@ -4367,7 +4369,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     "/workspace/list", "/workspace/read", "/workspace/write", "/index/status",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",
                     "/github/session", "/github/status", "/github/installation",
-                    "/projects/:id/github/pr", "/test/script"
+                    "/projects/:id/github/commit", "/projects/:id/github/pr", "/test/script"
                 ]
             }),
         ),

@@ -1056,6 +1056,6 @@ mod tests {
             .collect();
         assert!(!names
             .iter()
-            .any(|name| name == "export-files" || name == "create_pr"));
+            .any(|name| name == "export-files" || name == "create_pr" || name == "github_commit"));
     }
 }

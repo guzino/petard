@@ -1,8 +1,8 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Defaults for the Commit and Create PR sheet. The sheet starts from the approved
-//! revision. The request posts the text the human confirmed.
+//! Defaults for the Commit sheet and the Commit and Create PR sheet. Each sheet
+//! starts from the approved revision. The request posts the text the human confirmed.
 
 use crate::review::feed::ProjectionViewDto;
 use serde_json::{json, Value};
@@ -74,8 +74,27 @@ pub fn pr_defaults(view: &ProjectionViewDto, base_branch: &str) -> PrDraft {
     }
 }
 
-/// The JSON the confirm button posts. A token is included only when the caller
-/// has one, and this value is wiped after the request is sent.
+/// The JSON Commit posts. Title, body, and draft are omitted so the host stops
+/// before the pull request. A token is included only when the caller has one.
+pub fn confirmed_commit_request(
+    draft: &PrDraft,
+    view: &ProjectionViewDto,
+    token: Option<&str>,
+) -> Value {
+    let mut body = json!({
+        "revision": view.revision,
+        "worktree_hash": view.tree_hash,
+        "tree_hash": view.tree_hash,
+        "base_branch": draft.base_branch,
+        "head_branch": draft.head_branch,
+        "commit_message": draft.commit_message,
+    });
+    attach_token(&mut body, token);
+    body
+}
+
+/// The JSON the Commit and Create PR confirm button posts. A token is included
+/// only when the caller has one, and this value is wiped after the request is sent.
 pub fn confirmed_request(draft: &PrDraft, view: &ProjectionViewDto, token: Option<&str>) -> Value {
     let mut body = json!({
         "revision": view.revision,
@@ -88,10 +107,14 @@ pub fn confirmed_request(draft: &PrDraft, view: &ProjectionViewDto, token: Optio
         "body": draft.body,
         "draft": draft.draft,
     });
+    attach_token(&mut body, token);
+    body
+}
+
+fn attach_token(body: &mut Value, token: Option<&str>) {
     if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
         body["token"] = json!(token);
     }
-    body
 }
 
 fn default_body(view: &ProjectionViewDto, title: &str) -> String {
@@ -224,6 +247,13 @@ mod tests {
         assert_eq!(posted["commit_message"], "Fix issue 160");
         assert_eq!(posted["worktree_hash"], "5fbd6dc6aa6b");
         assert!(posted.get("token").is_none());
+        let commit = confirmed_commit_request(&draft, &view, None);
+        assert_eq!(commit["commit_message"], "Fix issue 160");
+        assert_eq!(commit["head_branch"], draft.head_branch);
+        assert!(commit.get("title").is_none());
+        assert!(commit.get("body").is_none());
+        assert!(commit.get("draft").is_none());
+        assert!(commit.get("token").is_none());
         assert!(!format!("{draft:?}").contains("ghp_"));
         assert!(is_github_source("https://github.com/guzino/petard.git"));
         assert!(!is_github_source(
