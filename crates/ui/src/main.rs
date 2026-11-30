@@ -1101,11 +1101,7 @@ impl PetardApp {
             .ok();
     }
 
-    fn spawn_session_connect(
-        &self,
-        ctx: &egui::Context,
-        offer: Option<github::TransientToken>,
-    ) {
+    fn spawn_session_connect(&self, ctx: &egui::Context, offer: Option<github::TransientToken>) {
         let slot = Arc::clone(&self.gh_session_result);
         let ctx = ctx.clone();
         std::thread::Builder::new()
@@ -2204,6 +2200,16 @@ impl PetardApp {
                                     Vec::new()
                                 },
                             };
+                            let host_project_path = host
+                                .and_then(|h| h.project.as_ref())
+                                .filter(|hp| hp.id == ws.project.id)
+                                .map(|hp| hp.workspace_path.as_str());
+                            let project_root = resolve_project_workspace_root(
+                                self.workspace_root.as_deref(),
+                                host_project_path,
+                                &ws.project.id,
+                            );
+                            ws.chat_view.stream.sync_workspace_root(project_root);
                             ws.chat_view.stream.sync_waiting_model(
                                 run.and_then(|r| r.substate)
                                     == Some(transport::RunSubstate::WaitingModel),
@@ -3240,6 +3246,42 @@ fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState, console_flash: &mut Opt
                 });
         },
     );
+}
+
+/// Resolves the active project's local directory on disk from either the host's reported
+/// `workspace_path` (directly or mapped from `/workspace/...` onto the local `./workspace` bind
+/// mount) or `<workspace_mount>/projects/<project_id>`.
+fn resolve_project_workspace_root(
+    host_workspace_mount: Option<&std::path::Path>,
+    host_project_path: Option<&str>,
+    project_id: &str,
+) -> Option<PathBuf> {
+    if let Some(raw) = host_project_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let direct = PathBuf::from(raw);
+        if direct.is_dir() {
+            return Some(direct);
+        }
+        if let Some(mount) = host_workspace_mount {
+            if raw == "/workspace" && mount.is_dir() {
+                return Some(mount.to_path_buf());
+            }
+            if let Some(rel) = raw.strip_prefix("/workspace/") {
+                let mapped = mount.join(rel);
+                if mapped.is_dir() {
+                    return Some(mapped);
+                }
+            }
+        }
+    }
+    if let Some(mount) = host_workspace_mount {
+        if !project_id.trim().is_empty() {
+            let candidate = mount.join("projects").join(project_id.trim());
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn build_bottom_bar_project_info(
@@ -4283,5 +4325,40 @@ mod tests {
                 assert!(path.parent().unwrap().ends_with(APP_NAME));
             }
         }
+    }
+
+    #[test]
+    fn resolve_project_workspace_root_maps_sandbox_paths_onto_host_mount() {
+        let base = std::env::temp_dir().join(format!("petard_ws_root_{}", std::process::id()));
+        let proj = base.join("projects").join("p-demo");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&proj).unwrap();
+
+        assert_eq!(
+            resolve_project_workspace_root(
+                Some(&base),
+                Some("/workspace/projects/p-demo"),
+                "p-demo"
+            ),
+            Some(proj.clone())
+        );
+        assert_eq!(
+            resolve_project_workspace_root(Some(&base), None, "p-demo"),
+            Some(proj.clone())
+        );
+        assert_eq!(
+            resolve_project_workspace_root(None, Some(proj.to_str().unwrap()), "p-demo"),
+            Some(proj)
+        );
+        assert_eq!(
+            resolve_project_workspace_root(
+                Some(&base),
+                Some("/workspace/projects/missing"),
+                "missing"
+            ),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

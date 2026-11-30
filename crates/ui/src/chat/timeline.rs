@@ -71,7 +71,7 @@ pub fn thinking_label(msg: &ChatMessage, waiting_elapsed: Option<Duration>) -> O
     } else if msg.thinking.len() == 1 {
         Some("Thought".to_string())
     } else {
-        Some(format!("Thought ({} rounds)", msg.thinking.len()))
+        Some(format!("Thought ({} steps)", msg.thinking.len()))
     }
 }
 
@@ -315,10 +315,12 @@ pub fn render_thought_button(
     resp.clicked() && !msg.thinking.is_empty()
 }
 
-/// One model round explanation (either explicit tool-round narration or a reasoning summary).
+/// One model reasoning/explanation step in the timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoundExplanationItem {
     pub round: u32,
+    pub title: String,
+    pub word_count: usize,
     pub text: String,
     pub duration_ms: Option<u64>,
     pub is_thinking: bool,
@@ -327,6 +329,446 @@ pub struct RoundExplanationItem {
 /// Deterministic reveal key for round explanation `idx` of message `msg_key`.
 pub fn round_reveal_key(msg_key: &str, idx: usize) -> String {
     format!("{msg_key}:round:{idx}")
+}
+
+const MAX_REASONING_TITLE_CHARS: usize = 72;
+
+/// Derives a concise, user-scannable title for a reasoning/explanation block without exposing
+/// internal execution round numbers (`Round 1`, `Round 2`, ...).
+///
+/// Priority order:
+/// 1. Explicit semantic heading (`# ...` or standalone/lead-in `**...**`) in the reasoning text.
+/// 2. First meaningful topic/sentence after stripping generic filler openers
+///    (e.g. `"Okay, here's my take..."`).
+/// 3. Concise summary of the tools/files invoked in that step.
+/// 4. Clean fallback (`"Reasoning"`).
+pub fn derive_reasoning_title(text: &str, round_tools: &[&ChatToolStep]) -> String {
+    if let Some(heading) = extract_explicit_heading(text) {
+        return truncate_title_words(&heading, MAX_REASONING_TITLE_CHARS);
+    }
+    if let Some(topic) = extract_first_meaningful_topic(text) {
+        return truncate_title_words(&topic, MAX_REASONING_TITLE_CHARS);
+    }
+    if let Some(tool_sum) = summarize_round_tools(round_tools) {
+        return truncate_title_words(&tool_sum, MAX_REASONING_TITLE_CHARS);
+    }
+    "Reasoning".to_string()
+}
+
+/// Convenience helper for deriving a reasoning title for a `ThinkingSegment` using matching
+/// `tool_steps` from the same message.
+pub fn derive_reasoning_title_for_round(
+    round: u32,
+    text: &str,
+    tool_steps: &[ChatToolStep],
+) -> String {
+    let tools: Vec<&ChatToolStep> = if round > 0 {
+        tool_steps
+            .iter()
+            .filter(|s| s.round == Some(round))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    derive_reasoning_title(text, &tools)
+}
+
+fn format_word_count(words: usize) -> Option<String> {
+    match words {
+        0 => None,
+        1 => Some("1 word".to_string()),
+        n => Some(format!("{n} words")),
+    }
+}
+
+fn clean_inline_markdown_for_title(raw: &str) -> String {
+    let stripped = markdown::plain_snippet(raw);
+    stripped
+        .trim()
+        .trim_end_matches([':', '—', '–', '-'])
+        .trim()
+        .to_string()
+}
+
+fn extract_explicit_heading(text: &str) -> Option<String> {
+    let mut inspected = 0usize;
+    let mut in_fence = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || line.is_empty() {
+            continue;
+        }
+        inspected += 1;
+        if inspected > 3 {
+            break;
+        }
+
+        // 1. Markdown ATX heading: `# Title`, `## Initial Success & a Quick Fix`, etc.
+        let hashes = line.bytes().take_while(|&b| b == b'#').count();
+        if (1..=4).contains(&hashes) {
+            if let Some(rest) = line[hashes..].strip_prefix(' ') {
+                let cleaned = clean_inline_markdown_for_title(rest);
+                if cleaned.chars().count() >= 3 {
+                    return Some(cleaned);
+                }
+            }
+        }
+
+        // 2. Standalone bold heading line: `**Initial Success & a Quick Fix**` (optional `:`).
+        if let Some(rest) = line.strip_prefix("**") {
+            let trimmed_end = rest.trim_end_matches([':', ' ']);
+            if let Some(inner) = trimmed_end.strip_suffix("**") {
+                if !inner.contains("**") {
+                    let cleaned = clean_inline_markdown_for_title(inner);
+                    if cleaned.chars().count() >= 3 && cleaned.chars().count() <= 96 {
+                        return Some(cleaned);
+                    }
+                }
+            }
+            // Lead-in bold title on first line: `**Fixing top-bar test**: ...` or `**Title** — ...`
+            if inspected == 1 {
+                if let Some(end) = rest.find("**") {
+                    let inner = &rest[..end];
+                    let after = rest[end + 2..].trim_start();
+                    let title_sep = after.starts_with(':')
+                        || after.starts_with("—")
+                        || after.starts_with("–")
+                        || after.starts_with(" - ");
+                    if title_sep && !inner.is_empty() && inner.chars().count() <= 80 {
+                        let cleaned = clean_inline_markdown_for_title(inner);
+                        if cleaned.chars().count() >= 3 {
+                            return Some(cleaned);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_first_meaningful_topic(text: &str) -> Option<String> {
+    let mut in_fence = false;
+    let mut prose_lines = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || line.is_empty() {
+            continue;
+        }
+        // Skip horizontal rules
+        if line.len() >= 3 && line.chars().all(|c| matches!(c, '-' | '*' | '_' | ' ')) {
+            continue;
+        }
+        let cleaned = line
+            .trim_start_matches(['>', '-', '*', '•'])
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() {
+            prose_lines.push(markdown::plain_snippet(&cleaned));
+        }
+        if prose_lines.len() >= 6 {
+            break;
+        }
+    }
+
+    for line in prose_lines {
+        for sentence in split_sentences_preserving_paths(&line) {
+            if let Some(topic) = strip_filler_openers(sentence) {
+                if is_meaningful_topic(&topic) {
+                    return Some(capitalize_prose_opener(&topic));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Splits `s` into sentence-like segments without breaking inside file extensions (`chat/mod.rs`),
+/// version numbers (`1.2`), or abbreviations (`e.g.`).
+fn split_sentences_preserving_paths(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'.' | b'!' | b'?') {
+            let at_end = i + 1 == bytes.len();
+            let next_space = i + 1 < bytes.len() && bytes[i + 1].is_ascii_whitespace();
+            let prev_ok = i > start && !bytes[i - 1].is_ascii_whitespace();
+            // Do not split on ellipsis (`...`) or common abbreviations (`e.g.`, `i.e.`, `etc.`).
+            let is_ellipsis = b == b'.'
+                && ((i + 1 < bytes.len() && bytes[i + 1] == b'.')
+                    || (i > 0 && bytes[i - 1] == b'.'));
+            let prefix_lower = s[start..=i].to_ascii_lowercase();
+            let is_abbrev = prefix_lower.ends_with("e.g.")
+                || prefix_lower.ends_with("i.e.")
+                || prefix_lower.ends_with("etc.")
+                || prefix_lower.ends_with("vs.");
+            if (at_end || next_space) && prev_ok && !is_ellipsis && !is_abbrev {
+                let seg = s[start..i].trim();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                start = i;
+                continue;
+            }
+        }
+        let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn strip_filler_openers(sentence: &str) -> Option<String> {
+    const FILLER_PHRASES: &[&str] = &[
+        "here's my take",
+        "here is my take",
+        "here's what i think",
+        "here is what i think",
+        "here's the plan",
+        "here is the plan",
+        "here's what happened",
+        "here is what happened",
+        "let's see",
+        "let me see",
+        "let me think",
+        "let's think",
+        "i see",
+        "i think",
+        "it looks like",
+        "it seems like",
+        "it seems",
+        "looks like",
+        "all right",
+        "alright",
+        "okay",
+        "ok",
+        "well",
+        "hmm",
+        "hm",
+        "aha",
+        "ah",
+        "oh",
+        "great",
+        "nice",
+        "good",
+        "right",
+        "sure",
+        "actually",
+        "wait",
+        "so",
+        "now",
+        "first",
+        "next",
+        "then",
+    ];
+    const INTENT_LEADS: &[&str] = &[
+        "i'm going to ",
+        "i am going to ",
+        "i'll ",
+        "i will ",
+        "i need to ",
+        "i should ",
+        "we need to ",
+        "we should ",
+        "let's ",
+        "let me ",
+    ];
+
+    let mut cur = sentence.trim();
+    loop {
+        let lower = cur.to_ascii_lowercase();
+        let mut stripped = false;
+        for phrase in FILLER_PHRASES {
+            if let Some(rest) = lower.strip_prefix(phrase) {
+                let boundary = rest.is_empty()
+                    || rest.starts_with([',', '.', '!', ':', ';', '-', '—', '–', ' ']);
+                if boundary {
+                    let after = cur[phrase.len()..]
+                        .trim_start_matches([' ', ',', '.', '!', ':', ';', '-', '—', '–']);
+                    cur = after;
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    let lower = cur.to_ascii_lowercase();
+    for lead in INTENT_LEADS {
+        if lower.starts_with(lead) {
+            let candidate = cur[lead.len()..].trim();
+            if candidate.split_whitespace().count() >= 2 {
+                cur = candidate;
+                break;
+            }
+        }
+    }
+
+    let cleaned = cur.trim_end_matches(['.', ':', ',', ';', '—', '–', ' ']);
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
+fn is_meaningful_topic(s: &str) -> bool {
+    let words = s.split_whitespace().count();
+    s.chars().count() >= 4 && (words >= 2 || s.contains('/') || s.contains('.'))
+}
+
+fn capitalize_prose_opener(s: &str) -> String {
+    let first_tok = s.split_whitespace().next().unwrap_or("");
+    let looks_like_code = first_tok.contains('/')
+        || first_tok.contains('_')
+        || first_tok.contains('.')
+        || first_tok.contains("::");
+    if looks_like_code {
+        return s.to_string();
+    }
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() => {
+            let mut out = String::with_capacity(s.len());
+            out.push(c.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+            out
+        }
+        _ => s.to_string(),
+    }
+}
+
+fn truncate_title_words(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let prefix: String = s.chars().take(max_chars).collect();
+    let trimmed = match prefix.rfind(' ') {
+        Some(idx) if idx > max_chars / 2 => prefix[..idx].trim_end(),
+        _ => prefix.trim_end(),
+    };
+    format!("{trimmed}…")
+}
+
+fn short_tool_path(path: &str) -> String {
+    let norm = path.trim().replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+    match parts.len() {
+        0 => norm,
+        1 => parts[0].to_string(),
+        n => format!("{}/{}", parts[n - 2], parts[n - 1]),
+    }
+}
+
+fn extract_step_path(step: &ChatToolStep) -> Option<String> {
+    let raw = step.args_preview.as_deref()?;
+    let v = serde_json::from_str::<Value>(raw.trim()).ok()?;
+    v.as_object()?
+        .get("path")
+        .and_then(Value::as_str)
+        .map(short_tool_path)
+}
+
+fn summarize_round_tools(steps: &[&ChatToolStep]) -> Option<String> {
+    if steps.is_empty() {
+        return None;
+    }
+    let mut read_files = Vec::new();
+    let mut edit_files = Vec::new();
+    let mut other_names = Vec::new();
+    let mut test_label: Option<String> = None;
+    let mut term_cmd: Option<String> = None;
+
+    for step in steps {
+        match step.name.as_str() {
+            "workspace_read" => {
+                if let Some(p) = extract_step_path(step) {
+                    if !read_files.contains(&p) {
+                        read_files.push(p);
+                    }
+                }
+            }
+            "workspace_patch" | "workspace_write" => {
+                if let Some(p) = extract_step_path(step) {
+                    if !edit_files.contains(&p) {
+                        edit_files.push(p);
+                    }
+                }
+            }
+            "exec_test" => {
+                if test_label.is_none() {
+                    test_label = step_display_arg(step)
+                        .map(|a| format!("Running {a}"))
+                        .or_else(|| Some("Running tests".to_string()));
+                }
+            }
+            "exec_build" => {
+                if !other_names.iter().any(|s| s == "Building project") {
+                    other_names.push("Building project".to_string());
+                }
+            }
+            "project" => {
+                if !other_names
+                    .iter()
+                    .any(|s| s == "Projecting review revision")
+                {
+                    other_names.push("Projecting review revision".to_string());
+                }
+            }
+            "terminal" => {
+                if term_cmd.is_none() {
+                    if let Some(arg) = step_display_arg(step) {
+                        term_cmd = Some(format!("Running {arg}"));
+                    }
+                }
+            }
+            name if !name.is_empty() => {
+                if !other_names.iter().any(|s| s == name) {
+                    other_names.push(name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !edit_files.is_empty() {
+        return Some(format!("Editing {}", edit_files.join(", ")));
+    }
+    if let Some(lbl) = test_label {
+        return Some(lbl);
+    }
+    if !read_files.is_empty() {
+        return Some(format!("Inspecting {}", read_files.join(", ")));
+    }
+    if let Some(cmd) = term_cmd {
+        return Some(cmd);
+    }
+    if !other_names.is_empty() {
+        if other_names.len() == 1
+            && (other_names[0].starts_with("Building") || other_names[0].starts_with("Projecting"))
+        {
+            return Some(other_names[0].clone());
+        }
+        return Some(format!("Using {}", other_names.join(", ")));
+    }
+    None
 }
 
 /// Collects per-round explanations in round order from `msg.round_explanations` and `msg.thinking`.
@@ -345,11 +787,15 @@ pub fn collect_round_explanations(msg: &ChatMessage) -> Vec<RoundExplanationItem
             continue;
         }
         explicit_rounds.insert(seg.round);
+        let title = derive_reasoning_title_for_round(seg.round, trimmed, &msg.tool_steps);
+        let word_count = trimmed.split_whitespace().count();
         out.push((
             seg.round,
             order,
             RoundExplanationItem {
                 round: seg.round,
+                title,
+                word_count,
                 text: trimmed.to_string(),
                 duration_ms: seg.duration_ms,
                 is_thinking: false,
@@ -363,11 +809,15 @@ pub fn collect_round_explanations(msg: &ChatMessage) -> Vec<RoundExplanationItem
         if trimmed.is_empty() || explicit_rounds.contains(&seg.round) {
             continue;
         }
+        let title = derive_reasoning_title_for_round(seg.round, trimmed, &msg.tool_steps);
+        let word_count = trimmed.split_whitespace().count();
         out.push((
             seg.round,
             order,
             RoundExplanationItem {
                 round: seg.round,
+                title,
+                word_count,
                 text: trimmed.to_string(),
                 duration_ms: seg.duration_ms,
                 is_thinking: true,
@@ -482,6 +932,7 @@ impl RoundCollapseState {
 #[derive(Default)]
 pub struct RoundExplainOutput {
     pub copied_key: Option<String>,
+    pub copied_toast: Option<String>,
     pub clicked_links: Vec<DeepLinkToken>,
 }
 
@@ -500,6 +951,7 @@ pub fn render_round_explanations(
     reduce_motion: bool,
     expanded_code: &mut HashSet<String>,
     copied_feedback: Option<&(String, Instant)>,
+    file_index: Option<&markdown::WorkspaceFileIndex>,
 ) -> RoundExplainOutput {
     let mut out = RoundExplainOutput::default();
     if rounds.is_empty() {
@@ -512,18 +964,14 @@ pub fn render_round_explanations(
             let rkey = round_reveal_key(msg_key, idx);
             let open = force_expand_all || collapse.is_expanded(msg_key, idx);
             let is_latest_live = turn_in_progress && idx + 1 == rounds.len();
-            let round_num = if item.round > 0 {
-                item.round
-            } else {
-                (idx + 1) as u32
-            };
             let dur_label = item
                 .duration_ms
                 .filter(|&ms| ms > 0)
                 .map(palette::format_compact_duration);
+            let words_label = format_word_count(item.word_count);
 
             if !open {
-                // Compact collapsed summary row (`▶ Round N · <snippet> · <dur>`).
+                // Compact collapsed summary row (`▶ <semantic title>  193 words          27.6s`).
                 let row_w = ui.available_width().max(80.0);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 28.0), Sense::click());
                 if resp.hovered() {
@@ -552,24 +1000,6 @@ pub fn render_round_explanations(
                     );
                     x += 14.0;
 
-                    let round_tag = format!("Round {round_num}");
-                    let tag_galley = p.layout_no_wrap(
-                        round_tag,
-                        FontId::monospace(11.0),
-                        if resp.hovered() {
-                            palette::VIOLET_TEXT
-                        } else {
-                            palette::TEXT_SECONDARY
-                        },
-                    );
-                    let tag_w = tag_galley.size().x;
-                    p.galley(
-                        Pos2::new(x, cy - tag_galley.size().y * 0.5),
-                        tag_galley,
-                        Color32::WHITE,
-                    );
-                    x += tag_w + 8.0;
-
                     // Right-aligned duration.
                     let mut right_x = rect.right() - 10.0;
                     if let Some(dur) = &dur_label {
@@ -587,35 +1017,54 @@ pub fn render_round_explanations(
                         right_x -= dw + 10.0;
                     }
 
-                    // Single-line preview snippet (or quiet reasoning label for collapsed thoughts).
+                    // Subtle muted word count placed right after the title when room allows.
+                    let words_galley = words_label.as_ref().map(|w| {
+                        p.layout_no_wrap(w.clone(), FontId::proportional(10.8), palette::TEXT_MUTED)
+                    });
+                    let words_reserve = words_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+
                     let avail = (right_x - x).max(0.0);
                     if avail > 24.0 {
-                        let preview = if item.is_thinking {
-                            let words = item.text.split_whitespace().count();
-                            format!("Reasoning · {words} words")
+                        let show_words = words_galley.is_some() && avail > words_reserve + 64.0;
+                        let title_avail = if show_words {
+                            (avail - words_reserve).max(40.0)
                         } else {
-                            markdown::plain_snippet(&item.text)
+                            avail
                         };
-                        let max_chars = ((avail / 6.5) as usize).max(8);
-                        let clipped = truncate_chars(&preview, max_chars);
-                        let sg = p.layout_no_wrap(
-                            clipped,
-                            FontId::proportional(11.8),
+                        let max_chars = ((title_avail / 6.3) as usize).max(8);
+                        let title_txt = truncate_chars(&item.title, max_chars);
+                        let tg = p.layout_no_wrap(
+                            title_txt,
+                            FontId::proportional(12.0),
                             if resp.hovered() {
-                                palette::TEXT_PRIMARY
+                                palette::TEXT_HEADING
                             } else {
-                                palette::TEXT_MUTED
+                                palette::TEXT_SECONDARY
                             },
                         );
+                        let tw = tg.size().x.min(title_avail);
                         p.with_clip_rect(Rect::from_min_max(
                             Pos2::new(x, rect.top()),
-                            Pos2::new(right_x, rect.bottom()),
+                            Pos2::new((x + title_avail).min(right_x), rect.bottom()),
                         ))
                         .galley(
-                            Pos2::new(x, cy - sg.size().y * 0.5),
-                            sg,
+                            Pos2::new(x, cy - tg.size().y * 0.5),
+                            tg,
                             Color32::WHITE,
                         );
+                        x += tw + 8.0;
+
+                        if show_words {
+                            if let Some(wg) = words_galley {
+                                if x + wg.size().x <= right_x + 1.0 {
+                                    p.galley(
+                                        Pos2::new(x, cy - wg.size().y * 0.5),
+                                        wg,
+                                        Color32::WHITE,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 if resp.clicked() {
@@ -624,7 +1073,7 @@ pub fn render_round_explanations(
                 continue;
             }
 
-            // Expanded round card: flat `SURFACE_1` container with clickable header + `INSET_BG`
+            // Expanded step card: flat `SURFACE_1` container with clickable header + `INSET_BG`
             // recessed body showing the interactive word-chunk reveal.
             let slice = reveal.slice(&rkey, &item.text);
             let mut skip_clicked = false;
@@ -638,7 +1087,7 @@ pub fn render_round_explanations(
                     ui.set_min_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    // Header bar
+                    // Header bar (`▼ [dot] <semantic title>  193 words  [Typing]   [Skip] 27.6s`)
                     let hdr_w = ui.available_width().max(80.0);
                     let (hdr_rect, hdr_resp) =
                         ui.allocate_exact_size(Vec2::new(hdr_w, 30.0), Sense::click());
@@ -685,35 +1134,7 @@ pub fn render_round_explanations(
                             x += 12.0;
                         }
 
-                        let round_tag = format!("Round {round_num}");
-                        let tg = p.layout_no_wrap(
-                            round_tag,
-                            FontId::monospace(11.4),
-                            palette::VIOLET_TEXT,
-                        );
-                        let tw = tg.size().x;
-                        p.galley(Pos2::new(x, cy - tg.size().y * 0.5), tg, Color32::WHITE);
-                        x += tw + 8.0;
-
-                        if slice.revealing {
-                            let badge = p.layout_no_wrap(
-                                "Typing".into(),
-                                FontId::proportional(10.5),
-                                palette::VIOLET_TEXT,
-                            );
-                            let bw = badge.size().x + 12.0;
-                            let bh = 17.0;
-                            let br =
-                                Rect::from_min_size(Pos2::new(x, cy - bh * 0.5), Vec2::new(bw, bh));
-                            p.rect_filled(br, palette::R_CHIP, palette::VIOLET_TINT);
-                            p.galley(
-                                Pos2::new(br.left() + 6.0, cy - badge.size().y * 0.5),
-                                badge,
-                                Color32::WHITE,
-                            );
-                        }
-
-                        // Right side: optional Skip pill + duration
+                        // Right side: optional Skip pill + right-aligned duration.
                         let mut right_x = hdr_rect.right() - 10.0;
                         if let Some(dur) = &dur_label {
                             let dg = p.layout_no_wrap(
@@ -727,7 +1148,7 @@ pub fn render_round_explanations(
                                 dg,
                                 Color32::WHITE,
                             );
-                            right_x -= dw + 8.0;
+                            right_x -= dw + 10.0;
                         }
 
                         if slice.revealing {
@@ -769,6 +1190,88 @@ pub fn render_round_explanations(
                             if skip_resp.clicked() {
                                 skip_clicked = true;
                             }
+                            right_x -= skip_w + 8.0;
+                        }
+
+                        let typing_badge = if slice.revealing {
+                            let g = p.layout_no_wrap(
+                                "Typing".into(),
+                                FontId::proportional(10.5),
+                                palette::VIOLET_TEXT,
+                            );
+                            let w = g.size().x + 12.0;
+                            Some((g, w))
+                        } else {
+                            None
+                        };
+                        let words_galley = words_label.as_ref().map(|w| {
+                            p.layout_no_wrap(
+                                w.clone(),
+                                FontId::proportional(10.8),
+                                palette::TEXT_MUTED,
+                            )
+                        });
+                        let words_reserve =
+                            words_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+                        let typing_reserve = typing_badge.as_ref().map_or(0.0, |(_, w)| w + 8.0);
+
+                        let avail = (right_x - x).max(0.0);
+                        if avail > 24.0 {
+                            let show_words = words_galley.is_some()
+                                && avail > words_reserve + typing_reserve + 64.0;
+                            let title_avail = (avail
+                                - if show_words { words_reserve } else { 0.0 }
+                                - typing_reserve)
+                                .max(40.0)
+                                .min(avail);
+                            let max_chars = ((title_avail / 6.3) as usize).max(8);
+                            let title_txt = truncate_chars(&item.title, max_chars);
+                            let tg = p.layout_no_wrap(
+                                title_txt,
+                                FontId::proportional(12.2),
+                                palette::TEXT_HEADING,
+                            );
+                            let tw = tg.size().x.min(title_avail);
+                            p.with_clip_rect(Rect::from_min_max(
+                                Pos2::new(x, hdr_rect.top()),
+                                Pos2::new((x + title_avail).min(right_x), hdr_rect.bottom()),
+                            ))
+                            .galley(
+                                Pos2::new(x, cy - tg.size().y * 0.5),
+                                tg,
+                                Color32::WHITE,
+                            );
+                            x += tw + 8.0;
+
+                            if show_words {
+                                if let Some(wg) = words_galley {
+                                    if x + wg.size().x <= right_x + 1.0 {
+                                        let ww = wg.size().x;
+                                        p.galley(
+                                            Pos2::new(x, cy - wg.size().y * 0.5),
+                                            wg,
+                                            Color32::WHITE,
+                                        );
+                                        x += ww + 8.0;
+                                    }
+                                }
+                            }
+
+                            if let Some((badge, bw)) = typing_badge {
+                                if x + bw <= right_x + 1.0 {
+                                    let bh = 17.0;
+                                    let br = Rect::from_min_size(
+                                        Pos2::new(x, cy - bh * 0.5),
+                                        Vec2::new(bw, bh),
+                                    );
+                                    p.rect_filled(br, palette::R_CHIP, palette::VIOLET_TINT);
+                                    p.galley(
+                                        Pos2::new(br.left() + 6.0, cy - badge.size().y * 0.5),
+                                        badge,
+                                        Color32::WHITE,
+                                    );
+                                }
+                            }
                         }
                     }
                     if hdr_resp.clicked() && !skip_clicked {
@@ -791,16 +1294,20 @@ pub fn render_round_explanations(
                                 .inner_margin(egui::Margin::symmetric(11, 8))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    let md_out = markdown::render(
+                                    let md_out = markdown::render_with_index(
                                         ui,
                                         t,
                                         &rkey,
                                         slice.text,
                                         copied_feedback,
                                         expanded_code,
+                                        file_index,
                                     );
                                     if let Some(ck) = md_out.copied_key {
                                         out.copied_key = Some(ck);
+                                    }
+                                    if let Some(toast) = md_out.copied_toast {
+                                        out.copied_toast = Some(toast);
                                     }
                                     out.clicked_links.extend(md_out.clicked_links);
 
@@ -1577,5 +2084,111 @@ mod tests {
             });
         });
         assert!(exp_t.contains("think:m1"));
+    }
+
+    #[test]
+    fn derives_semantic_reasoning_titles_without_round_numbers() {
+        // Priority 1: explicit markdown heading or standalone bold title.
+        assert_eq!(
+            derive_reasoning_title(
+                "**Initial Success & a Quick Fix**\n\nThe build passed.",
+                &[]
+            ),
+            "Initial Success & a Quick Fix"
+        );
+        assert_eq!(
+            derive_reasoning_title(
+                "## Fixing top-bar test failure in `chat/mod.rs`\n\nDetails follow.",
+                &[]
+            ),
+            "Fixing top-bar test failure in chat/mod.rs"
+        );
+
+        // Priority 2: strips generic filler openers and preserves file paths.
+        assert_eq!(
+            derive_reasoning_title(
+                "Okay, here's my take: we need to fix the top-bar test failure in `chat/mod.rs`. Then run tests.",
+                &[]
+            ),
+            "Fix the top-bar test failure in chat/mod.rs"
+        );
+
+        // Priority 3: falls back to summarizing round tools/files when text is filler-only.
+        let tool = ChatToolStep {
+            round: Some(2),
+            name: "workspace_patch".into(),
+            args_preview: Some(r#"{"path":"crates/ui/src/chat/header.rs"}"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            derive_reasoning_title("Okay, let's see.", &[&tool]),
+            "Editing chat/header.rs"
+        );
+    }
+
+    #[test]
+    fn reasoning_pane_headers_replace_round_n_with_title_words_and_duration() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut msg = ChatMessage::local("assistant", "done");
+        msg.thinking = vec![
+            ThinkingSegment {
+                round: 1,
+                text: "**Initial Success & a Quick Fix**\n\nChecked header layout and tests."
+                    .into(),
+                duration_ms: Some(27_600),
+            },
+            ThinkingSegment {
+                round: 2,
+                text: "Okay, here's my take: fixing top-bar test failure in `chat/mod.rs`.".into(),
+                duration_ms: Some(4_200),
+            },
+        ];
+        let items = collect_round_explanations(&msg);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "Initial Success & a Quick Fix");
+        assert_eq!(items[1].title, "Fixing top-bar test failure in chat/mod.rs");
+
+        // Render collapsed + expanded states and confirm zero "Round 1"/"Round 2" labels.
+        let mut collapse = RoundCollapseState::default();
+        collapse.toggle("m1", 1); // expand second item, keep first collapsed
+        let mut reveal = RevealTracker::default();
+        let mut expanded_code = HashSet::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 500.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_round_explanations(
+                    ui,
+                    &t,
+                    "m1",
+                    &items,
+                    false,
+                    false,
+                    &mut collapse,
+                    &mut reveal,
+                    true,
+                    &mut expanded_code,
+                    None,
+                    None,
+                );
+            });
+        });
+        let painted = format!("{:?}", out.shapes);
+        assert!(
+            !painted.contains("Round 1"),
+            "must not render Round 1: {painted}"
+        );
+        assert!(
+            !painted.contains("Round 2"),
+            "must not render Round 2: {painted}"
+        );
+        assert!(painted.contains("Initial Success & a Quick Fix"));
+        assert!(painted.contains("Fixing top-bar test failure in chat/mod.rs"));
+        assert!(painted.contains("words"));
+        assert!(painted.contains("27.6s"));
+        assert!(painted.contains("4.2s"));
     }
 }
