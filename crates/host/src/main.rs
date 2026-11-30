@@ -140,6 +140,15 @@ pub(crate) struct ThinkingSegment {
     pub duration_ms: Option<u64>,
 }
 
+/// Model explanation emitted alongside tool calls during an intermediate round.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct RoundExplanation {
+    pub round: u32,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ChatToolStep {
     pub id: String,
@@ -219,6 +228,8 @@ pub(crate) struct ChatMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thinking: Vec<ThinkingSegment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub round_explanations: Vec<RoundExplanation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_steps: Vec<ChatToolStep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gate_resolutions: Vec<GateResolution>,
@@ -264,6 +275,7 @@ impl ChatMessage {
             rounds: None,
             duration_ms: None,
             thinking: Vec::new(),
+            round_explanations: Vec::new(),
             tool_steps: Vec::new(),
             gate_resolutions: Vec::new(),
             usage: None,
@@ -928,6 +940,7 @@ impl HostState {
             rounds: None,
             duration_ms: None,
             thinking: Vec::new(),
+            round_explanations: Vec::new(),
             tool_steps: Vec::new(),
             gate_resolutions: Vec::new(),
             usage: None,

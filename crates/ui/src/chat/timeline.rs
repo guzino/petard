@@ -6,14 +6,24 @@
 
 use super::client::{ChatMessage, ChatToolStep};
 use super::palette;
+use super::reveal::RevealTracker;
+use super::stream::markdown::{self, DeepLinkToken};
 use crate::theme::Tokens;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Pos2, Rect, RichText,
     Sense, Ui, Vec2,
 };
 use serde_json::Value;
-use std::collections::HashSet;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
 
 const DETAIL_BG: Color32 = palette::INSET_BG;
 const ROW_BG: Color32 = palette::SURFACE_1;
@@ -262,27 +272,19 @@ pub fn show(ui: &mut Ui, t: &Tokens, msg: &ChatMessage) {
 }
 
 /// Renders the inline `▶ Thought 2.1s` header chip next to the model tag.
-/// Returns `(toggled_inline, open_popup)`.
-#[allow(dead_code)]
+/// Returns `true` when the user clicks to open the full Thinking Trace modal.
 pub fn render_thought_button(
     ui: &mut Ui,
-    msg_key: &str,
+    _msg_key: &str,
     msg: &ChatMessage,
     waiting_elapsed: Option<Duration>,
-    expanded_thinking: &mut HashSet<String>,
+    _expanded_thinking: &mut HashSet<String>,
 ) -> bool {
     let Some(label) = thinking_label(msg, waiting_elapsed) else {
         return false;
     };
-    let key = format!("think:{msg_key}");
-    let open = expanded_thinking.contains(&key);
     let waiting = waiting_elapsed.is_some();
-    let icon = if open {
-        palette::GlyphIcon::TriDown
-    } else {
-        palette::GlyphIcon::TriRight
-    };
-    let (bg, bg_hover, fg, fg_hover) = if waiting || open {
+    let (bg, bg_hover, fg, fg_hover) = if waiting {
         (
             palette::VIOLET_TINT,
             palette::VIOLET_TINT_HI,
@@ -299,7 +301,7 @@ pub fn render_thought_button(
     };
     let resp = palette::flat_icon_pill_button(
         ui,
-        Some(icon),
+        Some(palette::GlyphIcon::TriRight),
         &label,
         FontId::proportional(11.5),
         bg,
@@ -309,109 +311,543 @@ pub fn render_thought_button(
         Vec2::new(7.0, 2.0),
         palette::R_CHIP,
     )
-    .on_hover_text("Click to peek thought trace · Shift+click for full popup");
-    if resp.clicked() && (!msg.thinking.is_empty() || waiting) {
-        if ui.input(|i| i.modifiers.shift) && !msg.thinking.is_empty() {
-            return true;
-        }
-        if open {
-            expanded_thinking.remove(&key);
-        } else {
-            expanded_thinking.insert(key);
-        }
-    }
-    false
+    .on_hover_text("Open full thinking trace");
+    resp.clicked() && !msg.thinking.is_empty()
 }
 
-/// Renders collapsible thinking body (when expanded) + borderless `SURFACE_1` two-level tool-call
-/// timeline for one assistant turn. Returns `(links, open_thinking_popup)`.
+/// One model round explanation (either explicit tool-round narration or a reasoning summary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundExplanationItem {
+    pub round: u32,
+    pub text: String,
+    pub duration_ms: Option<u64>,
+    pub is_thinking: bool,
+}
+
+/// Deterministic reveal key for round explanation `idx` of message `msg_key`.
+pub fn round_reveal_key(msg_key: &str, idx: usize) -> String {
+    format!("{msg_key}:round:{idx}")
+}
+
+/// Collects per-round explanations in round order from `msg.round_explanations` and `msg.thinking`.
+///
+/// When both an explicit visible round explanation and a reasoning summary exist for the same
+/// round number, the visible explanation is preferred inline while the full reasoning stays
+/// inspectable in the `Thought` trace modal.
+pub fn collect_round_explanations(msg: &ChatMessage) -> Vec<RoundExplanationItem> {
+    let mut explicit_rounds: HashSet<u32> = HashSet::new();
+    let mut out: Vec<(u32, usize, RoundExplanationItem)> = Vec::new();
+    let mut order = 0usize;
+
+    for seg in &msg.round_explanations {
+        let trimmed = seg.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        explicit_rounds.insert(seg.round);
+        out.push((
+            seg.round,
+            order,
+            RoundExplanationItem {
+                round: seg.round,
+                text: trimmed.to_string(),
+                duration_ms: seg.duration_ms,
+                is_thinking: false,
+            },
+        ));
+        order += 1;
+    }
+
+    for seg in &msg.thinking {
+        let trimmed = seg.text.trim();
+        if trimmed.is_empty() || explicit_rounds.contains(&seg.round) {
+            continue;
+        }
+        out.push((
+            seg.round,
+            order,
+            RoundExplanationItem {
+                round: seg.round,
+                text: trimmed.to_string(),
+                duration_ms: seg.duration_ms,
+                is_thinking: true,
+            },
+        ));
+        order += 1;
+    }
+
+    out.sort_by_key(|(round, idx, _)| (*round, *idx));
+    out.into_iter().map(|(_, _, item)| item).collect()
+}
+
+/// Tracks expand/collapse state for per-round explanations with automatic collapse on new round
+/// arrival and on turn finalization, while respecting explicit manual toggles by the user.
+#[derive(Debug, Clone, Default)]
+pub struct RoundCollapseState {
+    session_id: Option<String>,
+    seen_counts: HashMap<String, usize>,
+    seen_in_progress: HashMap<String, bool>,
+    expanded: HashSet<String>,
+    user_overrides: HashMap<String, bool>,
+}
+
+impl RoundCollapseState {
+    pub fn sync_session(&mut self, session_id: &str) {
+        if self.session_id.as_deref() != Some(session_id) {
+            self.session_id = Some(session_id.to_string());
+            self.seen_counts.clear();
+            self.seen_in_progress.clear();
+            self.expanded.clear();
+            self.user_overrides.clear();
+        }
+    }
+
+    /// Synchronizes collapse state for one assistant message and returns the index of the
+    /// currently active latest round (if the turn is live and has at least one round).
+    pub fn sync_message(
+        &mut self,
+        msg_key: &str,
+        round_count: usize,
+        turn_in_progress: bool,
+        has_final_text: bool,
+    ) -> Option<usize> {
+        let prev_count = self.seen_counts.get(msg_key).copied();
+        let prev_in_progress = self.seen_in_progress.get(msg_key).copied().unwrap_or(false);
+
+        match prev_count {
+            None => {
+                // First observation: expand only the latest round if the turn is actively running;
+                // historical/completed turns start with all intermediate rounds cleanly collapsed.
+                if turn_in_progress && round_count > 0 {
+                    let latest = round_reveal_key(msg_key, round_count - 1);
+                    self.expanded.insert(latest);
+                }
+            }
+            Some(old_count) => {
+                if round_count > old_count {
+                    // New round(s) arrived: auto-collapse all prior rounds unless manually pinned
+                    // open by the user, and expand the newest live round so it reads cleanly.
+                    let latest_idx = round_count - 1;
+                    for i in 0..latest_idx {
+                        let k = round_reveal_key(msg_key, i);
+                        if self.user_overrides.get(&k).copied() != Some(true) {
+                            self.expanded.remove(&k);
+                        }
+                    }
+                    let latest_k = round_reveal_key(msg_key, latest_idx);
+                    self.user_overrides.remove(&latest_k);
+                    if turn_in_progress {
+                        self.expanded.insert(latest_k);
+                    } else if has_final_text {
+                        self.expanded.remove(&latest_k);
+                    }
+                } else if prev_in_progress && !turn_in_progress && has_final_text {
+                    // Turn just finished with a final answer: collapse all intermediate rounds
+                    // unless the user manually pinned one open.
+                    for i in 0..round_count {
+                        let k = round_reveal_key(msg_key, i);
+                        if self.user_overrides.get(&k).copied() != Some(true) {
+                            self.expanded.remove(&k);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.seen_counts.insert(msg_key.to_string(), round_count);
+        self.seen_in_progress
+            .insert(msg_key.to_string(), turn_in_progress);
+
+        (turn_in_progress && round_count > 0).then(|| round_count - 1)
+    }
+
+    pub fn is_expanded(&self, msg_key: &str, idx: usize) -> bool {
+        let k = round_reveal_key(msg_key, idx);
+        self.expanded.contains(&k)
+    }
+
+    pub fn toggle(&mut self, msg_key: &str, idx: usize) {
+        let k = round_reveal_key(msg_key, idx);
+        let now_open = if self.expanded.contains(&k) {
+            self.expanded.remove(&k);
+            false
+        } else {
+            self.expanded.insert(k.clone());
+            true
+        };
+        self.user_overrides.insert(k, now_open);
+    }
+}
+
+#[derive(Default)]
+pub struct RoundExplainOutput {
+    pub copied_key: Option<String>,
+    pub clicked_links: Vec<DeepLinkToken>,
+}
+
+/// Renders per-round explanations with interactive word-chunk typing and auto-collapse of
+/// previous rounds whenever a new round arrives.
+#[allow(clippy::too_many_arguments)]
+pub fn render_round_explanations(
+    ui: &mut Ui,
+    t: &Tokens,
+    msg_key: &str,
+    rounds: &[RoundExplanationItem],
+    turn_in_progress: bool,
+    force_expand_all: bool,
+    collapse: &mut RoundCollapseState,
+    reveal: &mut RevealTracker,
+    reduce_motion: bool,
+    expanded_code: &mut HashSet<String>,
+    copied_feedback: Option<&(String, Instant)>,
+) -> RoundExplainOutput {
+    let mut out = RoundExplainOutput::default();
+    if rounds.is_empty() {
+        return out;
+    }
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for (idx, item) in rounds.iter().enumerate() {
+            let rkey = round_reveal_key(msg_key, idx);
+            let open = force_expand_all || collapse.is_expanded(msg_key, idx);
+            let is_latest_live = turn_in_progress && idx + 1 == rounds.len();
+            let round_num = if item.round > 0 {
+                item.round
+            } else {
+                (idx + 1) as u32
+            };
+            let dur_label = item
+                .duration_ms
+                .filter(|&ms| ms > 0)
+                .map(palette::format_compact_duration);
+
+            if !open {
+                // Compact collapsed summary row (`▶ Round N · <snippet> · <dur>`).
+                let row_w = ui.available_width().max(80.0);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 28.0), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if ui.is_rect_visible(rect) {
+                    let p = ui.painter();
+                    let bg = if resp.hovered() {
+                        palette::SURFACE_2
+                    } else {
+                        palette::SURFACE_1
+                    };
+                    p.rect_filled(rect, palette::R_CTRL, bg);
+
+                    let cy = rect.center().y;
+                    let mut x = rect.left() + 10.0;
+                    palette::paint_glyph_icon(
+                        p,
+                        Pos2::new(x + 4.0, cy),
+                        palette::GlyphIcon::TriRight,
+                        if resp.hovered() {
+                            palette::VIOLET_TEXT
+                        } else {
+                            palette::TEXT_MUTED
+                        },
+                    );
+                    x += 14.0;
+
+                    let round_tag = format!("Round {round_num}");
+                    let tag_galley = p.layout_no_wrap(
+                        round_tag,
+                        FontId::monospace(11.0),
+                        if resp.hovered() {
+                            palette::VIOLET_TEXT
+                        } else {
+                            palette::TEXT_SECONDARY
+                        },
+                    );
+                    let tag_w = tag_galley.size().x;
+                    p.galley(
+                        Pos2::new(x, cy - tag_galley.size().y * 0.5),
+                        tag_galley,
+                        Color32::WHITE,
+                    );
+                    x += tag_w + 8.0;
+
+                    // Right-aligned duration.
+                    let mut right_x = rect.right() - 10.0;
+                    if let Some(dur) = &dur_label {
+                        let dg = p.layout_no_wrap(
+                            dur.clone(),
+                            FontId::monospace(10.8),
+                            palette::TEXT_MUTED,
+                        );
+                        let dw = dg.size().x;
+                        p.galley(
+                            Pos2::new(right_x - dw, cy - dg.size().y * 0.5),
+                            dg,
+                            Color32::WHITE,
+                        );
+                        right_x -= dw + 10.0;
+                    }
+
+                    // Single-line preview snippet (or quiet reasoning label for collapsed thoughts).
+                    let avail = (right_x - x).max(0.0);
+                    if avail > 24.0 {
+                        let preview = if item.is_thinking {
+                            let words = item.text.split_whitespace().count();
+                            format!("Reasoning · {words} words")
+                        } else {
+                            markdown::plain_snippet(&item.text)
+                        };
+                        let max_chars = ((avail / 6.5) as usize).max(8);
+                        let clipped = truncate_chars(&preview, max_chars);
+                        let sg = p.layout_no_wrap(
+                            clipped,
+                            FontId::proportional(11.8),
+                            if resp.hovered() {
+                                palette::TEXT_PRIMARY
+                            } else {
+                                palette::TEXT_MUTED
+                            },
+                        );
+                        p.with_clip_rect(Rect::from_min_max(
+                            Pos2::new(x, rect.top()),
+                            Pos2::new(right_x, rect.bottom()),
+                        ))
+                        .galley(
+                            Pos2::new(x, cy - sg.size().y * 0.5),
+                            sg,
+                            Color32::WHITE,
+                        );
+                    }
+                }
+                if resp.clicked() {
+                    collapse.toggle(msg_key, idx);
+                }
+                continue;
+            }
+
+            // Expanded round card: flat `SURFACE_1` container with clickable header + `INSET_BG`
+            // recessed body showing the interactive word-chunk reveal.
+            let slice = reveal.slice(&rkey, &item.text);
+            let mut skip_clicked = false;
+            let mut header_clicked = false;
+
+            Frame::NONE
+                .fill(palette::SURFACE_1)
+                .corner_radius(palette::R_CARD)
+                .inner_margin(egui::Margin::ZERO)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                    // Header bar
+                    let hdr_w = ui.available_width().max(80.0);
+                    let (hdr_rect, hdr_resp) =
+                        ui.allocate_exact_size(Vec2::new(hdr_w, 30.0), Sense::click());
+                    if hdr_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if hdr_resp.hovered() {
+                        ui.painter().rect_filled(
+                            hdr_rect,
+                            CornerRadius {
+                                nw: 10,
+                                ne: 10,
+                                sw: 0,
+                                se: 0,
+                            },
+                            palette::SURFACE_2,
+                        );
+                    }
+                    if ui.is_rect_visible(hdr_rect) {
+                        let p = ui.painter();
+                        let cy = hdr_rect.center().y;
+                        let mut x = hdr_rect.left() + 11.0;
+                        palette::paint_glyph_icon(
+                            p,
+                            Pos2::new(x + 4.0, cy),
+                            palette::GlyphIcon::TriDown,
+                            palette::VIOLET_TEXT,
+                        );
+                        x += 15.0;
+
+                        if is_latest_live || slice.revealing {
+                            let time_s = ui.input(|i| i.time);
+                            let alpha = crate::motion::pulse_alpha(time_s, reduce_motion);
+                            let dot_col = if slice.revealing {
+                                palette::VIOLET_TEXT
+                            } else {
+                                palette::AMBER_TEXT
+                            };
+                            p.circle_filled(
+                                Pos2::new(x + 3.0, cy),
+                                3.0,
+                                dot_col.gamma_multiply(alpha),
+                            );
+                            x += 12.0;
+                        }
+
+                        let round_tag = format!("Round {round_num}");
+                        let tg = p.layout_no_wrap(
+                            round_tag,
+                            FontId::monospace(11.4),
+                            palette::VIOLET_TEXT,
+                        );
+                        let tw = tg.size().x;
+                        p.galley(Pos2::new(x, cy - tg.size().y * 0.5), tg, Color32::WHITE);
+                        x += tw + 8.0;
+
+                        if slice.revealing {
+                            let badge = p.layout_no_wrap(
+                                "Typing".into(),
+                                FontId::proportional(10.5),
+                                palette::VIOLET_TEXT,
+                            );
+                            let bw = badge.size().x + 12.0;
+                            let bh = 17.0;
+                            let br =
+                                Rect::from_min_size(Pos2::new(x, cy - bh * 0.5), Vec2::new(bw, bh));
+                            p.rect_filled(br, palette::R_CHIP, palette::VIOLET_TINT);
+                            p.galley(
+                                Pos2::new(br.left() + 6.0, cy - badge.size().y * 0.5),
+                                badge,
+                                Color32::WHITE,
+                            );
+                        }
+
+                        // Right side: optional Skip pill + duration
+                        let mut right_x = hdr_rect.right() - 10.0;
+                        if let Some(dur) = &dur_label {
+                            let dg = p.layout_no_wrap(
+                                dur.clone(),
+                                FontId::monospace(10.8),
+                                palette::TEXT_MUTED,
+                            );
+                            let dw = dg.size().x;
+                            p.galley(
+                                Pos2::new(right_x - dw, cy - dg.size().y * 0.5),
+                                dg,
+                                Color32::WHITE,
+                            );
+                            right_x -= dw + 8.0;
+                        }
+
+                        if slice.revealing {
+                            let skip_w = 38.0;
+                            let skip_h = 20.0;
+                            let skip_rect = Rect::from_min_size(
+                                Pos2::new(right_x - skip_w, cy - skip_h * 0.5),
+                                Vec2::new(skip_w, skip_h),
+                            );
+                            let skip_resp = ui.interact(
+                                skip_rect,
+                                ui.id().with(("round_skip", &rkey)),
+                                Sense::click(),
+                            );
+                            if skip_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let sbg = if skip_resp.hovered() {
+                                palette::SURFACE_3
+                            } else {
+                                palette::SURFACE_2
+                            };
+                            let sfg = if skip_resp.hovered() {
+                                palette::TEXT_HEADING
+                            } else {
+                                palette::TEXT_SECONDARY
+                            };
+                            p.rect_filled(skip_rect, palette::R_CHIP, sbg);
+                            let sg =
+                                p.layout_no_wrap("Skip".into(), FontId::proportional(10.8), sfg);
+                            p.galley(
+                                Pos2::new(
+                                    skip_rect.center().x - sg.size().x * 0.5,
+                                    skip_rect.center().y - sg.size().y * 0.5,
+                                ),
+                                sg,
+                                Color32::WHITE,
+                            );
+                            if skip_resp.clicked() {
+                                skip_clicked = true;
+                            }
+                        }
+                    }
+                    if hdr_resp.clicked() && !skip_clicked {
+                        header_clicked = true;
+                    }
+
+                    // Recessed `INSET_BG` explanation body
+                    Frame::NONE
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(egui::Margin {
+                            left: 6,
+                            right: 6,
+                            top: 0,
+                            bottom: 6,
+                        })
+                        .show(ui, |ui| {
+                            Frame::NONE
+                                .fill(palette::INSET_BG)
+                                .corner_radius(palette::R_CTRL)
+                                .inner_margin(egui::Margin::symmetric(11, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    let md_out = markdown::render(
+                                        ui,
+                                        t,
+                                        &rkey,
+                                        slice.text,
+                                        copied_feedback,
+                                        expanded_code,
+                                    );
+                                    if let Some(ck) = md_out.copied_key {
+                                        out.copied_key = Some(ck);
+                                    }
+                                    out.clicked_links.extend(md_out.clicked_links);
+
+                                    if slice.revealing {
+                                        ui.add_space(4.0);
+                                        let time_s = ui.input(|i| i.time);
+                                        let alpha =
+                                            crate::motion::pulse_alpha(time_s, reduce_motion);
+                                        let (bar, _) = ui.allocate_exact_size(
+                                            Vec2::new(10.0, 4.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            bar,
+                                            CornerRadius::same(2),
+                                            palette::VIOLET_TEXT.gamma_multiply(alpha),
+                                        );
+                                    }
+                                });
+                        });
+                });
+
+            if skip_clicked {
+                reveal.finish_key(&rkey);
+            } else if header_clicked {
+                collapse.toggle(msg_key, idx);
+            }
+        }
+    });
+
+    out
+}
+
+/// Renders the borderless `SURFACE_1` two-level tool-call timeline for one assistant turn.
+/// Returns `(links, open_thinking_popup)`.
 #[allow(clippy::too_many_arguments)]
 pub fn show_rich_with_header_thought(
     ui: &mut Ui,
     t: &Tokens,
     msg_key: &str,
     msg: &ChatMessage,
-    waiting_elapsed: Option<Duration>,
-    expanded_thinking: &mut HashSet<String>,
+    _waiting_elapsed: Option<Duration>,
+    _expanded_thinking: &mut HashSet<String>,
     expanded_groups: &mut HashSet<String>,
     expanded_steps: &mut HashSet<String>,
 ) -> (Vec<TimelineLink>, bool) {
     let mut links = Vec::new();
-    let mut open_popup = false;
-
-    let key = format!("think:{msg_key}");
-    let waiting = waiting_elapsed.is_some();
-    if expanded_thinking.contains(&key) && (!msg.thinking.is_empty() || waiting) {
-        Frame::NONE
-            .fill(DETAIL_BG)
-            .corner_radius(palette::R_CARD)
-            .inner_margin(egui::Margin::symmetric(11, 9))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Thinking Trace")
-                                .size(11.0)
-                                .strong()
-                                .color(palette::VIOLET_TEXT),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !msg.thinking.is_empty()
-                                && palette::flat_pill_button(
-                                    ui,
-                                    "Open Popup",
-                                    FontId::proportional(10.5),
-                                    palette::VIOLET_TINT,
-                                    palette::VIOLET_TINT_HI,
-                                    palette::VIOLET_TEXT,
-                                    palette::VIOLET_TEXT,
-                                    Vec2::new(7.0, 2.0),
-                                    palette::R_CHIP,
-                                )
-                                .clicked()
-                            {
-                                open_popup = true;
-                            }
-                        });
-                    });
-                    if msg.thinking.is_empty() {
-                        ui.add(
-                            Label::new(
-                                RichText::new("Waiting for model reasoning...")
-                                    .size(11.5)
-                                    .italics()
-                                    .color(palette::TEXT_MUTED),
-                            )
-                            .wrap(),
-                        );
-                    }
-                    for seg in &msg.thinking {
-                        if msg.thinking.len() > 1 {
-                            let meta = match seg.duration_ms {
-                                Some(ms) => format!("Round {} ({ms} ms)", seg.round),
-                                None => format!("Round {}", seg.round),
-                            };
-                            ui.label(
-                                RichText::new(meta)
-                                    .color(palette::VIOLET_TEXT)
-                                    .font(FontId::monospace(10.5)),
-                            );
-                        }
-                        ui.add(
-                            Label::new(
-                                RichText::new(&seg.text)
-                                    .color(palette::TEXT_SECONDARY)
-                                    .size(12.0),
-                            )
-                            .wrap(),
-                        );
-                    }
-                });
-            });
-    }
-
     render_tool_group(
         ui,
         t,
@@ -421,8 +857,7 @@ pub fn show_rich_with_header_thought(
         expanded_steps,
         &mut links,
     );
-
-    (links, open_popup)
+    (links, false)
 }
 
 /// Renders collapsible thinking disclosure + two-level tool-call timeline for one assistant turn.

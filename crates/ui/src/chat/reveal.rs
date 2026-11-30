@@ -1,63 +1,101 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Incremental reveal engine for assistant text responses in the Agents chat stream.
+//! Incremental word-chunk reveal engine for assistant responses and live round explanations.
 //!
-//! Historical messages present when a session is first observed appear immediately in full.
-//! Newly finalized assistant responses (placeholder -> final, or a brand-new assistant
-//! message arriving in an already-seeded session) reveal progressively at natural word
-//! boundaries with adaptive velocity, a subtle streaming indicator, and a one-click `Skip`
-//! action. If a host later streams incremental deltas into `ChatMessage.text`, the engine
-//! catches up smoothly from the previously revealed offset.
+//! Historical messages and rounds present when a session is first observed appear immediately in
+//! full. Newly arriving round explanations (even while a turn is `in_progress`) and newly
+//! finalized assistant responses reveal progressively in discrete, readable chunks of whole words
+//! at a comfortable reading cadence, with a subtle typing indicator and one-click `Skip`.
+//! When a newer round arrives, prior rounds complete immediately so they collapse cleanly.
 //!
 //! Honors `crate::motion::reduce_motion()` (`PETARD_UI_REDUCE_MOTION=1`): when reduced
-//! motion is active, all responses render immediately without animation.
+//! motion is active, all responses and rounds render immediately without animation.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-/// Target repaint interval (~60 Hz) while an assistant response is actively revealing.
+/// Target repaint interval (~60 Hz) while an assistant response or round is actively revealing.
 pub const REVEAL_REPAINT: Duration = Duration::from_millis(16);
-/// Baseline prose reveal speed (characters per second) for short responses.
-const MIN_CHARS_PER_SEC: f32 = 220.0;
-/// Upper bound on adaptive reveal speed (characters per second) for very long responses.
-const MAX_CHARS_PER_SEC: f32 = 3200.0;
-/// Target catch-up horizon (seconds) so long responses finish smoothly without dragging.
-const TARGET_CATCHUP_SECS: f32 = 0.75;
-/// Initial burst (in characters) painted on the very first reveal frame so the first words
-/// appear immediately instead of a blank frame.
-const INITIAL_BURST_CHARS: usize = 18;
-/// Max lookahead bytes when snapping a cut forward to a clean word boundary.
-const WORD_SNAP_MAX_BYTES: usize = 14;
+/// Cadence between word-chunk steps for live round explanations (~18 ticks/sec).
+const ROUND_TICK_INTERVAL: Duration = Duration::from_millis(55);
+/// Cadence between word-chunk steps for final assistant responses (~24 ticks/sec).
+const FINAL_TICK_INTERVAL: Duration = Duration::from_millis(42);
+/// Baseline words revealed per tick for short/medium explanations (readable chunk of words).
+const MIN_WORDS_PER_CHUNK: usize = 2;
+/// Upper bound on words per tick for long round explanations.
+const MAX_ROUND_WORDS_PER_CHUNK: usize = 10;
+/// Upper bound on words per tick for very long final responses.
+const MAX_FINAL_WORDS_PER_CHUNK: usize = 24;
+/// Soft catch-up horizon (seconds) for long round explanations.
+const ROUND_TARGET_CATCHUP_SECS: f32 = 2.6;
+/// Soft catch-up horizon (seconds) for long final responses.
+const FINAL_TARGET_CATCHUP_SECS: f32 = 1.6;
+/// Initial opening phrase revealed on the first frame so a newly arrived round never starts blank.
+const INITIAL_BURST_WORDS: usize = 4;
+/// Max characters consumed inside a single unbroken non-whitespace token (e.g. URL/hex dump).
+const MAX_UNBROKEN_TOKEN_CHARS: usize = 28;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevealPace {
+    RoundExplanation,
+    FinalResponse,
+}
+
+impl RevealPace {
+    fn tick_interval(self) -> Duration {
+        match self {
+            RevealPace::RoundExplanation => ROUND_TICK_INTERVAL,
+            RevealPace::FinalResponse => FINAL_TICK_INTERVAL,
+        }
+    }
+
+    fn max_words_per_chunk(self) -> usize {
+        match self {
+            RevealPace::RoundExplanation => MAX_ROUND_WORDS_PER_CHUNK,
+            RevealPace::FinalResponse => MAX_FINAL_WORDS_PER_CHUNK,
+        }
+    }
+
+    fn catchup_secs(self) -> f32 {
+        match self {
+            RevealPace::RoundExplanation => ROUND_TARGET_CATCHUP_SECS,
+            RevealPace::FinalResponse => FINAL_TARGET_CATCHUP_SECS,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum EntryState {
     /// Message is currently a placeholder / in-progress turn; when real text arrives it will
     /// start revealing from byte 0.
     Pending,
-    /// Message is actively revealing from `revealed_bytes` toward `target_len`.
+    /// Entry is actively revealing in word chunks from `revealed_bytes` toward `target_len`.
     Revealing {
         revealed_bytes: usize,
         target_len: usize,
         last_tick: Instant,
+        pace: RevealPace,
     },
-    /// Message has finished revealing up to `len` bytes.
+    /// Entry has finished revealing up to `len` bytes.
     Complete { len: usize },
 }
 
-/// Snapshot of what the stream should render for one assistant message on the current frame.
+/// Snapshot of what the stream should render for one assistant message or round on the current frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RevealSlice<'a> {
     pub text: &'a str,
     pub revealing: bool,
 }
 
-/// Per-stream incremental reveal state.
+/// Per-stream incremental reveal state (covers both final responses and per-round explanations).
 #[derive(Debug, Clone, Default)]
 pub struct RevealTracker {
     session_id: Option<String>,
     seeded: bool,
+    rounds_seeded: bool,
     entries: HashMap<String, EntryState>,
+    round_entries: HashMap<String, EntryState>,
 }
 
 impl RevealTracker {
@@ -66,22 +104,27 @@ impl RevealTracker {
         if self.session_id.as_deref() != Some(session_id) {
             self.session_id = Some(session_id.to_string());
             self.seeded = false;
+            self.rounds_seeded = false;
             self.entries.clear();
+            self.round_entries.clear();
         }
     }
 
-    /// True if any tracked message is still revealing.
+    /// True if any tracked message or round explanation is still revealing.
     pub fn has_active(&self) -> bool {
         self.entries
             .values()
+            .chain(self.round_entries.values())
             .any(|e| matches!(e, EntryState::Revealing { .. }))
     }
 
-    /// Immediately reveals one message to 100% (e.g. when the user clicks `Skip`).
+    /// Immediately reveals one message or round explanation to 100% (e.g. `Skip` or auto-collapse).
     pub fn finish_key(&mut self, key: &str) {
-        if let Some(entry) = self.entries.get_mut(key) {
-            if let EntryState::Revealing { target_len, .. } = *entry {
-                *entry = EntryState::Complete { len: target_len };
+        for map in [&mut self.entries, &mut self.round_entries] {
+            if let Some(entry) = map.get_mut(key) {
+                if let EntryState::Revealing { target_len, .. } = *entry {
+                    *entry = EntryState::Complete { len: target_len };
+                }
             }
         }
     }
@@ -101,7 +144,9 @@ impl RevealTracker {
         let collected: Vec<(String, bool, bool, &'a str)> = items.into_iter().collect();
         if collected.is_empty() {
             self.entries.clear();
+            self.round_entries.clear();
             self.seeded = false;
+            self.rounds_seeded = false;
             return;
         }
 
@@ -111,8 +156,6 @@ impl RevealTracker {
         let last_assistant_pos = collected.iter().rposition(|(_, is_asst, _, _)| *is_asst);
 
         if !self.seeded {
-            // First frame for this session: seed existing completed messages immediately so
-            // historical transcripts never replay.
             self.seeded = true;
             for (key, is_asst, in_progress, text) in collected {
                 if !is_asst {
@@ -143,78 +186,65 @@ impl RevealTracker {
                 continue;
             }
 
-            let next = match self.entries.get(&key) {
-                None | Some(EntryState::Pending) => {
-                    let initial = advance_bytes_by_chars(text, 0, INITIAL_BURST_CHARS);
-                    if initial >= text.len() {
-                        EntryState::Complete { len: text.len() }
-                    } else {
-                        EntryState::Revealing {
-                            revealed_bytes: initial,
-                            target_len: text.len(),
-                            last_tick: now,
-                        }
-                    }
-                }
-                Some(EntryState::Complete { len }) => {
-                    if text.len() > *len {
-                        // Text grew (e.g., incremental streaming delta from host).
-                        let start = floor_char_boundary(text, *len);
-                        let step = advance_bytes_by_chars(text, start, INITIAL_BURST_CHARS);
-                        if step >= text.len() {
-                            EntryState::Complete { len: text.len() }
-                        } else {
-                            EntryState::Revealing {
-                                revealed_bytes: step,
-                                target_len: text.len(),
-                                last_tick: now,
-                            }
-                        }
-                    } else {
-                        EntryState::Complete { len: text.len() }
-                    }
-                }
-                Some(EntryState::Revealing {
-                    revealed_bytes,
-                    last_tick,
-                    ..
-                }) => {
-                    let cur = floor_char_boundary(text, (*revealed_bytes).min(text.len()));
-                    let dt = now.saturating_duration_since(*last_tick).as_secs_f32();
-                    if cur >= text.len() {
-                        EntryState::Complete { len: text.len() }
-                    } else if dt <= 0.0 {
-                        EntryState::Revealing {
-                            revealed_bytes: cur,
-                            target_len: text.len(),
-                            last_tick: *last_tick,
-                        }
-                    } else {
-                        let remaining_chars = text[cur..].chars().count() as f32;
-                        let cps = (remaining_chars / TARGET_CATCHUP_SECS)
-                            .clamp(MIN_CHARS_PER_SEC, MAX_CHARS_PER_SEC);
-                        let delta_chars = ((cps * dt).ceil() as usize).max(1);
-                        let next_bytes = advance_bytes_by_chars(text, cur, delta_chars);
-                        if next_bytes >= text.len() {
-                            EntryState::Complete { len: text.len() }
-                        } else {
-                            EntryState::Revealing {
-                                revealed_bytes: next_bytes,
-                                target_len: text.len(),
-                                last_tick: now,
-                            }
-                        }
-                    }
-                }
-            };
+            let next = step_entry(self.entries.get(&key), text, now, RevealPace::FinalResponse);
             self.entries.insert(key, next);
         }
     }
 
-    /// Returns the visible text slice for `key` on the current frame and whether it is still
-    /// actively revealing.
+    /// Synchronizes per-round explanation reveal state before rendering a frame.
+    ///
+    /// `rounds` yields `(round_key, is_active_latest, text)`.
+    pub fn prepare_rounds<'a>(
+        &mut self,
+        session_id: &str,
+        rounds: impl IntoIterator<Item = (String, bool, &'a str)>,
+        now: Instant,
+        reduce_motion: bool,
+    ) {
+        self.sync_session(session_id);
+        let collected: Vec<(String, bool, &'a str)> = rounds.into_iter().collect();
+        let live_keys: HashSet<&str> = collected.iter().map(|(k, _, _)| k.as_str()).collect();
+        self.round_entries
+            .retain(|k, _| live_keys.contains(k.as_str()));
+
+        if !self.rounds_seeded {
+            self.rounds_seeded = true;
+            for (key, is_active_latest, text) in collected {
+                if is_active_latest && !reduce_motion && !text.is_empty() {
+                    let next = step_entry(None, text, now, RevealPace::RoundExplanation);
+                    self.round_entries.insert(key, next);
+                } else {
+                    self.round_entries
+                        .insert(key, EntryState::Complete { len: text.len() });
+                }
+            }
+            return;
+        }
+
+        for (key, is_active_latest, text) in collected {
+            if reduce_motion || text.is_empty() || !is_active_latest {
+                self.round_entries
+                    .insert(key, EntryState::Complete { len: text.len() });
+                continue;
+            }
+            let next = step_entry(
+                self.round_entries.get(&key),
+                text,
+                now,
+                RevealPace::RoundExplanation,
+            );
+            self.round_entries.insert(key, next);
+        }
+    }
+
+    /// Returns the visible text slice for `key` (message or round) on the current frame and
+    /// whether it is still actively revealing.
     pub fn slice<'a>(&self, key: &str, full_text: &'a str) -> RevealSlice<'a> {
-        match self.entries.get(key) {
+        let entry = self
+            .round_entries
+            .get(key)
+            .or_else(|| self.entries.get(key));
+        match entry {
             Some(EntryState::Revealing { revealed_bytes, .. })
                 if *revealed_bytes < full_text.len() =>
             {
@@ -239,6 +269,127 @@ impl RevealTracker {
     }
 }
 
+fn step_entry(prev: Option<&EntryState>, text: &str, now: Instant, pace: RevealPace) -> EntryState {
+    match prev {
+        None | Some(EntryState::Pending) => {
+            let initial = advance_bytes_by_words(text, 0, INITIAL_BURST_WORDS);
+            if initial >= text.len() {
+                EntryState::Complete { len: text.len() }
+            } else {
+                EntryState::Revealing {
+                    revealed_bytes: initial,
+                    target_len: text.len(),
+                    last_tick: now,
+                    pace,
+                }
+            }
+        }
+        Some(EntryState::Complete { len }) => {
+            if text.len() > *len {
+                let start = floor_char_boundary(text, *len);
+                let step = advance_bytes_by_words(text, start, INITIAL_BURST_WORDS);
+                if step >= text.len() {
+                    EntryState::Complete { len: text.len() }
+                } else {
+                    EntryState::Revealing {
+                        revealed_bytes: step,
+                        target_len: text.len(),
+                        last_tick: now,
+                        pace,
+                    }
+                }
+            } else {
+                EntryState::Complete { len: text.len() }
+            }
+        }
+        Some(EntryState::Revealing {
+            revealed_bytes,
+            last_tick,
+            pace: entry_pace,
+            ..
+        }) => {
+            let pace = *entry_pace;
+            let cur = floor_char_boundary(text, (*revealed_bytes).min(text.len()));
+            if cur >= text.len() {
+                return EntryState::Complete { len: text.len() };
+            }
+            let elapsed = now.saturating_duration_since(*last_tick);
+            let tick = pace.tick_interval();
+            if elapsed < tick {
+                return EntryState::Revealing {
+                    revealed_bytes: cur,
+                    target_len: text.len(),
+                    last_tick: *last_tick,
+                    pace,
+                };
+            }
+            let ticks = (elapsed.as_secs_f32() / tick.as_secs_f32())
+                .floor()
+                .max(1.0) as usize;
+            let total_words = count_words(text).max(1) as f32;
+            let ticks_in_horizon = (pace.catchup_secs() / tick.as_secs_f32()).max(1.0);
+            let words_per_tick = ((total_words / ticks_in_horizon).ceil() as usize)
+                .clamp(MIN_WORDS_PER_CHUNK, pace.max_words_per_chunk());
+            let total_words = words_per_tick
+                .saturating_mul(ticks)
+                .max(MIN_WORDS_PER_CHUNK);
+            let next_bytes = advance_bytes_by_words(text, cur, total_words);
+            if next_bytes >= text.len() {
+                EntryState::Complete { len: text.len() }
+            } else {
+                EntryState::Revealing {
+                    revealed_bytes: next_bytes,
+                    target_len: text.len(),
+                    last_tick: now,
+                    pace,
+                }
+            }
+        }
+    }
+}
+
+fn count_words(s: &str) -> usize {
+    s.split_whitespace().count()
+}
+
+/// Advances `start_byte` forward by `words` whole words so text reveals in clean, readable chunks
+/// of words without ever slicing mid-letter. Very long contiguous tokens (e.g. URLs or hex dumps)
+/// are capped at `MAX_UNBROKEN_TOKEN_CHARS` per word step so they still stream smoothly.
+pub fn advance_bytes_by_words(s: &str, start_byte: usize, words: usize) -> usize {
+    let mut pos = floor_char_boundary(s, start_byte);
+    if pos >= s.len() || words == 0 {
+        return pos.min(s.len());
+    }
+    let mut consumed = 0usize;
+    while pos < s.len() && consumed < words {
+        while pos < s.len() {
+            let ch = s[pos..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if pos >= s.len() {
+            break;
+        }
+        let mut token_chars = 0usize;
+        while pos < s.len() && token_chars < MAX_UNBROKEN_TOKEN_CHARS {
+            let ch = s[pos..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                break;
+            }
+            pos += ch.len_utf8();
+            token_chars += 1;
+        }
+        consumed += 1;
+    }
+    if s[pos..].trim().is_empty() {
+        return s.len();
+    }
+    pos
+}
+
 /// Floors `byte_idx` to the nearest valid UTF-8 char boundary in `s`.
 fn floor_char_boundary(s: &str, byte_idx: usize) -> usize {
     let mut i = byte_idx.min(s.len());
@@ -250,6 +401,7 @@ fn floor_char_boundary(s: &str, byte_idx: usize) -> usize {
 
 /// Advances `start_byte` forward by `chars` Unicode scalar values, snapping slightly forward
 /// (up to `WORD_SNAP_MAX_BYTES`) to a clean whitespace/newline boundary so words appear whole.
+#[cfg(test)]
 fn advance_bytes_by_chars(s: &str, start_byte: usize, chars: usize) -> usize {
     let start = floor_char_boundary(s, start_byte);
     if start >= s.len() {
@@ -268,8 +420,12 @@ fn advance_bytes_by_chars(s: &str, start_byte: usize, chars: usize) -> usize {
     snap_to_word_boundary(s, end)
 }
 
+#[cfg(test)]
+const WORD_SNAP_MAX_BYTES: usize = 14;
+
 /// If `end` falls mid-word, nudges it forward by at most `WORD_SNAP_MAX_BYTES` to the end of
 /// the current word so prose does not stutter mid-letter.
+#[cfg(test)]
 fn snap_to_word_boundary(s: &str, end: usize) -> usize {
     let end = floor_char_boundary(s, end);
     if end >= s.len() {
@@ -548,5 +704,56 @@ mod tests {
         tracker.prepare_frame("s2", [("id:9".into(), true, false, other)], t0, false);
         assert!(!tracker.has_active());
         assert_eq!(tracker.slice("id:9", other).text, other);
+    }
+
+    #[test]
+    fn word_chunk_advancement_never_splits_regular_words() {
+        let text = "Inspecting stack frame and heap guard bytes before patching.";
+        let p1 = advance_bytes_by_words(text, 0, 2);
+        assert_eq!(&text[..p1], "Inspecting stack");
+        let p2 = advance_bytes_by_words(text, p1, 3);
+        assert_eq!(&text[..p2], "Inspecting stack frame and heap");
+        let p3 = advance_bytes_by_words(text, p2, 10);
+        assert_eq!(&text[..p3], text);
+    }
+
+    #[test]
+    fn live_rounds_reveal_in_word_chunks_and_previous_round_completes_on_new_arrival() {
+        let mut tracker = RevealTracker::default();
+        let t0 = Instant::now();
+        tracker.prepare_rounds("s1", std::iter::empty::<(String, bool, &str)>(), t0, false);
+
+        let r1 = "Checking the layout geometry in stream.rs and mod.rs to locate the shift.";
+        let t1 = t0 + Duration::from_millis(50);
+        tracker.prepare_rounds("s1", [("id:5:round:0".into(), true, r1)], t1, false);
+        assert!(tracker.has_active());
+        let s1 = tracker.slice("id:5:round:0", r1);
+        assert!(s1.revealing);
+        assert_eq!(s1.text, "Checking the layout geometry");
+
+        let t2 = t1 + Duration::from_millis(60);
+        tracker.prepare_rounds("s1", [("id:5:round:0".into(), true, r1)], t2, false);
+        let s2 = tracker.slice("id:5:round:0", r1);
+        assert!(s2.text.len() > s1.text.len());
+        assert!(s2.text.len() < r1.len());
+
+        let r2 =
+            "Found the exact scrollbar offset mismatch; applying the unified column helper now.";
+        let t3 = t2 + Duration::from_millis(60);
+        tracker.prepare_rounds(
+            "s1",
+            [
+                ("id:5:round:0".into(), false, r1),
+                ("id:5:round:1".into(), true, r2),
+            ],
+            t3,
+            false,
+        );
+        let s1_done = tracker.slice("id:5:round:0", r1);
+        assert!(!s1_done.revealing);
+        assert_eq!(s1_done.text, r1);
+        let s2_live = tracker.slice("id:5:round:1", r2);
+        assert!(s2_live.revealing);
+        assert_eq!(s2_live.text, "Found the exact scrollbar");
     }
 }

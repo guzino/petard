@@ -101,6 +101,8 @@ pub struct StreamState {
     measured_heights: HashMap<String, f32>,
     /// Expanded thinking disclosure keys (`think:<msg_key>`).
     pub expanded_thinking: HashSet<String>,
+    /// Auto-collapse state for per-round explanations (collapses prior round on new arrival).
+    pub round_collapse: timeline::RoundCollapseState,
     /// Expanded tool-group disclosure keys (`tools:<msg_key>`).
     pub expanded_groups: HashSet<String>,
     /// Expanded individual tool-step keys (`step:<msg_key>:<call_id>`).
@@ -155,6 +157,7 @@ impl Default for StreamState {
             last_rendered_range: 0..0,
             measured_heights: HashMap::new(),
             expanded_thinking: HashSet::new(),
+            round_collapse: timeline::RoundCollapseState::default(),
             expanded_groups: HashSet::new(),
             expanded_steps: HashSet::new(),
             expanded_code: HashSet::new(),
@@ -391,6 +394,44 @@ pub fn show(
         now,
         reduce_motion,
     );
+
+    // Sync auto-collapse + interactive word-chunk reveal for per-round explanations.
+    state.round_collapse.sync_session(session_id);
+    let mut round_reveal_items: Vec<(String, bool, String)> = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        if is_ready_banner(m) || m.role == "user" || m.role == "system" {
+            continue;
+        }
+        let rounds = timeline::collect_round_explanations(m);
+        let key = msg_key(i, m);
+        let last = Some(i) == last_assistant_idx;
+        let open_promise = last && state.turn_continuing && is_open_promise(m);
+        let in_progress = m.is_placeholder() || open_promise;
+        let has_final = !in_progress && !m.is_steer_segment() && !m.text.trim().is_empty();
+        let active_round =
+            state
+                .round_collapse
+                .sync_message(&key, rounds.len(), in_progress, has_final);
+        for (r_idx, item) in rounds.iter().enumerate() {
+            round_reveal_items.push((
+                timeline::round_reveal_key(&key, r_idx),
+                active_round == Some(r_idx),
+                item.text.clone(),
+            ));
+        }
+    }
+    state.reveal.prepare_rounds(
+        session_id,
+        round_reveal_items
+            .iter()
+            .map(|(k, active, text)| (k.clone(), *active, text.as_str())),
+        now,
+        reduce_motion,
+    );
+    if state.reveal.has_active() {
+        ui.ctx()
+            .request_repaint_after(super::reveal::REVEAL_REPAINT);
+    }
 
     // Build proportional Turn Rail metadata from measured/estimated turn heights.
     let mut rail_entries: Vec<TurnRailEntry> = Vec::new();
@@ -1222,7 +1263,55 @@ fn assistant_message(
             }
         });
 
-        // 2. Expanded Thinking Body + Borderless `SURFACE_1` Collapsible Tool Group.
+        // 2. Interactive Auto-Collapsing Round Explanations (active round reveals in word chunks;
+        //    previous rounds collapse cleanly on new round arrival or turn completion).
+        let in_progress = msg.is_placeholder()
+            || (is_active_assistant && state.turn_continuing && is_open_promise(msg));
+        let round_items = timeline::collect_round_explanations(msg);
+        if !round_items.is_empty() {
+            let force_expand_rounds = state.expanded_thinking.contains(&format!("think:{key}"));
+            let round_out = timeline::render_round_explanations(
+                ui,
+                t,
+                key,
+                &round_items,
+                in_progress,
+                force_expand_rounds,
+                &mut state.round_collapse,
+                &mut state.reveal,
+                crate::motion::reduce_motion(),
+                &mut state.expanded_code,
+                state.copied_feedback.as_ref(),
+            );
+            if let Some(copied) = round_out.copied_key {
+                state.copied_feedback = Some((copied, Instant::now()));
+            }
+            for tok in round_out.clicked_links {
+                match tok {
+                    DeepLinkToken::Address { raw, addr } => {
+                        state
+                            .pending_links
+                            .push(StreamDeepLink::MemoryAddr { raw, addr });
+                    }
+                    DeepLinkToken::OpId(op_id) => {
+                        state.pending_links.push(StreamDeepLink::ConsoleOp {
+                            op_id,
+                            tool: String::new(),
+                        });
+                    }
+                    DeepLinkToken::ReviewRev { rev, .. } => {
+                        state.pending_links.push(StreamDeepLink::ReviewRev(rev));
+                    }
+                    DeepLinkToken::FilePath { path, line } => {
+                        state
+                            .pending_links
+                            .push(StreamDeepLink::FilePath { path, line });
+                    }
+                }
+            }
+        }
+
+        // 3. Borderless `SURFACE_1` Collapsible Tool Group.
         let (tl_links, popup_from_body) = timeline::show_rich_with_header_thought(
             ui,
             t,
@@ -1278,8 +1367,6 @@ fn assistant_message(
         render_gate_resolutions(ui, t, &msg.gate_resolutions, &mut state.pending_links);
 
         // Placeholders and an open promise closer share the live Burning Flame pill.
-        let in_progress = msg.is_placeholder()
-            || (is_active_assistant && state.turn_continuing && is_open_promise(msg));
         if in_progress {
             let mut elapsed_secs: Option<f32> = None;
             let live = if is_active_assistant {

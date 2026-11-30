@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::{
     publish_chat_state, publish_run, ChatMessage, ChatToolStep, HostState, HostStatus, InboxKind,
-    ThinkingSegment,
+    RoundExplanation, ThinkingSegment,
 };
 
 const PREVIEW_CAP: usize = 512;
@@ -55,7 +55,19 @@ async fn record_round_outcome(
     outcome: &CompletionOutcome,
     round_ms: u64,
 ) {
-    if outcome.reasoning.is_none() && outcome.usage.is_none() {
+    let has_tool_calls = !provider::extract_tool_calls(&outcome.message).is_empty();
+    let round_narration = has_tool_calls
+        .then(|| {
+            outcome
+                .message
+                .content
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .flatten();
+    if outcome.reasoning.is_none() && round_narration.is_none() && outcome.usage.is_none() {
         return;
     }
     let mut st = state.lock().await;
@@ -65,6 +77,14 @@ async fn record_round_outcome(
             msg.thinking.push(ThinkingSegment {
                 round,
                 text: text.clone(),
+                duration_ms: Some(round_ms),
+            });
+            changed = true;
+        }
+        if let Some(text) = round_narration {
+            msg.round_explanations.push(RoundExplanation {
+                round,
+                text,
                 duration_ms: Some(round_ms),
             });
             changed = true;
@@ -4676,7 +4696,13 @@ mod tests {
         );
         // Additional tool-intent verbs and longer (>80 words) trailing plans.
         assert_eq!(
-            closer_decision("I'll apply the patch and update the test.", 0, 1, false, false),
+            closer_decision(
+                "I'll apply the patch and update the test.",
+                0,
+                1,
+                false,
+                false
+            ),
             CloserDecision::Resume
         );
         assert_eq!(
@@ -4733,5 +4759,64 @@ mod tests {
         tools.push("project".into());
         settle_project_tool("project", &bare, &mut tools);
         assert_eq!(tools, vec!["project".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn record_round_outcome_captures_tool_round_explanation_and_thinking() {
+        let state = Arc::new(Mutex::new(HostState::new(
+            "127.0.0.1:0".into(),
+            PathBuf::from("."),
+            ModelConfig::from_env(),
+        )));
+        let msg_id = {
+            let mut st = state.lock().await;
+            st.push_chat_msg(
+                "assistant",
+                "Working...".into(),
+                Some("running"),
+                Some("t-1".into()),
+            )
+        };
+
+        let tool_outcome = CompletionOutcome {
+            message: ChatMsg {
+                role: "assistant".into(),
+                content: Some("Inspecting stream layout and popover state.".into()),
+                tool_calls: Some(json!([{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "workspace_read", "arguments": "{\"path\":\"a.rs\"}" }
+                }])),
+                tool_call_id: None,
+                name: None,
+            },
+            reasoning: Some("Checking why composer shifted.".into()),
+            usage: None,
+            finish_reason: "tool_calls".into(),
+        };
+        record_round_outcome(&state, Some(msg_id), 1, &tool_outcome, 820).await;
+
+        let final_outcome = CompletionOutcome {
+            message: ChatMsg::assistant_text("Final answer here."),
+            reasoning: Some("Ready to summarize.".into()),
+            usage: None,
+            finish_reason: "stop".into(),
+        };
+        record_round_outcome(&state, Some(msg_id), 2, &final_outcome, 540).await;
+
+        let st = state.lock().await;
+        let msg = st
+            .chat
+            .iter()
+            .find(|m| m.id == msg_id)
+            .expect("assistant msg");
+        assert_eq!(msg.thinking.len(), 2);
+        assert_eq!(msg.round_explanations.len(), 1);
+        assert_eq!(msg.round_explanations[0].round, 1);
+        assert_eq!(
+            msg.round_explanations[0].text,
+            "Inspecting stream layout and popover state."
+        );
+        assert_eq!(msg.round_explanations[0].duration_ms, Some(820));
     }
 }
