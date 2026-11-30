@@ -356,6 +356,113 @@ pub fn compute_cull_window(
     (start..end, top_spacer, bottom_spacer)
 }
 
+/// Comfortable top inner padding above the first message at rest inside the workspace island.
+const FIRST_MSG_TOP_PAD: f32 = 24.0;
+/// Height of the top-edge gradient fade scrim dissolving scrolled messages into `WELL_BG`.
+pub const TOP_FADE_H: f32 = 32.0;
+/// Height of the subtle top elevation shadow cue paired with the fade scrim when scrolled.
+const TOP_SHADOW_H: f32 = 12.0;
+/// Horizontal clearance on the right so the fade scrim stays clear of egui's vertical scrollbar
+/// when the right-hand Semantic Turn Rail is hidden.
+const SCROLLBAR_CLEARANCE: f32 = 14.0;
+
+/// Paints a pointer-event-transparent vertical gradient fade scrim (`WELL_BG` 100% -> 0%) and
+/// subtle top elevation shadow across the top `TOP_FADE_H` px of the chat scroll viewport when
+/// scrolled (`scroll_offset_y > 0.5`). Leaves the scrollbar clear and does nothing at rest.
+pub fn paint_top_scroll_scrim(
+    painter: &egui::Painter,
+    viewport_rect: Rect,
+    show_rail: bool,
+    scroll_offset_y: f32,
+) {
+    use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
+
+    if scroll_offset_y <= 0.5 || viewport_rect.width() <= 4.0 || viewport_rect.height() < 16.0 {
+        return;
+    }
+    let scrim_right = if show_rail {
+        viewport_rect.right()
+    } else {
+        (viewport_rect.right() - SCROLLBAR_CLEARANCE).max(viewport_rect.left())
+    };
+    if scrim_right <= viewport_rect.left() + 2.0 {
+        return;
+    }
+
+    let scrim_t = (scroll_offset_y / 14.0).clamp(0.0, 1.0);
+    let shadow_t = (scroll_offset_y / 24.0).clamp(0.0, 1.0);
+    let fade_h = TOP_FADE_H.min(viewport_rect.height());
+    let top = viewport_rect.top();
+    let left = viewport_rect.left();
+
+    // 1. Multi-stop smooth ease-out gradient transitioning from 100% `WELL_BG` down to 0%.
+    const BANDS: usize = 8;
+    let bg = palette::WELL_BG;
+    let mut fade_mesh = Mesh::default();
+    for i in 0..=BANDS {
+        let frac = i as f32 / BANDS as f32;
+        let y = top + fade_h * frac;
+        let ease = (1.0 - frac).powf(1.85);
+        let alpha = (255.0 * scrim_t * ease).round().clamp(0.0, 255.0) as u8;
+        let col = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha);
+        fade_mesh.vertices.push(Vertex {
+            pos: Pos2::new(left, y),
+            uv: WHITE_UV,
+            color: col,
+        });
+        fade_mesh.vertices.push(Vertex {
+            pos: Pos2::new(scrim_right, y),
+            uv: WHITE_UV,
+            color: col,
+        });
+    }
+    for i in 0..BANDS as u32 {
+        let row = i * 2;
+        fade_mesh
+            .indices
+            .extend_from_slice(&[row, row + 1, row + 2, row + 1, row + 3, row + 2]);
+    }
+    painter.add(egui::Shape::mesh(fade_mesh));
+
+    // 2. Subtle top elevation shadow cue fading in smoothly when scrolled (`scroll_offset > 0`).
+    let shadow_h = TOP_SHADOW_H.min(fade_h);
+    let shadow_top_alpha = (68.0 * shadow_t).round().clamp(0.0, 255.0) as u8;
+    if shadow_top_alpha > 0 {
+        let mut shadow_mesh = Mesh::default();
+        const SHADOW_BANDS: usize = 4;
+        for i in 0..=SHADOW_BANDS {
+            let frac = i as f32 / SHADOW_BANDS as f32;
+            let y = top + shadow_h * frac;
+            let a = (shadow_top_alpha as f32 * (1.0 - frac).powi(2))
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let col = Color32::from_rgba_unmultiplied(0, 0, 0, a);
+            shadow_mesh.vertices.push(Vertex {
+                pos: Pos2::new(left, y),
+                uv: WHITE_UV,
+                color: col,
+            });
+            shadow_mesh.vertices.push(Vertex {
+                pos: Pos2::new(scrim_right, y),
+                uv: WHITE_UV,
+                color: col,
+            });
+        }
+        for i in 0..SHADOW_BANDS as u32 {
+            let row = i * 2;
+            shadow_mesh.indices.extend_from_slice(&[
+                row,
+                row + 1,
+                row + 2,
+                row + 1,
+                row + 3,
+                row + 2,
+            ]);
+        }
+        painter.add(egui::Shape::mesh(shadow_mesh));
+    }
+}
+
 pub fn show(
     ui: &mut Ui,
     t: &Tokens,
@@ -580,6 +687,7 @@ pub fn show(
                         ui.vertical(|ui| {
                             ui.set_width(inner_col_w);
                             ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.add_space(FIRST_MSG_TOP_PAD);
                             if top_spacer > 0.0 {
                                 ui.add_space(top_spacer);
                             }
@@ -591,11 +699,9 @@ pub fn show(
                                     continue;
                                 }
                                 let before_y = ui.cursor().top();
-                                ui.add_space(if Some(i) == first_shown {
-                                    20.0
-                                } else {
-                                    TURN_GAP
-                                });
+                                if Some(i) != first_shown {
+                                    ui.add_space(TURN_GAP);
+                                }
                                 let turn_top = ui.cursor().top();
                                 let last = Some(i) == last_assistant_idx;
                                 let open_promise =
@@ -714,6 +820,10 @@ pub fn show(
         out.content_size.y,
         messages.len(),
     );
+
+    // Smooth top-edge gradient fade scrim + subtle elevation shadow dissolving scrolled messages
+    // cleanly under the top border of the rounded workspace island (pointer-event transparent).
+    paint_top_scroll_scrim(ui.painter(), scroll_rect, show_rail, out.state.offset.y);
 
     // Semantic Turn Rail on the right side of the `#08090D` chat well.
     if show_rail {
@@ -3304,5 +3414,84 @@ mod tests {
         assert!(!state.reveal.has_active());
         assert!(shapes_done.contains("FINAL_SENTINEL_TOKEN"));
         assert!(shapes_done.contains("2 rounds"));
+    }
+
+    #[test]
+    fn top_scroll_scrim_is_absent_at_rest_and_fades_well_bg_when_scrolled() {
+        let viewport = Rect::from_min_size(Pos2::new(10.0, 40.0), Vec2::new(600.0, 400.0));
+        let render_scrim = |show_rail: bool, offset_y: f32| -> Vec<egui::epaint::Mesh> {
+            let ctx = egui::Context::default();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            paint_top_scroll_scrim(ui.painter(), viewport, show_rail, offset_y);
+                        });
+                },
+            );
+            out.shapes
+                .into_iter()
+                .filter_map(|c| match c.shape {
+                    egui::Shape::Mesh(m) => Some((*m).clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // At rest (`scroll_offset == 0`): no scrim obscures the top-padded messages.
+        assert!(
+            render_scrim(false, 0.0).is_empty(),
+            "top fade scrim must stay hidden when scroll_offset == 0"
+        );
+
+        // When scrolled without right-hand rail: fades WELL_BG 100% -> 0% over TOP_FADE_H,
+        // includes subtle top elevation shadow, and leaves scrollbar clearance on the right.
+        let scrolled = render_scrim(false, 48.0);
+        assert_eq!(
+            scrolled.len(),
+            2,
+            "scrolled viewport should paint gradient fade scrim + subtle elevation shadow"
+        );
+        let fade = &scrolled[0];
+        let min_y = fade
+            .vertices
+            .iter()
+            .map(|v| v.pos.y)
+            .fold(f32::INFINITY, f32::min);
+        let max_y = fade
+            .vertices
+            .iter()
+            .map(|v| v.pos.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_x = fade
+            .vertices
+            .iter()
+            .map(|v| v.pos.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_y - viewport.top()).abs() < 0.1);
+        assert!((max_y - (viewport.top() + TOP_FADE_H)).abs() < 0.1);
+        assert!(
+            max_x <= viewport.right() - SCROLLBAR_CLEARANCE + 0.1,
+            "scrim must stop clear of the scrollbar when rail is hidden: max_x={max_x}"
+        );
+        let top_col = fade.vertices.first().unwrap().color;
+        let bot_col = fade.vertices.last().unwrap().color;
+        assert_eq!(top_col, palette::WELL_BG);
+        assert_eq!(bot_col.a(), 0);
+
+        // When right-hand rail is active, scroll_rect is already strictly left of the rail, so
+        // the scrim spans the full scroll_rect width cleanly.
+        let with_rail = render_scrim(true, 48.0);
+        let rail_max_x = with_rail[0]
+            .vertices
+            .iter()
+            .map(|v| v.pos.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((rail_max_x - viewport.right()).abs() < 0.1);
     }
 }

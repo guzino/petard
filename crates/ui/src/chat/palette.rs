@@ -48,6 +48,8 @@ pub const BULLET_DOT: Color32 = Color32::from_rgb(0x73, 0x7B, 0x92);
 pub const LIVE_TEXT: Color32 = Color32::from_rgb(0xEC, 0xEF, 0xF6);
 pub const DOT_IDLE: Color32 = Color32::from_rgb(0x46, 0x4C, 0x61);
 pub const DOT_SEP: Color32 = Color32::from_rgb(0x2D, 0x32, 0x47);
+/// Clean, subtle 1px border framing the dark rounded workspace island (`#23273A`).
+pub const ISLAND_BORDER: Color32 = Color32::from_rgb(0x23, 0x27, 0x3A);
 
 // ── Flat semantic tints (zero strokes) ────────────────────────────────────────
 
@@ -418,6 +420,95 @@ pub fn format_compact_duration(ms: u64) -> String {
         format!("{ms} ms")
     } else {
         format!("{:.1}s", ms as f64 / 1_000.0)
+    }
+}
+
+/// Mask the four outer corner spandrels of a rounded island with `outside_bg` (`SHELL_BG`) so
+/// scrolled viewport content and top fade scrims strictly respect the rounded island corners
+/// (`overflow: hidden`) without clipping issues from egui's rectangular `clip_rect`.
+pub fn paint_island_corner_masks(
+    painter: &Painter,
+    rect: Rect,
+    rounding: CornerRadius,
+    outside_bg: Color32,
+) {
+    use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
+    use std::f32::consts::{FRAC_PI_2, PI};
+
+    const ARC_SEGS: usize = 16;
+    let max_r = (rect.width() * 0.5).min(rect.height() * 0.5);
+    if max_r <= 0.5 {
+        return;
+    }
+
+    let r_nw = (rounding.nw as f32).min(max_r);
+    let r_ne = (rounding.ne as f32).min(max_r);
+    let r_se = (rounding.se as f32).min(max_r);
+    let r_sw = (rounding.sw as f32).min(max_r);
+
+    let corners = [
+        // NW: outer corner (left, top), arc center (left + r, top + r), sweep PI .. 3*PI/2
+        (
+            r_nw,
+            Pos2::new(rect.left(), rect.top()),
+            Pos2::new(rect.left() + r_nw, rect.top() + r_nw),
+            PI,
+            PI + FRAC_PI_2,
+        ),
+        // NE: outer corner (right, top), arc center (right - r, top + r), sweep 3*PI/2 .. 2*PI
+        (
+            r_ne,
+            Pos2::new(rect.right(), rect.top()),
+            Pos2::new(rect.right() - r_ne, rect.top() + r_ne),
+            PI + FRAC_PI_2,
+            2.0 * PI,
+        ),
+        // SE: outer corner (right, bottom), arc center (right - r, bottom - r), sweep 0 .. PI/2
+        (
+            r_se,
+            Pos2::new(rect.right(), rect.bottom()),
+            Pos2::new(rect.right() - r_se, rect.bottom() - r_se),
+            0.0,
+            FRAC_PI_2,
+        ),
+        // SW: outer corner (left, bottom), arc center (left + r, bottom - r), sweep PI/2 .. PI
+        (
+            r_sw,
+            Pos2::new(rect.left(), rect.bottom()),
+            Pos2::new(rect.left() + r_sw, rect.bottom() - r_sw),
+            FRAC_PI_2,
+            PI,
+        ),
+    ];
+
+    let mut mesh = Mesh::default();
+    for (r, corner, center, a0, a1) in corners {
+        if r <= 0.5 {
+            continue;
+        }
+        let corner_idx = mesh.vertices.len() as u32;
+        mesh.vertices.push(Vertex {
+            pos: corner,
+            uv: WHITE_UV,
+            color: outside_bg,
+        });
+        for s in 0..=ARC_SEGS {
+            let t = s as f32 / ARC_SEGS as f32;
+            let a = a0 + (a1 - a0) * t;
+            mesh.vertices.push(Vertex {
+                pos: Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()),
+                uv: WHITE_UV,
+                color: outside_bg,
+            });
+        }
+        for s in 0..ARC_SEGS as u32 {
+            mesh.indices.push(corner_idx);
+            mesh.indices.push(corner_idx + 1 + s);
+            mesh.indices.push(corner_idx + 2 + s);
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(Shape::mesh(mesh));
     }
 }
 

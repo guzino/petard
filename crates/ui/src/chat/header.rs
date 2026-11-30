@@ -3,12 +3,15 @@
 
 //! Flat Obsidian-Neon Multi-Agent Top Bar (`agent-bar`).
 //!
-//! Sits directly atop the recessed `#08090D` chat well (0pt gap, flush left/right):
-//! - Left: connected active agent tab (`WELL_BG` + crisp 1px top highlight) and quiet inactive
-//!   tabs with clean hover surfaces, compact status dot (amber Running / muted-violet Ready) +
-//!   status hover tooltip, fixed-width close `×` slot (always visible when active, hover-revealed
-//!   when inactive), and a subtle ghost `+` icon button ("New Agent" tooltip).
-//! - Right: restrained, high-contrast `New Chat` and `Export` controls (`SURFACE_2` -> `BTN_HOVER`).
+//! Floating pill header bar sitting cleanly above the rounded `#08090D` workspace island:
+//! - Left: sleek floating rounded pill tabs aligned flush with the island's left edge and
+//!   vertically centered (matching the height, radius, and 1px border language of `+ New Chat`
+//!   and `Export` on the right). The active tab uses an elevated violet-tinted dark pill with a
+//!   crisp full-perimeter 1px subtle border (no flat top-edge stripe), glowing status dot, bright
+//!   white title, and clean `×` close button; inactive tabs stay transparent at rest with a subtle
+//!   `rgba(255,255,255,0.05)` rounded hover surface and reserved `×` slot revealed on hover; a
+//!   subtle ghost `+` icon button sits neatly right after the last tab.
+//! - Right: restrained, high-contrast `New Chat` and `Export` floating pill controls.
 
 use super::layout::{self, Tier};
 use super::palette;
@@ -16,12 +19,24 @@ use crate::icons;
 use crate::motion;
 use crate::theme::Tokens;
 use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, Sense, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 
-const PILL_H: f32 = 28.0;
+const PILL_H: f32 = 27.0;
 const GAP: f32 = 6.0;
 const ICON_SLOT: f32 = 16.0;
+/// Elevated dark pill surface with subtle low-opacity violet tint for the active floating tab.
+const ACTIVE_TAB_BG: Color32 = Color32::from_rgb(0x18, 0x17, 0x28);
+const ACTIVE_TAB_BG_HOVER: Color32 = Color32::from_rgb(0x1E, 0x1C, 0x32);
+/// Crisp full-perimeter 1px muted-purple border around all four edges of the active pill tab
+/// (`rgba(139, 92, 246, 0.35)` premultiplied).
+const ACTIVE_TAB_BORDER: Color32 = Color32::from_rgba_premultiplied(49, 32, 87, 90);
+/// Clean rounded hover surface (`rgba(255, 255, 255, 0.05)` premultiplied) for inactive tabs & `+`.
+const INACTIVE_HOVER_BG: Color32 = Color32::from_rgba_premultiplied(13, 13, 13, 13);
+const INACTIVE_HOVER_BORDER: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
+const UTILITY_BORDER: Color32 = palette::DOT_SEP;
+const UTILITY_BORDER_HOVER: Color32 = Color32::from_rgb(0x3E, 0x45, 0x60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentTabStatus {
@@ -246,28 +261,15 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         let title_w = text_width(ui, &display_title, 12.5);
         let tab_w = (pad_x + lead_w + title_w + role_w + dbg_w + close_w + pad_x).min(max_tab_w);
 
-        // Active tab extends flush down into `well_rect.top()` (1pt overlap eliminates any DPI seam)
-        // with rounded top corners, square bottom corners, and a subtle 1px top highlight so it
-        // visually connects to the `#08090D` workspace canvas below.
-        let tab_rect = if tab.active {
-            Rect::from_min_max(
-                Pos2::new(x, rect.top()),
-                Pos2::new(x + tab_w, rect.bottom() + 1.0),
-            )
-        } else {
-            Rect::from_min_size(
-                Pos2::new(x, rect.bottom() - 3.0 - PILL_H),
-                Vec2::new(tab_w, PILL_H),
-            )
-        };
+        // Floating pill tab vertically centered inside the header strip, matching the height
+        // (`PILL_H = 27.0`), border radius (`palette::R_CTRL`), and 1px border language of
+        // `+ New Chat` and `Export` on the right.
+        let tab_rect =
+            Rect::from_center_size(Pos2::new(x + tab_w * 0.5, cy), Vec2::new(tab_w, PILL_H));
         if tab_rect.left() >= left_clip.right() {
             break;
         }
-        let tab_paint_clip = Rect::from_min_max(
-            left_clip.min,
-            Pos2::new(left_clip.max.x, rect.bottom() + 1.0),
-        );
-        let clipped_tab = tab_rect.intersect(tab_paint_clip);
+        let clipped_tab = tab_rect.intersect(left_clip);
         let status_word = match tab.status {
             AgentTabStatus::Running => "Running",
             AgentTabStatus::Ok => "Ready",
@@ -314,34 +316,30 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         };
 
         let hovered = tab_resp.hovered() || close_resp.as_ref().is_some_and(|r| r.hovered());
-        let p = ui.painter().with_clip_rect(tab_paint_clip);
+        let p = ui.painter().with_clip_rect(left_clip);
         if tab.active {
-            p.rect_filled(
+            p.rect(
                 tab_rect,
-                CornerRadius {
-                    nw: 8,
-                    ne: 8,
-                    sw: 0,
-                    se: 0,
+                palette::R_CTRL,
+                if hovered {
+                    ACTIVE_TAB_BG_HOVER
+                } else {
+                    ACTIVE_TAB_BG
                 },
-                palette::WELL_BG,
-            );
-            // Subtle 1px top highlight anchors the active tab cleanly to the workspace canvas.
-            let bar_inset = 8.0_f32.min(tab_rect.width() * 0.25);
-            let accent_rect = Rect::from_min_max(
-                Pos2::new(tab_rect.left() + bar_inset, tab_rect.top()),
-                Pos2::new(tab_rect.right() - bar_inset, tab_rect.top() + 1.0),
-            );
-            p.rect_filled(
-                accent_rect,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0xC4, 0xA5, 0xFF, 0x88),
+                Stroke::new(1.0, ACTIVE_TAB_BORDER),
+                StrokeKind::Inside,
             );
         } else if hovered {
-            p.rect_filled(tab_rect, palette::R_CTRL, palette::TAB_HOVER);
+            p.rect(
+                tab_rect,
+                palette::R_CTRL,
+                INACTIVE_HOVER_BG,
+                Stroke::new(1.0, INACTIVE_HOVER_BORDER),
+                StrokeKind::Inside,
+            );
         }
 
-        // Clean left status dot: animated amber for Running, subtle muted violet for Ready.
+        // Glowing status dot (subtle radial aura + crisp core dot, tooltip on hover).
         let lead_c = Pos2::new(tab_rect.left() + pad_x + 3.5, content_cy);
         let dot_col = match tab.status {
             AgentTabStatus::Running => {
@@ -353,18 +351,16 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
                 } else {
                     ((0.55 + 0.45 * (now_t * 4.5).sin().abs()) * 255.0) as u8
                 };
-                if !reduced {
-                    p.circle_filled(
-                        lead_c,
-                        5.5,
-                        Color32::from_rgba_unmultiplied(
-                            palette::AMBER_TEXT.r(),
-                            palette::AMBER_TEXT.g(),
-                            palette::AMBER_TEXT.b(),
-                            38,
-                        ),
-                    );
-                }
+                p.circle_filled(
+                    lead_c,
+                    6.0,
+                    Color32::from_rgba_unmultiplied(
+                        palette::AMBER_TEXT.r(),
+                        palette::AMBER_TEXT.g(),
+                        palette::AMBER_TEXT.b(),
+                        46,
+                    ),
+                );
                 Color32::from_rgba_unmultiplied(
                     palette::AMBER_TEXT.r(),
                     palette::AMBER_TEXT.g(),
@@ -374,15 +370,45 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             }
             AgentTabStatus::Ok => {
                 if tab.active {
-                    Color32::from_rgba_unmultiplied(0xA7, 0x8B, 0xFA, 0xB8)
+                    p.circle_filled(
+                        lead_c,
+                        6.0,
+                        Color32::from_rgba_unmultiplied(0xA7, 0x8B, 0xFA, 44),
+                    );
+                    Color32::from_rgba_unmultiplied(0xC4, 0xA5, 0xFF, 0xEB)
                 } else {
-                    Color32::from_rgba_unmultiplied(0x8B, 0x7A, 0xB8, 0x90)
+                    Color32::from_rgba_unmultiplied(0x8B, 0x7A, 0xB8, 0x98)
                 }
             }
-            AgentTabStatus::Err => palette::ROSE_TEXT,
-            AgentTabStatus::Idle => palette::DOT_IDLE,
+            AgentTabStatus::Err => {
+                if tab.active {
+                    p.circle_filled(
+                        lead_c,
+                        6.0,
+                        Color32::from_rgba_unmultiplied(
+                            palette::ROSE_TEXT.r(),
+                            palette::ROSE_TEXT.g(),
+                            palette::ROSE_TEXT.b(),
+                            42,
+                        ),
+                    );
+                }
+                palette::ROSE_TEXT
+            }
+            AgentTabStatus::Idle => {
+                if tab.active {
+                    p.circle_filled(
+                        lead_c,
+                        5.5,
+                        Color32::from_rgba_unmultiplied(0xA7, 0x8B, 0xFA, 30),
+                    );
+                    Color32::from_rgb(0x88, 0x90, 0xAA)
+                } else {
+                    palette::DOT_IDLE
+                }
+            }
         };
-        palette::paint_status_dot(&p, lead_c, 3.5, dot_col);
+        palette::paint_status_dot(&p, lead_c, 3.2, dot_col);
 
         let mut tx = tab_rect.left() + pad_x + lead_w;
         let title_col = if tab.active {
@@ -390,7 +416,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         } else if hovered {
             palette::TEXT_PRIMARY
         } else {
-            palette::TEXT_MUTED
+            palette::TEXT_SECONDARY
         };
         let title_clip = Rect::from_min_max(
             Pos2::new(tx, tab_rect.top()),
@@ -479,11 +505,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         x = tab_rect.right() + GAP;
     }
 
-    // 2. Subtle ghost `+` icon button tucked cleanly next to the last tab (tooltip: "New Agent").
-    let add_rect = Rect::from_min_size(
-        Pos2::new(x, rect.bottom() - 4.0 - 26.0),
-        Vec2::new(26.0, 26.0),
-    );
+    // 2. Subtle ghost `+` icon button tucked neatly right after the last tab, vertically centered.
+    let add_rect = Rect::from_center_size(Pos2::new(x + PILL_H * 0.5, cy), Vec2::splat(PILL_H));
     if add_rect.right() <= left_clip.right() {
         let add_resp = ui
             .interact(
@@ -496,7 +519,13 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         let p = ui.painter().with_clip_rect(left_clip);
         let add_hovered = add_resp.hovered();
         if add_hovered {
-            p.rect_filled(add_rect, palette::R_CTRL, palette::TAB_HOVER);
+            p.rect(
+                add_rect,
+                palette::R_CTRL,
+                INACTIVE_HOVER_BG,
+                Stroke::new(1.0, INACTIVE_HOVER_BORDER),
+                StrokeKind::Inside,
+            );
         }
         let add_ink = if add_hovered {
             palette::TEXT_HEADING
@@ -657,7 +686,22 @@ fn header_button(ui: &mut Ui, _t: &Tokens, r: Rect, spec: &ButtonSpec) -> Respon
     } else {
         palette::SURFACE_2
     };
-    p.rect_filled(r, palette::R_CTRL, fill);
+    let border = if !spec.enabled {
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 10)
+    } else if spec.primary {
+        Color32::from_rgba_unmultiplied(0xC4, 0xA5, 0xFF, 90)
+    } else if hovered {
+        UTILITY_BORDER_HOVER
+    } else {
+        UTILITY_BORDER
+    };
+    p.rect(
+        r,
+        palette::R_CTRL,
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
 
     let mut x = r.left() + 8.0;
     if spec.label.is_empty() {
@@ -805,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn top_bar_active_tab_merges_into_canvas_and_add_agent_is_not_solid_violet() {
+    fn top_bar_uses_floating_pill_tabs_with_full_perimeter_border_and_no_top_stripe() {
         let ctx = egui::Context::default();
         let t = Tokens::default();
         let m = HeaderModel {
@@ -857,24 +901,37 @@ mod tests {
                     });
             },
         );
-        let mut active_tab_merged = false;
-        let mut has_1px_top_highlight = false;
+        let mut active_pill_rect = None;
+        let mut right_pill_rects = Vec::new();
+        let mut has_flat_top_stripe = false;
+        let mut has_connected_square_bottom = false;
         let mut solid_violet_rect = false;
         let mut painted_labels = Vec::new();
         for clipped in &out.shapes {
             match &clipped.shape {
                 egui::Shape::Rect(r) => {
-                    if r.fill == palette::WELL_BG
+                    if r.fill == ACTIVE_TAB_BG
+                        && r.corner_radius == palette::R_CTRL
+                        && (r.stroke.width - 1.0).abs() < 0.05
+                        && r.stroke.color == ACTIVE_TAB_BORDER
+                    {
+                        active_pill_rect = Some(r.rect);
+                    }
+                    if r.fill == palette::SURFACE_2
+                        && r.corner_radius == palette::R_CTRL
+                        && (r.stroke.width - 1.0).abs() < 0.05
+                    {
+                        right_pill_rects.push(r.rect);
+                    }
+                    if r.corner_radius.nw > 0
                         && r.corner_radius.sw == 0
                         && r.corner_radius.se == 0
-                        && r.rect.bottom() >= layout::HEADER_H
+                        && r.rect.height() <= layout::HEADER_H + 4.0
                     {
-                        active_tab_merged = true;
+                        has_connected_square_bottom = true;
                     }
-                    if r.fill == Color32::from_rgba_unmultiplied(0xC4, 0xA5, 0xFF, 0x88)
-                        && (r.rect.height() - 1.0).abs() < 0.2
-                    {
-                        has_1px_top_highlight = true;
+                    if (r.rect.height() - 1.0).abs() < 0.2 && r.rect.width() > 20.0 {
+                        has_flat_top_stripe = true;
                     }
                     if r.fill == palette::VIOLET {
                         solid_violet_rect = true;
@@ -884,13 +941,34 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(
-            active_tab_merged,
-            "active tab must merge flush into #08090D workspace canvas with square bottom corners"
+        let active_r = active_pill_rect.expect(
+            "active tab must render as an elevated floating pill with full-perimeter 1px muted-purple border",
         );
         assert!(
-            has_1px_top_highlight,
-            "active tab must render a subtle 1px top highlight"
+            (active_r.height() - PILL_H).abs() <= 1.0,
+            "active tab height must match PILL_H: {active_r:?}"
+        );
+        assert!(
+            !right_pill_rects.is_empty(),
+            "right utility controls (New Chat / Export) must render as matching 1px-bordered pills"
+        );
+        for rr in &right_pill_rects {
+            assert!(
+                (rr.height() - active_r.height()).abs() <= 0.5,
+                "active tab ({active_r:?}) must match height of right controls ({rr:?})"
+            );
+            assert!(
+                (rr.center().y - active_r.center().y).abs() <= 0.5,
+                "tabs and right controls must share vertical alignment"
+            );
+        }
+        assert!(
+            !has_connected_square_bottom,
+            "tabs must not use square-bottom connected-tab geometry"
+        );
+        assert!(
+            !has_flat_top_stripe,
+            "active tab must not render a flat purple top-edge stripe"
         );
         assert!(
             !solid_violet_rect,
