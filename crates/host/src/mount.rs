@@ -176,8 +176,8 @@ pub fn resolve_zip_path(workspace: &Path, source: &str) -> Result<PathBuf> {
     if !full.is_file() {
         bail!("zip not found at {}", rel.display());
     }
-    let canon =
-        fs::canonicalize(&full).with_context(|| format!("resolve zip {}", rel.display()))?;
+    let canon = fs::canonicalize(&full)
+        .with_context(|| format!("resolve zip {}", rel.display()))?;
     if !canon.starts_with(&ws_canon) {
         bail!("source escapes workspace");
     }
@@ -219,8 +219,8 @@ pub fn resolve_local_dir(workspace: &Path, source: &str) -> Result<PathBuf> {
     if !candidate.exists() {
         bail!("local directory not found inside workspace: {raw}");
     }
-    let target_canon =
-        fs::canonicalize(&candidate).with_context(|| format!("resolve local directory {raw}"))?;
+    let target_canon = fs::canonicalize(&candidate)
+        .with_context(|| format!("resolve local directory {raw}"))?;
     if !target_canon.starts_with(&ws_canon) {
         bail!("local path escapes allowed workspace mount");
     }
@@ -241,9 +241,7 @@ pub fn resolve_local_dir(workspace: &Path, source: &str) -> Result<PathBuf> {
 }
 
 fn is_forbidden_host(host: &str) -> bool {
-    let lower = host
-        .trim_matches(|c| c == '[' || c == ']')
-        .to_ascii_lowercase();
+    let lower = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
     if lower.is_empty()
         || lower == "localhost"
         || lower.ends_with(".localhost")
@@ -537,9 +535,8 @@ fn extract_zip_inner(
         }
 
         if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                ZipError::Invalid(format!("mkdir parent for {}: {e}", rel.display()))
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|e| ZipError::Invalid(format!("mkdir parent for {}: {e}", rel.display())))?;
             let parent_canon = fs::canonicalize(parent).map_err(|e| {
                 ZipError::Invalid(format!("verify parent for {}: {e}", rel.display()))
             })?;
@@ -614,15 +611,19 @@ impl AskPassGuard {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         #[cfg(windows)]
         let (path, script) = {
-            let path =
-                std::env::temp_dir().join(format!("petard-askpass-{}-{n}.cmd", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "petard-askpass-{}-{n}.cmd",
+                std::process::id()
+            ));
             let script = "@echo off\r\necho %* | findstr /I \"Username\" >nul\r\nif %ERRORLEVEL% EQU 0 (echo %PETARD_GIT_USER%) else (echo %PETARD_GIT_PASS%)\r\n";
             (path, script)
         };
         #[cfg(not(windows))]
         let (path, script) = {
-            let path =
-                std::env::temp_dir().join(format!("petard-askpass-{}-{n}.sh", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "petard-askpass-{}-{n}.sh",
+                std::process::id()
+            ));
             let script = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' \"$PETARD_GIT_USER\" ;;\n  *) printf '%s\\n' \"$PETARD_GIT_PASS\" ;;\nesac\n";
             (path, script)
         };
@@ -823,7 +824,9 @@ where
         .map_err(|e| CloneError::Failed(format!("mkdir {}: {e}", parent.display())))?;
     let tmp = parent.join(format!(
         ".clone-{}",
-        dest.file_name().and_then(|s| s.to_str()).unwrap_or("tmp")
+        dest.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("tmp")
     ));
     if tmp.exists() {
         let _ = fs::remove_dir_all(&tmp);
@@ -869,9 +872,9 @@ where
     );
     cmd.args(&args);
 
-    let mut child = cmd.spawn().map_err(|e| {
-        CloneError::Failed(format!("spawn git (is git installed in the image?): {e}"))
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CloneError::Failed(format!("spawn git (is git installed in the image?): {e}")))?;
     let mut stderr = child.stderr.take();
     let secret = auth.map(|a| a.token.as_str());
     let deadline = tokio::time::Instant::now() + CLONE_TIMEOUT;
@@ -1068,10 +1071,8 @@ mod tests {
 
     #[test]
     fn validate_clone_url_sanitizes_userinfo_and_allows_non_github_https() {
-        let parsed = validate_clone_url(
-            "https://alice:ghp_SuperSecretToken123@gitlab.com/org/repo.git?token=abc",
-        )
-        .unwrap();
+        let parsed = validate_clone_url("https://alice:ghp_SuperSecretToken123@gitlab.com/org/repo.git?token=abc")
+            .unwrap();
         assert_eq!(parsed.clean_url, "https://gitlab.com/org/repo.git");
         assert!(!parsed.clean_url.contains("SuperSecretToken"));
         assert!(!parsed.clean_url.contains("token=abc"));
@@ -1102,8 +1103,7 @@ mod tests {
 
     #[test]
     fn strip_secret_scrubs_token_and_userinfo() {
-        let err =
-            "fatal: repository 'https://alice:tok_999@github.com/a/b.git' not found (tok_999)";
+        let err = "fatal: repository 'https://alice:tok_999@github.com/a/b.git' not found (tok_999)";
         let clean = strip_secret(err, Some("tok_999"));
         assert!(!clean.contains("tok_999"), "{clean}");
         assert!(clean.contains("[REDACTED]"), "{clean}");
@@ -1218,11 +1218,7 @@ mod tests {
         let dest = root.join("dest");
         let bytes = build_zip(&[
             ("Cargo.toml", b"[package]\nname = \"demo\"\n", None),
-            (
-                "src/lib.rs",
-                b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
-                None,
-            ),
+            ("src/lib.rs", b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n", None),
         ]);
         fs::write(&zip_path, bytes).unwrap();
         let n = extract_zip_file_safe(&zip_path, &dest).unwrap();
@@ -1237,10 +1233,7 @@ mod tests {
         let root = scratch_dir("zip-slip");
         for (label, entries) in [
             ("parent", vec![("../evil.txt", b"boom".as_slice(), None)]),
-            (
-                "nested-parent",
-                vec![("a/../../evil.txt", b"boom".as_slice(), None)],
-            ),
+            ("nested-parent", vec![("a/../../evil.txt", b"boom".as_slice(), None)]),
             ("abs", vec![("/etc/evil.txt", b"boom".as_slice(), None)]),
             ("drive", vec![("C:\\evil.txt", b"boom".as_slice(), None)]),
         ] {
@@ -1252,10 +1245,7 @@ mod tests {
                 matches!(err, ZipError::UnsafePath(_)),
                 "expected UnsafePath for {label}, got {err:?}"
             );
-            assert!(
-                !dest.exists(),
-                "failed extraction must clean up dest for {label}"
-            );
+            assert!(!dest.exists(), "failed extraction must clean up dest for {label}");
         }
 
         // Genuine zip symlink entry must also be rejected as UnsafePath.
@@ -1279,10 +1269,7 @@ mod tests {
             matches!(err, ZipError::UnsafePath(_)),
             "expected UnsafePath for symlink, got {err:?}"
         );
-        assert!(
-            !sym_dest.exists(),
-            "failed symlink extraction must clean up dest"
-        );
+        assert!(!sym_dest.exists(), "failed symlink extraction must clean up dest");
         let _ = fs::remove_dir_all(&root);
     }
 

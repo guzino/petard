@@ -1101,7 +1101,11 @@ impl PetardApp {
             .ok();
     }
 
-    fn spawn_session_connect(&self, ctx: &egui::Context, offer: Option<github::TransientToken>) {
+    fn spawn_session_connect(
+        &self,
+        ctx: &egui::Context,
+        offer: Option<github::TransientToken>,
+    ) {
         let slot = Arc::clone(&self.gh_session_result);
         let ctx = ctx.clone();
         std::thread::Builder::new()

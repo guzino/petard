@@ -4676,13 +4676,7 @@ mod tests {
         );
         // Additional tool-intent verbs and longer (>80 words) trailing plans.
         assert_eq!(
-            closer_decision(
-                "I'll apply the patch and update the test.",
-                0,
-                1,
-                false,
-                false
-            ),
+            closer_decision("I'll apply the patch and update the test.", 0, 1, false, false),
             CloserDecision::Resume
         );
         assert_eq!(

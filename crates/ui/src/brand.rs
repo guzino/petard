@@ -365,11 +365,7 @@ mod tests {
         let ico = include_bytes!("../assets/petard.ico");
         for i in 0..ICO_SIZES.len() {
             let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
-            let size = if entry[0] == 0 {
-                256
-            } else {
-                u32::from(entry[0])
-            };
+            let size = if entry[0] == 0 { 256 } else { u32::from(entry[0]) };
             let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
             let bgra = &ico[offset + 40..offset + 40 + (size * size * 4) as usize];
             let fresh = render_square_rgba_unmultiplied(size);
@@ -388,10 +384,7 @@ mod tests {
                     }
                 }
             }
-            assert!(
-                worst <= 4,
-                "{size}px .ico entry is stale (max channel diff {worst})"
-            );
+            assert!(worst <= 4, "{size}px .ico entry is stale (max channel diff {worst})");
         }
     }
 }
