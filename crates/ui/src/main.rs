@@ -115,6 +115,8 @@ pub(crate) struct HostStatus {
     #[serde(default)]
     pub(crate) context_window_tokens: u32,
     #[serde(default)]
+    pub(crate) context_window_max_tokens: u32,
+    #[serde(default)]
     pub(crate) context_used_tokens: u32,
     #[serde(default)]
     pub(crate) last_context_pack_chars: u32,
@@ -2177,6 +2179,20 @@ impl PetardApp {
                                 _ => None,
                             };
                             let host = snap.host.as_ref();
+                            let mut controls = composer_controls(host);
+                            if let Some(pending_cw) = ws.chat_view.pending_context_window {
+                                let max_cw = controls.effective_context_max();
+                                let clamped = if max_cw > 0 {
+                                    pending_cw.min(max_cw)
+                                } else {
+                                    pending_cw
+                                };
+                                if controls.context_window == clamped {
+                                    ws.chat_view.pending_context_window = None;
+                                } else {
+                                    controls.context_window = clamped;
+                                }
+                            }
                             let page = chat::ChatPage {
                                 chat,
                                 run,
@@ -2185,7 +2201,7 @@ impl PetardApp {
                                 stop_enabled: matrix.stop.enabled,
                                 model_label: chat_model_label(host, chat),
                                 model_tooltip: chat_model_tooltip(host, chat),
-                                controls: composer_controls(host),
+                                controls,
                                 target_label: extract_live_target_labels(ir_feed)
                                     .into_iter()
                                     .next(),
@@ -2302,6 +2318,7 @@ impl PetardApp {
                     self.settings_modal.open_to(SettingsCategory::Run, &cur);
                 }
                 chat::ChatAction::SetModel(choice) => {
+                    ws.chat_view.pending_context_window = None;
                     let scope = if choice.this_turn { "turn" } else { "session" };
                     dispatch_model_patch(
                         ctx.clone(),
@@ -2313,6 +2330,16 @@ impl PetardApp {
                     dispatch_model_patch(
                         ctx.clone(),
                         serde_json::json!({ "scope": scope, "reasoning_effort": choice.value }),
+                    );
+                }
+                chat::ChatAction::SetContextWindow(tokens) => {
+                    ws.chat_view.pending_context_window = Some(tokens);
+                    dispatch_model_patch(
+                        ctx.clone(),
+                        serde_json::json!({
+                            "scope": "session",
+                            "context_window_tokens": tokens
+                        }),
                     );
                 }
                 chat::ChatAction::SetPin(on) => {
@@ -3364,6 +3391,9 @@ fn composer_controls(host: Option<&HostStatus>) -> chat::composer::ComposerContr
     let Some(host) = host else {
         return chat::composer::ComposerControls::default();
     };
+    let max_cw = host
+        .context_window_max_tokens
+        .max(host.context_window_tokens);
     chat::composer::ComposerControls {
         provider: host.provider.clone(),
         provider_ready: host.provider_ready,
@@ -3371,6 +3401,7 @@ fn composer_controls(host: Option<&HostStatus>) -> chat::composer::ComposerContr
         fast_model: host.fast_model.clone(),
         context_used: host.context_used_tokens,
         context_window: host.context_window_tokens,
+        context_window_max: max_cw,
         context_pack_chars: host.last_context_pack_chars,
         turn_model: host.turn_model.clone().unwrap_or_default(),
         fast_active: host.fast_active,

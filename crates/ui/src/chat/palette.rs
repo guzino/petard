@@ -114,6 +114,8 @@ pub enum GlyphIcon {
     Target,
     /// Crisp lightning bolt (`⚡ Rebuild` / `⚡ Launch`).
     Bolt,
+    /// Subtle git-pull / sync icon (`Pull & Clean`).
+    GitPull,
     /// Solid small right triangle (`▶`).
     TriRight,
     /// Solid small down triangle (`▼`).
@@ -127,6 +129,7 @@ pub enum GlyphIcon {
     /// Rightward arrow (`→` toast prefix).
     ArrowRight,
     /// Return/Enter key arrow (`⏎`).
+    #[allow(dead_code)]
     ReturnKey,
     /// Crisp checkmark (`✓ Copied`).
     Check,
@@ -200,6 +203,20 @@ pub fn paint_glyph_icon(p: &Painter, c: Pos2, icon: GlyphIcon, color: Color32) {
             ];
             p.add(Shape::convex_polygon(top, color, Stroke::NONE));
             p.add(Shape::convex_polygon(bot, color, Stroke::NONE));
+        }
+        GlyphIcon::GitPull => {
+            // Subtle git-pull / sync downward arrow above a clean baseline bar.
+            let thin = Stroke::new(1.3_f32, color);
+            p.line_segment([c + Vec2::new(0.0, -4.6), c + Vec2::new(0.0, 1.8)], thin);
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-2.8, -0.8),
+                    c + Vec2::new(0.0, 2.0),
+                    c + Vec2::new(2.8, -0.8),
+                ],
+                thin,
+            ));
+            p.line_segment([c + Vec2::new(-3.4, 4.4), c + Vec2::new(3.4, 4.4)], thin);
         }
         GlyphIcon::TriRight => {
             let pts = vec![

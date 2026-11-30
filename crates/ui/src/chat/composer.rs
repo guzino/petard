@@ -17,11 +17,51 @@ use super::popover::{self, Mention, PopoverKey, PopoverKind, PopoverState, Slash
 use super::ComposerIntent;
 use crate::icons::{self, ChevronDir};
 use crate::theme::Tokens;
-use crate::transport::StepMode;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, ImeEvent, Layout,
-    Modifiers, Pos2, Rect, Response, Sense, Shape, Ui, UiBuilder, Vec2,
+    Modifiers, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
+
+/// Automated prompt sent immediately when clicking `Pull & Clean`.
+pub const PULL_AND_CLEAN_PROMPT: &str =
+    "Pull the latest changes from origin and make sure the working tree is clean with no uncommitted, in-progress, or untracked files.";
+
+/// Automated prompt sent immediately when clicking `⚡ Rebuild`.
+pub const REBUILD_PROMPT: &str = "Rebuild the project now and report any build errors or warnings.";
+
+/// Supported context-window tier options filtered and capped to what the active model supports.
+pub fn context_window_options(max_tokens: u32) -> Vec<u32> {
+    if max_tokens == 0 {
+        return Vec::new();
+    }
+    const PRESETS: &[u32] = &[128_000, 256_000, 512_000, 1_000_000, 2_000_000];
+    let mut opts: Vec<u32> = PRESETS
+        .iter()
+        .copied()
+        .filter(|&p| p <= max_tokens)
+        .collect();
+    if !opts.contains(&max_tokens) {
+        opts.push(max_tokens);
+        opts.sort_unstable();
+        opts.dedup();
+    }
+    opts
+}
+
+/// Compact pill label for a context window size in tokens (e.g. `128K`, `256K`, `512K`, `1M`).
+pub fn format_context_window(tokens: u32) -> String {
+    if tokens >= 1_000_000 {
+        if tokens.is_multiple_of(1_000_000) {
+            format!("{}M", tokens / 1_000_000)
+        } else {
+            format!("{:.1}M", tokens as f64 / 1_000_000.0)
+        }
+    } else if tokens >= 1_000 {
+        format!("{}K", tokens / 1_000)
+    } else {
+        format!("{tokens}")
+    }
+}
 
 /// Composer box fill (Flat Obsidian-Neon `SURFACE_1`, borderless).
 pub const COMPOSER_BG: Color32 = palette::SURFACE_1;
@@ -30,11 +70,18 @@ const SEND_DISABLED_FILL: Color32 = palette::SURFACE_2;
 pub const TEXT_SIZE: f32 = 14.0;
 const BTN: f32 = 30.0;
 const PILL_H: f32 = 27.0;
+const DROPDOWN_FONT_SIZE: f32 = 12.0;
+const DROPDOWN_PAD_L: f32 = 10.0;
+const DROPDOWN_CHEVRON_GAP: f32 = 8.0;
+const DROPDOWN_CHEVRON_W: f32 = 7.0;
+const DROPDOWN_PAD_R: f32 = 10.0;
+const DROPDOWN_CHROME_W: f32 =
+    DROPDOWN_PAD_L + DROPDOWN_CHEVRON_GAP + DROPDOWN_CHEVRON_W + DROPDOWN_PAD_R;
+const DROPDOWN_MIN_W: f32 = 60.0;
 const SHELF_H: f32 = 24.0;
 const REPLY_BAR_H: f32 = 28.0;
 const GAP: f32 = 6.0;
 const MENU_W: f32 = 280.0;
-const MENU_ROW_H: f32 = 46.0;
 
 /// Stable widget id of the composer `TextEdit`, independent of where the page is nested.
 pub fn draft_id() -> egui::Id {
@@ -51,8 +98,8 @@ pub struct ComposerState {
     pub rows: usize,
     /// True while an IME preedit is non-empty.
     pub ime_composing: bool,
-    pub mode_menu_open: bool,
     pub model_menu_open: bool,
+    pub context_menu_open: bool,
     pub effort_menu_open: bool,
     pub popover: PopoverState,
     /// Structured context chips attached above the composer.
@@ -61,8 +108,6 @@ pub struct ComposerState {
     pub reply_to: Option<ChatReplyQuote>,
     /// Screen rect of the caret last frame (popover anchor).
     pub caret_rect: Option<Rect>,
-    /// Draft custom model id in the model menu.
-    pub custom_model: String,
     /// The next model or effort pick applies to one turn, then the session model stays.
     pub this_turn_only: bool,
 }
@@ -72,14 +117,13 @@ impl Default for ComposerState {
         Self {
             rows: 1,
             ime_composing: false,
-            mode_menu_open: false,
             model_menu_open: false,
+            context_menu_open: false,
             effort_menu_open: false,
             popover: PopoverState::default(),
             chips: ChipShelf::default(),
             reply_to: None,
             caret_rect: None,
-            custom_model: String::new(),
             this_turn_only: false,
         }
     }
@@ -94,6 +138,8 @@ pub struct ComposerControls {
     pub fast_model: String,
     pub context_used: u32,
     pub context_window: u32,
+    /// Maximum context window (tokens) supported by the active model.
+    pub context_window_max: u32,
     pub context_pack_chars: u32,
     /// One-shot model waiting for the next turn. Empty when there is none.
     pub turn_model: String,
@@ -110,6 +156,7 @@ impl Default for ComposerControls {
             fast_model: String::new(),
             context_used: 0,
             context_window: 0,
+            context_window_max: 0,
             context_pack_chars: 0,
             turn_model: String::new(),
             fast_active: false,
@@ -118,6 +165,20 @@ impl Default for ComposerControls {
 }
 
 impl ComposerControls {
+    pub fn effective_context_max(&self) -> u32 {
+        self.context_window_max.max(self.context_window)
+    }
+
+    pub fn effective_context_window(&self) -> u32 {
+        let max = self.effective_context_max();
+        if max == 0 {
+            0
+        } else if self.context_window == 0 {
+            max
+        } else {
+            self.context_window.min(max)
+        }
+    }
     pub fn live(&self) -> bool {
         self.provider_ready
             && matches!(
@@ -164,16 +225,6 @@ pub fn model_presets(provider: &str) -> &'static [&'static str] {
     }
 }
 
-/// Trimmed model id the composer will post. The host checks it again.
-pub fn custom_model_id(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if s.is_empty() || s.chars().count() > 200 || s.chars().any(char::is_control) {
-        None
-    } else {
-        Some(s.to_string())
-    }
-}
-
 /// A model id or reasoning effort, plus whether it applies to one turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedValue {
@@ -211,9 +262,6 @@ pub struct ComposerModel<'a> {
     pub busy: bool,
     /// Host reachable with an active chat project.
     pub ready: bool,
-    pub mode: Option<StepMode>,
-    pub mode_enabled: bool,
-    pub mode_tooltip: String,
     pub model_label: String,
     pub model_tooltip: String,
     pub controls: ComposerControls,
@@ -226,24 +274,25 @@ pub struct ComposerModel<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct ComposerOutput {
     pub intent: Option<ComposerIntent>,
+    /// Automated chat message sent immediately (e.g. `Pull & Clean`, `⚡ Rebuild`).
+    pub quick_send: Option<String>,
     /// A `/` command picked from the popover (its token is already removed from the draft).
     pub command: Option<SlashCommand>,
     pub popover_rect: Option<Rect>,
     pub stop: bool,
-    pub set_mode: Option<StepMode>,
     pub open_run_settings: bool,
     /// Primary model id chosen from the menu.
     pub set_model: Option<ScopedValue>,
     /// `low`, `medium`, `high`, or `extra-high`.
     pub set_effort: Option<ScopedValue>,
+    /// Context window limit (tokens) chosen from the menu.
+    pub set_context_window: Option<u32>,
     /// Pin the session override across New chat.
     pub set_pin: Option<bool>,
     /// Use the configured fast model for the session, or return to the session model.
     pub set_fast: Option<bool>,
     /// Context meter click at 90% or more. Summarize itself is not implemented.
     pub summarize: bool,
-    /// Quick IDE shelf actions (`⚡ Rebuild`, `Diff`, `Console`).
-    pub rebuild_and_launch: bool,
     pub open_diff: bool,
     pub open_console: bool,
     /// Toolbar control rects in paint order: left cluster then right cluster.
@@ -355,99 +404,6 @@ pub fn set_caret(ctx: &egui::Context, id: egui::Id, at: usize) {
     st.store(ctx, id);
 }
 
-pub fn mode_short_label(mode: StepMode, tier: Tier) -> &'static str {
-    match (tier, mode) {
-        (Tier::Wide, m) => m.label(),
-        (Tier::Medium, StepMode::SemanticStep) => "Semantic",
-        (Tier::Compact, StepMode::SemanticStep) => "Sem",
-        (_, StepMode::ToolStep) => "Tool",
-        (_, StepMode::MutationGate) => "Gate",
-    }
-}
-
-fn mode_color(_t: &Tokens, mode: StepMode) -> Color32 {
-    match mode {
-        StepMode::SemanticStep => palette::VIOLET,
-        StepMode::ToolStep => palette::TEAL_TEXT,
-        StepMode::MutationGate => palette::AMBER_TEXT,
-    }
-}
-
-/// Paints `<kbd>⏎</kbd> queue · <kbd>Ctrl+⏎</kbd> steer` (or `send · Shift+⏎ newline`) using
-/// crisp vector `ReturnKey` glyphs inside flat `SURFACE_2` `r=4` kbd badges.
-fn paint_kbd_hint(p: &egui::Painter, rect: Rect, busy: bool) {
-    let cy = rect.center().y;
-    let clip = p.with_clip_rect(rect);
-    let mut x = rect.left();
-    let paint_kbd = |x: &mut f32, prefix: Option<&str>| {
-        let pre_w = prefix.map_or(0.0, |s| {
-            clip.layout_no_wrap(
-                s.to_string(),
-                FontId::monospace(10.0),
-                palette::TEXT_SECONDARY,
-            )
-            .size()
-            .x + 2.0
-        });
-        let w = 10.0 + pre_w + 10.0;
-        let k_rect = Rect::from_min_size(Pos2::new(*x, cy - 8.5), Vec2::new(w, 17.0));
-        clip.rect_filled(k_rect, CornerRadius::same(4), palette::SURFACE_2);
-        let mut kx = k_rect.left() + 5.0;
-        if let Some(s) = prefix {
-            let g = clip.layout_no_wrap(
-                s.to_string(),
-                FontId::monospace(10.0),
-                palette::TEXT_SECONDARY,
-            );
-            let gw = g.size().x;
-            clip.galley(
-                Pos2::new(kx, cy - g.size().y * 0.5),
-                g,
-                palette::TEXT_SECONDARY,
-            );
-            kx += gw + 2.0;
-        }
-        palette::paint_glyph_icon(
-            &clip,
-            Pos2::new(kx + 4.5, cy),
-            palette::GlyphIcon::ReturnKey,
-            palette::TEXT_SECONDARY,
-        );
-        *x = k_rect.right() + 4.0;
-    };
-
-    paint_kbd(&mut x, None);
-    let first_lbl = if busy { "queue" } else { "send" };
-    let g1 = clip.layout_no_wrap(
-        first_lbl.to_string(),
-        FontId::proportional(11.0),
-        palette::TEXT_MUTED,
-    );
-    let g1_w = g1.size().x;
-    clip.galley(
-        Pos2::new(x, cy - g1.size().y * 0.5),
-        g1,
-        palette::TEXT_MUTED,
-    );
-    x += g1_w + 6.0;
-
-    clip.circle_filled(Pos2::new(x, cy), 1.3, palette::DOT_SEP);
-    x += 6.0;
-
-    paint_kbd(&mut x, Some(if busy { "Ctrl" } else { "Shift" }));
-    let second_lbl = if busy { "steer" } else { "newline" };
-    let g2 = clip.layout_no_wrap(
-        second_lbl.to_string(),
-        FontId::proportional(11.0),
-        palette::TEXT_MUTED,
-    );
-    clip.galley(
-        Pos2::new(x, cy - g2.size().y * 0.5),
-        g2,
-        palette::TEXT_MUTED,
-    );
-}
-
 fn text_w(ui: &Ui, text: &str, size: f32) -> f32 {
     ui.fonts(|f| {
         f.layout_no_wrap(text.to_string(), FontId::proportional(size), Color32::WHITE)
@@ -542,11 +498,11 @@ pub fn show(
             }
         }
     }
-    if (state.mode_menu_open || state.model_menu_open || state.effort_menu_open)
+    if (state.model_menu_open || state.context_menu_open || state.effort_menu_open)
         && ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape))
     {
-        state.mode_menu_open = false;
         state.model_menu_open = false;
+        state.context_menu_open = false;
         state.effort_menu_open = false;
     }
     let dropped_files = ui.input(|i| i.raw.dropped_files.clone());
@@ -659,8 +615,8 @@ pub fn show(
             state.popover.manual_slash_open = !state.popover.manual_slash_open;
             if state.popover.manual_slash_open {
                 state.popover.selected = 0;
-                state.mode_menu_open = false;
                 state.model_menu_open = false;
+                state.context_menu_open = false;
                 state.effort_menu_open = false;
             }
         }
@@ -680,10 +636,29 @@ pub fn show(
                     Vec2::new(9.0, 3.0),
                     CornerRadius::same(6),
                 )
-                .on_hover_text("Rebuild & launch target (/rebuild)")
+                .on_hover_text("Send a chat message instructing the agent to rebuild")
                 .clicked()
                 {
-                    out.rebuild_and_launch = true;
+                    out.quick_send = Some(REBUILD_PROMPT.to_string());
+                }
+                if palette::flat_icon_pill_button(
+                    ui,
+                    Some(palette::GlyphIcon::GitPull),
+                    "Pull & Clean",
+                    FontId::proportional(11.5),
+                    palette::SURFACE_2,
+                    palette::SURFACE_3,
+                    palette::TEXT_SECONDARY,
+                    palette::TEXT_HEADING,
+                    Vec2::new(9.0, 3.0),
+                    CornerRadius::same(6),
+                )
+                .on_hover_text(
+                    "Send a chat message instructing the agent to pull latest changes and clean the working tree",
+                )
+                .clicked()
+                {
+                    out.quick_send = Some(PULL_AND_CLEAN_PROMPT.to_string());
                 }
             });
         }
@@ -745,8 +720,8 @@ pub fn show(
     }
     if has_focus
         && (state.popover.is_open()
-            || state.mode_menu_open
             || state.model_menu_open
+            || state.context_menu_open
             || state.effort_menu_open)
     {
         // Set after the editor, which installs its own filter every frame.
@@ -848,8 +823,10 @@ fn toolbar_ui(
     let has_text = !draft.trim().is_empty() || !state.chips.is_empty();
 
     // Right cluster widths first so the left cluster can be clipped against it.
-    let show_context = m.controls.context_window > 0;
-    let context_ratio = context_ratio(m.controls.context_used, m.controls.context_window);
+    let active_ctx_window = m.controls.effective_context_window();
+    let max_ctx_window = m.controls.effective_context_max();
+    let show_context = active_ctx_window > 0;
+    let context_ratio = context_ratio(m.controls.context_used, active_ctx_window);
     let context_pct = (context_ratio * 100.0).round().clamp(0.0, 999.0) as u32;
     let context_label = if compact {
         None
@@ -859,20 +836,7 @@ fn toolbar_ui(
     let show_stop = m.busy;
     let show_queue = m.busy && has_text;
     let show_send = !m.busy;
-    let show_kbd_hint = !compact && bar.width() >= 560.0;
-    let kbd_hint_w = if show_kbd_hint {
-        if m.busy {
-            162.0
-        } else {
-            168.0
-        }
-    } else {
-        0.0
-    };
     let mut widths = Vec::new();
-    if show_kbd_hint {
-        widths.push(kbd_hint_w);
-    }
     if show_context {
         let label_w = context_label
             .as_ref()
@@ -889,72 +853,8 @@ fn toolbar_ui(
     let right_left = bar.right() - right_w;
     let left_clip = Rect::from_min_max(bar.min, Pos2::new(right_left - GAP, bar.max.y));
 
-    // Left cluster: mode pill, then the model label.
+    // Left cluster: Model selector -> Context Window selector -> Fast | Effort controls.
     let mut x = bar.left();
-    if let Some(mode) = m.mode {
-        let label = mode_short_label(mode, m.tier);
-        let w = 10.0 + 7.0 + 6.0 + text_w(ui, label, 12.0) + 6.0 + 10.0 + 8.0;
-        let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(w, PILL_H));
-        let resp = pill_button(
-            ui,
-            r.intersect(left_clip),
-            "agents_mode_pill",
-            m.mode_enabled,
-        )
-        .on_hover_text(&m.mode_tooltip);
-        let p = ui.painter().with_clip_rect(left_clip);
-        let hovered = resp.hovered() || state.mode_menu_open;
-        p.rect_filled(
-            r,
-            palette::R_CTRL,
-            if hovered {
-                palette::SURFACE_3
-            } else {
-                palette::SURFACE_2
-            },
-        );
-        let ink = if !m.mode_enabled {
-            palette::TEXT_MUTED
-        } else if hovered {
-            palette::TEXT_HEADING
-        } else {
-            palette::TEXT_SECONDARY
-        };
-        p.circle_filled(Pos2::new(r.left() + 11.0, cy), 3.5, mode_color(t, mode));
-        p.text(
-            Pos2::new(r.left() + 21.0, cy),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(12.0),
-            ink,
-        );
-        icons::paint_chevron(
-            &p,
-            Pos2::new(r.right() - 11.0, cy),
-            ChevronDir::Down,
-            7.0,
-            palette::TEXT_MUTED,
-        );
-        if resp.clicked() && m.mode_enabled {
-            state.mode_menu_open = !state.mode_menu_open;
-            state.model_menu_open = false;
-            state.effort_menu_open = false;
-        }
-        if state.mode_menu_open {
-            if let Some(picked) = mode_menu(ui, t, mode, r) {
-                out.set_mode = Some(picked);
-                state.mode_menu_open = false;
-            } else if !m.mode_enabled
-                || (ui.input(|i| i.pointer.any_click())
-                    && !resp.clicked()
-                    && !menu_hovered(ui, menu_id()))
-            {
-                state.mode_menu_open = false;
-            }
-        }
-        out.left_rects.push(r);
-        x = r.right() + GAP;
-    }
     let model_enabled = m.controls.live();
     let effort_text = m.controls.effort_pill_label();
     let effort_w = text_w(ui, effort_text, 11.5) + 22.0;
@@ -964,12 +864,48 @@ fn toolbar_ui(
     } else {
         0.0
     };
+    let ctx_options = context_window_options(max_ctx_window);
+    let show_ctx_selector = active_ctx_window > 0;
+    let ctx_pill_label = if show_ctx_selector {
+        format_context_window(active_ctx_window)
+    } else {
+        String::new()
+    };
+    let ctx_selector_interactive = model_enabled && !ctx_options.is_empty();
+    let ctx_chrome = if ctx_selector_interactive {
+        DROPDOWN_CHROME_W
+    } else {
+        DROPDOWN_PAD_L * 2.0
+    };
+    let ctx_w = if show_ctx_selector {
+        (text_w(ui, &ctx_pill_label, DROPDOWN_FONT_SIZE) + ctx_chrome)
+            .max(DROPDOWN_MIN_W)
+            .ceil()
+    } else {
+        0.0
+    };
+    let ctx_gap = if show_ctx_selector { GAP } else { 0.0 };
+
     if !m.model_label.is_empty() {
-        let reserved = effort_w + GAP + fast_w + if show_fast { GAP } else { 0.0 };
+        let model_chrome = if model_enabled {
+            DROPDOWN_CHROME_W
+        } else {
+            DROPDOWN_PAD_L * 2.0
+        };
+        let reserved =
+            ctx_w + ctx_gap + effort_w + GAP + fast_w + if show_fast { GAP } else { 0.0 };
         let room = (left_clip.right() - x - reserved).max(0.0);
-        let max_label = room.min(if compact { 72.0 } else { 120.0 });
-        let label = truncate_to_width(ui, &m.model_label, 11.5, (max_label - 22.0).max(0.0));
-        let w = (text_w(ui, &label, 11.5) + 22.0).min(room);
+        let max_pill_w = room.min(if compact { 124.0 } else { 220.0 });
+        let label = truncate_to_width(
+            ui,
+            &m.model_label,
+            DROPDOWN_FONT_SIZE,
+            (max_pill_w - model_chrome).max(0.0),
+        );
+        let w = (text_w(ui, &label, DROPDOWN_FONT_SIZE) + model_chrome)
+            .max(DROPDOWN_MIN_W)
+            .min(room)
+            .ceil();
         let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(w, PILL_H));
         let resp = pill_button(
             ui,
@@ -980,7 +916,12 @@ fn toolbar_ui(
         .on_hover_text(&m.model_tooltip);
         let p = ui.painter().with_clip_rect(left_clip);
         let hovered = resp.hovered() || state.model_menu_open;
-        p.rect_filled(
+        let border = if hovered && model_enabled {
+            Color32::from_rgb(0x3E, 0x45, 0x60)
+        } else {
+            palette::DOT_SEP
+        };
+        p.rect(
             r,
             palette::R_CTRL,
             if hovered {
@@ -988,37 +929,39 @@ fn toolbar_ui(
             } else {
                 palette::SURFACE_2
             },
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
         );
         let ink = if !model_enabled {
             palette::TEXT_MUTED
         } else if hovered {
             palette::TEXT_HEADING
         } else {
-            palette::TEXT_SECONDARY
+            palette::TEXT_PRIMARY
         };
         p.text(
-            Pos2::new(r.left() + 9.0, cy),
+            Pos2::new(r.left() + DROPDOWN_PAD_L, cy),
             Align2::LEFT_CENTER,
             &label,
-            FontId::proportional(12.0),
+            FontId::proportional(DROPDOWN_FONT_SIZE),
             ink,
         );
         if model_enabled {
             icons::paint_chevron(
                 &p,
-                Pos2::new(r.right() - 10.0, cy),
+                Pos2::new(r.right() - DROPDOWN_PAD_R - DROPDOWN_CHEVRON_W * 0.5, cy),
                 ChevronDir::Down,
-                7.0,
-                palette::TEXT_MUTED,
+                DROPDOWN_CHEVRON_W,
+                if hovered { ink } else { palette::TEXT_MUTED },
             );
         }
         if resp.clicked() && model_enabled {
             state.model_menu_open = !state.model_menu_open;
-            state.mode_menu_open = false;
+            state.context_menu_open = false;
             state.effort_menu_open = false;
         }
         if state.model_menu_open {
-            let menu = model_menu(ui, t, m, state, r);
+            let menu = model_menu(ui, t, m, r);
             if let Some(pin) = menu.pin {
                 out.set_pin = Some(pin);
             }
@@ -1038,6 +981,86 @@ fn toolbar_ui(
         out.left_rects.push(r);
         x = r.right() + GAP;
     }
+
+    // Context Window selector pill (immediately to the right of Model, before Fast | High).
+    if show_ctx_selector {
+        let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(ctx_w, PILL_H));
+        let tip = format!(
+            "Context window limit: {} tokens (model max: {})",
+            active_ctx_window,
+            format_context_window(max_ctx_window)
+        );
+        let resp = pill_button(
+            ui,
+            r.intersect(left_clip),
+            "agents_context_window_pill",
+            ctx_selector_interactive,
+        )
+        .on_hover_text(tip);
+        let p = ui.painter().with_clip_rect(left_clip);
+        let hovered = resp.hovered() || state.context_menu_open;
+        let border = if hovered && ctx_selector_interactive {
+            Color32::from_rgb(0x3E, 0x45, 0x60)
+        } else {
+            palette::DOT_SEP
+        };
+        p.rect(
+            r,
+            palette::R_CTRL,
+            if hovered {
+                palette::SURFACE_3
+            } else {
+                palette::SURFACE_2
+            },
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        let ink = if !ctx_selector_interactive {
+            palette::TEXT_MUTED
+        } else if hovered {
+            palette::TEXT_HEADING
+        } else {
+            palette::TEXT_PRIMARY
+        };
+        p.text(
+            Pos2::new(r.left() + DROPDOWN_PAD_L, cy),
+            Align2::LEFT_CENTER,
+            &ctx_pill_label,
+            FontId::proportional(DROPDOWN_FONT_SIZE),
+            ink,
+        );
+        if ctx_selector_interactive {
+            icons::paint_chevron(
+                &p,
+                Pos2::new(r.right() - DROPDOWN_PAD_R - DROPDOWN_CHEVRON_W * 0.5, cy),
+                ChevronDir::Down,
+                DROPDOWN_CHEVRON_W,
+                if hovered { ink } else { palette::TEXT_MUTED },
+            );
+        }
+        if resp.clicked() && ctx_selector_interactive {
+            state.context_menu_open = !state.context_menu_open;
+            state.model_menu_open = false;
+            state.effort_menu_open = false;
+        }
+        if state.context_menu_open {
+            if let Some(picked) =
+                context_window_menu(ui, &ctx_options, active_ctx_window, max_ctx_window, r)
+            {
+                out.set_context_window = Some(picked);
+                state.context_menu_open = false;
+            } else if !ctx_selector_interactive
+                || (ui.input(|i| i.pointer.any_click())
+                    && !resp.clicked()
+                    && !menu_hovered(ui, context_menu_id()))
+            {
+                state.context_menu_open = false;
+            }
+        }
+        out.left_rects.push(r);
+        x = r.right() + GAP;
+    }
+
     // Recessed `#0B0D13` Segmented Speed / Effort control (`Fast` | `High`/effort).
     if show_fast {
         let seg_total_w = fast_w + effort_w + 4.0;
@@ -1083,7 +1106,7 @@ fn toolbar_ui(
         if resp.clicked() {
             out.set_fast = Some(!m.controls.fast_active);
             state.model_menu_open = false;
-            state.mode_menu_open = false;
+            state.context_menu_open = false;
             state.effort_menu_open = false;
         }
         out.left_rects.push(r);
@@ -1132,7 +1155,7 @@ fn toolbar_ui(
         );
         if resp.clicked() && effort_on {
             state.effort_menu_open = !state.effort_menu_open;
-            state.mode_menu_open = false;
+            state.context_menu_open = false;
             state.model_menu_open = false;
         }
         if state.effort_menu_open {
@@ -1152,13 +1175,8 @@ fn toolbar_ui(
         out.left_rects.push(r);
     }
 
-    // Right cluster, laid out left to right inside its reserved rect.
+    // Right cluster: Context usage ring (%) + Stop / Queue / Send.
     let mut x = right_left;
-    if show_kbd_hint {
-        let r = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(kbd_hint_w, 20.0));
-        paint_kbd_hint(ui.painter(), r, m.busy);
-        x = r.right() + GAP;
-    }
     if show_context {
         let label_w = context_label
             .as_ref()
@@ -1169,7 +1187,7 @@ fn toolbar_ui(
         let tip = format!(
             "Context about {} of {} tokens ({}%). Pack about {} tokens.",
             m.controls.context_used,
-            m.controls.context_window,
+            active_ctx_window,
             context_pct,
             m.controls.context_pack_chars / 4,
         );
@@ -1297,8 +1315,8 @@ fn square_button(ui: &mut Ui, r: Rect, salt: &str, enabled: bool) -> Response {
     pill_button(ui, r, salt, enabled)
 }
 
-fn menu_id() -> egui::Id {
-    egui::Id::new("agents_mode_menu")
+fn context_menu_id() -> egui::Id {
+    egui::Id::new("agents_context_window_menu")
 }
 
 fn model_menu_id() -> egui::Id {
@@ -1342,13 +1360,7 @@ fn model_ids(m: &ComposerModel<'_>) -> Vec<String> {
     ids
 }
 
-fn model_menu(
-    ui: &Ui,
-    _t: &Tokens,
-    m: &ComposerModel<'_>,
-    state: &mut ComposerState,
-    anchor: Rect,
-) -> ModelMenuOut {
+fn model_menu(ui: &Ui, _t: &Tokens, m: &ComposerModel<'_>, anchor: Rect) -> ModelMenuOut {
     let ids = model_ids(m);
     let mut out = ModelMenuOut {
         pick: None,
@@ -1410,51 +1422,6 @@ fn model_menu(
                         }
                         let _ = idx;
                     }
-                    ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        egui::Frame::NONE
-                            .fill(palette::INSET_BG)
-                            .corner_radius(palette::R_CTRL)
-                            .inner_margin(egui::Margin::symmetric(8, 5))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut state.custom_model)
-                                        .frame(false)
-                                        .font(FontId::monospace(11.5))
-                                        .text_color(palette::TEXT_HEADING)
-                                        .hint_text(
-                                            egui::RichText::new("Custom model id")
-                                                .color(palette::TEXT_MUTED),
-                                        )
-                                        .desired_width(MENU_W - 86.0),
-                                );
-                            });
-                        let ready = custom_model_id(&state.custom_model);
-                        let (bg, bg_h, fg) = if ready.is_some() {
-                            (palette::VIOLET, palette::VIOLET_HOVER, Color32::WHITE)
-                        } else {
-                            (palette::SURFACE_3, palette::SURFACE_3, palette::TEXT_MUTED)
-                        };
-                        if palette::flat_pill_button(
-                            ui,
-                            "Use",
-                            FontId::proportional(11.5),
-                            bg,
-                            bg_h,
-                            fg,
-                            fg,
-                            Vec2::new(10.0, 4.0),
-                            palette::R_CTRL,
-                        )
-                        .clicked()
-                        {
-                            if let Some(id) = ready {
-                                out.pick = Some(id);
-                                state.custom_model.clear();
-                            }
-                        }
-                    });
                 });
             let shadow = ui.ctx().layer_painter(egui::LayerId::new(
                 egui::Order::Background,
@@ -1463,6 +1430,78 @@ fn model_menu(
             palette::paint_soft_shadow(&shadow, inner.response.rect, palette::R_CARD);
         });
     out
+}
+
+/// Upward context-window selector menu anchored on the context window pill.
+fn context_window_menu(
+    ui: &Ui,
+    options: &[u32],
+    current: u32,
+    max_tokens: u32,
+    anchor: Rect,
+) -> Option<u32> {
+    let mut picked = None;
+    egui::Area::new(context_menu_id())
+        .order(egui::Order::Foreground)
+        .pivot(Align2::LEFT_BOTTOM)
+        .fixed_pos(anchor.left_top() - Vec2::new(0.0, 4.0))
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            let row_h = 28.0_f32;
+            let menu_w = 152.0_f32;
+            let size = Vec2::new(menu_w, row_h * options.len().max(1) as f32 + 8.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            palette::paint_soft_shadow(ui.painter(), rect, palette::R_CARD);
+            ui.painter().rect(
+                rect,
+                palette::R_CARD,
+                palette::SURFACE_2,
+                Stroke::new(1.0, palette::DOT_SEP),
+                StrokeKind::Inside,
+            );
+            for (i, &tokens) in options.iter().enumerate() {
+                let r = Rect::from_min_size(
+                    rect.min + Vec2::new(4.0, 4.0 + row_h * i as f32),
+                    Vec2::new(menu_w - 8.0, row_h),
+                );
+                let resp = ui
+                    .interact(r, ui.id().with(("ctx_window_row", i)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let p = ui.painter();
+                let selected = tokens == current;
+                if selected {
+                    p.rect_filled(r, palette::R_CTRL, palette::VIOLET_TINT);
+                } else if resp.hovered() {
+                    p.rect_filled(r, palette::R_CTRL, palette::SURFACE_3);
+                }
+                p.text(
+                    Pos2::new(r.left() + 8.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    format_context_window(tokens),
+                    FontId::proportional(12.0),
+                    if selected {
+                        palette::VIOLET_TEXT
+                    } else if resp.hovered() {
+                        palette::TEXT_HEADING
+                    } else {
+                        palette::TEXT_PRIMARY
+                    },
+                );
+                if tokens == max_tokens {
+                    p.text(
+                        Pos2::new(r.right() - 8.0, r.center().y),
+                        Align2::RIGHT_CENTER,
+                        "max",
+                        FontId::proportional(10.5),
+                        palette::TEXT_MUTED,
+                    );
+                }
+                if resp.clicked() {
+                    picked = Some(tokens);
+                }
+            }
+        });
+    picked
 }
 
 fn effort_menu(ui: &Ui, _t: &Tokens, current: &str, anchor: Rect) -> Option<String> {
@@ -1507,65 +1546,6 @@ fn effort_menu(ui: &Ui, _t: &Tokens, current: &str, anchor: Rect) -> Option<Stri
                 );
                 if resp.clicked() {
                     picked = Some((*id).to_string());
-                }
-            }
-        });
-    picked
-}
-
-/// Upward mode menu anchored on the pill; returns the picked mode.
-fn mode_menu(ui: &Ui, t: &Tokens, current: StepMode, anchor: Rect) -> Option<StepMode> {
-    let mut picked = None;
-    egui::Area::new(menu_id())
-        .order(egui::Order::Foreground)
-        .pivot(Align2::LEFT_BOTTOM)
-        .fixed_pos(anchor.left_top() - Vec2::new(0.0, 4.0))
-        .constrain(true)
-        .show(ui.ctx(), |ui| {
-            let size = Vec2::new(MENU_W, MENU_ROW_H * StepMode::ALL.len() as f32 + 8.0);
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            palette::paint_soft_shadow(ui.painter(), rect, palette::R_CARD);
-            ui.painter()
-                .rect_filled(rect, palette::R_CARD, palette::SURFACE_2);
-            for (i, mode) in StepMode::ALL.into_iter().enumerate() {
-                let row = Rect::from_min_size(
-                    rect.min + Vec2::new(4.0, 4.0 + MENU_ROW_H * i as f32),
-                    Vec2::new(MENU_W - 8.0, MENU_ROW_H),
-                );
-                let resp = ui
-                    .interact(row, ui.id().with(("mode_row", i)), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                let p = ui.painter();
-                if mode == current {
-                    p.rect_filled(row, palette::R_CTRL, palette::VIOLET_TINT);
-                } else if resp.hovered() {
-                    p.rect_filled(row, palette::R_CTRL, palette::SURFACE_3);
-                }
-                p.circle_filled(
-                    Pos2::new(row.left() + 12.0, row.top() + 15.0),
-                    3.5,
-                    mode_color(t, mode),
-                );
-                p.text(
-                    Pos2::new(row.left() + 24.0, row.top() + 15.0),
-                    Align2::LEFT_CENTER,
-                    mode.label(),
-                    FontId::proportional(12.5),
-                    if mode == current {
-                        palette::VIOLET_TEXT
-                    } else {
-                        palette::TEXT_HEADING
-                    },
-                );
-                p.text(
-                    Pos2::new(row.left() + 24.0, row.top() + 32.0),
-                    Align2::LEFT_CENTER,
-                    mode.description(),
-                    FontId::proportional(11.0),
-                    palette::TEXT_MUTED,
-                );
-                if resp.clicked() {
-                    picked = Some(mode);
                 }
             }
         });
@@ -1645,38 +1625,10 @@ mod tests {
         assert!(!composing, "empty preedit ends composition");
     }
 
-    #[test]
-    fn mode_labels_follow_run_control_vocabulary() {
-        assert_eq!(
-            mode_short_label(StepMode::SemanticStep, Tier::Wide),
-            "Semantic Step"
-        );
-        assert_eq!(
-            mode_short_label(StepMode::MutationGate, Tier::Wide),
-            "Mutation Gate"
-        );
-        assert_eq!(
-            mode_short_label(StepMode::SemanticStep, Tier::Medium),
-            "Semantic"
-        );
-        assert_eq!(
-            mode_short_label(StepMode::SemanticStep, Tier::Compact),
-            "Sem"
-        );
-        assert_eq!(mode_short_label(StepMode::ToolStep, Tier::Compact), "Tool");
-        assert_eq!(
-            mode_short_label(StepMode::MutationGate, Tier::Medium),
-            "Gate"
-        );
-    }
-
     fn model(busy: bool, tier: Tier) -> ComposerModel<'static> {
         ComposerModel {
             busy,
             ready: true,
-            mode: Some(StepMode::MutationGate),
-            mode_enabled: true,
-            mode_tooltip: String::new(),
             model_label: "grok-4-0709-very-long-model-name".into(),
             model_tooltip: String::new(),
             controls: ComposerControls {
@@ -1686,6 +1638,7 @@ mod tests {
                 fast_model: "grok-4-fast-non-reasoning".into(),
                 context_used: 20_000,
                 context_window: 256_000,
+                context_window_max: 256_000,
                 context_pack_chars: 4_000,
                 turn_model: String::new(),
                 fast_active: false,
@@ -1974,7 +1927,7 @@ mod tests {
         let mut h = Harness::new(900.0);
         let m = model(false, Tier::Wide);
         let out = h.frame(&m, vec![], false);
-        let pill = out.left_rects[1];
+        let pill = out.left_rects[0];
         assert!(!out.open_run_settings);
         let click = |pressed| Event::PointerButton {
             pos: pill.center(),
@@ -2076,13 +2029,314 @@ mod tests {
     }
 
     #[test]
-    fn custom_model_id_rejects_empty_and_control_characters() {
+    fn context_window_options_filter_and_cap_to_model_max() {
+        assert_eq!(context_window_options(128_000), vec![128_000]);
+        assert_eq!(context_window_options(200_000), vec![128_000, 200_000]);
+        assert_eq!(context_window_options(256_000), vec![128_000, 256_000]);
         assert_eq!(
-            custom_model_id("  grok-custom  ").as_deref(),
-            Some("grok-custom")
+            context_window_options(1_000_000),
+            vec![128_000, 256_000, 512_000, 1_000_000]
         );
-        assert!(custom_model_id("   ").is_none());
-        assert!(custom_model_id("bad\nid").is_none());
-        assert!(custom_model_id(&"x".repeat(201)).is_none());
+        assert_eq!(
+            context_window_options(2_000_000),
+            vec![128_000, 256_000, 512_000, 1_000_000, 2_000_000]
+        );
+        assert_eq!(format_context_window(128_000), "128K");
+        assert_eq!(format_context_window(256_000), "256K");
+        assert_eq!(format_context_window(512_000), "512K");
+        assert_eq!(format_context_window(1_000_000), "1M");
+        assert_eq!(format_context_window(2_000_000), "2M");
+    }
+
+    #[test]
+    fn composer_layout_has_pull_clean_left_of_rebuild_context_window_and_no_hints_or_step() {
+        let mut h = Harness::new(900.0);
+        let mut m = model(false, Tier::Wide);
+        m.model_label = "gemini-4-neon".into();
+        m.controls.provider = "gemini".into();
+        m.controls.context_used = 130_000;
+        m.controls.context_window = 256_000;
+        m.controls.context_window_max = 1_000_000;
+
+        let t = Tokens::default();
+        let mut comp_out = ComposerOutput::default();
+        let full = h.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let row_h = ui.fonts(|f| f.row_height(&text_font()));
+                    let metrics = layout::composer_metrics(h.state.rows, row_h, 700.0);
+                    let w = layout::column_width(ui.available_width());
+                    comp_out = show(ui, &t, &m, &mut h.state, &mut h.draft, false, metrics, w);
+                });
+            },
+        );
+
+        let mut text_positions: Vec<(String, Rect)> = Vec::new();
+        let mut bordered_pills: Vec<Rect> = Vec::new();
+        for clipped in &full.shapes {
+            match &clipped.shape {
+                Shape::Text(ts) => {
+                    text_positions.push((
+                        ts.galley.text().to_string(),
+                        Rect::from_min_size(ts.pos, ts.galley.size()),
+                    ));
+                }
+                Shape::Rect(r) if r.stroke.width >= 0.9 && r.rect.height() <= 28.0 => {
+                    bordered_pills.push(r.rect);
+                }
+                _ => {}
+            }
+        }
+        let texts: Vec<&str> = text_positions.iter().map(|(s, _)| s.as_str()).collect();
+
+        // 1. Pull & Clean sits immediately to the left of Rebuild.
+        let pull_rect = text_positions
+            .iter()
+            .find(|(s, _)| s == "Pull & Clean")
+            .map(|(_, r)| *r)
+            .expect("Pull & Clean pill must render");
+        let rebuild_rect = text_positions
+            .iter()
+            .find(|(s, _)| s == "Rebuild")
+            .map(|(_, r)| *r)
+            .expect("Rebuild pill must render");
+        assert!(
+            pull_rect.right() < rebuild_rect.left(),
+            "Pull & Clean ({pull_rect:?}) must sit to the left of Rebuild ({rebuild_rect:?})"
+        );
+
+        // 2. No send/newline keybind hints in the footer.
+        assert!(
+            !texts
+                .iter()
+                .any(|s| *s == "send" || *s == "newline" || *s == "Shift" || *s == "queue"),
+            "static keybind hints must be removed: {texts:?}"
+        );
+
+        // 3. No duplicate Semantic Step / Mutation Gate dropdown in composer toolbar.
+        assert!(
+            !texts
+                .iter()
+                .any(|s| s.contains("Semantic") || s.contains("Mutation Gate")),
+            "duplicate step selector must be removed: {texts:?}"
+        );
+
+        // 4. Model selector pill has balanced padding and >= 7px clear gap before chevron.
+        let model_pill_rect = comp_out.left_rects[0];
+        let model_text_rect = text_positions
+            .iter()
+            .find(|(s, _)| s == "gemini-4-neon")
+            .map(|(_, r)| *r)
+            .expect("model label must render");
+        let same_rect = |a: Rect, b: Rect| {
+            (a.left() - b.left()).abs() <= 1.0
+                && (a.right() - b.right()).abs() <= 1.0
+                && (a.top() - b.top()).abs() <= 1.0
+                && (a.bottom() - b.bottom()).abs() <= 1.0
+        };
+        assert!(
+            bordered_pills
+                .iter()
+                .any(|r| same_rect(*r, model_pill_rect)),
+            "model selector must have a crisp 1px border"
+        );
+        let chevron_left = model_pill_rect.right() - DROPDOWN_PAD_R - DROPDOWN_CHEVRON_W;
+        assert!(
+            chevron_left - model_text_rect.right() >= 7.0,
+            "model name must not collide with chevron: pill={model_pill_rect:?} text={model_text_rect:?} chevron_left={chevron_left}"
+        );
+
+        // 5. Context Window selector sits between Model selector and Fast|High with matching height & border.
+        let ctx_pill_rect = comp_out.left_rects[1];
+        let fast_rect = comp_out.left_rects[2];
+        assert!(
+            model_pill_rect.right() <= ctx_pill_rect.left()
+                && ctx_pill_rect.right() <= fast_rect.left(),
+            "context window pill ({ctx_pill_rect:?}) must sit between model ({model_pill_rect:?}) and Fast ({fast_rect:?})"
+        );
+        assert!(
+            (model_pill_rect.height() - ctx_pill_rect.height()).abs() <= 0.5,
+            "context window pill height must match model selector"
+        );
+        assert!(
+            bordered_pills.iter().any(|r| same_rect(*r, ctx_pill_rect)),
+            "context window pill must share 1px border"
+        );
+        assert!(
+            texts.contains(&"256K"),
+            "active context window label must render: {texts:?}"
+        );
+
+        // 6. Context usage ring reflects selected 256K window (130K / 256K = 51%).
+        assert!(
+            texts.contains(&"51%"),
+            "context usage ring must reflect selected 256K context window: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn model_selector_dropdown_omits_custom_model_id() {
+        let mut h = Harness::new(900.0);
+        h.state.model_menu_open = true;
+        let mut m = model(false, Tier::Wide);
+        m.model_label = "gemini-4-neon".into();
+        m.controls.provider = "gemini".into();
+        let t = Tokens::default();
+        let full = h.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let row_h = ui.fonts(|f| f.row_height(&text_font()));
+                    let metrics = layout::composer_metrics(h.state.rows, row_h, 700.0);
+                    let w = layout::column_width(ui.available_width());
+                    let _ = show(ui, &t, &m, &mut h.state, &mut h.draft, false, metrics, w);
+                });
+            },
+        );
+        let texts: Vec<String> = full
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !texts
+                .iter()
+                .any(|s| s.to_ascii_lowercase().contains("custom model")),
+            "Custom model id option must be removed: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn clicking_pull_clean_and_rebuild_immediately_emit_quick_send() {
+        for (label, expected) in [
+            ("Pull & Clean", PULL_AND_CLEAN_PROMPT),
+            ("Rebuild", REBUILD_PROMPT),
+        ] {
+            let mut h = Harness::new(900.0);
+            h.draft = "keep my draft".into();
+            let m = model(false, Tier::Wide);
+            let t = Tokens::default();
+
+            let full = h.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let row_h = ui.fonts(|f| f.row_height(&text_font()));
+                        let metrics = layout::composer_metrics(h.state.rows, row_h, 700.0);
+                        let w = layout::column_width(ui.available_width());
+                        let _ = show(ui, &t, &m, &mut h.state, &mut h.draft, false, metrics, w);
+                    });
+                },
+            );
+            let center = full
+                .shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    Shape::Text(ts) if ts.galley.text() == label => {
+                        Some(Rect::from_min_size(ts.pos, ts.galley.size()).center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label} button must render"));
+
+            let click = |pressed| Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            h.frame(&m, vec![Event::PointerMoved(center), click(true)], false);
+            let out = h.frame(&m, vec![Event::PointerMoved(center), click(false)], false);
+            assert_eq!(out.quick_send.as_deref(), Some(expected));
+            assert_eq!(h.draft, "keep my draft", "draft must stay untouched");
+        }
+    }
+
+    #[test]
+    fn selecting_context_window_tier_emits_set_context_window() {
+        let mut h = Harness::new(900.0);
+        let mut m = model(false, Tier::Wide);
+        m.model_label = "gemini-4-neon".into();
+        m.controls.provider = "gemini".into();
+        m.controls.context_window = 1_000_000;
+        m.controls.context_window_max = 1_000_000;
+
+        let out = h.frame(&m, vec![], false);
+        let ctx_pill = out.left_rects[1];
+        let click = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(
+            &m,
+            vec![
+                Event::PointerMoved(ctx_pill.center()),
+                click(ctx_pill.center(), true),
+            ],
+            false,
+        );
+        let _ = h.frame(
+            &m,
+            vec![
+                Event::PointerMoved(ctx_pill.center()),
+                click(ctx_pill.center(), false),
+            ],
+            false,
+        );
+        assert!(h.state.context_menu_open);
+
+        let t = Tokens::default();
+        let full = h.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let row_h = ui.fonts(|f| f.row_height(&text_font()));
+                    let metrics = layout::composer_metrics(h.state.rows, row_h, 700.0);
+                    let w = layout::column_width(ui.available_width());
+                    let _ = show(ui, &t, &m, &mut h.state, &mut h.draft, false, metrics, w);
+                });
+            },
+        );
+        let opt_center = full
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Text(ts) if ts.galley.text() == "512K" => {
+                    Some(Rect::from_min_size(ts.pos, ts.galley.size()).center())
+                }
+                _ => None,
+            })
+            .expect("512K option must appear in context window menu");
+
+        h.frame(
+            &m,
+            vec![Event::PointerMoved(opt_center), click(opt_center, true)],
+            false,
+        );
+        let picked = h.frame(
+            &m,
+            vec![Event::PointerMoved(opt_center), click(opt_center, false)],
+            false,
+        );
+        assert_eq!(picked.set_context_window, Some(512_000));
+        assert!(!h.state.context_menu_open);
     }
 }

@@ -340,6 +340,8 @@ struct HostState {
     model_baseline: String,
     /// Reasoning effort paired with `model_baseline`.
     effort_baseline: String,
+    /// Context window override paired with `model_baseline`.
+    context_window_baseline: Option<u32>,
     /// When true, New chat keeps the composer session override.
     composer_pinned: bool,
     /// When true, the next turn uses `fast_model` without replacing the session model.
@@ -476,6 +478,7 @@ impl HostState {
         let default_budget = model.max_rounds;
         let model_baseline = model.model.clone();
         let effort_baseline = model.reasoning_effort.clone();
+        let context_window_baseline = model.context_window_tokens;
         let github_install_path = workspace.join(".petard").join("github_installation.json");
         Self {
             status: HostStatus::Idle,
@@ -493,6 +496,7 @@ impl HostState {
             last_prompt_tokens: None,
             model_baseline,
             effort_baseline,
+            context_window_baseline,
             composer_pinned: false,
             composer_fast: false,
             turn_model: None,
@@ -676,6 +680,7 @@ impl HostState {
         if !self.composer_pinned {
             self.model.model = self.model_baseline.clone();
             self.model.reasoning_effort = self.effort_baseline.clone();
+            self.model.context_window_tokens = self.context_window_baseline;
         }
     }
 
@@ -728,6 +733,7 @@ impl HostState {
             "base_url",
             "max_rounds",
             "reasoning_effort",
+            "context_window_tokens",
         ]
         .iter()
         .any(|key| obj.contains_key(*key));
@@ -740,6 +746,7 @@ impl HostState {
                     self.model.apply_public(body)?;
                     self.model_baseline = self.model.model.clone();
                     self.effort_baseline = self.model.reasoning_effort.clone();
+                    self.context_window_baseline = self.model.context_window_tokens;
                     self.turn_model = None;
                     self.turn_effort = None;
                     if sets_model {
@@ -789,6 +796,7 @@ impl HostState {
             .ok_or_else(|| "JSON object required".to_string())?;
         let restore_model = obj.get("model").is_some_and(Value::is_null);
         let restore_effort = obj.get("reasoning_effort").is_some_and(Value::is_null);
+        let restore_cw = obj.get("context_window_tokens").is_some_and(Value::is_null);
         let mut filtered = body.clone();
         if let Some(copy) = filtered.as_object_mut() {
             if restore_model {
@@ -796,6 +804,9 @@ impl HostState {
             }
             if restore_effort {
                 copy.remove("reasoning_effort");
+            }
+            if restore_cw {
+                copy.remove("context_window_tokens");
             }
             copy.remove("scope");
             copy.remove("pin");
@@ -809,6 +820,7 @@ impl HostState {
                 "base_url",
                 "max_rounds",
                 "reasoning_effort",
+                "context_window_tokens",
             ]
             .iter()
             .any(|key| copy.contains_key(*key))
@@ -825,9 +837,24 @@ impl HostState {
         if restore_effort {
             self.model.reasoning_effort = self.effort_baseline.clone();
         }
+        if restore_cw {
+            self.model.context_window_tokens = self.context_window_baseline;
+        }
         self.turn_model = None;
         self.turn_effort = None;
         Ok(())
+    }
+
+    fn active_context_window_max(&self) -> u32 {
+        provider::context_window_tokens(self.active_model_id())
+    }
+
+    fn active_context_window_tokens(&self) -> u32 {
+        let max = self.active_context_window_max();
+        self.model
+            .context_window_tokens
+            .filter(|&cw| cw > 0)
+            .map_or(max, |cw| cw.min(max))
     }
 
     fn snapshot(&self) -> Value {
@@ -845,7 +872,6 @@ impl HostState {
             "fast_model_rounds": self.fast_model_rounds,
             "host_local_mechanical_ops": self.host_local_mechanical_ops,
             "last_context_pack_chars": self.last_context_pack_chars,
-            "context_window_tokens": provider::context_window_tokens(self.active_model_id()),
             "context_used_tokens": provider::context_used_tokens(
                 self.last_prompt_tokens,
                 self.last_context_pack_chars,
@@ -879,7 +905,6 @@ impl HostState {
             "run": self.run_json(),
             "chat_rev": self.chat_rev,
             "project_rev": self.project_rev,
-            "agent_id": DEFAULT_AGENT_ID,
         });
         let (agents_snap, lease_snap) = self
             .multiagent
@@ -887,6 +912,15 @@ impl HostState {
             .map(|r| (r.snapshot_agents(), r.snapshot_lease()))
             .unwrap_or_default();
         if let Some(obj) = snap.as_object_mut() {
+            obj.insert("agent_id".into(), json!(DEFAULT_AGENT_ID));
+            obj.insert(
+                "context_window_tokens".into(),
+                json!(self.active_context_window_tokens()),
+            );
+            obj.insert(
+                "context_window_max_tokens".into(),
+                json!(self.active_context_window_max()),
+            );
             obj.insert("model_baseline".into(), json!(self.model_baseline));
             obj.insert("model_pinned".into(), json!(self.composer_pinned));
             obj.insert("turn_model".into(), json!(self.turn_model));
@@ -4549,6 +4583,7 @@ pub(crate) mod tests {
             model: "m".into(),
             fast_model: String::new(),
             reasoning_effort: String::new(),
+            context_window_tokens: None,
             max_rounds: 2,
             scripted_opt_in: false,
             script_queue: std::sync::Arc::new(std::sync::Mutex::new(
@@ -4576,12 +4611,57 @@ pub(crate) mod tests {
         let with_session = st.snapshot().to_string();
         assert!(!with_session.contains("ghp_snapshot_sentinel"));
         assert_eq!(snap["context_window_tokens"], 256_000);
+        assert_eq!(snap["context_window_max_tokens"], 256_000);
         assert_eq!(snap["context_used_tokens"], 12_000);
         assert_eq!(snap["model"], "grok-4.7");
         assert_eq!(snap["reasoning_effort"], "high");
         assert_eq!(snap["model_baseline"], "grok-4.7");
         assert_eq!(snap["model_pinned"], false);
         assert!(snap["turn_model"].is_null());
+    }
+
+    #[test]
+    fn session_context_window_patch_persists_clamps_and_resets_when_unpinned() {
+        let mut cfg = model(true);
+        cfg.label = "gemini".into();
+        cfg.model = "gemini-4-neon".into();
+        let mut st = HostState::new("http://127.0.0.1:1".into(), std::env::temp_dir(), cfg);
+        assert_eq!(st.snapshot()["context_window_tokens"], 1_000_000);
+        assert_eq!(st.snapshot()["context_window_max_tokens"], 1_000_000);
+
+        st.apply_model_post(&json!({
+            "scope": "session",
+            "context_window_tokens": 256_000
+        }))
+        .unwrap();
+        assert_eq!(st.snapshot()["context_window_tokens"], 256_000);
+        assert_eq!(st.snapshot()["context_window_max_tokens"], 1_000_000);
+
+        // Values above model max clamp cleanly to model max.
+        st.apply_model_post(&json!({
+            "scope": "session",
+            "context_window_tokens": 2_000_000
+        }))
+        .unwrap();
+        assert_eq!(st.snapshot()["context_window_tokens"], 1_000_000);
+
+        // Switching to a smaller-window model clamps the saved override.
+        st.apply_model_post(&json!({
+            "scope": "session",
+            "context_window_tokens": 512_000
+        }))
+        .unwrap();
+        st.apply_model_post(&json!({
+            "scope": "session",
+            "model": "gpt-4o-mini"
+        }))
+        .unwrap();
+        assert_eq!(st.snapshot()["context_window_tokens"], 128_000);
+        assert_eq!(st.snapshot()["context_window_max_tokens"], 128_000);
+
+        // Unpinned clear_chat_overrides returns to the baseline model & window.
+        st.clear_chat_overrides();
+        assert_eq!(st.snapshot()["context_window_tokens"], 1_000_000);
     }
 
     #[test]

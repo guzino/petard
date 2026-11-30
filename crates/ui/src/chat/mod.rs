@@ -64,6 +64,8 @@ pub enum ChatAction {
     OpenRunSettings,
     SetModel(composer::ScopedValue),
     SetEffort(composer::ScopedValue),
+    /// Set active session context window limit (in tokens).
+    SetContextWindow(u32),
     /// Keep or drop the session override on New chat.
     SetPin(bool),
     /// Use the fast model for the session, or return to the session model.
@@ -106,6 +108,8 @@ pub struct ChatViewState {
     pub active_popup: Option<popups::ChatPopup>,
     /// Subtle flat IDE toast pill anchored bottom-right inside the chat well.
     pub local_toast: Option<(String, Instant)>,
+    /// Optimistic per-session context window override applied until the host status reflects it.
+    pub pending_context_window: Option<u32>,
     /// Last `transport::stop_dispatch_seq` folded into the queue.
     seen_stop_seq: u64,
 }
@@ -121,7 +125,9 @@ impl ChatViewState {
 pub struct ChatPage<'a> {
     pub chat: &'a ChatState,
     pub run: Option<&'a RunSnapshot>,
+    #[allow(dead_code)]
     pub mode_enabled: bool,
+    #[allow(dead_code)]
     pub mode_tooltip: String,
     pub stop_enabled: bool,
     pub model_label: String,
@@ -702,9 +708,6 @@ pub fn draw_agents_page(
         let cm = composer::ComposerModel {
             busy,
             ready,
-            mode: page.run.map(|r| r.mode),
-            mode_enabled: page.mode_enabled,
-            mode_tooltip: page.mode_tooltip.clone(),
             model_label: page.model_label.clone(),
             model_tooltip: page.model_tooltip.clone(),
             controls: page.controls.clone(),
@@ -729,9 +732,6 @@ pub fn draw_agents_page(
         if out.stop {
             actions.push(ChatAction::Stop);
         }
-        if let Some(mode) = out.set_mode {
-            actions.push(ChatAction::SetMode(mode));
-        }
         if out.open_run_settings {
             actions.push(ChatAction::OpenRunSettings);
         }
@@ -740,6 +740,9 @@ pub fn draw_agents_page(
         }
         if let Some(effort) = out.set_effort.clone() {
             actions.push(ChatAction::SetEffort(effort));
+        }
+        if let Some(tokens) = out.set_context_window {
+            actions.push(ChatAction::SetContextWindow(tokens));
         }
         if let Some(pin) = out.set_pin {
             actions.push(ChatAction::SetPin(pin));
@@ -750,9 +753,22 @@ pub fn draw_agents_page(
         if out.summarize {
             actions.push(ChatAction::SummarizeContext);
         }
-        if out.rebuild_and_launch {
-            view.show_toast("petard.rebuild_and_launch()");
-            actions.push(ChatAction::RebuildAndLaunch);
+        if let Some(prompt) = out.quick_send.clone() {
+            view.active_tab_id = "primary".into();
+            if !ready {
+                view.show_toast("Start a chat session first");
+            } else if busy {
+                match turn_id {
+                    Some(tid) => client::steer(Arc::clone(slot), prompt, tid.to_string()),
+                    None => {
+                        view.queue.push(&prompt);
+                        view.show_toast("Queued message for next turn");
+                    }
+                }
+            } else {
+                view.stream.request_jump();
+                client::send_message(Arc::clone(slot), prompt);
+            }
         }
         if out.open_diff {
             view.show_toast("petard.open_diff()");
@@ -1684,7 +1700,7 @@ mod tests {
         assert!(focused(&ctx), "Esc closes the popover first");
         assert_eq!(draft, "/");
 
-        view.composer.mode_menu_open = true;
+        view.composer.context_menu_open = true;
         page_frame(
             &ctx,
             size,
@@ -1705,8 +1721,8 @@ mod tests {
             false,
             vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
         );
-        assert!(!view.composer.mode_menu_open);
-        assert!(focused(&ctx), "Esc closes the mode menu first");
+        assert!(!view.composer.context_menu_open);
+        assert!(focused(&ctx), "Esc closes the context window menu first");
 
         page_frame(
             &ctx,
