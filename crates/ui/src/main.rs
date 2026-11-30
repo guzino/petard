@@ -2242,6 +2242,14 @@ impl PetardApp {
                                             self.review_view.reopen_from_collapsed();
                                         }
                                     }
+                                    chat::stream::StreamDeepLink::FilePath { path, line } => {
+                                        ws.chat_view.active_popup =
+                                            Some(chat::popups::ChatPopup::open_file(
+                                                ws.chat_view.stream.workspace_root.as_deref(),
+                                                path,
+                                                line,
+                                            ));
+                                    }
                                 }
                             }
                         }
@@ -2333,6 +2341,30 @@ impl PetardApp {
                     }
                 }
                 chat::ChatAction::InspectGate => inspect_pending_write(ws, &self.run_store),
+                chat::ChatAction::OpenDiff(_path) => {
+                    if self.review_view.mode == ReviewMode::Collapsed {
+                        self.review_view.reopen_from_collapsed();
+                    }
+                }
+                chat::ChatAction::OpenConsole(op_id) => {
+                    if let Some(id) = op_id {
+                        ws.console_flash = Some(ConsoleFlash::new(id, String::new()));
+                    }
+                    ws.nav = NavId::Console;
+                }
+                chat::ChatAction::OpenSettings => {
+                    let cur = self.settings.get();
+                    self.settings_modal.open_to(SettingsCategory::Run, &cur);
+                }
+                chat::ChatAction::RebuildAndLaunch => {
+                    self.toast = Some((
+                        "Rebuild & Launch queued — run from agent or Console".into(),
+                        Instant::now(),
+                    ));
+                }
+                chat::ChatAction::Toast(msg) => {
+                    self.toast = Some((msg, Instant::now()));
+                }
             }
         }
         for act in memory_actions {

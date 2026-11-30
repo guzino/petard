@@ -12,31 +12,39 @@
 #[path = "markdown.rs"]
 pub mod markdown;
 
-use super::client::{is_ready_banner, ChatMessage, ChatToolStep, GateResolution};
+use super::artifacts::{self, ArtifactImageCache};
+use super::client::{
+    is_ready_banner, ChatMessage, ChatReplyQuote, ChatToolStep, GateResolution, ThinkingSegment,
+};
+use super::flame;
 use super::layout;
+use super::palette;
+use super::popups::{self, ActiveTextSelection, SelectionPopoverState};
 use super::reveal::{RevealTracker, REVEAL_REPAINT};
 use super::timeline::{self, TimelineLink};
+use super::turn_rail::{self, TurnRailEntry, TurnRailState, RAIL_COL_W};
 use crate::icons;
 use crate::theme::Tokens;
 use crate::transport::{PauseBoundary, PauseReason, RunSnapshot, RunState, RunSubstate};
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Rect, RichText, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
+    self, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Pos2, Rect, RichText, Sense,
+    Stroke, Ui, Vec2,
 };
 use markdown::DeepLinkToken;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// Fill of user messages (no stroke).
-pub const USER_MSG_BG: Color32 = Color32::from_rgb(0x14, 0x19, 0x23);
+/// Fill of user messages (Flat Obsidian-Neon `SURFACE_2`, zero stroke).
+pub const USER_MSG_BG: Color32 = palette::SURFACE_2;
 /// Transcript length above which viewport culling activates to keep long sessions at 60 fps.
 pub const CULL_THRESHOLD: usize = 100;
 const DEFAULT_EST_MSG_H: f32 = 72.0;
 const CULL_OVERSCAN_PX: f32 = 420.0;
 const TURN_GAP: f32 = 20.0;
 const BOTTOM_PAD: f32 = 16.0;
-const USER_MAX_FRAC: f32 = 0.82;
+const USER_MAX_FRAC: f32 = 0.76;
 const PILL_H: f32 = 28.0;
 const COPY_FLASH: Duration = Duration::from_millis(1400);
 
@@ -46,6 +54,26 @@ pub enum StreamDeepLink {
     MemoryAddr { raw: String, addr: u64 },
     ConsoleOp { op_id: String, tool: String },
     ReviewRev(u32),
+    FilePath { path: String, line: Option<usize> },
+}
+
+/// Extra Flat Obsidian-Neon actions emitted from stream turns (artifacts, reply, popups).
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamAction {
+    ReplyTo(ChatReplyQuote),
+    OpenDiff(Option<String>),
+    OpenImagePopup {
+        title: String,
+        path: String,
+    },
+    OpenThinkingPopup {
+        title: String,
+        model: String,
+        segments: Vec<ThinkingSegment>,
+        total_ms: u64,
+    },
+    RebuildAndLaunch,
+    Toast(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,8 +126,22 @@ pub struct StreamState {
     pending_reuse: Option<String>,
     /// Deep links clicked during the current frame, drained by `main.rs`.
     pending_links: Vec<StreamDeepLink>,
+    /// Extra UI actions (Reply, Diff View, Image Popup, Thinking Popup, Launch, Toast).
+    pending_actions: Vec<StreamAction>,
     /// Incremental reveal tracker for newly arriving assistant text responses.
     pub reveal: RevealTracker,
+    /// Semantic Turn-Rail scrollbar state & violet turn-flash timer.
+    pub rail: TurnRailState,
+    /// One-shot vertical scroll offset target (from Turn Rail click/drag or Reply tag jump).
+    pending_scroll_y: Option<f32>,
+    /// Workspace root for resolving SVG/image artifact previews.
+    pub workspace_root: Option<PathBuf>,
+    /// Cached GPU textures for inline image/SVG artifacts.
+    pub image_cache: ArtifactImageCache,
+    /// Floating text-selection popover state (`↩ Reply` / `Copy`).
+    pub selection_popover: SelectionPopoverState,
+    /// Active model name fallback shown on assistant headers when `msg.model` is absent.
+    pub active_model_label: String,
 }
 
 impl Default for StreamState {
@@ -126,7 +168,14 @@ impl Default for StreamState {
             running_step: None,
             pending_reuse: None,
             pending_links: Vec::new(),
+            pending_actions: Vec::new(),
             reveal: RevealTracker::default(),
+            rail: TurnRailState::default(),
+            pending_scroll_y: None,
+            workspace_root: None,
+            image_cache: ArtifactImageCache::default(),
+            selection_popover: SelectionPopoverState::default(),
+            active_model_label: String::new(),
         }
     }
 }
@@ -209,11 +258,20 @@ impl StreamState {
     pub fn take_pending_links(&mut self) -> Vec<StreamDeepLink> {
         std::mem::take(&mut self.pending_links)
     }
+
+    pub fn push_deep_link(&mut self, link: StreamDeepLink) {
+        self.pending_links.push(link);
+    }
+
+    pub fn take_pending_actions(&mut self) -> Vec<StreamAction> {
+        std::mem::take(&mut self.pending_actions)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct StreamGeom {
     pub col_w: f32,
+    #[allow(dead_code)]
     pub side_pad: f32,
 }
 
@@ -272,12 +330,63 @@ pub fn show(
     geom: StreamGeom,
     state: &mut StreamState,
 ) {
+    // Enable native text selection inside chat messages for the floating selection popover.
+    ui.style_mut().interaction.selectable_labels = true;
+
+    let stage_rect = ui.available_rect_before_wrap();
+    let show_rail =
+        stage_rect.width() >= 220.0 && stage_rect.height() >= 80.0 && !messages.is_empty();
+    let rail_w = if show_rail { RAIL_COL_W } else { 0.0 };
+    let col_right = (stage_rect.left() + geom.side_pad + geom.col_w).min(stage_rect.right());
+    let rail_in_gutter = show_rail && (stage_rect.right() - col_right) >= rail_w + 2.0;
+    let (scroll_rect, rail_rect, geom) = if !show_rail {
+        (stage_rect, Rect::NOTHING, geom)
+    } else if rail_in_gutter {
+        let s_rect = Rect::from_min_max(
+            stage_rect.min,
+            Pos2::new(
+                (stage_rect.right() - rail_w).max(stage_rect.left() + 40.0),
+                stage_rect.bottom(),
+            ),
+        );
+        let r_rect =
+            Rect::from_min_max(Pos2::new(s_rect.right(), stage_rect.top()), stage_rect.max);
+        (s_rect, r_rect, geom)
+    } else {
+        // Place the Turn Rail strictly inside `col_right` so narrow/docked panes never paint
+        // past the column edge.
+        let r_left = (col_right - rail_w).max(stage_rect.left() + 40.0);
+        let s_rect = Rect::from_min_max(stage_rect.min, Pos2::new(r_left, stage_rect.bottom()));
+        let r_rect = Rect::from_min_max(
+            Pos2::new(r_left, stage_rect.top()),
+            Pos2::new(col_right, stage_rect.bottom()),
+        );
+        let inner_col_w = (geom.col_w - rail_w - 4.0).max(120.0);
+        (
+            s_rect,
+            r_rect,
+            StreamGeom {
+                col_w: inner_col_w,
+                side_pad: geom.side_pad,
+            },
+        )
+    };
+
     let jump = std::mem::take(&mut state.jump_requested);
+    let explicit_scroll = state.pending_scroll_y.take();
     let mut area = egui::ScrollArea::vertical()
         .id_salt(("agents_chat_log", session_id))
         .auto_shrink([false, false])
-        .stick_to_bottom(true);
-    if jump {
+        .scroll_bar_visibility(if show_rail {
+            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+        } else {
+            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+        })
+        .stick_to_bottom(explicit_scroll.is_none() && !state.rail.dragging);
+    if let Some(target_y) = explicit_scroll {
+        area = area.vertical_scroll_offset(target_y.max(0.0));
+        state.pin_to_bottom = false;
+    } else if jump {
         // Jump without animation to last frame's end: an animated scroll reads back as
         // "not at bottom" and unpins again, and egui does not clamp an oversized offset.
         area = area.vertical_scroll_offset(state.max_offset());
@@ -304,6 +413,62 @@ pub fn show(
         reduce_motion,
     );
 
+    // Build proportional Turn Rail metadata from measured/estimated turn heights.
+    let mut rail_entries: Vec<TurnRailEntry> = Vec::new();
+    {
+        let mut cursor_y = 0.0_f32;
+        let mut turn_num = 0usize;
+        for (i, m) in messages.iter().enumerate() {
+            if is_ready_banner(m) {
+                continue;
+            }
+            let h = state
+                .measured_heights
+                .get(&msg_key(i, m))
+                .copied()
+                .unwrap_or(DEFAULT_EST_MSG_H + TURN_GAP)
+                .max(16.0);
+            if m.role != "system" {
+                turn_num += 1;
+                let is_user = m.role == "user";
+                let last = Some(i) == last_assistant_idx;
+                let open_promise = last && state.turn_continuing && is_open_promise(m);
+                let is_live = !is_user
+                    && last
+                    && (m.is_placeholder() || open_promise || state.waiting_model_since.is_some());
+                let diff_stats = if is_user {
+                    None
+                } else {
+                    artifacts::turn_diff_stats(&m.tool_steps)
+                };
+                let has_error = !is_user
+                    && m.tool_steps
+                        .iter()
+                        .any(|s| s.status.as_deref() == Some("error"));
+                let has_pass = !is_user && artifacts::turn_has_passing_strip(&m.tool_steps);
+                let snippet = if m.text.trim().is_empty() && is_live {
+                    "Working…".to_string()
+                } else {
+                    m.text.clone()
+                };
+                rail_entries.push(TurnRailEntry {
+                    msg_idx: i,
+                    turn_num,
+                    is_user,
+                    y_start: cursor_y,
+                    height: h,
+                    snippet,
+                    has_diff: diff_stats.is_some(),
+                    diff_stats,
+                    has_error,
+                    has_pass,
+                    is_live,
+                });
+            }
+            cursor_y += h;
+        }
+    }
+
     let (render_range, top_spacer, bottom_spacer) = if messages.len() > CULL_THRESHOLD {
         let est_heights: Vec<f32> = messages
             .iter()
@@ -321,7 +486,7 @@ pub fn show(
         let vp_h = if state.last_viewport_h > 1.0 {
             state.last_viewport_h
         } else {
-            ui.available_height().max(240.0)
+            scroll_rect.height().max(240.0)
         };
         let scroll_y = if state.pin_to_bottom || jump {
             (total_est - vp_h).max(0.0)
@@ -334,48 +499,119 @@ pub fn show(
     };
     state.last_rendered_range = render_range.clone();
 
-    let out = area.show(ui, |ui| {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(geom.side_pad);
-            ui.vertical(|ui| {
-                ui.set_width(geom.col_w);
-                ui.spacing_mut().item_spacing.y = 6.0;
-                if top_spacer > 0.0 {
-                    ui.add_space(top_spacer);
-                }
-                let first_shown = messages.iter().position(|m| !is_ready_banner(m));
-                for i in render_range.clone() {
-                    let msg = &messages[i];
-                    if is_ready_banner(msg) {
-                        state.measured_heights.insert(msg_key(i, msg), 0.0);
-                        continue;
-                    }
-                    let before_y = ui.cursor().top();
-                    ui.add_space(if Some(i) == first_shown {
-                        12.0
-                    } else {
-                        TURN_GAP
+    let inner_col_w = geom.col_w.min((scroll_rect.width() - 16.0).max(80.0));
+    let inner_side_pad = ((scroll_rect.width() - inner_col_w) * 0.5).max(8.0);
+
+    let out = ui
+        .allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(scroll_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.set_min_size(scroll_rect.size());
+                area.show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(inner_side_pad);
+                        ui.vertical(|ui| {
+                            ui.set_width(inner_col_w);
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            if top_spacer > 0.0 {
+                                ui.add_space(top_spacer);
+                            }
+                            let first_shown = messages.iter().position(|m| !is_ready_banner(m));
+                            for i in render_range.clone() {
+                                let msg = &messages[i];
+                                if is_ready_banner(msg) {
+                                    state.measured_heights.insert(msg_key(i, msg), 0.0);
+                                    continue;
+                                }
+                                let before_y = ui.cursor().top();
+                                ui.add_space(if Some(i) == first_shown {
+                                    12.0
+                                } else {
+                                    TURN_GAP
+                                });
+                                let turn_top = ui.cursor().top();
+                                let last = Some(i) == last_assistant_idx;
+                                let open_promise =
+                                    last && state.turn_continuing && is_open_promise(msg);
+                                let is_active_assistant = last
+                                    && (msg.is_placeholder()
+                                        || open_promise
+                                        || state.waiting_model_since.is_some());
+                                message(
+                                    ui,
+                                    t,
+                                    i,
+                                    msg,
+                                    inner_col_w,
+                                    is_active_assistant,
+                                    messages,
+                                    state,
+                                );
+                                let turn_bot = ui.cursor().top();
+                                let turn_rect = Rect::from_min_max(
+                                    Pos2::new(ui.min_rect().left() - 8.0, turn_top - 4.0),
+                                    Pos2::new(
+                                        ui.min_rect().left() + inner_col_w + 8.0,
+                                        turn_bot + 4.0,
+                                    ),
+                                );
+                                // 0.9s violet turn-flash highlight after rail/reply jump.
+                                let flash_a = state.rail.flash_alpha(i, ui.ctx(), reduce_motion);
+                                if flash_a > 0.004 {
+                                    ui.painter().rect_filled(
+                                        turn_rect,
+                                        palette::R_CARD,
+                                        Color32::from_rgba_unmultiplied(
+                                            0x7C,
+                                            0x4D,
+                                            0xFF,
+                                            (flash_a * 255.0) as u8,
+                                        ),
+                                    );
+                                }
+                                // Track pointer drag selection for the floating selection popover.
+                                if ui.input(|inp| inp.pointer.any_released()) {
+                                    if let Some(pos) = ui.input(|inp| inp.pointer.interact_pos()) {
+                                        if turn_rect.contains(pos) && !msg.text.trim().is_empty() {
+                                            let has_sel =
+                                                egui::text_selection::LabelSelectionState::load(
+                                                    ui.ctx(),
+                                                )
+                                                .has_selection();
+                                            if has_sel {
+                                                let author = if msg.role == "user" {
+                                                    "You"
+                                                } else {
+                                                    "Petard"
+                                                };
+                                                state.selection_popover.active =
+                                                    Some(ActiveTextSelection {
+                                                        msg_id: msg_key(i, msg),
+                                                        author: author.to_string(),
+                                                        snippet: clip(&msg.text, 120),
+                                                        anchor: pos,
+                                                    });
+                                            }
+                                        }
+                                    }
+                                }
+                                let measured = (turn_bot - before_y).max(16.0);
+                                state.measured_heights.insert(msg_key(i, msg), measured);
+                            }
+                            if bottom_spacer > 0.0 {
+                                ui.add_space(bottom_spacer);
+                            }
+                            ui.add_space(BOTTOM_PAD);
+                        });
                     });
-                    let last = Some(i) == last_assistant_idx;
-                    // A tool-less "I'll investigate" / "I'll fix" closer is not the end of the
-                    // turn while the host is still continuing it.
-                    let open_promise = last && state.turn_continuing && is_open_promise(msg);
-                    let is_active_assistant = last
-                        && (msg.is_placeholder()
-                            || open_promise
-                            || state.waiting_model_since.is_some());
-                    message(ui, t, i, msg, geom.col_w, is_active_assistant, state);
-                    let measured = (ui.cursor().top() - before_y).max(16.0);
-                    state.measured_heights.insert(msg_key(i, msg), measured);
-                }
-                if bottom_spacer > 0.0 {
-                    ui.add_space(bottom_spacer);
-                }
-                ui.add_space(BOTTOM_PAD);
-            });
-        });
-    });
+                })
+            },
+        )
+        .inner;
+
     if state.reveal.has_active() {
         ui.ctx().request_repaint_after(REVEAL_REPAINT);
     } else if state.waiting_model_since.is_some() || state.running_step.is_some() {
@@ -387,12 +623,59 @@ pub fn show(
         out.content_size.y,
         messages.len(),
     );
+
+    // Semantic Turn Rail on the right side of the `#08090D` chat well.
+    if show_rail {
+        let rail_out = turn_rail::show_turn_rail(
+            ui,
+            rail_rect,
+            &rail_entries,
+            out.state.offset.y,
+            out.inner_rect.height(),
+            out.content_size.y,
+            &mut state.rail,
+            reduce_motion,
+        );
+        if let Some(offset) = rail_out.scroll_to_offset {
+            state.pending_scroll_y = Some(offset);
+            state.pin_to_bottom = false;
+            ui.ctx().request_repaint();
+        }
+        if let Some(target_idx) = rail_out.jump_to_msg {
+            if let Some(entry) = rail_entries.iter().find(|e| e.msg_idx == target_idx) {
+                state.pending_scroll_y = Some((entry.y_start - 12.0).max(0.0));
+                state.pin_to_bottom = false;
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    // Floating selection popover (`↩ Reply` / `Copy`).
+    let sel_out = popups::show_selection_popover(ui.ctx(), &mut state.selection_popover);
+    if let Some((author, snippet, msg_id)) = sel_out.reply_quote {
+        state
+            .pending_actions
+            .push(StreamAction::ReplyTo(ChatReplyQuote {
+                author,
+                snippet,
+                msg_id: Some(msg_id),
+            }));
+    }
+    if sel_out.copied {
+        state
+            .pending_actions
+            .push(StreamAction::Toast("Copied selection".into()));
+    }
+
+    // Floating `↓ Live` pill anchored bottom-right, clear of the Turn Rail.
     if !state.pin_to_bottom
         && jump_pill(
             ui,
             t,
             out.inner_rect,
-            state.has_new_output(messages.len()) || state.reveal.has_active(),
+            state.has_new_output(messages.len())
+                || state.reveal.has_active()
+                || state.turn_continuing,
         )
     {
         state.request_jump();
@@ -408,6 +691,7 @@ fn msg_key(idx: usize, msg: &ChatMessage) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn message(
     ui: &mut Ui,
     t: &Tokens,
@@ -415,13 +699,21 @@ fn message(
     msg: &ChatMessage,
     col_w: f32,
     is_active_assistant: bool,
+    all_messages: &[ChatMessage],
     state: &mut StreamState,
 ) {
     let key = msg_key(idx, msg);
     match msg.role.as_str() {
-        "user" => user_message(ui, t, &key, msg, col_w, state),
+        "user" => user_message(ui, t, &key, msg, col_w, all_messages, state),
         "system" => {
-            ui.add(Label::new(RichText::new(&msg.text).color(t.muted).size(12.0)).wrap());
+            ui.add(
+                Label::new(
+                    RichText::new(&msg.text)
+                        .color(palette::TEXT_MUTED)
+                        .size(12.0),
+                )
+                .wrap(),
+            );
         }
         _ => assistant_message(ui, t, &key, msg, is_active_assistant, state),
     }
@@ -448,17 +740,18 @@ fn user_message(
     key: &str,
     msg: &ChatMessage,
     col_w: f32,
+    all_messages: &[ChatMessage],
     state: &mut StreamState,
 ) {
     let (floor, max_w) = user_bubble_span(col_w);
-    let font = FontId::proportional(13.0);
+    let font = FontId::proportional(13.5);
     let text_w = ui
         .fonts(|f| {
             f.layout(
                 msg.text.clone(),
                 font.clone(),
-                t.ink,
-                (max_w - 24.0).max(0.0),
+                palette::TEXT_PRIMARY,
+                (max_w - 28.0).max(0.0),
             )
         })
         .size()
@@ -466,42 +759,169 @@ fn user_message(
     let badge = user_status_badge(msg, t);
     let badge_w = badge.map_or(0.0, |(label, _)| {
         ui.fonts(|f| {
-            f.layout_no_wrap(label.to_string(), FontId::monospace(10.0), t.ink)
+            f.layout_no_wrap(label.to_string(), FontId::monospace(10.0), Color32::WHITE)
                 .size()
                 .x
         }) + 12.0
     });
-    let pill_w = (text_w.max(badge_w) + 24.0).clamp(floor, max_w.max(floor));
-    let inner_w = (pill_w - 24.0).max(0.0);
+    let pill_w = (text_w.max(badge_w) + 28.0).clamp(floor, max_w.max(floor));
+    let inner_w = (pill_w - 28.0).max(0.0);
     let left_gap = (col_w - pill_w).max(0.0);
 
+    // 1. Optional Reply Quote Tag (`↳ Replying to Petard: "..."`) above bubble.
+    if let Some(reply) = msg.reply_to.as_ref() {
+        let tag_txt = format!(
+            "↳ Replying to {}: \"{}\"",
+            reply.author,
+            clip(&reply.snippet, 64)
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(col_w, 22.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let resp = palette::flat_pill_button(
+                    ui,
+                    &tag_txt,
+                    FontId::proportional(11.5),
+                    palette::VIOLET_TINT,
+                    palette::VIOLET_TINT_HI,
+                    palette::VIOLET_TEXT,
+                    palette::VIOLET_TEXT,
+                    Vec2::new(9.0, 3.0),
+                    CornerRadius::same(7),
+                )
+                .on_hover_text("Jump to referenced turn");
+                if resp.clicked() {
+                    if let Some(target_id) = reply.msg_id.as_deref() {
+                        if let Some(target_idx) = all_messages
+                            .iter()
+                            .enumerate()
+                            .position(|(idx, m)| msg_key(idx, m) == target_id)
+                        {
+                            let y: f32 = all_messages[..target_idx]
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, m)| {
+                                    state
+                                        .measured_heights
+                                        .get(&msg_key(idx, m))
+                                        .copied()
+                                        .unwrap_or(DEFAULT_EST_MSG_H + TURN_GAP)
+                                })
+                                .sum();
+                            state.pending_scroll_y = Some((y - 12.0).max(0.0));
+                            state.rail.trigger_flash(target_idx);
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    // 2. Optional Selection Attachment Card (`⌖ Selection · path :start–end` + inset code well).
+    if let Some(sel) = msg.selection.as_ref() {
+        let card_w = max_w.min(540.0);
+        let card_gap = (col_w - card_w).max(0.0);
+        ui.horizontal_top(|ui| {
+            ui.add_space(card_gap);
+            Frame::NONE
+                .fill(palette::SURFACE_1)
+                .corner_radius(palette::R_CARD)
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width((card_w - 12.0).max(100.0));
+                    Frame::NONE
+                        .fill(palette::VIOLET_TINT)
+                        .corner_radius(palette::R_CTRL)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "⌖ Selection · {} :{}–{}",
+                                        sel.path, sel.start_line, sel.end_line
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette::VIOLET_TEXT),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if palette::flat_pill_button(
+                                            ui,
+                                            "Open Tab",
+                                            FontId::proportional(10.5),
+                                            palette::VIOLET_TINT_HI,
+                                            palette::VIOLET,
+                                            palette::VIOLET_TEXT,
+                                            Color32::WHITE,
+                                            Vec2::new(7.0, 2.0),
+                                            palette::R_CHIP,
+                                        )
+                                        .clicked()
+                                        {
+                                            state.pending_links.push(StreamDeepLink::FilePath {
+                                                path: sel.path.clone(),
+                                                line: Some(sel.start_line),
+                                            });
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    if !sel.code.trim().is_empty() {
+                        ui.add_space(4.0);
+                        Frame::NONE
+                            .fill(palette::INSET_BG)
+                            .corner_radius(palette::R_CTRL)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let preview: String =
+                                    sel.code.lines().take(8).collect::<Vec<_>>().join("\n");
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(preview)
+                                            .font(FontId::monospace(11.0))
+                                            .color(palette::CODE_TEXT),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+                });
+        });
+    }
+
+    // 3. Asymmetric `SURFACE_2` (`11 11 4 11`) user bubble.
     ui.horizontal_top(|ui| {
         ui.add_space(left_gap);
         Frame::NONE
             .fill(USER_MSG_BG)
-            .corner_radius(CornerRadius {
-                nw: 10,
-                ne: 4,
-                sw: 10,
-                se: 10,
-            })
-            .inner_margin(egui::Margin::symmetric(12, 9))
+            .corner_radius(palette::R_USER_BUBBLE)
+            .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                // Stacked, not side by side: the parent row is horizontal, and a pill beside
-                // the text would squeeze the text to a few characters per line.
                 ui.vertical(|ui| {
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 5.0;
                     if let Some((label, color)) = badge {
                         steer_pill(ui, label, color);
                     }
-                    ui.add(Label::new(RichText::new(&msg.text).font(font).color(t.ink)).wrap());
+                    ui.add(
+                        Label::new(
+                            RichText::new(&msg.text)
+                                .font(font)
+                                .color(palette::TEXT_PRIMARY),
+                        )
+                        .wrap(),
+                    );
                 });
             });
     });
 
-    // Quiet right-aligned Copy + Reuse action strip beneath the user message. A fixed-height
-    // allocation: `with_layout` here would center the strip in all remaining scroll height.
+    // 4. Quiet right-aligned `↩ Reply · Reuse · Copy` action strip beneath user bubble.
     let strip_h = ui.spacing().interact_size.y;
     ui.allocate_ui_with_layout(
         Vec2::new(col_w, strip_h),
@@ -513,13 +933,13 @@ fn user_message(
                 .copied_feedback
                 .as_ref()
                 .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
-            if copy_action_button(ui, t, just_copied, t.bg_deep, "Copy prompt") {
+            if copy_action_button(ui, t, just_copied, palette::WELL_BG, "Copy prompt") {
                 ui.ctx().copy_text(msg.text.clone());
                 state.copied_feedback = Some((copy_key, Instant::now()));
             }
             let reuse = ui
                 .add(
-                    egui::Button::new(RichText::new("Reuse").size(10.5).color(t.muted))
+                    egui::Button::new(RichText::new("Reuse").size(11.0).color(palette::TEXT_MUTED))
                         .frame(false),
                 )
                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -527,16 +947,42 @@ fn user_message(
             if reuse.clicked() {
                 state.pending_reuse = Some(msg.text.clone());
             }
+            let reply = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("↩ Reply")
+                            .size(11.0)
+                            .color(palette::TEXT_MUTED),
+                    )
+                    .frame(false),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Quote this prompt in composer");
+            if reply.clicked() {
+                state
+                    .pending_actions
+                    .push(StreamAction::ReplyTo(ChatReplyQuote {
+                        author: "You".into(),
+                        snippet: clip(&msg.text, 90),
+                        msg_id: Some(key.to_string()),
+                    }));
+            }
         },
     );
 }
 
 fn steer_pill(ui: &mut Ui, label: &str, color: Color32) {
+    let fill = if color == palette::TEAL_TEXT {
+        palette::TEAL_TINT
+    } else if color == palette::AMBER_TEXT {
+        palette::AMBER_TINT
+    } else {
+        palette::VIOLET_TINT
+    };
     Frame::NONE
-        .fill(color.gamma_multiply(0.12))
-        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.38)))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(6, 1))
+        .fill(fill)
+        .corner_radius(palette::R_CHIP)
+        .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.add(
                 Label::new(
@@ -549,11 +995,11 @@ fn steer_pill(ui: &mut Ui, label: &str, color: Color32) {
         });
 }
 
-fn user_status_badge(msg: &ChatMessage, t: &Tokens) -> Option<(&'static str, Color32)> {
+fn user_status_badge(msg: &ChatMessage, _t: &Tokens) -> Option<(&'static str, Color32)> {
     match msg.status.as_deref() {
-        Some("steer") => Some(("Steer", t.cyan)),
-        Some("steer_undelivered") => Some(("Steer (undelivered)", t.amber)),
-        Some("review") => Some(("Review feedback", t.purple)),
+        Some("steer") => Some(("Steer", palette::TEAL_TEXT)),
+        Some("steer_undelivered") => Some(("Steer (undelivered)", palette::AMBER_TEXT)),
+        Some("review") => Some(("Review feedback", palette::VIOLET_TEXT)),
         _ => None,
     }
 }
@@ -604,7 +1050,7 @@ fn parse_gate_addr(gr: &GateResolution) -> Option<(String, u64)> {
 
 fn render_gate_resolutions(
     ui: &mut Ui,
-    t: &Tokens,
+    _t: &Tokens,
     resolutions: &[GateResolution],
     pending_links: &mut Vec<StreamDeepLink>,
 ) {
@@ -616,20 +1062,19 @@ fn render_gate_resolutions(
         ui.spacing_mut().item_spacing.y = 4.0;
         for gr in resolutions {
             let (label, tone) = format_gate_resolution(gr);
-            let accent = match tone {
-                GateDecisionTone::Approved => t.ok,
-                GateDecisionTone::Rejected => t.danger,
-                GateDecisionTone::Other => t.amber,
+            let (bg, accent) = match tone {
+                GateDecisionTone::Approved => (palette::GREEN_TINT, palette::GREEN_TEXT),
+                GateDecisionTone::Rejected => (palette::ROSE_TINT, palette::ROSE_TEXT),
+                GateDecisionTone::Other => (palette::AMBER_TINT, palette::AMBER_TEXT),
             };
             let addr_link = parse_gate_addr(gr);
             let op_link = gr.op_id.as_deref().filter(|s| !s.is_empty());
             let clickable = addr_link.is_some() || op_link.is_some();
 
             let resp = Frame::NONE
-                .fill(accent.gamma_multiply(0.11))
-                .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.38)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(8, 2))
+                .fill(bg)
+                .corner_radius(palette::R_CHIP)
+                .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -685,21 +1130,52 @@ fn assistant_message(
     is_active_assistant: bool,
     state: &mut StreamState,
 ) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new("Petard").color(t.purple).strong().size(11.5));
-        if let Some(model) = msg.model.as_deref().filter(|m| !m.is_empty()) {
-            ui.label(RichText::new(model).color(t.muted).size(11.0));
-        }
-    });
-
     let waiting_elapsed = if is_active_assistant {
         state.waiting_model_since.map(|at| at.elapsed())
     } else {
         None
     };
 
-    let tl_links = timeline::show_rich(
+    let model_str = msg.model.as_deref().filter(|m| !m.is_empty()).or_else(|| {
+        (!state.active_model_label.is_empty()).then_some(state.active_model_label.as_str())
+    });
+
+    let mut open_thought_popup = false;
+    // 1. Flat Obsidian-Neon Assistant Header: `Petard` + model pill + inline `▶ Thought` button.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(
+            RichText::new("Petard")
+                .color(palette::VIOLET_TEXT)
+                .strong()
+                .size(13.0),
+        );
+        if let Some(model) = model_str {
+            Frame::NONE
+                .fill(palette::SURFACE_1)
+                .corner_radius(palette::R_CHIP)
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(model)
+                            .font(FontId::monospace(10.5))
+                            .color(palette::TEXT_MUTED),
+                    );
+                });
+        }
+        if timeline::render_thought_button(
+            ui,
+            key,
+            msg,
+            waiting_elapsed,
+            &mut state.expanded_thinking,
+        ) {
+            open_thought_popup = true;
+        }
+    });
+
+    // 2. Expanded Thinking Body + Borderless `SURFACE_1` Collapsible Tool Group.
+    let (tl_links, popup_from_body) = timeline::show_rich_with_header_thought(
         ui,
         t,
         key,
@@ -709,6 +1185,15 @@ fn assistant_message(
         &mut state.expanded_groups,
         &mut state.expanded_steps,
     );
+    if open_thought_popup || popup_from_body {
+        let total_ms: u64 = msg.thinking.iter().filter_map(|s| s.duration_ms).sum();
+        state.pending_actions.push(StreamAction::OpenThinkingPopup {
+            title: "Thinking Trace".into(),
+            model: model_str.unwrap_or("").to_string(),
+            segments: msg.thinking.clone(),
+            total_ms,
+        });
+    }
     for link in tl_links {
         match link {
             TimelineLink::MemoryAddr { raw, addr } => {
@@ -743,11 +1228,11 @@ fn assistant_message(
 
     render_gate_resolutions(ui, t, &msg.gate_resolutions, &mut state.pending_links);
 
-    // Placeholders and an open promise closer share the live line. A stopped turn, a
-    // round cap, or a real answer still takes the markdown path below.
+    // Placeholders and an open promise closer share the live Burning Flame pill.
     let in_progress = msg.is_placeholder()
         || (is_active_assistant && state.turn_continuing && is_open_promise(msg));
     if in_progress {
+        let mut elapsed_secs: Option<f32> = None;
         let live = if is_active_assistant {
             let step_key =
                 running_step(msg).map(|s| s.id.clone().unwrap_or_else(|| s.name.clone()));
@@ -756,6 +1241,7 @@ fn assistant_message(
             }
             let elapsed =
                 waiting_elapsed.or_else(|| state.running_step.as_ref().map(|(_, at)| at.elapsed()));
+            elapsed_secs = elapsed.map(|d| d.as_secs_f32());
             state
                 .live_run
                 .as_ref()
@@ -764,9 +1250,17 @@ fn assistant_message(
             None
         };
         let text = live.unwrap_or_else(|| placeholder_fallback(&msg.text).to_string());
-        ui.add(Label::new(RichText::new(text).size(13.5).color(t.muted).italics()).wrap());
+        flame::paint_live_flame_pill(ui, &text, elapsed_secs, crate::motion::reduce_motion());
     } else if msg.is_steer_segment() {
-        ui.add(Label::new(RichText::new(&msg.text).size(12.0).color(t.muted).italics()).wrap());
+        ui.add(
+            Label::new(
+                RichText::new(&msg.text)
+                    .size(12.0)
+                    .color(palette::TEXT_MUTED)
+                    .italics(),
+            )
+            .wrap(),
+        );
     } else {
         let reveal_slice = state.reveal.slice(key, &msg.text);
         let md_out = markdown::render(
@@ -796,6 +1290,52 @@ fn assistant_message(
                 DeepLinkToken::ReviewRev { rev, .. } => {
                     state.pending_links.push(StreamDeepLink::ReviewRev(rev));
                 }
+                DeepLinkToken::FilePath { path, line } => {
+                    state
+                        .pending_links
+                        .push(StreamDeepLink::FilePath { path, line });
+                }
+            }
+        }
+
+        // 3. Rich Inline Artifacts (Diff Cards + Image/SVG Cards) & Console Build/Test Strips.
+        let (diffs, images, strips) = artifacts::extract_turn_extras(&msg.tool_steps);
+        if !diffs.is_empty() || !images.is_empty() || !strips.is_empty() {
+            ui.add_space(4.0);
+            let mut art_out = artifacts::render_artifacts(
+                ui,
+                &diffs,
+                &images,
+                state.workspace_root.as_deref(),
+                &mut state.image_cache,
+            );
+            if !strips.is_empty() {
+                if !diffs.is_empty() || !images.is_empty() {
+                    ui.add_space(6.0);
+                }
+                artifacts::render_console_strips(ui, &strips, &mut art_out);
+            }
+            if let Some(path) = art_out.open_diff {
+                state
+                    .pending_actions
+                    .push(StreamAction::OpenDiff(Some(path)));
+            }
+            if let Some((title, path)) = art_out.open_image_popup {
+                state
+                    .pending_actions
+                    .push(StreamAction::OpenImagePopup { title, path });
+            }
+            if let Some(op_id) = art_out.open_console {
+                state.pending_links.push(StreamDeepLink::ConsoleOp {
+                    op_id: op_id.unwrap_or_default(),
+                    tool: String::new(),
+                });
+            }
+            if art_out.rebuild_and_launch {
+                state.pending_actions.push(StreamAction::RebuildAndLaunch);
+            }
+            if let Some(toast) = art_out.copied {
+                state.pending_actions.push(StreamAction::Toast(toast));
             }
         }
 
@@ -809,12 +1349,14 @@ fn assistant_message(
                 ui.painter().rect_filled(
                     caret_rect,
                     CornerRadius::same(1),
-                    t.cyan.gamma_multiply(alpha),
+                    palette::TEAL_TEXT.gamma_multiply(alpha),
                 );
                 let skip = ui
                     .add(
-                        egui::Button::new(RichText::new("Skip").size(10.5).color(t.muted))
-                            .frame(false),
+                        egui::Button::new(
+                            RichText::new("Skip").size(11.0).color(palette::TEXT_MUTED),
+                        )
+                        .frame(false),
                     )
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text("Show full response immediately");
@@ -824,23 +1366,46 @@ fn assistant_message(
                 }
             });
         } else {
-            // Quiet assistant footer: Copy button + rounds/duration/usage metadata.
+            // 4. Flat Obsidian-Neon Turn Footer: `↩ Reply · Copy · N rounds · 12.4s · 19.2k tok`.
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let reply = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("↩ Reply")
+                                .size(11.0)
+                                .color(palette::TEXT_MUTED),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Reply to this response");
+                if reply.clicked() {
+                    state
+                        .pending_actions
+                        .push(StreamAction::ReplyTo(ChatReplyQuote {
+                            author: "Petard".into(),
+                            snippet: clip(&msg.text, 90),
+                            msg_id: Some(key.to_string()),
+                        }));
+                }
+
                 let copy_key = format!("asst_copy:{key}");
                 let just_copied = state
                     .copied_feedback
                     .as_ref()
                     .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
-                if copy_action_button(ui, t, just_copied, t.bg_deep, "Copy response") {
+                if copy_action_button(ui, t, just_copied, palette::WELL_BG, "Copy response") {
                     ui.ctx().copy_text(msg.text.clone());
                     state.copied_feedback = Some((copy_key, Instant::now()));
                 }
+
                 if let Some(meta) = assistant_footer_meta(msg) {
+                    palette::paint_footer_dot(ui);
                     ui.label(
                         RichText::new(meta)
                             .font(FontId::monospace(10.5))
-                            .color(t.muted),
+                            .color(palette::TEXT_MUTED),
                     );
                 }
             });
@@ -1188,51 +1753,69 @@ fn render_delegations(
     }
 }
 
-/// Floating pill centered above the bottom of the stream; returns true when clicked.
-fn jump_pill(ui: &mut Ui, t: &Tokens, stream: Rect, new_output: bool) -> bool {
+/// Floating `↓ Live` / `↓ Jump to latest` pill anchored bottom-right inside the stream (clear of the Turn Rail).
+fn jump_pill(ui: &mut Ui, _t: &Tokens, stream: Rect, new_output: bool) -> bool {
     let label = if new_output {
-        "New output"
+        "↓ Live"
     } else {
-        "Jump to latest"
+        "↓ Jump to latest"
     };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(12.0), t.ink);
-    let w = galley.size().x + 40.0;
-    let rect = Rect::from_center_size(
-        egui::pos2(stream.center().x, stream.bottom() - 12.0 - PILL_H * 0.5),
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(11.5),
+        palette::TEXT_PRIMARY,
+    );
+    let dot_slot = if new_output { 12.0 } else { 0.0 };
+    let w = galley.size().x + dot_slot + 22.0;
+    let rect = Rect::from_min_size(
+        egui::pos2(
+            (stream.right() - w - 12.0).max(stream.left() + 8.0),
+            stream.bottom() - 14.0 - PILL_H,
+        ),
         Vec2::new(w, PILL_H),
     );
     let resp = ui
         .interact(rect, ui.id().with("agents_jump_latest"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let border = if new_output {
-        t.cyan.gamma_multiply(0.55)
-    } else {
-        t.border
-    };
     let fill = if resp.hovered() {
-        t.bg_elevated.gamma_multiply(1.25)
+        palette::VIOLET_TINT_HI
     } else {
-        t.bg_elevated
+        palette::SURFACE_2
+    };
+    let fg = if resp.hovered() {
+        palette::VIOLET_TEXT
+    } else {
+        palette::TEXT_PRIMARY
     };
     let p = ui.painter();
-    p.rect(
-        rect,
-        CornerRadius::same(14),
-        fill,
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
-    );
-    let icon_c = egui::pos2(rect.left() + 16.0, rect.center().y);
+    palette::paint_soft_shadow(p, rect, palette::R_PILL);
+    p.rect_filled(rect, palette::R_PILL, fill);
+    let mut tx = rect.left() + 11.0;
     if new_output {
-        p.circle_filled(egui::pos2(rect.left() + 8.0, rect.center().y), 2.5, t.cyan);
+        let reduced = crate::motion::reduce_motion();
+        let alpha = if reduced {
+            255
+        } else {
+            let now_t = ui.ctx().input(|i| i.time as f32);
+            ui.ctx().request_repaint_after(crate::motion::PULSE_REPAINT);
+            ((0.6 + 0.4 * (now_t * 4.5).sin()) * 255.0) as u8
+        };
+        p.circle_filled(
+            egui::pos2(tx + 3.0, rect.center().y),
+            3.0,
+            Color32::from_rgba_unmultiplied(
+                palette::AMBER_TEXT.r(),
+                palette::AMBER_TEXT.g(),
+                palette::AMBER_TEXT.b(),
+                alpha,
+            ),
+        );
+        tx += 12.0;
     }
-    icons::paint_scroll_down(p, icon_c, t.ink);
     p.galley(
-        egui::pos2(rect.left() + 28.0, rect.center().y - galley.size().y * 0.5),
+        egui::pos2(tx, rect.center().y - galley.size().y * 0.5),
         galley,
-        t.ink,
+        fg,
     );
     resp.clicked()
 }

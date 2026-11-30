@@ -10,24 +10,28 @@
 //! input queue before the editor runs, and `Shift+Enter` is left for it.
 
 use super::chips::{ChipKind, ChipShelf, ContextChip};
+use super::client::ChatReplyQuote;
 use super::layout::{self, ComposerMetrics, Tier};
-use super::popover::{self, Mention, PopoverKey, PopoverState, SlashCommand};
+use super::palette;
+use super::popover::{self, Mention, PopoverKey, PopoverKind, PopoverState, SlashCommand, Trigger};
 use super::ComposerIntent;
 use crate::icons::{self, ChevronDir};
 use crate::theme::Tokens;
 use crate::transport::StepMode;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, ImeEvent, Layout,
-    Modifiers, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Modifiers, Pos2, Rect, Response, Sense, Shape, Ui, UiBuilder, Vec2,
 };
 
-/// Composer box fill (matches the bottom bar control fill).
-pub const COMPOSER_BG: Color32 = Color32::from_rgb(0x11, 0x15, 0x1E);
-const STOP_FILL: Color32 = Color32::from_rgb(0x1D, 0x13, 0x18);
-const SEND_DISABLED_FILL: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x28);
+/// Composer box fill (Flat Obsidian-Neon `SURFACE_1`, borderless).
+pub const COMPOSER_BG: Color32 = palette::SURFACE_1;
+const STOP_FILL: Color32 = palette::ROSE_TINT;
+const SEND_DISABLED_FILL: Color32 = palette::SURFACE_2;
 pub const TEXT_SIZE: f32 = 13.0;
 const BTN: f32 = 28.0;
 const PILL_H: f32 = 26.0;
+const SHELF_H: f32 = 24.0;
+const REPLY_BAR_H: f32 = 28.0;
 const GAP: f32 = 6.0;
 const MENU_W: f32 = 280.0;
 const MENU_ROW_H: f32 = 46.0;
@@ -53,6 +57,8 @@ pub struct ComposerState {
     pub popover: PopoverState,
     /// Structured context chips attached above the composer.
     pub chips: ChipShelf,
+    /// Active reply quote bar above the composer shelf (`↩ Replying to ...`).
+    pub reply_to: Option<ChatReplyQuote>,
     /// Screen rect of the caret last frame (popover anchor).
     pub caret_rect: Option<Rect>,
     /// Draft custom model id in the model menu.
@@ -71,6 +77,7 @@ impl Default for ComposerState {
             effort_menu_open: false,
             popover: PopoverState::default(),
             chips: ChipShelf::default(),
+            reply_to: None,
             caret_rect: None,
             custom_model: String::new(),
             this_turn_only: false,
@@ -235,10 +242,24 @@ pub struct ComposerOutput {
     pub set_fast: Option<bool>,
     /// Context meter click at 90% or more. Summarize itself is not implemented.
     pub summarize: bool,
+    /// Quick IDE shelf actions (`⚡ Rebuild`, `Diff`, `Console`).
+    pub rebuild_and_launch: bool,
+    pub open_diff: bool,
+    pub open_console: bool,
     /// Toolbar control rects in paint order: left cluster then right cluster.
     pub left_rects: Vec<Rect>,
     pub right_rects: Vec<Rect>,
     pub editor: Option<Response>,
+}
+
+/// Extra vertical space needed inside the composer box for the top shelf + optional reply bar.
+pub fn extra_chrome_height(state: &ComposerState) -> f32 {
+    let reply_h = if state.reply_to.is_some() {
+        REPLY_BAR_H + 6.0
+    } else {
+        0.0
+    };
+    reply_h + SHELF_H + 8.0 + 12.0
 }
 
 /// What `Enter` with `mods` means, or `None` to leave the key to the editor.
@@ -379,9 +400,9 @@ fn hint_text(m: &ComposerModel<'_>) -> &'static str {
     if !m.ready {
         "Start a chat session to message the agent"
     } else if m.busy {
-        "Type a follow-up (Enter queues, Ctrl+Enter steers now)"
+        "Type a follow-up (⏎ queues, ⌃⏎ steers now) or / for instant commands…"
     } else {
-        "Message Petard... (Shift+Enter for a newline)"
+        "Ask Petard, type / for instant commands, or @ to attach files/memory…"
     }
 }
 
@@ -473,13 +494,161 @@ pub fn show(
         out.intent = ui.input_mut(|i| take_enter_intent(&mut i.events, m.busy));
     }
 
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(box_w, metrics.box_h), Sense::hover());
+    let total_box_h = metrics.box_h + extra_chrome_height(state);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(box_w, total_box_h), Sense::hover());
     let bg = ui.painter().add(Shape::Noop);
 
-    let text_rect = Rect::from_min_size(
-        rect.min + Vec2::new(12.0, layout::COMPOSER_PAD_TOP),
-        Vec2::new((box_w - 24.0).max(1.0), metrics.text_h),
+    let mut cur_y = rect.top() + 8.0;
+
+    // 1. Conditional Reply Quote Bar (`VIOLET_TINT`, `r=8`, `↩ Replying to ...` + `✕`).
+    if let Some(reply) = state.reply_to.clone() {
+        let r_rect = Rect::from_min_size(
+            Pos2::new(rect.left() + 8.0, cur_y),
+            Vec2::new((box_w - 16.0).max(40.0), REPLY_BAR_H),
+        );
+        ui.painter()
+            .rect_filled(r_rect, CornerRadius::same(8), palette::VIOLET_TINT);
+        let mut r_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(r_rect.shrink2(Vec2::new(10.0, 2.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        r_ui.spacing_mut().item_spacing.x = 6.0;
+        r_ui.label(
+            egui::RichText::new(format!("↩ Replying to {}", reply.author))
+                .size(11.5)
+                .strong()
+                .color(palette::VIOLET_TEXT),
+        );
+        let avail_snip = (r_ui.available_width() - 24.0).max(20.0);
+        let snip = truncate_to_width(&r_ui, &reply.snippet, 11.5, avail_snip);
+        r_ui.label(
+            egui::RichText::new(format!("\"{snip}\""))
+                .size(11.5)
+                .color(palette::TEXT_SECONDARY),
+        );
+        r_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let x_btn = ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new("✕")
+                            .size(11.0)
+                            .color(palette::VIOLET_TEXT),
+                    )
+                    .frame(false),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Clear reply quote");
+            if x_btn.clicked() {
+                state.reply_to = None;
+            }
+        });
+        cur_y = r_rect.bottom() + 6.0;
+    }
+
+    // 2. Top Composer Shelf: `/ Commands` toggle pill on left + Quick IDE actions on right.
+    let shelf_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 8.0, cur_y),
+        Vec2::new((box_w - 16.0).max(40.0), SHELF_H),
     );
+    {
+        let mut s_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(shelf_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        s_ui.spacing_mut().item_spacing.x = 6.0;
+        let cmd_open = state.popover.manual_slash_open;
+        let cmd_resp = palette::flat_pill_button(
+            &mut s_ui,
+            "/ Commands",
+            FontId::monospace(11.0),
+            if cmd_open {
+                palette::VIOLET_TINT_HI
+            } else {
+                palette::VIOLET_TINT
+            },
+            palette::VIOLET_TINT_HI,
+            palette::VIOLET_TEXT,
+            palette::VIOLET_TEXT,
+            Vec2::new(8.0, 2.5),
+            palette::R_CHIP,
+        )
+        .on_hover_text("Toggle fast zero-reasoning Petard slash commands");
+        if cmd_resp.clicked() {
+            state.popover.manual_slash_open = !state.popover.manual_slash_open;
+            if state.popover.manual_slash_open {
+                state.popover.selected = 0;
+                state.mode_menu_open = false;
+                state.model_menu_open = false;
+                state.effort_menu_open = false;
+            }
+        }
+
+        if box_w >= 460.0 {
+            s_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if palette::flat_pill_button(
+                    ui,
+                    "Console",
+                    FontId::proportional(11.0),
+                    palette::SURFACE_2,
+                    palette::SURFACE_3,
+                    palette::TEXT_SECONDARY,
+                    palette::TEXT_PRIMARY,
+                    Vec2::new(8.0, 2.5),
+                    palette::R_CHIP,
+                )
+                .on_hover_text("Focus Console view (/console)")
+                .clicked()
+                {
+                    out.open_console = true;
+                }
+                if palette::flat_pill_button(
+                    ui,
+                    "Diff",
+                    FontId::proportional(11.0),
+                    palette::SURFACE_2,
+                    palette::SURFACE_3,
+                    palette::TEXT_SECONDARY,
+                    palette::TEXT_PRIMARY,
+                    Vec2::new(8.0, 2.5),
+                    palette::R_CHIP,
+                )
+                .on_hover_text("Open Review diff view (/diff)")
+                .clicked()
+                {
+                    out.open_diff = true;
+                }
+                if palette::flat_pill_button(
+                    ui,
+                    "⚡ Rebuild",
+                    FontId::proportional(11.0),
+                    palette::AMBER_TINT,
+                    palette::AMBER_TINT_HI,
+                    palette::AMBER_TEXT,
+                    palette::AMBER_TEXT,
+                    Vec2::new(8.0, 2.5),
+                    palette::R_CHIP,
+                )
+                .on_hover_text("Rebuild & launch target (/rebuild)")
+                .clicked()
+                {
+                    out.rebuild_and_launch = true;
+                }
+            });
+        }
+    }
+    cur_y = shelf_rect.bottom() + 6.0;
+
+    // 3. Nested Recessed Input Well (`INSET_BG #0B0D13`, `r=8`).
+    let well_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 8.0, cur_y),
+        Vec2::new((box_w - 16.0).max(40.0), metrics.text_h + 12.0),
+    );
+    ui.painter()
+        .rect_filled(well_rect, CornerRadius::same(8), palette::INSET_BG);
+    let text_rect = well_rect.shrink2(Vec2::new(10.0, 6.0));
     let mut text_ui = ui.new_child(
         UiBuilder::new()
             .max_rect(text_rect)
@@ -495,8 +664,8 @@ pub fn show(
                 .id(id)
                 .frame(false)
                 .font(text_font())
-                .text_color(t.ink)
-                .hint_text(egui::RichText::new(hint_text(m)).color(t.muted))
+                .text_color(palette::TEXT_PRIMARY)
+                .hint_text(egui::RichText::new(hint_text(m)).color(palette::TEXT_MUTED))
                 .desired_width(f32::INFINITY)
                 .desired_rows(1)
                 .min_size(Vec2::new(text_rect.width(), metrics.text_h))
@@ -535,26 +704,42 @@ pub fn show(
 
     let toolbar = Rect::from_min_max(
         Pos2::new(
-            rect.left() + 10.0,
+            rect.left() + 8.0,
             rect.bottom() - layout::COMPOSER_PAD_BOTTOM - layout::COMPOSER_TOOLBAR_H,
         ),
         Pos2::new(
-            rect.right() - 10.0,
+            rect.right() - 8.0,
             rect.bottom() - layout::COMPOSER_PAD_BOTTOM,
         ),
     );
     toolbar_ui(ui, t, m, state, draft, toolbar, &mut out);
-    if let Some(trigger) = state.popover.trigger.clone() {
+
+    // Popover: either caret trigger (`/` or `@`) or manual `/ Commands` palette.
+    let active_trigger = state.popover.trigger.clone().or_else(|| {
+        state.popover.manual_slash_open.then(|| Trigger {
+            kind: PopoverKind::Slash,
+            start: 0,
+            caret: 0,
+            query: String::new(),
+        })
+    });
+    if let Some(trigger) = active_trigger {
         let rows = popover::filter_rows(&trigger, m.mentions);
         state.popover.selected = state.popover.selected.min(rows.len().saturating_sub(1));
-        let caret = state.caret_rect.unwrap_or(text_rect);
         let width = box_w.min(popover::MAX_W);
-        let x = (caret.left() - 10.0).clamp(rect.left(), (rect.right() - width).max(rect.left()));
+        let (x, y) = if state.popover.manual_slash_open {
+            (rect.left(), rect.top() - 6.0)
+        } else {
+            let caret = state.caret_rect.unwrap_or(text_rect);
+            let cx =
+                (caret.left() - 10.0).clamp(rect.left(), (rect.right() - width).max(rect.left()));
+            (cx, rect.top() - 6.0)
+        };
         let (clicked, prect) = popover::show(
             &ctx,
             t,
             trigger.kind,
-            Pos2::new(x, caret.top() - 6.0),
+            Pos2::new(x, y),
             width,
             &rows,
             state.popover.selected,
@@ -566,27 +751,34 @@ pub fn show(
                     state.chips.push(chip);
                 }
             }
-            let (cmd, caret) = popover::apply_pick(draft, &trigger, &row.pick);
-            set_caret(&ctx, id, caret);
-            ui.memory_mut(|mem| mem.request_focus(id));
-            out.command = cmd.or(out.command);
-            state.popover.close();
+            if state.popover.manual_slash_open {
+                if let popover::Pick::Command(cmd) = row.pick {
+                    out.command = Some(cmd);
+                }
+                state.popover.close();
+            } else {
+                let (cmd, caret) = popover::apply_pick(draft, &trigger, &row.pick);
+                set_caret(&ctx, id, caret);
+                ui.memory_mut(|mem| mem.request_focus(id));
+                out.command = cmd.or(out.command);
+                state.popover.close();
+            }
         }
     }
 
+    // Flat Obsidian-Neon borderless surface step-up on focus (`#11131B` -> `#131620`, zero stroke).
     ui.painter().set(
         bg,
-        Shape::rect_filled(rect, CornerRadius::same(12), COMPOSER_BG),
-    );
-    // Borderless at rest, like the islands around it; the purple ring is the focus cue.
-    if has_focus {
-        ui.painter().rect_stroke(
+        Shape::rect_filled(
             rect,
-            CornerRadius::same(12),
-            Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
-            StrokeKind::Inside,
-        );
-    }
+            palette::R_ISLAND,
+            if has_focus {
+                palette::FOCUS_SURFACE
+            } else {
+                COMPOSER_BG
+            },
+        ),
+    );
     out
 }
 
@@ -623,7 +815,7 @@ fn toolbar_ui(
             .unwrap_or(0.0);
         widths.push(20.0 + label_w);
     }
-    for show in [show_stop, show_queue, show_send] {
+    for show in [show_queue, show_stop, show_send] {
         if show {
             widths.push(BTN);
         }
@@ -646,10 +838,20 @@ fn toolbar_ui(
         )
         .on_hover_text(&m.mode_tooltip);
         let p = ui.painter().with_clip_rect(left_clip);
-        if resp.hovered() || state.mode_menu_open {
-            p.rect_filled(r, CornerRadius::same(6), t.bg_elevated);
-        }
-        let ink = if m.mode_enabled { t.ink } else { t.muted };
+        p.rect_filled(
+            r,
+            palette::R_CTRL,
+            if resp.hovered() || state.mode_menu_open {
+                palette::SURFACE_3
+            } else {
+                palette::SURFACE_2
+            },
+        );
+        let ink = if m.mode_enabled {
+            palette::TEXT_PRIMARY
+        } else {
+            palette::TEXT_MUTED
+        };
         p.circle_filled(Pos2::new(r.left() + 10.0, cy), 3.5, mode_color(t, mode));
         p.text(
             Pos2::new(r.left() + 20.0, cy),
@@ -663,7 +865,7 @@ fn toolbar_ui(
             Pos2::new(r.right() - 12.0, cy),
             ChevronDir::Up,
             7.0,
-            t.muted,
+            palette::TEXT_MUTED,
         );
         if resp.clicked() && m.mode_enabled {
             state.mode_menu_open = !state.mode_menu_open;
@@ -709,10 +911,20 @@ fn toolbar_ui(
         )
         .on_hover_text(&m.model_tooltip);
         let p = ui.painter().with_clip_rect(left_clip);
-        if resp.hovered() || state.model_menu_open {
-            p.rect_filled(r, CornerRadius::same(6), t.bg_elevated);
-        }
-        let ink = if model_enabled { t.ink } else { t.muted };
+        p.rect_filled(
+            r,
+            palette::R_CTRL,
+            if resp.hovered() || state.model_menu_open {
+                palette::SURFACE_3
+            } else {
+                palette::SURFACE_2
+            },
+        );
+        let ink = if model_enabled {
+            palette::TEXT_PRIMARY
+        } else {
+            palette::TEXT_MUTED
+        };
         p.text(
             Pos2::new(r.left() + 8.0, cy),
             Align2::LEFT_CENTER,
@@ -726,7 +938,7 @@ fn toolbar_ui(
                 Pos2::new(r.right() - 10.0, cy),
                 ChevronDir::Up,
                 7.0,
-                t.muted,
+                palette::TEXT_MUTED,
             );
         }
         if resp.clicked() && model_enabled {
@@ -755,29 +967,46 @@ fn toolbar_ui(
         out.left_rects.push(r);
         x = r.right() + GAP;
     }
+    // Recessed `#0B0D13` Segmented Speed / Effort control (`Fast` | `High`/effort).
     if show_fast {
-        let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(fast_w, PILL_H));
+        let seg_total_w = fast_w + effort_w + 4.0;
+        let track_r = Rect::from_min_size(
+            Pos2::new(x, cy - PILL_H * 0.5),
+            Vec2::new(seg_total_w, PILL_H),
+        );
+        ui.painter().with_clip_rect(left_clip).rect_filled(
+            track_r,
+            palette::R_CTRL,
+            palette::INSET_BG,
+        );
+        x += 2.0;
+        let r = Rect::from_min_size(
+            Pos2::new(x, cy - (PILL_H - 4.0) * 0.5),
+            Vec2::new(fast_w, PILL_H - 4.0),
+        );
         let fast_id = m.controls.fast_model.trim();
         let tip = if m.controls.fast_active {
-            format!("Using the fast model ({fast_id}). Click to use the session model.")
+            format!("Using the fast model ({fast_id}). Click to return to session model.")
         } else {
             format!("Use the fast model ({fast_id}).")
         };
         let resp =
             pill_button(ui, r.intersect(left_clip), "agents_fast_toggle", true).on_hover_text(tip);
         let p = ui.painter().with_clip_rect(left_clip);
-        if resp.hovered() || m.controls.fast_active {
-            p.rect_filled(r, CornerRadius::same(6), t.bg_elevated);
+        if m.controls.fast_active {
+            p.rect_filled(r, palette::R_CHIP, palette::VIOLET_TINT);
+        } else if resp.hovered() {
+            p.rect_filled(r, palette::R_CHIP, palette::SURFACE_2);
         }
         p.text(
-            Pos2::new(r.left() + 8.0, cy),
-            Align2::LEFT_CENTER,
+            r.center(),
+            Align2::CENTER_CENTER,
             "Fast",
             FontId::proportional(11.5),
             if m.controls.fast_active {
-                t.cyan
+                palette::VIOLET_TEXT
             } else {
-                t.ink
+                palette::TEXT_SECONDARY
             },
         );
         if resp.clicked() {
@@ -787,7 +1016,7 @@ fn toolbar_ui(
             state.effort_menu_open = false;
         }
         out.left_rects.push(r);
-        x = r.right() + GAP;
+        x = r.right() + 2.0;
     }
     {
         let effort_on = m.controls.effort_interactive();
@@ -800,23 +1029,35 @@ fn toolbar_ui(
                 "key needed"
             }
         } else if effort_on {
-            "Reasoning effort for the next xAI turn."
+            "Reasoning effort for the next turn."
         } else {
             "Reasoning effort is not sent for this provider."
         };
-        let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(effort_w, PILL_H));
+        let pill_h = if show_fast { PILL_H - 4.0 } else { PILL_H };
+        let r = Rect::from_min_size(Pos2::new(x, cy - pill_h * 0.5), Vec2::new(effort_w, pill_h));
         let resp = pill_button(ui, r.intersect(left_clip), "agents_effort_pill", effort_on)
             .on_hover_text(tip);
         let p = ui.painter().with_clip_rect(left_clip);
-        if resp.hovered() || state.effort_menu_open {
-            p.rect_filled(r, CornerRadius::same(6), t.bg_elevated);
+        let active_seg = show_fast && !m.controls.fast_active && effort_on;
+        if active_seg || state.effort_menu_open {
+            p.rect_filled(r, palette::R_CHIP, palette::VIOLET_TINT);
+        } else if resp.hovered() {
+            p.rect_filled(r, palette::R_CHIP, palette::SURFACE_2);
+        } else if !show_fast {
+            p.rect_filled(r, palette::R_CTRL, palette::SURFACE_2);
         }
         p.text(
-            Pos2::new(r.left() + 8.0, cy),
-            Align2::LEFT_CENTER,
+            r.center(),
+            Align2::CENTER_CENTER,
             effort_text,
             FontId::proportional(11.5),
-            if effort_on { t.ink } else { t.muted },
+            if active_seg || state.effort_menu_open {
+                palette::VIOLET_TEXT
+            } else if effort_on {
+                palette::TEXT_SECONDARY
+            } else {
+                palette::TEXT_MUTED
+            },
         );
         if resp.clicked() && effort_on {
             state.effort_menu_open = !state.effort_menu_open;
@@ -864,7 +1105,7 @@ fn toolbar_ui(
             p,
             Pos2::new(r.left() + 10.0, cy),
             context_ratio.clamp(0.0, 1.0),
-            Color32::from_rgb(0x22, 0x27, 0x36),
+            palette::RING_TRACK,
             context_color(t, context_ratio),
         );
         if let Some(label) = context_label.as_ref() {
@@ -872,8 +1113,8 @@ fn toolbar_ui(
                 Pos2::new(r.left() + 24.0, cy),
                 Align2::LEFT_CENTER,
                 label,
-                FontId::proportional(11.0),
-                t.muted,
+                FontId::monospace(11.0),
+                palette::TEXT_MUTED,
             );
         }
         if resp.clicked() && context_ratio >= 0.90 {
@@ -891,19 +1132,22 @@ fn toolbar_ui(
                 "Stop is not available in this run state"
             });
         let p = ui.painter();
-        let border = if m.stop_enabled {
-            t.danger
+        let fill = if resp.hovered() && m.stop_enabled {
+            palette::ROSE_TINT_HI
         } else {
-            t.danger.gamma_multiply(0.4)
+            STOP_FILL
         };
-        p.rect(
-            r,
-            CornerRadius::same(6),
-            STOP_FILL,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
+        let sq = if m.stop_enabled {
+            palette::ROSE_TEXT
+        } else {
+            palette::ROSE_TEXT.gamma_multiply(0.4)
+        };
+        p.rect_filled(r, CornerRadius::same(8), fill);
+        p.rect_filled(
+            Rect::from_center_size(r.center(), Vec2::splat(9.0)),
+            CornerRadius::same(2),
+            sq,
         );
-        icons::paint_stop_square(p, r.center(), border);
         if resp.clicked() && m.stop_enabled {
             out.stop = true;
         }
@@ -916,18 +1160,12 @@ fn toolbar_ui(
             .on_hover_text("Queue as the next message (Enter). Ctrl+Enter steers now.");
         let p = ui.painter();
         let fill = if resp.hovered() {
-            t.bg_elevated.gamma_multiply(1.25)
+            palette::TEAL_TINT_HI
         } else {
-            t.bg_elevated
+            palette::TEAL_TINT
         };
-        p.rect(
-            r,
-            CornerRadius::same(6),
-            fill,
-            Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.7)),
-            StrokeKind::Inside,
-        );
-        icons::paint_queue_icon(p, r.center(), t.cyan);
+        p.rect_filled(r, CornerRadius::same(8), fill);
+        icons::paint_queue_icon(p, r.center(), palette::TEAL_TEXT);
         if resp.clicked() {
             out.intent = Some(ComposerIntent::Queue);
         }
@@ -944,26 +1182,19 @@ fn toolbar_ui(
             "Type a message to send"
         });
         let p = ui.painter();
-        let (fill, border, ink) = if enabled {
+        let (fill, ink) = if enabled {
             (
                 if resp.hovered() {
-                    t.purple
+                    palette::VIOLET_HOVER
                 } else {
-                    t.purple_deep
+                    palette::VIOLET
                 },
-                t.purple,
                 Color32::WHITE,
             )
         } else {
-            (SEND_DISABLED_FILL, t.border, t.muted.gamma_multiply(0.45))
+            (SEND_DISABLED_FILL, palette::TEXT_MUTED.gamma_multiply(0.55))
         };
-        p.rect(
-            r,
-            CornerRadius::same(6),
-            fill,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
+        p.rect_filled(r, CornerRadius::same(8), fill);
         icons::paint_send_arrow(p, r.center(), ink);
         if resp.clicked() && enabled {
             out.intent = Some(ComposerIntent::Send);
@@ -1008,13 +1239,13 @@ fn menu_hovered(ui: &Ui, id: egui::Id) -> bool {
     matches!((rect, pointer), (Some(r), Some(p)) if r.contains(p))
 }
 
-fn context_color(t: &Tokens, ratio: f32) -> Color32 {
+fn context_color(_t: &Tokens, ratio: f32) -> Color32 {
     if ratio >= 0.90 {
-        t.danger
+        palette::ROSE_TEXT
     } else if ratio >= 0.70 {
-        t.amber
+        palette::AMBER_TEXT
     } else {
-        t.ok
+        palette::RING_VIOLET
     }
 }
 
@@ -1054,9 +1285,8 @@ fn model_menu(
         .constrain(true)
         .show(ui.ctx(), |ui| {
             egui::Frame::NONE
-                .fill(t.bg_elevated)
-                .stroke(Stroke::new(1.0_f32, t.border))
-                .corner_radius(CornerRadius::same(8))
+                .fill(palette::SURFACE_2)
+                .corner_radius(palette::R_CARD)
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_min_width(MENU_W - 16.0);
@@ -1098,7 +1328,7 @@ fn model_menu(
     out
 }
 
-fn effort_menu(ui: &Ui, t: &Tokens, current: &str, anchor: Rect) -> Option<String> {
+fn effort_menu(ui: &Ui, _t: &Tokens, current: &str, anchor: Rect) -> Option<String> {
     let choices = ["low", "medium", "high", "extra-high"];
     let mut picked = None;
     egui::Area::new(effort_menu_id())
@@ -1110,13 +1340,9 @@ fn effort_menu(ui: &Ui, t: &Tokens, current: &str, anchor: Rect) -> Option<Strin
             let row_h = 28.0_f32;
             let size = Vec2::new(176.0, row_h * choices.len() as f32 + 8.0);
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(8),
-                t.bg_elevated,
-                Stroke::new(1.0_f32, t.border),
-                StrokeKind::Inside,
-            );
+            palette::paint_soft_shadow(ui.painter(), rect, palette::R_CARD);
+            ui.painter()
+                .rect_filled(rect, palette::R_CARD, palette::SURFACE_2);
             for (i, id) in choices.iter().enumerate() {
                 let r = Rect::from_min_size(
                     rect.min + Vec2::new(4.0, 4.0 + row_h * i as f32),
@@ -1126,15 +1352,21 @@ fn effort_menu(ui: &Ui, t: &Tokens, current: &str, anchor: Rect) -> Option<Strin
                     .interact(r, ui.id().with(("effort_row", i)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
                 let p = ui.painter();
-                if resp.hovered() || *id == current {
-                    p.rect_filled(r, CornerRadius::same(6), t.bg_panel);
+                if *id == current {
+                    p.rect_filled(r, palette::R_CTRL, palette::VIOLET_TINT);
+                } else if resp.hovered() {
+                    p.rect_filled(r, palette::R_CTRL, palette::SURFACE_3);
                 }
                 p.text(
                     Pos2::new(r.left() + 8.0, r.center().y),
                     Align2::LEFT_CENTER,
                     effort_label(id, "xai"),
                     FontId::proportional(12.0),
-                    t.ink,
+                    if *id == current {
+                        palette::VIOLET_TEXT
+                    } else {
+                        palette::TEXT_PRIMARY
+                    },
                 );
                 if resp.clicked() {
                     picked = Some((*id).to_string());
@@ -1155,13 +1387,9 @@ fn mode_menu(ui: &Ui, t: &Tokens, current: StepMode, anchor: Rect) -> Option<Ste
         .show(ui.ctx(), |ui| {
             let size = Vec2::new(MENU_W, MENU_ROW_H * StepMode::ALL.len() as f32 + 8.0);
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(8),
-                t.bg_elevated,
-                Stroke::new(1.0_f32, t.border),
-                StrokeKind::Inside,
-            );
+            palette::paint_soft_shadow(ui.painter(), rect, palette::R_CARD);
+            ui.painter()
+                .rect_filled(rect, palette::R_CARD, palette::SURFACE_2);
             for (i, mode) in StepMode::ALL.into_iter().enumerate() {
                 let row = Rect::from_min_size(
                     rect.min + Vec2::new(4.0, 4.0 + MENU_ROW_H * i as f32),
@@ -1171,8 +1399,10 @@ fn mode_menu(ui: &Ui, t: &Tokens, current: StepMode, anchor: Rect) -> Option<Ste
                     .interact(row, ui.id().with(("mode_row", i)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
                 let p = ui.painter();
-                if resp.hovered() || mode == current {
-                    p.rect_filled(row, CornerRadius::same(6), t.bg_panel);
+                if mode == current {
+                    p.rect_filled(row, palette::R_CTRL, palette::VIOLET_TINT);
+                } else if resp.hovered() {
+                    p.rect_filled(row, palette::R_CTRL, palette::SURFACE_3);
                 }
                 p.circle_filled(
                     Pos2::new(row.left() + 12.0, row.top() + 15.0),

@@ -8,20 +8,21 @@
 //! Shell, JSON, Diff), 28-line collapse/expand bars, one-click copy, inline code, file-path
 //! tags, bold/italic, `[label](url)` links, and clickable Petard deep links (`0x...`, `op-NNNN`, `Rev #N`).
 
+use super::palette;
 use crate::icons;
 use crate::theme::Tokens;
 use eframe::egui::{
     self, text::LayoutJob, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, RichText,
-    Sense, Stroke, TextFormat, Ui, Vec2,
+    Sense, TextFormat, Ui, Vec2,
 };
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-const CODE_BG: Color32 = Color32::from_rgb(0x0E, 0x11, 0x17);
-const CODE_HEADER_BG: Color32 = Color32::from_rgb(0x14, 0x19, 0x23);
-const INLINE_CODE_BG: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x28);
-const TABLE_HEADER_BG: Color32 = Color32::from_rgb(0x14, 0x19, 0x23);
-const TABLE_ROW_ALT_BG: Color32 = Color32::from_rgb(0x10, 0x13, 0x1A);
+const CODE_BG: Color32 = palette::INSET_BG;
+const CODE_HEADER_BG: Color32 = palette::SURFACE_1;
+const INLINE_CODE_BG: Color32 = palette::SURFACE_2;
+const TABLE_HEADER_BG: Color32 = palette::SURFACE_1;
+const TABLE_ROW_ALT_BG: Color32 = palette::SURFACE_2;
 const COPY_FLASH: Duration = Duration::from_millis(1400);
 
 /// Fenced code blocks longer than this many lines start collapsed with a `"Show all N lines"` bar.
@@ -32,6 +33,7 @@ pub enum DeepLinkToken {
     Address { raw: String, addr: u64 },
     OpId(String),
     ReviewRev { raw: String, rev: u32 },
+    FilePath { path: String, line: Option<usize> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1256,11 +1258,12 @@ pub fn render(
                         Vec2::new(ui.available_width().max(24.0), 8.0),
                         Sense::hover(),
                     );
-                    let y = rect.center().y;
-                    ui.painter().line_segment(
-                        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-                        Stroke::new(1.0_f32, t.border.gamma_multiply(0.65)),
+                    let bar = egui::Rect::from_min_size(
+                        egui::pos2(rect.left(), rect.center().y - 1.0),
+                        Vec2::new(rect.width(), 2.0),
                     );
+                    ui.painter()
+                        .rect_filled(bar, CornerRadius::same(1), palette::SURFACE_2);
                 }
                 Block::List { ordered, items } => {
                     ui.vertical(|ui| {
@@ -1323,14 +1326,13 @@ pub fn render(
 
 fn render_blockquote(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput) {
     Frame::NONE
-        .fill(t.purple.gamma_multiply(0.05))
-        .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.28)))
-        .corner_radius(CornerRadius::same(4))
+        .fill(palette::SURFACE_1)
+        .corner_radius(palette::R_CTRL)
         .inner_margin(egui::Margin {
-            left: 10,
-            right: 8,
-            top: 5,
-            bottom: 5,
+            left: 12,
+            right: 10,
+            top: 6,
+            bottom: 6,
         })
         .show(ui, |ui| {
             ui.vertical(|ui| {
@@ -1356,8 +1358,7 @@ fn render_table(
 ) {
     Frame::NONE
         .fill(CODE_BG)
-        .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.65)))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(palette::R_CTRL)
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
             egui::ScrollArea::horizontal()
@@ -1467,44 +1468,38 @@ fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput)
                         });
                 }
                 Inline::Path(path) => {
-                    let accent = t.cyan;
-                    let label_w =
-                        chip_label_w(ui, "file", 9.5) + 4.0 + chip_label_w(ui, &path, 12.0);
-                    let fits = make_room_for_chip(ui, label_w);
-                    Frame::NONE
-                        .fill(accent.gamma_multiply(0.14))
-                        .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.40)))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(7, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(
-                                    RichText::new("file")
-                                        .font(FontId::monospace(9.5))
-                                        .color(accent.gamma_multiply(0.85)),
-                                );
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(&path)
-                                            .font(FontId::monospace(12.0))
-                                            .color(t.ink),
-                                    )
-                                    .wrap_mode(if fits {
-                                        egui::TextWrapMode::Extend
-                                    } else {
-                                        egui::TextWrapMode::Wrap
-                                    }),
-                                )
-                                .on_hover_text(format!("file: {path}"));
-                            });
+                    let label_w = chip_label_w(ui, &path, 12.0) + 12.0;
+                    let _ = make_room_for_chip(ui, label_w);
+                    let resp = palette::flat_pill_button(
+                        ui,
+                        &path,
+                        FontId::monospace(12.0),
+                        palette::TEAL_TINT,
+                        palette::TEAL_TINT_HI,
+                        palette::TEAL_TEXT,
+                        palette::TEAL_TEXT,
+                        Vec2::new(6.0, 1.5),
+                        palette::R_CHIP,
+                    )
+                    .on_hover_text(format!("Open {path}"));
+                    if resp.clicked() {
+                        let (clean_path, line) = split_path_and_line(&path);
+                        out.clicked_links.push(DeepLinkToken::FilePath {
+                            path: clean_path,
+                            line,
                         });
+                    }
                 }
                 Inline::Link { label, url } => {
                     let resp = ui
                         .add(
-                            Label::new(RichText::new(label).color(t.cyan).underline().size(13.5))
-                                .sense(Sense::click()),
+                            Label::new(
+                                RichText::new(label)
+                                    .color(palette::TEAL_TEXT)
+                                    .underline()
+                                    .size(13.5),
+                            )
+                            .sense(Sense::click()),
                         )
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(&url);
@@ -1513,35 +1508,49 @@ fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput)
                     }
                 }
                 Inline::DeepLink(dl) => {
-                    let (label, accent, tip) = match &dl {
-                        DeepLinkToken::Address { raw, .. } => {
-                            (raw.as_str(), t.cyan, "Inspect address in Memory")
-                        }
-                        DeepLinkToken::OpId(id) => (id.as_str(), t.purple, "Reveal op in Console"),
-                        DeepLinkToken::ReviewRev { raw, .. } => {
-                            (raw.as_str(), t.amber, "Open Review revision")
-                        }
+                    let (label, bg, bg_hover, fg, tip) = match &dl {
+                        DeepLinkToken::Address { raw, .. } => (
+                            raw.as_str(),
+                            palette::TEAL_TINT,
+                            palette::TEAL_TINT_HI,
+                            palette::TEAL_TEXT,
+                            "Inspect address in Memory",
+                        ),
+                        DeepLinkToken::OpId(id) => (
+                            id.as_str(),
+                            palette::VIOLET_TINT,
+                            palette::VIOLET_TINT_HI,
+                            palette::VIOLET_TEXT,
+                            "Reveal op in Console",
+                        ),
+                        DeepLinkToken::ReviewRev { raw, .. } => (
+                            raw.as_str(),
+                            palette::AMBER_TINT,
+                            palette::AMBER_TINT_HI,
+                            palette::AMBER_TEXT,
+                            "Open Review revision",
+                        ),
+                        DeepLinkToken::FilePath { path, .. } => (
+                            path.as_str(),
+                            palette::TEAL_TINT,
+                            palette::TEAL_TINT_HI,
+                            palette::TEAL_TEXT,
+                            "Open file",
+                        ),
                     };
                     make_room_for_chip(ui, chip_label_w(ui, label, 12.0));
-                    let resp = Frame::NONE
-                        .fill(accent.gamma_multiply(0.14))
-                        .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.35)))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(5, 1))
-                        .show(ui, |ui| {
-                            ui.add(
-                                Label::new(
-                                    RichText::new(label)
-                                        .font(FontId::monospace(12.0))
-                                        .color(accent),
-                                )
-                                .extend()
-                                .sense(Sense::click()),
-                            )
-                        })
-                        .inner
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(tip);
+                    let resp = palette::flat_pill_button(
+                        ui,
+                        label,
+                        FontId::monospace(12.0),
+                        bg,
+                        bg_hover,
+                        fg,
+                        fg,
+                        Vec2::new(6.0, 1.5),
+                        palette::R_CHIP,
+                    )
+                    .on_hover_text(tip);
                     if resp.clicked() {
                         out.clicked_links.push(dl);
                     }
@@ -1549,6 +1558,17 @@ fn render_inlines(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput)
             }
         }
     });
+}
+
+fn split_path_and_line(raw: &str) -> (String, Option<usize>) {
+    if let Some((base, tail)) = raw.rsplit_once(':') {
+        if let Ok(line) = tail.parse::<usize>() {
+            if !base.is_empty() {
+                return (base.to_string(), Some(line));
+            }
+        }
+    }
+    (raw.to_string(), None)
 }
 
 fn render_code_fence(
@@ -1574,8 +1594,7 @@ fn render_code_fence(
 
     Frame::NONE
         .fill(CODE_BG)
-        .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.75)))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(palette::R_CARD)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             // Header strip: language label + line count (if long) + Copy button.
@@ -1914,13 +1933,18 @@ Go to Developer settings.
                 _ => None,
             })
             .collect();
-        assert!(texts.iter().any(|s| s.trim() == "file"), "{texts:?}");
         assert!(
             texts.iter().any(|s| s.contains("docs/info.md")),
             "{texts:?}"
         );
         assert!(texts.iter().any(|s| s.contains("uint32_t")), "{texts:?}");
-        assert_eq!(texts.iter().filter(|s| s.trim() == "file").count(), 1);
+        assert!(
+            out.shapes.iter().any(|c| matches!(
+                &c.shape,
+                egui::Shape::Rect(r) if r.fill == crate::chat::palette::TEAL_TINT && r.stroke.width == 0.0
+            )),
+            "file path renders as a borderless teal chip"
+        );
     }
 
     #[test]

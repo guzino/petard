@@ -1,0 +1,743 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Borderless Flat Obsidian-Neon chat popups and floating text-selection popover:
+//! - `ThinkingTrace`: full multi-round thought trace modal
+//! - `ImagePreview`: SVG/image lightbox with zoom & glow toggle
+//! - `FileViewer`: workspace file viewer with line highlight and `⌖ Attach selection to Chat`
+//! - `SelectionPopover`: floating `↩ Reply` + `Copy` popover above selected chat text.
+
+use super::artifacts::ArtifactImageCache;
+use super::chips::ContextChip;
+use super::client::ThinkingSegment;
+use super::palette;
+use eframe::egui::{
+    self, Align, Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout,
+    Order, Pos2, Rect, RichText, ScrollArea, Sense, Ui, Vec2,
+};
+use std::path::Path;
+
+/// Active borderless popup opened from inside the Chat surface.
+#[derive(Clone, Debug)]
+pub enum ChatPopup {
+    ThinkingTrace {
+        title: String,
+        model: String,
+        segments: Vec<ThinkingSegment>,
+        total_ms: u64,
+    },
+    ImagePreview {
+        title: String,
+        path: String,
+        zoom_2x: bool,
+        show_aura: bool,
+    },
+    FileViewer {
+        path: String,
+        target_line: Option<usize>,
+        content: Option<String>,
+        error: Option<String>,
+        sel_start: Option<usize>,
+        sel_end: Option<usize>,
+    },
+}
+
+impl ChatPopup {
+    pub fn open_file(
+        workspace_root: Option<&Path>,
+        path: String,
+        target_line: Option<usize>,
+    ) -> Self {
+        let full = if Path::new(&path).is_absolute() {
+            Path::new(&path).to_path_buf()
+        } else if let Some(root) = workspace_root {
+            root.join(&path)
+        } else {
+            Path::new(&path).to_path_buf()
+        };
+        let (content, error) = match std::fs::read_to_string(&full) {
+            Ok(text) => (Some(text), None),
+            Err(err) => (
+                None,
+                Some(format!("Could not read {}: {err}", full.display())),
+            ),
+        };
+        let (sel_start, sel_end) = match target_line {
+            Some(l) if l > 0 => (Some(l), Some(l)),
+            _ => (None, None),
+        };
+        Self::FileViewer {
+            path,
+            target_line,
+            content,
+            error,
+            sel_start,
+            sel_end,
+        }
+    }
+}
+
+/// Actions raised by an open `ChatPopup`.
+#[derive(Default)]
+pub struct PopupOutput {
+    pub close: bool,
+    pub attach_chip: Option<ContextChip>,
+    pub toast: Option<String>,
+}
+
+/// Render the active modal popup centered over the viewport with a subtle dark scrim.
+pub fn show_popup(
+    ctx: &egui::Context,
+    popup: &mut ChatPopup,
+    workspace_root: Option<&Path>,
+    image_cache: &mut ArtifactImageCache,
+) -> PopupOutput {
+    let mut out = PopupOutput::default();
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        out.close = true;
+        return out;
+    }
+
+    let screen = ctx.screen_rect();
+    // Backdrop scrim — click outside closes the modal.
+    Area::new(Id::new("petard_chat_popup_scrim"))
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let resp = ui.allocate_response(screen.size(), Sense::click());
+            ui.painter().rect_filled(
+                screen,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(4, 5, 10, 178),
+            );
+            if resp.clicked() {
+                out.close = true;
+            }
+        });
+
+    let (w, max_h) = match popup {
+        ChatPopup::ThinkingTrace { .. } => (
+            (screen.width() * 0.62).clamp(380.0, 720.0),
+            (screen.height() * 0.72).max(260.0),
+        ),
+        ChatPopup::ImagePreview { .. } => (
+            (screen.width() * 0.56).clamp(360.0, 680.0),
+            (screen.height() * 0.72).max(300.0),
+        ),
+        ChatPopup::FileViewer { .. } => (
+            (screen.width() * 0.72).clamp(420.0, 860.0),
+            (screen.height() * 0.78).max(320.0),
+        ),
+    };
+
+    Area::new(Id::new("petard_chat_popup_body"))
+        .order(Order::Tooltip)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            let inner = Frame::NONE
+                .fill(palette::SURFACE_1)
+                .corner_radius(palette::R_ISLAND)
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(w);
+                    ui.set_max_height(max_h);
+                    match popup {
+                        ChatPopup::ThinkingTrace {
+                            title,
+                            model,
+                            segments,
+                            total_ms,
+                        } => show_thinking_body(ui, title, model, segments, *total_ms, &mut out),
+                        ChatPopup::ImagePreview {
+                            title,
+                            path,
+                            zoom_2x,
+                            show_aura,
+                        } => show_image_body(
+                            ui,
+                            title,
+                            path,
+                            zoom_2x,
+                            show_aura,
+                            workspace_root,
+                            image_cache,
+                            &mut out,
+                        ),
+                        ChatPopup::FileViewer {
+                            path,
+                            target_line,
+                            content,
+                            error,
+                            sel_start,
+                            sel_end,
+                        } => show_file_body(
+                            ui,
+                            path,
+                            *target_line,
+                            content.as_deref(),
+                            error.as_deref(),
+                            sel_start,
+                            sel_end,
+                            &mut out,
+                        ),
+                    }
+                });
+            let shadow = ui.ctx().layer_painter(egui::LayerId::new(
+                Order::Foreground,
+                Id::new("petard_chat_popup_shadow"),
+            ));
+            palette::paint_soft_shadow(&shadow, inner.response.rect, palette::R_ISLAND);
+        });
+
+    out
+}
+
+fn show_thinking_body(
+    ui: &mut Ui,
+    title: &str,
+    model: &str,
+    segments: &[ThinkingSegment],
+    total_ms: u64,
+    out: &mut PopupOutput,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title)
+                .size(14.0)
+                .strong()
+                .color(palette::VIOLET_TEXT),
+        );
+        if !model.is_empty() {
+            Frame::NONE
+                .fill(palette::SURFACE_2)
+                .corner_radius(palette::R_CHIP)
+                .inner_margin(egui::Margin::symmetric(7, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(model)
+                            .monospace()
+                            .size(11.0)
+                            .color(palette::TEXT_MUTED),
+                    );
+                });
+        }
+        if total_ms > 0 {
+            ui.label(
+                RichText::new(palette::format_compact_duration(total_ms))
+                    .monospace()
+                    .size(11.0)
+                    .color(palette::TEXT_MUTED),
+            );
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if close_pill(ui) {
+                out.close = true;
+            }
+            if palette::flat_pill_button(
+                ui,
+                "Copy",
+                FontId::proportional(11.5),
+                palette::SURFACE_2,
+                palette::SURFACE_3,
+                palette::TEXT_SECONDARY,
+                palette::TEXT_PRIMARY,
+                Vec2::new(9.0, 4.0),
+                palette::R_CTRL,
+            )
+            .clicked()
+            {
+                let combined: String = segments
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                ui.ctx().copy_text(combined);
+                out.toast = Some("Copied thinking trace".into());
+            }
+        });
+    });
+
+    ui.add_space(10.0);
+
+    ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        for (idx, seg) in segments.iter().enumerate() {
+            Frame::NONE
+                .fill(palette::INSET_BG)
+                .corner_radius(palette::R_CTRL)
+                .inner_margin(egui::Margin::same(11))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Round {}", seg.round.max(idx as u32 + 1)))
+                                .monospace()
+                                .size(11.0)
+                                .color(palette::VIOLET_TEXT),
+                        );
+                        if let Some(ms) = seg.duration_ms {
+                            ui.label(
+                                RichText::new(palette::format_compact_duration(ms))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&seg.text)
+                                .size(12.5)
+                                .color(palette::TEXT_SECONDARY),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                });
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_image_body(
+    ui: &mut Ui,
+    title: &str,
+    path: &str,
+    zoom_2x: &mut bool,
+    show_aura: &mut bool,
+    workspace_root: Option<&Path>,
+    cache: &mut ArtifactImageCache,
+    out: &mut PopupOutput,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title)
+                .monospace()
+                .size(13.5)
+                .strong()
+                .color(palette::TEXT_PRIMARY),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if close_pill(ui) {
+                out.close = true;
+            }
+            if palette::flat_pill_button(
+                ui,
+                if *zoom_2x { "1× Fit" } else { "2× Zoom" },
+                FontId::proportional(11.5),
+                palette::SURFACE_2,
+                palette::SURFACE_3,
+                palette::TEXT_SECONDARY,
+                palette::TEXT_PRIMARY,
+                Vec2::new(9.0, 4.0),
+                palette::R_CTRL,
+            )
+            .clicked()
+            {
+                *zoom_2x = !*zoom_2x;
+            }
+            if palette::flat_pill_button(
+                ui,
+                if *show_aura { "Aura: On" } else { "Aura: Off" },
+                FontId::proportional(11.5),
+                if *show_aura {
+                    palette::VIOLET_TINT
+                } else {
+                    palette::SURFACE_2
+                },
+                palette::VIOLET_TINT_HI,
+                if *show_aura {
+                    palette::VIOLET_TEXT
+                } else {
+                    palette::TEXT_SECONDARY
+                },
+                palette::VIOLET_TEXT,
+                Vec2::new(9.0, 4.0),
+                palette::R_CTRL,
+            )
+            .clicked()
+            {
+                *show_aura = !*show_aura;
+            }
+        });
+    });
+
+    ui.add_space(10.0);
+
+    let well_w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(well_w, 340.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter().with_clip_rect(rect);
+        p.rect_filled(rect, palette::R_CARD, palette::INSET_BG);
+        if *show_aura {
+            p.circle_filled(
+                rect.center(),
+                105.0,
+                Color32::from_rgba_unmultiplied(0x7C, 0x4D, 0xFF, 28),
+            );
+        }
+        if let Some(tex) = cache.get_or_load(ui.ctx(), workspace_root, path) {
+            let sz = tex.size_vec2();
+            let base_fit = ((rect.width() - 40.0) / sz.x.max(1.0))
+                .min((rect.height() - 40.0) / sz.y.max(1.0))
+                .min(1.5);
+            let scale = if *zoom_2x { base_fit * 1.6 } else { base_fit };
+            let draw_sz = sz * scale;
+            let img_rect = Rect::from_center_size(rect.center(), draw_sz);
+            p.image(
+                tex.id(),
+                img_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            p.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                format!("Preview unavailable for {path}"),
+                FontId::monospace(12.0),
+                palette::TEXT_MUTED,
+            );
+        }
+    }
+
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(path)
+            .monospace()
+            .size(11.0)
+            .color(palette::TEXT_MUTED),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_file_body(
+    ui: &mut Ui,
+    path: &str,
+    target_line: Option<usize>,
+    content: Option<&str>,
+    error: Option<&str>,
+    sel_start: &mut Option<usize>,
+    sel_end: &mut Option<usize>,
+    out: &mut PopupOutput,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(path)
+                .monospace()
+                .size(13.0)
+                .strong()
+                .color(palette::TEAL_TEXT),
+        );
+        if let Some(line) = target_line {
+            Frame::NONE
+                .fill(palette::SURFACE_2)
+                .corner_radius(palette::R_CHIP)
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(":{line}"))
+                            .monospace()
+                            .size(11.0)
+                            .color(palette::TEXT_MUTED),
+                    );
+                });
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if close_pill(ui) {
+                out.close = true;
+            }
+            if let (Some(text), Some(s)) = (content, *sel_start) {
+                let e = sel_end.unwrap_or(s);
+                let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
+                let label = format!("⌖ Attach :{lo}–{hi} to Chat");
+                if palette::flat_pill_button(
+                    ui,
+                    &label,
+                    FontId::proportional(11.5),
+                    palette::VIOLET_TINT,
+                    palette::VIOLET_TINT_HI,
+                    palette::VIOLET_TEXT,
+                    palette::VIOLET_TEXT,
+                    Vec2::new(9.0, 4.0),
+                    palette::R_CTRL,
+                )
+                .clicked()
+                {
+                    let excerpt: String = text
+                        .lines()
+                        .enumerate()
+                        .filter(|(idx, _)| {
+                            let ln = idx + 1;
+                            ln >= lo && ln <= hi
+                        })
+                        .map(|(_, l)| l)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    out.attach_chip = Some(ContextChip::from_selection(path, lo, hi, excerpt));
+                    out.toast = Some(format!("Attached {path} :{lo}–{hi}"));
+                    out.close = true;
+                }
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(
+            "Click a line number (Shift+click for range) to attach a selection card to Chat.",
+        )
+        .size(11.0)
+        .color(palette::TEXT_MUTED),
+    );
+    ui.add_space(6.0);
+
+    if let Some(err) = error {
+        Frame::NONE
+            .fill(palette::ROSE_TINT)
+            .corner_radius(palette::R_CTRL)
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.label(RichText::new(err).size(12.0).color(palette::ROSE_TEXT));
+            });
+        return;
+    }
+
+    let Some(text) = content else {
+        return;
+    };
+
+    let (lo, hi) = match (*sel_start, *sel_end) {
+        (Some(a), Some(b)) => (a.min(b), a.max(b)),
+        (Some(a), None) => (a, a),
+        _ => (0, 0),
+    };
+    let shift_held = ui.input(|i| i.modifiers.shift);
+
+    Frame::NONE
+        .fill(palette::INSET_BG)
+        .corner_radius(palette::R_CTRL)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (idx, line) in text.lines().take(2000).enumerate() {
+                    let ln = idx + 1;
+                    let selected = lo > 0 && ln >= lo && ln <= hi;
+                    let is_target = target_line == Some(ln);
+                    let row_w = ui.available_width();
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, 17.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        if shift_held && sel_start.is_some() {
+                            *sel_end = Some(ln);
+                        } else {
+                            *sel_start = Some(ln);
+                            *sel_end = Some(ln);
+                        }
+                    }
+                    if is_target {
+                        ui.scroll_to_rect(r, Some(Align::Center));
+                    }
+                    if ui.is_rect_visible(r) {
+                        let bg = if selected {
+                            palette::VIOLET_TINT
+                        } else if is_target {
+                            Color32::from_rgba_unmultiplied(0x5E, 0xEA, 0xD4, 22)
+                        } else if resp.hovered() {
+                            palette::SURFACE_1
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if bg != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(r, CornerRadius::same(3), bg);
+                        }
+                        ui.painter().text(
+                            Pos2::new(r.left() + 34.0, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            format!("{ln}"),
+                            FontId::monospace(10.5),
+                            if selected {
+                                palette::VIOLET_TEXT
+                            } else {
+                                palette::TEXT_MUTED
+                            },
+                        );
+                        ui.painter().text(
+                            Pos2::new(r.left() + 44.0, r.center().y),
+                            Align2::LEFT_CENTER,
+                            line,
+                            FontId::monospace(11.5),
+                            palette::CODE_TEXT,
+                        );
+                    }
+                }
+            });
+        });
+}
+
+fn close_pill(ui: &mut Ui) -> bool {
+    palette::flat_pill_button(
+        ui,
+        "✕",
+        FontId::proportional(11.5),
+        palette::SURFACE_2,
+        palette::SURFACE_3,
+        palette::TEXT_SECONDARY,
+        palette::TEXT_PRIMARY,
+        Vec2::new(8.0, 4.0),
+        palette::R_CTRL,
+    )
+    .clicked()
+}
+
+// ── Floating Text-Selection Popover ───────────────────────────────────────────
+
+/// Tracks an active text selection inside the chat timeline to show a floating
+/// `↩ Reply` / `Copy` popover (`SURFACE_3`, `r=8`).
+#[derive(Debug, Clone, Default)]
+pub struct SelectionPopoverState {
+    pub active: Option<ActiveTextSelection>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveTextSelection {
+    pub msg_id: String,
+    pub author: String,
+    pub snippet: String,
+    pub anchor: Pos2,
+}
+
+#[derive(Default)]
+pub struct SelectionPopoverOutput {
+    pub reply_quote: Option<(String, String, String)>,
+    pub copied: bool,
+}
+
+/// Show the floating selection popover if text is selected inside the chat stream.
+pub fn show_selection_popover(
+    ctx: &egui::Context,
+    state: &mut SelectionPopoverState,
+) -> SelectionPopoverOutput {
+    let mut out = SelectionPopoverOutput::default();
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        state.active = None;
+        return out;
+    }
+
+    // Also inspect egui's built-in selectable-label selection state if nothing explicit is active.
+    let has_label_sel = egui::text_selection::LabelSelectionState::load(ctx).has_selection();
+    if !has_label_sel {
+        state.active = None;
+        return out;
+    }
+
+    let Some(sel) = state.active.clone() else {
+        return out;
+    };
+
+    let screen = ctx.screen_rect();
+    let pos = Pos2::new(
+        (sel.anchor.x - 68.0).clamp(screen.left() + 8.0, (screen.right() - 160.0).max(8.0)),
+        (sel.anchor.y - 38.0).clamp(screen.top() + 8.0, (screen.bottom() - 44.0).max(8.0)),
+    );
+
+    Area::new(Id::new("petard_chat_sel_popover"))
+        .order(Order::Tooltip)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            let inner = Frame::NONE
+                .fill(palette::SURFACE_3)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if palette::flat_pill_button(
+                            ui,
+                            "↩ Reply",
+                            FontId::proportional(11.5),
+                            palette::VIOLET_TINT,
+                            palette::VIOLET_TINT_HI,
+                            palette::VIOLET_TEXT,
+                            palette::VIOLET_TEXT,
+                            Vec2::new(8.0, 4.0),
+                            CornerRadius::same(6),
+                        )
+                        .clicked()
+                        {
+                            out.reply_quote =
+                                Some((sel.author.clone(), sel.snippet.clone(), sel.msg_id.clone()));
+                            state.active = None;
+                        }
+                        if palette::flat_pill_button(
+                            ui,
+                            "Copy",
+                            FontId::proportional(11.5),
+                            palette::SURFACE_2,
+                            palette::BTN_HOVER,
+                            palette::TEXT_PRIMARY,
+                            palette::TEXT_PRIMARY,
+                            Vec2::new(8.0, 4.0),
+                            CornerRadius::same(6),
+                        )
+                        .clicked()
+                        {
+                            ui.ctx().copy_text(sel.snippet.clone());
+                            out.copied = true;
+                            state.active = None;
+                        }
+                    });
+                });
+            let shadow = ui.ctx().layer_painter(egui::LayerId::new(
+                Order::Foreground,
+                Id::new("petard_chat_sel_popover_shadow"),
+            ));
+            palette::paint_soft_shadow(&shadow, inner.response.rect, CornerRadius::same(8));
+        });
+
+    out
+}
+
+/// Paint the subtle flat IDE toast anchored at bottom-right inside the chat well.
+pub fn show_chat_toast(ctx: &egui::Context, well_rect: Rect, text: &str) {
+    let galley = ctx.fonts(|f| {
+        f.layout_no_wrap(
+            text.to_string(),
+            FontId::monospace(11.5),
+            palette::VIOLET_TEXT,
+        )
+    });
+    let w = galley.size().x + 24.0;
+    let h = galley.size().y + 12.0;
+    let pos = Pos2::new(
+        (well_rect.right() - w - 42.0).max(well_rect.left() + 12.0),
+        (well_rect.bottom() - h - 130.0).max(well_rect.top() + 12.0),
+    );
+    Area::new(Id::new("petard_chat_flat_toast"))
+        .order(Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            let inner = Frame::NONE
+                .fill(palette::SURFACE_3)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(text)
+                            .monospace()
+                            .size(11.5)
+                            .color(palette::VIOLET_TEXT),
+                    );
+                });
+            let shadow = ui.ctx().layer_painter(egui::LayerId::new(
+                Order::Foreground,
+                Id::new("petard_chat_flat_toast_shadow"),
+            ));
+            palette::paint_soft_shadow(&shadow, inner.response.rect, CornerRadius::same(8));
+        });
+}

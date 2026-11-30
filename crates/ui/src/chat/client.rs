@@ -136,6 +136,22 @@ pub struct TokenUsage {
     pub total_tokens: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct ChatReplyQuote {
+    pub author: String,
+    pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct ChatSelectionAttachment {
+    pub path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub code: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ChatMessage {
     /// Monotonic host id; `0` on hosts that predate message ids and for local echoes.
@@ -171,6 +187,12 @@ pub struct ChatMessage {
     pub usage: Option<TokenUsage>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub delegations: Vec<crate::transport::AgentRunSummary>,
+    /// Optional reply quote pill rendered above a user bubble.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub reply_to: Option<ChatReplyQuote>,
+    /// Optional code selection card rendered above a user bubble.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub selection: Option<ChatSelectionAttachment>,
 }
 
 impl Default for ChatMessage {
@@ -203,6 +225,8 @@ impl ChatMessage {
             gate_resolutions: Vec::new(),
             usage: None,
             delegations: Vec::new(),
+            reply_to: None,
+            selection: None,
         }
     }
 
@@ -997,6 +1021,15 @@ fn close_result(code: u16, value: &Value) -> Result<(), String> {
 }
 
 pub fn send_message(slot: Arc<Mutex<ChatState>>, message: String) {
+    send_message_with_meta(slot, message, None, None);
+}
+
+pub fn send_message_with_meta(
+    slot: Arc<Mutex<ChatState>>,
+    message: String,
+    reply_to: Option<ChatReplyQuote>,
+    selection: Option<ChatSelectionAttachment>,
+) {
     let message = message.trim().to_string();
     if message.is_empty() {
         return;
@@ -1008,11 +1041,20 @@ pub fn send_message(slot: Arc<Mutex<ChatState>>, message: String) {
                 g.sending = true;
                 g.action_error = None;
                 g.rejected_draft = None;
-                g.messages.push(ChatMessage::local("user", &message));
+                let mut user_msg = ChatMessage::local("user", &message);
+                user_msg.reply_to = reply_to.clone();
+                user_msg.selection = selection.clone();
+                g.messages.push(user_msg);
                 g.messages
                     .push(ChatMessage::local("assistant", SENDING_PLACEHOLDER));
             }
-            let body = json!({ "message": message });
+            let mut body = json!({ "message": message });
+            if let Some(q) = reply_to {
+                body["reply_to"] = serde_json::to_value(q).unwrap_or(Value::Null);
+            }
+            if let Some(sel) = selection {
+                body["selection"] = serde_json::to_value(sel).unwrap_or(Value::Null);
+            }
             let result = post_once("/api/chat", "/chat", Some(body));
             if let Ok(mut g) = slot.lock() {
                 g.sending = false;

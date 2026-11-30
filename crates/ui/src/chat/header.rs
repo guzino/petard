@@ -1,21 +1,48 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Quiet 34 px thread header: session and live-target pills on the left, `Init Chat` / `New` /
-//! `Export` on the right. Both clusters are laid out left to right in reserved rects. It sits in
-//! its own island, so it paints no divider; the gutter below separates it from the stream.
+//! Flat Obsidian-Neon Multi-Agent Top Bar (`agent-bar`).
+//!
+//! Sits directly on the `#14151E` outer shell backdrop ABOVE the recessed `#08090D` chat well
+//! (`gap: 8pt`):
+//! - Left: horizontally laid-out agent tabs (`WELL_BG` fill when active, mini burning flame when
+//!   active & running, role tag pill, exclusive `DBG` lease badge, hover `×` close) + solid violet
+//!   `+ Agent` pill button + compact live-target pill.
+//! - Right: flat `Init Chat` (when no project) and `Export` pills (`#1B1D29` hover `#242737`).
 
+use super::flame;
 use super::layout::{self, Tier};
+use super::palette;
 use crate::icons;
+use crate::motion;
 use crate::theme::Tokens;
 use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, Sense, Ui, Vec2,
 };
 
-const PILL_H: f32 = 24.0;
+const PILL_H: f32 = 28.0;
 const GAP: f32 = 6.0;
-const ICON_SLOT: f32 = 18.0;
+const ICON_SLOT: f32 = 16.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentTabStatus {
+    Running,
+    Ok,
+    Err,
+    Idle,
+}
+
+/// One tab in the Multi-Agent Top Bar (Primary Coordinator, delegated worker, or extra thread).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTabItem {
+    pub id: String,
+    pub title: String,
+    pub role: String,
+    pub status: AgentTabStatus,
+    pub active: bool,
+    pub holds_debugger_lease: bool,
+    pub closable: bool,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct HeaderModel {
@@ -29,14 +56,20 @@ pub struct HeaderModel {
     pub debugger_lease_holder: Option<String>,
     /// Number of currently running delegated worker agents.
     pub active_workers: usize,
+    /// Optional multi-agent tabs. When empty, a default primary Coordinator tab is synthesized
+    /// from `session_label` / `busy` / `debugger_lease_holder`.
+    pub tabs: Vec<AgentTabItem>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeaderAction {
     InitChat,
     New,
     Export,
     OpenTarget,
+    SelectTab(String),
+    CloseTab(String),
+    NewAgentTab,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +84,7 @@ struct ButtonSpec {
     label: &'static str,
     icon: ButtonIcon,
     enabled: bool,
+    primary: bool,
     tooltip: &'static str,
 }
 
@@ -63,6 +97,7 @@ fn buttons(m: &HeaderModel, tier: Tier) -> Vec<ButtonSpec> {
             label: "Init Chat",
             icon: ButtonIcon::None,
             enabled: true,
+            primary: true,
             tooltip: "Create a chat project on the host (POST /api/project)",
         });
     }
@@ -71,10 +106,11 @@ fn buttons(m: &HeaderModel, tier: Tier) -> Vec<ButtonSpec> {
         label: if compact { "" } else { "New" },
         icon: ButtonIcon::Plus,
         enabled: m.reachable && m.has_project && !m.busy,
+        primary: false,
         tooltip: if m.busy {
             "Wait for the running turn to finish (or stop it) before starting a new chat"
         } else {
-            "Start a new chat in the open project"
+            "Start a fresh chat session in the open project"
         },
     });
     out.push(ButtonSpec {
@@ -82,6 +118,7 @@ fn buttons(m: &HeaderModel, tier: Tier) -> Vec<ButtonSpec> {
         label: if compact { "" } else { "Export" },
         icon: ButtonIcon::Copy,
         enabled: m.has_messages,
+        primary: false,
         tooltip: "Copy the conversation as Markdown",
     });
     out
@@ -103,7 +140,7 @@ fn button_width(ui: &Ui, spec: &ButtonSpec) -> f32 {
     } else {
         0.0
     };
-    (icon_w + gap + text_w + 16.0).max(PILL_H + 4.0)
+    (icon_w + gap + text_w + 16.0).max(PILL_H + 2.0)
 }
 
 fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
@@ -114,8 +151,16 @@ fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
     })
 }
 
-/// Draws the header across the full width of `ui`; returns the clicked action and the button
-/// rects in paint order (for layout tests).
+fn mono_width(ui: &Ui, text: &str, size: f32) -> f32 {
+    ui.fonts(|f| {
+        f.layout_no_wrap(text.to_string(), FontId::monospace(size), Color32::WHITE)
+            .size()
+            .x
+    })
+}
+
+/// Draws the Multi-Agent Top Bar across the full width of `ui`; returns the clicked action and
+/// the interactive rects in paint order (for layout tests).
 pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, Vec<Rect>) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, layout::HEADER_H), Sense::hover());
@@ -129,99 +174,312 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
     let right_left = rect.right() - right_w;
     let cy = rect.center().y;
 
-    // Left cluster, clipped so it never runs under the right cluster.
-    let left_clip = Rect::from_min_max(rect.min, Pos2::new(right_left - GAP, rect.max.y));
+    let left_clip = Rect::from_min_max(
+        rect.min,
+        Pos2::new((right_left - GAP).max(rect.left()), rect.max.y),
+    );
     let mut x = rect.left();
-    let session = pill_rect(ui, x, cy, &m.session_label, 13.0, 0.0);
-    paint_label_pill(
-        ui,
-        t,
-        session,
-        &m.session_label,
-        13.0,
-        t.ink,
-        None,
-        left_clip,
-        false,
-    );
-    x = session.right() + GAP;
-    let (target_text, dot) = match m.target_label.as_deref() {
-        Some(label) => (label.to_string(), Some(t.ok)),
-        None => ("No live target".to_string(), None),
-    };
-    let target = pill_rect(
-        ui,
-        x,
-        cy,
-        &target_text,
-        12.0,
-        if dot.is_some() { 12.0 } else { 0.0 },
-    );
-    let target_resp = ui
-        .interact(
-            target.intersect(left_clip),
-            ui.id().with("agents_header_target"),
-            if m.target_label.is_some() {
-                Sense::click()
+
+    // Synthesize default primary tab when caller hasn't populated multi-agent tabs.
+    let synthesized;
+    let tabs: &[AgentTabItem] = if m.tabs.is_empty() {
+        let holder_is_worker = m
+            .debugger_lease_holder
+            .as_deref()
+            .is_some_and(|h| !h.is_empty() && h != "primary" && !h.starts_with("host-"));
+        synthesized = vec![AgentTabItem {
+            id: "primary".into(),
+            title: m.session_label.clone(),
+            role: if m.busy { "Running" } else { "Coordinator" }.into(),
+            status: if m.busy {
+                AgentTabStatus::Running
+            } else if m.has_messages {
+                AgentTabStatus::Ok
             } else {
-                Sense::hover()
+                AgentTabStatus::Idle
             },
-        )
-        .on_hover_text(if m.target_label.is_some() {
-            "Open this target in Memory"
-        } else {
-            "The agent can launch or attach a target during a turn"
-        });
-    let ink = if m.target_label.is_some() {
-        t.ink
+            active: true,
+            holds_debugger_lease: !holder_is_worker && m.target_label.is_some(),
+            closable: false,
+        }];
+        &synthesized
     } else {
-        t.muted
+        &m.tabs
     };
-    paint_label_pill(
-        ui,
-        t,
-        target,
-        &target_text,
-        12.0,
-        ink,
-        dot,
-        left_clip,
-        target_resp.hovered() && m.target_label.is_some(),
-    );
-    if target_resp.clicked() && m.target_label.is_some() {
-        action = Some(HeaderAction::OpenTarget);
+
+    let reduced = motion::reduce_motion();
+    let now_t = ui.ctx().input(|i| i.time as f32);
+
+    // 1. Agent tabs (left cluster).
+    for tab in tabs {
+        let title_w = text_width(ui, &tab.title, 12.5);
+        let role_w = if tab.role.is_empty() {
+            0.0
+        } else {
+            mono_width(ui, &tab.role, 10.0) + 12.0
+        };
+        let dbg_w = if tab.holds_debugger_lease {
+            mono_width(ui, "DBG", 9.5) + 12.0
+        } else {
+            0.0
+        };
+        let close_w = if tab.closable { 16.0 } else { 0.0 };
+        let lead_w = 18.0;
+        let tab_w = (10.0 + lead_w + title_w + role_w + dbg_w + close_w + 10.0).min(260.0);
+        let tab_rect =
+            Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(tab_w, PILL_H));
+        if tab_rect.left() >= left_clip.right() {
+            break;
+        }
+        let clipped_tab = tab_rect.intersect(left_clip);
+        let tab_resp = ui
+            .interact(
+                clipped_tab,
+                ui.id().with(("agent_tab", &tab.id)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+
+        let close_rect = if tab.closable {
+            Rect::from_center_size(
+                Pos2::new(tab_rect.right() - 12.0, tab_rect.center().y),
+                Vec2::splat(16.0),
+            )
+        } else {
+            Rect::NOTHING
+        };
+        let close_resp = if tab.closable && close_rect.right() <= left_clip.right() {
+            Some(
+                ui.interact(
+                    close_rect,
+                    ui.id().with(("agent_tab_close", &tab.id)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Close agent tab"),
+            )
+        } else {
+            None
+        };
+
+        let hovered = tab_resp.hovered() || close_resp.as_ref().is_some_and(|r| r.hovered());
+        let p = ui.painter().with_clip_rect(left_clip);
+        if tab.active {
+            p.rect_filled(tab_rect, CornerRadius::same(8), palette::WELL_BG);
+        } else if hovered {
+            p.rect_filled(tab_rect, CornerRadius::same(8), palette::TAB_HOVER);
+        }
+
+        // Leading icon: mini animated burning flame for active running tab, else status dot.
+        let lead_c = Pos2::new(tab_rect.left() + 14.0, cy);
+        if tab.active && tab.status == AgentTabStatus::Running {
+            if !reduced {
+                ui.ctx().request_repaint_after(motion::PULSE_REPAINT);
+            }
+            flame::paint_mini_tab_flame(&p, lead_c, now_t, reduced);
+        } else {
+            let dot_col = match tab.status {
+                AgentTabStatus::Running => {
+                    if !reduced {
+                        ui.ctx().request_repaint_after(motion::PULSE_REPAINT);
+                    }
+                    let alpha = if reduced {
+                        220
+                    } else {
+                        ((0.6 + 0.4 * (now_t * 4.5).sin()) * 255.0) as u8
+                    };
+                    Color32::from_rgba_unmultiplied(
+                        palette::AMBER_TEXT.r(),
+                        palette::AMBER_TEXT.g(),
+                        palette::AMBER_TEXT.b(),
+                        alpha,
+                    )
+                }
+                AgentTabStatus::Ok => palette::GREEN_TEXT,
+                AgentTabStatus::Err => palette::ROSE_TEXT,
+                AgentTabStatus::Idle => palette::DOT_IDLE,
+            };
+            palette::paint_status_dot(&p, lead_c, 3.0, dot_col);
+        }
+
+        let mut tx = tab_rect.left() + 26.0;
+        let title_col = if tab.active || hovered {
+            palette::TEXT_PRIMARY
+        } else {
+            palette::TEXT_SECONDARY
+        };
+        p.text(
+            Pos2::new(tx, cy),
+            Align2::LEFT_CENTER,
+            &tab.title,
+            FontId::proportional(12.5),
+            title_col,
+        );
+        tx += title_w + 6.0;
+
+        if !tab.role.is_empty() {
+            let rw = mono_width(ui, &tab.role, 10.0) + 10.0;
+            let r_rect = Rect::from_min_size(Pos2::new(tx, cy - 8.5), Vec2::new(rw, 17.0));
+            let (r_bg, r_fg) = if tab.active {
+                (palette::VIOLET_TINT, palette::VIOLET_TEXT)
+            } else {
+                (palette::SURFACE_2, palette::TEXT_MUTED)
+            };
+            p.rect_filled(r_rect, CornerRadius::same(4), r_bg);
+            p.text(
+                r_rect.center(),
+                Align2::CENTER_CENTER,
+                &tab.role,
+                FontId::monospace(10.0),
+                r_fg,
+            );
+            tx += rw + 4.0;
+        }
+
+        if tab.holds_debugger_lease {
+            let dw = mono_width(ui, "DBG", 9.5) + 8.0;
+            let d_rect = Rect::from_min_size(Pos2::new(tx, cy - 8.5), Vec2::new(dw, 17.0));
+            p.rect_filled(d_rect, CornerRadius::same(4), palette::TEAL_TINT);
+            p.text(
+                d_rect.center(),
+                Align2::CENTER_CENTER,
+                "DBG",
+                FontId::monospace(9.5),
+                palette::TEAL_TEXT,
+            );
+        }
+
+        if let Some(cr) = close_resp {
+            if hovered || tab.active {
+                p.text(
+                    close_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    FontId::proportional(12.0),
+                    if cr.hovered() {
+                        palette::TEXT_PRIMARY
+                    } else {
+                        palette::TEXT_MUTED
+                    },
+                );
+            }
+            if cr.clicked() {
+                action = Some(HeaderAction::CloseTab(tab.id.clone()));
+            }
+        }
+
+        if tab_resp.clicked() && action.is_none() {
+            action = Some(HeaderAction::SelectTab(tab.id.clone()));
+        }
+
+        x = tab_rect.right() + GAP;
     }
 
-    // Multi-agent badges (islands borderless tonal pills): debugger lease holder & active workers.
-    let mut next_x = target.right() + GAP;
+    // 2. Solid violet `+ Agent` pill button.
+    let add_label = if tier == Tier::Compact {
+        "+"
+    } else {
+        "+ Agent"
+    };
+    let add_w = text_width(ui, add_label, 12.0) + 18.0;
+    let add_rect = Rect::from_min_size(Pos2::new(x, cy - 13.0), Vec2::new(add_w, 26.0));
+    if add_rect.right() <= left_clip.right() {
+        let add_resp = ui
+            .interact(
+                add_rect,
+                ui.id().with("agents_header_add_agent"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Open a new Agent tab");
+        let p = ui.painter().with_clip_rect(left_clip);
+        p.rect_filled(
+            add_rect,
+            CornerRadius::same(8),
+            if add_resp.hovered() {
+                palette::VIOLET_HOVER
+            } else {
+                palette::VIOLET
+            },
+        );
+        p.text(
+            add_rect.center(),
+            Align2::CENTER_CENTER,
+            add_label,
+            FontId::proportional(12.0),
+            Color32::WHITE,
+        );
+        if add_resp.clicked() {
+            action = Some(HeaderAction::NewAgentTab);
+        }
+        x = add_rect.right() + GAP;
+    }
+
+    // 3. Compact live target pill + debugger lease / worker count badges (when space permits).
+    if let Some(label) = m.target_label.as_deref() {
+        let target_w = text_width(ui, label, 11.5) + 26.0;
+        let target_rect = Rect::from_min_size(Pos2::new(x, cy - 12.0), Vec2::new(target_w, 24.0));
+        if target_rect.right() <= left_clip.right() {
+            let resp = ui
+                .interact(
+                    target_rect,
+                    ui.id().with("agents_header_target"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Open this target in Memory");
+            let p = ui.painter().with_clip_rect(left_clip);
+            p.rect_filled(
+                target_rect,
+                CornerRadius::same(7),
+                if resp.hovered() {
+                    palette::TAB_HOVER
+                } else {
+                    palette::SURFACE_1
+                },
+            );
+            palette::paint_status_dot(
+                &p,
+                Pos2::new(target_rect.left() + 10.0, cy),
+                3.0,
+                palette::GREEN_TEXT,
+            );
+            p.text(
+                Pos2::new(target_rect.left() + 18.0, cy),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(11.5),
+                palette::TEXT_SECONDARY,
+            );
+            if resp.clicked() {
+                action = Some(HeaderAction::OpenTarget);
+            }
+            x = target_rect.right() + GAP;
+        }
+    }
+
+    // Multi-agent lease & worker badges (compatible with existing header tests).
     if let Some(holder) = m
         .debugger_lease_holder
         .as_deref()
         .filter(|h| !h.is_empty() && *h != "primary" && !h.starts_with("host-"))
     {
         let badge_text = format!("{holder} · DBG");
-        let badge = pill_rect(ui, next_x, cy, &badge_text, 11.0, 12.0);
+        let bw = text_width(ui, &badge_text, 11.0) + 26.0;
+        let badge = Rect::from_min_size(Pos2::new(x, cy - 12.0), Vec2::new(bw, 24.0));
         if badge.right() <= left_clip.right() {
             let p = ui.painter().with_clip_rect(left_clip);
-            p.rect_filled(
-                badge,
-                CornerRadius::same(6),
-                crate::shell::CONTROL_SELECTED_BG,
-            );
-            p.circle_filled(
-                Pos2::new(badge.left() + 11.5, badge.center().y),
-                3.0,
-                t.purple,
-            );
+            p.rect_filled(badge, CornerRadius::same(6), palette::VIOLET_TINT);
+            palette::paint_status_dot(&p, Pos2::new(badge.left() + 10.0, cy), 3.0, palette::VIOLET);
             p.text(
-                Pos2::new(badge.left() + 20.0, badge.center().y),
+                Pos2::new(badge.left() + 18.0, cy),
                 Align2::LEFT_CENTER,
                 &badge_text,
                 FontId::proportional(11.0),
-                t.ink,
+                palette::VIOLET_TEXT,
             );
             rects.push(badge);
-            next_x = badge.right() + GAP;
+            x = badge.right() + GAP;
         }
     }
     if m.active_workers > 0 {
@@ -230,32 +488,35 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         } else {
             format!("{} workers", m.active_workers)
         };
-        let badge = pill_rect(ui, next_x, cy, &badge_text, 11.0, 12.0);
+        let bw = text_width(ui, &badge_text, 11.0) + 26.0;
+        let badge = Rect::from_min_size(Pos2::new(x, cy - 12.0), Vec2::new(bw, 24.0));
         if badge.right() <= left_clip.right() {
             let p = ui.painter().with_clip_rect(left_clip);
-            p.rect_filled(badge, CornerRadius::same(6), crate::shell::CONTROL_BG);
-            p.circle_filled(
-                Pos2::new(badge.left() + 11.5, badge.center().y),
+            p.rect_filled(badge, CornerRadius::same(6), palette::TEAL_TINT);
+            palette::paint_status_dot(
+                &p,
+                Pos2::new(badge.left() + 10.0, cy),
                 3.0,
-                t.cyan,
+                palette::TEAL_TEXT,
             );
             p.text(
-                Pos2::new(badge.left() + 20.0, badge.center().y),
+                Pos2::new(badge.left() + 18.0, cy),
                 Align2::LEFT_CENTER,
                 &badge_text,
                 FontId::proportional(11.0),
-                t.muted,
+                palette::TEAL_TEXT,
             );
             rects.push(badge);
         }
     }
 
+    // 4. Right cluster (`Init Chat`, `New`, `Export`).
     let mut bx = right_left;
     for (spec, w) in specs.iter().zip(widths) {
-        let r = Rect::from_center_size(Pos2::new(bx + w * 0.5, cy), Vec2::new(w, PILL_H));
+        let r = Rect::from_center_size(Pos2::new(bx + w * 0.5, cy), Vec2::new(w, 26.0));
         let resp = header_button(ui, t, r, spec);
         if resp.clicked() && spec.enabled {
-            action = Some(spec.action);
+            action = Some(spec.action.clone());
         }
         rects.push(r);
         bx += w + GAP;
@@ -264,42 +525,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
     (action, rects)
 }
 
-fn pill_rect(ui: &Ui, x: f32, cy: f32, text: &str, size: f32, lead: f32) -> Rect {
-    let w = text_width(ui, text, size) + 16.0 + lead;
-    Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(w, PILL_H))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_label_pill(
-    ui: &Ui,
-    t: &Tokens,
-    rect: Rect,
-    text: &str,
-    size: f32,
-    ink: Color32,
-    dot: Option<Color32>,
-    clip: Rect,
-    hovered: bool,
-) {
-    let p = ui.painter().with_clip_rect(clip);
-    if hovered {
-        p.rect_filled(rect, CornerRadius::same(6), t.bg_elevated);
-    }
-    let mut x = rect.left() + 8.0;
-    if let Some(c) = dot {
-        p.circle_filled(Pos2::new(x + 3.5, rect.center().y), 3.5, c);
-        x += 12.0;
-    }
-    p.text(
-        Pos2::new(x, rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        FontId::proportional(size),
-        ink,
-    );
-}
-
-fn header_button(ui: &mut Ui, t: &Tokens, r: Rect, spec: &ButtonSpec) -> Response {
+fn header_button(ui: &mut Ui, _t: &Tokens, r: Rect, spec: &ButtonSpec) -> Response {
     let id = ui
         .id()
         .with(("agents_header_btn", spec.label, spec.icon as u8));
@@ -314,24 +540,28 @@ fn header_button(ui: &mut Ui, t: &Tokens, r: Rect, spec: &ButtonSpec) -> Respons
     }
     let hovered = spec.enabled && resp.hovered();
     let ink = if !spec.enabled {
-        t.muted.gamma_multiply(0.55)
-    } else if spec.action == HeaderAction::InitChat || hovered {
-        t.ink
+        palette::TEXT_MUTED.gamma_multiply(0.55)
+    } else if spec.primary {
+        Color32::WHITE
+    } else if hovered {
+        palette::TEXT_PRIMARY
     } else {
-        t.muted
+        palette::TEXT_SECONDARY
     };
     let p = ui.painter();
-    if spec.action == HeaderAction::InitChat {
-        p.rect(
-            r,
-            CornerRadius::same(6),
-            t.purple_deep,
-            Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
-            StrokeKind::Inside,
-        );
+    let fill = if spec.primary {
+        if hovered {
+            palette::VIOLET_HOVER
+        } else {
+            palette::VIOLET
+        }
     } else if hovered {
-        p.rect_filled(r, CornerRadius::same(6), t.bg_elevated);
-    }
+        palette::BTN_HOVER
+    } else {
+        palette::TAB_HOVER
+    };
+    p.rect_filled(r, palette::R_CTRL, fill);
+
     let mut x = r.left() + 8.0;
     if spec.label.is_empty() {
         x = r.center().x - ICON_SLOT * 0.5;
@@ -339,7 +569,7 @@ fn header_button(ui: &mut Ui, t: &Tokens, r: Rect, spec: &ButtonSpec) -> Respons
     let icon_c = Pos2::new(x + ICON_SLOT * 0.5, r.center().y);
     match spec.icon {
         ButtonIcon::Plus => icons::paint_plus(p, icon_c, ink),
-        ButtonIcon::Copy => icons::paint_copy_icon(p, icon_c, ink, t.bg_deep),
+        ButtonIcon::Copy => icons::paint_copy_icon(p, icon_c, ink, fill),
         ButtonIcon::None => {}
     }
     if spec.icon != ButtonIcon::None {
@@ -360,12 +590,12 @@ fn header_button(ui: &mut Ui, t: &Tokens, r: Rect, spec: &ButtonSpec) -> Respons
 /// Short session label: project name when known, else the host session id.
 pub fn session_label(project_name: Option<&str>, session_id: &str) -> String {
     match project_name.filter(|n| !n.is_empty()) {
-        Some(name) => format!("Session {name}"),
+        Some(name) => name.to_string(),
         None if !session_id.is_empty() => {
             let short: String = session_id.chars().take(12).collect();
             format!("Session {short}")
         }
-        None => "No session".into(),
+        None => "Petard Agent".into(),
     }
 }
 
@@ -393,7 +623,7 @@ mod tests {
 
     fn model(busy: bool, has_project: bool) -> HeaderModel {
         HeaderModel {
-            session_label: "Session sandbox".into(),
+            session_label: "sandbox".into(),
             target_label: Some("pid 40 hello".into()),
             reachable: true,
             has_project,
@@ -411,7 +641,7 @@ mod tests {
         let rects = run_header(900.0, &m);
         assert!(
             rects.len() >= 4,
-            "expected session, target, debugger-lease, and workers pills: {rects:?}"
+            "expected debugger-lease, workers, and right action pills: {rects:?}"
         );
         for pair in rects.windows(2) {
             assert!(pair[0].right() <= pair[1].left() + 0.5);
@@ -458,9 +688,9 @@ mod tests {
 
     #[test]
     fn session_label_prefers_project_name() {
-        assert_eq!(session_label(Some("sandbox"), "host-1"), "Session sandbox");
+        assert_eq!(session_label(Some("sandbox"), "host-1"), "sandbox");
         assert_eq!(session_label(None, "host-1"), "Session host-1");
-        assert_eq!(session_label(Some(""), ""), "No session");
+        assert_eq!(session_label(Some(""), ""), "Petard Agent");
     }
 
     #[test]

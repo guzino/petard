@@ -8,10 +8,9 @@
 //! drag-and-drop file attachment, large multi-line paste conversion, `@` mention attachment,
 //! cross-tab `Ask Agent` extraction, and prompt/attachment serialization.
 
+use super::palette;
 use crate::theme::Tokens;
-use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, RichText, Sense, Stroke, Ui,
-};
+use eframe::egui::{self, Color32, CursorIcon, FontId, Frame, Label, RichText, Sense, Ui};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -31,6 +30,8 @@ pub enum ChipKind {
     IrNode,
     ReviewRev,
     Target,
+    /// Code selection excerpt (`⌖ file :start–end`) rendered in violet tint.
+    Selection,
 }
 
 impl ChipKind {
@@ -54,18 +55,16 @@ impl ChipKind {
             ChipKind::IrNode => "ir",
             ChipKind::ReviewRev => "rev",
             ChipKind::Target => "target",
+            ChipKind::Selection => "⌖",
         }
     }
 
-    pub fn accent(self, t: &Tokens) -> Color32 {
+    pub fn accent(self, _t: &Tokens) -> Color32 {
         match self {
-            ChipKind::File => t.cyan,
-            ChipKind::MemoryRange => t.amber,
-            ChipKind::Region => t.cyan,
-            ChipKind::Symbol => t.purple,
-            ChipKind::IrNode => t.purple,
-            ChipKind::ReviewRev => t.ok,
-            ChipKind::Target => t.amber,
+            ChipKind::File | ChipKind::Region => palette::TEAL_TEXT,
+            ChipKind::MemoryRange | ChipKind::Target => palette::AMBER_TEXT,
+            ChipKind::Symbol | ChipKind::IrNode | ChipKind::Selection => palette::VIOLET_TEXT,
+            ChipKind::ReviewRev => palette::GREEN_TEXT,
         }
     }
 }
@@ -102,6 +101,35 @@ impl ContextChip {
             detail: detail.into(),
             payload: payload.into(),
         }
+    }
+
+    /// Creates a structured violet `Selection` chip (`⌖ file :start–end`) storing the excerpt.
+    pub fn from_selection(path: &str, start_line: usize, end_line: usize, code: String) -> Self {
+        let fname = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(path);
+        let label = format!("{fname}:{start_line}–{end_line}");
+        let detail = format!("{path}:{start_line}:{end_line}");
+        Self::with_detail(ChipKind::Selection, label, detail, code)
+    }
+
+    /// Extracts a `ChatSelectionAttachment` if this chip is a `ChipKind::Selection`.
+    pub fn to_selection_attachment(&self) -> Option<super::client::ChatSelectionAttachment> {
+        if self.kind != ChipKind::Selection {
+            return None;
+        }
+        let mut parts = self.detail.rsplitn(3, ':');
+        let end_line = parts.next()?.parse::<usize>().ok()?;
+        let start_line = parts.next()?.parse::<usize>().ok()?;
+        let path = parts.next()?.to_string();
+        Some(super::client::ChatSelectionAttachment {
+            path,
+            start_line,
+            end_line,
+            code: self.payload.clone(),
+        })
     }
 
     /// Builds a `File` chip from a dropped file path.
@@ -324,24 +352,32 @@ impl ChipShelf {
                 } else {
                     format!("{}: {}", chip.kind.tag(), chip.detail)
                 };
+                let fill = if chip.kind == ChipKind::Selection {
+                    palette::VIOLET_TINT
+                } else {
+                    palette::SURFACE_2
+                };
                 Frame::NONE
-                    .fill(accent.gamma_multiply(0.12))
-                    .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.40)))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(7, 2))
+                    .fill(fill)
+                    .corner_radius(palette::R_CHIP)
+                    .inner_margin(egui::Margin::symmetric(7, 3))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = 5.0;
                             ui.label(
                                 RichText::new(chip.kind.tag())
-                                    .font(FontId::monospace(9.5))
-                                    .color(accent.gamma_multiply(0.85)),
+                                    .font(FontId::monospace(10.0))
+                                    .color(accent),
                             );
                             ui.add(
                                 Label::new(
                                     RichText::new(&display_label)
                                         .font(FontId::monospace(10.5))
-                                        .color(t.ink),
+                                        .color(if chip.kind == ChipKind::Selection {
+                                            palette::VIOLET_TEXT
+                                        } else {
+                                            palette::TEXT_SECONDARY
+                                        }),
                                 )
                                 .sense(Sense::hover()),
                             )
@@ -349,9 +385,9 @@ impl ChipShelf {
                             let close = ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("x")
-                                            .font(FontId::monospace(10.5))
-                                            .color(t.muted),
+                                        RichText::new("×")
+                                            .font(FontId::proportional(11.5))
+                                            .color(palette::TEXT_MUTED),
                                     )
                                     .frame(false),
                                 )
