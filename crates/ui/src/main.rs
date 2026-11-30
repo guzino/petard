@@ -1997,7 +1997,7 @@ impl PetardApp {
             self.review_view.github_backed = project
                 .and_then(|project| project.source.as_deref())
                 .is_some_and(review::pr::is_github_source);
-            if !self.review_view.pr_open {
+            if !self.review_view.commit_open && !self.review_view.pr_open {
                 self.review_view.default_base_branch = project
                     .and_then(|project| project.git_branch.clone())
                     .filter(|branch| !branch.trim().is_empty())

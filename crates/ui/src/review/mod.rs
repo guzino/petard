@@ -159,6 +159,15 @@ pub enum ReviewAction {
         revision: u32,
         mode: ExportMode,
     },
+    /// Human confirm of Commit. Publishes through the branch ref and does not open a pull request.
+    Commit {
+        project_id: String,
+        revision: u32,
+        worktree_hash: String,
+        base_branch: String,
+        head_branch: String,
+        commit_message: String,
+    },
     /// Human confirm of Commit and Create PR. The token is not stored here.
     CreatePr {
         project_id: String,
@@ -221,6 +230,7 @@ pub struct ReviewViewState {
     pub github_backed: bool,
     /// Default base branch from the project, used when the sheet opens.
     pub default_base_branch: String,
+    pub commit_open: bool,
     pub pr_open: bool,
     pub pr_base: String,
     pub pr_head: String,
@@ -282,6 +292,7 @@ impl Default for ReviewViewState {
             confirm_delete_last: false,
             github_backed: false,
             default_base_branch: "main".to_string(),
+            commit_open: false,
             pr_open: false,
             pr_base: String::new(),
             pr_head: String::new(),
@@ -361,6 +372,7 @@ impl ReviewViewState {
             || self.snapshot_open
             || self.pending_restore_snap.is_some()
             || self.confirm_delete_last
+            || self.commit_open
             || self.pr_open
     }
 
@@ -376,6 +388,7 @@ impl ReviewViewState {
         self.snapshot_note.clear();
         self.pending_restore_snap = None;
         self.confirm_delete_last = false;
+        self.commit_open = false;
         self.pr_open = false;
         self.pr_base.clear();
         self.pr_head.clear();
@@ -383,6 +396,15 @@ impl ReviewViewState {
         self.pr_title.clear();
         self.pr_body.clear();
         self.pr_draft = false;
+    }
+
+    pub fn open_commit_form(&mut self, view: &ProjectionViewDto) {
+        let draft = pr::pr_defaults(view, &self.default_base_branch);
+        self.close_inline_forms();
+        self.pr_base = draft.base_branch;
+        self.pr_head = draft.head_branch;
+        self.pr_message = draft.commit_message;
+        self.commit_open = true;
     }
 
     pub fn open_pr_form(&mut self, view: &ProjectionViewDto) {
@@ -631,6 +653,26 @@ impl ReviewViewState {
                     ExportMode::Branch => "branch",
                 };
                 feed::post_export_async(revision, mode_str, Arc::clone(dirty), inbox);
+            }
+            ReviewAction::Commit {
+                project_id,
+                revision,
+                worktree_hash,
+                base_branch,
+                head_branch,
+                commit_message,
+            } => {
+                self.action_in_flight = true;
+                feed::post_commit_async(
+                    project_id,
+                    revision,
+                    worktree_hash,
+                    base_branch,
+                    head_branch,
+                    commit_message,
+                    Arc::clone(dirty),
+                    inbox,
+                );
             }
             ReviewAction::CreatePr {
                 project_id,

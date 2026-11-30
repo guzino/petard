@@ -40,7 +40,7 @@ Supports register atoms (`$rip`, `rax`, ...), integer/hex literals, and `*(u8|u1
 
 ## maps / snapshot_ir / snapshot_ir_delta / project
 
-`snapshot_ir` phase is `4`. `snapshot_ir_delta` returns incremental `change_log` entries. `project` freezes the working tree as a proposed Human Review revision (optional `summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) and writes `review/ir.json` + `review/DIFF.ir.patch`. Approve, reject, and export are human-only HTTP routes, never MCP tools ([host-surface-api.md](host-surface-api.md)).
+`snapshot_ir` phase is `4`. `snapshot_ir_delta` returns incremental `change_log` entries. `project` freezes the working tree as a proposed Human Review revision (optional `summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) and writes `review/ir.json` + `review/DIFF.ir.patch`. Approve, reject, and export are human-only HTTP routes, never MCP tools ([host-surface-api.md](host-surface-api.md)). Commit (`POST /projects/:id/github/commit`) publishes an approved revision through a branch ref and stops. Commit and Create PR (`POST /projects/:id/github/pr`) does that and also opens the pull request. Neither is an MCP tool.
 
 ## list_targets / select_target / list_threads
 

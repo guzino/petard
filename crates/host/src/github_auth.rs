@@ -1182,6 +1182,7 @@ mod tests {
             .collect();
         for forbidden in [
             "commit",
+            "github_commit",
             "git_push",
             "push",
             "create_pr",
