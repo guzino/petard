@@ -336,11 +336,9 @@ pub fn show(
     let show_rail =
         stage_rect.width() >= 220.0 && stage_rect.height() >= 80.0 && !messages.is_empty();
     let rail_w = if show_rail { RAIL_COL_W } else { 0.0 };
-    let col_right = (stage_rect.left() + geom.side_pad + geom.col_w).min(stage_rect.right());
-    let rail_in_gutter = show_rail && (stage_rect.right() - col_right) >= rail_w + 2.0;
-    let (scroll_rect, rail_rect, geom) = if !show_rail {
-        (stage_rect, Rect::NOTHING, geom)
-    } else if rail_in_gutter {
+    let (scroll_rect, rail_rect) = if !show_rail {
+        (stage_rect, Rect::NOTHING)
+    } else {
         let s_rect = Rect::from_min_max(
             stage_rect.min,
             Pos2::new(
@@ -350,25 +348,7 @@ pub fn show(
         );
         let r_rect =
             Rect::from_min_max(Pos2::new(s_rect.right(), stage_rect.top()), stage_rect.max);
-        (s_rect, r_rect, geom)
-    } else {
-        // Place the Turn Rail strictly inside `col_right` so narrow/docked panes never paint
-        // past the column edge.
-        let r_left = (col_right - rail_w).max(stage_rect.left() + 40.0);
-        let s_rect = Rect::from_min_max(stage_rect.min, Pos2::new(r_left, stage_rect.bottom()));
-        let r_rect = Rect::from_min_max(
-            Pos2::new(r_left, stage_rect.top()),
-            Pos2::new(col_right, stage_rect.bottom()),
-        );
-        let inner_col_w = (geom.col_w - rail_w - 4.0).max(120.0);
-        (
-            s_rect,
-            r_rect,
-            StreamGeom {
-                col_w: inner_col_w,
-                side_pad: geom.side_pad,
-            },
-        )
+        (s_rect, r_rect)
     };
 
     let jump = std::mem::take(&mut state.jump_requested);
@@ -501,7 +481,16 @@ pub fn show(
     state.last_rendered_range = render_range.clone();
 
     let inner_col_w = geom.col_w.min((scroll_rect.width() - 16.0).max(80.0));
-    let inner_side_pad = ((scroll_rect.width() - inner_col_w) * 0.5).max(8.0);
+    let max_side_pad = (scroll_rect.width() - inner_col_w).max(0.0);
+    let inner_side_pad = geom.side_pad.clamp(0.0, max_side_pad);
+
+    let prev_offset_y = state.last_offset;
+    let wheel_scrolled = ui.input(|inp| {
+        inp.raw_scroll_delta.length_sq() > 0.01 || inp.smooth_scroll_delta.length_sq() > 0.01
+    });
+    if wheel_scrolled || state.rail.dragging || explicit_scroll.is_some() || jump {
+        state.selection_popover.dismiss();
+    }
 
     let out = ui
         .allocate_new_ui(
@@ -573,28 +562,52 @@ pub fn show(
                                         ),
                                     );
                                 }
-                                // Track pointer drag selection for the floating selection popover.
-                                if ui.input(|inp| inp.pointer.any_released()) {
-                                    if let Some(pos) = ui.input(|inp| inp.pointer.interact_pos()) {
-                                        if turn_rect.contains(pos) && !msg.text.trim().is_empty() {
-                                            let has_sel =
-                                                egui::text_selection::LabelSelectionState::load(
-                                                    ui.ctx(),
-                                                )
-                                                .has_selection();
-                                            if has_sel {
-                                                let author = if msg.role == "user" {
-                                                    "You"
-                                                } else {
-                                                    "Petard"
-                                                };
-                                                state.selection_popover.active =
-                                                    Some(ActiveTextSelection {
-                                                        msg_id: msg_key(i, msg),
-                                                        author: author.to_string(),
-                                                        snippet: clip(&msg.text, 120),
-                                                        anchor: pos,
-                                                    });
+                                // Track pointer drag/multi-click selection for the floating selection popover.
+                                if !wheel_scrolled && !state.rail.dragging {
+                                    let sel_gesture = ui.input(|inp| {
+                                        if !inp.pointer.primary_released() {
+                                            return false;
+                                        }
+                                        let moved = inp
+                                            .pointer
+                                            .press_origin()
+                                            .zip(inp.pointer.interact_pos())
+                                            .is_some_and(|(a, b)| a.distance(b) > 3.0);
+                                        let multi_click = inp
+                                            .pointer
+                                            .button_double_clicked(egui::PointerButton::Primary)
+                                            || inp.pointer.button_triple_clicked(
+                                                egui::PointerButton::Primary,
+                                            );
+                                        moved || multi_click
+                                    });
+                                    if sel_gesture {
+                                        if let Some(pos) =
+                                            ui.input(|inp| inp.pointer.interact_pos())
+                                        {
+                                            if scroll_rect.contains(pos)
+                                                && turn_rect.contains(pos)
+                                                && !msg.text.trim().is_empty()
+                                            {
+                                                let has_sel =
+                                                    egui::text_selection::LabelSelectionState::load(
+                                                        ui.ctx(),
+                                                    )
+                                                    .has_selection();
+                                                if has_sel {
+                                                    let author = if msg.role == "user" {
+                                                        "You"
+                                                    } else {
+                                                        "Petard"
+                                                    };
+                                                    state.selection_popover.active =
+                                                        Some(ActiveTextSelection {
+                                                            msg_id: msg_key(i, msg),
+                                                            author: author.to_string(),
+                                                            snippet: clip(&msg.text, 120),
+                                                            anchor: pos,
+                                                        });
+                                                }
                                             }
                                         }
                                     }
@@ -618,6 +631,9 @@ pub fn show(
     } else if state.waiting_model_since.is_some() || state.running_step.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
+    if (out.state.offset.y - prev_offset_y).abs() > 0.5 {
+        state.selection_popover.dismiss();
+    }
     state.observe(
         out.state.offset.y,
         out.inner_rect.height(),
@@ -638,12 +654,14 @@ pub fn show(
             reduce_motion,
         );
         if let Some(offset) = rail_out.scroll_to_offset {
+            state.selection_popover.dismiss();
             state.pending_scroll_y = Some(offset);
             state.pin_to_bottom = false;
             ui.ctx().request_repaint();
         }
         if let Some(target_idx) = rail_out.jump_to_msg {
             if let Some(entry) = rail_entries.iter().find(|e| e.msg_idx == target_idx) {
+                state.selection_popover.dismiss();
                 state.pending_scroll_y = Some((entry.y_start - 12.0).max(0.0));
                 state.pin_to_bottom = false;
                 ui.ctx().request_repaint();
@@ -2492,8 +2510,7 @@ mod tests {
         state: &mut StreamState,
     ) -> (egui::FullOutput, f32) {
         let t = Tokens::default();
-        let col_w = layout::column_width(page_w);
-        let side_pad = layout::side_pad(page_w);
+        let (col_w, side_pad) = layout::aligned_column(page_w, RAIL_COL_W);
         let out = ctx.run(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(

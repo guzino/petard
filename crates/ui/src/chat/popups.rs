@@ -604,6 +604,14 @@ fn close_pill(ui: &mut Ui) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct SelectionPopoverState {
     pub active: Option<ActiveTextSelection>,
+    pub last_rect: Option<Rect>,
+}
+
+impl SelectionPopoverState {
+    pub fn dismiss(&mut self) {
+        self.active = None;
+        self.last_rect = None;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -626,19 +634,38 @@ pub fn show_selection_popover(
     state: &mut SelectionPopoverState,
 ) -> SelectionPopoverOutput {
     let mut out = SelectionPopoverOutput::default();
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        state.active = None;
+    if ctx.input(|i| {
+        i.key_pressed(Key::Escape)
+            || i.raw_scroll_delta.length_sq() > 0.01
+            || i.smooth_scroll_delta.length_sq() > 0.01
+    }) {
+        state.dismiss();
         return out;
+    }
+
+    // Dismiss when the user starts clicking/dragging anywhere outside the popover itself.
+    if let Some(prev_rect) = state.last_rect {
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !prev_rect.contains(p))
+        });
+        if clicked_outside {
+            state.dismiss();
+            return out;
+        }
     }
 
     // Also inspect egui's built-in selectable-label selection state if nothing explicit is active.
     let has_label_sel = egui::text_selection::LabelSelectionState::load(ctx).has_selection();
     if !has_label_sel {
-        state.active = None;
+        state.dismiss();
         return out;
     }
 
     let Some(sel) = state.active.clone() else {
+        state.last_rect = None;
         return out;
     };
 
@@ -648,7 +675,7 @@ pub fn show_selection_popover(
         (sel.anchor.y - 38.0).clamp(screen.top() + 8.0, (screen.bottom() - 44.0).max(8.0)),
     );
 
-    Area::new(Id::new("petard_chat_sel_popover"))
+    let area_resp = Area::new(Id::new("petard_chat_sel_popover"))
         .order(Order::Tooltip)
         .fixed_pos(pos)
         .show(ctx, |ui| {
@@ -675,7 +702,7 @@ pub fn show_selection_popover(
                         {
                             out.reply_quote =
                                 Some((sel.author.clone(), sel.snippet.clone(), sel.msg_id.clone()));
-                            state.active = None;
+                            state.dismiss();
                         }
                         if palette::flat_pill_button(
                             ui,
@@ -692,7 +719,7 @@ pub fn show_selection_popover(
                         {
                             ui.ctx().copy_text(sel.snippet.clone());
                             out.copied = true;
-                            state.active = None;
+                            state.dismiss();
                         }
                     });
                 });
@@ -701,7 +728,11 @@ pub fn show_selection_popover(
                 Id::new("petard_chat_sel_popover_shadow"),
             ));
             palette::paint_soft_shadow(&shadow, inner.response.rect, CornerRadius::same(8));
+            inner.response.rect
         });
+    if state.active.is_some() {
+        state.last_rect = Some(area_resp.inner);
+    }
 
     out
 }
@@ -755,4 +786,71 @@ pub fn show_chat_toast(ctx: &egui::Context, well_rect: Rect, text: &str) {
             ));
             palette::paint_soft_shadow(&shadow, inner.response.rect, CornerRadius::same(8));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_selection() -> SelectionPopoverState {
+        SelectionPopoverState {
+            active: Some(ActiveTextSelection {
+                msg_id: "m1".into(),
+                author: "Petard".into(),
+                snippet: "Selected response text".into(),
+                anchor: Pos2::new(240.0, 200.0),
+            }),
+            last_rect: Some(Rect::from_min_size(
+                Pos2::new(172.0, 162.0),
+                Vec2::new(124.0, 28.0),
+            )),
+        }
+    }
+
+    #[test]
+    fn selection_popover_dismisses_on_scroll_and_outside_click() {
+        let ctx = egui::Context::default();
+
+        // Wheel scroll immediately dismisses the popover.
+        let mut state = sample_selection();
+        let raw_scroll = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            events: vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -48.0),
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_scroll, |ctx| {
+            show_selection_popover(ctx, &mut state);
+        });
+        assert!(
+            state.active.is_none() && state.last_rect.is_none(),
+            "mouse wheel scroll must dismiss selection popover"
+        );
+
+        // Pointer click outside the popover rect dismisses it immediately.
+        let mut state = sample_selection();
+        let raw_click = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            events: vec![
+                egui::Event::PointerMoved(Pos2::new(40.0, 40.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(40.0, 40.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_click, |ctx| {
+            show_selection_popover(ctx, &mut state);
+        });
+        assert!(
+            state.active.is_none() && state.last_rect.is_none(),
+            "clicking outside popover must dismiss it"
+        );
+    }
 }

@@ -225,8 +225,19 @@ pub fn draw_agents_page(
     let page_w = content.width().max(1.0);
     let page_h = content.height().max(1.0);
     let tier = layout::tier(page_w);
-    let col_w = layout::column_width(page_w);
-    let side_pad = layout::side_pad(page_w);
+    let rail_visible = chat.has_conversation()
+        && view.active_tab_id == "primary"
+        && !chat.messages.is_empty()
+        && page_w >= 220.0
+        && page_h >= 160.0;
+    let (col_w, side_pad) = layout::aligned_column(
+        page_w,
+        if rail_visible {
+            turn_rail::RAIL_COL_W
+        } else {
+            0.0
+        },
+    );
 
     let alert = chat.alert();
     let alert_h = if alert.is_some() {
@@ -2129,5 +2140,96 @@ mod tests {
             timeline::step_display_arg(&step).as_deref(),
             Some("crates/ui/src/shell.rs :1–240")
         );
+    }
+
+    #[test]
+    fn composer_and_stream_share_exact_horizontal_edges_across_widths() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut chat = ready_chat(false);
+        chat.messages = vec![
+            client::ChatMessage {
+                id: 1,
+                role: "user".into(),
+                text: "Check horizontal alignment across widths.".into(),
+                ..Default::default()
+            },
+            client::ChatMessage {
+                id: 2,
+                role: "assistant".into(),
+                text: "Verified aligned column geometry between stream and composer.".into(),
+                tool_steps: vec![client::ChatToolStep {
+                    name: "workspace_read".into(),
+                    args_preview: Some(r#"{"path":"crates/ui/src/chat/layout.rs"}"#.into()),
+                    status: Some("ok".into()),
+                    duration_ms: Some(12),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ];
+
+        for width in [1280.0_f32, 900.0, 780.0, 580.0] {
+            let mut view = ChatViewState::default();
+            let mut draft = String::new();
+            let size = Vec2::new(width, 760.0);
+            let slot = Arc::new(Mutex::new(chat.clone()));
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                out = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let page = ChatPage {
+                                chat: &chat,
+                                run: None,
+                                target_label: None,
+                                model_label: "grok-4".into(),
+                                model_tooltip: String::new(),
+                                mode_enabled: false,
+                                mode_tooltip: String::new(),
+                                stop_enabled: false,
+                                controls: composer::ComposerControls::default(),
+                                mentions: vec![],
+                            };
+                            draw_agents_page(ui, &t, &page, &mut view, &mut draft, &slot, false);
+                        });
+                });
+            }
+            let mut surface1_rects: Vec<egui::Rect> = Vec::new();
+            for cs in &out.shapes {
+                if let egui::Shape::Rect(r) = &cs.shape {
+                    if r.fill == palette::SURFACE_1 && r.rect.width() > 200.0 {
+                        surface1_rects.push(r.rect);
+                    }
+                }
+            }
+            let stream_card = surface1_rects
+                .iter()
+                .find(|r| r.center().y < 520.0)
+                .unwrap_or_else(|| {
+                    panic!("w={width}: expected stream tool-group card: {surface1_rects:?}")
+                });
+            let composer_box = surface1_rects
+                .iter()
+                .find(|r| r.center().y > 540.0)
+                .unwrap_or_else(|| panic!("w={width}: expected composer box: {surface1_rects:?}"));
+            assert!(
+                (stream_card.left() - composer_box.left()).abs() < 1.5,
+                "w={width}: stream left {} != composer left {}",
+                stream_card.left(),
+                composer_box.left()
+            );
+            assert!(
+                (stream_card.right() - composer_box.right()).abs() < 1.5,
+                "w={width}: stream right {} != composer right {}",
+                stream_card.right(),
+                composer_box.right()
+            );
+        }
     }
 }
