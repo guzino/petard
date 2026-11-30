@@ -79,6 +79,17 @@ pub struct ThinkingSegment {
     pub duration_ms: Option<u64>,
 }
 
+/// Model explanation emitted alongside tool calls during an intermediate round.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct RoundExplanation {
+    #[serde(default)]
+    pub round: u32,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
 /// Host `ChatToolStep`: `{id, op_id, round, name, status, duration_ms, args_preview,
 /// output_preview}`. `call_id` / `tool` are accepted as older aliases; `class`, `summary`
 /// and `links` are optional extras the host may add later.
@@ -180,6 +191,8 @@ pub struct ChatMessage {
     #[serde(default, deserialize_with = "lenient_vec")]
     pub thinking: Vec<ThinkingSegment>,
     #[serde(default, deserialize_with = "lenient_vec")]
+    pub round_explanations: Vec<RoundExplanation>,
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub tool_steps: Vec<ChatToolStep>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub gate_resolutions: Vec<GateResolution>,
@@ -221,6 +234,7 @@ impl ChatMessage {
             rounds: None,
             duration_ms: None,
             thinking: Vec::new(),
+            round_explanations: Vec::new(),
             tool_steps: Vec::new(),
             gate_resolutions: Vec::new(),
             usage: None,
