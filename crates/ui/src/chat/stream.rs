@@ -14,6 +14,7 @@ pub mod markdown;
 
 use super::client::{is_ready_banner, ChatMessage, ChatToolStep, GateResolution};
 use super::layout;
+use super::reveal::{RevealTracker, REVEAL_REPAINT};
 use super::timeline::{self, TimelineLink};
 use crate::icons;
 use crate::theme::Tokens;
@@ -97,6 +98,8 @@ pub struct StreamState {
     pending_reuse: Option<String>,
     /// Deep links clicked during the current frame, drained by `main.rs`.
     pending_links: Vec<StreamDeepLink>,
+    /// Incremental reveal tracker for newly arriving assistant text responses.
+    pub reveal: RevealTracker,
 }
 
 impl Default for StreamState {
@@ -123,6 +126,7 @@ impl Default for StreamState {
             running_step: None,
             pending_reuse: None,
             pending_links: Vec::new(),
+            reveal: RevealTracker::default(),
         }
     }
 }
@@ -282,6 +286,24 @@ pub fn show(
         .iter()
         .rposition(|m| m.role != "user" && m.role != "system");
 
+    let reduce_motion = crate::motion::reduce_motion();
+    let now = Instant::now();
+    state.reveal.prepare_frame(
+        session_id,
+        messages.iter().enumerate().filter_map(|(i, m)| {
+            if is_ready_banner(m) {
+                return None;
+            }
+            let is_asst = m.role != "user" && m.role != "system";
+            let last = Some(i) == last_assistant_idx;
+            let open_promise = last && state.turn_continuing && is_open_promise(m);
+            let in_progress = m.is_placeholder() || open_promise || m.is_steer_segment();
+            Some((msg_key(i, m), is_asst, in_progress, m.text.as_str()))
+        }),
+        now,
+        reduce_motion,
+    );
+
     let (render_range, top_spacer, bottom_spacer) = if messages.len() > CULL_THRESHOLD {
         let est_heights: Vec<f32> = messages
             .iter()
@@ -354,7 +376,9 @@ pub fn show(
             });
         });
     });
-    if state.waiting_model_since.is_some() || state.running_step.is_some() {
+    if state.reveal.has_active() {
+        ui.ctx().request_repaint_after(REVEAL_REPAINT);
+    } else if state.waiting_model_since.is_some() || state.running_step.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
     state.observe(
@@ -364,7 +388,12 @@ pub fn show(
         messages.len(),
     );
     if !state.pin_to_bottom
-        && jump_pill(ui, t, out.inner_rect, state.has_new_output(messages.len()))
+        && jump_pill(
+            ui,
+            t,
+            out.inner_rect,
+            state.has_new_output(messages.len()) || state.reveal.has_active(),
+        )
     {
         state.request_jump();
         ui.ctx().request_repaint();
@@ -739,11 +768,12 @@ fn assistant_message(
     } else if msg.is_steer_segment() {
         ui.add(Label::new(RichText::new(&msg.text).size(12.0).color(t.muted).italics()).wrap());
     } else {
+        let reveal_slice = state.reveal.slice(key, &msg.text);
         let md_out = markdown::render(
             ui,
             t,
             key,
-            &msg.text,
+            reveal_slice.text,
             state.copied_feedback.as_ref(),
             &mut state.expanded_code,
         );
@@ -769,26 +799,52 @@ fn assistant_message(
             }
         }
 
-        // Quiet assistant footer: Copy button + rounds/duration/usage metadata.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let copy_key = format!("asst_copy:{key}");
-            let just_copied = state
-                .copied_feedback
-                .as_ref()
-                .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
-            if copy_action_button(ui, t, just_copied, t.bg_deep, "Copy response") {
-                ui.ctx().copy_text(msg.text.clone());
-                state.copied_feedback = Some((copy_key, Instant::now()));
-            }
-            if let Some(meta) = assistant_footer_meta(msg) {
-                ui.label(
-                    RichText::new(meta)
-                        .font(FontId::monospace(10.5))
-                        .color(t.muted),
+        if reveal_slice.revealing {
+            // Subtle Obsidian-Neon streaming caret + one-click Skip while revealing.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let time_s = ui.input(|i| i.time);
+                let alpha = crate::motion::pulse_alpha(time_s, crate::motion::reduce_motion());
+                let (caret_rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                ui.painter().rect_filled(
+                    caret_rect,
+                    CornerRadius::same(1),
+                    t.cyan.gamma_multiply(alpha),
                 );
-            }
-        });
+                let skip = ui
+                    .add(
+                        egui::Button::new(RichText::new("Skip").size(10.5).color(t.muted))
+                            .frame(false),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Show full response immediately");
+                if skip.clicked() {
+                    state.reveal.finish_key(key);
+                    ui.ctx().request_repaint();
+                }
+            });
+        } else {
+            // Quiet assistant footer: Copy button + rounds/duration/usage metadata.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let copy_key = format!("asst_copy:{key}");
+                let just_copied = state
+                    .copied_feedback
+                    .as_ref()
+                    .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
+                if copy_action_button(ui, t, just_copied, t.bg_deep, "Copy response") {
+                    ui.ctx().copy_text(msg.text.clone());
+                    state.copied_feedback = Some((copy_key, Instant::now()));
+                }
+                if let Some(meta) = assistant_footer_meta(msg) {
+                    ui.label(
+                        RichText::new(meta)
+                            .font(FontId::monospace(10.5))
+                            .color(t.muted),
+                    );
+                }
+            });
+        }
     }
 }
 
@@ -2189,5 +2245,70 @@ mod tests {
                 &mut state,
             );
         }
+    }
+
+    #[test]
+    fn assistant_response_reveals_incrementally_and_skip_shows_full_text() {
+        if crate::motion::reduce_motion() {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut state = StreamState::default();
+
+        let mut user = ChatMessage::local("user", "Why did the test fail?");
+        user.id = 1;
+        let mut placeholder = ChatMessage::local("assistant", "Running model...");
+        placeholder.id = 2;
+        placeholder.status = Some("running".into());
+
+        // Frame 1: seed session with an in-progress placeholder.
+        run_stream_at(
+            &ctx,
+            Vec2::new(820.0, 500.0),
+            760.0,
+            &[user.clone(), placeholder],
+            &mut state,
+        );
+        assert!(!state.reveal.has_active());
+
+        // Frame 2: host delivers the final response -> starts incremental reveal.
+        let mut final_asst = ChatMessage::local(
+            "assistant",
+            "Root cause identified: the ring buffer index wrapped around without masking the \
+             capacity, causing an out-of-bounds read at the tail marker FINAL_SENTINEL_TOKEN.",
+        );
+        final_asst.id = 2;
+        final_asst.status = Some("final".into());
+        final_asst.rounds = Some(2);
+
+        let shapes_revealing = run_stream_at(
+            &ctx,
+            Vec2::new(820.0, 500.0),
+            760.0,
+            &[user.clone(), final_asst.clone()],
+            &mut state,
+        );
+        assert!(state.reveal.has_active());
+        assert!(
+            shapes_revealing.contains("Skip"),
+            "revealing frame should show Skip action"
+        );
+        assert!(
+            !shapes_revealing.contains("FINAL_SENTINEL_TOKEN"),
+            "first reveal frame should not dump the entire tail yet"
+        );
+
+        // Skipping immediately reveals the full text and restores the completed footer.
+        state.reveal.finish_key("id:2");
+        let shapes_done = run_stream_at(
+            &ctx,
+            Vec2::new(820.0, 500.0),
+            760.0,
+            &[user, final_asst],
+            &mut state,
+        );
+        assert!(!state.reveal.has_active());
+        assert!(shapes_done.contains("FINAL_SENTINEL_TOKEN"));
+        assert!(shapes_done.contains("2 rounds"));
     }
 }
