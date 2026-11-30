@@ -595,11 +595,24 @@ impl AskPassGuard {
     fn create() -> Result<Self> {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "petard-askpass-{}-{n}.sh",
-            std::process::id()
-        ));
-        let script = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' \"$PETARD_GIT_USER\" ;;\n  *) printf '%s\\n' \"$PETARD_GIT_PASS\" ;;\nesac\n";
+        #[cfg(windows)]
+        let (path, script) = {
+            let path = std::env::temp_dir().join(format!(
+                "petard-askpass-{}-{n}.cmd",
+                std::process::id()
+            ));
+            let script = "@echo off\r\necho %* | findstr /I \"Username\" >nul\r\nif %ERRORLEVEL% EQU 0 (echo %PETARD_GIT_USER%) else (echo %PETARD_GIT_PASS%)\r\n";
+            (path, script)
+        };
+        #[cfg(not(windows))]
+        let (path, script) = {
+            let path = std::env::temp_dir().join(format!(
+                "petard-askpass-{}-{n}.sh",
+                std::process::id()
+            ));
+            let script = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' \"$PETARD_GIT_USER\" ;;\n  *) printf '%s\\n' \"$PETARD_GIT_PASS\" ;;\nesac\n";
+            (path, script)
+        };
         fs::write(&path, script).with_context(|| format!("write {}", path.display()))?;
         #[cfg(unix)]
         {
@@ -608,6 +621,53 @@ impl AskPassGuard {
                 .with_context(|| format!("chmod {}", path.display()))?;
         }
         Ok(Self { path })
+    }
+}
+
+/// One-command GitHub askpass. The token is an environment variable of that
+/// process only, the script is removed on drop, and nothing is written to
+/// `.git/config`.
+pub struct GitAskPass {
+    guard: AskPassGuard,
+    token: String,
+}
+
+impl GitAskPass {
+    pub fn start(auth: &CloneAuth) -> Result<Self> {
+        Ok(Self {
+            guard: AskPassGuard::create()?,
+            token: auth.token.clone(),
+        })
+    }
+
+    pub fn apply(&self, cmd: &mut tokio::process::Command, username: &str) {
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "Never")
+            .env("GIT_ASKPASS", &self.guard.path)
+            .env("PETARD_GIT_USER", username)
+            .env("PETARD_GIT_PASS", &self.token)
+            // An empty helper resets the list so this command cannot store the token.
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "credential.helper")
+            .env("GIT_CONFIG_VALUE_0", "");
+    }
+
+    pub fn scrub(&self, text: &str) -> String {
+        strip_secret(text, Some(self.token.as_str()))
+    }
+}
+
+impl Drop for GitAskPass {
+    fn drop(&mut self) {
+        let mut token = std::mem::take(&mut self.token);
+        let mut bytes = std::mem::take(&mut token).into_bytes();
+        for byte in bytes.iter_mut() {
+            // SAFETY: `byte` points at an initialized byte of this secret buffer.
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -1038,6 +1098,20 @@ mod tests {
             g.path.clone()
         };
         assert!(!path.exists(), "AskPassGuard must unlink script on drop");
+    }
+
+    #[test]
+    fn git_askpass_script_does_not_contain_the_token() {
+        let auth = CloneAuth {
+            username: "x-access-token".into(),
+            token: "ghp_askpass_must_not_be_in_the_script".into(),
+        };
+        let ask = GitAskPass::start(&auth).unwrap();
+        let script = fs::read_to_string(&ask.guard.path).unwrap();
+        assert!(!script.contains(&auth.token));
+        assert!(script.contains("PETARD_GIT_PASS"));
+        let leaked = format!("remote rejected {}", auth.token);
+        assert!(!ask.scrub(&leaked).contains(&auth.token));
     }
 
     fn scratch_dir(label: &str) -> PathBuf {

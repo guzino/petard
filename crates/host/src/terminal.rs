@@ -5,6 +5,10 @@
 //!
 //! The command string is passed to the platform shell with no allowlist. The tool can be
 //! left unassigned in Facts; this module does not add a mutation gate.
+//!
+//! `git fetch`, `pull`, `push`, `clone`, `ls-remote`, and `submodule` receive a fresh
+//! ephemeral askpass for that command when the host has a GitHub token. The token is not
+//! written into the repo, and it is scrubbed from the tool result.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -25,7 +29,7 @@ pub fn tool_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_NAME,
-            "description": "Run a shell command in the sandbox VM and return stdout, stderr, and the exit code. Working directory defaults to the project root. Use it when you need a terminal. There is no command allowlist.",
+            "description": "Run a shell command in the sandbox VM and return stdout, stderr, and the exit code. Working directory defaults to the project root. Use it when you need a terminal. There is no command allowlist. git fetch, pull, and push use the host GitHub session for that command.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -48,7 +52,11 @@ pub fn tool_schema() -> Value {
     })
 }
 
-pub async fn run_tool(project_root: &Path, args: &Value) -> Result<Value> {
+pub async fn run_tool(
+    project_root: &Path,
+    args: &Value,
+    auth: Option<&crate::mount::CloneAuth>,
+) -> Result<Value> {
     let command = args
         .get("command")
         .and_then(Value::as_str)
@@ -67,6 +75,13 @@ pub async fn run_tool(project_root: &Path, args: &Value) -> Result<Value> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    let ask = match auth {
+        Some(auth) if command_needs_git_auth(command) => crate::mount::GitAskPass::start(auth).ok(),
+        _ => None,
+    };
+    if let (Some(ask), Some(auth)) = (ask.as_ref(), auth) {
+        ask.apply(&mut cmd, &auth.username);
+    }
     if let Some(dir) = crate::toolchain::tool_tmpdir(project_root) {
         if std::fs::create_dir_all(&dir).is_ok() {
             cmd.env("TMPDIR", &dir);
@@ -94,8 +109,12 @@ pub async fn run_tool(project_root: &Path, args: &Value) -> Result<Value> {
             (-1, true)
         }
     };
-    let (stdout, stdout_truncated) = stdout_task.await.unwrap_or_default();
-    let (stderr, stderr_truncated) = stderr_task.await.unwrap_or_default();
+    let (mut stdout, stdout_truncated) = stdout_task.await.unwrap_or_default();
+    let (mut stderr, stderr_truncated) = stderr_task.await.unwrap_or_default();
+    if let Some(ask) = ask.as_ref() {
+        stdout = ask.scrub(&stdout);
+        stderr = ask.scrub(&stderr);
+    }
     let stderr = if timed_out {
         let note = format!("terminal command timed out after {}s", limit.as_secs());
         if stderr.is_empty() {
@@ -119,6 +138,23 @@ pub async fn run_tool(project_root: &Path, args: &Value) -> Result<Value> {
         "timed_out": timed_out,
         "duration_ms": started.elapsed().as_millis() as u64,
     }))
+}
+
+pub(crate) fn command_needs_git_auth(command: &str) -> bool {
+    let tokens: Vec<&str> = command
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let has_git = tokens
+        .iter()
+        .any(|part| *part == "git" || *part == "git.exe");
+    let network = tokens.iter().any(|part| {
+        matches!(
+            *part,
+            "fetch" | "pull" | "push" | "clone" | "ls-remote" | "submodule"
+        )
+    });
+    has_git && network
 }
 
 fn shell(command: &str) -> Command {
@@ -217,7 +253,7 @@ mod tests {
     async fn command_runs_and_stdout_comes_back() {
         let dir = std::env::temp_dir().join(format!("petard-terminal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let out = run_tool(&dir, &json!({ "command": "echo petard-terminal-ok" }))
+        let out = run_tool(&dir, &json!({ "command": "echo petard-terminal-ok" }), None)
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -257,5 +293,48 @@ mod tests {
         let detached = crate::facts::tools::catalog(None, &[TOOL_NAME.to_string()], &[]);
         let off = detached.iter().find(|e| e.name == TOOL_NAME).unwrap();
         assert!(!off.attached);
+    }
+
+    #[test]
+    fn git_network_commands_request_auth_and_plain_commands_do_not() {
+        assert!(command_needs_git_auth("git fetch origin main"));
+        assert!(command_needs_git_auth(
+            "git fetch origin main && git log --oneline -n 5 origin/main"
+        ));
+        assert!(command_needs_git_auth("git -C proj pull --ff-only"));
+        assert!(command_needs_git_auth("git push origin HEAD"));
+        assert!(command_needs_git_auth(
+            "git clone https://github.com/a/b.git"
+        ));
+        assert!(command_needs_git_auth("git ls-remote origin"));
+        assert!(!command_needs_git_auth("git status --short"));
+        assert!(!command_needs_git_auth("git log -1"));
+        assert!(!command_needs_git_auth("echo git"));
+        assert!(!command_needs_git_auth("ls"));
+    }
+
+    #[tokio::test]
+    async fn git_auth_env_is_scrubbed_from_the_tool_result() {
+        let dir = std::env::temp_dir().join(format!("petard-terminal-auth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = "ghp_terminal_must_not_leak";
+        let auth = crate::mount::CloneAuth {
+            username: "x-access-token".into(),
+            token: secret.into(),
+        };
+        #[cfg(windows)]
+        let command = "echo git fetch %PETARD_GIT_PASS%";
+        #[cfg(not(windows))]
+        let command = "echo git fetch $PETARD_GIT_PASS";
+        let out = run_tool(&dir, &json!({ "command": command }), Some(&auth))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let rendered = out.to_string();
+        assert!(!rendered.contains(secret), "token leaked into tool result");
+        assert!(
+            rendered.contains("[REDACTED]"),
+            "expected the token to be scrubbed"
+        );
     }
 }
