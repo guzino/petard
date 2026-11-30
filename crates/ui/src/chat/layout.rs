@@ -12,9 +12,10 @@ pub const COL_MAX: f32 = 840.0;
 pub const WIDE_MIN: f32 = 960.0;
 pub const MEDIUM_MIN: f32 = 620.0;
 
-pub const HEADER_H: f32 = 36.0;
-/// Gap between the outer agent top bar and the recessed `#08090D` chat well.
-pub const TOP_BAR_GAP: f32 = 8.0;
+pub const HEADER_H: f32 = 34.0;
+/// Gap between the outer agent top bar and the recessed `#08090D` chat well (`0pt` so the active
+/// tab connects seamlessly into the dark workspace canvas).
+pub const TOP_BAR_GAP: f32 = 0.0;
 pub const ALERT_H: f32 = 26.0;
 /// Smallest stream height kept above the composer on short windows.
 pub const STREAM_MIN_H: f32 = 80.0;
@@ -31,8 +32,9 @@ pub const COMPOSER_TEXT_GAP: f32 = 8.0;
 pub const COMPOSER_TOOLBAR_H: f32 = 30.0;
 pub const COMPOSER_PAD_BOTTOM: f32 = 8.0;
 
-/// Outer inset around the top bar + recessed chat island (`main.rs` CentralPanel already adds shell gutters).
-pub const PAGE_PAD: f32 = 4.0;
+/// Outer inset around the top bar + recessed chat island (`0pt` because `main.rs` CentralPanel
+/// already owns the outer shell window margin — avoids an extra floating outer gutter).
+pub const PAGE_PAD: f32 = 0.0;
 /// Space between the stream and the composer dock content.
 pub const DOCK_GAP: f32 = 8.0;
 /// One-line notice under the composer (declined queue/steer, export copied).
