@@ -9,7 +9,7 @@
 //! - 3 layered animated flame shapes (`outer`, `mid`, `core`) with vertical 3-stop gradients
 //! - 4 rising embers/sparks
 //! - 3 double-flicker lightning arcs + branch forks with synchronized ambient surge flash
-//! - Localized radial ambient illumination bleeding across the pill and onto the `#08090D` well
+//! - Localized radial ambient illumination strictly clipped inside the full capsule bounds
 //! - Compact mini flame (`13×17`) for active/running Agent Tabs
 //! - Strict `reduce_motion()` compliance (static crisp violet flame, zero repaints).
 
@@ -20,6 +20,11 @@ use std::f32::consts::TAU;
 
 /// 4.5-second color-cycle period matching `docs/flat-obsidian-neon-chat.html`.
 const CYCLE_SECS: f32 = 4.5;
+
+/// Crisp off-white sans-serif ink for the live status label inside the capsule pill.
+const PILL_STATUS_TEXT: Color32 = palette::LIVE_TEXT;
+/// Muted cool-gray ink for the secondary elapsed duration (`2.2s`) inside the capsule pill.
+const PILL_TIMER_TEXT: Color32 = Color32::from_rgb(0x88, 0x92, 0xA6);
 
 /// Synchronized color stops at a given instant in the 4.5s cycle.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,8 +142,10 @@ impl FlamePalette {
 
 /// Render the full Flat Obsidian-Neon Live Burning Flame status pill.
 ///
-/// Includes localized radial ambient glow on the pill and subtle outer halo bleeding onto the
-/// recessed `#08090D` canvas, synchronized with the animated flame + sparks + lightning arcs.
+/// The pill is a fully capsule-rounded (`border-radius: 9999px`) dark surface with the
+/// localized radial ambient glow strictly clipped inside the capsule geometry so nothing
+/// bleeds onto the outer chat canvas, keeping the animated flame + sparks + lightning arcs
+/// intact.
 pub fn paint_live_flame_pill(
     ui: &mut Ui,
     status_text: &str,
@@ -158,25 +165,40 @@ pub fn paint_live_flame_pill(
         lightning_surge(t_secs)
     };
 
-    let status_galley = ui.painter().layout_no_wrap(
-        status_text.to_string(),
-        FontId::proportional(12.8),
-        palette::LIVE_TEXT,
-    );
+    let status_font = FontId::proportional(13.5);
+    let timer_font = FontId::monospace(10.8);
+
     let timer_str = elapsed_secs.map(|s| format!("{s:.1}s")).unwrap_or_default();
     let timer_galley = (!timer_str.is_empty()).then(|| {
         ui.painter()
-            .layout_no_wrap(timer_str, FontId::monospace(11.0), palette::TEXT_MUTED)
+            .layout_no_wrap(timer_str, timer_font, PILL_TIMER_TEXT)
     });
 
+    // Balanced vertical & generous horizontal capsule padding so the flame and timer
+    // have clean breathing room from the rounded ends.
+    let pill_h = 44.0;
     let flame_slot_w = 24.0;
     let gap = 10.0;
-    let pad_l = 11.0;
-    let pad_r = 14.0;
-    let timer_w = timer_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+    let pad_l = 16.0;
+    let timer_gap = 14.0;
+    let pad_r = 20.0;
+    let timer_w = timer_galley
+        .as_ref()
+        .map_or(0.0, |g| timer_gap + g.size().x);
+
+    let max_pill_w = ui.available_width().max(140.0);
+    let max_status_w = (max_pill_w - pad_l - flame_slot_w - gap - timer_w - pad_r).max(40.0);
+    let status_galley = layout_elided_no_wrap(
+        ui.painter(),
+        status_text,
+        status_font,
+        PILL_STATUS_TEXT,
+        max_status_w,
+    );
+
     let pill_w = (pad_l + flame_slot_w + gap + status_galley.size().x + timer_w + pad_r)
-        .min(ui.available_width().max(120.0));
-    let pill_h = 40.0;
+        .min(max_pill_w)
+        .max(pill_h);
 
     let (rect, _) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), egui::Sense::hover());
     if !ui.is_rect_visible(rect) {
@@ -186,52 +208,103 @@ pub fn paint_live_flame_pill(
     let painter = ui.painter();
     let flame_center = Pos2::new(rect.left() + pad_l + flame_slot_w * 0.5, rect.center().y);
 
-    // 1. Subtle outer halo bleeding onto `#08090D` well behind the pill.
     let aura_pulse = if reduced_motion {
         0.85
     } else {
         0.78 + 0.22 * (t_secs * TAU / 1.65).sin()
     };
-    paint_radial_glow(
-        painter,
-        flame_center,
-        30.0 + surge * 8.0,
-        with_alpha(pal.aura, ((26.0 + surge * 24.0) * aura_pulse) as u8),
-    );
 
-    // 2. Borderless `SURFACE_1` pill base (`r = 999`).
+    // 1. Fully capsule-rounded (`r = 9999px`) dark pill base — zero outer halo bleed.
     painter.rect_filled(rect, palette::R_PILL, palette::SURFACE_1);
 
-    // 3. Localized radial ambient illumination clipped inside the pill (color-synced + surge).
-    let pill_painter = painter.with_clip_rect(rect);
-    paint_radial_glow(
-        &pill_painter,
-        flame_center + Vec2::new(4.0, 0.0),
-        (rect.width() * 0.55).clamp(48.0, 120.0),
-        with_alpha(pal.aura, ((34.0 + surge * 28.0) * aura_pulse) as u8),
+    // 2. Localized radial ambient illumination strictly clipped inside the capsule geometry
+    //    so all 4 corners stay smoothly rounded and the glow fades naturally into the dark
+    //    surface toward the right without bleeding onto the outer chat canvas.
+    let glow_bounds = rect.shrink(0.25);
+    paint_capsule_radial_glow(
+        painter,
+        glow_bounds,
+        flame_center + Vec2::new(5.0, 0.0),
+        (rect.width() * 0.52).clamp(54.0, 128.0),
+        with_alpha(pal.aura, ((40.0 + surge * 26.0) * aura_pulse) as u8),
     );
-    paint_radial_glow(
-        &pill_painter,
+    paint_capsule_radial_glow(
+        painter,
+        glow_bounds,
         flame_center,
-        20.0,
-        with_alpha(pal.outer_tip, ((28.0 + surge * 30.0) * aura_pulse) as u8),
+        24.0,
+        with_alpha(pal.outer_tip, ((30.0 + surge * 28.0) * aura_pulse) as u8),
     );
 
-    // 4. Layered burning flame + rising embers + synchronized lightning arcs.
-    paint_full_flame(painter, flame_center, 1.0, t_secs, &pal, reduced_motion);
+    // 3. Layered burning flame + rising embers + synchronized lightning arcs (unchanged).
+    paint_full_flame(
+        painter,
+        flame_center,
+        1.0,
+        t_secs,
+        &pal,
+        reduced_motion,
+        Some(glow_bounds),
+    );
 
-    // 5. Status text & right-aligned tabular elapsed timer.
+    // 4. Clean off-white status text & secondary muted cool-gray elapsed timer aligned on baseline.
     let text_x = rect.left() + pad_l + flame_slot_w + gap;
-    let status_pos = Pos2::new(text_x, rect.center().y - status_galley.size().y * 0.5);
-    painter.galley(status_pos, status_galley, palette::LIVE_TEXT);
+    let status_top = rect.center().y - status_galley.size().y * 0.5;
+    let status_baseline = status_top
+        + status_galley
+            .rows
+            .first()
+            .and_then(|r| r.glyphs.first())
+            .map(|g| g.pos.y)
+            .unwrap_or(status_galley.size().y * 0.78);
+    painter.galley(
+        Pos2::new(text_x, status_top),
+        status_galley,
+        PILL_STATUS_TEXT,
+    );
 
     if let Some(tg) = timer_galley {
         let tx = (rect.right() - pad_r - tg.size().x).max(text_x + 40.0);
-        let ty = rect.center().y - tg.size().y * 0.5;
-        painter.galley(Pos2::new(tx, ty), tg, palette::TEXT_MUTED);
+        let timer_baseline_off = tg
+            .rows
+            .first()
+            .and_then(|r| r.glyphs.first())
+            .map(|g| g.pos.y)
+            .unwrap_or(tg.size().y * 0.78);
+        let ty = status_baseline - timer_baseline_off;
+        painter.galley(Pos2::new(tx, ty), tg, PILL_TIMER_TEXT);
     }
 
     rect
+}
+
+fn layout_elided_no_wrap(
+    painter: &Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let full = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+    if full.size().x <= max_width {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
+        let g = painter.layout_no_wrap(candidate, font.clone(), color);
+        if g.size().x <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let trimmed: String = chars[..lo].iter().collect();
+    let label = format!("{}…", trimmed.trim_end());
+    painter.layout_no_wrap(label, font, color)
 }
 
 /// Compact animated burning flame (`13×17`) for active/running Agent Tabs.
@@ -288,6 +361,7 @@ fn paint_full_flame(
     t: f32,
     pal: &FlamePalette,
     reduced_motion: bool,
+    clip_capsule: Option<Rect>,
 ) {
     let s = scale;
     let sway_outer = if reduced_motion {
@@ -316,13 +390,19 @@ fn paint_full_flame(
         1.0 + 0.065 * (t * TAU / 1.35 + 0.6).cos()
     };
 
-    // Soft inner aura right behind flame body
-    paint_radial_glow(
-        painter,
-        center + Vec2::new(0.0, 1.0 * s),
-        13.0 * s,
-        with_alpha(pal.aura, 56),
-    );
+    // Soft inner aura right behind flame body (clipped to capsule when inside the pill)
+    let aura_center = center + Vec2::new(0.0, 1.0 * s);
+    if let Some(cap) = clip_capsule {
+        paint_capsule_radial_glow(
+            painter,
+            cap,
+            aura_center,
+            13.0 * s,
+            with_alpha(pal.aura, 56),
+        );
+    } else {
+        paint_radial_glow(painter, aura_center, 13.0 * s, with_alpha(pal.aura, 56));
+    }
 
     // Layer 1: Outer flame
     let outer = flame_teardrop(
@@ -562,6 +642,138 @@ fn paint_vertical_gradient_polygon(
     painter.add(Shape::mesh(mesh));
 }
 
+/// Exact ray exit distance `t >= 0` from an interior point `origin` along unit direction `dir`
+/// to the boundary of the horizontal capsule `rect` (`r = min(w, h) / 2`).
+fn ray_exit_capsule(rect: Rect, origin: Pos2, dir: Vec2) -> f32 {
+    let r = (rect.height() * 0.5).min(rect.width() * 0.5).max(0.0);
+    if r <= 0.0 {
+        return 0.0;
+    }
+    let left_cx = rect.left() + r;
+    let right_cx = rect.right() - r;
+    let cy = rect.center().y;
+    let mut t_best = 0.0_f32;
+
+    // 1 & 2. Left and right hemispherical end-cap disks.
+    for cx in [left_cx, right_cx] {
+        let oc = origin - Pos2::new(cx, cy);
+        let b = oc.dot(dir);
+        let c = oc.length_sq() - r * r;
+        let disc = b * b - c;
+        if disc >= 0.0 {
+            let t_high = -b + disc.sqrt();
+            if t_high > t_best {
+                t_best = t_high;
+            }
+        }
+    }
+
+    // 3. Center rectangular slab `[left_cx..right_cx] × [top..bottom]`.
+    if right_cx >= left_cx {
+        let (tx_min, tx_max) = if dir.x.abs() > 1e-6 {
+            let t1 = (left_cx - origin.x) / dir.x;
+            let t2 = (right_cx - origin.x) / dir.x;
+            (t1.min(t2), t1.max(t2))
+        } else if origin.x >= left_cx && origin.x <= right_cx {
+            (f32::NEG_INFINITY, f32::INFINITY)
+        } else {
+            (1.0, -1.0)
+        };
+        let (ty_min, ty_max) = if dir.y.abs() > 1e-6 {
+            let t1 = (rect.top() - origin.y) / dir.y;
+            let t2 = (rect.bottom() - origin.y) / dir.y;
+            (t1.min(t2), t1.max(t2))
+        } else if origin.y >= rect.top() && origin.y <= rect.bottom() {
+            (f32::NEG_INFINITY, f32::INFINITY)
+        } else {
+            (1.0, -1.0)
+        };
+        let t_enter = tx_min.max(ty_min).max(0.0);
+        let t_exit = tx_max.min(ty_max);
+        if t_exit >= t_enter && t_exit > t_best {
+            t_best = t_exit;
+        }
+    }
+
+    t_best
+}
+
+/// Soft concentric radial glow strictly clipped to the rounded capsule `capsule_rect`
+/// (`border-radius: 9999px`) so zero pixels ever escape the curved ends or straight edges.
+fn paint_capsule_radial_glow(
+    painter: &Painter,
+    capsule_rect: Rect,
+    center: Pos2,
+    radius: f32,
+    color: Color32,
+) {
+    if color.a() == 0
+        || radius <= 0.5
+        || capsule_rect.width() <= 0.5
+        || capsule_rect.height() <= 0.5
+    {
+        return;
+    }
+    // Clamp the glow origin inside the capsule spine neighborhood so the ray test is exact.
+    let r_cap = (capsule_rect.height() * 0.5).min(capsule_rect.width() * 0.5);
+    let left_cx = capsule_rect.left() + r_cap;
+    let right_cx = capsule_rect.right() - r_cap;
+    let cy = capsule_rect.center().y;
+    let spine_x = center.x.clamp(left_cx, right_cx);
+    let to_c = center - Pos2::new(spine_x, cy);
+    let origin = if to_c.length() > r_cap - 0.5 {
+        Pos2::new(spine_x, cy) + to_c.normalized() * (r_cap - 0.5).max(0.0)
+    } else {
+        center
+    };
+
+    let steps = 6u32;
+    let segs = 64u32;
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(origin, color);
+
+    // Precompute exact ray exit distance for each spoke.
+    let mut dirs_and_caps = Vec::with_capacity(segs as usize);
+    for s in 0..segs {
+        let a = (s as f32 / segs as f32) * TAU;
+        let dir = Vec2::new(a.cos(), a.sin());
+        let cap_t = ray_exit_capsule(capsule_rect, origin, dir);
+        dirs_and_caps.push((dir, cap_t));
+    }
+
+    for ring in 1..=steps {
+        let frac = ring as f32 / steps as f32;
+        let ring_start = mesh.vertices.len() as u32;
+        for &(dir, cap_t) in &dirs_and_caps {
+            let target_t = radius * frac;
+            let actual_t = target_t.min(cap_t);
+            let u = (actual_t / radius).clamp(0.0, 1.0);
+            let alpha = if ring == steps && target_t <= cap_t {
+                0
+            } else {
+                ((1.0 - u).powi(2) * color.a() as f32)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            let c = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+            mesh.colored_vertex(origin + dir * actual_t, c);
+        }
+        if ring == 1 {
+            for s in 0..segs {
+                mesh.add_triangle(0, ring_start + s, ring_start + (s + 1) % segs);
+            }
+        } else {
+            let prev_start = ring_start - segs;
+            for s in 0..segs {
+                let s_next = (s + 1) % segs;
+                mesh.add_triangle(prev_start + s, ring_start + s, ring_start + s_next);
+                mesh.add_triangle(prev_start + s, ring_start + s_next, prev_start + s_next);
+            }
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 /// Soft concentric radial glow (zero shaders, smooth falloff).
 fn paint_radial_glow(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
     if color.a() == 0 || radius <= 0.5 {
@@ -677,5 +889,117 @@ mod tests {
                 "surge out of bounds at t={t}: {s}"
             );
         }
+    }
+
+    fn capsule_sdf(p: Pos2, rect: Rect) -> f32 {
+        let r = (rect.height() * 0.5).min(rect.width() * 0.5);
+        let left_cx = rect.left() + r;
+        let right_cx = rect.right() - r;
+        let spine = Pos2::new(p.x.clamp(left_cx, right_cx), rect.center().y);
+        (p - spine).length() - r
+    }
+
+    #[test]
+    fn live_flame_pill_is_fully_capsule_rounded_with_no_outer_glow_bleed() {
+        let ctx = egui::Context::default();
+        let mut pill_rect = Rect::NOTHING;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    pill_rect =
+                        paint_live_flame_pill(ui, "Patching settings_modal.rs...", Some(2.2), true);
+                });
+            },
+        );
+        assert!(pill_rect.height() >= 42.0, "generous capsule height");
+
+        // Every vertex of every mesh painted inside the pill must stay strictly within
+        // the rounded capsule (zero outer halo bleed and zero squared left corners).
+        let mut saw_pill_base = false;
+        let mut mesh_vertices_checked = 0usize;
+        for clipped in &out.shapes {
+            match &clipped.shape {
+                Shape::Rect(r) if r.fill == palette::SURFACE_1 => {
+                    saw_pill_base = true;
+                    assert_eq!(
+                        r.corner_radius,
+                        palette::R_PILL,
+                        "pill must use full capsule rounding on all corners"
+                    );
+                }
+                Shape::Mesh(m) => {
+                    for v in &m.vertices {
+                        mesh_vertices_checked += 1;
+                        let sdf = capsule_sdf(v.pos, pill_rect);
+                        assert!(
+                            sdf <= 0.05,
+                            "mesh vertex {:?} escaped capsule {:?} (sdf={sdf:.3})",
+                            v.pos,
+                            pill_rect
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_pill_base, "pill base rect rendered");
+        assert!(
+            mesh_vertices_checked > 100,
+            "radial glow + flame meshes rendered"
+        );
+        let shapes = ctx.tessellate(out.shapes, out.pixels_per_point);
+        assert!(!shapes.is_empty());
+    }
+
+    #[test]
+    fn live_flame_pill_renders_status_and_smaller_muted_timer_with_clean_spacing() {
+        let ctx = egui::Context::default();
+        let mut pill_rect = Rect::NOTHING;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    pill_rect =
+                        paint_live_flame_pill(ui, "Patching settings_modal.rs...", Some(2.2), true);
+                });
+            },
+        );
+
+        let mut status_box: Option<(Rect, Color32)> = None;
+        let mut timer_box: Option<(Rect, Color32)> = None;
+        for c in &out.shapes {
+            if let Shape::Text(ts) = &c.shape {
+                let txt = ts.galley.text();
+                let r = Rect::from_min_size(ts.pos, ts.galley.size());
+                if txt == "Patching settings_modal.rs..." {
+                    status_box = Some((r, ts.fallback_color));
+                } else if txt == "2.2s" {
+                    timer_box = Some((r, ts.fallback_color));
+                }
+            }
+        }
+        let (s_rect, s_col) = status_box.expect("status label painted");
+        let (t_rect, t_col) = timer_box.expect("timer label painted");
+        assert_eq!(s_col, PILL_STATUS_TEXT);
+        assert_eq!(t_col, PILL_TIMER_TEXT);
+        assert!(
+            t_rect.height() < s_rect.height(),
+            "elapsed timer should be noticeably smaller than status label"
+        );
+        assert!(
+            t_rect.left() - s_rect.right() >= 10.0,
+            "clean spacing between status label and timer"
+        );
+        assert!(
+            pill_rect.right() - t_rect.right() >= 18.0,
+            "generous right padding before rounded capsule edge"
+        );
     }
 }

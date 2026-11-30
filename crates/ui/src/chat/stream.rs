@@ -1427,7 +1427,13 @@ fn assistant_message(
                 }
                 let elapsed = waiting_elapsed
                     .or_else(|| state.running_step.as_ref().map(|(_, at)| at.elapsed()));
-                elapsed_secs = elapsed.map(|d| d.as_secs_f32());
+                let is_actively_running = state
+                    .live_run
+                    .as_ref()
+                    .is_some_and(|run| matches!(run.state, RunState::Running));
+                if is_actively_running {
+                    elapsed_secs = elapsed.map(|d| d.as_secs_f32());
+                }
                 state
                     .live_run
                     .as_ref()
@@ -1701,23 +1707,222 @@ pub fn placeholder_fallback(text: &str) -> &str {
     }
 }
 
-/// What the active turn is doing right now, for the line under its timeline, for example
-/// `Running exec_test: filter=issue_98... (round 12 / 8 +4, 6s)` or
-/// `Waiting for your approval: write_memory 0x1000 +4 B... (round 3 / 8)`. A model wait is
-/// shorter: `Waiting...  8, 5s` keeps the round count and elapsed seconds. `elapsed` is how
-/// long the current model wait or tool call has run. `None` once the run is no longer in a
-/// turn, so the placeholder fallback shows instead.
+/// Extract a JSON string value for `key` from `raw`, working even when `raw` is a truncated
+/// JSON preview (e.g. a long `workspace_patch` payload cut mid-string).
+fn extract_json_str_field(raw: &str, key: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+            let s = s.trim();
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+        return None;
+    }
+    // Truncated JSON fallback: scan for `"key"` followed by `:` and a JSON string literal.
+    let needle = format!("\"{key}\"");
+    let mut rest = trimmed;
+    while let Some(pos) = rest.find(&needle) {
+        let after_key = rest[pos + needle.len()..].trim_start();
+        let Some(after_colon) = after_key.strip_prefix(':') else {
+            rest = &rest[pos + needle.len()..];
+            continue;
+        };
+        let after_colon = after_colon.trim_start();
+        let mut chars = after_colon.strip_prefix('"').map(str::chars)?;
+        let mut out = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(esc) = chars.next() {
+                        match esc {
+                            'n' => out.push(' '),
+                            't' => out.push(' '),
+                            'r' => {}
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            other => out.push(other),
+                        }
+                    }
+                }
+                '"' => break,
+                other => out.push(other),
+            }
+        }
+        let clean = out.trim();
+        if !clean.is_empty() {
+            return Some(clean.to_string());
+        }
+        return None;
+    }
+    None
+}
+
+fn short_path_basename(path: &str) -> &str {
+    let clean = path.trim().trim_end_matches(['/', '\\']);
+    clean.rsplit(['/', '\\']).next().unwrap_or(clean)
+}
+
+fn looks_like_raw_json(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with('{') || t.starts_with('[')
+}
+
+/// Concise, human-readable pill status for a tool name alone (used when no argument details
+/// are available, such as delegated worker cards).
+pub fn humanize_tool_name(name: &str) -> String {
+    match name {
+        "workspace_patch" => "Patching file...".into(),
+        "workspace_write" => "Writing file...".into(),
+        "workspace_read" => "Reading file...".into(),
+        "workspace_list" => "Listing workspace...".into(),
+        "exec_test" => "Running tests...".into(),
+        "exec_build" => "Building project...".into(),
+        "run_binary" => "Running binary...".into(),
+        "terminal" => "Running command...".into(),
+        "launch" => "Launching target...".into(),
+        "attach" => "Attaching to target...".into(),
+        "continue" => "Continuing target...".into(),
+        "step" | "step_over" => "Stepping target...".into(),
+        "stop" => "Stopping target...".into(),
+        "detach" => "Detaching target...".into(),
+        "reset" => "Resetting target...".into(),
+        "set_breakpoint" => "Setting breakpoint...".into(),
+        "remove_breakpoint" => "Removing breakpoint...".into(),
+        "read_memory" => "Reading memory...".into(),
+        "write_memory" => "Patching memory...".into(),
+        "get_regs" => "Inspecting registers...".into(),
+        "set_regs" => "Updating registers...".into(),
+        "maps" => "Inspecting memory maps...".into(),
+        "evaluate" => "Evaluating expression...".into(),
+        "snapshot_ir" | "snapshot_ir_delta" => "Inspecting IR graph...".into(),
+        "project" => "Projecting review...".into(),
+        "apply_constraint" => "Recording constraint...".into(),
+        "record_test" => "Recording test result...".into(),
+        "record_trace" => "Recording trace...".into(),
+        "github_read" => "Reading GitHub...".into(),
+        "web_fetch" => "Fetching web page...".into(),
+        "facts_read" => "Reading guidelines...".into(),
+        "spawn_agent" => "Spawning agent...".into(),
+        "wait_agents" => "Waiting for agents...".into(),
+        "cancel_agent" => "Canceling agent...".into(),
+        other => format!("Running {other}..."),
+    }
+}
+
+/// Concise, human-readable pill status for an active tool step (e.g.
+/// `Patching settings_modal.rs...`, `Running tests (chat::)...`). Never dumps raw JSON
+/// arguments into the pill.
+pub fn humanize_tool_step(step: &ChatToolStep) -> String {
+    let raw = step.args_preview.as_deref().unwrap_or("");
+    let arg = |k: &str| extract_json_str_field(raw, k);
+    let summary = step
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !looks_like_raw_json(s));
+
+    let label = match step.name.as_str() {
+        "workspace_patch" => match arg("path") {
+            Some(p) => format!("Patching {}", short_path_basename(&p)),
+            None => "Patching file".into(),
+        },
+        "workspace_write" => match arg("path") {
+            Some(p) => format!("Writing {}", short_path_basename(&p)),
+            None => "Writing file".into(),
+        },
+        "workspace_read" => match arg("path") {
+            Some(p) => format!("Reading {}", short_path_basename(&p)),
+            None => "Reading file".into(),
+        },
+        "workspace_list" => match arg("path").filter(|p| p != "." && p != "./") {
+            Some(p) => format!("Listing {}", short_path_basename(&p)),
+            None => "Listing workspace".into(),
+        },
+        "exec_test" => {
+            let kind = arg("kind");
+            let pkg = arg("package");
+            let filter = arg("filter");
+            match kind.as_deref() {
+                Some("fmt") => "Checking formatting".into(),
+                Some("clippy") => match pkg {
+                    Some(p) => format!("Running clippy ({p})"),
+                    None => "Running clippy".into(),
+                },
+                Some("check") => match pkg {
+                    Some(p) => format!("Checking {p}"),
+                    None => "Checking build".into(),
+                },
+                _ => match (filter, pkg) {
+                    (Some(f), _) => format!("Running tests ({})", clip(&f, 26)),
+                    (None, Some(p)) => format!("Running {p} tests"),
+                    (None, None) => match summary {
+                        Some(s) => format!("Running {}", clip(s, 32)),
+                        None => "Running tests".into(),
+                    },
+                },
+            }
+        }
+        "exec_build" => match arg("package").or_else(|| arg("source")) {
+            Some(target) => format!("Building {}", short_path_basename(&target)),
+            None => "Building project".into(),
+        },
+        "run_binary" => match arg("path") {
+            Some(p) => format!("Running {}", short_path_basename(&p)),
+            None => "Running binary".into(),
+        },
+        "terminal" => match arg("command") {
+            Some(cmd) => {
+                let first = cmd
+                    .split("&&")
+                    .next()
+                    .and_then(|s| s.split('|').next())
+                    .and_then(|s| s.split(';').next())
+                    .unwrap_or(&cmd)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if first.is_empty() {
+                    "Running command".into()
+                } else {
+                    format!("Running {}", clip(&first, 30))
+                }
+            }
+            None => match summary {
+                Some(s) => format!("Running {}", clip(s, 30)),
+                None => "Running command".into(),
+            },
+        },
+        "launch" => match arg("binary") {
+            Some(b) => format!("Launching {}", short_path_basename(&b)),
+            None => "Launching target".into(),
+        },
+        "evaluate" => match arg("expr") {
+            Some(e) => format!("Evaluating {}", clip(&e, 26)),
+            None => "Evaluating expression".into(),
+        },
+        "spawn_agent" => match arg("role") {
+            Some(r) => format!("Spawning {r} agent"),
+            None => "Spawning agent".into(),
+        },
+        other => match summary {
+            Some(s) => format!("Running {other}: {}", clip(s, 32)),
+            None => return humanize_tool_name(other),
+        },
+    };
+    format!("{label}...")
+}
+
+/// What the active turn is doing right now, rendered inside the live flame capsule pill
+/// (elapsed duration is rendered separately by `flame::paint_live_flame_pill` as secondary
+/// metadata on the right). Returns `None` once the run is no longer in a turn.
 pub fn live_status_line(
     run: &LiveRun,
     msg: &ChatMessage,
-    elapsed: Option<Duration>,
+    _elapsed: Option<Duration>,
 ) -> Option<String> {
-    let running_tool = || {
-        running_step(msg).map(|s| match timeline::step_inline_text(s) {
-            Some(detail) => format!("Running {}: {}", s.name, clip(&detail, STATUS_DETAIL_MAX)),
-            None => format!("Running {}", s.name),
-        })
-    };
+    let running_tool = || running_step(msg).map(humanize_tool_step);
     let paused = |p: &LivePause| {
         let call = [p.tool.as_deref(), p.target.as_deref()]
             .into_iter()
@@ -1727,66 +1932,34 @@ pub fn live_status_line(
         let call = clip(&call, STATUS_DETAIL_MAX);
         match (p.reason, p.boundary) {
             (PauseReason::MutationGate, _) if call.is_empty() => {
-                "Waiting for your approval".to_string()
+                "Waiting for your approval...".to_string()
             }
-            (PauseReason::MutationGate, _) => format!("Waiting for your approval: {call}"),
-            (PauseReason::Proposal, _) => "Waiting for your review".to_string(),
-            (_, PauseBoundary::RoundEnd) => "Paused at round end".to_string(),
+            (PauseReason::MutationGate, _) => format!("Waiting for your approval: {call}..."),
+            (PauseReason::Proposal, _) => "Waiting for your review...".to_string(),
+            (_, PauseBoundary::RoundEnd) => "Paused at round end...".to_string(),
             (_, b) => match p.tool.as_deref() {
-                Some(tool) => format!("Paused {} {tool}", b.prefix()),
-                None => "Paused".to_string(),
+                Some(tool) => format!("Paused {} {tool}...", b.prefix()),
+                None => "Paused...".to_string(),
             },
         }
     };
-    let activity = match (run.state, run.substate) {
-        (RunState::Pausing, _) => "Pausing".to_string(),
-        (RunState::Paused, _) => run.pause.as_ref().map_or_else(|| "Paused".into(), paused),
-        (RunState::Stopping, _) => "Stopping".to_string(),
-        (RunState::Running, Some(RunSubstate::WaitingModel)) => {
-            return Some(model_wait_line(run, elapsed));
-        }
+    let label = match (run.state, run.substate) {
+        (RunState::Pausing, _) => "Pausing...".to_string(),
+        (RunState::Paused, _) => run
+            .pause
+            .as_ref()
+            .map_or_else(|| "Paused...".into(), paused),
+        (RunState::Stopping, _) => "Stopping...".to_string(),
+        (RunState::Running, Some(RunSubstate::WaitingModel)) => "Thinking...".to_string(),
         (RunState::Running, Some(RunSubstate::WaitingTool)) => {
-            running_tool().unwrap_or_else(|| "Running tools".into())
+            running_tool().unwrap_or_else(|| "Running tools...".into())
         }
-        (RunState::Running, Some(RunSubstate::Interrupting)) => "Interrupting the target".into(),
-        (RunState::Running, Some(RunSubstate::Starting)) => "Starting the turn".into(),
-        (RunState::Running, _) => running_tool().unwrap_or_else(|| "Working".into()),
+        (RunState::Running, Some(RunSubstate::Interrupting)) => "Interrupting target...".into(),
+        (RunState::Running, Some(RunSubstate::Starting)) => "Starting turn...".into(),
+        (RunState::Running, _) => running_tool().unwrap_or_else(|| "Working...".into()),
         (RunState::Idle | RunState::AwaitingReview | RunState::Error, _) => return None,
     };
-    let timed = matches!(run.state, RunState::Running);
-    let mut meta = Vec::new();
-    match (run.used, run.nudge) {
-        (0, _) => {}
-        (used, 0) => meta.push(format!("round {used} / {}", run.budget)),
-        (used, nudge) => meta.push(format!("round {used} / {} +{nudge}", run.budget)),
-    }
-    if let Some(secs) = elapsed.map(|d| d.as_secs()).filter(|s| timed && *s >= 1) {
-        meta.push(format!("{secs}s"));
-    }
-    Some(if meta.is_empty() {
-        format!("{activity}...")
-    } else {
-        format!("{activity}... ({})", meta.join(", "))
-    })
-}
-
-/// Model wait: `Waiting...  8, 5s`. Round count and elapsed seconds stay. The budget,
-/// the word "round", and the parentheses do not.
-fn model_wait_line(run: &LiveRun, elapsed: Option<Duration>) -> String {
-    let mut parts = Vec::new();
-    match (run.used, run.nudge) {
-        (0, _) => {}
-        (used, 0) => parts.push(used.to_string()),
-        (used, nudge) => parts.push(format!("{used} +{nudge}")),
-    }
-    if let Some(secs) = elapsed.map(|d| d.as_secs()).filter(|s| *s >= 1) {
-        parts.push(format!("{secs}s"));
-    }
-    if parts.is_empty() {
-        "Waiting...".into()
-    } else {
-        format!("Waiting...  {}", parts.join(", "))
-    }
+    Some(label)
 }
 
 /// Formats optional assistant footer metadata (`rounds`, `duration_ms`, token `usage`).
@@ -2069,28 +2242,28 @@ mod tests {
         let line = |r: &LiveRun, m: &ChatMessage| live_status_line(r, m, None);
         assert_eq!(
             line(&run(Some(RunSubstate::WaitingTool), 12, 4), &msg).as_deref(),
-            Some("Running exec_test... (round 12 / 8 +4)")
+            Some("Running tests...")
         );
         assert_eq!(
             line(&run(Some(RunSubstate::WaitingModel), 5, 0), &msg).as_deref(),
-            Some("Waiting...  5")
+            Some("Thinking...")
         );
         assert_eq!(
             line(&run(Some(RunSubstate::Starting), 0, 0), &msg).as_deref(),
-            Some("Starting the turn...")
+            Some("Starting turn...")
         );
         let idle_tools = running_placeholder(&[("exec_test", "ok")]);
         assert_eq!(
             line(&run(Some(RunSubstate::WaitingTool), 3, 0), &idle_tools).as_deref(),
-            Some("Running tools... (round 3 / 8)")
+            Some("Running tools...")
         );
         assert_eq!(
             line(&run(None, 3, 0), &idle_tools).as_deref(),
-            Some("Working... (round 3 / 8)")
+            Some("Working...")
         );
         assert_eq!(
             line(&live(RunState::Paused, None, 2, 0), &msg).as_deref(),
-            Some("Paused... (round 2 / 8)")
+            Some("Paused...")
         );
         for done in [RunState::Idle, RunState::AwaitingReview, RunState::Error] {
             assert_eq!(line(&live(done, None, 9, 1), &msg), None, "{done:?}");
@@ -2101,42 +2274,75 @@ mod tests {
     }
 
     #[test]
-    fn live_status_line_shows_tool_detail_and_elapsed_time() {
-        let mut msg = running_placeholder(&[("exec_test", "running")]);
-        msg.tool_steps[0].args_preview = Some(r#"{"filter":"issue_98_lib_"}"#.into());
+    fn live_status_line_humanizes_tools_without_dumping_raw_json() {
         let wait = live(RunState::Running, Some(RunSubstate::WaitingTool), 4, 0);
-        assert_eq!(
-            live_status_line(&wait, &msg, Some(Duration::from_millis(6400))).as_deref(),
-            Some(r#"Running exec_test: {"filter":"issue_98_lib_"}... (round 4 / 8, 6s)"#)
+
+        // exec_test with JSON args renders concise filter summary instead of raw JSON.
+        let mut msg = running_placeholder(&[("exec_test", "running")]);
+        msg.tool_steps[0].args_preview =
+            Some(r#"{"filter":"chat::","kind":"test","package":"petard-ui"}"#.into());
+        let status = live_status_line(&wait, &msg, Some(Duration::from_millis(6400))).unwrap();
+        assert_eq!(status, "Running tests (chat::)...");
+        assert!(!status.contains('{'), "must not dump raw JSON: {status}");
+
+        // workspace_patch with truncated JSON still extracts basename cleanly.
+        let mut patch_msg = running_placeholder(&[("workspace_patch", "running")]);
+        patch_msg.tool_steps[0].args_preview = Some(
+            r#"{"path":"crates/ui/src/settings_modal.rs","old_string":"very long truncated"#.into(),
         );
-        msg.tool_steps[0].summary = Some(format!("cargo test {}", "x".repeat(200)));
-        let clipped = live_status_line(&wait, &msg, None).unwrap();
-        assert!(clipped.starts_with("Running exec_test: cargo test xxx"));
-        assert!(clipped.len() < 110, "{clipped}");
+        assert_eq!(
+            live_status_line(&wait, &patch_msg, None).as_deref(),
+            Some("Patching settings_modal.rs...")
+        );
+
+        // workspace_read / workspace_write / terminal / clippy / fmt.
+        let mut read_msg = running_placeholder(&[("workspace_read", "running")]);
+        read_msg.tool_steps[0].args_preview =
+            Some(r#"{"path":"crates/ui/src/chat/flame.rs","start_line":1}"#.into());
+        assert_eq!(
+            live_status_line(&wait, &read_msg, None).as_deref(),
+            Some("Reading flame.rs...")
+        );
+
+        let mut clippy_msg = running_placeholder(&[("exec_test", "running")]);
+        clippy_msg.tool_steps[0].args_preview =
+            Some(r#"{"kind":"clippy","package":"petard-ui"}"#.into());
+        assert_eq!(
+            live_status_line(&wait, &clippy_msg, None).as_deref(),
+            Some("Running clippy (petard-ui)...")
+        );
+
+        let mut term_msg = running_placeholder(&[("terminal", "running")]);
+        term_msg.tool_steps[0].args_preview =
+            Some(r#"{"command":"git status -s && git diff --stat"}"#.into());
+        assert_eq!(
+            live_status_line(&wait, &term_msg, None).as_deref(),
+            Some("Running git status -s...")
+        );
+
+        // Unknown tool with raw JSON args never leaks `{...}` into the pill.
+        let mut custom_msg = running_placeholder(&[("custom_probe", "running")]);
+        custom_msg.tool_steps[0].args_preview = Some(r#"{"raw_key":"raw_val"}"#.into());
+        let custom = live_status_line(&wait, &custom_msg, None).unwrap();
+        assert_eq!(custom, "Running custom_probe...");
+        assert!(!custom.contains('{'));
+
+        // Long summary is clipped cleanly.
+        let mut long_msg = running_placeholder(&[("exec_test", "running")]);
+        long_msg.tool_steps[0].summary = Some(format!("cargo test {}", "x".repeat(200)));
+        let clipped = live_status_line(&wait, &long_msg, None).unwrap();
+        assert!(clipped.starts_with("Running cargo test xxx"), "{clipped}");
+        assert!(clipped.len() < 60, "{clipped}");
 
         let model = live(RunState::Running, Some(RunSubstate::WaitingModel), 5, 0);
         assert_eq!(
-            live_status_line(&model, &msg, Some(Duration::from_millis(300))).as_deref(),
-            Some("Waiting...  5")
-        );
-        assert_eq!(
             live_status_line(&model, &msg, Some(Duration::from_secs(12))).as_deref(),
-            Some("Waiting...  5, 12s")
-        );
-        let at_cap = live(RunState::Running, Some(RunSubstate::WaitingModel), 8, 0);
-        assert_eq!(
-            live_status_line(&at_cap, &msg, Some(Duration::from_secs(5))).as_deref(),
-            Some("Waiting...  8, 5s")
-        );
-        let nudged = live(RunState::Running, Some(RunSubstate::WaitingModel), 12, 4);
-        assert_eq!(
-            live_status_line(&nudged, &msg, Some(Duration::from_secs(6))).as_deref(),
-            Some("Waiting...  12 +4, 6s")
+            Some("Thinking...")
         );
         let paused = live(RunState::Paused, None, 5, 0);
         assert_eq!(
             live_status_line(&paused, &msg, Some(Duration::from_secs(40))).as_deref(),
-            Some("Paused... (round 5 / 8)")
+            Some("Paused...")
         );
     }
 
@@ -2169,7 +2375,7 @@ mod tests {
         state.sync_live_run(Some(&snap));
         assert_eq!(
             line(&state),
-            "Waiting for your approval: write_memory 0x1000 +4 B... (round 3 / 8)"
+            "Waiting for your approval: write_memory 0x1000 +4 B..."
         );
 
         let pause = snap.pause.as_mut().unwrap();
@@ -2179,7 +2385,7 @@ mod tests {
         state.sync_live_run(Some(&snap));
         assert_eq!(
             line(&state),
-            "Waiting for your approval: set_regs rip = 0x401000... (round 3 / 8)"
+            "Waiting for your approval: set_regs rip = 0x401000..."
         );
 
         let pause = snap.pause.as_mut().unwrap();
@@ -2187,15 +2393,15 @@ mod tests {
         pause.boundary = PauseBoundary::Post;
         pause.tool = Some("exec_test".into());
         state.sync_live_run(Some(&snap));
-        assert_eq!(line(&state), "Paused after exec_test... (round 3 / 8)");
+        assert_eq!(line(&state), "Paused after exec_test...");
 
         snap.pause.as_mut().unwrap().boundary = PauseBoundary::RoundEnd;
         state.sync_live_run(Some(&snap));
-        assert_eq!(line(&state), "Paused at round end... (round 3 / 8)");
+        assert_eq!(line(&state), "Paused at round end...");
 
         snap.pause.as_mut().unwrap().reason = PauseReason::Proposal;
         state.sync_live_run(Some(&snap));
-        assert_eq!(line(&state), "Waiting for your review... (round 3 / 8)");
+        assert_eq!(line(&state), "Waiting for your review...");
 
         snap.state = RunState::Running;
         state.sync_live_run(Some(&snap));
@@ -2311,7 +2517,7 @@ mod tests {
         snap.rounds.budget = 8;
         state.sync_live_run(Some(&snap));
         let live = painted_lines(&msg, &mut state);
-        assert!(has_line(&live, "Working... (round 4 / 8)"), "{live:?}");
+        assert!(has_line(&live, "Working..."), "{live:?}");
         assert!(!has_line(&live, "investigate"), "{live:?}");
 
         state.turn_continuing = false;
@@ -2403,12 +2609,7 @@ mod tests {
         snap.rounds.nudge = 4;
         state.sync_live_run(Some(&snap));
         let shown = texts(&mut state);
-        assert!(
-            shown
-                .iter()
-                .any(|s| s == "Running exec_test... (round 12 / 8 +4)"),
-            "{shown:?}"
-        );
+        assert!(shown.iter().any(|s| s == "Running tests..."), "{shown:?}");
         assert!(
             !shown.iter().any(|s| s == &msg.text),
             "static text replaced"
@@ -2829,7 +3030,7 @@ mod tests {
         };
         let note = rect_of(&|s| s == "Steered; continuing below.").expect("segment note");
         let steer2 = rect_of(&|s| s == "then dump the stack").expect("second steer");
-        let live = rect_of(&|s| s.starts_with("Running exec_test")).expect("live status line");
+        let live = rect_of(&|s| s == "Running tests...").expect("live status line");
         assert!(
             note.bottom() <= steer2.top(),
             "sealed segment sits above the steers"
@@ -2840,7 +3041,7 @@ mod tests {
         );
         let shapes = format!("{:?}", out.shapes);
         assert_eq!(
-            shapes.matches("Running exec_test").count(),
+            shapes.matches("Running tests...").count(),
             1,
             "one live line"
         );

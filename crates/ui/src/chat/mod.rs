@@ -517,8 +517,8 @@ pub fn draw_agents_page(
                                     let status_txt = worker
                                         .active_tool
                                         .as_deref()
-                                        .map(|tool| format!("Running {tool}…"))
-                                        .unwrap_or_else(|| "Working…".into());
+                                        .map(stream::humanize_tool_name)
+                                        .unwrap_or_else(|| "Working...".into());
                                     flame::paint_live_flame_pill(
                                         ui,
                                         &status_txt,
