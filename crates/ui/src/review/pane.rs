@@ -103,6 +103,9 @@ pub fn show_review_panel(
             projection.as_ref(),
             &mut actions,
         );
+        if let Some(view) = projection.as_ref() {
+            crate::review::steer::draw_publish_modal(ctx, t, view, state, &mut actions);
+        }
         return actions;
     }
 
@@ -172,6 +175,10 @@ pub fn show_review_panel(
         handle_splitter(ctx, rect, window_w, nav_width, state);
     } else {
         state.dragging_splitter = false;
+    }
+
+    if let Some(view) = projection.as_ref() {
+        crate::review::steer::draw_publish_modal(ctx, t, view, state, &mut actions);
     }
 
     actions
