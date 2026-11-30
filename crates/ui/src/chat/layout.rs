@@ -13,9 +13,8 @@ pub const WIDE_MIN: f32 = 960.0;
 pub const MEDIUM_MIN: f32 = 620.0;
 
 pub const HEADER_H: f32 = 34.0;
-/// Gap between the outer agent top bar and the recessed `#08090D` chat well (`0pt` so the active
-/// tab connects seamlessly into the dark workspace canvas).
-pub const TOP_BAR_GAP: f32 = 0.0;
+/// Breathing gap between the floating pill tab bar and the rounded `#08090D` workspace island.
+pub const TOP_BAR_GAP: f32 = 6.0;
 pub const ALERT_H: f32 = 26.0;
 /// Smallest stream height kept above the composer on short windows.
 pub const STREAM_MIN_H: f32 = 80.0;
