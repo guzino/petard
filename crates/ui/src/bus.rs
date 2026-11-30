@@ -377,13 +377,27 @@ fn is_review_ws_event(kind: &str) -> bool {
 
 fn apply_agent_state_value(
     run_val: &Value,
+    envelope: &Value,
     run_store: &Arc<Mutex<RunControlStore>>,
     egui_ctx: Option<&egui::Context>,
 ) {
     if run_val.is_null() {
         return;
     }
-    if let Ok(run) = serde_json::from_value::<RunSnapshot>(run_val.clone()) {
+    if let Ok(mut run) = serde_json::from_value::<RunSnapshot>(run_val.clone()) {
+        if run.agents.is_empty() {
+            if let Some(arr) = envelope.get("agents").and_then(|v| v.as_array()) {
+                run.agents = arr
+                    .iter()
+                    .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                    .collect();
+            }
+        }
+        if run.debugger_lease.is_none() {
+            if let Some(lease_val) = envelope.get("debugger_lease") {
+                run.debugger_lease = serde_json::from_value(lease_val.clone()).ok();
+            }
+        }
         let updated = run_store
             .lock()
             .map(|mut g| g.apply_run_snapshot(run))
@@ -499,7 +513,7 @@ fn ingest_value(
         "project_job" => apply_project_job(v, slot, egui_ctx),
         "agent_state" => {
             if let Some(run_val) = v.get("run") {
-                apply_agent_state_value(run_val, run_store, egui_ctx);
+                apply_agent_state_value(run_val, v, run_store, egui_ctx);
             }
             if let Ok(mut g) = slot.lock() {
                 g.connected = true;
@@ -508,10 +522,25 @@ fn ingest_value(
                 g.updated_at = Instant::now();
             }
         }
+        "debugger_lease" => {
+            let lease = v.get("lease").and_then(|lv| {
+                serde_json::from_value::<crate::transport::DebuggerLeaseView>(lv.clone()).ok()
+            });
+            if let Ok(mut g) = run_store.lock() {
+                if let crate::transport::HostRunView::Live(run) = &mut g.view {
+                    if run.debugger_lease != lease {
+                        run.debugger_lease = lease;
+                        if let Some(ctx) = egui_ctx {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        }
         "snapshot" => {
             if let Some(agent_state) = v.get("agent_state") {
                 let run_val = agent_state.get("run").unwrap_or(agent_state);
-                apply_agent_state_value(run_val, run_store, egui_ctx);
+                apply_agent_state_value(run_val, agent_state, run_store, egui_ctx);
             }
             if let Some(chat_state) = v.get("chat_state") {
                 apply_chat_state_value(chat_state, slot, chat_dirty, egui_ctx);
@@ -538,7 +567,7 @@ fn ingest_value(
                         }
                         if ev_kind == "agent_state" {
                             if let Some(run_val) = ev.get("run") {
-                                apply_agent_state_value(run_val, run_store, egui_ctx);
+                                apply_agent_state_value(run_val, ev, run_store, egui_ctx);
                             }
                         }
                         if ev_kind == "facts_changed" && crate::facts::live::push_ws_event(ev) {

@@ -10,6 +10,7 @@ mod github;
 mod github_auth;
 mod github_pr;
 mod mount;
+mod multiagent;
 mod project_store;
 mod provider;
 mod review_client;
@@ -214,6 +215,9 @@ pub(crate) struct ChatMessage {
     /// The prompt the model got for a `/command` message (`text` keeps `/slug args`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded_text: Option<String>,
+    /// Multi-agent worker runs delegated by the Coordinator during this assistant turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegations: Vec<multiagent::AgentSummary>,
 }
 
 impl ChatMessage {
@@ -243,6 +247,7 @@ impl ChatMessage {
             usage: None,
             command: None,
             expanded_text: None,
+            delegations: Vec::new(),
         }
     }
 }
@@ -381,6 +386,8 @@ struct HostState {
     github_installs: Arc<github_auth::InstallationStore>,
     /// User lookup and installation mint base. Production is `https://api.github.com`.
     github_api_base: String,
+    /// Multi-agent Coordinator registry (active workers, single-debugger lease, single-writer lock).
+    multiagent: Arc<std::sync::Mutex<multiagent::MultiAgentRegistry>>,
 }
 
 const MAX_RETAINED_JOBS: usize = 32;
@@ -502,6 +509,9 @@ impl HostState {
             github_session: Arc::new(github_auth::DesktopSessionStore::new()),
             github_installs: Arc::new(github_auth::InstallationStore::new(github_install_path)),
             github_api_base: "https://api.github.com".to_string(),
+            multiagent: Arc::new(std::sync::Mutex::new(
+                multiagent::MultiAgentRegistry::default(),
+            )),
         }
     }
 
@@ -835,12 +845,19 @@ impl HostState {
             "project_rev": self.project_rev,
             "agent_id": DEFAULT_AGENT_ID,
         });
+        let (agents_snap, lease_snap) = self
+            .multiagent
+            .lock()
+            .map(|r| (r.snapshot_agents(), r.snapshot_lease()))
+            .unwrap_or_default();
         if let Some(obj) = snap.as_object_mut() {
             obj.insert("model_baseline".into(), json!(self.model_baseline));
             obj.insert("model_pinned".into(), json!(self.composer_pinned));
             obj.insert("turn_model".into(), json!(self.turn_model));
             obj.insert("turn_reasoning_effort".into(), json!(self.turn_effort));
             obj.insert("fast_active".into(), json!(self.composer_fast));
+            obj.insert("agents".into(), json!(agents_snap));
+            obj.insert("debugger_lease".into(), json!(lease_snap));
         }
         snap
     }
@@ -892,6 +909,7 @@ impl HostState {
             usage: None,
             command: None,
             expanded_text: None,
+            delegations: Vec::new(),
         });
         id
     }
@@ -1117,7 +1135,16 @@ pub(crate) fn publish_run(st: &mut HostState, gate: Option<Value>) {
         record_gate_resolution(st, g);
     }
     st.run.seq += 1;
-    let mut body = json!({ "run": st.run_json() });
+    let (agents, debugger_lease) = st
+        .multiagent
+        .lock()
+        .map(|r| (r.snapshot_agents(), r.snapshot_lease()))
+        .unwrap_or_default();
+    let mut body = json!({
+        "run": st.run_json(),
+        "agents": agents,
+        "debugger_lease": debugger_lease,
+    });
     let ack = gate.map(|g| {
         body["gate"] = g;
         let (tx, rx) = oneshot::channel();
@@ -1298,7 +1325,12 @@ fn spawn_guard_refresh(state: &Arc<Mutex<HostState>>, surface: String) {
 
 /// Best effort call to a control debug route. An older control without it answers 404:
 /// logged, and the caller carries on (the turn still cancels).
-async fn control_debug(surface: &str, token: Option<&str>, path: &str, reason: &str) -> bool {
+pub(crate) async fn control_debug(
+    surface: &str,
+    token: Option<&str>,
+    path: &str,
+    reason: &str,
+) -> bool {
     match review_client::post_host_route(surface, path, &json!({ "reason": reason }), token).await {
         Ok((s, _)) if (200..300).contains(&s) => true,
         Ok((404, _)) => {
@@ -2183,6 +2215,9 @@ async fn run_stop(state: &Arc<Mutex<HostState>>, reset: bool, kill: bool) -> (u1
             );
         }
         st.cancel.store(true, Ordering::SeqCst);
+        if let Ok(reg) = st.multiagent.lock() {
+            reg.cancel_all();
+        }
         if matches!(st.status, HostStatus::Starting | HostStatus::Running) {
             st.status = HostStatus::Stopping;
         }
@@ -2202,6 +2237,12 @@ async fn run_stop(state: &Arc<Mutex<HostState>>, reset: bool, kill: bool) -> (u1
         "/api/debug/interrupt"
     };
     let control_ok = control_debug(&surface, token.as_deref(), path, reason).await;
+    multiagent::sync_control_lease(
+        &surface,
+        token.as_deref(),
+        json!({ "action": "release", "force": true }),
+    )
+    .await;
     if let Some(mut h) = handle {
         if tokio::time::timeout(STOP_JOIN_TIMEOUT, &mut h)
             .await

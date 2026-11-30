@@ -770,7 +770,7 @@ async fn end_call(state: &Arc<Mutex<HostState>>, name: &str, result: Option<(&Va
     publish_run(&mut st, None);
 }
 
-struct McpClient {
+pub(crate) struct McpClient {
     reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
     writer: tokio::net::tcp::OwnedWriteHalf,
     next_id: u64,
@@ -828,7 +828,7 @@ impl McpClient {
         self.tool_with_meta(name, arguments, None).await
     }
 
-    async fn tool_with_meta(
+    pub(crate) async fn tool_with_meta(
         &mut self,
         name: &str,
         arguments: Value,
@@ -842,7 +842,10 @@ impl McpClient {
     }
 }
 
-async fn mcp_handshake(control: &str, cancel: &AtomicBool) -> Result<(McpClient, Value)> {
+pub(crate) async fn mcp_handshake(
+    control: &str,
+    cancel: &AtomicBool,
+) -> Result<(McpClient, Value)> {
     let mut client = McpClient::connect(control).await?;
     if cancel.load(Ordering::SeqCst) {
         return Err(anyhow!("cancelled"));
@@ -1196,10 +1199,45 @@ async fn model_turn_inner(
     if !index_section.is_empty() {
         sys.push_str(&index_section);
     }
-    let surface = state.lock().await.surface_url.clone();
+    let (surface, host_token, turn_id_for_lease, coord_meta_id) = {
+        let st = state.lock().await;
+        let coord_id = st.session_id.clone();
+        if let Ok(mut reg) = st.multiagent.lock() {
+            reg.reset_for_turn(&coord_id);
+        }
+        (
+            st.surface_url.clone(),
+            st.host_token.clone(),
+            st.run.turn_id.clone(),
+            coord_id,
+        )
+    };
+    let is_scripted_cfg = cfg.kind == provider::ProviderKind::Scripted;
+    let multiagent_on = !is_scripted_cfg && crate::multiagent::multiagent_enabled();
+    if multiagent_on {
+        sys.push_str(crate::multiagent::COORDINATOR_PROMPT_SECTION);
+        crate::multiagent::sync_control_lease(
+            &surface,
+            host_token.as_deref(),
+            json!({
+                "action": "acquire",
+                "holder_agent_id": coord_meta_id,
+                "turn_id": turn_id_for_lease,
+            }),
+        )
+        .await;
+    }
+    let mut worker_handles: std::collections::HashMap<
+        String,
+        tokio::task::JoinHandle<crate::multiagent::WorkerReport>,
+    > = std::collections::HashMap::new();
+    let workspace_hint_for_workers = workspace_path.clone().unwrap_or_else(|| ".".to_string());
+    let mut constraints_prompt = String::new();
     let mut seen_constraints = match review_client::fetch_constraints(&surface).await {
         Ok(set) => {
-            sys.push_str(&provider::constraints_section(&set));
+            let section = provider::constraints_section(&set);
+            constraints_prompt = section.clone();
+            sys.push_str(&section);
             Some(set)
         }
         Err(e) => {
@@ -1413,8 +1451,31 @@ async fn model_turn_inner(
             }
             stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
             note_rounds(state, &stats).await;
-            let round_tools =
+            let (coord_holds_lease, coord_can_write) = state
+                .lock()
+                .await
+                .multiagent
+                .lock()
+                .map(|r| {
+                    (
+                        r.holds_debugger_lease(&coord_meta_id),
+                        r.coordinator_can_write_workspace(),
+                    )
+                })
+                .unwrap_or((true, true));
+            let fact_filtered =
                 crate::facts::tools::filter_openai(&openai_tools, turn_facts.detached_tools());
+            let round_tools = if multiagent_on {
+                crate::multiagent::filter_tools_for_role(
+                    &fact_filtered,
+                    crate::multiagent::AgentRole::Coordinator,
+                    coord_holds_lease,
+                    coord_can_write,
+                    true,
+                )
+            } else {
+                fact_filtered
+            };
             let outcome = model_round(
                 state,
                 cancel,
@@ -1578,6 +1639,58 @@ async fn model_turn_inner(
                     }
                 }
                 let args_for_note = args.clone();
+                if multiagent_on && crate::multiagent::is_orchestration_tool(&name) {
+                    let t0_orch = std::time::Instant::now();
+                    record_tool_step_start(
+                        state,
+                        assistant_msg_id,
+                        stats.model_rounds,
+                        &call_id,
+                        &name,
+                        &args,
+                        extra,
+                    )
+                    .await;
+                    let result = execute_orchestration_tool(
+                        control,
+                        &surface,
+                        host_token.as_deref(),
+                        state,
+                        cancel,
+                        cfg,
+                        &openai_tools,
+                        &workspace_hint_for_workers,
+                        &constraints_prompt,
+                        &mut worker_handles,
+                        &name,
+                        &args,
+                    )
+                    .await;
+                    let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    let dur = t0_orch.elapsed().as_millis() as u64;
+                    record_tool_step_update(
+                        state,
+                        assistant_msg_id,
+                        &call_id,
+                        if ok { "done" } else { "error" },
+                        Some(dur),
+                        None,
+                        serde_json::to_string(&result)
+                            .ok()
+                            .and_then(|s| preview_cap(&s)),
+                    )
+                    .await;
+                    stats.ops = stats.ops.saturating_add(1);
+                    turn_tools.push(name.clone());
+                    let content = provider::truncate_tool_content(&result, 8000);
+                    let id = if call_id.is_empty() {
+                        format!("call_{}", stats.ops)
+                    } else {
+                        call_id
+                    };
+                    messages.push(ChatMsg::tool_result(id, content));
+                    continue;
+                }
                 let empty_inspect = InspectFreshness::default();
                 let inspect_ref = if is_scripted {
                     &empty_inspect
@@ -2168,13 +2281,54 @@ async fn model_turn_inner(
         );
     }
 
+    // Clean up any unfinished workers, persist delegation summaries on the assistant message,
+    // and release the exclusive debugger lease on control.
+    if multiagent_on {
+        {
+            let st = state.lock().await;
+            if let Ok(reg) = st.multiagent.lock() {
+                reg.cancel_all();
+            };
+        }
+        for (_, mut h) in worker_handles.drain() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut h)
+                .await
+                .is_err()
+            {
+                h.abort();
+            }
+        }
+        crate::multiagent::sync_control_lease(
+            &surface,
+            host_token.as_deref(),
+            json!({ "action": "release", "force": true }),
+        )
+        .await;
+    }
+
     {
         let mut st = state.lock().await;
+        let delegations = st
+            .multiagent
+            .lock()
+            .map(|mut reg| {
+                reg.clear_lease();
+                reg.snapshot_agents()
+            })
+            .unwrap_or_default();
         if let Some(placeholder) = active_assistant_mut(&mut st, assistant_msg_id) {
             placeholder.text = final_text;
+            if !delegations.is_empty() {
+                placeholder.delegations = delegations;
+            }
         } else {
             let turn_id = st.run.turn_id.clone();
-            st.push_chat_msg("assistant", final_text, Some("final"), turn_id);
+            let id = st.push_chat_msg("assistant", final_text, Some("final"), turn_id);
+            if !delegations.is_empty() {
+                if let Some(m) = st.chat_msg_mut(id) {
+                    m.delegations = delegations;
+                }
+            }
         }
         st.bump_chat_rev();
         publish_chat_state(&mut st);
@@ -2337,6 +2491,501 @@ async fn mcp_call_meta(state: &Arc<Mutex<HostState>>, call_id: &str) -> Value {
         "agent_id": agent_id,
         "actor": "agent",
     })
+}
+
+pub(crate) async fn mcp_call_meta_for_agent(
+    state: &Arc<Mutex<HostState>>,
+    call_id: &str,
+    agent_id: &str,
+) -> Option<Value> {
+    let (turn_id, session_id) = {
+        let st = state.lock().await;
+        (st.run.turn_id.clone(), st.session_id.clone())
+    };
+    Some(json!({
+        "turn_id": turn_id,
+        "call_id": call_id,
+        "agent_id": agent_id,
+        "session_id": session_id,
+        "actor": "agent",
+    }))
+}
+
+pub(crate) async fn gate_for_worker(
+    state: &Arc<Mutex<HostState>>,
+    worker_cancel: &AtomicBool,
+    turn_cancel: &AtomicBool,
+    agent_id: &str,
+    tool: &str,
+    args: &Value,
+    _client: &mut McpClient,
+) -> Result<bool> {
+    if worker_cancel.load(Ordering::SeqCst) || turn_cancel.load(Ordering::SeqCst) {
+        return Err(anyhow!("cancelled"));
+    }
+    {
+        let mut st = state.lock().await;
+        if let Ok(mut reg) = st.multiagent.lock() {
+            reg.set_worker_status(agent_id, crate::multiagent::AgentRunStatus::WaitingGate);
+        }
+        publish_run(&mut st, None);
+    }
+    let res = gate(state, turn_cancel, Boundary::Pre, Some(tool), Some(args)).await;
+    {
+        let mut st = state.lock().await;
+        if let Ok(mut reg) = st.multiagent.lock() {
+            reg.set_worker_status(agent_id, crate::multiagent::AgentRunStatus::Running);
+        }
+        publish_run(&mut st, None);
+    }
+    match res? {
+        GatePass::Proceed => Ok(true),
+        GatePass::Skip => Ok(false),
+    }
+}
+
+pub(crate) async fn gate_post_for_worker(
+    state: &Arc<Mutex<HostState>>,
+    worker_cancel: &AtomicBool,
+    turn_cancel: &AtomicBool,
+    _agent_id: &str,
+    tool: &str,
+) -> Result<()> {
+    if worker_cancel.load(Ordering::SeqCst) || turn_cancel.load(Ordering::SeqCst) {
+        return Err(anyhow!("cancelled"));
+    }
+    let _ = gate(state, turn_cancel, Boundary::Post, Some(tool), None).await?;
+    Ok(())
+}
+
+pub(crate) async fn run_host_local_tool_for_worker(
+    state: &Arc<Mutex<HostState>>,
+    agent_id: &str,
+    name: &str,
+    args: &Value,
+) -> Value {
+    match run_host_local_tool(state, name, args, None, Some(agent_id)).await {
+        Ok(v) => v,
+        Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_orchestration_tool(
+    control: &str,
+    surface_url: &str,
+    host_token: Option<&str>,
+    state: &Arc<Mutex<HostState>>,
+    parent_cancel: &AtomicBool,
+    cfg: &ModelConfig,
+    all_openai_tools: &[Value],
+    workspace_hint: &str,
+    constraints_prompt: &str,
+    worker_handles: &mut std::collections::HashMap<
+        String,
+        tokio::task::JoinHandle<crate::multiagent::WorkerReport>,
+    >,
+    name: &str,
+    args: &Value,
+) -> Value {
+    use crate::multiagent::{
+        sync_control_lease, AgentRole, AgentRunStatus, AgentSummary, LeaseSyncOutcome,
+        MAX_CONCURRENT_WORKERS, MAX_WORKER_ROUNDS,
+    };
+
+    match name {
+        "spawn_agent" => {
+            let role_raw = args.get("role").and_then(Value::as_str).unwrap_or("");
+            let Some(role) = AgentRole::parse(role_raw).filter(|r| *r != AgentRole::Coordinator)
+            else {
+                return json!({
+                    "ok": false,
+                    "error": "invalid_role",
+                    "detail": "role must be one of debugger, researcher, editor, verifier",
+                });
+            };
+            let task = args
+                .get("task")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if task.is_empty() {
+                return json!({ "ok": false, "error": "task_required" });
+            }
+            let want_lease = args
+                .get("hold_debugger_lease")
+                .and_then(Value::as_bool)
+                .unwrap_or(role == AgentRole::Debugger);
+            if want_lease && !role.can_hold_debugger_lease() {
+                return json!({
+                    "ok": false,
+                    "error": "debugger_lease_role_forbidden",
+                    "detail": "only role=debugger may hold the exclusive debugger lease",
+                });
+            }
+            let max_rounds = args
+                .get("max_rounds")
+                .and_then(Value::as_u64)
+                .map(|v| (v as u32).clamp(1, MAX_WORKER_ROUNDS))
+                .unwrap_or_else(|| role.default_max_rounds());
+            let use_fast = match args.get("model_tier").and_then(Value::as_str) {
+                Some("fast") => true,
+                Some("primary") => false,
+                _ => matches!(role, AgentRole::Researcher | AgentRole::Verifier),
+            };
+            let worker_cfg = if use_fast && cfg.uses_distinct_fast_model() {
+                cfg.with_mechanical_model()
+            } else {
+                cfg.clone()
+            };
+
+            let (worker_id, worker_cancel, parent_cancel_arc, turn_id, coord_meta_id) = {
+                let mut st = state.lock().await;
+                let turn_id = st.run.turn_id.clone();
+                let parent_arc = Arc::clone(&st.cancel);
+                let mut reg = st.multiagent.lock().unwrap_or_else(|e| e.into_inner());
+                let coord_meta_id = reg.coordinator_id().to_string();
+                if reg.active_worker_count() >= MAX_CONCURRENT_WORKERS {
+                    return json!({
+                        "ok": false,
+                        "error": "max_concurrent_workers_reached",
+                        "limit": MAX_CONCURRENT_WORKERS,
+                    });
+                }
+                if role == AgentRole::Debugger && reg.has_active_debugger_worker() {
+                    return json!({
+                        "ok": false,
+                        "error": "debugger_worker_already_active",
+                        "detail": "at most one debugger worker may be active at a time",
+                    });
+                }
+                let worker_id = reg.next_worker_id(role);
+                if want_lease {
+                    if let Err(e) = reg.handoff_debugger_lease(Some(&coord_meta_id), &worker_id) {
+                        return json!({
+                            "ok": false,
+                            "error": "debugger_lease_held",
+                            "detail": e,
+                            "holder": reg.debugger_holder(),
+                        });
+                    }
+                }
+                if role == AgentRole::Editor {
+                    if let Err(e) = reg.acquire_workspace_write(&worker_id) {
+                        if want_lease {
+                            let _ = reg.release_debugger_to(&worker_id, Some(&coord_meta_id));
+                        }
+                        return json!({
+                            "ok": false,
+                            "error": "workspace_write_lease_held",
+                            "detail": e,
+                        });
+                    }
+                }
+                let wcancel = Arc::new(AtomicBool::new(false));
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let summary_preview: String = task.chars().take(120).collect();
+                reg.register_worker(
+                    AgentSummary {
+                        agent_id: worker_id.clone(),
+                        role,
+                        status: AgentRunStatus::Running,
+                        task_summary: summary_preview,
+                        holds_debugger_lease: want_lease,
+                        active_tool: None,
+                        rounds_used: 0,
+                        rounds_budget: max_rounds,
+                        started_at_ms: now,
+                        finished_at_ms: None,
+                        summary: None,
+                        error: None,
+                        touched_files: Vec::new(),
+                        evidence_node_ids: Vec::new(),
+                    },
+                    Arc::clone(&wcancel),
+                );
+                drop(reg);
+                publish_run(&mut st, None);
+                (worker_id, wcancel, parent_arc, turn_id, coord_meta_id)
+            };
+
+            if want_lease {
+                if let LeaseSyncOutcome::Rejected(status, detail) = sync_control_lease(
+                    surface_url,
+                    host_token,
+                    json!({
+                        "action": "handoff",
+                        "from_agent_id": coord_meta_id,
+                        "to_agent_id": worker_id,
+                        "turn_id": turn_id,
+                    }),
+                )
+                .await
+                {
+                    let mut st = state.lock().await;
+                    if let Ok(mut reg) = st.multiagent.lock() {
+                        reg.release_workspace_write(&worker_id);
+                        let _ = reg.release_debugger_to(&worker_id, Some(&coord_meta_id));
+                        reg.finish_worker(
+                            &worker_id,
+                            AgentRunStatus::Failed,
+                            None,
+                            Some(format!("control lease rejected ({status})")),
+                            0,
+                            Vec::new(),
+                            Vec::new(),
+                        );
+                    }
+                    publish_run(&mut st, None);
+                    return json!({
+                        "ok": false,
+                        "error": "control_lease_rejected",
+                        "status": status,
+                        "detail": detail,
+                    });
+                }
+            }
+
+            let handle = crate::multiagent::spawn_worker_task(
+                control.to_string(),
+                surface_url.to_string(),
+                host_token.map(str::to_string),
+                Arc::clone(state),
+                parent_cancel_arc,
+                worker_cancel,
+                worker_cfg,
+                all_openai_tools.to_vec(),
+                worker_id.clone(),
+                role,
+                task,
+                want_lease,
+                max_rounds,
+                workspace_hint.to_string(),
+                constraints_prompt.to_string(),
+            );
+            worker_handles.insert(worker_id.clone(), handle);
+            json!({
+                "ok": true,
+                "agent_id": worker_id,
+                "role": role.as_str(),
+                "holds_debugger_lease": want_lease,
+                "max_rounds": max_rounds,
+                "status": "running",
+            })
+        }
+        "wait_agents" => {
+            let ids: Vec<String> = args
+                .get("agent_ids")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let timeout = Duration::from_secs(
+                args.get("timeout_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(180)
+                    .clamp(1, 600),
+            );
+            let mut reports: Vec<Value> = Vec::new();
+            for id in ids {
+                if parent_cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Some(handle) = worker_handles.remove(&id) {
+                    match tokio::time::timeout(timeout, handle).await {
+                        Ok(Ok(rep)) => reports.push(rep.to_json()),
+                        Ok(Err(e)) => reports.push(json!({
+                            "agent_id": id,
+                            "status": "failed",
+                            "error": format!("worker join error: {e}"),
+                        })),
+                        Err(_) => {
+                            if let Ok(mut reg) = state.lock().await.multiagent.lock() {
+                                reg.cancel_one(&id);
+                            }
+                            reports.push(json!({
+                                "agent_id": id,
+                                "status": "timeout",
+                                "error": format!("worker timed out after {}s", timeout.as_secs()),
+                            }));
+                        }
+                    }
+                } else {
+                    let st = state.lock().await;
+                    let existing = st.multiagent.lock().ok().and_then(|reg| {
+                        reg.snapshot_agents().into_iter().find(|a| a.agent_id == id)
+                    });
+                    match existing {
+                        Some(a) => reports.push(json!(a)),
+                        None => reports.push(json!({
+                            "agent_id": id,
+                            "status": "not_found",
+                        })),
+                    }
+                }
+            }
+            let holder = state
+                .lock()
+                .await
+                .multiagent
+                .lock()
+                .ok()
+                .and_then(|r| r.debugger_holder().map(str::to_string));
+            json!({
+                "ok": true,
+                "reports": reports,
+                "debugger_lease_holder": holder,
+            })
+        }
+        "cancel_agent" => {
+            let id = args
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let (existed, held_lease_before) = {
+                let st = state.lock().await;
+                let res = st
+                    .multiagent
+                    .lock()
+                    .map(|mut r| (r.cancel_one(&id), r.holds_debugger_lease(&id)))
+                    .unwrap_or((false, false));
+                res
+            };
+            // If the worker holds the debugger lease, interrupt any live `continue` so it unwinds.
+            if held_lease_before {
+                let _ = crate::control_debug(
+                    surface_url,
+                    host_token,
+                    "/api/debug/interrupt",
+                    "cancel_agent",
+                )
+                .await;
+            }
+            // Wait for the worker task to finish (abort + await if grace window expires) BEFORE
+            // releasing the workspace write slot or debugger lease so no write can overlap.
+            if let Some(mut handle) = worker_handles.remove(&id) {
+                if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
+            let (handed_back, coord_meta_id, turn_id) = {
+                let mut st = state.lock().await;
+                let mut reg = st.multiagent.lock().unwrap_or_else(|e| e.into_inner());
+                let coord = reg.coordinator_id().to_string();
+                let had_lease = reg.holds_debugger_lease(&id);
+                reg.release_workspace_write(&id);
+                if had_lease {
+                    let _ = reg.release_debugger_to(&id, Some(&coord));
+                }
+                drop(reg);
+                publish_run(&mut st, None);
+                (had_lease, coord, st.run.turn_id.clone())
+            };
+            if handed_back {
+                let _ = sync_control_lease(
+                    surface_url,
+                    host_token,
+                    json!({
+                        "action": "handoff",
+                        "from_agent_id": id,
+                        "to_agent_id": coord_meta_id,
+                        "turn_id": turn_id,
+                    }),
+                )
+                .await;
+            }
+            json!({
+                "ok": existed,
+                "agent_id": id,
+                "status": if existed { "cancelled" } else { "not_found" },
+            })
+        }
+        "handoff_debugger_lease" => {
+            let to = args
+                .get("to_agent_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let (result, from_wire, to_wire, turn_id) = {
+                let mut st = state.lock().await;
+                let turn_id = st.run.turn_id.clone();
+                let mut reg = st.multiagent.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(role) = reg.agent_role(to) else {
+                    return json!({
+                        "ok": false,
+                        "error": "unknown_agent_id",
+                        "to_agent_id": to,
+                    });
+                };
+                if !role.can_hold_debugger_lease() {
+                    return json!({
+                        "ok": false,
+                        "error": "debugger_lease_role_forbidden",
+                        "to_agent_id": to,
+                        "role": role.as_str(),
+                    });
+                }
+                let prev = reg.debugger_holder().map(str::to_string);
+                let resolved_to = reg.resolve_agent_id(to);
+                match reg.handoff_debugger_lease(prev.as_deref(), &resolved_to) {
+                    Ok(lease) => {
+                        drop(reg);
+                        publish_run(&mut st, None);
+                        (
+                            json!({ "ok": true, "lease": lease }),
+                            prev,
+                            Some(resolved_to),
+                            turn_id,
+                        )
+                    }
+                    Err(e) => (json!({ "ok": false, "error": e }), None, None, turn_id),
+                }
+            };
+            if let Some(tw) = to_wire {
+                if let LeaseSyncOutcome::Rejected(status, detail) = sync_control_lease(
+                    surface_url,
+                    host_token,
+                    json!({
+                        "action": "handoff",
+                        "from_agent_id": from_wire,
+                        "to_agent_id": tw,
+                        "turn_id": turn_id,
+                    }),
+                )
+                .await
+                {
+                    if let Some(prev_holder) = from_wire {
+                        let mut st = state.lock().await;
+                        if let Ok(mut reg) = st.multiagent.lock() {
+                            let _ = reg.handoff_debugger_lease(Some(&tw), &prev_holder);
+                        }
+                        publish_run(&mut st, None);
+                    }
+                    return json!({
+                        "ok": false,
+                        "error": "control_lease_rejected",
+                        "status": status,
+                        "detail": detail,
+                    });
+                }
+            }
+            result
+        }
+        other => json!({ "ok": false, "error": format!("unknown orchestration tool: {other}") }),
+    }
 }
 
 async fn update_debugger_from_tool(
@@ -2964,7 +3613,7 @@ async fn execute_one_tool(
     let (result, board_ok, board_err, args_summary) = if provider::is_host_local_tool(&name) {
         let summary = host_local_args_summary(&name, &args);
         let op_id = Some(call_id.as_str()).filter(|s| !s.is_empty());
-        let work = run_host_local_tool(state, &name, &args, op_id);
+        let work = run_host_local_tool(state, &name, &args, op_id, None);
         // Builds, runs, and network reads cancel promptly on Stop/Reset; a workspace write always lands whole.
         let outcome = if matches!(
             name.as_str(),
@@ -3149,9 +3798,23 @@ async fn run_host_local_tool(
     name: &str,
     args: &Value,
     op_id: Option<&str>,
+    caller_agent_id: Option<&str>,
 ) -> Result<Value> {
     if name == "facts_read" {
         return crate::facts::read_tool(state, args).await;
+    }
+    if matches!(name, "workspace_write" | "workspace_patch") {
+        let st = state.lock().await;
+        if let Ok(reg) = st.multiagent.lock() {
+            let caller = caller_agent_id.unwrap_or_else(|| reg.coordinator_id());
+            if let Err(detail) = reg.can_write_workspace(caller) {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "workspace_write_locked",
+                    "detail": detail,
+                }));
+            }
+        };
     }
     if name == crate::web_fetch::TOOL_NAME {
         return crate::web_fetch::run_tool(args).await;

@@ -13,6 +13,7 @@ use crate::project::Projector;
 use crate::review::{self, ProposeArgs, ReviewError, ReviewStore};
 use crate::snapshot::SnapshotStore;
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -25,12 +26,223 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "petard-control";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Exclusive single-debugger lease owned by at most one logical agent at a time.
+/// Managed only by host-only `POST /api/debug/lease` (never an MCP tool) and enforced
+/// server-side on every debugger-class MCP tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebuggerLease {
+    pub holder_agent_id: String,
+    pub lease_epoch: u64,
+    pub acquired_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquired_by_turn: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct DebuggerLeaseState {
+    lease: Option<DebuggerLease>,
+    next_epoch: u64,
+    in_flight: usize,
+}
+
+impl DebuggerLeaseState {
+    pub fn snapshot(&self) -> Value {
+        json!({
+            "ok": true,
+            "lease": self.lease,
+            "in_flight": self.in_flight,
+        })
+    }
+
+    pub fn lease_value(&self) -> Option<Value> {
+        self.lease.as_ref().map(|l| json!(l))
+    }
+
+    pub fn acquire(
+        &mut self,
+        holder_agent_id: &str,
+        turn_id: Option<String>,
+    ) -> std::result::Result<DebuggerLease, (u16, Value)> {
+        let holder = holder_agent_id.trim();
+        if holder.is_empty() {
+            return Err((
+                400,
+                json!({ "ok": false, "error": "bad_request", "detail": "holder_agent_id required" }),
+            ));
+        }
+        if let Some(cur) = &self.lease {
+            if cur.holder_agent_id == holder {
+                return Ok(cur.clone());
+            }
+            return Err((
+                409,
+                json!({
+                    "ok": false,
+                    "error": "debugger_lease_held",
+                    "holder_agent_id": cur.holder_agent_id,
+                    "lease_epoch": cur.lease_epoch,
+                }),
+            ));
+        }
+        self.next_epoch = self.next_epoch.saturating_add(1);
+        let lease = DebuggerLease {
+            holder_agent_id: holder.to_string(),
+            lease_epoch: self.next_epoch,
+            acquired_at_ms: now_ms(),
+            acquired_by_turn: turn_id,
+        };
+        self.lease = Some(lease.clone());
+        Ok(lease)
+    }
+
+    pub fn handoff(
+        &mut self,
+        from_agent_id: Option<&str>,
+        to_agent_id: &str,
+        turn_id: Option<String>,
+    ) -> std::result::Result<DebuggerLease, (u16, Value)> {
+        let to = to_agent_id.trim();
+        if to.is_empty() {
+            return Err((
+                400,
+                json!({ "ok": false, "error": "bad_request", "detail": "to_agent_id required" }),
+            ));
+        }
+        if self.in_flight > 0 {
+            return Err((
+                409,
+                json!({
+                    "ok": false,
+                    "error": "debugger_op_in_flight",
+                    "in_flight": self.in_flight,
+                    "holder_agent_id": self.lease.as_ref().map(|l| l.holder_agent_id.as_str()),
+                }),
+            ));
+        }
+        match &self.lease {
+            Some(cur) => {
+                if let Some(from) = from_agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    if cur.holder_agent_id != from {
+                        return Err((
+                            409,
+                            json!({
+                                "ok": false,
+                                "error": "debugger_lease_held",
+                                "holder_agent_id": cur.holder_agent_id,
+                                "lease_epoch": cur.lease_epoch,
+                            }),
+                        ));
+                    }
+                }
+            }
+            None => {
+                return Err((
+                    409,
+                    json!({
+                        "ok": false,
+                        "error": "no_active_lease",
+                        "detail": "cannot hand off debugger lease when no lease is active",
+                    }),
+                ));
+            }
+        }
+        self.next_epoch = self.next_epoch.saturating_add(1);
+        let lease = DebuggerLease {
+            holder_agent_id: to.to_string(),
+            lease_epoch: self.next_epoch,
+            acquired_at_ms: now_ms(),
+            acquired_by_turn: turn_id,
+        };
+        self.lease = Some(lease.clone());
+        Ok(lease)
+    }
+
+    pub fn release(
+        &mut self,
+        holder_agent_id: Option<&str>,
+        force: bool,
+    ) -> std::result::Result<Option<DebuggerLease>, (u16, Value)> {
+        if !force && self.in_flight > 0 {
+            return Err((
+                409,
+                json!({
+                    "ok": false,
+                    "error": "debugger_op_in_flight",
+                    "in_flight": self.in_flight,
+                    "holder_agent_id": self.lease.as_ref().map(|l| l.holder_agent_id.as_str()),
+                }),
+            ));
+        }
+        if !force {
+            if let (Some(cur), Some(want)) = (
+                self.lease.as_ref(),
+                holder_agent_id.map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                if cur.holder_agent_id != want {
+                    return Err((
+                        409,
+                        json!({
+                            "ok": false,
+                            "error": "debugger_lease_held",
+                            "holder_agent_id": cur.holder_agent_id,
+                            "lease_epoch": cur.lease_epoch,
+                        }),
+                    ));
+                }
+            }
+        }
+        Ok(self.lease.take())
+    }
+}
+
+/// True for every MCP tool that touches live ptrace state or restores process/IR snapshots.
+/// Only the single holder of `DebuggerLease` (when a lease is active) may invoke these.
+pub fn is_debugger_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "launch"
+            | "attach"
+            | "stop"
+            | "detach"
+            | "reset"
+            | "continue"
+            | "step"
+            | "step_over"
+            | "select_target"
+            | "list_threads"
+            | "set_breakpoint"
+            | "remove_breakpoint"
+            | "breakpoint_limits"
+            | "read_memory"
+            | "write_memory"
+            | "get_regs"
+            | "set_regs"
+            | "maps"
+            | "evaluate"
+            | "runtime_info"
+            | "restore_snapshot"
+    )
+}
+
+struct DebuggerOpGuard {
+    lease: Arc<std::sync::Mutex<DebuggerLeaseState>>,
+}
+
+impl Drop for DebuggerOpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.lease.lock() {
+            g.in_flight = g.in_flight.saturating_sub(1);
+        }
+    }
+}
+
 pub struct AppState {
     pub session: DebugSession,
     pub projector: Projector,
     pub snapshots: SnapshotStore,
     pub review: ReviewStore,
     pub events: EventBus,
+    pub debugger_lease: Arc<std::sync::Mutex<DebuggerLeaseState>>,
 }
 
 impl AppState {
@@ -44,6 +256,7 @@ impl AppState {
             review: ReviewStore::new(workspace, review.clone()),
             projector: Projector::new(review),
             events,
+            debugger_lease: Arc::new(std::sync::Mutex::new(DebuggerLeaseState::default())),
         }
     }
 
@@ -487,18 +700,47 @@ pub(crate) async fn call_tool_with_meta(
         let op_id = app.events.next_op_id();
         let t0 = now_ms();
         let target_pid = app.session.active_pid();
+        let caller_agent_id = meta.agent_id.clone();
         app.events.emit_started(OpStarted {
             op_id: op_id.clone(),
             tool: name.clone(),
             args_summary: summarize_args(&name, &args),
             target_pid,
             press: press_on_start(&name),
+            agent_id: caller_agent_id.clone(),
             t0_unix_ms: t0,
         });
 
+        let lease_guard: Result<Option<DebuggerOpGuard>> = if is_debugger_tool(&name) {
+            let lease_arc = Arc::clone(&app.debugger_lease);
+            let mut lg = lease_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = lg.lease.as_ref() {
+                if caller_agent_id.as_deref() != Some(cur.holder_agent_id.as_str()) {
+                    Err(anyhow::anyhow!(
+                        "debugger_lease_denied: tool `{name}` requires the exclusive debugger lease (held by `{}` at epoch {}, caller={:?})",
+                        cur.holder_agent_id,
+                        cur.lease_epoch,
+                        caller_agent_id,
+                    ))
+                } else {
+                    lg.in_flight = lg.in_flight.saturating_add(1);
+                    drop(lg);
+                    Ok(Some(DebuggerOpGuard { lease: lease_arc }))
+                }
+            } else {
+                lg.in_flight = lg.in_flight.saturating_add(1);
+                drop(lg);
+                Ok(Some(DebuggerOpGuard { lease: lease_arc }))
+            }
+        } else {
+            Ok(None)
+        };
+
         let mut pending_memory_op: Option<Value> = None;
 
-        let result = (|| match name.as_str() {
+        let result = match lease_guard {
+            Err(e) => Err(e),
+            Ok(_lease_guard) => (|| match name.as_str() {
             "launch" => {
                 let binary = args
                     .get("binary")
@@ -834,7 +1076,8 @@ pub(crate) async fn call_tool_with_meta(
                 }))
             }
             other => Err(anyhow::anyhow!("unknown tool: {other}")),
-        })();
+        })(),
+        };
 
         let t1 = now_ms();
         let duration_ms = t1.saturating_sub(t0);
@@ -853,6 +1096,7 @@ pub(crate) async fn call_tool_with_meta(
                     error: None,
                     target_pid: app.session.active_pid(),
                     links,
+                    agent_id: caller_agent_id.clone(),
                     t1_unix_ms: t1,
                 });
                 let exited = value
@@ -879,6 +1123,7 @@ pub(crate) async fn call_tool_with_meta(
                     error: Some(format!("{err:#}")),
                     target_pid: app.session.active_pid(),
                     links: Vec::new(),
+                    agent_id: caller_agent_id,
                     t1_unix_ms: t1,
                 });
             }
@@ -1011,5 +1256,151 @@ mod tests {
         .unwrap();
         assert_eq!(full.summary.as_deref(), Some("fix"));
         assert_eq!(full.evidence_node_ids, vec!["n1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn single_debugger_lease_blocks_non_holder_and_allows_non_debugger_tools() {
+        let tmp = std::env::temp_dir().join(format!("petard-lease-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = Arc::new(Mutex::new(AppState::new(tmp.clone(), tmp.join("review"))));
+
+        {
+            let app = state.lock().await;
+            let mut lg = app.debugger_lease.lock().unwrap();
+            let lease = lg.acquire("debugger-1", Some("t-1".into())).unwrap();
+            assert_eq!(lease.holder_agent_id, "debugger-1");
+            assert_eq!(lease.lease_epoch, 1);
+            let err = lg.acquire("researcher-1", Some("t-1".into())).unwrap_err();
+            assert_eq!(err.0, 409);
+            assert_eq!(err.1["error"], "debugger_lease_held");
+        }
+
+        // Non-holder is rejected on debugger tools without touching ptrace.
+        let denied = call_tool_with_meta(
+            "get_regs",
+            json!({}),
+            OpMeta {
+                agent_id: Some("researcher-1".into()),
+                ..OpMeta::default()
+            },
+            &state,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            denied.to_string().contains("debugger_lease_denied"),
+            "unexpected error: {denied:#}"
+        );
+
+        // Non-holder is still allowed on lock-free non-debugger IR tools.
+        let ir = call_tool_with_meta(
+            "list_memory_guards",
+            json!({}),
+            OpMeta {
+                agent_id: Some("researcher-1".into()),
+                ..OpMeta::default()
+            },
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ir["count"], 0);
+
+        // Lease holder is permitted to enter debugger tools (fails only because no target attached).
+        let holder_err = call_tool_with_meta(
+            "get_regs",
+            json!({}),
+            OpMeta {
+                agent_id: Some("debugger-1".into()),
+                ..OpMeta::default()
+            },
+            &state,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !holder_err.to_string().contains("debugger_lease_denied"),
+            "holder should pass lease check, got: {holder_err:#}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn debugger_lease_handoff_blocks_while_in_flight_and_bumps_epoch() {
+        let mut ls = DebuggerLeaseState::default();
+        let l1 = ls.acquire("primary", Some("t-1".into())).unwrap();
+        assert_eq!(l1.lease_epoch, 1);
+
+        ls.in_flight = 1;
+        let busy = ls
+            .handoff(Some("primary"), "debugger-1", Some("t-1".into()))
+            .unwrap_err();
+        assert_eq!(busy.0, 409);
+        assert_eq!(busy.1["error"], "debugger_op_in_flight");
+
+        ls.in_flight = 0;
+        let l2 = ls
+            .handoff(Some("primary"), "debugger-1", Some("t-1".into()))
+            .unwrap();
+        assert_eq!(l2.holder_agent_id, "debugger-1");
+        assert_eq!(l2.lease_epoch, 2);
+
+        // Wrong holder release rejected unless forced.
+        assert_eq!(ls.release(Some("primary"), false).unwrap_err().0, 409);
+        assert!(ls.release(None, true).unwrap().is_some());
+        assert!(ls.lease_value().is_none());
+    }
+
+    #[tokio::test]
+    async fn debugger_lease_round_trip_and_post_force_release_handoff_rejected() {
+        let tmp = std::env::temp_dir().join(format!(
+            "petard-lease-rt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let app = Arc::new(Mutex::new(AppState::new(tmp.clone(), tmp.join("review"))));
+        // Coordinator acquires as its session id (`host-1`), hands off to `debugger-1`,
+        // then `debugger-1` returns the lease back to `host-1`.
+        {
+            let a = app.lock().await;
+            let mut ls = a.debugger_lease.lock().unwrap();
+            ls.acquire("host-1", Some("t-1".into())).unwrap();
+            ls.handoff(Some("host-1"), "debugger-1", Some("t-1".into()))
+                .unwrap();
+            let returned = ls
+                .handoff(Some("debugger-1"), "host-1", Some("t-1".into()))
+                .unwrap();
+            assert_eq!(returned.holder_agent_id, "host-1");
+        }
+        // Coordinator can now execute a debugger tool again under `host-1`.
+        let coord_meta = OpMeta {
+            agent_id: Some("host-1".into()),
+            ..Default::default()
+        };
+        let res = call_tool_with_meta("get_regs", json!({}), coord_meta, &app).await;
+        assert!(
+            !res.unwrap_err()
+                .to_string()
+                .contains("debugger_lease_denied"),
+            "coordinator must regain debugger access after worker returns lease"
+        );
+
+        // After Stop force-releases the lease, a late worker handoff must NOT resurrect it.
+        {
+            let a = app.lock().await;
+            let mut ls = a.debugger_lease.lock().unwrap();
+            ls.release(None, true).unwrap();
+            let (status, body) = ls
+                .handoff(Some("debugger-1"), "host-1", Some("t-1".into()))
+                .unwrap_err();
+            assert_eq!(status, 409);
+            assert_eq!(body["error"], "no_active_lease");
+            assert!(ls.lease_value().is_none());
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
