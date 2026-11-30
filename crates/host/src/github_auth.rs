@@ -7,8 +7,8 @@
 //! A desktop session lives in a process-local slot, zeroized on replace, clear, and drop.
 //! A SaaS installation id may be stored on disk with the OAuth identity. The short-lived
 //! installation token stays in RAM and is zeroized on eviction and drop. The sandbox does
-//! not store a token. A later `git fetch`, `pull`, or `push` from the terminal tool receives
-//! a fresh ephemeral askpass for that command, and the tool result is scrubbed.
+//! not store a token. A single terminal `git fetch`, `pull`, `push`, `clone`, `ls-remote`,
+//! or `submodule` invocation receives a fresh ephemeral askpass, and the tool result is scrubbed.
 
 use anyhow::Result;
 use serde_json::{json, Value};

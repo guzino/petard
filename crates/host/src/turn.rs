@@ -3793,9 +3793,10 @@ pub fn exec_test_args_summary(args: &Value) -> String {
     parts.join(", ")
 }
 
-/// Fresh GitHub credentials for a terminal `git fetch` / `pull` / `push`.
-/// The desktop session, an installation token, or the host env is resolved
-/// again for this command. Nothing is stored in the sandbox.
+/// Fresh GitHub credentials for one direct git network command.
+/// Fetch, pull, clone, ls-remote, and submodule use a read token. Push uses
+/// a write token. A mint error falls through to the host env. Nothing is
+/// stored in the sandbox.
 async fn terminal_git_auth(
     session: Arc<crate::github_auth::DesktopSessionStore>,
     installs: Arc<crate::github_auth::InstallationStore>,
@@ -3803,8 +3804,11 @@ async fn terminal_git_auth(
     project_id: Option<&str>,
     source: Option<&str>,
     root: &std::path::Path,
+    push: bool,
 ) -> Option<crate::mount::CloneAuth> {
-    use crate::github_auth::{GitHubTokenProvider, SessionThenEnv, TokenScope};
+    use crate::github_auth::{
+        EnvFallbackProvider, GitHubTokenProvider, SessionThenEnv, TokenScope,
+    };
 
     let parsed = source
         .and_then(|value| crate::github_pr::parse_github_repo(value).ok())
@@ -3818,16 +3822,24 @@ async fn terminal_git_auth(
         installs,
         api_base: api_base.to_string(),
     };
-    let token = match provider
-        .resolve(project_id, &owner, &repo, TokenScope::WriteRepoAndPr)
-        .await
-    {
+    let scope = if push {
+        TokenScope::WriteRepoAndPr
+    } else {
+        TokenScope::ReadIssues
+    };
+    let token = match provider.resolve(project_id, &owner, &repo, scope).await {
         Ok(Some(token)) => token,
-        _ => provider
-            .resolve(project_id, &owner, &repo, TokenScope::ReadIssues)
-            .await
-            .ok()
-            .flatten()?,
+        Ok(None) => return None,
+        Err(_) => {
+            tracing::warn!("git installation token was not minted; trying the host env");
+            match EnvFallbackProvider
+                .resolve(project_id, &owner, &repo, scope)
+                .await
+            {
+                Ok(Some(token)) => token,
+                _ => return None,
+            }
+        }
     };
     let secret = token.as_str().trim().to_string();
     drop(token);
@@ -3846,6 +3858,10 @@ fn origin_url(root: &std::path::Path) -> Option<String> {
         .arg(root)
         .args(["remote", "get-url", "origin"])
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .env_remove("PETARD_GITHUB_TOKEN")
+        .env_remove("PETARD_GIT_PASS")
         .output()
         .ok()?;
     if !output.status.success() {
@@ -3985,21 +4001,29 @@ async fn run_host_local_tool(
             }
         }
         "terminal" => {
+            let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let network = crate::terminal::git_network_invocation(command);
+            let push = network.as_ref().is_some_and(|git| git.subcommand == "push");
             let session = Arc::clone(&st.github_session);
             let installs = Arc::clone(&st.github_installs);
             let api_base = st.github_api_base.clone();
             let project_id = st.project.as_ref().map(|p| p.id.clone());
             let source = st.project.as_ref().and_then(|p| p.source.clone());
             drop(st);
-            let auth = terminal_git_auth(
-                session,
-                installs,
-                &api_base,
-                project_id.as_deref(),
-                source.as_deref(),
-                &root,
-            )
-            .await;
+            let auth = if network.is_some() {
+                terminal_git_auth(
+                    session,
+                    installs,
+                    &api_base,
+                    project_id.as_deref(),
+                    source.as_deref(),
+                    &root,
+                    push,
+                )
+                .await
+            } else {
+                None
+            };
             crate::terminal::run_tool(&root, args, auth.as_ref()).await
         }
         other => Err(anyhow!("not a host-local tool: {other}")),

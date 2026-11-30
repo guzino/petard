@@ -6,9 +6,10 @@
 //! The command string is passed to the platform shell with no allowlist. The tool can be
 //! left unassigned in Facts; this module does not add a mutation gate.
 //!
-//! `git fetch`, `pull`, `push`, `clone`, `ls-remote`, and `submodule` receive a fresh
-//! ephemeral askpass for that command when the host has a GitHub token. The token is not
-//! written into the repo, and it is scrubbed from the tool result.
+//! A single `git fetch`, `pull`, `push`, `clone`, `ls-remote`, or `submodule` invocation
+//! is exec'd directly with a fresh ephemeral askpass. A shell line that only mentions
+//! those words, or that chains another command, does not receive the token. GitHub env
+//! tokens are removed from every child, and tool output is scrubbed.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -29,7 +30,7 @@ pub fn tool_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_NAME,
-            "description": "Run a shell command in the sandbox VM and return stdout, stderr, and the exit code. Working directory defaults to the project root. Use it when you need a terminal. There is no command allowlist. git fetch, pull, and push use the host GitHub session for that command.",
+            "description": "Run a shell command in the sandbox VM and return stdout, stderr, and the exit code. Working directory defaults to the project root. Use it when you need a terminal. There is no command allowlist. A single git fetch, pull, push, clone, ls-remote, or submodule command uses the host GitHub session for that command.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -68,20 +69,39 @@ pub async fn run_tool(
     }
     let cwd = resolve_cwd(project_root, args.get("cwd").and_then(Value::as_str))?;
     let limit = timeout_from(args)?;
+    let network = git_network_invocation(command);
 
-    let mut cmd = shell(command);
+    let mut cmd = match network.as_ref() {
+        Some(git) => {
+            let mut cmd = Command::new(&git.argv[0]);
+            cmd.args(&git.argv[1..]);
+            cmd
+        }
+        None => shell(command),
+    };
     cmd.current_dir(&cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let ask = match auth {
-        Some(auth) if command_needs_git_auth(command) => crate::mount::GitAskPass::start(auth).ok(),
-        _ => None,
+    hide_github_env(&mut cmd);
+    let ask = if network.is_some() {
+        match auth {
+            Some(auth) => match crate::mount::GitAskPass::start(auth) {
+                Ok(ask) => {
+                    ask.apply(&mut cmd, &auth.username);
+                    Some(ask)
+                }
+                Err(err) => {
+                    tracing::warn!("git askpass script was not created");
+                    return Err(err);
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
     };
-    if let (Some(ask), Some(auth)) = (ask.as_ref(), auth) {
-        ask.apply(&mut cmd, &auth.username);
-    }
     if let Some(dir) = crate::toolchain::tool_tmpdir(project_root) {
         if std::fs::create_dir_all(&dir).is_ok() {
             cmd.env("TMPDIR", &dir);
@@ -109,12 +129,13 @@ pub async fn run_tool(
             (-1, true)
         }
     };
-    let (mut stdout, stdout_truncated) = stdout_task.await.unwrap_or_default();
-    let (mut stderr, stderr_truncated) = stderr_task.await.unwrap_or_default();
-    if let Some(ask) = ask.as_ref() {
-        stdout = ask.scrub(&stdout);
-        stderr = ask.scrub(&stderr);
-    }
+    drop(ask);
+    let (stdout, stdout_byte_cap) = stdout_task.await.unwrap_or_default();
+    let (stderr, stderr_byte_cap) = stderr_task.await.unwrap_or_default();
+    let secrets = secrets_to_scrub(auth);
+    let (stdout, stdout_truncated) = finish_output(stdout, stdout_byte_cap, &secrets);
+    let (stderr, stderr_truncated) = finish_output(stderr, stderr_byte_cap, &secrets);
+    let command = scrub_secrets(command, &secrets);
     let stderr = if timed_out {
         let note = format!("terminal command timed out after {}s", limit.as_secs());
         if stderr.is_empty() {
@@ -140,21 +161,218 @@ pub async fn run_tool(
     }))
 }
 
-pub(crate) fn command_needs_git_auth(command: &str) -> bool {
-    let tokens: Vec<&str> = command
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-        .filter(|part| !part.is_empty())
-        .collect();
-    let has_git = tokens
-        .iter()
-        .any(|part| *part == "git" || *part == "git.exe");
-    let network = tokens.iter().any(|part| {
-        matches!(
-            *part,
-            "fetch" | "pull" | "push" | "clone" | "ls-remote" | "submodule"
-        )
-    });
-    has_git && network
+/// One git network command, ready to exec. `credential.helper` config is already gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitNetwork {
+    pub argv: Vec<String>,
+    pub subcommand: String,
+}
+
+/// `Some` only when `command` is a single git invocation of fetch, pull, push,
+/// clone, ls-remote, or submodule. Shell syntax, a different program, or a
+/// non-network git command is `None`.
+pub(crate) fn git_network_invocation(command: &str) -> Option<GitNetwork> {
+    let words = shell_words(command)?;
+    let program = words.first()?;
+    let base = std::path::Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())?;
+    if !base.eq_ignore_ascii_case("git") && !base.eq_ignore_ascii_case("git.exe") {
+        return None;
+    }
+    let mut argv = vec![program.clone()];
+    let mut index = 1usize;
+    let mut subcommand = None;
+    while index < words.len() {
+        let arg = &words[index];
+        let class = if subcommand.is_none() {
+            classify_global(arg)
+        } else {
+            classify_helper_override(arg)
+        };
+        match class {
+            Some(GlobalOpt::Keep) => {
+                argv.push(arg.clone());
+                index += 1;
+            }
+            Some(GlobalOpt::Drop) => {
+                index += 1;
+            }
+            Some(GlobalOpt::Pair { drop_helper }) => {
+                let value = words.get(index + 1)?;
+                let drop_it = drop_helper && config_is_credential_helper(value);
+                if !drop_it {
+                    argv.push(arg.clone());
+                    argv.push(value.clone());
+                }
+                index += 2;
+            }
+            None => {
+                if subcommand.is_none() {
+                    subcommand = Some(arg.clone());
+                }
+                argv.push(arg.clone());
+                index += 1;
+            }
+        }
+    }
+    let subcommand = subcommand?;
+    if !matches!(
+        subcommand.as_str(),
+        "fetch" | "pull" | "push" | "clone" | "ls-remote" | "submodule"
+    ) {
+        return None;
+    }
+    Some(GitNetwork { argv, subcommand })
+}
+
+enum GlobalOpt {
+    Keep,
+    Drop,
+    Pair { drop_helper: bool },
+}
+
+fn classify_helper_override(arg: &str) -> Option<GlobalOpt> {
+    if arg == "-c" || arg == "--config-env" {
+        return Some(GlobalOpt::Pair { drop_helper: true });
+    }
+    if let Some(spec) = arg.strip_prefix("--config-env=") {
+        return Some(if config_is_credential_helper(spec) {
+            GlobalOpt::Drop
+        } else {
+            GlobalOpt::Keep
+        });
+    }
+    None
+}
+
+fn classify_global(arg: &str) -> Option<GlobalOpt> {
+    if arg == "-c" || arg == "--config-env" {
+        return Some(GlobalOpt::Pair { drop_helper: true });
+    }
+    if arg == "-C" {
+        return Some(GlobalOpt::Pair { drop_helper: false });
+    }
+    if let Some(spec) = arg.strip_prefix("--config-env=") {
+        return Some(if config_is_credential_helper(spec) {
+            GlobalOpt::Drop
+        } else {
+            GlobalOpt::Keep
+        });
+    }
+    const WITH_VALUE: [&str; 6] = [
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--exec-path",
+        "--list-cmds",
+    ];
+    for name in WITH_VALUE {
+        if arg == name {
+            return Some(GlobalOpt::Pair { drop_helper: false });
+        }
+        if arg.starts_with(name) && arg[name.len()..].starts_with('=') {
+            return Some(GlobalOpt::Keep);
+        }
+    }
+    if arg.starts_with('-') {
+        return Some(GlobalOpt::Keep);
+    }
+    None
+}
+
+fn config_is_credential_helper(spec: &str) -> bool {
+    let key = spec.split_once('=').map(|(key, _)| key).unwrap_or(spec);
+    key.trim().eq_ignore_ascii_case("credential.helper")
+}
+
+/// Split one simple command. Shell operators, expansions, and globs are rejected
+/// so the caller execs git itself instead of handing a secret to a shell.
+fn shell_words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for ch in command.chars() {
+        if let Some(mark) = quote {
+            if ch == mark {
+                quote = None;
+            } else {
+                current.push(ch);
+                in_word = true;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                in_word = true;
+            }
+            ch if ch.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            '&' | '|' | ';' | '<' | '>' | '(' | ')' | '`' | '$' | '*' | '?' | '[' | '{' | '#'
+            | '\\' | '~' => return None,
+            _ => {
+                current.push(ch);
+                in_word = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_word {
+        words.push(current);
+    }
+    Some(words)
+}
+
+fn hide_github_env(cmd: &mut Command) {
+    for key in ["GITHUB_TOKEN", "GH_TOKEN", "PETARD_GITHUB_TOKEN"] {
+        cmd.env_remove(key);
+    }
+}
+
+fn secrets_to_scrub(auth: Option<&crate::mount::CloneAuth>) -> Vec<String> {
+    let mut secrets = Vec::new();
+    if let Some(auth) = auth {
+        let token = auth.token.trim();
+        if !token.is_empty() {
+            secrets.push(token.to_string());
+        }
+    }
+    for key in ["GITHUB_TOKEN", "GH_TOKEN", "PETARD_GITHUB_TOKEN"] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim().to_string();
+            if !value.is_empty() && !secrets.iter().any(|existing| existing == &value) {
+                secrets.push(value);
+            }
+        }
+    }
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets
+}
+
+fn scrub_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        out = crate::mount::strip_secret(&out, Some(secret));
+    }
+    out
+}
+
+fn finish_output(text: String, byte_capped: bool, secrets: &[String]) -> (String, bool) {
+    let text = scrub_secrets(&text, secrets);
+    if text.chars().count() > MAX_OUTPUT_CHARS {
+        (text.chars().take(MAX_OUTPUT_CHARS).collect(), true)
+    } else {
+        (text, byte_capped)
+    }
 }
 
 fn shell(command: &str) -> Command {
@@ -216,17 +434,19 @@ where
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8 * 1024];
     let mut truncated = false;
-    let byte_cap = MAX_OUTPUT_CHARS * 4;
+    // Keep a few kilobytes past the byte cap so a token split by that cut is still whole
+    // when finish_output scrubs, before the character limit is applied.
+    let hard_cap = MAX_OUTPUT_CHARS * 4 + 4 * 1024;
     loop {
         match pipe.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
-                if buf.len() >= byte_cap {
+                if buf.len() >= hard_cap {
                     truncated = true;
                     continue;
                 }
-                if buf.len() + n > byte_cap {
-                    let room = byte_cap.saturating_sub(buf.len());
+                if buf.len() + n > hard_cap {
+                    let room = hard_cap.saturating_sub(buf.len());
                     buf.extend_from_slice(&chunk[..room]);
                     truncated = true;
                     continue;
@@ -236,18 +456,19 @@ where
             Err(_) => break,
         }
     }
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
-    if text.chars().count() > MAX_OUTPUT_CHARS {
-        text = text.chars().take(MAX_OUTPUT_CHARS).collect();
-        truncated = true;
-    }
-    (text, truncated)
+    (String::from_utf8_lossy(&buf).into_owned(), truncated)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
+    use std::path::Path;
+
+    #[cfg(windows)]
+    const PATH_SEP: char = ';';
+    #[cfg(not(windows))]
+    const PATH_SEP: char = ':';
 
     #[tokio::test]
     async fn command_runs_and_stdout_comes_back() {
@@ -296,45 +517,309 @@ mod tests {
     }
 
     #[test]
-    fn git_network_commands_request_auth_and_plain_commands_do_not() {
-        assert!(command_needs_git_auth("git fetch origin main"));
-        assert!(command_needs_git_auth(
-            "git fetch origin main && git log --oneline -n 5 origin/main"
-        ));
-        assert!(command_needs_git_auth("git -C proj pull --ff-only"));
-        assert!(command_needs_git_auth("git push origin HEAD"));
-        assert!(command_needs_git_auth(
-            "git clone https://github.com/a/b.git"
-        ));
-        assert!(command_needs_git_auth("git ls-remote origin"));
-        assert!(!command_needs_git_auth("git status --short"));
-        assert!(!command_needs_git_auth("git log -1"));
-        assert!(!command_needs_git_auth("echo git"));
-        assert!(!command_needs_git_auth("ls"));
+    fn only_a_single_git_network_command_gets_auth() {
+        let fetch = git_network_invocation("git fetch origin main").unwrap();
+        assert_eq!(fetch.subcommand, "fetch");
+        assert_eq!(fetch.argv, vec!["git", "fetch", "origin", "main"]);
+
+        let pull = git_network_invocation("git -C proj pull --ff-only").unwrap();
+        assert_eq!(pull.subcommand, "pull");
+        assert_eq!(pull.argv, vec!["git", "-C", "proj", "pull", "--ff-only"]);
+
+        assert_eq!(
+            git_network_invocation("git push origin HEAD")
+                .unwrap()
+                .subcommand,
+            "push"
+        );
+        assert_eq!(
+            git_network_invocation("git clone https://github.com/a/b.git")
+                .unwrap()
+                .subcommand,
+            "clone"
+        );
+        assert_eq!(
+            git_network_invocation("git ls-remote origin")
+                .unwrap()
+                .subcommand,
+            "ls-remote"
+        );
+        let submodule = git_network_invocation("git submodule update --init").unwrap();
+        assert_eq!(submodule.subcommand, "submodule");
+        assert_eq!(submodule.argv, vec!["git", "submodule", "update", "--init"]);
+
+        let stripped =
+            git_network_invocation("git -c credential.helper=store fetch origin").unwrap();
+        assert_eq!(stripped.argv, vec!["git", "fetch", "origin"]);
+        assert!(stripped
+            .argv
+            .iter()
+            .all(|arg| !arg.to_ascii_lowercase().contains("credential.helper")));
+        let trailing =
+            git_network_invocation("git fetch origin -c credential.helper=store").unwrap();
+        assert_eq!(trailing.argv, vec!["git", "fetch", "origin"]);
+
+        let kept = git_network_invocation("git -c user.name=Ada fetch origin").unwrap();
+        assert_eq!(
+            kept.argv,
+            vec!["git", "-c", "user.name=Ada", "fetch", "origin"]
+        );
+
+        for command in [
+            "echo git fetch",
+            "rg \"git fetch\"",
+            "rg \"git fetch\" .",
+            "git status && echo pull",
+            "git fetch origin main && git log --oneline -n 5 origin/main",
+            "python -c 'print(\"git fetch\")'",
+            "git status --short",
+            "git log -1",
+            "echo git",
+            "ls",
+            "grep fetch README",
+            "cat .git/config",
+        ] {
+            assert!(
+                git_network_invocation(command).is_none(),
+                "expected no git auth for a command that is not a single network invocation"
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_happens_before_the_output_cap() {
+        let secret = "ghp_boundary_token_value_0123456789";
+        let mut text = "a".repeat(MAX_OUTPUT_CHARS - 8);
+        text.push_str(secret);
+        text.push_str(&"b".repeat(100));
+        let (out, truncated) = finish_output(text, false, &[secret.to_string()]);
+        assert!(truncated, "output over the cap should be marked truncated");
+        assert!(!out.contains(secret), "token leaked");
+        assert!(!out.contains("ghp_boun"), "token prefix leaked");
     }
 
     #[tokio::test]
-    async fn git_auth_env_is_scrubbed_from_the_tool_result() {
+    async fn git_auth_reaches_only_a_real_git_process_and_is_scrubbed() {
+        let _guard = env_lock();
         let dir = std::env::temp_dir().join(format!("petard-terminal-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("git-invocation.log");
+        install_fake_git(&dir, &log_path);
+        let restore = EnvRestore::capture();
+        restore.prepend_path(&dir);
+
         let secret = "ghp_terminal_must_not_leak";
+        let sentinel = "ghp_env_must_not_inherit";
+        std::env::set_var("GITHUB_TOKEN", sentinel);
+        std::env::remove_var("GH_TOKEN");
+        std::env::remove_var("PETARD_GITHUB_TOKEN");
         let auth = crate::mount::CloneAuth {
             username: "x-access-token".into(),
             token: secret.into(),
         };
-        #[cfg(windows)]
-        let command = "echo git fetch %PETARD_GIT_PASS%";
-        #[cfg(not(windows))]
-        let command = "echo git fetch $PETARD_GIT_PASS";
-        let out = run_tool(&dir, &json!({ "command": command }), Some(&auth))
+
+        clear_log(&log_path);
+        let fetched = run_tool(&dir, &json!({ "command": "git fetch origin" }), Some(&auth))
             .await
             .unwrap();
+        assert_eq!(fetched["exit_code"], 0, "fake git should exit 0");
+        assert_pass(&log_text(&log_path), secret, true);
+        assert_github_env_absent(&log_text(&log_path));
+        assert_askpass_attached(&log_text(&log_path));
+        assert_no_helper(&log_text(&log_path));
+        assert_result_clean(&fetched, secret, sentinel);
+
+        clear_log(&log_path);
+        let stored = run_tool(
+            &dir,
+            &json!({ "command": "git -c credential.helper=store fetch origin" }),
+            Some(&auth),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored["exit_code"], 0, "fake git should exit 0");
+        assert_pass(&log_text(&log_path), secret, true);
+        assert_github_env_absent(&log_text(&log_path));
+        assert_askpass_attached(&log_text(&log_path));
+        assert_no_helper(&log_text(&log_path));
+        assert_result_clean(&stored, secret, sentinel);
+
+        for command in [
+            "echo git fetch",
+            "git status && echo pull",
+            "rg \"git fetch\" .",
+        ] {
+            clear_log(&log_path);
+            let out = run_tool(&dir, &json!({ "command": command }), Some(&auth))
+                .await
+                .unwrap();
+            assert_pass(&log_text(&log_path), secret, false);
+            let log = log_text(&log_path);
+            assert_marker_empty(&log, "GH");
+            assert_marker_empty(&log, "ASK");
+            assert_result_clean(&out, secret, sentinel);
+        }
+
+        clear_log(&log_path);
+        #[cfg(windows)]
+        let echo_env = "echo %GITHUB_TOKEN%";
+        #[cfg(not(windows))]
+        let echo_env = "echo \"$GITHUB_TOKEN\"";
+        let echoed = run_tool(&dir, &json!({ "command": echo_env }), Some(&auth))
+            .await
+            .unwrap();
+        assert_result_clean(&echoed, secret, sentinel);
+
+        drop(restore);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    struct EnvRestore {
+        path: Option<String>,
+        github: Option<String>,
+        gh: Option<String>,
+        petard: Option<String>,
+    }
+
+    impl EnvRestore {
+        fn capture() -> Self {
+            Self {
+                path: std::env::var("PATH").ok(),
+                github: std::env::var("GITHUB_TOKEN").ok(),
+                gh: std::env::var("GH_TOKEN").ok(),
+                petard: std::env::var("PETARD_GITHUB_TOKEN").ok(),
+            }
+        }
+
+        fn prepend_path(&self, dir: &Path) {
+            let prefix = dir.display().to_string();
+            let joined = match self.path.as_deref() {
+                Some(old) if !old.is_empty() => format!("{prefix}{PATH_SEP}{old}"),
+                _ => prefix,
+            };
+            std::env::set_var("PATH", joined);
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            restore_var("PATH", self.path.as_deref());
+            restore_var("GITHUB_TOKEN", self.github.as_deref());
+            restore_var("GH_TOKEN", self.gh.as_deref());
+            restore_var("PETARD_GITHUB_TOKEN", self.petard.as_deref());
+        }
+    }
+
+    fn restore_var(key: &str, value: Option<&str>) {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+
+    fn install_fake_git(dir: &Path, log_path: &Path) {
+        assert_eq!(
+            log_path.file_name().and_then(|name| name.to_str()),
+            Some("git-invocation.log"),
+            "fake git writes a sibling log"
+        );
+        let source = dir.join("fake-git.rs");
+        std::fs::write(&source, FAKE_GIT_RS).unwrap();
+        let output = if cfg!(windows) {
+            dir.join("git.exe")
+        } else {
+            dir.join("git")
+        };
+        let status = std::process::Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&output)
+            .status()
+            .expect("rustc");
+        assert!(status.success(), "could not build the fake git");
+    }
+
+    const FAKE_GIT_RS: &str = r#"
+use std::io::Write;
+
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    let log = exe.with_file_name("git-invocation.log");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap();
+    let pass = std::env::var("PETARD_GIT_PASS").unwrap_or_default();
+    let gh = std::env::var("GITHUB_TOKEN").unwrap_or_default();
+    let ask = std::env::var("GIT_ASKPASS").unwrap_or_default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let _ = writeln!(file, "PASS={pass}");
+    let _ = writeln!(file, "GH={gh}");
+    let _ = writeln!(file, "ASK={ask}");
+    let _ = writeln!(file, "ARGS={}", args.join(" "));
+}
+"#;
+
+    fn clear_log(path: &Path) {
+        std::fs::write(path, b"").unwrap();
+    }
+
+    fn log_text(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    fn assert_pass(log: &str, secret: &str, expect_present: bool) {
+        let expected = format!("PASS={secret}");
+        let present = log.lines().any(|line| line == expected);
+        assert_eq!(
+            present, expect_present,
+            "askpass attachment did not match the git invocation"
+        );
+    }
+
+    fn assert_github_env_absent(log: &str) {
+        assert!(
+            log.lines().any(|line| line == "GH="),
+            "git child should see an empty GitHub token"
+        );
+    }
+
+    fn assert_askpass_attached(log: &str) {
+        let attached = log
+            .lines()
+            .any(|line| line.starts_with("ASK=") && line.len() > "ASK=".len());
+        assert!(attached, "git child did not receive GIT_ASKPASS");
+    }
+
+    fn assert_marker_empty(log: &str, key: &str) {
+        let prefix = format!("{key}=");
+        for line in log.lines().filter(|line| line.starts_with(&prefix)) {
+            assert!(line == prefix, "{key} leaked into a terminal child");
+        }
+    }
+
+    fn assert_no_helper(log: &str) {
+        assert!(
+            log.lines().any(|line| line.starts_with("ARGS=")
+                && !line.to_ascii_lowercase().contains("credential.helper")),
+            "credential.helper config should be stripped before exec"
+        );
+    }
+
+    fn assert_result_clean(out: &Value, secret: &str, sentinel: &str) {
         let rendered = out.to_string();
         assert!(!rendered.contains(secret), "token leaked into tool result");
         assert!(
-            rendered.contains("[REDACTED]"),
-            "expected the token to be scrubbed"
+            !rendered.contains(sentinel),
+            "github env token leaked into tool result"
         );
     }
 }
