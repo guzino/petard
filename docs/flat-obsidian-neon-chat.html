@@ -1,9 +1,10 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
+<html lang="en"><head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Petard — Flat Obsidian-Neon Chat</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
   <style>
     :root {
       /* === PETARD FLAT TONAL PALETTE (Zero Borders, Zero Lines) === */
@@ -15,7 +16,8 @@
       --inset-bg:       #0b0d13;   /* Nested code/diff/JSON & rail wells */
 
       /* Text hierarchy */
-      --text-primary:   #e4e7f0;
+      --text-heading:   #f0f2f8;
+      --text-primary:   #d9dde8;
       --text-secondary: #98a0b5;
       --text-muted:     #5c637a;
 
@@ -45,7 +47,7 @@
       --r-ctrl:         7px;
       --r-chip:         5px;
 
-      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-sans: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, monospace;
     }
 
@@ -60,13 +62,20 @@
       background: var(--shell-bg);
       color: var(--text-primary);
       font-family: var(--font-sans);
-      font-size: 13.5px;
+      font-size: 14px;
       line-height: 1.6;
+      letter-spacing: -0.006em;
       height: 100vh;
       display: flex;
       justify-content: center;
       padding: 8px 10px 10px;
       -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    button, input, textarea {
+      font-family: inherit;
+      letter-spacing: inherit;
     }
 
     .petard-chat-shell {
@@ -107,7 +116,7 @@
       border-radius: 8px;
       background: transparent;
       color: var(--text-muted);
-      font-size: 12.2px;
+      font-size: 12.5px;
       font-weight: 500;
       cursor: pointer;
       white-space: nowrap;
@@ -119,7 +128,8 @@
     }
     .agent-tab.active {
       background: var(--well-bg);
-      color: var(--text-primary);
+      color: var(--text-heading);
+      font-weight: 600;
     }
 
     .tab-flame-wrap {
@@ -148,6 +158,7 @@
     .agent-tag {
       font-size: 10.5px;
       font-family: var(--font-mono);
+      font-weight: 500;
       padding: 1px 6px;
       border-radius: 4px;
       background: var(--surface-2);
@@ -186,7 +197,7 @@
     }
     .agent-tab:hover .tab-close,
     .agent-tab.active .tab-close { opacity: 0.65; }
-    .tab-close:hover { opacity: 1 !important; color: var(--text-primary); }
+    .tab-close:hover { opacity: 1 !important; color: var(--text-heading); }
 
     .new-agent-btn {
       display: inline-flex;
@@ -219,14 +230,14 @@
       border-radius: var(--r-ctrl);
       background: #1b1d29;
       color: var(--text-secondary);
-      font-size: 11.8px;
+      font-size: 12px;
       font-weight: 500;
       cursor: pointer;
       transition: background 0.14s, color 0.14s;
     }
     .flat-pill-btn:hover {
       background: #242737;
-      color: var(--text-primary);
+      color: var(--text-heading);
     }
 
     /* ===== MAIN DEEP RECESSED CHAT ISLAND (#08090d) ===== */
@@ -253,7 +264,7 @@
       padding: 20px 14px 26px 22px;
       display: flex;
       flex-direction: column;
-      gap: 22px;
+      gap: 24px;
       scrollbar-width: none;
     }
     .timeline::-webkit-scrollbar { display: none; }
@@ -428,7 +439,7 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      font-weight: 600;
+      font-weight: 700;
     }
     .rail-preview-role.user { color: var(--teal-text); }
     .rail-preview-role.petard { color: var(--violet-text); }
@@ -451,8 +462,8 @@
     .rp-badge.live { background: var(--amber-tint);  color: var(--amber-text); }
 
     .rail-preview-text {
-      font-size: 11.8px;
-      line-height: 1.42;
+      font-size: 12px;
+      line-height: 1.45;
       color: var(--text-secondary);
       display: -webkit-box;
       -webkit-line-clamp: 2;
@@ -472,7 +483,7 @@
       background: var(--surface-2);
       color: var(--violet-text);
       font-size: 11.5px;
-      font-weight: 500;
+      font-weight: 600;
       cursor: pointer;
       opacity: 0;
       transform: translateY(8px);
@@ -501,6 +512,7 @@
     .reply-quote-tag {
       max-width: 72%;
       font-size: 11.5px;
+      font-weight: 500;
       color: var(--violet-text);
       background: var(--violet-tint);
       padding: 4px 10px;
@@ -549,10 +561,11 @@
 
     .user-bubble {
       background: var(--surface-2);
-      color: var(--text-primary);
-      padding: 10px 14px;
-      border-radius: 11px 11px 4px 11px;
-      font-size: 13.5px;
+      color: var(--text-heading);
+      padding: 10px 15px;
+      border-radius: 12px 12px 4px 12px;
+      font-size: 14px;
+      line-height: 1.58;
     }
 
     .msg-actions {
@@ -573,21 +586,21 @@
       border-radius: 5px;
       background: transparent;
       color: var(--text-muted);
-      font-size: 11.4px;
-      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 500;
       cursor: pointer;
       transition: background 0.12s, color 0.12s;
     }
     .subtle-btn:hover {
       background: var(--surface-2);
-      color: var(--text-primary);
+      color: var(--text-heading);
     }
 
     /* ===== ASSISTANT TURN ===== */
     .assistant-turn {
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 11px;
       max-width: 840px;
       padding: 4px 6px;
     }
@@ -599,8 +612,9 @@
     }
 
     .brand-name {
-      font-weight: 600;
-      font-size: 13px;
+      font-weight: 700;
+      font-size: 13.5px;
+      letter-spacing: -0.015em;
       color: var(--violet-text);
     }
 
@@ -614,7 +628,8 @@
     }
 
     .thought-btn {
-      font-size: 11.4px;
+      font-size: 11.5px;
+      font-weight: 500;
       padding: 2px 7px;
       border-radius: 5px;
       background: transparent;
@@ -641,19 +656,20 @@
       justify-content: space-between;
       padding: 8px 12px;
       cursor: pointer;
-      font-size: 12px;
+      font-size: 12.2px;
       color: var(--text-secondary);
       transition: background 0.12s;
     }
     .tool-group > summary::-webkit-details-marker { display: none; }
     .tool-group > summary:hover { background: var(--surface-2); }
 
-    .summary-left { display: flex; align-items: center; gap: 7px; font-weight: 500; }
+    .summary-left { display: flex; align-items: center; gap: 7px; font-weight: 600; }
     .chevron { font-size: 10px; color: var(--text-muted); transition: transform 0.14s; }
     details[open] > summary .chevron { transform: rotate(90deg); }
 
     .err-tag {
       font-size: 10.8px;
+      font-weight: 600;
       padding: 1px 7px;
       border-radius: 5px;
       background: var(--rose-tint);
@@ -683,7 +699,7 @@
       cursor: pointer;
     }
 
-    .tool-name { color: var(--text-primary); font-weight: 500; }
+    .tool-name { color: var(--text-heading); font-weight: 500; }
     .tool-arg  { color: var(--text-muted); flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .tool-ms   { font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 6px; }
 
@@ -700,18 +716,56 @@
     }
     .tool-row.expanded .tool-json { display: block; }
 
-    /* ===== PROSE & FLAT INLINE CHIPS ===== */
+    /* ===== PROSE & SCREENSHOT-STYLE EDITORIAL TYPOGRAPHY ===== */
     .prose {
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 10px;
       color: var(--text-primary);
+      font-size: 14px;
+      line-height: 1.62;
+    }
+
+    .prose h3,
+    .prose h4 {
+      color: var(--text-heading);
+      font-weight: 700;
+      letter-spacing: -0.022em;
+      line-height: 1.32;
+      margin-top: 4px;
+    }
+    .prose h3 { font-size: 17px; }
+    .prose h4 { font-size: 15.5px; }
+
+    .prose ul {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding-left: 2px;
+    }
+
+    .prose li {
+      position: relative;
+      padding-left: 18px;
+      color: var(--text-primary);
+    }
+
+    .prose li::before {
+      content: "";
+      position: absolute;
+      left: 4px;
+      top: 0.62em;
+      width: 4.5px;
+      height: 4.5px;
+      border-radius: 50%;
+      background: #737b92;
     }
 
     code.inline {
       font-family: var(--font-mono);
-      font-size: 11.8px;
-      padding: 1px 6px;
+      font-size: 12px;
+      padding: 1.5px 6px;
       border-radius: var(--r-chip);
       background: var(--surface-2);
       color: #cbd5e1;
@@ -722,8 +776,8 @@
       align-items: center;
       gap: 4px;
       font-family: var(--font-mono);
-      font-size: 11.6px;
-      padding: 1px 7px;
+      font-size: 11.8px;
+      padding: 1.5px 7px;
       border-radius: var(--r-chip);
       background: var(--teal-tint);
       color: var(--teal-text);
@@ -762,7 +816,7 @@
     .artifact-title {
       font-family: var(--font-mono);
       font-size: 11.8px;
-      color: var(--text-primary);
+      color: var(--text-heading);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -784,7 +838,7 @@
       border-radius: 7px;
       padding: 8px 0;
       font-family: var(--font-mono);
-      font-size: 11.3px;
+      font-size: 11.4px;
       line-height: 1.55;
       overflow-x: auto;
     }
@@ -855,12 +909,12 @@
       border-radius: 6px;
       background: var(--surface-2);
       color: var(--text-secondary);
-      font-size: 11.3px;
+      font-size: 11.5px;
       font-weight: 500;
       cursor: pointer;
       transition: background 0.12s, color 0.12s;
     }
-    .ide-pill:hover { background: var(--surface-3); color: var(--text-primary); }
+    .ide-pill:hover { background: var(--surface-3); color: var(--text-heading); }
 
     .ide-pill.violet { background: var(--violet-tint); color: var(--violet-text); }
     .ide-pill.violet:hover { background: var(--violet-tint-hi); }
@@ -900,7 +954,7 @@
       display: flex;
       align-items: center;
       gap: 6px;
-      font-size: 11.4px;
+      font-size: 11.5px;
       color: var(--text-muted);
       font-variant-numeric: tabular-nums;
       opacity: 0.72;
@@ -918,12 +972,12 @@
       width: fit-content;
       border-radius: 999px;
       background: var(--surface-1);
-      font-size: 12.5px;
-      color: #e4ddf7;
+      font-size: 12.8px;
+      font-weight: 500;
+      color: #e6e0f8;
       animation: livePillLuminate 4.5s ease-in-out infinite;
     }
 
-    /* Soft localized halo right behind the flame, bleeding onto pill + well */
     .flame-stage {
       position: relative;
       display: inline-flex;
@@ -946,7 +1000,6 @@
       z-index: 0;
       animation: auraColor 4.5s ease-in-out infinite, auraPulse 1.65s ease-in-out infinite;
     }
-    /* Secondary quick electric flash pool */
     .flame-flash-aura {
       position: absolute;
       left: 50%;
@@ -994,6 +1047,7 @@
 
     .palette-title {
       font-size: 10.5px;
+      font-weight: 600;
       text-transform: uppercase;
       letter-spacing: 0.06em;
       color: var(--text-muted);
@@ -1102,12 +1156,11 @@
       width: 100%;
       background: transparent;
       outline: none;
-      color: var(--text-primary);
-      font-family: var(--font-sans);
-      font-size: 13.5px;
+      color: var(--text-heading);
+      font-size: 14px;
       resize: none;
       min-height: 24px;
-      line-height: 1.5;
+      line-height: 1.55;
     }
     .composer-input::placeholder { color: var(--text-muted); }
 
@@ -1134,12 +1187,12 @@
       border-radius: var(--r-ctrl);
       background: var(--surface-2);
       color: var(--text-secondary);
-      font-size: 11.8px;
+      font-size: 12px;
       font-weight: 500;
       cursor: pointer;
       transition: background 0.12s, color 0.12s;
     }
-    .mode-pill:hover { background: var(--surface-3); color: var(--text-primary); }
+    .mode-pill:hover { background: var(--surface-3); color: var(--text-heading); }
 
     .violet-dot {
       width: 7px;
@@ -1158,7 +1211,7 @@
     .seg-btn {
       background: transparent;
       color: var(--text-muted);
-      font-size: 11.4px;
+      font-size: 11.5px;
       font-weight: 500;
       padding: 4px 9px;
       border-radius: 5px;
@@ -1168,6 +1221,7 @@
     .seg-btn.active {
       background: var(--violet-tint);
       color: var(--violet-text);
+      font-weight: 600;
     }
 
     .kbd-hint {
@@ -1260,7 +1314,6 @@
     .spark-3 { animation: rise3 1.5s ease-out 0.9s infinite, sparkColor 4.5s ease-in-out infinite; }
     .spark-4 { animation: rise4 2.1s ease-out 1.25s infinite, sparkColor 4.5s ease-in-out infinite; }
 
-    /* Lightning Arcs synced to flame color frames */
     .arc {
       fill: none;
       stroke-linecap: round;
@@ -1295,7 +1348,6 @@
       82%     { filter: drop-shadow(0 0 8px rgba(196,62,209,.75)); }
     }
 
-    /* Ambient lighting synced 1:1 to flame frames */
     @keyframes auraColor {
       0%,100% { background: radial-gradient(circle, rgba(185,117,245,0.72) 0%, rgba(124,77,255,0.22) 55%, transparent 75%); }
       33%     { background: radial-gradient(circle, rgba(255,105,155,0.76) 0%, rgba(230,57,115,0.24) 55%, transparent 75%); }
@@ -1318,7 +1370,6 @@
       82%     { opacity: 0.38; transform: translate(-50%, -50%) scale(0.97); }
     }
 
-    /* Sudden bright light spill synchronized with arc strikes */
     @keyframes lightningAmbientSurge {
       0%, 6%, 13%, 48%, 54%, 100% { opacity: 0; transform: translate(-50%, -50%) scale(0.9); }
       8%  { opacity: 0.78; transform: translate(-50%, -50%) scale(1.18); }
@@ -1346,7 +1397,6 @@
       }
     }
 
-    /* Lightning bolt color frames match core/spark highlight */
     @keyframes arcColor {
       0%,100% { stroke: #f2dcff; }
       33%     { stroke: #ff9ec0; }
@@ -1354,7 +1404,6 @@
       82%     { stroke: #f7b8eb; }
     }
 
-    /* Quick double-flicker strike envelopes */
     @keyframes arcStrike1 {
       0%, 5%  { opacity: 0; stroke-dashoffset: 160; }
       7%      { opacity: 1; stroke-dashoffset: 40; }
@@ -1471,7 +1520,7 @@
               <div class="selection-card">
                 <div class="selection-head">
                   <span>⌖ Selection · crates/ui/src/settings_modal.rs :112–118</span>
-                  <button class="ide-pill" onclick="triggerCmd('petard.open_file_tab(&quot;crates/ui/src/settings_modal.rs&quot;, 112)')">Open Tab</button>
+                  
                 </div>
                 <pre class="selection-code">ui.horizontal(|ui| {
     ui.selectable_value(&amp;mut cfg.mode, Mode::Fast, "Fast");
@@ -1537,11 +1586,17 @@
             </details>
 
             <div class="prose">
+              <h4>Flat UI Primitives (restored layout)</h4>
               <p>
                 Added borderless <code class="inline">themed_segmented_control</code> and <code class="inline">themed_toggle</code> in
                 <button class="file-chip" onclick="triggerCmd('petard.open_file_tab(&quot;crates/ui/src/primitives.rs&quot;)')">crates/ui/src/primitives.rs</button>,
                 matching the flat <code class="inline">#08090d</code> / <code class="inline">#14151e</code> tonal stack.
               </p>
+              <ul>
+                <li>Zero-stroke containers rely purely on surface depth step-ups across cards and wells.</li>
+                <li>Active segmented controls highlight with translucent violet tint and crisp foreground contrast.</li>
+                <li>Transparent flame SVG includes color-synced micro-lightning arcs for live agent turns.</li>
+              </ul>
             </div>
 
             <div class="artifact-grid">
@@ -1576,13 +1631,12 @@
                   <span class="flame-flash-aura"></span>
                   <svg viewBox="-35 -55 270 345" width="76" height="96">
                     <g class="flame-glow">
-                      <!-- Synced Lightning Arcs -->
-                      <path class="arc arc-main arc-1" d="M 18 148 L 6 122 L 22 106 L 8 78 L 28 54" />
-                      <path class="arc arc-fork arc-1" d="M 22 106 L 35 94" />
-                      <path class="arc arc-main arc-2" d="M 178 156 L 198 130 L 182 110 L 204 82 L 184 54" />
-                      <path class="arc arc-fork arc-2" d="M 182 110 L 166 98" />
-                      <path class="arc arc-main arc-3" d="M 80 34 L 70 8 L 92 -10 L 84 -32 L 106 -44" />
-                      <path class="arc arc-fork arc-3" d="M 124 38 L 142 16 L 130 -4 L 148 -24" />
+                      <path class="arc arc-main arc-1" d="M 18 148 L 6 122 L 22 106 L 8 78 L 28 54"></path>
+                      <path class="arc arc-fork arc-1" d="M 22 106 L 35 94"></path>
+                      <path class="arc arc-main arc-2" d="M 178 156 L 198 130 L 182 110 L 204 82 L 184 54"></path>
+                      <path class="arc arc-fork arc-2" d="M 182 110 L 166 98"></path>
+                      <path class="arc arc-main arc-3" d="M 80 34 L 70 8 L 92 -10 L 84 -32 L 106 -44"></path>
+                      <path class="arc arc-fork arc-3" d="M 124 38 L 142 16 L 130 -4 L 148 -24"></path>
 
                       <circle class="spark spark-1" cx="95" cy="28" r="4.5" fill="#e9c8ff"></circle>
                       <circle class="spark spark-2" cx="46" cy="76" r="3.5" fill="#d396ff"></circle>
@@ -1647,7 +1701,7 @@
               <button class="thought-btn" onclick="triggerCmd('petard.open_popup(&quot;thinking_trace&quot;)')">▶ Thought 1.3s</button>
             </div>
 
-            <details class="tool-group">
+            <details class="tool-group" open="">
               <summary>
                 <span class="summary-left">
                   <span class="chevron">▶</span>
@@ -1709,8 +1763,8 @@
             <div class="turn-footer">
               <button class="subtle-btn" onclick="startReply('Petard', 'Zeroed out visuals.widgets.*.bg_stroke in tokens.rs...')">↩ Reply</button>
               <span class="sep"></span>
-              <span>1 round</span>
-              <span class="sep"></span>
+              
+              
               <span>4.6s</span>
               <span class="sep"></span>
               <span>8.1k tok</span>
@@ -1736,7 +1790,7 @@
               <button class="thought-btn" onclick="triggerCmd('petard.open_popup(&quot;thinking_trace&quot;)')">▶ Thought 1.8s</button>
             </div>
 
-            <details class="tool-group">
+            <details class="tool-group" open="">
               <summary>
                 <span class="summary-left">
                   <span class="chevron">▶</span>
@@ -1828,7 +1882,7 @@
               <span class="flat-tag">gemini-4-neon</span>
             </div>
 
-            <details class="tool-group" open>
+            <details class="tool-group" open="">
               <summary>
                 <span class="summary-left">
                   <span class="chevron">▶</span>
@@ -1886,13 +1940,12 @@
                     </linearGradient>
                   </defs>
                   <g class="flame-glow">
-                    <!-- Synced Lightning Arcs -->
-                    <path class="arc arc-main arc-1" d="M 16 146 L 4 120 L 20 104 L 6 76 L 26 52" />
-                    <path class="arc arc-fork arc-1" d="M 20 104 L 34 92" />
-                    <path class="arc arc-main arc-2" d="M 180 154 L 200 128 L 184 108 L 206 80 L 186 52" />
-                    <path class="arc arc-fork arc-2" d="M 184 108 L 168 96" />
-                    <path class="arc arc-main arc-3" d="M 80 34 L 70 8 L 92 -10 L 84 -32 L 106 -44" />
-                    <path class="arc arc-fork arc-3" d="M 124 38 L 142 16 L 130 -4 L 148 -24" />
+                    <path class="arc arc-main arc-1" d="M 16 146 L 4 120 L 20 104 L 6 76 L 26 52"></path>
+                    <path class="arc arc-fork arc-1" d="M 20 104 L 34 92"></path>
+                    <path class="arc arc-main arc-2" d="M 180 154 L 200 128 L 184 108 L 206 80 L 186 52"></path>
+                    <path class="arc arc-fork arc-2" d="M 184 108 L 168 96"></path>
+                    <path class="arc arc-main arc-3" d="M 80 34 L 70 8 L 92 -10 L 84 -32 L 106 -44"></path>
+                    <path class="arc arc-fork arc-3" d="M 124 38 L 142 16 L 130 -4 L 148 -24"></path>
 
                     <circle class="spark spark-1" cx="95" cy="28" r="4.5" fill="#e9c8ff"></circle>
                     <circle class="spark spark-2" cx="46" cy="76" r="3.5" fill="#d396ff"></circle>
@@ -1917,17 +1970,19 @@
         <aside class="rail-column" id="railColumn" aria-label="Conversation structure scrollbar">
           <button class="rail-step-btn" title="Previous User Prompt" onclick="stepUserPrompt(-1)">▲</button>
           <div class="rail-track" id="railTrack">
-            <div class="rail-markers" id="railMarkers"></div>
-            <div class="rail-lens" id="railLens"></div>
+            <div class="rail-markers" id="railMarkers"><div class="rail-user-tick" style="top: 0.90009%;"></div><div class="rail-span diff" style="top: 11.8812%; height: 24.9325%;"></div><div class="rail-pip ok" style="top: 35.6436%;"></div><div class="rail-user-tick" style="top: 37.8938%;"></div><div class="rail-span diff" style="top: 42.4392%; height: 19.982%;"></div><div class="rail-user-tick" style="top: 63.5014%;"></div><div class="rail-span active" style="top: 68.0468%; height: 14.5365%;"></div><div class="rail-pip err" style="top: 70.477%;"></div><div class="rail-pip ok" style="top: 81.4131%;"></div><div class="rail-user-tick" style="top: 83.6184%;"></div><div class="rail-span" style="top: 89.649%; height: 9.18092%;"></div><div class="rail-pip err" style="top: 92.0792%;"></div><div class="rail-pip live" style="top: 98.1098%;"></div></div>
+            <div class="rail-lens" id="railLens" style="height: 251.892px; top: 461.108px;"></div>
           </div>
           <button class="rail-step-btn" title="Next User Prompt" onclick="stepUserPrompt(1)">▼</button>
 
-          <div class="rail-preview" id="railPreview">
+          <div class="rail-preview" id="railPreview" style="top: 131px;">
             <div class="rail-preview-head">
-              <span class="rail-preview-role" id="rpRole"></span>
-              <div class="rail-preview-badges" id="rpBadges"></div>
+              <span class="rail-preview-role petard" id="rpRole">#2 · Petard</span>
+              <div class="rail-preview-badges" id="rpBadges"><span class="rp-badge diff">+142-18</span><span class="rp-badge ok">pass</span></div>
             </div>
-            <div class="rail-preview-text" id="rpText"></div>
+            <div class="rail-preview-text" id="rpText">Added borderless themed_segmented_control and themed_toggle in
+                crates/ui/src/primitives.rs,
+                matching the flat #08090d / #14151e tonal stack.</div>
           </div>
         </aside>
 
@@ -1962,10 +2017,10 @@
         </div>
 
         <div class="composer-box">
-          <div class="composer-reply" id="replyBar">
+          <div class="composer-reply active" id="replyBar">
             <div style="display:flex;align-items:center;gap:8px;overflow:hidden;">
-              <strong id="replyWho">↩ Replying</strong>
-              <span class="reply-snippet" id="replySnippet"></span>
+              <strong id="replyWho">↩ Replying to You</strong>
+              <span class="reply-snippet" id="replySnippet">"Wire them across all 7 settings pages..."</span>
             </div>
             <button class="subtle-btn" onclick="clearReply()">✕</button>
           </div>
@@ -1985,13 +2040,13 @@
 
             <div class="btn-row">
               <button class="ide-pill amber" onclick="triggerCmd('petard.run(&quot;rebuild_and_launch&quot;)')">⚡ Rebuild</button>
-              <button class="ide-pill" onclick="triggerCmd('petard.open_diff()')">Diff</button>
-              <button class="ide-pill" onclick="triggerCmd('petard.open_console()')">Console</button>
+              
+              
             </div>
           </div>
 
           <div class="composer-input-well">
-            <textarea id="composerInput" class="composer-input" rows="1" placeholder="Ask Petard, type / for instant commands, or @ to attach files/memory…"></textarea>
+            <textarea id="composerInput" class="composer-input" rows="1" placeholder="Type / for instant commands, or @ to attach files/memory…"></textarea>
           </div>
 
           <div class="composer-bar">
@@ -2026,7 +2081,7 @@
     </main>
 
     <!-- Flat Toast Feedback -->
-    <div class="ide-toast" id="ideToast"></div>
+    <div class="ide-toast" id="ideToast">→ petard.open_popup("thinking_trace")</div>
   </div>
 
   <script>
@@ -2370,10 +2425,9 @@
 
     window.addEventListener('load', () => {
       buildSemanticRail();
-      // Scroll near the bottom so the live flame + lightning pill is immediately visible
       timeline.scrollTop = Math.max(0, timeline.scrollHeight - timeline.clientHeight);
       syncRailLens();
     });
   </script>
-</body>
-</html>
+
+</body></html>
