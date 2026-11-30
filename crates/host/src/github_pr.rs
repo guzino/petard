@@ -232,6 +232,7 @@ struct Fields {
     title: String,
     body: String,
     draft: bool,
+    update_existing: bool,
     create_pull_request: bool,
 }
 
@@ -294,6 +295,10 @@ fn parse_fields(
             (commit_message, title, pr_body, draft)
         }
     };
+    let update_existing = body
+        .get("update_existing")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Ok(Fields {
         revision,
         worktree_hash,
@@ -303,6 +308,7 @@ fn parse_fields(
         title,
         body: pr_body,
         draft,
+        update_existing,
         create_pull_request: kind == PublishKind::PullRequest,
     })
 }
@@ -569,33 +575,23 @@ async fn publish(
         .and_then(|tree| tree.get("sha"))
         .and_then(Value::as_str)
         .filter(|sha| is_git_sha(sha))
-        .ok_or_else(|| fail(502, "github", "base commit did not include a tree"))?;
-    let mut tree = Vec::new();
-    for file in &files {
-        let blob = github_send(
+        .ok_or_else(|| fail(502, "github", "base commit did not include a tree"))?
+        .to_string();
+    let existing_branch = if fields.update_existing {
+        resolve_existing_branch_for_update(
             &client,
             api_base,
             token,
-            "POST",
-            &format!("/repos/{owner}/{repo}/git/blobs"),
-            Some(json!({
-                "content": file.content_base64,
-                "encoding": "base64",
-            })),
+            owner,
+            repo,
+            base_sha,
+            &fields.head_branch,
         )
-        .await?;
-        let sha = blob
-            .get("sha")
-            .and_then(Value::as_str)
-            .filter(|sha| is_git_sha(sha))
-            .ok_or_else(|| fail(502, "github", "blob response did not include a sha"))?;
-        tree.push(json!({
-            "path": file.path,
-            "mode": file.mode,
-            "type": "blob",
-            "sha": sha,
-        }));
-    }
+        .await?
+    } else {
+        None
+    };
+    let mut tree = upload_blobs_concurrent(&client, api_base, token, owner, repo, &files).await?;
     for path in &deleted {
         tree.push(json!({
             "path": path,
@@ -617,51 +613,95 @@ async fn publish(
         .get("sha")
         .and_then(Value::as_str)
         .filter(|sha| is_git_sha(sha))
-        .ok_or_else(|| fail(502, "github", "tree response did not include a sha"))?;
-    let message = commit_message(&fields.commit_message, fields.revision, attribution);
-    let commit = github_send(
-        &client,
-        api_base,
-        token,
-        "POST",
-        &format!("/repos/{owner}/{repo}/git/commits"),
-        Some(json!({
-            "message": message,
-            "tree": new_tree,
-            "parents": [base_sha],
-        })),
-    )
-    .await?;
-    let commit_sha = commit
-        .get("sha")
-        .and_then(Value::as_str)
-        .filter(|sha| is_git_sha(sha))
-        .ok_or_else(|| fail(502, "github", "commit response did not include a sha"))?
+        .ok_or_else(|| fail(502, "github", "tree response did not include a sha"))?
         .to_string();
-    let branch_ref = format!("refs/heads/{}", fields.head_branch);
-    match github_send(
-        &client,
-        api_base,
-        token,
-        "POST",
-        &format!("/repos/{owner}/{repo}/git/refs"),
-        Some(json!({ "ref": branch_ref, "sha": commit_sha })),
-    )
-    .await
+    let message = commit_message(&fields.commit_message, fields.revision, attribution);
+    let (commit_sha, updated_existing) = if let Some((existing_sha, existing_tree)) =
+        existing_branch
     {
-        Err((409, _)) => return Err(fail(409, "branch_exists", "that branch already exists")),
-        Err(other) => return Err(other),
-        Ok(_) => {}
-    }
+        if new_tree == existing_tree {
+            (existing_sha, true)
+        } else {
+            let commit = github_send(
+                &client,
+                api_base,
+                token,
+                "POST",
+                &format!("/repos/{owner}/{repo}/git/commits"),
+                Some(json!({
+                    "message": message,
+                    "tree": new_tree,
+                    "parents": [existing_sha],
+                })),
+            )
+            .await?;
+            let sha = commit
+                .get("sha")
+                .and_then(Value::as_str)
+                .filter(|sha| is_git_sha(sha))
+                .ok_or_else(|| fail(502, "github", "commit response did not include a sha"))?
+                .to_string();
+            github_send(
+                &client,
+                api_base,
+                token,
+                "PATCH",
+                &format!(
+                    "/repos/{owner}/{repo}/git/refs/heads/{}",
+                    fields.head_branch
+                ),
+                Some(json!({ "sha": sha, "force": false })),
+            )
+            .await?;
+            (sha, true)
+        }
+    } else {
+        let commit = github_send(
+            &client,
+            api_base,
+            token,
+            "POST",
+            &format!("/repos/{owner}/{repo}/git/commits"),
+            Some(json!({
+                "message": message,
+                "tree": new_tree,
+                "parents": [base_sha],
+            })),
+        )
+        .await?;
+        let sha = commit
+            .get("sha")
+            .and_then(Value::as_str)
+            .filter(|sha| is_git_sha(sha))
+            .ok_or_else(|| fail(502, "github", "commit response did not include a sha"))?
+            .to_string();
+        let branch_ref = format!("refs/heads/{}", fields.head_branch);
+        match github_send(
+            &client,
+            api_base,
+            token,
+            "POST",
+            &format!("/repos/{owner}/{repo}/git/refs"),
+            Some(json!({ "ref": branch_ref, "sha": sha })),
+        )
+        .await
+        {
+            Err((409, _)) => return Err(fail(409, "branch_exists", "that branch already exists")),
+            Err(other) => return Err(other),
+            Ok(_) => {}
+        }
+        (sha, false)
+    };
     if !fields.create_pull_request {
         return Ok(json!({
             "ok": true,
             "revision": fields.revision,
             "branch": fields.head_branch,
             "commit_sha": commit_sha,
+            "updated_existing": updated_existing,
         }));
     }
-    let pr = github_send(
+    let pr_result = github_send(
         &client,
         api_base,
         token,
@@ -675,25 +715,301 @@ async fn publish(
             "draft": fields.draft,
         })),
     )
-    .await?;
-    let pr_number = pr.get("number").and_then(Value::as_u64).unwrap_or(0);
-    let pr_url = pr
-        .get("html_url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if pr_number == 0 || pr_url.is_empty() {
-        return Err(fail(502, "github", "pull request response was incomplete"));
-    }
+    .await;
+    let (pr_number, pr_url, pr_draft, already_open) = match pr_result {
+        Ok(pr) => {
+            let pr_number = pr.get("number").and_then(Value::as_u64).unwrap_or(0);
+            let pr_url = pr
+                .get("html_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if pr_number == 0 || pr_url.is_empty() {
+                return Err(fail(502, "github", "pull request response was incomplete"));
+            }
+            let pr_draft = pr
+                .get("draft")
+                .and_then(Value::as_bool)
+                .unwrap_or(fields.draft);
+            (pr_number, pr_url, pr_draft, false)
+        }
+        Err((409, err_body))
+            if err_body.get("reason").and_then(Value::as_str) == Some("pr_rejected") =>
+        {
+            if let Some((num, url, is_draft)) = find_open_pr(
+                &client,
+                api_base,
+                token,
+                owner,
+                repo,
+                &fields.head_branch,
+                &fields.base_branch,
+            )
+            .await?
+            {
+                (num, url, is_draft, true)
+            } else {
+                return Err((409, err_body));
+            }
+        }
+        Err(other) => return Err(other),
+    };
     Ok(json!({
         "ok": true,
         "revision": fields.revision,
         "branch": fields.head_branch,
         "commit_sha": commit_sha,
+        "updated_existing": updated_existing,
+        "already_open": already_open,
         "pr_number": pr_number,
         "pr_url": pr_url,
-        "draft": pr.get("draft").and_then(Value::as_bool).unwrap_or(fields.draft),
+        "draft": pr_draft,
     }))
+}
+
+const MAX_CONCURRENT_BLOBS: usize = 8;
+
+async fn upload_blobs_concurrent(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &ResolvedToken,
+    owner: &str,
+    repo: &str,
+    files: &[PublishFile],
+) -> std::result::Result<Vec<Value>, (u16, Value)> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BLOBS));
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, file) in files.iter().enumerate() {
+        let permit = Arc::clone(&sem)
+            .acquire_owned()
+            .await
+            .map_err(|_| fail(502, "github", "blob upload scheduler closed"))?;
+        let client = client.clone();
+        let api_base = api_base.to_string();
+        let token_val = token.as_str().to_string();
+        let owner = owner.to_string();
+        let repo = repo.to_string();
+        let path = file.path.clone();
+        let mode = file.mode.clone();
+        let content_base64 = file.content_base64.clone();
+        set.spawn(async move {
+            let _permit = permit;
+            let req_token = ResolvedToken::new(token_val, TokenSource::OneShotRequest, None);
+            let blob = github_send(
+                &client,
+                &api_base,
+                &req_token,
+                "POST",
+                &format!("/repos/{owner}/{repo}/git/blobs"),
+                Some(json!({
+                    "content": content_base64,
+                    "encoding": "base64",
+                })),
+            )
+            .await?;
+            let sha = blob
+                .get("sha")
+                .and_then(Value::as_str)
+                .filter(|sha| is_git_sha(sha))
+                .ok_or_else(|| fail(502, "github", "blob response did not include a sha"))?;
+            Ok::<(usize, Value), (u16, Value)>((
+                idx,
+                json!({
+                    "path": path,
+                    "mode": mode,
+                    "type": "blob",
+                    "sha": sha,
+                }),
+            ))
+        });
+    }
+    let mut ordered: Vec<(usize, Value)> = Vec::with_capacity(files.len());
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(item)) => ordered.push(item),
+            Ok(Err(err)) => {
+                set.abort_all();
+                return Err(err);
+            }
+            Err(_) => {
+                set.abort_all();
+                return Err(fail(502, "github", "blob upload task failed"));
+            }
+        }
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    Ok(ordered.into_iter().map(|(_, entry)| entry).collect())
+}
+
+async fn resolve_existing_branch_for_update(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &ResolvedToken,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+    head_branch: &str,
+) -> std::result::Result<Option<(String, String)>, (u16, Value)> {
+    let Some(existing_ref) = github_get_optional(
+        client,
+        api_base,
+        token,
+        &format!("/repos/{owner}/{repo}/git/ref/heads/{head_branch}"),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let existing_sha = existing_ref
+        .pointer("/object/sha")
+        .and_then(Value::as_str)
+        .filter(|sha| is_git_sha(sha))
+        .ok_or_else(|| fail(502, "github", "branch ref response did not include a sha"))?
+        .to_string();
+    let existing_commit = github_send(
+        client,
+        api_base,
+        token,
+        "GET",
+        &format!("/repos/{owner}/{repo}/git/commits/{existing_sha}"),
+        None,
+    )
+    .await?;
+    let existing_tree = existing_commit
+        .pointer("/tree/sha")
+        .and_then(Value::as_str)
+        .filter(|sha| is_git_sha(sha))
+        .ok_or_else(|| {
+            fail(
+                502,
+                "github",
+                "existing branch commit did not include a tree",
+            )
+        })?
+        .to_string();
+    if existing_sha != base_sha {
+        let compare = github_send(
+            client,
+            api_base,
+            token,
+            "GET",
+            &format!("/repos/{owner}/{repo}/compare/{base_sha}...{existing_sha}"),
+            None,
+        )
+        .await?;
+        let status = compare.get("status").and_then(Value::as_str).unwrap_or("");
+        let commits = compare.get("commits").and_then(Value::as_array);
+        let all_petard = commits.is_some_and(|items| {
+            !items.is_empty()
+                && items.iter().all(|c| {
+                    c.pointer("/commit/message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|msg| msg.contains("Petard-Revision:"))
+                })
+        });
+        if status != "ahead" || !all_petard {
+            return Err(fail(
+                409,
+                "branch_diverged",
+                "that branch has commits not in your local baseline; pull that branch before committing to it",
+            ));
+        }
+    }
+    Ok(Some((existing_sha, existing_tree)))
+}
+
+async fn find_open_pr(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &ResolvedToken,
+    owner: &str,
+    repo: &str,
+    head_branch: &str,
+    base_branch: &str,
+) -> std::result::Result<Option<(u64, String, bool)>, (u16, Value)> {
+    let path = format!(
+        "/repos/{owner}/{repo}/pulls?state=open&head={owner}:{head_branch}&base={base_branch}"
+    );
+    let list = github_send(client, api_base, token, "GET", &path, None).await?;
+    let Some(first) = list.as_array().and_then(|arr| arr.first()) else {
+        return Ok(None);
+    };
+    let number = first.get("number").and_then(Value::as_u64).unwrap_or(0);
+    let url = first
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if number == 0 || url.is_empty() {
+        return Ok(None);
+    }
+    let draft = first.get("draft").and_then(Value::as_bool).unwrap_or(false);
+    Ok(Some((number, url, draft)))
+}
+
+async fn github_get_optional(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &ResolvedToken,
+    path: &str,
+) -> std::result::Result<Option<Value>, (u16, Value)> {
+    let base = api_base.trim_end_matches('/');
+    let url = format!("{base}{path}");
+    if !bearer_stays_on_api_host(api_base, &url) {
+        return Err(fail(
+            502,
+            "github",
+            "refusing to send the GitHub token to a different host",
+        ));
+    }
+    let response = client
+        .get(&url)
+        .header(ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+        .header(AUTHORIZATION, format!("Bearer {}", token.as_str()))
+        .send()
+        .await
+        .map_err(|_| fail(502, "github", "GitHub request failed"))?;
+    let status = response.status();
+    if status.as_u16() == 404 {
+        return Ok(None);
+    }
+    if status.is_redirection() {
+        return Err(fail(502, "redirect", "GitHub returned a redirect"));
+    }
+    let value = response.json::<Value>().await.unwrap_or(Value::Null);
+    if value_contains_secret(&value, token.as_str()) {
+        return Err(fail(502, "github", "GitHub response included a secret"));
+    }
+    if !status.is_success() {
+        let detail = value
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if matches!(status.as_u16(), 401 | 403) {
+            let msg = match detail {
+                Some(d) => format!("GitHub denied access (HTTP {}): {d}", status.as_u16()),
+                None => format!("GitHub denied access (HTTP {})", status.as_u16()),
+            };
+            return Err(fail(status.as_u16(), "github_auth", &msg));
+        }
+        let msg = match detail {
+            Some(d) => format!(
+                "GitHub rejected the publish request (HTTP {}): {d}",
+                status.as_u16()
+            ),
+            None => format!(
+                "GitHub rejected the publish request (HTTP {})",
+                status.as_u16()
+            ),
+        };
+        return Err(fail(502, "github", &msg));
+    }
+    Ok(Some(value))
 }
 
 fn commit_message(message: &str, revision: u32, attribution: Option<&(String, String)>) -> String {
@@ -1270,6 +1586,7 @@ mod tests {
             title: "Human title".into(),
             body: "Human body".into(),
             draft: false,
+            update_existing: false,
             create_pull_request: true,
         };
         let token = ResolvedToken::new(secret.to_string(), TokenSource::OneShotRequest, None);
@@ -1375,6 +1692,7 @@ mod tests {
             title: "Fix".into(),
             body: String::new(),
             draft: false,
+            update_existing: false,
             create_pull_request: true,
         };
         let token = ResolvedToken::new(
@@ -1495,6 +1813,7 @@ mod tests {
             title: "This title must not open a pull request".into(),
             body: "nor this body".into(),
             draft: true,
+            update_existing: false,
             create_pull_request: false,
         };
         let token = ResolvedToken::new(secret.to_string(), TokenSource::OneShotRequest, None);
@@ -1626,6 +1945,7 @@ mod tests {
             title: String::new(),
             body: String::new(),
             draft: false,
+            update_existing: false,
             create_pull_request: false,
         };
 
@@ -1673,5 +1993,359 @@ mod tests {
             assert_eq!(err.1["reason"], want_reason, "{err:?}");
             assert!(!err.1.to_string().contains(secret));
         }
+    }
+
+    async fn spawn_mock_github<F>(
+        handler: F,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &str) -> (&'static str, String) + Send + Sync + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_bg = Arc::clone(&calls);
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&calls_bg);
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    calls.lock().unwrap().push(format!("{method} {path}"));
+                    let (status, body) = handler(method, path);
+                    let raw = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                });
+            }
+        });
+        (addr, calls)
+    }
+
+    fn sample_snapshot() -> Value {
+        let bytes = b"hello";
+        json!({
+            "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "worktree_hash": "5fbd6dc6aa6b",
+            "files": [{
+                "path": "src/main.rs",
+                "mode": "100644",
+                "encoding": "base64",
+                "content_base64": "aGVsbG8=",
+                "sha256": sha256_hex(bytes),
+            }],
+            "deleted": [],
+        })
+    }
+
+    #[tokio::test]
+    async fn update_existing_pushes_fast_forward_commit_to_open_pr_branch() {
+        let (addr, calls) = spawn_mock_github(|method, path| {
+            if method == "GET" && path.ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+                ("200 OK", r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#.into())
+            } else if method == "GET" && path.ends_with("/git/ref/heads/fix/open-pr") {
+                ("200 OK", r#"{"object":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#.into())
+            } else if method == "POST" && path.ends_with("/git/blobs") {
+                ("201 Created", r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#.into())
+            } else if method == "POST" && path.ends_with("/git/trees") {
+                ("201 Created", r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd"}"#.into())
+            } else if method == "POST" && path.ends_with("/git/commits") {
+                ("201 Created", r#"{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}"#.into())
+            } else if method == "PATCH" && path.ends_with("/git/refs/heads/fix/open-pr") {
+                ("200 OK", r#"{"ref":"refs/heads/fix/open-pr"}"#.into())
+            } else {
+                ("404 Not Found", r#"{"message":"Not Found"}"#.into())
+            }
+        })
+        .await;
+        let fields = Fields {
+            revision: 2,
+            worktree_hash: "5fbd6dc6aa6b".into(),
+            base_branch: "main".into(),
+            head_branch: "fix/open-pr".into(),
+            commit_message: "Follow-up commit".into(),
+            title: String::new(),
+            body: String::new(),
+            draft: false,
+            update_existing: true,
+            create_pull_request: false,
+        };
+        let token = ResolvedToken::new(
+            "ghp_test_update_branch".into(),
+            TokenSource::OneShotRequest,
+            None,
+        );
+        let out = publish(
+            &format!("http://{addr}"),
+            &token,
+            "guzino",
+            "petard",
+            &fields,
+            &sample_snapshot(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["branch"], "fix/open-pr");
+        assert_eq!(
+            out["commit_sha"],
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        );
+        assert_eq!(out["updated_existing"], true);
+        let seen = calls.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|c| c == "PATCH /repos/guzino/petard/git/refs/heads/fix/open-pr"),
+            "{seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|c| c.starts_with("POST /repos/guzino/petard/git/refs")),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_existing_reuses_matching_tree_and_opens_pr_after_commit() {
+        let (addr, calls) = spawn_mock_github(|method, path| {
+            if method == "GET" && path.ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+                ("200 OK", r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#.into())
+            } else if method == "GET" && path.ends_with("/git/ref/heads/petard/rev-1-fix") {
+                ("200 OK", r#"{"object":{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}"#.into())
+            } else if method == "GET" && path.ends_with("/git/commits/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee") {
+                ("200 OK", r#"{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","tree":{"sha":"dddddddddddddddddddddddddddddddddddddddd"}}"#.into())
+            } else if method == "GET" && path.contains("/compare/") {
+                ("200 OK", r#"{"status":"ahead","commits":[{"commit":{"message":"Fix\n\nPetard-Revision: 1\n"}}]}"#.into())
+            } else if method == "POST" && path.ends_with("/git/blobs") {
+                ("201 Created", r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#.into())
+            } else if method == "POST" && path.ends_with("/git/trees") {
+                ("201 Created", r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd"}"#.into())
+            } else if method == "POST" && path.ends_with("/pulls") {
+                ("201 Created", r#"{"number":240,"html_url":"https://github.com/guzino/petard/pull/240","draft":false}"#.into())
+            } else {
+                ("404 Not Found", r#"{"message":"Not Found"}"#.into())
+            }
+        })
+        .await;
+        let fields = Fields {
+            revision: 1,
+            worktree_hash: "5fbd6dc6aa6b".into(),
+            base_branch: "main".into(),
+            head_branch: "petard/rev-1-fix".into(),
+            commit_message: "Fix".into(),
+            title: "Open PR".into(),
+            body: "Body".into(),
+            draft: false,
+            update_existing: true,
+            create_pull_request: true,
+        };
+        let token = ResolvedToken::new(
+            "ghp_test_reuse_tree".into(),
+            TokenSource::OneShotRequest,
+            None,
+        );
+        let out = publish(
+            &format!("http://{addr}"),
+            &token,
+            "guzino",
+            "petard",
+            &fields,
+            &sample_snapshot(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["pr_number"], 240);
+        assert_eq!(out["already_open"], false);
+        assert_eq!(
+            out["commit_sha"],
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        );
+        let seen = calls.lock().unwrap().clone();
+        assert!(
+            !seen
+                .iter()
+                .any(|c| c.starts_with("POST /repos/guzino/petard/git/commits")),
+            "{seen:?}"
+        );
+        assert!(!seen.iter().any(|c| c.starts_with("PATCH ")), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn update_existing_returns_existing_open_pr_when_pr_already_exists() {
+        let (addr, _) = spawn_mock_github(|method, path| {
+            if method == "GET" && path.ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+                ("200 OK", r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#.into())
+            } else if method == "GET" && path.ends_with("/git/ref/heads/fix/open-pr") {
+                ("200 OK", r#"{"object":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#.into())
+            } else if method == "POST" && path.ends_with("/git/blobs") {
+                ("201 Created", r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#.into())
+            } else if method == "POST" && path.ends_with("/git/trees") {
+                ("201 Created", r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd"}"#.into())
+            } else if method == "POST" && path.ends_with("/git/commits") {
+                ("201 Created", r#"{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}"#.into())
+            } else if method == "PATCH" && path.ends_with("/git/refs/heads/fix/open-pr") {
+                ("200 OK", r#"{"ref":"refs/heads/fix/open-pr"}"#.into())
+            } else if method == "POST" && path.ends_with("/pulls") {
+                ("422 Unprocessable Entity", r#"{"message":"Validation Failed: A pull request already exists"}"#.into())
+            } else if method == "GET" && path.contains("/pulls?state=open&head=guzino:fix/open-pr&base=main") {
+                ("200 OK", r#"[{"number":233,"html_url":"https://github.com/guzino/petard/pull/233","draft":false}]"#.into())
+            } else {
+                ("404 Not Found", r#"{"message":"Not Found"}"#.into())
+            }
+        })
+        .await;
+        let fields = Fields {
+            revision: 2,
+            worktree_hash: "5fbd6dc6aa6b".into(),
+            base_branch: "main".into(),
+            head_branch: "fix/open-pr".into(),
+            commit_message: "Second commit".into(),
+            title: "Open PR".into(),
+            body: "Body".into(),
+            draft: false,
+            update_existing: true,
+            create_pull_request: true,
+        };
+        let token =
+            ResolvedToken::new("ghp_test_open_pr".into(), TokenSource::OneShotRequest, None);
+        let out = publish(
+            &format!("http://{addr}"),
+            &token,
+            "guzino",
+            "petard",
+            &fields,
+            &sample_snapshot(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["pr_number"], 233);
+        assert_eq!(out["already_open"], true);
+        assert_eq!(out["pr_url"], "https://github.com/guzino/petard/pull/233");
+    }
+
+    #[tokio::test]
+    async fn update_existing_refuses_diverged_or_non_petard_branch() {
+        let (addr, _) = spawn_mock_github(|method, path| {
+            if method == "GET" && path.ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+                ("200 OK", r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#.into())
+            } else if method == "GET" && path.ends_with("/git/ref/heads/fix/other") {
+                ("200 OK", r#"{"object":{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}"#.into())
+            } else if method == "GET" && path.ends_with("/git/commits/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee") {
+                ("200 OK", r#"{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","tree":{"sha":"1111111111111111111111111111111111111111"}}"#.into())
+            } else if method == "GET" && path.contains("/compare/") {
+                ("200 OK", r#"{"status":"ahead","commits":[{"commit":{"message":"teammate commit without trailer"}}]}"#.into())
+            } else {
+                ("404 Not Found", r#"{"message":"Not Found"}"#.into())
+            }
+        })
+        .await;
+        let fields = Fields {
+            revision: 2,
+            worktree_hash: "5fbd6dc6aa6b".into(),
+            base_branch: "main".into(),
+            head_branch: "fix/other".into(),
+            commit_message: "Follow-up".into(),
+            title: String::new(),
+            body: String::new(),
+            draft: false,
+            update_existing: true,
+            create_pull_request: false,
+        };
+        let token = ResolvedToken::new(
+            "ghp_test_diverged".into(),
+            TokenSource::OneShotRequest,
+            None,
+        );
+        let err = publish(
+            &format!("http://{addr}"),
+            &token,
+            "guzino",
+            "petard",
+            &fields,
+            &sample_snapshot(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, 409);
+        assert_eq!(err.1["reason"], "branch_diverged");
+    }
+
+    #[tokio::test]
+    async fn update_existing_allows_sequential_petard_commits_from_same_baseline() {
+        let (addr, calls) = spawn_mock_github(|method, path| {
+            if method == "GET" && path.ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+                ("200 OK", r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#.into())
+            } else if method == "GET" && path.ends_with("/git/ref/heads/petard/rev-1-fix") {
+                ("200 OK", r#"{"object":{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}"#.into())
+            } else if method == "GET" && path.ends_with("/git/commits/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee") {
+                ("200 OK", r#"{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","tree":{"sha":"1111111111111111111111111111111111111111"}}"#.into())
+            } else if method == "GET" && path.contains("/compare/") {
+                ("200 OK", r#"{"status":"ahead","commits":[{"commit":{"message":"Rev 1\n\nPetard-Revision: 1\n"}}]}"#.into())
+            } else if method == "POST" && path.ends_with("/git/blobs") {
+                ("201 Created", r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#.into())
+            } else if method == "POST" && path.ends_with("/git/trees") {
+                ("201 Created", r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd"}"#.into())
+            } else if method == "POST" && path.ends_with("/git/commits") {
+                ("201 Created", r#"{"sha":"ffffffffffffffffffffffffffffffffffffffff"}"#.into())
+            } else if method == "PATCH" && path.ends_with("/git/refs/heads/petard/rev-1-fix") {
+                ("200 OK", r#"{"ref":"refs/heads/petard/rev-1-fix"}"#.into())
+            } else {
+                ("404 Not Found", r#"{"message":"Not Found"}"#.into())
+            }
+        })
+        .await;
+        let fields = Fields {
+            revision: 2,
+            worktree_hash: "5fbd6dc6aa6b".into(),
+            base_branch: "main".into(),
+            head_branch: "petard/rev-1-fix".into(),
+            commit_message: "Rev 2".into(),
+            title: String::new(),
+            body: String::new(),
+            draft: false,
+            update_existing: true,
+            create_pull_request: false,
+        };
+        let token = ResolvedToken::new("ghp_test_seq".into(), TokenSource::OneShotRequest, None);
+        let out = publish(
+            &format!("http://{addr}"),
+            &token,
+            "guzino",
+            "petard",
+            &fields,
+            &sample_snapshot(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(
+            out["commit_sha"],
+            "ffffffffffffffffffffffffffffffffffffffff"
+        );
+        assert_eq!(out["updated_existing"], true);
+        let seen = calls.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|c| c == "PATCH /repos/guzino/petard/git/refs/heads/petard/rev-1-fix"),
+            "{seen:?}"
+        );
     }
 }
