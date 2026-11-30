@@ -1,0 +1,1283 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Human-only Commit and Create PR.
+//!
+//! `POST /projects/:id/github/pr` checks that the revision is approved and that
+//! `worktree_hash` still matches `tree_hash`, then publishes the approved file
+//! snapshot through the GitHub Git Data API. The sandbox never receives a token.
+//! This process does not check out a repository or run `git`.
+
+use crate::github_auth::{
+    DesktopSessionStore, GitHubTokenProvider, InstallationStore, ResolvedToken, SessionThenEnv,
+    TokenScope, TokenSource,
+};
+use crate::mount;
+use crate::review_client::{self, SurfaceError};
+use anyhow::{anyhow, Context, Result};
+use reqwest::header::{ACCEPT, AUTHORIZATION};
+use reqwest::redirect::Policy;
+use reqwest::Url;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+const USER_AGENT: &str = "petard-host/0.1";
+const GITHUB_API_VERSION: &str = "2022-11-28";
+
+pub struct PrEnv {
+    pub project_id: String,
+    pub source: Option<String>,
+    pub git_branch: Option<String>,
+    pub surface: String,
+    pub api_base: String,
+    pub session: Arc<DesktopSessionStore>,
+    pub installs: Arc<InstallationStore>,
+    pub project_dir: PathBuf,
+}
+
+pub fn route_project_id(method: &str, path: &str) -> Option<String> {
+    if method != "POST" {
+        return None;
+    }
+    let rest = path
+        .strip_prefix("/projects/")
+        .or_else(|| path.strip_prefix("/api/projects/"))?;
+    let (id, tail) = rest.split_once('/')?;
+    if tail == "github/pr" && !id.is_empty() {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+pub async fn handle(env: PrEnv, body: &mut Value, raw: &mut Vec<u8>) -> (u16, Value) {
+    let one_shot = extract_token(body, raw);
+    let result = handle_inner(env, body, one_shot).await;
+    match result {
+        Ok(mut value) => {
+            scrub_token(&mut value, "");
+            (200, value)
+        }
+        Err((code, mut value)) => {
+            scrub_secrets(&mut value);
+            (code, value)
+        }
+    }
+}
+
+fn extract_token(body: &mut Value, raw: &mut Vec<u8>) -> Option<String> {
+    let Some(slot) = body.get_mut("token") else {
+        return None;
+    };
+    let secret = match slot {
+        Value::String(text) if !text.trim().is_empty() => std::mem::take(text),
+        _ => String::new(),
+    };
+    body["token"] = Value::Null;
+    if secret.trim().is_empty() {
+        return None;
+    }
+    wipe_bytes(raw, secret.as_bytes());
+    Some(secret)
+}
+
+async fn handle_inner(
+    env: PrEnv,
+    body: &Value,
+    mut one_shot: Option<String>,
+) -> std::result::Result<Value, (u16, Value)> {
+    let fields = parse_fields(body, env.git_branch.as_deref()).map_err(|err| {
+        drop_secret(&mut one_shot);
+        err
+    })?;
+    let (owner, repo) = parse_github_repo(env.source.as_deref().unwrap_or("")).map_err(|err| {
+        drop_secret(&mut one_shot);
+        err
+    })?;
+    if app_bound(&env.installs, &owner, &repo) && one_shot.is_some() {
+        drop_secret(&mut one_shot);
+        return Err(fail(
+            400,
+            "token_disallowed",
+            "one-shot token is not accepted for a GitHub App installation",
+        ));
+    }
+    let view = review_json(review_client::fetch_review_view(&env.surface, fields.revision).await)
+        .map_err(|err| {
+        drop_secret(&mut one_shot);
+        err
+    })?;
+    revision_gate(
+        &view,
+        &env.project_id,
+        fields.revision,
+        &fields.worktree_hash,
+    )
+    .map_err(|err| {
+        drop_secret(&mut one_shot);
+        err
+    })?;
+    let snapshot = review_json(
+        review_client::fetch_export_files_response(
+            &env.surface,
+            &env.project_id,
+            fields.revision,
+            &fields.worktree_hash,
+        )
+        .await,
+    )
+    .map_err(|err| {
+        drop_secret(&mut one_shot);
+        err
+    })?;
+    if snapshot.get("worktree_hash").and_then(Value::as_str) != Some(fields.worktree_hash.as_str())
+    {
+        drop_secret(&mut one_shot);
+        return Err(fail(
+            409,
+            "tree_mismatch",
+            "export worktree_hash does not match the approved revision",
+        ));
+    }
+    let token = match one_shot.take() {
+        Some(secret) => {
+            let token = ResolvedToken::new(secret, TokenSource::OneShotRequest, None);
+            token
+        }
+        None => {
+            let provider = SessionThenEnv {
+                session: Arc::clone(&env.session),
+                installs: Arc::clone(&env.installs),
+                api_base: env.api_base.clone(),
+            };
+            match provider
+                .resolve(
+                    Some(&env.project_id),
+                    &owner,
+                    &repo,
+                    TokenScope::WriteRepoAndPr,
+                )
+                .await
+            {
+                Ok(Some(token)) => token,
+                Ok(None) => {
+                    return Err(fail(
+                        409,
+                        "no_token",
+                        "no GitHub token is available for this repository",
+                    ))
+                }
+                Err(_) => return Err(fail(409, "no_token", "GitHub token resolution failed")),
+            }
+        }
+    };
+    let attribution = attribution(&env.installs, &owner, &repo);
+    let published = publish(
+        &env.api_base,
+        &token,
+        &owner,
+        &repo,
+        &fields,
+        &snapshot,
+        attribution.as_ref(),
+    )
+    .await;
+    drop(token);
+    let mut published = published?;
+    let _ = remember_pr(&env.project_dir, fields.revision, &published);
+    scrub_secrets(&mut published);
+    Ok(published)
+}
+
+fn drop_secret(secret: &mut Option<String>) {
+    if let Some(text) = secret.take() {
+        let mut bytes = text.into_bytes();
+        for byte in &mut bytes {
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+    }
+}
+
+struct Fields {
+    revision: u32,
+    worktree_hash: String,
+    base_branch: String,
+    head_branch: String,
+    commit_message: String,
+    title: String,
+    body: String,
+    draft: bool,
+}
+
+fn parse_fields(
+    body: &Value,
+    git_branch: Option<&str>,
+) -> std::result::Result<Fields, (u16, Value)> {
+    let revision = body
+        .get("revision")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0 && *n <= u32::MAX as u64)
+        .ok_or_else(|| fail(400, "bad_request", "revision is required"))? as u32;
+    let worktree_hash = hash_field(body)?;
+    let base_branch = body
+        .get("base_branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            git_branch
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "main".to_string());
+    let head_branch = body
+        .get("head_branch")
+        .and_then(Value::as_str)
+        .ok_or_else(|| fail(400, "bad_request", "head_branch is required"))?;
+    validate_base_branch(&base_branch)?;
+    validate_head_branch(head_branch, &base_branch)?;
+    let commit_message = required_text(body, "commit_message", true)?;
+    let title = required_text(body, "title", false)?;
+    let pr_body = body
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if pr_body
+        .chars()
+        .any(|c| c == '\0' || (c.is_control() && c != '\n' && c != '\t'))
+    {
+        return Err(fail(
+            400,
+            "bad_request",
+            "body contains a control character",
+        ));
+    }
+    let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
+    Ok(Fields {
+        revision,
+        worktree_hash,
+        base_branch,
+        head_branch: head_branch.trim().to_string(),
+        commit_message,
+        title,
+        body: pr_body,
+        draft,
+    })
+}
+
+fn hash_field(body: &Value) -> std::result::Result<String, (u16, Value)> {
+    let posted = body.get("worktree_hash").and_then(Value::as_str);
+    let alias = body.get("tree_hash").and_then(Value::as_str);
+    match (posted, alias) {
+        (Some(a), Some(b)) if a != b => Err(fail(
+            409,
+            "tree_mismatch",
+            "worktree_hash and tree_hash disagree",
+        )),
+        (Some(hash), _) | (None, Some(hash)) if !hash.is_empty() => Ok(hash.to_string()),
+        _ => Err(fail(400, "bad_request", "worktree_hash is required")),
+    }
+}
+
+fn required_text(
+    body: &Value,
+    key: &str,
+    allow_newline: bool,
+) -> std::result::Result<String, (u16, Value)> {
+    let text = body
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| fail(400, "bad_request", "commit message and title are required"))?;
+    if text.trim().is_empty() {
+        return Err(fail(
+            400,
+            "bad_request",
+            "commit message and title must not be empty",
+        ));
+    }
+    let bad = text
+        .chars()
+        .any(|c| c == '\0' || (c.is_control() && c != '\t' && (c != '\n' || !allow_newline)));
+    if bad {
+        return Err(fail(
+            400,
+            "bad_request",
+            "commit message and title must not contain control characters",
+        ));
+    }
+    Ok(text.to_string())
+}
+
+pub fn validate_head_branch(head: &str, base: &str) -> std::result::Result<(), (u16, Value)> {
+    let head = head.trim();
+    if let Err(err) = ref_format(head) {
+        return Err(fail(400, "bad_branch", &err));
+    }
+    if head.eq_ignore_ascii_case(base.trim())
+        || head.eq_ignore_ascii_case("main")
+        || head.eq_ignore_ascii_case("master")
+    {
+        return Err(fail(
+            400,
+            "bad_branch",
+            "head branch must not be the base branch, main, or master",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_base_branch(base: &str) -> std::result::Result<(), (u16, Value)> {
+    ref_format(base.trim()).map_err(|err| fail(400, "bad_branch", &err))
+}
+
+fn ref_format(name: &str) -> std::result::Result<(), String> {
+    if mount::validate_clone_branch(name).is_err() {
+        return Err("invalid branch name".into());
+    }
+    if name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with('.')
+        || name.ends_with(".lock")
+        || name.contains("//")
+        || name == "@"
+        || name
+            .chars()
+            .any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '['))
+    {
+        return Err("invalid branch name".into());
+    }
+    for part in name.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.starts_with('.') {
+            return Err("invalid branch name".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn revision_gate(
+    view: &Value,
+    project_id: &str,
+    revision: u32,
+    worktree_hash: &str,
+) -> std::result::Result<(), (u16, Value)> {
+    if view.get("project_id").and_then(Value::as_str) != Some(project_id) {
+        return Err(fail(404, "not_found", "revision is not in this project"));
+    }
+    if view.get("revision").and_then(Value::as_u64) != Some(u64::from(revision)) {
+        return Err(fail(404, "not_found", "revision not found"));
+    }
+    let status = view.get("status").and_then(Value::as_str).unwrap_or("");
+    if status != "approved" {
+        return Err(fail(
+            409,
+            "not_approved",
+            "revision must be approved before creating a pull request",
+        ));
+    }
+    let frozen = view.get("tree_hash").and_then(Value::as_str).unwrap_or("");
+    if frozen.is_empty() || frozen != worktree_hash || view_dirty(view) {
+        return Err(fail(
+            409,
+            "tree_mismatch",
+            "worktree_hash does not match the approved revision",
+        ));
+    }
+    Ok(())
+}
+
+fn view_dirty(view: &Value) -> bool {
+    view.get("working_tree_dirty")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+fn review_json(result: Result<(u16, Value)>) -> std::result::Result<Value, (u16, Value)> {
+    match result {
+        Ok((status, body)) if (200..300).contains(&status) => Ok(body),
+        Ok((status, body)) => Err((status, public_error(status, &body))),
+        Err(err) => Err(control_error(&err)),
+    }
+}
+
+fn public_error(status: u16, body: &Value) -> Value {
+    let reason = body
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or(if status == 409 { "conflict" } else { "control" });
+    let error = body
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("review request failed");
+    json!({ "ok": false, "reason": reason, "error": error })
+}
+
+fn control_error(err: &anyhow::Error) -> (u16, Value) {
+    if let Some(surface) = err.downcast_ref::<SurfaceError>() {
+        return (surface.status, public_error(surface.status, &surface.body));
+    }
+    fail(502, "control", "could not reach the review surface")
+}
+
+fn app_bound(installs: &InstallationStore, owner: &str, repo: &str) -> bool {
+    let Some(record) = installs.record() else {
+        return false;
+    };
+    let full = format!("{owner}/{repo}");
+    record.repos.iter().any(|item| item == &full)
+}
+
+fn attribution(installs: &InstallationStore, owner: &str, repo: &str) -> Option<(String, String)> {
+    let record = installs.record()?;
+    let full = format!("{owner}/{repo}");
+    if !record.repos.iter().any(|item| item == &full) {
+        return None;
+    }
+    let name = one_line(&record.name)?;
+    let email = one_line(&record.email)?;
+    if !email.contains('@') || email.contains(' ') {
+        return None;
+    }
+    Some((name, email))
+}
+
+fn one_line(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().any(|c| c.is_control() || c == '<' || c == '>') {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+struct PublishFile {
+    path: String,
+    mode: String,
+    content_base64: String,
+}
+
+async fn publish(
+    api_base: &str,
+    token: &ResolvedToken,
+    owner: &str,
+    repo: &str,
+    fields: &Fields,
+    snapshot: &Value,
+    attribution: Option<&(String, String)>,
+) -> std::result::Result<Value, (u16, Value)> {
+    let base_sha = snapshot
+        .get("base_sha")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !is_git_sha(base_sha) {
+        return Err(fail(
+            409,
+            "no_base",
+            "the approved revision has no git commit to branch from",
+        ));
+    }
+    let files = read_files(snapshot)?;
+    let deleted = read_deleted(snapshot)?;
+    if files.is_empty() && deleted.is_empty() {
+        return Err(fail(
+            409,
+            "empty_diff",
+            "the approved revision has no changes",
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|_| fail(502, "github", "could not start the GitHub client"))?;
+    let commit_obj = github_send(
+        &client,
+        api_base,
+        token,
+        "GET",
+        &format!("/repos/{owner}/{repo}/git/commits/{base_sha}"),
+        None,
+    )
+    .await?;
+    let tree_sha = commit_obj
+        .get("tree")
+        .and_then(|tree| tree.get("sha"))
+        .and_then(Value::as_str)
+        .filter(|sha| is_git_sha(sha))
+        .ok_or_else(|| fail(502, "github", "base commit did not include a tree"))?;
+    let mut tree = Vec::new();
+    for file in &files {
+        let blob = github_send(
+            &client,
+            api_base,
+            token,
+            "POST",
+            &format!("/repos/{owner}/{repo}/git/blobs"),
+            Some(json!({
+                "content": file.content_base64,
+                "encoding": "base64",
+            })),
+        )
+        .await?;
+        let sha = blob
+            .get("sha")
+            .and_then(Value::as_str)
+            .filter(|sha| is_git_sha(sha))
+            .ok_or_else(|| fail(502, "github", "blob response did not include a sha"))?;
+        tree.push(json!({
+            "path": file.path,
+            "mode": file.mode,
+            "type": "blob",
+            "sha": sha,
+        }));
+    }
+    for path in &deleted {
+        tree.push(json!({
+            "path": path,
+            "mode": "100644",
+            "type": "blob",
+            "sha": null,
+        }));
+    }
+    let created_tree = github_send(
+        &client,
+        api_base,
+        token,
+        "POST",
+        &format!("/repos/{owner}/{repo}/git/trees"),
+        Some(json!({ "base_tree": tree_sha, "tree": tree })),
+    )
+    .await?;
+    let new_tree = created_tree
+        .get("sha")
+        .and_then(Value::as_str)
+        .filter(|sha| is_git_sha(sha))
+        .ok_or_else(|| fail(502, "github", "tree response did not include a sha"))?;
+    let message = commit_message(&fields.commit_message, fields.revision, attribution);
+    let commit = github_send(
+        &client,
+        api_base,
+        token,
+        "POST",
+        &format!("/repos/{owner}/{repo}/git/commits"),
+        Some(json!({
+            "message": message,
+            "tree": new_tree,
+            "parents": [base_sha],
+        })),
+    )
+    .await?;
+    let commit_sha = commit
+        .get("sha")
+        .and_then(Value::as_str)
+        .filter(|sha| is_git_sha(sha))
+        .ok_or_else(|| fail(502, "github", "commit response did not include a sha"))?
+        .to_string();
+    let branch_ref = format!("refs/heads/{}", fields.head_branch);
+    match github_send(
+        &client,
+        api_base,
+        token,
+        "POST",
+        &format!("/repos/{owner}/{repo}/git/refs"),
+        Some(json!({ "ref": branch_ref, "sha": commit_sha })),
+    )
+    .await
+    {
+        Err((409, _)) => return Err(fail(409, "branch_exists", "that branch already exists")),
+        Err(other) => return Err(other),
+        Ok(_) => {}
+    }
+    let pr = github_send(
+        &client,
+        api_base,
+        token,
+        "POST",
+        &format!("/repos/{owner}/{repo}/pulls"),
+        Some(json!({
+            "title": fields.title,
+            "body": fields.body,
+            "head": fields.head_branch,
+            "base": fields.base_branch,
+            "draft": fields.draft,
+        })),
+    )
+    .await?;
+    let pr_number = pr.get("number").and_then(Value::as_u64).unwrap_or(0);
+    let pr_url = pr
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if pr_number == 0 || pr_url.is_empty() {
+        return Err(fail(502, "github", "pull request response was incomplete"));
+    }
+    Ok(json!({
+        "ok": true,
+        "revision": fields.revision,
+        "branch": fields.head_branch,
+        "commit_sha": commit_sha,
+        "pr_number": pr_number,
+        "pr_url": pr_url,
+        "draft": pr.get("draft").and_then(Value::as_bool).unwrap_or(fields.draft),
+    }))
+}
+
+fn commit_message(message: &str, revision: u32, attribution: Option<&(String, String)>) -> String {
+    let mut out = message.trim_end().to_string();
+    if let Some((name, email)) = attribution {
+        if !out.contains("Co-authored-by:") {
+            out.push_str(&format!("\n\nCo-authored-by: {name} <{email}>"));
+        }
+    }
+    out.push_str(&format!("\n\nPetard-Revision: {revision}\n"));
+    out
+}
+
+fn read_files(snapshot: &Value) -> std::result::Result<Vec<PublishFile>, (u16, Value)> {
+    let Some(items) = snapshot.get("files").and_then(Value::as_array) else {
+        return Err(fail(502, "export", "export snapshot has no files list"));
+    };
+    let mut files = Vec::new();
+    for item in items {
+        let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+        if !export_path_ok(path) {
+            return Err(fail(400, "bad_path", "export path was rejected"));
+        }
+        let mode = item.get("mode").and_then(Value::as_str).unwrap_or("");
+        if !matches!(mode, "100644" | "100755" | "120000") {
+            return Err(fail(400, "bad_path", "export file mode was rejected"));
+        }
+        let encoded = item
+            .get("content_base64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail(502, "export", "export file was missing content"))?;
+        let bytes = mount::decode_base64(encoded)
+            .map_err(|_| fail(502, "export", "export file was not valid base64"))?;
+        let expected = item.get("sha256").and_then(Value::as_str).unwrap_or("");
+        if sha256_hex(&bytes) != expected {
+            return Err(fail(
+                409,
+                "sha256_mismatch",
+                "export file sha256 did not match its bytes",
+            ));
+        }
+        files.push(PublishFile {
+            path: path.to_string(),
+            mode: mode.to_string(),
+            content_base64: encoded.to_string(),
+        });
+    }
+    Ok(files)
+}
+
+fn read_deleted(snapshot: &Value) -> std::result::Result<Vec<String>, (u16, Value)> {
+    let Some(items) = snapshot.get("deleted").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let path = item.as_str().unwrap_or("");
+        if !export_path_ok(path) {
+            return Err(fail(400, "bad_path", "deleted path was rejected"));
+        }
+        out.push(path.to_string());
+    }
+    Ok(out)
+}
+
+fn export_path_ok(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') {
+        return false;
+    }
+    let lowered = path.replace('\\', "/");
+    if lowered
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return false;
+    }
+    let folded = lowered.to_ascii_lowercase();
+    !folded.starts_with(".git/") && folded != ".git" && !folded.contains("/.git/")
+}
+
+fn is_git_sha(text: &str) -> bool {
+    (text.len() == 40 || text.len() == 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, data)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+async fn github_send(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &ResolvedToken,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> std::result::Result<Value, (u16, Value)> {
+    let base = api_base.trim_end_matches('/');
+    let url = format!("{base}{path}");
+    if !bearer_stays_on_api_host(api_base, &url) {
+        return Err(fail(
+            502,
+            "github",
+            "refusing to send the GitHub token to a different host",
+        ));
+    }
+    let mut request = client
+        .request(method.parse().unwrap_or(reqwest::Method::GET), &url)
+        .header(ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+        .header(AUTHORIZATION, format!("Bearer {}", token.as_str()));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|_| fail(502, "github", "GitHub request failed"))?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(fail(502, "redirect", "GitHub returned a redirect"));
+    }
+    let value = response.json::<Value>().await.unwrap_or(Value::Null);
+    if status.as_u16() == 422 && path.ends_with("/git/refs") {
+        return Err(fail(409, "branch_exists", "that branch already exists"));
+    }
+    if !status.is_success() {
+        return Err(fail(502, "github", "GitHub rejected the publish request"));
+    }
+    if value_contains_secret(&value, token.as_str()) {
+        return Err(fail(502, "github", "GitHub response included a secret"));
+    }
+    Ok(value)
+}
+
+fn bearer_stays_on_api_host(api_base: &str, url: &str) -> bool {
+    let Ok(base) = Url::parse(api_base) else {
+        return false;
+    };
+    let Ok(dest) = Url::parse(url) else {
+        return false;
+    };
+    dest.scheme() == base.scheme() && dest.host_str() == base.host_str()
+}
+
+fn value_contains_secret(value: &Value, secret: &str) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
+    match value {
+        Value::String(text) => text.contains(secret),
+        Value::Array(items) => items.iter().any(|item| value_contains_secret(item, secret)),
+        Value::Object(map) => map.values().any(|item| value_contains_secret(item, secret)),
+        _ => false,
+    }
+}
+
+pub fn parse_github_repo(source: &str) -> std::result::Result<(String, String), (u16, Value)> {
+    let source = source.trim();
+    let (owner, repo) = if let Some(rest) = source.strip_prefix("git@github.com:") {
+        split_owner_repo(rest)
+    } else if let Some(rest) = source.strip_prefix("ssh://git@github.com/") {
+        split_owner_repo(rest)
+    } else if let Some(rest) = source
+        .strip_prefix("https://github.com/")
+        .or_else(|| source.strip_prefix("http://github.com/"))
+    {
+        if source.contains('@') {
+            return Err(fail(
+                400,
+                "bad_repo",
+                "project source is not a GitHub repository",
+            ));
+        }
+        split_owner_repo(rest)
+    } else {
+        None
+    }
+    .ok_or_else(|| fail(400, "bad_repo", "project source is not a GitHub repository"))?;
+    validate_segment(&owner)?;
+    validate_segment(&repo)?;
+    Ok((owner, repo))
+}
+
+fn split_owner_repo(path: &str) -> Option<(String, String)> {
+    let path = path.trim().trim_matches('/');
+    let mut parts = path.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim().trim_end_matches(".git");
+    if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
+}
+
+fn validate_segment(value: &str) -> std::result::Result<(), (u16, Value)> {
+    if value == "."
+        || value == ".."
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(fail(
+            400,
+            "bad_repo",
+            "project source is not a GitHub repository",
+        ));
+    }
+    Ok(())
+}
+
+fn remember_pr(dir: &Path, revision: u32, published: &Value) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let path = dir.join(".petard").join("github_prs.json");
+    let mut current: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| json!({}));
+    if value_has_secret_key(&current) {
+        current = json!({});
+    }
+    current[revision.to_string()] = json!({
+        "pr_number": published.get("pr_number").cloned().unwrap_or(Value::Null),
+        "pr_url": published.get("pr_url").cloned().unwrap_or(Value::Null),
+        "branch": published.get("branch").cloned().unwrap_or(Value::Null),
+        "commit_sha": published.get("commit_sha").cloned().unwrap_or(Value::Null),
+    });
+    if value_has_secret_key(&current) {
+        return Err(anyhow!("pull request metadata must not contain a token"));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(&current)?;
+    std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+fn value_has_secret_key(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, child)| {
+            let folded = key.to_ascii_lowercase();
+            folded.contains("token")
+                || folded.contains("secret")
+                || folded.contains("private")
+                || folded == "jwt"
+                || folded == "pem"
+                || value_has_secret_key(child)
+        }),
+        Value::Array(items) => items.iter().any(value_has_secret_key),
+        _ => false,
+    }
+}
+
+fn scrub_secrets(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                let folded = key.to_ascii_lowercase();
+                if folded.contains("token")
+                    || folded.contains("secret")
+                    || folded.contains("private")
+                    || folded == "jwt"
+                    || folded == "pem"
+                {
+                    map.insert(key, Value::Null);
+                } else if let Some(child) = map.get_mut(&key) {
+                    scrub_secrets(child);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(scrub_secrets),
+        _ => {}
+    }
+}
+
+fn scrub_token(value: &mut Value, _secret: &str) {
+    scrub_secrets(value);
+}
+
+fn wipe_bytes(raw: &mut Vec<u8>, secret: &[u8]) {
+    if secret.len() < 8 {
+        return;
+    }
+    let mut index = 0;
+    while index + secret.len() <= raw.len() {
+        if &raw[index..index + secret.len()] == secret {
+            for byte in &mut raw[index..index + secret.len()] {
+                unsafe {
+                    std::ptr::write_volatile(byte, b'0');
+                }
+            }
+            index += secret.len();
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn fail(code: u16, reason: &str, error: &str) -> (u16, Value) {
+    (
+        code,
+        json!({
+            "ok": false,
+            "reason": reason,
+            "error": error,
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn approved_view(hash: &str) -> Value {
+        json!({
+            "project_id": "p1",
+            "revision": 4,
+            "status": "approved",
+            "tree_hash": hash,
+            "working_tree_dirty": false,
+        })
+    }
+
+    #[test]
+    fn gate_rejects_unapproved_and_mismatched_hashes() {
+        let hash = "5fbd6dc6aa6b";
+        assert!(revision_gate(&approved_view(hash), "p1", 4, hash).is_ok());
+        let proposed = json!({
+            "project_id": "p1",
+            "revision": 4,
+            "status": "proposed",
+            "tree_hash": hash,
+            "working_tree_dirty": false,
+        });
+        assert_eq!(revision_gate(&proposed, "p1", 4, hash).unwrap_err().0, 409);
+        let rejected = json!({
+            "project_id": "p1",
+            "revision": 4,
+            "status": "needs_revision",
+            "tree_hash": hash,
+            "working_tree_dirty": false,
+        });
+        assert_eq!(revision_gate(&rejected, "p1", 4, hash).unwrap_err().0, 409);
+        assert_eq!(
+            revision_gate(&approved_view(hash), "p1", 4, "other-hash")
+                .unwrap_err()
+                .0,
+            409
+        );
+        let dirty = json!({
+            "project_id": "p1",
+            "revision": 4,
+            "status": "approved",
+            "tree_hash": hash,
+            "working_tree_dirty": true,
+        });
+        assert_eq!(revision_gate(&dirty, "p1", 4, hash).unwrap_err().0, 409);
+    }
+
+    #[test]
+    fn head_branch_rejects_defaults_and_bad_refs() {
+        assert!(validate_head_branch("petard/rev-4-fix", "main").is_ok());
+        for bad in [
+            "main",
+            "master",
+            "MAIN",
+            "petard/../x",
+            "-flag",
+            "feature lock",
+        ] {
+            let err = validate_head_branch(bad, "develop").unwrap_err();
+            assert_eq!(err.0, 400, "{bad}");
+        }
+        assert_eq!(
+            validate_head_branch("develop", "develop").unwrap_err().0,
+            400
+        );
+    }
+
+    #[test]
+    fn request_fields_use_the_human_text_and_drop_the_token() {
+        let mut body = json!({
+            "revision": 4,
+            "worktree_hash": "5fbd6dc6aa6b",
+            "base_branch": "main",
+            "head_branch": "petard/rev-4-fix",
+            "commit_message": "Fix the gate",
+            "title": "Human title",
+            "body": "Human body\n\nCloses #160\n",
+            "draft": false,
+            "token": "ghp_request_must_not_remain",
+        });
+        let mut raw = serde_json::to_vec(&body).unwrap();
+        let secret = extract_token(&mut body, &mut raw).unwrap();
+        assert_eq!(secret, "ghp_request_must_not_remain");
+        assert!(body.get("token").unwrap().is_null());
+        assert!(!String::from_utf8_lossy(&raw).contains("ghp_request_must_not_remain"));
+        let fields = parse_fields(&body, None).unwrap();
+        assert_eq!(fields.title, "Human title");
+        assert_eq!(fields.body, "Human body\n\nCloses #160\n");
+        drop_secret(&mut Some(secret));
+    }
+
+    #[test]
+    fn sha256_matches_the_standard_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn tool_schema_has_no_pull_request_route() {
+        let names: Vec<String> = crate::provider::host_local_tool_schemas()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        for forbidden in [
+            "create_pr",
+            "github_pr",
+            "commit",
+            "git_push",
+            "export-files",
+        ] {
+            assert!(!names.iter().any(|name| name == forbidden), "{forbidden}");
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_walks_blob_tree_commit_ref_and_pr_without_a_checkout() {
+        let secret = "ghp_publish_must_stay_on_the_api";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+        tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                let _ = tx.send((path.clone(), req));
+                let resp = if path
+                    .ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                {
+                    r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#
+                } else if path.ends_with("/git/blobs") {
+                    r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#
+                } else if path.ends_with("/git/trees") {
+                    r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd"}"#
+                } else if path.ends_with("/git/commits") {
+                    r#"{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}"#
+                } else if path.ends_with("/git/refs") {
+                    r#"{"ref":"refs/heads/petard/rev-4-fix","object":{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}"#
+                } else if path.ends_with("/pulls") {
+                    r#"{"number":161,"html_url":"https://github.com/guzino/petard/pull/161","draft":false}"#
+                } else {
+                    r#"{"message":"no"}"#
+                };
+                let raw = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = stream.write_all(raw.as_bytes()).await;
+            }
+        });
+        let bytes = b"hello";
+        let snapshot = json!({
+            "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "worktree_hash": "5fbd6dc6aa6b",
+            "files": [{
+                "path": "src/main.rs",
+                "mode": "100644",
+                "encoding": "base64",
+                "content_base64": "aGVsbG8=",
+                "sha256": sha256_hex(bytes),
+            }],
+            "deleted": ["old.rs"],
+        });
+        let fields = Fields {
+            revision: 4,
+            worktree_hash: "5fbd6dc6aa6b".into(),
+            base_branch: "main".into(),
+            head_branch: "petard/rev-4-fix".into(),
+            commit_message: "Fix the gate".into(),
+            title: "Human title".into(),
+            body: "Human body".into(),
+            draft: false,
+        };
+        let token = ResolvedToken::new(secret.to_string(), TokenSource::OneShotRequest, None);
+        let published = publish(
+            &format!("http://{addr}"),
+            &token,
+            "guzino",
+            "petard",
+            &fields,
+            &snapshot,
+            Some(&("Ada".into(), "ada@example.com".into())),
+        )
+        .await
+        .unwrap();
+        drop(token);
+        assert_eq!(published["pr_number"], 161);
+        assert_eq!(
+            published["pr_url"],
+            "https://github.com/guzino/petard/pull/161"
+        );
+        assert_eq!(
+            published["commit_sha"],
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        );
+        assert!(!published.to_string().contains(secret));
+        let mut saw_commit = false;
+        let mut paths = Vec::new();
+        while let Ok((path, req)) = rx.try_recv() {
+            assert!(req.to_ascii_lowercase().contains("authorization: bearer "));
+            assert!(!req.contains("git clone"));
+            if path.ends_with("/git/commits") && req.contains("Petard-Revision: 4") {
+                saw_commit = true;
+                assert!(req.contains("Co-authored-by: Ada <ada@example.com>"));
+                assert!(req.contains("Human title") == false || path.ends_with("/pulls"));
+            }
+            if path.ends_with("/git/trees") {
+                assert!(req.contains("\"sha\":null") || req.contains("\"sha\": null"));
+            }
+            paths.push(path);
+        }
+        assert!(saw_commit, "{paths:?}");
+        assert!(paths.iter().any(|path| path.ends_with("/git/blobs")));
+        assert!(paths.iter().any(|path| path.ends_with("/pulls")));
+    }
+
+    #[tokio::test]
+    async fn an_existing_branch_is_a_conflict() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("");
+                let (status, resp) = if path.ends_with("/git/refs") {
+                    (422, r#"{"message":"Reference already exists"}"#)
+                } else if path.contains("/git/commits/") {
+                    (
+                        200,
+                        r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#,
+                    )
+                } else if path.ends_with("/git/blobs") {
+                    (201, r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#)
+                } else if path.ends_with("/git/trees") {
+                    (201, r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd"}"#)
+                } else {
+                    (201, r#"{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}"#)
+                };
+                let raw = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = stream.write_all(raw.as_bytes()).await;
+            }
+        });
+        let bytes = b"hello";
+        let snapshot = json!({
+            "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "files": [{
+                "path": "src/main.rs",
+                "mode": "100644",
+                "content_base64": "aGVsbG8=",
+                "sha256": sha256_hex(bytes),
+            }],
+            "deleted": [],
+        });
+        let fields = Fields {
+            revision: 4,
+            worktree_hash: "5fbd6dc6aa6b".into(),
+            base_branch: "main".into(),
+            head_branch: "petard/rev-4-fix".into(),
+            commit_message: "Fix".into(),
+            title: "Fix".into(),
+            body: String::new(),
+            draft: false,
+        };
+        let token = ResolvedToken::new(
+            "ghp_branch_exists".into(),
+            TokenSource::OneShotRequest,
+            None,
+        );
+        let err = publish(
+            &format!("http://{addr}"),
+            &token,
+            "guzino",
+            "petard",
+            &fields,
+            &snapshot,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, 409);
+        assert_eq!(err.1["reason"], "branch_exists");
+        assert!(!err.1.to_string().contains("ghp_branch_exists"));
+    }
+
+    #[test]
+    fn metadata_file_has_the_pull_request_and_no_token() {
+        let dir = std::env::temp_dir().join(format!("petard-pr-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let published = json!({
+            "pr_number": 161,
+            "pr_url": "https://github.com/guzino/petard/pull/161",
+            "branch": "petard/rev-4-fix",
+            "commit_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "token": "ghp_should_not_land",
+        });
+        remember_pr(&dir, 4, &published).unwrap();
+        let text = std::fs::read_to_string(dir.join(".petard").join("github_prs.json")).unwrap();
+        assert!(text.contains("https://github.com/guzino/petard/pull/161"));
+        assert!(!text.contains("ghp_should_not_land"));
+        assert!(!text.contains("token"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

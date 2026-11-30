@@ -331,10 +331,26 @@ pub async fn fetch_export_files(
     revision: u32,
     worktree_hash: &str,
 ) -> Result<Value> {
+    expect_ok(fetch_export_files_response(base, project_id, revision, worktree_hash).await?)
+}
+
+/// Approved revision view. The request carries no GitHub token.
+pub async fn fetch_review_view(base: &str, revision: u32) -> Result<(u16, Value)> {
+    let path = format!("/api/review?scope=cumulative&rev={revision}");
+    request_json(base, "GET", &path, None, REQUEST_TIMEOUT, None).await
+}
+
+/// Approved file snapshot, including a non-2xx status. The request carries no GitHub token.
+pub async fn fetch_export_files_response(
+    base: &str,
+    project_id: &str,
+    revision: u32,
+    worktree_hash: &str,
+) -> Result<(u16, Value)> {
     let path = format!(
         "/review/revisions/{revision}/export-files?project_id={project_id}&worktree_hash={worktree_hash}"
     );
-    expect_ok(request_json(base, "GET", &path, None, REQUEST_TIMEOUT, None).await?)
+    request_json(base, "GET", &path, None, REQUEST_TIMEOUT, None).await
 }
 
 pub async fn fetch_constraints(base: &str) -> Result<ConstraintSet> {
