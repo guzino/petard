@@ -15,6 +15,7 @@ pub struct PrDraft {
     pub title: String,
     pub body: String,
     pub draft: bool,
+    pub update_existing: bool,
 }
 
 pub fn is_github_source(source: &str) -> bool {
@@ -71,7 +72,24 @@ pub fn pr_defaults(view: &ProjectionViewDto, base_branch: &str) -> PrDraft {
         title: title.clone(),
         body: default_body(view, &title),
         draft: false,
+        update_existing: false,
     }
+}
+
+pub fn pr_defaults_with_branch(
+    view: &ProjectionViewDto,
+    base_branch: &str,
+    last_published_branch: Option<&str>,
+) -> PrDraft {
+    let mut draft = pr_defaults(view, base_branch);
+    if let Some(branch) = last_published_branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && *b != draft.base_branch)
+    {
+        draft.head_branch = branch.to_string();
+        draft.update_existing = true;
+    }
+    draft
 }
 
 /// The JSON Commit posts. Title, body, and draft are omitted so the host stops
@@ -88,6 +106,7 @@ pub fn confirmed_commit_request(
         "base_branch": draft.base_branch,
         "head_branch": draft.head_branch,
         "commit_message": draft.commit_message,
+        "update_existing": draft.update_existing,
     });
     attach_token(&mut body, token);
     body
@@ -106,6 +125,7 @@ pub fn confirmed_request(draft: &PrDraft, view: &ProjectionViewDto, token: Optio
         "title": draft.title,
         "body": draft.body,
         "draft": draft.draft,
+        "update_existing": draft.update_existing,
     });
     attach_token(&mut body, token);
     body
@@ -260,5 +280,33 @@ mod tests {
             "https://user:ghp_secret@github.com/guzino/petard.git"
         ));
         assert!(!is_github_source("https://example.com/guzino/petard"));
+    }
+
+    #[test]
+    fn defaults_with_branch_reuses_last_published_branch_and_enables_update_existing() {
+        let mut view = ProjectionViewDto::default();
+        view.revision = 2;
+        view.tree_hash = "abc123def456".into();
+        view.provenance.summary = "Follow up fix".into();
+
+        let fresh = pr_defaults_with_branch(&view, "main", None);
+        assert_eq!(fresh.head_branch, "petard/rev-2-follow-up-fix");
+        assert!(!fresh.update_existing);
+
+        let reused = pr_defaults_with_branch(&view, "main", Some("fix/open-pr"));
+        assert_eq!(reused.head_branch, "fix/open-pr");
+        assert!(reused.update_existing);
+        assert_eq!(
+            confirmed_commit_request(&reused, &view, None)["update_existing"],
+            true
+        );
+        assert_eq!(
+            confirmed_request(&reused, &view, None)["update_existing"],
+            true
+        );
+
+        let base_ignored = pr_defaults_with_branch(&view, "main", Some("main"));
+        assert_eq!(base_ignored.head_branch, "petard/rev-2-follow-up-fix");
+        assert!(!base_ignored.update_existing);
     }
 }

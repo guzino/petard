@@ -623,6 +623,10 @@ pub fn percent_encode(input: &str) -> String {
 #[derive(Debug, Clone)]
 pub enum ReviewMutationOutcome {
     ToastOk(String),
+    Published {
+        message: String,
+        branch: String,
+    },
     ToastErr(String),
     StaleApprove(StaleApproveErrorDto),
     PatchReady {
@@ -698,6 +702,7 @@ pub fn post_commit_async(
     base_branch: String,
     head_branch: String,
     commit_message: String,
+    update_existing: bool,
     dirty: Arc<AtomicBool>,
     inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
 ) {
@@ -711,6 +716,7 @@ pub fn post_commit_async(
                 &base_branch,
                 &head_branch,
                 &commit_message,
+                update_existing,
             );
             push_outcome(&inbox, Some(&dirty), outcome);
         })
@@ -727,6 +733,7 @@ pub fn post_create_pr_async(
     title: String,
     body: String,
     draft: bool,
+    update_existing: bool,
     dirty: Arc<AtomicBool>,
     inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
 ) {
@@ -743,6 +750,7 @@ pub fn post_create_pr_async(
                 &title,
                 &body,
                 draft,
+                update_existing,
             );
             push_outcome(&inbox, Some(&dirty), outcome);
         })
@@ -756,9 +764,18 @@ fn commit_outcome(
     base_branch: &str,
     head_branch: &str,
     commit_message: &str,
+    update_existing: bool,
 ) -> ReviewMutationOutcome {
     let view = publish_view(project_id, revision, worktree_hash);
-    let draft_fields = publish_draft(base_branch, head_branch, commit_message, "", "", false);
+    let draft_fields = publish_draft(
+        base_branch,
+        head_branch,
+        commit_message,
+        "",
+        "",
+        false,
+        update_existing,
+    );
     let token = github_publish_token();
     let payload = crate::review::pr::confirmed_commit_request(
         &draft_fields,
@@ -776,10 +793,22 @@ fn commit_outcome(
                 .get("branch")
                 .and_then(|item| item.as_str())
                 .unwrap_or(head_branch);
+            let updated = value
+                .get("updated_existing")
+                .and_then(|item| item.as_bool())
+                .unwrap_or(false);
             if sha.is_empty() || value.get("pr_url").and_then(|item| item.as_str()).is_some() {
                 ReviewMutationOutcome::ToastErr("Commit did not return a commit".into())
             } else {
-                ReviewMutationOutcome::ToastOk(format!("Committed {sha} on {branch}"))
+                let verb = if updated {
+                    "Updated branch"
+                } else {
+                    "Committed"
+                };
+                ReviewMutationOutcome::Published {
+                    message: format!("{verb} {branch} ({sha})"),
+                    branch: branch.to_string(),
+                }
             }
         }
         Err(err) => ReviewMutationOutcome::ToastErr(github_failure("Commit", err)),
@@ -796,9 +825,18 @@ fn create_pr_outcome(
     title: &str,
     body: &str,
     draft: bool,
+    update_existing: bool,
 ) -> ReviewMutationOutcome {
     let view = publish_view(project_id, revision, worktree_hash);
-    let draft_fields = publish_draft(base_branch, head_branch, commit_message, title, body, draft);
+    let draft_fields = publish_draft(
+        base_branch,
+        head_branch,
+        commit_message,
+        title,
+        body,
+        draft,
+        update_existing,
+    );
     let token = github_publish_token();
     let payload = crate::review::pr::confirmed_request(
         &draft_fields,
@@ -810,12 +848,28 @@ fn create_pr_outcome(
         Ok(value) => {
             let number = value.get("pr_number").and_then(|v| v.as_u64()).unwrap_or(0);
             let link = value.get("pr_url").and_then(|v| v.as_str()).unwrap_or("");
+            let branch = value
+                .get("branch")
+                .and_then(|v| v.as_str())
+                .unwrap_or(head_branch);
+            let already_open = value
+                .get("already_open")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if link.is_empty() || number == 0 {
                 ReviewMutationOutcome::ToastErr(
                     "Commit and pull request did not return a link".into(),
                 )
             } else {
-                ReviewMutationOutcome::ToastOk(format!("Opened pull request #{number}: {link}"))
+                let verb = if already_open {
+                    "Updated pull request"
+                } else {
+                    "Opened pull request"
+                };
+                ReviewMutationOutcome::Published {
+                    message: format!("{verb} #{number}: {link}"),
+                    branch: branch.to_string(),
+                }
             }
         }
         Err(err) => ReviewMutationOutcome::ToastErr(github_failure("Commit and pull request", err)),
@@ -838,6 +892,7 @@ fn publish_draft(
     title: &str,
     body: &str,
     draft: bool,
+    update_existing: bool,
 ) -> crate::review::pr::PrDraft {
     crate::review::pr::PrDraft {
         base_branch: base_branch.to_string(),
@@ -846,6 +901,7 @@ fn publish_draft(
         title: title.to_string(),
         body: body.to_string(),
         draft,
+        update_existing,
     }
 }
 

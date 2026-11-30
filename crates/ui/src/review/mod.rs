@@ -167,6 +167,7 @@ pub enum ReviewAction {
         base_branch: String,
         head_branch: String,
         commit_message: String,
+        update_existing: bool,
     },
     /// Human confirm of Commit and Create PR. The token is not stored here.
     CreatePr {
@@ -179,6 +180,7 @@ pub enum ReviewAction {
         title: String,
         body: String,
         draft: bool,
+        update_existing: bool,
     },
     Refresh,
 }
@@ -238,6 +240,10 @@ pub struct ReviewViewState {
     pub pr_title: String,
     pub pr_body: String,
     pub pr_draft: bool,
+    pub pr_update_existing: bool,
+    /// Last branch published via Commit or Commit and Create PR, so follow-up commits
+    /// or opening a PR after Commit default to updating that branch.
+    pub last_published_branch: Option<String>,
     // Mutation status & 409 stale banner.
     pub stale_approve_error: Option<StaleApproveErrorDto>,
     pub action_in_flight: bool,
@@ -300,6 +306,8 @@ impl Default for ReviewViewState {
             pr_title: String::new(),
             pr_body: String::new(),
             pr_draft: false,
+            pr_update_existing: false,
+            last_published_branch: None,
             stale_approve_error: None,
             action_in_flight: false,
             action_feedback: None,
@@ -396,19 +404,29 @@ impl ReviewViewState {
         self.pr_title.clear();
         self.pr_body.clear();
         self.pr_draft = false;
+        self.pr_update_existing = false;
     }
 
     pub fn open_commit_form(&mut self, view: &ProjectionViewDto) {
-        let draft = pr::pr_defaults(view, &self.default_base_branch);
+        let draft = pr::pr_defaults_with_branch(
+            view,
+            &self.default_base_branch,
+            self.last_published_branch.as_deref(),
+        );
         self.close_inline_forms();
         self.pr_base = draft.base_branch;
         self.pr_head = draft.head_branch;
         self.pr_message = draft.commit_message;
+        self.pr_update_existing = draft.update_existing;
         self.commit_open = true;
     }
 
     pub fn open_pr_form(&mut self, view: &ProjectionViewDto) {
-        let draft = pr::pr_defaults(view, &self.default_base_branch);
+        let draft = pr::pr_defaults_with_branch(
+            view,
+            &self.default_base_branch,
+            self.last_published_branch.as_deref(),
+        );
         self.close_inline_forms();
         self.pr_base = draft.base_branch;
         self.pr_head = draft.head_branch;
@@ -416,6 +434,7 @@ impl ReviewViewState {
         self.pr_title = draft.title;
         self.pr_body = draft.body;
         self.pr_draft = draft.draft;
+        self.pr_update_existing = draft.update_existing;
         self.pr_open = true;
     }
 
@@ -547,6 +566,13 @@ impl ReviewViewState {
                 self.stale_approve_error = None;
                 self.action_feedback = Some((false, msg));
             }
+            ReviewMutationOutcome::Published { message, branch } => {
+                self.stale_approve_error = None;
+                if !branch.trim().is_empty() {
+                    self.last_published_branch = Some(branch);
+                }
+                self.action_feedback = Some((false, message));
+            }
             ReviewMutationOutcome::DeletedLast { deleted, latest } => {
                 self.stale_approve_error = None;
                 self.action_feedback = Some((false, "Deleted the latest revision".into()));
@@ -661,6 +687,7 @@ impl ReviewViewState {
                 base_branch,
                 head_branch,
                 commit_message,
+                update_existing,
             } => {
                 self.action_in_flight = true;
                 feed::post_commit_async(
@@ -670,6 +697,7 @@ impl ReviewViewState {
                     base_branch,
                     head_branch,
                     commit_message,
+                    update_existing,
                     Arc::clone(dirty),
                     inbox,
                 );
@@ -684,6 +712,7 @@ impl ReviewViewState {
                 title,
                 body,
                 draft,
+                update_existing,
             } => {
                 self.action_in_flight = true;
                 feed::post_create_pr_async(
@@ -696,6 +725,7 @@ impl ReviewViewState {
                     title,
                     body,
                     draft,
+                    update_existing,
                     Arc::clone(dirty),
                     inbox,
                 );

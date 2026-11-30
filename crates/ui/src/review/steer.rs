@@ -1124,6 +1124,12 @@ fn draw_commit_form(
             ui.add(egui::TextEdit::singleline(&mut state.pr_base).desired_width(f32::INFINITY));
             ui.label(RichText::new("Head branch").size(10.5).color(t.muted));
             ui.add(egui::TextEdit::singleline(&mut state.pr_head).desired_width(f32::INFINITY));
+            ui.checkbox(
+                &mut state.pr_update_existing,
+                RichText::new("Update existing branch (commit to an open PR)")
+                    .size(10.5)
+                    .color(t.ink),
+            );
             ui.label(RichText::new("Commit message").size(10.5).color(t.muted));
             ui.add(
                 egui::TextEdit::multiline(&mut state.pr_message)
@@ -1155,6 +1161,7 @@ fn draw_commit_form(
                         base_branch: state.pr_base.trim().to_string(),
                         head_branch: state.pr_head.trim().to_string(),
                         commit_message: state.pr_message.clone(),
+                        update_existing: state.pr_update_existing,
                     });
                     state.close_inline_forms();
                 }
@@ -1192,6 +1199,12 @@ fn draw_pr_form(
             ui.add(egui::TextEdit::singleline(&mut state.pr_base).desired_width(f32::INFINITY));
             ui.label(RichText::new("Head branch").size(10.5).color(t.muted));
             ui.add(egui::TextEdit::singleline(&mut state.pr_head).desired_width(f32::INFINITY));
+            ui.checkbox(
+                &mut state.pr_update_existing,
+                RichText::new("Update existing branch if already pushed")
+                    .size(10.5)
+                    .color(t.ink),
+            );
             ui.label(RichText::new("Commit message").size(10.5).color(t.muted));
             ui.add(
                 egui::TextEdit::multiline(&mut state.pr_message)
@@ -1243,6 +1256,7 @@ fn draw_pr_form(
                         title: state.pr_title.trim().to_string(),
                         body: state.pr_body.clone(),
                         draft: state.pr_draft,
+                        update_existing: state.pr_update_existing,
                     });
                     state.close_inline_forms();
                 }
