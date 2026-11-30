@@ -227,7 +227,8 @@ pub fn show_rich(
     if let Some(label) = thinking_label(msg, waiting_elapsed) {
         let key = format!("think:{msg_key}");
         let open = expanded_thinking.contains(&key);
-        let color = if waiting_elapsed.is_some() {
+        let waiting = waiting_elapsed.is_some();
+        let color = if waiting {
             let reduce = crate::motion::reduce_motion();
             let alpha = crate::motion::pulse_alpha(ui.input(|i| i.time), reduce);
             crate::motion::schedule_pulse(ui.ctx(), reduce);
@@ -242,14 +243,14 @@ pub fn show_rich(
             color,
             t.ink,
         );
-        if header_resp.clicked() && !msg.thinking.is_empty() {
+        if header_resp.clicked() && (!msg.thinking.is_empty() || waiting) {
             if open {
                 expanded_thinking.remove(&key);
             } else {
                 expanded_thinking.insert(key.clone());
             }
         }
-        if open && !msg.thinking.is_empty() {
+        if open && (!msg.thinking.is_empty() || waiting) {
             Frame::NONE
                 .fill(DETAIL_BG)
                 .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.30)))
@@ -259,6 +260,17 @@ pub fn show_rich(
                     ui.set_min_width(ui.available_width());
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
+                        if msg.thinking.is_empty() {
+                            ui.add(
+                                Label::new(
+                                    RichText::new("Waiting for model reasoning...")
+                                        .size(11.5)
+                                        .italics()
+                                        .color(t.muted),
+                                )
+                                .wrap(),
+                            );
+                        }
                         for seg in &msg.thinking {
                             if msg.thinking.len() > 1 {
                                 let meta = match seg.duration_ms {
@@ -776,5 +788,38 @@ mod tests {
                 assert!(links.is_empty());
             });
         });
+    }
+
+    #[test]
+    fn headless_timeline_renders_open_thinking_while_waiting_before_first_segment() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let msg = ChatMessage::local("assistant", "");
+        let mut exp_t = HashSet::from(["think:m1".to_string()]);
+        let mut exp_g = HashSet::new();
+        let mut exp_s = HashSet::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(760.0, 500.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let links = show_rich(
+                    ui,
+                    &t,
+                    "m1",
+                    &msg,
+                    Some(Duration::from_secs(2)),
+                    &mut exp_t,
+                    &mut exp_g,
+                    &mut exp_s,
+                );
+                assert!(links.is_empty());
+            });
+        });
+        assert!(exp_t.contains("think:m1"));
     }
 }

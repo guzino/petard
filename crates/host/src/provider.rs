@@ -124,6 +124,7 @@ impl TokenUsage {
         if out.reasoning_tokens.is_none() {
             out.reasoning_tokens = usage
                 .pointer("/completion_tokens_details/reasoning_tokens")
+                .or_else(|| usage.get("thoughts_token_count"))
                 .and_then(Value::as_u64)
                 .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         }
@@ -782,9 +783,61 @@ impl ModelConfig {
         !self.fast_model.is_empty() && self.fast_model != self.model
     }
 
+    /// Whether this config targets Gemini's OpenAI-compatible chat completions endpoint.
+    pub fn uses_gemini_thinking_config(&self) -> bool {
+        self.label == "gemini"
+            || self
+                .base_url
+                .to_ascii_lowercase()
+                .contains("generativelanguage.googleapis.com")
+    }
+
+    /// Gemini `extra_body.google.thinking_config` payload requesting thought summaries.
+    ///
+    /// On Gemini's OpenAI-compatible endpoint, top-level `reasoning_effort` enables internal
+    /// thinking without returning thought summaries (`include_thoughts` defaults to `false`),
+    /// and Google's API rejects sending both `reasoning_effort` and `thinking_config` together.
+    /// Gemini 2.5 uses `thinking_budget`; Gemini 3/4 use `thinking_level`.
+    pub fn gemini_thinking_config(&self) -> Option<Value> {
+        if !self.uses_gemini_thinking_config() {
+            return None;
+        }
+        let lower = self.model.trim().to_ascii_lowercase();
+        let bare = lower.rsplit('/').next().unwrap_or(&lower);
+        if bare.starts_with("gemini-1.") || bare.starts_with("gemini-2.0") {
+            return None;
+        }
+        let effort = self.reasoning_effort_for_request();
+        let mut tc = serde_json::Map::new();
+        tc.insert("include_thoughts".into(), json!(true));
+        if bare.starts_with("gemini-2.5") {
+            if let Some(level) = effort.as_deref() {
+                let budget: u32 = match level {
+                    "low" => 1024,
+                    "medium" => 8192,
+                    _ => 24576,
+                };
+                tc.insert("thinking_budget".into(), json!(budget));
+            }
+        } else if let Some(level) = effort.as_deref() {
+            let wire_level = if bare.starts_with("gemini-3") && level == "xhigh" {
+                "high"
+            } else {
+                level
+            };
+            tc.insert("thinking_level".into(), json!(wire_level));
+        }
+        Some(json!({
+            "google": {
+                "thinking_config": Value::Object(tc),
+            }
+        }))
+    }
+
     /// Reasoning effort for the model this config will call.
     /// xAI omits it for a non-reasoning model and whenever this call uses the fast model.
-    /// Gemini always sends it. `extra-high` goes out as `xhigh`.
+    /// Gemini omits it for legacy 1.x/2.0 models and maps `extra-high` to `xhigh` (sent via
+    /// `extra_body.google.thinking_config` with `include_thoughts: true`).
     pub fn reasoning_effort_for_request(&self) -> Option<String> {
         match self.label.as_str() {
             "xai" => {
@@ -799,6 +852,11 @@ impl ModelConfig {
                 Some(effort.to_string())
             }
             "gemini" => {
+                let lower = self.model.trim().to_ascii_lowercase();
+                let bare = lower.rsplit('/').next().unwrap_or(&lower);
+                if bare.starts_with("gemini-1.") || bare.starts_with("gemini-2.0") {
+                    return None;
+                }
                 let effort = if self.reasoning_effort.is_empty() {
                     DEFAULT_GEMINI_REASONING_EFFORT
                 } else {
@@ -920,6 +978,91 @@ pub struct CompletionOutcome {
     pub usage: Option<TokenUsage>,
 }
 
+/// Extract leading `<thought>...</thought>` blocks emitted by Gemini's OpenAI-compatible
+/// endpoint when `include_thoughts: true` is requested.
+///
+/// Only matched leading blocks are extracted so literal `<thought>` mentions in prose or
+/// code blocks (or unclosed truncated tags) are left untouched.
+fn split_leading_thought_tags(raw: &str) -> (Option<String>, Option<String>) {
+    let mut thoughts = Vec::new();
+    let mut rest = raw;
+    loop {
+        let trimmed = rest.trim_start();
+        let Some(after_open) = trimmed.strip_prefix("<thought>") else {
+            break;
+        };
+        let Some(close_idx) = after_open.find("</thought>") else {
+            break;
+        };
+        let thought = after_open[..close_idx].trim();
+        if !thought.is_empty() {
+            thoughts.push(thought.to_string());
+        }
+        rest = &after_open[close_idx + "</thought>".len()..];
+    }
+    if thoughts.is_empty() && rest.len() == raw.len() {
+        return (Some(raw.to_string()), None);
+    }
+    let remaining = rest.trim_start_matches(['\r', '\n']);
+    let content = if remaining.trim().is_empty() {
+        None
+    } else {
+        Some(remaining.to_string())
+    };
+    let reasoning = (!thoughts.is_empty()).then(|| thoughts.join("\n\n"));
+    (content, reasoning)
+}
+
+fn extract_content_and_thoughts(message: &Value) -> (Option<String>, Option<String>) {
+    match message.get("content") {
+        Some(Value::String(s)) => split_leading_thought_tags(s),
+        Some(Value::Array(parts)) => {
+            let mut text_parts = Vec::new();
+            let mut thoughts = Vec::new();
+            for part in parts {
+                let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true)
+                    || matches!(
+                        part.get("type").and_then(Value::as_str),
+                        Some("thought" | "reasoning")
+                    );
+                let text = part
+                    .get("text")
+                    .or_else(|| part.get("thinking"))
+                    .and_then(Value::as_str);
+                if let Some(t) = text {
+                    if is_thought {
+                        let trimmed = t.trim();
+                        if !trimmed.is_empty() {
+                            thoughts.push(trimmed.to_string());
+                        }
+                    } else if !t.is_empty() {
+                        text_parts.push(t.to_string());
+                    }
+                }
+            }
+            let content = (!text_parts.is_empty()).then(|| text_parts.join(""));
+            let reasoning = (!thoughts.is_empty()).then(|| thoughts.join("\n\n"));
+            (content, reasoning)
+        }
+        _ => (None, None),
+    }
+}
+
+fn combine_reasoning(primary: Option<String>, secondary: Option<String>) -> Option<String> {
+    match (primary, secondary) {
+        (Some(a), Some(b)) => {
+            if a.trim() == b.trim() {
+                Some(a)
+            } else {
+                Some(format!("{a}\n\n{b}"))
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 pub fn parse_completion_response(parsed: &Value) -> Result<CompletionOutcome> {
     let choice = parsed
         .get("choices")
@@ -941,20 +1084,16 @@ pub fn parse_completion_response(parsed: &Value) -> Result<CompletionOutcome> {
         .and_then(|r| r.as_str())
         .unwrap_or("assistant")
         .to_string();
-    let content = message.get("content").and_then(|c| {
-        if c.is_null() {
-            None
-        } else {
-            c.as_str().map(str::to_string)
-        }
-    });
-    let reasoning = message
+    let (content, content_thoughts) = extract_content_and_thoughts(&message);
+    let explicit_reasoning = message
         .get("reasoning_content")
         .or_else(|| message.get("reasoning"))
+        .or_else(|| message.pointer("/extra_content/google/thought"))
         .and_then(|r| r.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let reasoning = combine_reasoning(explicit_reasoning, content_thoughts);
     let tool_calls = message.get("tool_calls").cloned().filter(|v| !v.is_null());
     let usage = parsed.get("usage").and_then(TokenUsage::from_wire);
 
@@ -992,6 +1131,30 @@ pub fn completion_request_body(
         body["tool_choice"] = json!("auto");
     }
     body
+}
+
+/// Provider-aware chat completions request body.
+///
+/// For Gemini thinking models this sends `extra_body.google.thinking_config` with
+/// `include_thoughts: true` and omits top-level `reasoning_effort` (Google rejects
+/// specifying both together). Other providers use top-level `reasoning_effort`.
+pub fn completion_request_body_for_config(
+    cfg: &ModelConfig,
+    messages: &[ChatMsg],
+    tools: &[Value],
+) -> Value {
+    if let Some(extra_body) = cfg.gemini_thinking_config() {
+        let mut body = completion_request_body(&cfg.model, messages, tools, None);
+        body["extra_body"] = extra_body;
+        body
+    } else {
+        completion_request_body(
+            &cfg.model,
+            messages,
+            tools,
+            cfg.reasoning_effort_for_request().as_deref(),
+        )
+    }
 }
 
 pub async fn chat_completions(
@@ -1080,12 +1243,7 @@ pub async fn chat_completions(
             )
         })?;
     let url = chat_completions_url(&cfg.base_url);
-    let body = completion_request_body(
-        &cfg.model,
-        messages,
-        tools,
-        cfg.reasoning_effort_for_request().as_deref(),
-    );
+    let body = completion_request_body_for_config(cfg, messages, tools);
 
     post_chat_completion(
         &url,
@@ -2445,6 +2603,205 @@ mod tests {
                 .and_then(|v| v.pointer("/google/thought_signature")),
             Some(&json!("sig"))
         );
+    }
+
+    #[test]
+    fn gemini_request_body_sends_thinking_config_with_include_thoughts_and_no_reasoning_effort() {
+        let msgs = vec![super::ChatMsg::user("explain".to_string())];
+        let mut cfg = ModelConfig::from_inputs(ModelInputs {
+            provider: "gemini",
+            api_key: Some("AIza-sentinel"),
+            base_url: None,
+            model: None,
+            fast_model: None,
+            reasoning_effort: None,
+            max_rounds: None,
+            scripted_opt_in: false,
+        });
+        let body = super::completion_request_body_for_config(&cfg, &msgs, &[]);
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+        assert_eq!(
+            body["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            "high"
+        );
+        assert_eq!(
+            body["extra_body"]["google"]["thinking_config"]["include_thoughts"],
+            true
+        );
+
+        // extra-high maps to xhigh on Gemini 4.
+        cfg.apply_public(&json!({"reasoning_effort": "xhigh"}))
+            .unwrap();
+        let body_xhigh = super::completion_request_body_for_config(&cfg, &msgs, &[]);
+        assert!(body_xhigh.get("reasoning_effort").is_none(), "{body_xhigh}");
+        assert_eq!(
+            body_xhigh["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            "xhigh"
+        );
+        assert_eq!(
+            body_xhigh["extra_body"]["google"]["thinking_config"]["include_thoughts"],
+            true
+        );
+
+        // Gemini 3 caps xhigh to high.
+        cfg.model = "gemini-3-flash-preview".into();
+        let body3 = super::completion_request_body_for_config(&cfg, &msgs, &[]);
+        assert!(body3.get("reasoning_effort").is_none(), "{body3}");
+        assert_eq!(
+            body3["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            "high"
+        );
+        assert_eq!(
+            body3["extra_body"]["google"]["thinking_config"]["include_thoughts"],
+            true
+        );
+
+        // Gemini 2.5 uses thinking_budget instead of thinking_level.
+        cfg.model = "gemini-2.5-pro".into();
+        cfg.reasoning_effort = "medium".into();
+        let body25 = super::completion_request_body_for_config(&cfg, &msgs, &[]);
+        assert!(body25.get("reasoning_effort").is_none(), "{body25}");
+        assert!(
+            body25["extra_body"]["google"]["thinking_config"]
+                .get("thinking_level")
+                .is_none(),
+            "{body25}"
+        );
+        assert_eq!(
+            body25["extra_body"]["google"]["thinking_config"]["thinking_budget"],
+            8192
+        );
+        assert_eq!(
+            body25["extra_body"]["google"]["thinking_config"]["include_thoughts"],
+            true
+        );
+
+        // Legacy Gemini 2.0 does not send thinking_config or reasoning_effort.
+        cfg.model = "gemini-2.0-flash".into();
+        let body20 = super::completion_request_body_for_config(&cfg, &msgs, &[]);
+        assert!(body20.get("reasoning_effort").is_none(), "{body20}");
+        assert!(body20.get("extra_body").is_none(), "{body20}");
+
+        // Non-Gemini (xAI) keeps top-level reasoning_effort with no extra_body.
+        let xai = ModelConfig::from_inputs(ModelInputs {
+            provider: "xai",
+            api_key: Some("xai-sentinel"),
+            base_url: None,
+            model: None,
+            fast_model: None,
+            reasoning_effort: Some("high"),
+            max_rounds: None,
+            scripted_opt_in: false,
+        });
+        let xai_body = super::completion_request_body_for_config(&xai, &msgs, &[]);
+        assert_eq!(xai_body["reasoning_effort"], "high");
+        assert!(xai_body.get("extra_body").is_none(), "{xai_body}");
+    }
+
+    #[test]
+    fn parse_completion_extracts_gemini_thought_tags_and_preserves_content() {
+        let resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "<thought>Check provider.rs first.\nLook at extra_body.</thought>\n\nHere is the answer."
+                }
+            }],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 150,
+                "thoughts_token_count": 30
+            }
+        });
+        let out = super::parse_completion_response(&resp).unwrap();
+        assert_eq!(
+            out.reasoning.as_deref(),
+            Some("Check provider.rs first.\nLook at extra_body.")
+        );
+        assert_eq!(out.message.content.as_deref(), Some("Here is the answer."));
+        assert_eq!(out.usage.unwrap().reasoning_tokens, Some(30));
+
+        // Multiple leading thought blocks on a tool-call round with no prose body.
+        let tool_resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "<thought>First step.</thought>\n<thought>Second step.</thought>",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "get_regs", "arguments": "{}" },
+                        "extra_content": { "google": { "thought_signature": "sig-abc" } }
+                    }]
+                }
+            }]
+        });
+        let tool_out = super::parse_completion_response(&tool_resp).unwrap();
+        assert_eq!(
+            tool_out.reasoning.as_deref(),
+            Some("First step.\n\nSecond step.")
+        );
+        assert_eq!(tool_out.message.content, None);
+        let calls = super::extract_tool_calls(&tool_out.message);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0]
+                .3
+                .as_ref()
+                .and_then(|v| v.pointer("/google/thought_signature")),
+            Some(&json!("sig-abc"))
+        );
+
+        // Mid-prose <thought> mentions and unclosed tags are left intact.
+        let literal = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Gemini wraps summaries in <thought>...</thought> tags."
+                }
+            }]
+        });
+        let lit_out = super::parse_completion_response(&literal).unwrap();
+        assert_eq!(lit_out.reasoning, None);
+        assert_eq!(
+            lit_out.message.content.as_deref(),
+            Some("Gemini wraps summaries in <thought>...</thought> tags.")
+        );
+
+        let unclosed = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "<thought>truncated reasoning without closing tag"
+                }
+            }]
+        });
+        let unclosed_out = super::parse_completion_response(&unclosed).unwrap();
+        assert_eq!(unclosed_out.reasoning, None);
+        assert_eq!(
+            unclosed_out.message.content.as_deref(),
+            Some("<thought>truncated reasoning without closing tag")
+        );
+
+        // Structured content parts with thought: true / type: "thought".
+        let parts_resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thought", "text": "Inspecting memory map." },
+                        { "type": "text", "text": "Done." }
+                    ]
+                }
+            }]
+        });
+        let parts_out = super::parse_completion_response(&parts_resp).unwrap();
+        assert_eq!(
+            parts_out.reasoning.as_deref(),
+            Some("Inspecting memory map.")
+        );
+        assert_eq!(parts_out.message.content.as_deref(), Some("Done."));
     }
 
     #[test]
