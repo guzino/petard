@@ -2554,7 +2554,9 @@ impl eframe::App for PetardApp {
             self.settings_modal.open
                 || self.state.modal_overlay()
                 || self.app_menu.open
-                || self.flow.is_some(),
+                || self.flow.is_some()
+                || self.review_view.commit_open
+                || self.review_view.pr_open,
         );
 
         let collapsed = review::should_collapse_nav(
