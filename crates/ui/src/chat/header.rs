@@ -103,14 +103,14 @@ fn buttons(m: &HeaderModel, tier: Tier) -> Vec<ButtonSpec> {
     }
     out.push(ButtonSpec {
         action: HeaderAction::New,
-        label: if compact { "" } else { "New" },
+        label: if compact { "" } else { "New Thread" },
         icon: ButtonIcon::Plus,
         enabled: m.reachable && m.has_project && !m.busy,
         primary: false,
         tooltip: if m.busy {
-            "Wait for the running turn to finish (or stop it) before starting a new chat"
+            "Wait for the running turn to finish (or stop it) before starting a new thread"
         } else {
-            "Start a fresh chat session in the open project"
+            "Start a fresh thread in this tab (clears current transcript)"
         },
     });
     out.push(ButtonSpec {
@@ -204,7 +204,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         synthesized = vec![AgentTabItem {
             id: "primary".into(),
             title: m.session_label.clone(),
-            role: if m.busy { "Running" } else { "Coordinator" }.into(),
+            role: String::new(),
             status: if m.busy {
                 AgentTabStatus::Running
             } else if m.has_messages {
@@ -224,7 +224,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
     let reduced = motion::reduce_motion();
     let now_t = ui.ctx().input(|i| i.time as f32);
 
-    // 1. Agent tabs (left cluster).
+    // 1. Agent tabs (left cluster, flush with `well_rect.left()`).
+    let inactive_tab_bg = Color32::from_rgb(0x13, 0x15, 0x20);
     for tab in tabs {
         let role_w = if tab.role.is_empty() {
             0.0
@@ -236,20 +237,39 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         } else {
             0.0
         };
-        let close_w = if tab.closable { 16.0 } else { 0.0 };
-        let lead_w = 20.0;
+        // Always reserve consistent close-button space on closable tabs (active & inactive)
+        // so tab widths never shift when switching tabs.
+        let close_w = if tab.closable { 20.0 } else { 0.0 };
+        let lead_w = 18.0;
         let pad_x = 11.0;
-        let max_tab_w = 272.0_f32;
+        let max_tab_w = 248.0_f32;
         let max_title_w = (max_tab_w - pad_x * 2.0 - lead_w - role_w - dbg_w - close_w).max(40.0);
         let display_title = truncate_title(ui, &tab.title, 12.5, max_title_w);
         let title_w = text_width(ui, &display_title, 12.5);
         let tab_w = (pad_x + lead_w + title_w + role_w + dbg_w + close_w + pad_x).min(max_tab_w);
-        let tab_rect =
-            Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(tab_w, PILL_H));
+
+        // Active tab extends flush down into `well_rect.top()` (1pt overlap eliminates any DPI seam)
+        // with rounded top corners and square bottom corners so it merges seamlessly with the dark
+        // `#08090D` workspace canvas. Inactive tabs sit neatly 3pt above the canvas as subtle pills.
+        let tab_rect = if tab.active {
+            Rect::from_min_max(
+                Pos2::new(x, rect.top()),
+                Pos2::new(x + tab_w, rect.bottom() + 1.0),
+            )
+        } else {
+            Rect::from_min_size(
+                Pos2::new(x, rect.bottom() - 3.0 - PILL_H),
+                Vec2::new(tab_w, PILL_H),
+            )
+        };
         if tab_rect.left() >= left_clip.right() {
             break;
         }
-        let clipped_tab = tab_rect.intersect(left_clip);
+        let tab_paint_clip = Rect::from_min_max(
+            left_clip.min,
+            Pos2::new(left_clip.max.x, rect.bottom() + 1.0),
+        );
+        let clipped_tab = tab_rect.intersect(tab_paint_clip);
         let tab_resp = ui
             .interact(
                 clipped_tab,
@@ -258,9 +278,10 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             )
             .on_hover_cursor(CursorIcon::PointingHand);
 
+        let content_cy = tab_rect.center().y;
         let close_rect = if tab.closable {
             Rect::from_center_size(
-                Pos2::new(tab_rect.right() - 12.0, tab_rect.center().y),
+                Pos2::new(tab_rect.right() - 14.0, content_cy),
                 Vec2::splat(16.0),
             )
         } else {
@@ -281,15 +302,39 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         };
 
         let hovered = tab_resp.hovered() || close_resp.as_ref().is_some_and(|r| r.hovered());
-        let p = ui.painter().with_clip_rect(left_clip);
+        let p = ui.painter().with_clip_rect(tab_paint_clip);
         if tab.active {
-            p.rect_filled(tab_rect, CornerRadius::same(8), palette::WELL_BG);
-        } else if hovered {
-            p.rect_filled(tab_rect, CornerRadius::same(8), palette::TAB_HOVER);
+            p.rect_filled(
+                tab_rect,
+                CornerRadius {
+                    nw: 9,
+                    ne: 9,
+                    sw: 0,
+                    se: 0,
+                },
+                palette::WELL_BG,
+            );
+            // Crisp subtle top violet accent bar anchors the active tab as the header's primary focus.
+            let bar_inset = 10.0_f32.min(tab_rect.width() * 0.25);
+            let accent_rect = Rect::from_min_max(
+                Pos2::new(tab_rect.left() + bar_inset, tab_rect.top()),
+                Pos2::new(tab_rect.right() - bar_inset, tab_rect.top() + 2.0),
+            );
+            p.rect_filled(accent_rect, CornerRadius::same(1), palette::VIOLET);
+        } else {
+            p.rect_filled(
+                tab_rect,
+                palette::R_CTRL,
+                if hovered {
+                    palette::TAB_HOVER
+                } else {
+                    inactive_tab_bg
+                },
+            );
         }
 
         // Leading icon: mini animated burning flame for active running tab, else status dot.
-        let lead_c = Pos2::new(tab_rect.left() + pad_x + 5.0, cy);
+        let lead_c = Pos2::new(tab_rect.left() + pad_x + 4.5, content_cy);
         if tab.active && tab.status == AgentTabStatus::Running {
             if !reduced {
                 ui.ctx().request_repaint_after(motion::PULSE_REPAINT);
@@ -324,9 +369,9 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         let title_col = if tab.active {
             palette::TEXT_HEADING
         } else if hovered {
-            palette::TEXT_SECONDARY
+            palette::TEXT_PRIMARY
         } else {
-            palette::TEXT_MUTED
+            palette::TEXT_SECONDARY
         };
         let title_clip = Rect::from_min_max(
             Pos2::new(tx, tab_rect.top()),
@@ -336,7 +381,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             ),
         );
         p.with_clip_rect(title_clip).text(
-            Pos2::new(tx, cy),
+            Pos2::new(tx, content_cy),
             Align2::LEFT_CENTER,
             &display_title,
             FontId::proportional(12.5),
@@ -346,7 +391,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
 
         if !tab.role.is_empty() {
             let rw = mono_width(ui, &tab.role, 10.5) + 12.0;
-            let r_rect = Rect::from_min_size(Pos2::new(tx, cy - 8.5), Vec2::new(rw, 17.0));
+            let r_rect = Rect::from_min_size(Pos2::new(tx, content_cy - 8.5), Vec2::new(rw, 17.0));
             let (r_bg, r_fg) = if tab.active {
                 (palette::VIOLET_TINT, palette::VIOLET_TEXT)
             } else {
@@ -365,7 +410,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
 
         if tab.holds_debugger_lease {
             let dw = mono_width(ui, "DBG", 9.5) + 8.0;
-            let d_rect = Rect::from_min_size(Pos2::new(tx, cy - 8.5), Vec2::new(dw, 17.0));
+            let d_rect = Rect::from_min_size(Pos2::new(tx, content_cy - 8.5), Vec2::new(dw, 17.0));
             p.rect_filled(d_rect, CornerRadius::same(4), palette::TEAL_TINT);
             p.text(
                 d_rect.center(),
@@ -377,18 +422,35 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         }
 
         if let Some(cr) = close_resp {
-            if hovered || tab.active {
-                palette::paint_glyph_icon(
-                    &p,
+            if cr.hovered() {
+                p.circle_filled(
                     close_rect.center(),
-                    palette::GlyphIcon::Close,
-                    if cr.hovered() {
-                        palette::TEXT_HEADING
+                    7.5,
+                    if tab.active {
+                        palette::SURFACE_2
                     } else {
-                        palette::TEXT_MUTED
+                        palette::SURFACE_3
                     },
                 );
             }
+            let close_col = if cr.hovered() {
+                palette::TEXT_HEADING
+            } else if tab.active || hovered {
+                palette::TEXT_SECONDARY
+            } else {
+                Color32::from_rgba_unmultiplied(
+                    palette::TEXT_SECONDARY.r(),
+                    palette::TEXT_SECONDARY.g(),
+                    palette::TEXT_SECONDARY.b(),
+                    130,
+                )
+            };
+            palette::paint_glyph_icon(
+                &p,
+                close_rect.center(),
+                palette::GlyphIcon::Close,
+                close_col,
+            );
             if cr.clicked() {
                 action = Some(HeaderAction::CloseTab(tab.id.clone()));
             }
@@ -401,14 +463,19 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         x = tab_rect.right() + GAP;
     }
 
-    // 2. Solid violet `+ Agent` pill button (`R_CTRL = 7`, `padding: 5px 10px`).
-    let add_label = if tier == Tier::Compact {
-        "+"
+    // 2. Quiet secondary `+ Agent` trigger (never loud solid violet so it never steals focus
+    // from the active tab or Petard title).
+    let add_label = if tier == Tier::Compact { "" } else { "Agent" };
+    let add_text_w = if add_label.is_empty() {
+        0.0
     } else {
-        "+ Agent"
+        text_width(ui, add_label, 11.8) + 4.0
     };
-    let add_w = text_width(ui, add_label, 12.0) + 20.0;
-    let add_rect = Rect::from_min_size(Pos2::new(x, cy - 13.5), Vec2::new(add_w, 27.0));
+    let add_w = (14.0 + add_text_w + 14.0).max(28.0);
+    let add_rect = Rect::from_min_size(
+        Pos2::new(x, rect.bottom() - 4.0 - 26.0),
+        Vec2::new(add_w, 26.0),
+    );
     if add_rect.right() <= left_clip.right() {
         let add_resp = ui
             .interact(
@@ -419,22 +486,30 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text("Open a new Agent tab");
         let p = ui.painter().with_clip_rect(left_clip);
-        p.rect_filled(
-            add_rect,
-            palette::R_CTRL,
-            if add_resp.hovered() {
-                palette::VIOLET_HOVER
-            } else {
-                palette::VIOLET
-            },
-        );
-        p.text(
-            add_rect.center(),
-            Align2::CENTER_CENTER,
-            add_label,
-            FontId::proportional(12.0),
-            Color32::WHITE,
-        );
+        let add_hovered = add_resp.hovered();
+        if add_hovered {
+            p.rect_filled(add_rect, palette::R_CTRL, palette::VIOLET_TINT);
+        }
+        let add_ink = if add_hovered {
+            palette::VIOLET_TEXT
+        } else {
+            palette::TEXT_SECONDARY
+        };
+        let plus_c = if add_label.is_empty() {
+            add_rect.center()
+        } else {
+            Pos2::new(add_rect.left() + 13.0, add_rect.center().y)
+        };
+        icons::paint_plus(&p, plus_c, add_ink);
+        if !add_label.is_empty() {
+            p.text(
+                Pos2::new(add_rect.left() + 23.0, add_rect.center().y),
+                Align2::LEFT_CENTER,
+                add_label,
+                FontId::proportional(11.8),
+                add_ink,
+            );
+        }
         if add_resp.clicked() {
             action = Some(HeaderAction::NewAgentTab);
         }
@@ -566,16 +641,18 @@ fn header_button(ui: &mut Ui, _t: &Tokens, r: Rect, spec: &ButtonSpec) -> Respon
     }
     let hovered = spec.enabled && resp.hovered();
     let ink = if !spec.enabled {
-        palette::TEXT_MUTED.gamma_multiply(0.55)
+        palette::TEXT_MUTED
     } else if spec.primary {
         Color32::WHITE
     } else if hovered {
         palette::TEXT_HEADING
     } else {
-        palette::TEXT_SECONDARY
+        palette::TEXT_PRIMARY
     };
     let p = ui.painter();
-    let fill = if spec.primary {
+    let fill = if !spec.enabled {
+        palette::SURFACE_1
+    } else if spec.primary {
         if hovered {
             palette::VIOLET_HOVER
         } else {
@@ -584,7 +661,7 @@ fn header_button(ui: &mut Ui, _t: &Tokens, r: Rect, spec: &ButtonSpec) -> Respon
     } else if hovered {
         palette::BTN_HOVER
     } else {
-        palette::TAB_HOVER
+        palette::SURFACE_2
     };
     p.rect_filled(r, palette::R_CTRL, fill);
 
@@ -731,5 +808,175 @@ mod tests {
         solo.debugger_lease_holder = Some("debugger-1".into());
         let r_worker = run_header(900.0, &solo);
         assert!(r_worker.len() > r_host.len());
+    }
+
+    #[test]
+    fn top_bar_active_tab_merges_into_canvas_and_add_agent_is_not_solid_violet() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let m = HeaderModel {
+            session_label: "petard".into(),
+            reachable: true,
+            has_project: true,
+            has_messages: true,
+            tabs: vec![
+                AgentTabItem {
+                    id: "primary".into(),
+                    title: "petard".into(),
+                    role: String::new(),
+                    status: AgentTabStatus::Ok,
+                    active: false,
+                    holds_debugger_lease: false,
+                    closable: false,
+                },
+                AgentTabItem {
+                    id: "agent-tab-2".into(),
+                    title: "Agent #2".into(),
+                    role: String::new(),
+                    status: AgentTabStatus::Idle,
+                    active: false,
+                    holds_debugger_lease: false,
+                    closable: true,
+                },
+                AgentTabItem {
+                    id: "agent-tab-3".into(),
+                    title: "Agent #3".into(),
+                    role: String::new(),
+                    status: AgentTabStatus::Running,
+                    active: true,
+                    holds_debugger_lease: false,
+                    closable: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = show(ui, &t, &m);
+                    });
+            },
+        );
+        let mut active_tab_merged = false;
+        let mut loud_violet_button = false;
+        let mut inactive_container_count = 0usize;
+        let mut painted_labels = Vec::new();
+        for clipped in &out.shapes {
+            match &clipped.shape {
+                egui::Shape::Rect(r) => {
+                    if r.fill == palette::WELL_BG
+                        && r.corner_radius.sw == 0
+                        && r.corner_radius.se == 0
+                        && r.rect.bottom() >= layout::HEADER_H
+                    {
+                        active_tab_merged = true;
+                    }
+                    if r.fill == palette::VIOLET && r.rect.height() >= 20.0 {
+                        loud_violet_button = true;
+                    }
+                    if r.fill == Color32::from_rgb(0x13, 0x15, 0x20) {
+                        inactive_container_count += 1;
+                    }
+                }
+                egui::Shape::Text(ts) => painted_labels.push(ts.galley.text().to_string()),
+                _ => {}
+            }
+        }
+        assert!(
+            active_tab_merged,
+            "active tab must merge flush into #08090D workspace canvas with square bottom corners"
+        );
+        assert!(
+            !loud_violet_button,
+            "+ Agent must not paint as a loud solid violet CTA"
+        );
+        assert_eq!(
+            inactive_container_count, 2,
+            "both inactive tabs must render consistent visible tab containers at rest"
+        );
+        assert!(
+            painted_labels.iter().any(|s| s == "New Thread"),
+            "right-side button should be labeled unambiguously as New Thread: {painted_labels:?}"
+        );
+        assert!(
+            !painted_labels
+                .iter()
+                .any(|s| s == "Ready" || s == "Running"),
+            "tabs must not render redundant Ready/Running status text pills: {painted_labels:?}"
+        );
+    }
+
+    #[test]
+    fn closable_tab_width_does_not_shift_when_toggling_active() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let measure = |active_second: bool| -> Rect {
+            let m = HeaderModel {
+                session_label: "petard".into(),
+                reachable: true,
+                has_project: true,
+                tabs: vec![
+                    AgentTabItem {
+                        id: "primary".into(),
+                        title: "petard".into(),
+                        role: String::new(),
+                        status: AgentTabStatus::Ok,
+                        active: !active_second,
+                        holds_debugger_lease: false,
+                        closable: false,
+                    },
+                    AgentTabItem {
+                        id: "agent-tab-2".into(),
+                        title: "Agent #2".into(),
+                        role: String::new(),
+                        status: AgentTabStatus::Idle,
+                        active: active_second,
+                        holds_debugger_lease: false,
+                        closable: true,
+                    },
+                ],
+                ..Default::default()
+            };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 200.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let _ = show(ui, &t, &m);
+                        });
+                },
+            );
+            let target_fill = if active_second {
+                palette::WELL_BG
+            } else {
+                Color32::from_rgb(0x13, 0x15, 0x20)
+            };
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == target_fill && r.rect.left() > 40.0 => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .next()
+                .expect("expected Agent #2 tab rect")
+        };
+        let inactive_r = measure(false);
+        let active_r = measure(true);
+        assert!(
+            (inactive_r.width() - active_r.width()).abs() < 0.5,
+            "Agent #2 width must not shift when active changes: inactive={inactive_r:?} active={active_r:?}"
+        );
     }
 }

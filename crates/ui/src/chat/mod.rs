@@ -217,9 +217,22 @@ pub fn draw_agents_page(
         egui::pos2(outer.left(), well_top),
         egui::pos2(outer.right(), outer.bottom().max(well_top + 1.0)),
     );
+    // When the leftmost tab (primary) is active, drop the top-left island corner radius so the
+    // connected tab flows straight down the left edge of the `#08090D` canvas with zero notch.
+    let active_is_first = view.active_tab_id.is_empty() || view.active_tab_id == "primary";
+    let well_radius = if active_is_first {
+        egui::CornerRadius {
+            nw: 0,
+            ne: 12,
+            sw: 12,
+            se: 12,
+        }
+    } else {
+        palette::R_ISLAND
+    };
     // Paint recessed `#08090D` flat obsidian chat island well (zero border, zero line).
     ui.painter()
-        .rect_filled(well_rect, palette::R_ISLAND, palette::WELL_BG);
+        .rect_filled(well_rect, well_radius, palette::WELL_BG);
 
     let content = well_rect.shrink2(Vec2::new(0.0, 0.0));
     let page_w = content.width().max(1.0);
@@ -295,7 +308,7 @@ pub fn draw_agents_page(
             chat.project.as_ref().map(|p| p.name.as_str()),
             &chat.session_id,
         ),
-        role: if busy { "Running" } else { "Coordinator" }.into(),
+        role: String::new(),
         status: if busy {
             header::AgentTabStatus::Running
         } else if chat.has_conversation() {
@@ -389,7 +402,7 @@ pub fn draw_agents_page(
             view.extra_tabs.push(ExtraAgentTab {
                 id: id.clone(),
                 title: format!("Agent #{seq}"),
-                role: "Ready".into(),
+                role: String::new(),
             });
             view.active_tab_id = id;
             view.show_toast(format!("agent.new_tab(#{seq})"));
@@ -1929,11 +1942,20 @@ mod tests {
             let shapes: Vec<egui::Shape> =
                 out.unwrap().shapes.into_iter().map(|c| c.shape).collect();
 
+            let connected_radius = egui::CornerRadius {
+                nw: 0,
+                ne: 12,
+                sw: 12,
+                se: 12,
+            };
             let islands: Vec<egui::Rect> = shapes
                 .iter()
                 .filter_map(|s| match s {
                     egui::Shape::Rect(r)
-                        if r.fill == palette::WELL_BG && r.corner_radius == palette::R_ISLAND =>
+                        if r.fill == palette::WELL_BG
+                            && r.rect.height() > 100.0
+                            && (r.corner_radius == palette::R_ISLAND
+                                || r.corner_radius == connected_radius) =>
                     {
                         assert_eq!(r.stroke, egui::Stroke::NONE, "islands are borderless");
                         Some(r.rect)
