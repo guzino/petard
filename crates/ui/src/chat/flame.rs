@@ -160,23 +160,23 @@ pub fn paint_live_flame_pill(
 
     let status_galley = ui.painter().layout_no_wrap(
         status_text.to_string(),
-        FontId::proportional(12.5),
-        palette::TEXT_SECONDARY,
+        FontId::proportional(12.8),
+        palette::LIVE_TEXT,
     );
     let timer_str = elapsed_secs.map(|s| format!("{s:.1}s")).unwrap_or_default();
     let timer_galley = (!timer_str.is_empty()).then(|| {
         ui.painter()
-            .layout_no_wrap(timer_str, FontId::monospace(11.5), palette::TEXT_MUTED)
+            .layout_no_wrap(timer_str, FontId::monospace(11.0), palette::TEXT_MUTED)
     });
 
     let flame_slot_w = 24.0;
-    let gap = 9.0;
+    let gap = 10.0;
     let pad_l = 11.0;
     let pad_r = 14.0;
     let timer_w = timer_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
     let pill_w = (pad_l + flame_slot_w + gap + status_galley.size().x + timer_w + pad_r)
         .min(ui.available_width().max(120.0));
-    let pill_h = 36.0;
+    let pill_h = 40.0;
 
     let (rect, _) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), egui::Sense::hover());
     if !ui.is_rect_visible(rect) {
@@ -223,7 +223,7 @@ pub fn paint_live_flame_pill(
     // 5. Status text & right-aligned tabular elapsed timer.
     let text_x = rect.left() + pad_l + flame_slot_w + gap;
     let status_pos = Pos2::new(text_x, rect.center().y - status_galley.size().y * 0.5);
-    painter.galley(status_pos, status_galley, palette::TEXT_SECONDARY);
+    painter.galley(status_pos, status_galley, palette::LIVE_TEXT);
 
     if let Some(tg) = timer_galley {
         let tx = (rect.right() - pad_r - tg.size().x).max(text_x + 40.0);

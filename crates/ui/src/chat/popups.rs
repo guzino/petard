@@ -451,9 +451,10 @@ fn show_file_body(
             if let (Some(text), Some(s)) = (content, *sel_start) {
                 let e = sel_end.unwrap_or(s);
                 let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
-                let label = format!("⌖ Attach :{lo}–{hi} to Chat");
-                if palette::flat_pill_button(
+                let label = format!("Attach :{lo}–{hi} to Chat");
+                if palette::flat_icon_pill_button(
                     ui,
+                    Some(palette::GlyphIcon::Target),
                     &label,
                     FontId::proportional(11.5),
                     palette::VIOLET_TINT,
@@ -580,17 +581,19 @@ fn show_file_body(
 }
 
 fn close_pill(ui: &mut Ui) -> bool {
-    palette::flat_pill_button(
+    palette::flat_icon_pill_button(
         ui,
-        "✕",
+        Some(palette::GlyphIcon::Close),
+        "",
         FontId::proportional(11.5),
         palette::SURFACE_2,
         palette::SURFACE_3,
         palette::TEXT_SECONDARY,
-        palette::TEXT_PRIMARY,
-        Vec2::new(8.0, 4.0),
+        palette::TEXT_HEADING,
+        Vec2::new(7.0, 4.0),
         palette::R_CTRL,
     )
+    .on_hover_text("Close (Esc)")
     .clicked()
 }
 
@@ -656,15 +659,16 @@ pub fn show_selection_popover(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if palette::flat_pill_button(
+                        if palette::flat_icon_pill_button(
                             ui,
-                            "↩ Reply",
+                            Some(palette::GlyphIcon::Reply),
+                            "Reply",
                             FontId::proportional(11.5),
                             palette::VIOLET_TINT,
                             palette::VIOLET_TINT_HI,
                             palette::VIOLET_TEXT,
                             palette::VIOLET_TEXT,
-                            Vec2::new(8.0, 4.0),
+                            Vec2::new(9.0, 4.0),
                             CornerRadius::same(6),
                         )
                         .clicked()
@@ -679,9 +683,9 @@ pub fn show_selection_popover(
                             FontId::proportional(11.5),
                             palette::SURFACE_2,
                             palette::BTN_HOVER,
-                            palette::TEXT_PRIMARY,
-                            palette::TEXT_PRIMARY,
-                            Vec2::new(8.0, 4.0),
+                            palette::TEXT_SECONDARY,
+                            palette::TEXT_HEADING,
+                            Vec2::new(9.0, 4.0),
                             CornerRadius::same(6),
                         )
                         .clicked()
@@ -704,18 +708,19 @@ pub fn show_selection_popover(
 
 /// Paint the subtle flat IDE toast anchored at bottom-right inside the chat well.
 pub fn show_chat_toast(ctx: &egui::Context, well_rect: Rect, text: &str) {
+    let clean = text.trim_start_matches("→ ").trim_start();
     let galley = ctx.fonts(|f| {
         f.layout_no_wrap(
-            text.to_string(),
-            FontId::monospace(11.5),
+            clean.to_string(),
+            FontId::monospace(11.8),
             palette::VIOLET_TEXT,
         )
     });
-    let w = galley.size().x + 24.0;
-    let h = galley.size().y + 12.0;
+    let w = galley.size().x + 42.0;
+    let h = galley.size().y + 16.0;
     let pos = Pos2::new(
         (well_rect.right() - w - 42.0).max(well_rect.left() + 12.0),
-        (well_rect.bottom() - h - 130.0).max(well_rect.top() + 12.0),
+        (well_rect.bottom() - h - 134.0).max(well_rect.top() + 12.0),
     );
     Area::new(Id::new("petard_chat_flat_toast"))
         .order(Order::Tooltip)
@@ -725,14 +730,24 @@ pub fn show_chat_toast(ctx: &egui::Context, well_rect: Rect, text: &str) {
             let inner = Frame::NONE
                 .fill(palette::SURFACE_3)
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(12, 6))
+                .inner_margin(egui::Margin::symmetric(13, 8))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(text)
-                            .monospace()
-                            .size(11.5)
-                            .color(palette::VIOLET_TEXT),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                        palette::paint_glyph_icon(
+                            ui.painter(),
+                            ic_r.center(),
+                            palette::GlyphIcon::ArrowRight,
+                            palette::VIOLET_TEXT,
+                        );
+                        ui.label(
+                            RichText::new(clean)
+                                .monospace()
+                                .size(11.8)
+                                .color(palette::VIOLET_TEXT),
+                        );
+                    });
                 });
             let shadow = ui.ctx().layer_painter(egui::LayerId::new(
                 Order::Foreground,

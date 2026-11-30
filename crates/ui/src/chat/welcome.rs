@@ -90,18 +90,23 @@ pub fn card_rects(origin: Pos2, col_w: f32, tier: Tier) -> Vec<Rect> {
 }
 
 /// Draws the welcome view in the centered column `col_w` wide inside `ui`.
-pub fn show(ui: &mut Ui, t: &Tokens, m: &WelcomeModel, col_w: f32) -> Option<WelcomeAction> {
+pub fn show(ui: &mut Ui, _t: &Tokens, m: &WelcomeModel, col_w: f32) -> Option<WelcomeAction> {
     let mut action = None;
     let tier = layout::tier(ui.available_width());
     ui.add_space(if tier == Tier::Compact { 16.0 } else { 40.0 });
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new("Petard").color(t.ink).strong().size(18.0));
-        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Petard")
+                .color(super::palette::VIOLET_TEXT)
+                .strong()
+                .size(20.0),
+        );
+        ui.add_space(6.0);
         ui.add(
             Label::new(
                 RichText::new("Agent-native debugging, memory inspection, and verified patching.")
-                    .color(t.muted)
-                    .size(12.5),
+                    .color(super::palette::TEXT_SECONDARY)
+                    .size(13.0),
             )
             .wrap(),
         );
@@ -135,24 +140,28 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &WelcomeModel, col_w: f32) -> Option<Wel
             super::palette::SURFACE_1
         };
         p.rect_filled(rect, super::palette::R_CARD, fill);
-        let inner = rect.shrink2(Vec2::new(12.0, 10.0));
+        let inner = rect.shrink2(Vec2::new(14.0, 11.0));
         let clip = p.with_clip_rect(rect.shrink(1.0));
         clip.text(
             inner.left_top(),
             Align2::LEFT_TOP,
             starter.title,
-            FontId::proportional(12.5),
-            t.ink,
+            FontId::proportional(13.0),
+            super::palette::TEXT_HEADING,
         );
         let galley = ui.fonts(|f| {
             f.layout(
                 starter.prompt.to_string(),
-                FontId::proportional(11.0),
-                t.muted,
+                FontId::proportional(11.5),
+                super::palette::TEXT_SECONDARY,
                 inner.width(),
             )
         });
-        clip.galley(inner.left_top() + Vec2::new(0.0, 20.0), galley, t.muted);
+        clip.galley(
+            inner.left_top() + Vec2::new(0.0, 21.0),
+            galley,
+            super::palette::TEXT_SECONDARY,
+        );
         if resp.clicked() {
             let shift = ui.input(|i| i.modifiers.shift);
             action = Some(if shift && ready {

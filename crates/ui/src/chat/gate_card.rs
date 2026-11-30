@@ -255,7 +255,7 @@ fn draw(ui: &mut Ui, t: &Tokens, v: &GateView) -> (Option<GateAction>, Vec<Rect>
             Align2::RIGHT_CENTER,
             pill,
             small.clone(),
-            t.muted,
+            super::palette::TEXT_MUTED,
         );
     }
     y += HEADER_H;
@@ -270,7 +270,7 @@ fn draw(ui: &mut Ui, t: &Tokens, v: &GateView) -> (Option<GateAction>, Vec<Rect>
         );
     };
     if let Some(tl) = &v.target_line {
-        line(y, LINE_H, tl, &small, t.ink);
+        line(y, LINE_H, tl, &small, super::palette::TEXT_HEADING);
         y += LINE_H;
     }
     if let Some(d) = &v.diff {
@@ -282,11 +282,23 @@ fn draw(ui: &mut Ui, t: &Tokens, v: &GateView) -> (Option<GateAction>, Vec<Rect>
         y += LINE_H;
     }
     for l in &v.detail_lines {
-        line(y, NOTE_H, l, &FontId::monospace(11.0), t.muted);
+        line(
+            y,
+            NOTE_H,
+            l,
+            &FontId::monospace(11.0),
+            super::palette::TEXT_MUTED,
+        );
         y += NOTE_H;
     }
     for n in &v.notes {
-        line(y, NOTE_H, n, &FontId::proportional(11.0), t.muted);
+        line(
+            y,
+            NOTE_H,
+            n,
+            &FontId::proportional(11.0),
+            super::palette::TEXT_MUTED,
+        );
         y += NOTE_H;
     }
     for wmsg in &v.warnings {

@@ -16,8 +16,7 @@
 use super::palette;
 use crate::motion;
 use eframe::egui::{
-    self, Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Id, Order, Pos2, Rect, Sense,
-    Ui, Vec2,
+    self, Area, Color32, CornerRadius, CursorIcon, Id, Order, Pos2, Rect, Sense, Ui, Vec2,
 };
 use std::time::{Duration, Instant};
 
@@ -271,17 +270,16 @@ pub fn show_turn_rail(
 
     // 5. Paint semantic turn markers inside the track.
     let now_t = ui.ctx().input(|i| i.time as f32);
-    let view_top = scroll_offset;
-    let view_bot = scroll_offset + viewport_h;
+    let view_center = scroll_offset + viewport_h * 0.35;
 
     for entry in entries {
         let y0 = track_inner.top() + (entry.y_start / safe_content_h).clamp(0.0, 1.0) * track_h;
         let y1 = track_inner.top()
             + ((entry.y_start + entry.height) / safe_content_h).clamp(0.0, 1.0) * track_h;
-        let in_view = entry.y_start + entry.height >= view_top && entry.y_start <= view_bot;
+        let active = view_center >= entry.y_start && view_center <= entry.y_start + entry.height;
 
         if entry.is_user {
-            let tick_h = if in_view { 4.0 } else { 3.5 };
+            let tick_h = if active { 4.2 } else { 3.5 };
             let tick_rect = Rect::from_min_size(
                 Pos2::new(
                     track_inner.left() + 1.5,
@@ -289,7 +287,7 @@ pub fn show_turn_rail(
                 ),
                 Vec2::new((track_inner.width() - 3.0).max(4.0), tick_h),
             );
-            let col = if in_view {
+            let col = if active {
                 palette::TEAL_TEXT
             } else {
                 Color32::from_rgba_unmultiplied(0x5E, 0xEA, 0xD4, 184)
@@ -301,7 +299,7 @@ pub fn show_turn_rail(
                 Pos2::new(track_inner.left() + 2.0, y0),
                 Vec2::new(3.0, bar_h.max(3.0)),
             );
-            let col = if in_view {
+            let col = if active {
                 palette::VIOLET_TEXT
             } else if entry.has_diff {
                 Color32::from_rgba_unmultiplied(0x7C, 0x4D, 0xFF, 118)
@@ -310,12 +308,22 @@ pub fn show_turn_rail(
             };
             painter.rect_filled(bar_rect, CornerRadius::same(2), col);
 
-            // Right-aligned semantic pip (live amber > error rose > pass green).
-            let pip_pos = Pos2::new(
-                track_inner.right() - 3.5,
-                (y0 + bar_h * 0.5).clamp(track_inner.top() + 3.0, track_inner.bottom() - 3.0),
-            );
+            // Right-aligned semantic pips rendered independently (matching HTML Turn 3 & 4):
+            // err (rose, mid-upper turn), ok (green, lower turn), live (pulsing amber, bottom).
+            let pip_x = track_inner.right() - 3.5;
+            if entry.has_error {
+                let err_y = (y0 + (bar_h * 0.40).min(18.0))
+                    .clamp(track_inner.top() + 3.0, track_inner.bottom() - 3.0);
+                painter.circle_filled(Pos2::new(pip_x, err_y), 2.5, palette::ROSE_TEXT);
+            }
+            if entry.has_pass {
+                let ok_y = (y0 + (bar_h - 4.0).max(bar_h * 0.72))
+                    .clamp(track_inner.top() + 3.0, track_inner.bottom() - 3.0);
+                painter.circle_filled(Pos2::new(pip_x, ok_y), 2.5, palette::GREEN_TEXT);
+            }
             if entry.is_live {
+                let live_y =
+                    (y0 + bar_h - 2.0).clamp(track_inner.top() + 3.0, track_inner.bottom() - 3.0);
                 let pulse = if reduced_motion {
                     1.0
                 } else {
@@ -323,7 +331,7 @@ pub fn show_turn_rail(
                     0.65 + 0.35 * (now_t * 4.5).sin()
                 };
                 painter.circle_filled(
-                    pip_pos,
+                    Pos2::new(pip_x, live_y),
                     3.0,
                     Color32::from_rgba_unmultiplied(
                         palette::AMBER_TEXT.r(),
@@ -332,10 +340,6 @@ pub fn show_turn_rail(
                         (pulse * 255.0) as u8,
                     ),
                 );
-            } else if entry.has_error {
-                painter.circle_filled(pip_pos, 2.5, palette::ROSE_TEXT);
-            } else if entry.has_pass {
-                painter.circle_filled(pip_pos, 2.5, palette::GREEN_TEXT);
             }
         }
     }
@@ -344,17 +348,27 @@ pub fn show_turn_rail(
     let lens_alpha = if track_hovered { 62 } else { 38 };
     painter.rect_filled(
         lens_rect,
-        CornerRadius::same(7),
+        CornerRadius::same(8),
         Color32::from_rgba_unmultiplied(0x7C, 0x4D, 0xFF, lens_alpha),
     );
     let edge_bar = Rect::from_min_max(
-        Pos2::new(lens_rect.right() - 2.5, lens_rect.top() + 3.0),
+        Pos2::new(lens_rect.right() - 3.5, lens_rect.top() + 4.0),
         Pos2::new(
-            lens_rect.right(),
-            (lens_rect.bottom() - 3.0).max(lens_rect.top() + 6.0),
+            lens_rect.right() - 1.0,
+            (lens_rect.bottom() - 4.0).max(lens_rect.top() + 8.0),
         ),
     );
-    painter.rect_filled(edge_bar, CornerRadius::same(2), palette::VIOLET_TEXT);
+    let edge_col = if track_hovered {
+        palette::VIOLET_TEXT
+    } else {
+        Color32::from_rgba_unmultiplied(
+            palette::VIOLET_TEXT.r(),
+            palette::VIOLET_TEXT.g(),
+            palette::VIOLET_TEXT.b(),
+            184,
+        )
+    };
+    painter.rect_filled(edge_bar, CornerRadius::same(2), edge_col);
 
     // 7. Hover preview card (256 pt borderless floating card to the left of the rail).
     if resp.hovered() && !state.dragging {
@@ -395,14 +409,12 @@ fn paint_step_button(ui: &mut Ui, rect: Rect, up: bool, tip: &str) -> bool {
             palette::TEXT_MUTED
         };
         ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
-        let glyph = if up { "▲" } else { "▼" };
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            glyph,
-            FontId::proportional(8.5),
-            fg,
-        );
+        let icon = if up {
+            palette::GlyphIcon::TriUp
+        } else {
+            palette::GlyphIcon::TriDown
+        };
+        palette::paint_glyph_icon(ui.painter(), rect.center(), icon, fg);
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);

@@ -159,6 +159,20 @@ fn mono_width(ui: &Ui, text: &str, size: f32) -> f32 {
     })
 }
 
+fn truncate_title(ui: &Ui, text: &str, size: f32, max_w: f32) -> String {
+    if text_width(ui, text, size) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for n in (0..chars.len()).rev() {
+        let candidate = format!("{}...", chars[..n].iter().collect::<String>());
+        if text_width(ui, &candidate, size) <= max_w {
+            return candidate;
+        }
+    }
+    "...".into()
+}
+
 /// Draws the Multi-Agent Top Bar across the full width of `ui`; returns the clicked action and
 /// the interactive rects in paint order (for layout tests).
 pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, Vec<Rect>) {
@@ -212,20 +226,24 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
 
     // 1. Agent tabs (left cluster).
     for tab in tabs {
-        let title_w = text_width(ui, &tab.title, 12.5);
         let role_w = if tab.role.is_empty() {
             0.0
         } else {
-            mono_width(ui, &tab.role, 10.0) + 12.0
+            mono_width(ui, &tab.role, 10.5) + 12.0 + 6.0
         };
         let dbg_w = if tab.holds_debugger_lease {
-            mono_width(ui, "DBG", 9.5) + 12.0
+            mono_width(ui, "DBG", 9.5) + 8.0 + 5.0
         } else {
             0.0
         };
         let close_w = if tab.closable { 16.0 } else { 0.0 };
-        let lead_w = 18.0;
-        let tab_w = (10.0 + lead_w + title_w + role_w + dbg_w + close_w + 10.0).min(260.0);
+        let lead_w = 20.0;
+        let pad_x = 11.0;
+        let max_tab_w = 272.0_f32;
+        let max_title_w = (max_tab_w - pad_x * 2.0 - lead_w - role_w - dbg_w - close_w).max(40.0);
+        let display_title = truncate_title(ui, &tab.title, 12.5, max_title_w);
+        let title_w = text_width(ui, &display_title, 12.5);
+        let tab_w = (pad_x + lead_w + title_w + role_w + dbg_w + close_w + pad_x).min(max_tab_w);
         let tab_rect =
             Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(tab_w, PILL_H));
         if tab_rect.left() >= left_clip.right() {
@@ -271,7 +289,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         }
 
         // Leading icon: mini animated burning flame for active running tab, else status dot.
-        let lead_c = Pos2::new(tab_rect.left() + 14.0, cy);
+        let lead_c = Pos2::new(tab_rect.left() + pad_x + 5.0, cy);
         if tab.active && tab.status == AgentTabStatus::Running {
             if !reduced {
                 ui.ctx().request_repaint_after(motion::PULSE_REPAINT);
@@ -299,26 +317,35 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
                 AgentTabStatus::Err => palette::ROSE_TEXT,
                 AgentTabStatus::Idle => palette::DOT_IDLE,
             };
-            palette::paint_status_dot(&p, lead_c, 3.0, dot_col);
+            palette::paint_status_dot(&p, lead_c, 3.5, dot_col);
         }
 
-        let mut tx = tab_rect.left() + 26.0;
-        let title_col = if tab.active || hovered {
-            palette::TEXT_PRIMARY
-        } else {
+        let mut tx = tab_rect.left() + pad_x + lead_w;
+        let title_col = if tab.active {
+            palette::TEXT_HEADING
+        } else if hovered {
             palette::TEXT_SECONDARY
+        } else {
+            palette::TEXT_MUTED
         };
-        p.text(
+        let title_clip = Rect::from_min_max(
+            Pos2::new(tx, tab_rect.top()),
+            Pos2::new(
+                (tx + title_w + 2.0).min(left_clip.right()),
+                tab_rect.bottom(),
+            ),
+        );
+        p.with_clip_rect(title_clip).text(
             Pos2::new(tx, cy),
             Align2::LEFT_CENTER,
-            &tab.title,
+            &display_title,
             FontId::proportional(12.5),
             title_col,
         );
-        tx += title_w + 6.0;
+        tx += title_w + 7.0;
 
         if !tab.role.is_empty() {
-            let rw = mono_width(ui, &tab.role, 10.0) + 10.0;
+            let rw = mono_width(ui, &tab.role, 10.5) + 12.0;
             let r_rect = Rect::from_min_size(Pos2::new(tx, cy - 8.5), Vec2::new(rw, 17.0));
             let (r_bg, r_fg) = if tab.active {
                 (palette::VIOLET_TINT, palette::VIOLET_TEXT)
@@ -330,10 +357,10 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
                 r_rect.center(),
                 Align2::CENTER_CENTER,
                 &tab.role,
-                FontId::monospace(10.0),
+                FontId::monospace(10.5),
                 r_fg,
             );
-            tx += rw + 4.0;
+            tx += rw + 5.0;
         }
 
         if tab.holds_debugger_lease {
@@ -351,13 +378,12 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
 
         if let Some(cr) = close_resp {
             if hovered || tab.active {
-                p.text(
+                palette::paint_glyph_icon(
+                    &p,
                     close_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "×",
-                    FontId::proportional(12.0),
+                    palette::GlyphIcon::Close,
                     if cr.hovered() {
-                        palette::TEXT_PRIMARY
+                        palette::TEXT_HEADING
                     } else {
                         palette::TEXT_MUTED
                     },
@@ -375,14 +401,14 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         x = tab_rect.right() + GAP;
     }
 
-    // 2. Solid violet `+ Agent` pill button.
+    // 2. Solid violet `+ Agent` pill button (`R_CTRL = 7`, `padding: 5px 10px`).
     let add_label = if tier == Tier::Compact {
         "+"
     } else {
         "+ Agent"
     };
-    let add_w = text_width(ui, add_label, 12.0) + 18.0;
-    let add_rect = Rect::from_min_size(Pos2::new(x, cy - 13.0), Vec2::new(add_w, 26.0));
+    let add_w = text_width(ui, add_label, 12.0) + 20.0;
+    let add_rect = Rect::from_min_size(Pos2::new(x, cy - 13.5), Vec2::new(add_w, 27.0));
     if add_rect.right() <= left_clip.right() {
         let add_resp = ui
             .interact(
@@ -395,7 +421,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         let p = ui.painter().with_clip_rect(left_clip);
         p.rect_filled(
             add_rect,
-            CornerRadius::same(8),
+            palette::R_CTRL,
             if add_resp.hovered() {
                 palette::VIOLET_HOVER
             } else {
@@ -513,7 +539,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
     // 4. Right cluster (`Init Chat`, `New`, `Export`).
     let mut bx = right_left;
     for (spec, w) in specs.iter().zip(widths) {
-        let r = Rect::from_center_size(Pos2::new(bx + w * 0.5, cy), Vec2::new(w, 26.0));
+        let r = Rect::from_center_size(Pos2::new(bx + w * 0.5, cy), Vec2::new(w, 27.0));
         let resp = header_button(ui, t, r, spec);
         if resp.clicked() && spec.enabled {
             action = Some(spec.action.clone());
@@ -544,7 +570,7 @@ fn header_button(ui: &mut Ui, _t: &Tokens, r: Rect, spec: &ButtonSpec) -> Respon
     } else if spec.primary {
         Color32::WHITE
     } else if hovered {
-        palette::TEXT_PRIMARY
+        palette::TEXT_HEADING
     } else {
         palette::TEXT_SECONDARY
     };

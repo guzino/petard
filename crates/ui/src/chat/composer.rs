@@ -27,9 +27,9 @@ use eframe::egui::{
 pub const COMPOSER_BG: Color32 = palette::SURFACE_1;
 const STOP_FILL: Color32 = palette::ROSE_TINT;
 const SEND_DISABLED_FILL: Color32 = palette::SURFACE_2;
-pub const TEXT_SIZE: f32 = 13.0;
-const BTN: f32 = 28.0;
-const PILL_H: f32 = 26.0;
+pub const TEXT_SIZE: f32 = 14.0;
+const BTN: f32 = 30.0;
+const PILL_H: f32 = 27.0;
 const SHELF_H: f32 = 24.0;
 const REPLY_BAR_H: f32 = 28.0;
 const GAP: f32 = 6.0;
@@ -252,14 +252,14 @@ pub struct ComposerOutput {
     pub editor: Option<Response>,
 }
 
-/// Extra vertical space needed inside the composer box for the top shelf + optional reply bar.
+/// Extra vertical space needed inside the composer box for conditional chrome not already
+/// counted in `layout::COMPOSER_CHROME_H` (currently only the optional reply quote bar).
 pub fn extra_chrome_height(state: &ComposerState) -> f32 {
-    let reply_h = if state.reply_to.is_some() {
-        REPLY_BAR_H + 6.0
+    if state.reply_to.is_some() {
+        REPLY_BAR_H + 8.0
     } else {
         0.0
-    };
-    reply_h + SHELF_H + 8.0 + 12.0
+    }
 }
 
 /// What `Enter` with `mods` means, or `None` to leave the key to the editor.
@@ -365,12 +365,87 @@ pub fn mode_short_label(mode: StepMode, tier: Tier) -> &'static str {
     }
 }
 
-fn mode_color(t: &Tokens, mode: StepMode) -> Color32 {
+fn mode_color(_t: &Tokens, mode: StepMode) -> Color32 {
     match mode {
-        StepMode::SemanticStep => t.purple,
-        StepMode::ToolStep => t.cyan,
-        StepMode::MutationGate => t.amber,
+        StepMode::SemanticStep => palette::VIOLET,
+        StepMode::ToolStep => palette::TEAL_TEXT,
+        StepMode::MutationGate => palette::AMBER_TEXT,
     }
+}
+
+/// Paints `<kbd>⏎</kbd> queue · <kbd>Ctrl+⏎</kbd> steer` (or `send · Shift+⏎ newline`) using
+/// crisp vector `ReturnKey` glyphs inside flat `SURFACE_2` `r=4` kbd badges.
+fn paint_kbd_hint(p: &egui::Painter, rect: Rect, busy: bool) {
+    let cy = rect.center().y;
+    let clip = p.with_clip_rect(rect);
+    let mut x = rect.left();
+    let paint_kbd = |x: &mut f32, prefix: Option<&str>| {
+        let pre_w = prefix.map_or(0.0, |s| {
+            clip.layout_no_wrap(
+                s.to_string(),
+                FontId::monospace(10.0),
+                palette::TEXT_SECONDARY,
+            )
+            .size()
+            .x + 2.0
+        });
+        let w = 10.0 + pre_w + 10.0;
+        let k_rect = Rect::from_min_size(Pos2::new(*x, cy - 8.5), Vec2::new(w, 17.0));
+        clip.rect_filled(k_rect, CornerRadius::same(4), palette::SURFACE_2);
+        let mut kx = k_rect.left() + 5.0;
+        if let Some(s) = prefix {
+            let g = clip.layout_no_wrap(
+                s.to_string(),
+                FontId::monospace(10.0),
+                palette::TEXT_SECONDARY,
+            );
+            let gw = g.size().x;
+            clip.galley(
+                Pos2::new(kx, cy - g.size().y * 0.5),
+                g,
+                palette::TEXT_SECONDARY,
+            );
+            kx += gw + 2.0;
+        }
+        palette::paint_glyph_icon(
+            &clip,
+            Pos2::new(kx + 4.5, cy),
+            palette::GlyphIcon::ReturnKey,
+            palette::TEXT_SECONDARY,
+        );
+        *x = k_rect.right() + 4.0;
+    };
+
+    paint_kbd(&mut x, None);
+    let first_lbl = if busy { "queue" } else { "send" };
+    let g1 = clip.layout_no_wrap(
+        first_lbl.to_string(),
+        FontId::proportional(11.0),
+        palette::TEXT_MUTED,
+    );
+    let g1_w = g1.size().x;
+    clip.galley(
+        Pos2::new(x, cy - g1.size().y * 0.5),
+        g1,
+        palette::TEXT_MUTED,
+    );
+    x += g1_w + 6.0;
+
+    clip.circle_filled(Pos2::new(x, cy), 1.3, palette::DOT_SEP);
+    x += 6.0;
+
+    paint_kbd(&mut x, Some(if busy { "Ctrl" } else { "Shift" }));
+    let second_lbl = if busy { "steer" } else { "newline" };
+    let g2 = clip.layout_no_wrap(
+        second_lbl.to_string(),
+        FontId::proportional(11.0),
+        palette::TEXT_MUTED,
+    );
+    clip.galley(
+        Pos2::new(x, cy - g2.size().y * 0.5),
+        g2,
+        palette::TEXT_MUTED,
+    );
 }
 
 fn text_w(ui: &Ui, text: &str, size: f32) -> f32 {
@@ -400,9 +475,9 @@ fn hint_text(m: &ComposerModel<'_>) -> &'static str {
     if !m.ready {
         "Start a chat session to message the agent"
     } else if m.busy {
-        "Type a follow-up (⏎ queues, ⌃⏎ steers now) or / for instant commands…"
+        "Type a follow-up (Enter queues, Ctrl+Enter steers), or / for commands..."
     } else {
-        "Ask Petard, type / for instant commands, or @ to attach files/memory…"
+        "Type / for instant commands, or @ to attach files/memory..."
     }
 }
 
@@ -500,7 +575,7 @@ pub fn show(
 
     let mut cur_y = rect.top() + 8.0;
 
-    // 1. Conditional Reply Quote Bar (`VIOLET_TINT`, `r=8`, `↩ Replying to ...` + `✕`).
+    // 1. Conditional Reply Quote Bar (`VIOLET_TINT`, `r=8`, vector Reply + bold label + vector Close).
     if let Some(reply) = state.reply_to.clone() {
         let r_rect = Rect::from_min_size(
             Pos2::new(rect.left() + 8.0, cur_y),
@@ -514,39 +589,42 @@ pub fn show(
                 .layout(Layout::left_to_right(Align::Center)),
         );
         r_ui.spacing_mut().item_spacing.x = 6.0;
+        let (ic_r, _) = r_ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+        palette::paint_glyph_icon(
+            r_ui.painter(),
+            ic_r.center(),
+            palette::GlyphIcon::Reply,
+            palette::VIOLET_TEXT,
+        );
         r_ui.label(
-            egui::RichText::new(format!("↩ Replying to {}", reply.author))
-                .size(11.5)
+            egui::RichText::new(format!("Replying to {}", reply.author))
+                .size(12.0)
                 .strong()
                 .color(palette::VIOLET_TEXT),
         );
-        let avail_snip = (r_ui.available_width() - 24.0).max(20.0);
-        let snip = truncate_to_width(&r_ui, &reply.snippet, 11.5, avail_snip);
+        let avail_snip = (r_ui.available_width() - 26.0).max(20.0);
+        let snip = truncate_to_width(&r_ui, &reply.snippet, 12.0, avail_snip);
         r_ui.label(
             egui::RichText::new(format!("\"{snip}\""))
-                .size(11.5)
+                .size(12.0)
                 .color(palette::TEXT_SECONDARY),
         );
         r_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let x_btn = ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new("✕")
-                            .size(11.0)
-                            .color(palette::VIOLET_TEXT),
-                    )
-                    .frame(false),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Clear reply quote");
-            if x_btn.clicked() {
+            let x_resp = palette::subtle_icon_button(
+                ui,
+                Some(palette::GlyphIcon::Close),
+                "",
+                palette::VIOLET_TEXT,
+            )
+            .on_hover_text("Clear reply quote");
+            if x_resp.clicked() {
                 state.reply_to = None;
             }
         });
-        cur_y = r_rect.bottom() + 6.0;
+        cur_y = r_rect.bottom() + 8.0;
     }
 
-    // 2. Top Composer Shelf: `/ Commands` toggle pill on left + Quick IDE actions on right.
+    // 2. Top Composer Shelf: inline Context Chips + `/ Commands` on left, amber `Rebuild` on right.
     let shelf_rect = Rect::from_min_size(
         Pos2::new(rect.left() + 8.0, cur_y),
         Vec2::new((box_w - 16.0).max(40.0), SHELF_H),
@@ -557,12 +635,14 @@ pub fn show(
                 .max_rect(shelf_rect)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        s_ui.spacing_mut().item_spacing.x = 6.0;
+        s_ui.set_clip_rect(shelf_rect.intersect(ui.clip_rect()));
+        s_ui.spacing_mut().item_spacing.x = 5.0;
+        state.chips.show_inline(&mut s_ui, t);
         let cmd_open = state.popover.manual_slash_open;
         let cmd_resp = palette::flat_pill_button(
             &mut s_ui,
             "/ Commands",
-            FontId::monospace(11.0),
+            FontId::monospace(11.5),
             if cmd_open {
                 palette::VIOLET_TINT_HI
             } else {
@@ -571,8 +651,8 @@ pub fn show(
             palette::VIOLET_TINT_HI,
             palette::VIOLET_TEXT,
             palette::VIOLET_TEXT,
-            Vec2::new(8.0, 2.5),
-            palette::R_CHIP,
+            Vec2::new(9.0, 3.0),
+            CornerRadius::same(6),
         )
         .on_hover_text("Toggle fast zero-reasoning Petard slash commands");
         if cmd_resp.clicked() {
@@ -585,51 +665,20 @@ pub fn show(
             }
         }
 
-        if box_w >= 460.0 {
+        if box_w >= 340.0 {
             s_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                if palette::flat_pill_button(
+                if palette::flat_icon_pill_button(
                     ui,
-                    "Console",
-                    FontId::proportional(11.0),
-                    palette::SURFACE_2,
-                    palette::SURFACE_3,
-                    palette::TEXT_SECONDARY,
-                    palette::TEXT_PRIMARY,
-                    Vec2::new(8.0, 2.5),
-                    palette::R_CHIP,
-                )
-                .on_hover_text("Focus Console view (/console)")
-                .clicked()
-                {
-                    out.open_console = true;
-                }
-                if palette::flat_pill_button(
-                    ui,
-                    "Diff",
-                    FontId::proportional(11.0),
-                    palette::SURFACE_2,
-                    palette::SURFACE_3,
-                    palette::TEXT_SECONDARY,
-                    palette::TEXT_PRIMARY,
-                    Vec2::new(8.0, 2.5),
-                    palette::R_CHIP,
-                )
-                .on_hover_text("Open Review diff view (/diff)")
-                .clicked()
-                {
-                    out.open_diff = true;
-                }
-                if palette::flat_pill_button(
-                    ui,
-                    "⚡ Rebuild",
-                    FontId::proportional(11.0),
+                    Some(palette::GlyphIcon::Bolt),
+                    "Rebuild",
+                    FontId::proportional(11.5),
                     palette::AMBER_TINT,
                     palette::AMBER_TINT_HI,
                     palette::AMBER_TEXT,
                     palette::AMBER_TEXT,
-                    Vec2::new(8.0, 2.5),
-                    palette::R_CHIP,
+                    Vec2::new(9.0, 3.0),
+                    CornerRadius::same(6),
                 )
                 .on_hover_text("Rebuild & launch target (/rebuild)")
                 .clicked()
@@ -639,16 +688,19 @@ pub fn show(
             });
         }
     }
-    cur_y = shelf_rect.bottom() + 6.0;
+    cur_y = shelf_rect.bottom() + layout::COMPOSER_SHELF_GAP;
 
-    // 3. Nested Recessed Input Well (`INSET_BG #0B0D13`, `r=8`).
+    // 3. Nested Recessed Input Well (`INSET_BG #0B0D13`, `r=8`, `padding: 9px 11px`).
     let well_rect = Rect::from_min_size(
         Pos2::new(rect.left() + 8.0, cur_y),
-        Vec2::new((box_w - 16.0).max(40.0), metrics.text_h + 12.0),
+        Vec2::new(
+            (box_w - 16.0).max(40.0),
+            metrics.text_h + layout::COMPOSER_WELL_PAD_V,
+        ),
     );
     ui.painter()
         .rect_filled(well_rect, CornerRadius::same(8), palette::INSET_BG);
-    let text_rect = well_rect.shrink2(Vec2::new(10.0, 6.0));
+    let text_rect = well_rect.shrink2(Vec2::new(11.0, 8.0));
     let mut text_ui = ui.new_child(
         UiBuilder::new()
             .max_rect(text_rect)
@@ -664,7 +716,7 @@ pub fn show(
                 .id(id)
                 .frame(false)
                 .font(text_font())
-                .text_color(palette::TEXT_PRIMARY)
+                .text_color(palette::TEXT_HEADING)
                 .hint_text(egui::RichText::new(hint_text(m)).color(palette::TEXT_MUTED))
                 .desired_width(f32::INFINITY)
                 .desired_rows(1)
@@ -807,7 +859,20 @@ fn toolbar_ui(
     let show_stop = m.busy;
     let show_queue = m.busy && has_text;
     let show_send = !m.busy;
+    let show_kbd_hint = !compact && bar.width() >= 560.0;
+    let kbd_hint_w = if show_kbd_hint {
+        if m.busy {
+            162.0
+        } else {
+            168.0
+        }
+    } else {
+        0.0
+    };
     let mut widths = Vec::new();
+    if show_kbd_hint {
+        widths.push(kbd_hint_w);
+    }
     if show_context {
         let label_w = context_label
             .as_ref()
@@ -828,7 +893,7 @@ fn toolbar_ui(
     let mut x = bar.left();
     if let Some(mode) = m.mode {
         let label = mode_short_label(mode, m.tier);
-        let w = 10.0 + 6.0 + text_w(ui, label, 11.5) + 6.0 + 10.0 + 12.0;
+        let w = 10.0 + 7.0 + 6.0 + text_w(ui, label, 12.0) + 6.0 + 10.0 + 8.0;
         let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(w, PILL_H));
         let resp = pill_button(
             ui,
@@ -838,32 +903,35 @@ fn toolbar_ui(
         )
         .on_hover_text(&m.mode_tooltip);
         let p = ui.painter().with_clip_rect(left_clip);
+        let hovered = resp.hovered() || state.mode_menu_open;
         p.rect_filled(
             r,
             palette::R_CTRL,
-            if resp.hovered() || state.mode_menu_open {
+            if hovered {
                 palette::SURFACE_3
             } else {
                 palette::SURFACE_2
             },
         );
-        let ink = if m.mode_enabled {
-            palette::TEXT_PRIMARY
-        } else {
+        let ink = if !m.mode_enabled {
             palette::TEXT_MUTED
+        } else if hovered {
+            palette::TEXT_HEADING
+        } else {
+            palette::TEXT_SECONDARY
         };
-        p.circle_filled(Pos2::new(r.left() + 10.0, cy), 3.5, mode_color(t, mode));
+        p.circle_filled(Pos2::new(r.left() + 11.0, cy), 3.5, mode_color(t, mode));
         p.text(
-            Pos2::new(r.left() + 20.0, cy),
+            Pos2::new(r.left() + 21.0, cy),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(11.5),
+            FontId::proportional(12.0),
             ink,
         );
         icons::paint_chevron(
             &p,
-            Pos2::new(r.right() - 12.0, cy),
-            ChevronDir::Up,
+            Pos2::new(r.right() - 11.0, cy),
+            ChevronDir::Down,
             7.0,
             palette::TEXT_MUTED,
         );
@@ -911,32 +979,35 @@ fn toolbar_ui(
         )
         .on_hover_text(&m.model_tooltip);
         let p = ui.painter().with_clip_rect(left_clip);
+        let hovered = resp.hovered() || state.model_menu_open;
         p.rect_filled(
             r,
             palette::R_CTRL,
-            if resp.hovered() || state.model_menu_open {
+            if hovered {
                 palette::SURFACE_3
             } else {
                 palette::SURFACE_2
             },
         );
-        let ink = if model_enabled {
-            palette::TEXT_PRIMARY
-        } else {
+        let ink = if !model_enabled {
             palette::TEXT_MUTED
+        } else if hovered {
+            palette::TEXT_HEADING
+        } else {
+            palette::TEXT_SECONDARY
         };
         p.text(
-            Pos2::new(r.left() + 8.0, cy),
+            Pos2::new(r.left() + 9.0, cy),
             Align2::LEFT_CENTER,
             &label,
-            FontId::proportional(11.5),
+            FontId::proportional(12.0),
             ink,
         );
         if model_enabled {
             icons::paint_chevron(
                 &p,
                 Pos2::new(r.right() - 10.0, cy),
-                ChevronDir::Up,
+                ChevronDir::Down,
                 7.0,
                 palette::TEXT_MUTED,
             );
@@ -1083,6 +1154,11 @@ fn toolbar_ui(
 
     // Right cluster, laid out left to right inside its reserved rect.
     let mut x = right_left;
+    if show_kbd_hint {
+        let r = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(kbd_hint_w, 20.0));
+        paint_kbd_hint(ui.painter(), r, m.busy);
+        x = r.right() + GAP;
+    }
     if show_context {
         let label_w = context_label
             .as_ref()
@@ -1268,7 +1344,7 @@ fn model_ids(m: &ComposerModel<'_>) -> Vec<String> {
 
 fn model_menu(
     ui: &Ui,
-    t: &Tokens,
+    _t: &Tokens,
     m: &ComposerModel<'_>,
     state: &mut ComposerState,
     anchor: Rect,
@@ -1284,38 +1360,94 @@ fn model_menu(
         .fixed_pos(anchor.left_top() - Vec2::new(0.0, 4.0))
         .constrain(true)
         .show(ui.ctx(), |ui| {
-            egui::Frame::NONE
+            let inner = egui::Frame::NONE
                 .fill(palette::SURFACE_2)
                 .corner_radius(palette::R_CARD)
-                .inner_margin(egui::Margin::same(8))
+                .inner_margin(egui::Margin::same(6))
                 .show(ui, |ui| {
-                    ui.set_min_width(MENU_W - 16.0);
-                    ui.set_max_width(MENU_W - 16.0);
+                    ui.set_min_width(MENU_W - 12.0);
+                    ui.set_max_width(MENU_W - 12.0);
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     if !m.controls.turn_model.is_empty() {
                         ui.label(
                             egui::RichText::new(format!("Next turn: {}", m.controls.turn_model))
                                 .size(11.0)
-                                .color(t.muted),
+                                .color(palette::TEXT_MUTED),
                         );
                     }
-                    for id in &ids {
-                        if ui
-                            .selectable_label(id == &m.model_label, id.as_str())
-                            .clicked()
-                        {
+                    for (idx, id) in ids.iter().enumerate() {
+                        let selected = id == &m.model_label;
+                        let (r, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 28.0),
+                            Sense::click(),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if ui.is_rect_visible(r) {
+                            let p = ui.painter();
+                            if selected {
+                                p.rect_filled(r, palette::R_CTRL, palette::VIOLET_TINT);
+                            } else if resp.hovered() {
+                                p.rect_filled(r, palette::R_CTRL, palette::SURFACE_3);
+                            }
+                            p.text(
+                                Pos2::new(r.left() + 8.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                id,
+                                FontId::monospace(11.5),
+                                if selected {
+                                    palette::VIOLET_TEXT
+                                } else if resp.hovered() {
+                                    palette::TEXT_HEADING
+                                } else {
+                                    palette::TEXT_PRIMARY
+                                },
+                            );
+                        }
+                        if resp.clicked() {
                             out.pick = Some(id.clone());
                         }
+                        let _ = idx;
                     }
+                    ui.add_space(3.0);
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.custom_model)
-                                .hint_text("Custom model id")
-                                .desired_width(MENU_W - 96.0),
-                        );
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        egui::Frame::NONE
+                            .fill(palette::INSET_BG)
+                            .corner_radius(palette::R_CTRL)
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.custom_model)
+                                        .frame(false)
+                                        .font(FontId::monospace(11.5))
+                                        .text_color(palette::TEXT_HEADING)
+                                        .hint_text(
+                                            egui::RichText::new("Custom model id")
+                                                .color(palette::TEXT_MUTED),
+                                        )
+                                        .desired_width(MENU_W - 86.0),
+                                );
+                            });
                         let ready = custom_model_id(&state.custom_model);
-                        if ui
-                            .add_enabled(ready.is_some(), egui::Button::new("Use"))
-                            .clicked()
+                        let (bg, bg_h, fg) = if ready.is_some() {
+                            (palette::VIOLET, palette::VIOLET_HOVER, Color32::WHITE)
+                        } else {
+                            (palette::SURFACE_3, palette::SURFACE_3, palette::TEXT_MUTED)
+                        };
+                        if palette::flat_pill_button(
+                            ui,
+                            "Use",
+                            FontId::proportional(11.5),
+                            bg,
+                            bg_h,
+                            fg,
+                            fg,
+                            Vec2::new(10.0, 4.0),
+                            palette::R_CTRL,
+                        )
+                        .clicked()
                         {
                             if let Some(id) = ready {
                                 out.pick = Some(id);
@@ -1324,6 +1456,11 @@ fn model_menu(
                         }
                     });
                 });
+            let shadow = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Background,
+                egui::Id::new("agents_model_menu_shadow"),
+            ));
+            palette::paint_soft_shadow(&shadow, inner.response.rect, palette::R_CARD);
         });
     out
 }
@@ -1414,14 +1551,18 @@ fn mode_menu(ui: &Ui, t: &Tokens, current: StepMode, anchor: Rect) -> Option<Ste
                     Align2::LEFT_CENTER,
                     mode.label(),
                     FontId::proportional(12.5),
-                    t.ink,
+                    if mode == current {
+                        palette::VIOLET_TEXT
+                    } else {
+                        palette::TEXT_HEADING
+                    },
                 );
                 p.text(
                     Pos2::new(row.left() + 24.0, row.top() + 32.0),
                     Align2::LEFT_CENTER,
                     mode.description(),
                     FontId::proportional(11.0),
-                    t.muted,
+                    palette::TEXT_MUTED,
                 );
                 if resp.clicked() {
                     picked = Some(mode);
@@ -1607,7 +1748,7 @@ mod tests {
         let busy = model(true, Tier::Wide);
         let out = h.frame(&busy, vec![], false);
         let stop = *out.right_rects.last().expect("stop");
-        assert!((stop.width() - 28.0).abs() < 0.5, "{stop:?}");
+        assert!((stop.width() - 30.0).abs() < 0.5, "{stop:?}");
         assert!(!out.stop);
         let click = |pressed| Event::PointerButton {
             pos: stop.center(),

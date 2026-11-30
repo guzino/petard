@@ -25,14 +25,14 @@ pub const COMPOSER_MAX_ROWS: usize = 8;
 pub const COMPOSER_MAX_FRAC: f32 = 0.45;
 pub const COMPOSER_PAD_TOP: f32 = 8.0;
 pub const COMPOSER_SHELF_H: f32 = 24.0;
-pub const COMPOSER_SHELF_GAP: f32 = 6.0;
-pub const COMPOSER_WELL_PAD_V: f32 = 12.0;
-pub const COMPOSER_TEXT_GAP: f32 = 6.0;
-pub const COMPOSER_TOOLBAR_H: f32 = 28.0;
+pub const COMPOSER_SHELF_GAP: f32 = 8.0;
+pub const COMPOSER_WELL_PAD_V: f32 = 16.0;
+pub const COMPOSER_TEXT_GAP: f32 = 8.0;
+pub const COMPOSER_TOOLBAR_H: f32 = 30.0;
 pub const COMPOSER_PAD_BOTTOM: f32 = 8.0;
 
-/// Inner margin of the single page island, matching every other workspace page.
-pub const PAGE_PAD: f32 = 12.0;
+/// Outer inset around the top bar + recessed chat island (`main.rs` CentralPanel already adds shell gutters).
+pub const PAGE_PAD: f32 = 4.0;
 /// Space between the stream and the composer dock content.
 pub const DOCK_GAP: f32 = 8.0;
 /// One-line notice under the composer (declined queue/steer, export copied).
