@@ -185,6 +185,8 @@ pub struct ModelConfig {
     /// `low`, `medium`, `high`, or `extra-high`. Empty when the provider does not send it.
     /// Gemini maps `extra-high` to `xhigh` on the wire.
     pub reasoning_effort: String,
+    /// Optional session context window override in tokens, capped to `context_window_tokens(&model)`.
+    pub context_window_tokens: Option<u32>,
     pub max_rounds: u32,
     /// True when scripted test provider mode was explicitly opted in via env.
     pub scripted_opt_in: bool,
@@ -207,6 +209,7 @@ impl std::fmt::Debug for ModelConfig {
             .field("model", &self.model)
             .field("fast_model", &self.fast_model)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("context_window_tokens", &self.context_window_tokens)
             .field("max_rounds", &self.max_rounds)
             .field("scripted_opt_in", &self.scripted_opt_in)
             .field("script_queue", &self.script_queue)
@@ -360,6 +363,7 @@ impl ModelConfig {
             model,
             fast_model,
             reasoning_effort,
+            context_window_tokens: None,
             max_rounds: inputs.max_rounds.unwrap_or(DEFAULT_MAX_ROUNDS),
             scripted_opt_in: inputs.scripted_opt_in || kind == ProviderKind::Scripted,
             script_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -379,6 +383,7 @@ impl ModelConfig {
             model: "scripted".to_string(),
             fast_model: "scripted".to_string(),
             reasoning_effort: String::new(),
+            context_window_tokens: None,
             max_rounds: DEFAULT_MAX_ROUNDS,
             scripted_opt_in: true,
             script_queue: Arc::new(Mutex::new(VecDeque::from(steps))),
@@ -407,6 +412,19 @@ impl ModelConfig {
         &self.label
     }
 
+    /// Maximum context window (tokens) supported by the configured model.
+    pub fn max_context_window_tokens(&self) -> u32 {
+        context_window_tokens(&self.model)
+    }
+
+    /// Active context window limit (tokens), capped to what the configured model supports.
+    pub fn effective_context_window_tokens(&self) -> u32 {
+        let max = self.max_context_window_tokens();
+        self.context_window_tokens
+            .filter(|&cw| cw > 0)
+            .map_or(max, |cw| cw.min(max))
+    }
+
     /// Public config. Never includes the API key or an `api_key` field.
     pub fn public_json(&self) -> Value {
         json!({
@@ -415,6 +433,8 @@ impl ModelConfig {
             "model": self.model,
             "fast_model": self.fast_model,
             "reasoning_effort": self.reasoning_effort,
+            "context_window_tokens": self.effective_context_window_tokens(),
+            "context_window_max_tokens": self.max_context_window_tokens(),
             "base_url": self.base_url,
             "max_rounds": self.max_rounds,
             "provider_ready": self.ready(),
@@ -489,6 +509,12 @@ impl ModelConfig {
             Some(Value::String(s)) => parse_reasoning_effort(s)?,
             Some(_) => return Err("reasoning_effort must be a string".into()),
         };
+        let max_cw = context_window_tokens(&model);
+        let context_window_tokens = match obj.get("context_window_tokens") {
+            None => self.context_window_tokens.map(|cw| cw.min(max_cw)),
+            Some(Value::Null) => None,
+            Some(v) => check_context_window_tokens(v)?.map(|cw| cw.min(max_cw)),
+        };
         let max_rounds = match obj.get("max_rounds") {
             None => self.max_rounds,
             Some(Value::Number(n)) => {
@@ -507,6 +533,7 @@ impl ModelConfig {
         self.model = model;
         self.fast_model = fast_model;
         self.reasoning_effort = reasoning_effort;
+        self.context_window_tokens = context_window_tokens;
         self.max_rounds = max_rounds;
         Ok(())
     }
@@ -655,6 +682,23 @@ pub(crate) fn check_model_id(raw: &str) -> Result<String, String> {
 
 pub(crate) fn check_reasoning_effort(raw: &str) -> Result<String, String> {
     parse_reasoning_effort(raw)
+}
+
+pub(crate) fn check_context_window_tokens(raw: &Value) -> Result<Option<u32>, String> {
+    match raw {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            let v = n
+                .as_u64()
+                .ok_or_else(|| "context_window_tokens must be a positive integer".to_string())?;
+            let cw = u32::try_from(v)
+                .ok()
+                .filter(|&cw| cw > 0)
+                .ok_or_else(|| "context_window_tokens must be a positive integer".to_string())?;
+            Ok(Some(cw))
+        }
+        _ => Err("context_window_tokens must be a positive integer".into()),
+    }
 }
 
 fn parse_model_id(raw: &str, field: &str) -> Result<String, String> {

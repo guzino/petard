@@ -205,6 +205,7 @@ async fn rig(reply: Reply, gated: bool, older_control: bool) -> Rig {
         model: "m".into(),
         fast_model: String::new(),
         reasoning_effort: String::new(),
+        context_window_tokens: None,
         max_rounds: 8,
         scripted_opt_in: false,
         script_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
@@ -1271,6 +1272,7 @@ async fn guard_refresh_retries_until_control_listens() {
         model: "m".into(),
         fast_model: String::new(),
         reasoning_effort: String::new(),
+        context_window_tokens: None,
         max_rounds: 8,
         scripted_opt_in: false,
         script_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
@@ -3921,9 +3923,8 @@ async fn finished_sentence_does_not_start_another_burst() {
 #[tokio::test]
 async fn four_continuations_then_a_final_with_tools_removed() {
     let control = project_case_mcp().await;
-    let steps: Vec<provider::ScriptStep> = (0..6)
-        .map(|_| continue_text("I will continue"))
-        .collect();
+    let steps: Vec<provider::ScriptStep> =
+        (0..6).map(|_| continue_text("I will continue")).collect();
     let (state, model_cfg, root) = run_scripted_chat(control, steps, 1).await;
     let log = model_cfg.script_log_snapshot();
     let tools = model_cfg.script_tools_snapshot();
@@ -3961,9 +3962,8 @@ async fn tool_bursts_do_not_stop_at_four_continuations_before_turn_cap() {
     let control = project_case_mcp().await;
     // 12 tool calls with max_rounds=2 requires 6 bursts (5 burst boundaries),
     // which exceeds MAX_CONTINUATIONS (4) but stays well below MAX_TURN_MODEL_ROUNDS (64).
-    let mut steps: Vec<provider::ScriptStep> = (0..12)
-        .map(|_| continue_tool("read_memory", ""))
-        .collect();
+    let mut steps: Vec<provider::ScriptStep> =
+        (0..12).map(|_| continue_tool("read_memory", "")).collect();
     steps.push(continue_text("done after 12 tool calls"));
     let (state, model_cfg, root) = run_scripted_chat(control, steps, 2).await;
     let log = model_cfg.script_log_snapshot();
