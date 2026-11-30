@@ -12,18 +12,312 @@ use super::palette;
 use crate::icons;
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, text::LayoutJob, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, RichText,
-    Sense, TextFormat, Ui, Vec2,
+    self, text::LayoutJob, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Label, Order,
+    Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextFormat, Ui, Vec2,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const CODE_BG: Color32 = palette::INSET_BG;
 const CODE_HEADER_BG: Color32 = palette::SURFACE_1;
 const INLINE_CODE_BG: Color32 = palette::SURFACE_2;
+const INLINE_CODE_BG_HOVER: Color32 = palette::SURFACE_3;
+const INLINE_CODE_BORDER: Color32 = palette::DOT_SEP;
+const INLINE_CODE_BORDER_HOVER: Color32 = Color32::from_rgb(0x3E, 0x45, 0x60);
+const FILE_CHIP_BORDER: Color32 = Color32::from_rgba_premultiplied(24, 62, 58, 96);
+const FILE_CHIP_BORDER_HOVER: Color32 = Color32::from_rgba_premultiplied(45, 118, 108, 150);
+const GIT_REF_BORDER: Color32 = Color32::from_rgba_premultiplied(64, 52, 108, 110);
+const GIT_REF_BORDER_HOVER: Color32 = Color32::from_rgba_premultiplied(110, 88, 178, 170);
+const AMBER_CHIP_BORDER: Color32 = Color32::from_rgba_premultiplied(104, 80, 24, 110);
+const AMBER_CHIP_BORDER_HOVER: Color32 = Color32::from_rgba_premultiplied(156, 118, 32, 170);
+const COPIED_CHIP_BORDER: Color32 = Color32::from_rgba_premultiplied(30, 128, 92, 170);
 const TABLE_HEADER_BG: Color32 = palette::SURFACE_1;
 const TABLE_ROW_ALT_BG: Color32 = palette::SURFACE_2;
 const COPY_FLASH: Duration = Duration::from_millis(1400);
+const MAX_INDEXED_FILES: usize = 20_000;
+
+/// Cached workspace file & git-ref index used to verify whether inline backtick tokens
+/// resolve to real project files before rendering them as clickable file chips.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceFileIndex {
+    root: PathBuf,
+    relative_paths: HashSet<String>,
+    by_basename: HashMap<String, Vec<String>>,
+    git_refs: HashSet<String>,
+}
+
+impl WorkspaceFileIndex {
+    /// Scans `root` for project files (skipping build/VCS dirs) and local/remote git refs.
+    pub fn scan(root: &Path) -> Self {
+        let mut idx = Self {
+            root: root.to_path_buf(),
+            relative_paths: HashSet::new(),
+            by_basename: HashMap::new(),
+            git_refs: HashSet::new(),
+        };
+        if !root.is_dir() {
+            return idx;
+        }
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            if idx.relative_paths.len() >= MAX_INDEXED_FILES {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else { continue };
+                let name = entry.file_name().to_string_lossy().to_string();
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    if !crate::entry::flows::local::SKIP_DIRS
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&name))
+                    {
+                        stack.push(entry.path());
+                    }
+                } else if ft.is_file() {
+                    if let Ok(rel) = entry.path().strip_prefix(root) {
+                        let norm = normalize_rel_path(&rel.to_string_lossy());
+                        if !norm.is_empty() {
+                            idx.insert_file(norm);
+                            if idx.relative_paths.len() >= MAX_INDEXED_FILES {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for paths in idx.by_basename.values_mut() {
+            paths.sort();
+            paths.dedup();
+        }
+        idx.scan_git_refs(root);
+        idx
+    }
+
+    /// Constructs an in-memory file index from a root and relative file paths (handy for tests).
+    #[cfg(test)]
+    pub fn from_files(root: PathBuf, files: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let mut idx = Self {
+            root,
+            relative_paths: HashSet::new(),
+            by_basename: HashMap::new(),
+            git_refs: HashSet::new(),
+        };
+        for f in files {
+            let norm = normalize_rel_path(&f.into());
+            if !norm.is_empty() {
+                idx.insert_file(norm);
+            }
+        }
+        for paths in idx.by_basename.values_mut() {
+            paths.sort();
+            paths.dedup();
+        }
+        idx
+    }
+
+    fn insert_file(&mut self, norm: String) {
+        if self.relative_paths.insert(norm.clone()) {
+            if let Some(base) = norm.rsplit('/').next() {
+                if !base.is_empty() {
+                    self.by_basename
+                        .entry(base.to_string())
+                        .or_default()
+                        .push(norm);
+                }
+            }
+        }
+    }
+
+    fn scan_git_refs(&mut self, root: &Path) {
+        let git_entry = root.join(".git");
+        let git_dir = if git_entry.is_dir() {
+            git_entry
+        } else if git_entry.is_file() {
+            let Ok(text) = std::fs::read_to_string(&git_entry) else {
+                return;
+            };
+            let Some(rest) = text.trim().strip_prefix("gitdir:") else {
+                return;
+            };
+            let p = PathBuf::from(rest.trim());
+            if p.is_absolute() {
+                p
+            } else {
+                root.join(p)
+            }
+        } else {
+            return;
+        };
+
+        if let Ok(head) = std::fs::read_to_string(git_dir.join("HEAD")) {
+            if let Some(branch) = head.trim().strip_prefix("ref: refs/heads/") {
+                self.git_refs.insert(branch.to_string());
+            }
+        }
+        for sub in ["refs/heads", "refs/remotes", "refs/tags"] {
+            let base = git_dir.join(sub);
+            if !base.is_dir() {
+                continue;
+            }
+            let mut stack = vec![base.clone()];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_dir() {
+                        stack.push(entry.path());
+                    } else if ft.is_file() {
+                        if let Ok(rel) = entry.path().strip_prefix(&base) {
+                            let name = normalize_rel_path(&rel.to_string_lossy());
+                            if !name.is_empty() && !name.ends_with("/HEAD") {
+                                self.git_refs.insert(name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(packed) = std::fs::read_to_string(git_dir.join("packed-refs")) {
+            for line in packed.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+                    continue;
+                }
+                if let Some((_, refname)) = trimmed.split_once(' ') {
+                    for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+                        if let Some(short) = refname.trim().strip_prefix(prefix) {
+                            if !short.is_empty() {
+                                self.git_refs.insert(short.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn is_known_git_ref(&self, token: &str) -> bool {
+        self.git_refs.contains(token)
+    }
+
+    /// Resolves `raw` (optionally carrying `:line` or `:start-end`) against real files in this
+    /// workspace. Returns `(resolved_path, optional_line)` only when verified.
+    pub fn resolve_file(&self, raw: &str) -> Option<(String, Option<usize>)> {
+        let trimmed = raw.trim();
+        if !(2..=300).contains(&trimmed.len()) || trimmed.chars().any(char::is_whitespace) {
+            return None;
+        }
+        if trimmed.contains("://")
+            || trimmed.starts_with("//")
+            || trimmed.contains("::")
+            || trimmed.contains('(')
+            || trimmed.contains(')')
+        {
+            return None;
+        }
+
+        let (base_raw, line) = split_path_and_line(trimmed);
+        let base_path = Path::new(&base_raw);
+
+        // 1. Absolute path that exists on disk.
+        if base_path.is_absolute() || windows_drive_rest(&base_raw).is_some() {
+            if base_path.is_file() {
+                return Some((base_raw, line));
+            }
+            return None;
+        }
+
+        // Reject stray colons (e.g. `nw: 0` or `foo:bar`) after stripping `:line`.
+        if base_raw.contains(':') {
+            return None;
+        }
+
+        let norm = normalize_rel_path(&base_raw);
+        if norm.is_empty() || norm.split('/').any(|s| s == "..") {
+            return None;
+        }
+
+        // 2. Exact workspace-relative match (indexed or freshly created on disk).
+        if self.relative_paths.contains(&norm) || self.root.join(&norm).is_file() {
+            return Some((norm, line));
+        }
+
+        // 3. Unique suffix match for partial paths like `chat/mod.rs` or `chat/header.rs`.
+        if norm.contains('/') {
+            let suffix = format!("/{norm}");
+            let mut matched: Option<&String> = None;
+            for rel in &self.relative_paths {
+                if rel.ends_with(&suffix) {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(rel);
+                }
+            }
+            if let Some(m) = matched {
+                return Some((m.clone(), line));
+            }
+            return None;
+        }
+
+        // 4. Verified bare filename (e.g., `header.rs`, `Cargo.toml`) resolving uniquely in project.
+        if looks_like_bare_filename(&norm) {
+            if let Some(matches) = self.by_basename.get(&norm) {
+                if matches.len() == 1 {
+                    return Some((matches[0].clone(), line));
+                }
+            }
+        }
+
+        None
+    }
+}
+
+fn normalize_rel_path(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s.trim_end_matches('/').to_string()
+}
+
+fn looks_like_bare_filename(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.ends_with('.') {
+        return false;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+    {
+        return false;
+    }
+    if matches!(
+        name,
+        "Makefile" | "Dockerfile" | "Justfile" | "LICENSE" | "README" | "CHANGELOG" | "Cargo.lock"
+    ) {
+        return true;
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if !stem.is_empty()
+            && (1..=10).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            && ext.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// Fenced code blocks longer than this many lines start collapsed with a `"Show all N lines"` bar.
 pub const CODE_COLLAPSE_LINES: usize = 28;
@@ -65,8 +359,14 @@ pub enum Inline {
     Bold(String),
     Italic(String),
     Code(String),
-    /// Backtick span that is a file path, painted as a `file` tag.
-    Path(String),
+    /// Backtick span verified against the workspace filesystem / file index.
+    Path {
+        display: String,
+        resolved: String,
+        line: Option<usize>,
+    },
+    /// Backtick span recognized as a git branch or ref (copies on click; never opens file modal).
+    GitRef(String),
     Link {
         label: String,
         url: String,
@@ -121,6 +421,7 @@ pub enum SyntaxRole {
 pub struct MarkdownOutput {
     pub clicked_links: Vec<DeepLinkToken>,
     pub copied_key: Option<String>,
+    pub copied_toast: Option<String>,
 }
 
 /// Parses a Markdown document into top-level blocks.
@@ -968,7 +1269,16 @@ fn build_code_layout_job(lang: SyntaxLang, lines: &[&str], t: &Tokens) -> Layout
 }
 
 /// Parses inline markdown (code, bold, italic, links) plus Petard deep-link tokens.
+/// Without a workspace file index, no backtick token is promoted to a clickable project file.
 pub fn parse_inlines(text: &str) -> Vec<Inline> {
+    parse_inlines_with_index(text, None)
+}
+
+/// Parses inline markdown while verifying file-path candidates against `file_index`.
+pub fn parse_inlines_with_index(
+    text: &str,
+    file_index: Option<&WorkspaceFileIndex>,
+) -> Vec<Inline> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -988,12 +1298,8 @@ pub fn parse_inlines(text: &str) -> Vec<Inline> {
                 let code = &text[i + 1..i + 1 + end_rel];
                 if !code.is_empty() {
                     flush_buf(&mut buf, &mut out);
-                    if let Some(dl) = exact_deep_link(code) {
-                        out.push(Inline::DeepLink(dl));
-                    } else if is_inline_file_path(code) {
-                        out.push(Inline::Path(code.trim().to_string()));
-                    } else {
-                        out.push(Inline::Code(code.to_string()));
+                    if let Some(tok) = classify_inline_code(code, file_index) {
+                        out.push(tok);
                     }
                     i = i + 2 + end_rel;
                     continue;
@@ -1009,12 +1315,8 @@ pub fn parse_inlines(text: &str) -> Vec<Inline> {
                     flush_buf(&mut buf, &mut out);
                     if inner.starts_with('`') && inner.ends_with('`') && inner.len() > 2 {
                         let code = &inner[1..inner.len() - 1];
-                        if let Some(dl) = exact_deep_link(code) {
-                            out.push(Inline::DeepLink(dl));
-                        } else if is_inline_file_path(code) {
-                            out.push(Inline::Path(code.trim().to_string()));
-                        } else {
-                            out.push(Inline::Code(code.to_string()));
+                        if let Some(tok) = classify_inline_code(code, file_index) {
+                            out.push(tok);
                         }
                     } else {
                         out.push(Inline::Bold(inner.to_string()));
@@ -1060,6 +1362,29 @@ pub fn parse_inlines(text: &str) -> Vec<Inline> {
     out
 }
 
+fn classify_inline_code(raw: &str, file_index: Option<&WorkspaceFileIndex>) -> Option<Inline> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(dl) = exact_deep_link(trimmed) {
+        return Some(Inline::DeepLink(dl));
+    }
+    if let Some(idx) = file_index {
+        if let Some((resolved, line)) = idx.resolve_file(trimmed) {
+            return Some(Inline::Path {
+                display: trimmed.to_string(),
+                resolved,
+                line,
+            });
+        }
+    }
+    if is_git_ref(trimmed, file_index) {
+        return Some(Inline::GitRef(trimmed.to_string()));
+    }
+    Some(Inline::Code(trimmed.to_string()))
+}
+
 fn parse_link(s: &str) -> Option<(&str, &str, usize)> {
     let rest = s.strip_prefix('[')?;
     let close_bracket = rest.find(']')?;
@@ -1075,62 +1400,127 @@ fn parse_link(s: &str) -> Option<(&str, &str, usize)> {
     Some((label, url, consumed))
 }
 
-/// True when a backtick span is a file path, such as `docs/info.md`.
-/// Ordinary code (`uint32_t`, `main.rs`, `foo()`) stays inline code.
-fn is_inline_file_path(raw: &str) -> bool {
+/// True when a backtick token (that did not resolve to a real workspace file) looks like a
+/// slash-qualified git branch or ref such as `fix/top-bar-tabs-polish`,
+/// `feat/redesign-top-header-tabs`, `origin/petard/rev-1`, or `petard/rev-1`.
+pub fn is_git_ref(raw: &str, file_index: Option<&WorkspaceFileIndex>) -> bool {
     let s = raw.trim();
-    if !(3..=300).contains(&s.len()) || s.chars().any(char::is_whitespace) {
+    if !(3..=200).contains(&s.len())
+        || !s.contains('/')
+        || s.starts_with('/')
+        || s.ends_with('/')
+        || s.contains("//")
+        || s.contains("..")
+        || s.contains("://")
+        || s.contains('\\')
+        || s.chars().any(char::is_whitespace)
+    {
         return false;
     }
-    if s.contains("://") || s.starts_with("//") {
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+    {
         return false;
     }
-    let body = if let Some(rest) = windows_drive_rest(s) {
-        strip_optional_line_suffix(rest)
-    } else {
-        let stripped = strip_optional_line_suffix(s);
-        if stripped.contains(':') {
-            return false;
-        }
-        stripped
-    };
-    if !body.contains('/') && !body.contains('\\') {
+    if file_index.is_some_and(|idx| idx.is_known_git_ref(s)) {
+        return true;
+    }
+    let segs: Vec<&str> = s.split('/').collect();
+    if segs.len() < 2
+        || segs
+            .iter()
+            .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
         return false;
     }
-    if !s.chars().any(|c| c.is_ascii_alphabetic()) {
-        return false;
+    let first = segs[0];
+    // Strong remote / ref-namespace prefixes are always git refs.
+    if matches!(first, "origin" | "upstream" | "refs" | "remotes" | "petard") {
+        return true;
     }
-    let mut names = Vec::new();
-    for (idx, seg) in body.split(['/', '\\']).enumerate() {
-        if seg.is_empty() {
-            if idx == 0 {
-                continue;
-            }
-            return false;
-        }
-        names.push(seg);
+    // Conventional branch prefixes: exclude tokens whose tail has a common source/doc file ext
+    // so non-existent file paths stay neutral inline code rather than violet git refs.
+    if matches!(
+        first,
+        "feat"
+            | "feature"
+            | "fix"
+            | "bugfix"
+            | "hotfix"
+            | "chore"
+            | "refactor"
+            | "release"
+            | "rel"
+            | "revert"
+            | "ci"
+            | "perf"
+            | "style"
+            | "wip"
+            | "exp"
+            | "codex"
+            | "dependabot"
+            | "renovate"
+            | "docs"
+            | "test"
+            | "tests"
+            | "build"
+    ) {
+        let last = segs[segs.len() - 1];
+        return !has_common_file_extension(last);
     }
-    if names.len() < 2 {
-        return false;
-    }
-    let last = names.len() - 1;
-    names
-        .iter()
-        .enumerate()
-        .all(|(i, seg)| path_segment_ok(seg, i == last))
+    false
 }
 
-fn strip_optional_line_suffix(s: &str) -> &str {
-    if let Some((base, tail)) = s.rsplit_once(':') {
-        if !base.is_empty()
-            && !tail.is_empty()
-            && tail.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-            && tail.bytes().any(|b| b.is_ascii_digit())
-        {
-            return base;
-        }
-    }
-    s
+fn has_common_file_extension(segment: &str) -> bool {
+    let Some((_, ext)) = segment.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hpp"
+            | "py"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "md"
+            | "toml"
+            | "json"
+            | "yml"
+            | "yaml"
+            | "txt"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ps1"
+            | "html"
+            | "css"
+            | "scss"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "lock"
+            | "sql"
+            | "go"
+            | "java"
+            | "kt"
+            | "rb"
+            | "xml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "log"
+            | "patch"
+            | "diff"
+    )
 }
 
 fn windows_drive_rest(s: &str) -> Option<&str> {
@@ -1145,18 +1535,6 @@ fn windows_drive_rest(s: &str) -> Option<&str> {
     } else {
         None
     }
-}
-
-fn path_segment_ok(seg: &str, last: bool) -> bool {
-    if matches!(seg, "." | ".." | "~") {
-        return !last;
-    }
-    if seg.starts_with('~') || seg.ends_with('.') || seg.is_empty() {
-        return false;
-    }
-    seg.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
-        && seg.chars().any(|c| c.is_ascii_alphanumeric())
 }
 
 /// Checks whether a standalone token (such as an inline-code span) is a Petard deep link.
@@ -1278,9 +1656,10 @@ fn strip_inline_markers(text: &str) -> String {
             | Inline::Bold(s)
             | Inline::Italic(s)
             | Inline::Code(s)
-            | Inline::Path(s) => {
+            | Inline::GitRef(s) => {
                 out.push_str(&s);
             }
+            Inline::Path { display, .. } => out.push_str(&display),
             Inline::Link { label, .. } => out.push_str(&label),
             Inline::DeepLink(dl) => match dl {
                 DeepLinkToken::Address { raw, .. } | DeepLinkToken::ReviewRev { raw, .. } => {
@@ -1294,7 +1673,54 @@ fn strip_inline_markers(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Renders Markdown into `ui` and reports clicked deep-link chips and copied code blocks.
+#[derive(Clone, Copy)]
+struct InlineStyle {
+    text_size: f32,
+    line_height: f32,
+    chip_size: f32,
+    text_color: Color32,
+    bold_color: Color32,
+    strong_base: bool,
+}
+
+impl InlineStyle {
+    const PROSE: Self = Self {
+        text_size: 14.0,
+        line_height: 22.5,
+        chip_size: 12.0,
+        text_color: palette::TEXT_PRIMARY,
+        bold_color: palette::TEXT_HEADING,
+        strong_base: false,
+    };
+
+    fn heading(level: u8) -> Self {
+        let (text_size, line_height, chip_size) = match level {
+            1 => (19.0, 25.0, 15.5),
+            2 => (17.5, 23.0, 14.5),
+            3 => (17.0, 22.5, 14.0),
+            _ => (15.5, 20.5, 13.0),
+        };
+        Self {
+            text_size,
+            line_height,
+            chip_size,
+            text_color: palette::TEXT_HEADING,
+            bold_color: palette::TEXT_HEADING,
+            strong_base: true,
+        }
+    }
+}
+
+struct InlineRenderCtx<'a> {
+    msg_key: &'a str,
+    copied_feedback: Option<&'a (String, Instant)>,
+    file_index: Option<&'a WorkspaceFileIndex>,
+    chip_seq: usize,
+}
+
+/// Renders Markdown into `ui` without a workspace file index (no backtick token opens the file
+/// viewer modal). Prefer [`render_with_index`] when a workspace is open.
+#[cfg(test)]
 pub fn render(
     ui: &mut Ui,
     t: &Tokens,
@@ -1303,11 +1729,39 @@ pub fn render(
     copied_feedback: Option<&(String, Instant)>,
     expanded_code: &mut HashSet<String>,
 ) -> MarkdownOutput {
+    render_with_index(
+        ui,
+        t,
+        msg_key,
+        markdown,
+        copied_feedback,
+        expanded_code,
+        None,
+    )
+}
+
+/// Renders Markdown into `ui`, verifying file-path chips against `file_index`, and reports
+/// clicked deep-link chips and copied chips/code blocks.
+pub fn render_with_index(
+    ui: &mut Ui,
+    t: &Tokens,
+    msg_key: &str,
+    markdown: &str,
+    copied_feedback: Option<&(String, Instant)>,
+    expanded_code: &mut HashSet<String>,
+    file_index: Option<&WorkspaceFileIndex>,
+) -> MarkdownOutput {
     let mut out = MarkdownOutput::default();
     let blocks = parse_blocks(markdown);
     if blocks.is_empty() {
         return out;
     }
+    let mut rctx = InlineRenderCtx {
+        msg_key,
+        copied_feedback,
+        file_index,
+        chip_seq: 0,
+    };
 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 10.0;
@@ -1317,20 +1771,20 @@ pub fn render(
                     if idx > 0 {
                         ui.add_space(4.0);
                     }
-                    let (size, lh) = match level {
-                        1 => (19.0, 25.0),
-                        2 => (17.5, 23.0),
-                        3 => (17.0, 22.5),
-                        _ => (15.5, 20.5),
-                    };
-                    let job = build_heading_layout_job(&text, size, lh);
-                    ui.add(Label::new(job).wrap());
+                    render_inlines_styled(
+                        ui,
+                        t,
+                        &text,
+                        InlineStyle::heading(level),
+                        &mut rctx,
+                        &mut out,
+                    );
                 }
                 Block::Paragraph(text) => {
-                    render_inlines(ui, t, &text, &mut out);
+                    render_inlines_styled(ui, t, &text, InlineStyle::PROSE, &mut rctx, &mut out);
                 }
                 Block::Blockquote(text) => {
-                    render_blockquote(ui, t, &text, &mut out);
+                    render_blockquote(ui, t, &text, &mut rctx, &mut out);
                 }
                 Block::HorizontalRule => {
                     let (rect, _) = ui.allocate_exact_size(
@@ -1366,7 +1820,14 @@ pub fn render(
                                     );
                                     ui.vertical(|ui| {
                                         ui.set_width((avail - gutter_w).max(40.0));
-                                        render_inlines(ui, t, &item, &mut out);
+                                        render_inlines_styled(
+                                            ui,
+                                            t,
+                                            &item,
+                                            InlineStyle::PROSE,
+                                            &mut rctx,
+                                            &mut out,
+                                        );
                                     });
                                 } else {
                                     // Match HTML `.prose li`: 18pt left indent, 4.5pt `#737B92` dot.
@@ -1382,7 +1843,14 @@ pub fn render(
                                     );
                                     ui.vertical(|ui| {
                                         ui.set_width((avail - gutter_w).max(40.0));
-                                        render_inlines(ui, t, &item, &mut out);
+                                        render_inlines_styled(
+                                            ui,
+                                            t,
+                                            &item,
+                                            InlineStyle::PROSE,
+                                            &mut rctx,
+                                            &mut out,
+                                        );
                                     });
                                 }
                             });
@@ -1390,7 +1858,7 @@ pub fn render(
                     });
                 }
                 Block::Table { headers, rows } => {
-                    render_table(ui, t, msg_key, idx, &headers, &rows, &mut out);
+                    render_table(ui, t, msg_key, idx, &headers, &rows, &mut rctx, &mut out);
                 }
                 Block::CodeFence { lang, code } => {
                     let copy_key = format!("code:{msg_key}:{idx}");
@@ -1425,88 +1893,13 @@ pub fn render(
     out
 }
 
-fn build_heading_layout_job(text: &str, size: f32, line_height: f32) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    let base_font = FontId::proportional(size);
-    let code_font = FontId::monospace((size - 1.5).max(11.5));
-    for tok in parse_inlines(text) {
-        match tok {
-            Inline::Text(s) | Inline::Bold(s) => {
-                job.append(
-                    &s,
-                    0.0,
-                    TextFormat {
-                        font_id: base_font.clone(),
-                        color: palette::TEXT_HEADING,
-                        line_height: Some(line_height),
-                        ..Default::default()
-                    },
-                );
-            }
-            Inline::Italic(s) => {
-                job.append(
-                    &s,
-                    0.0,
-                    TextFormat {
-                        font_id: base_font.clone(),
-                        color: palette::TEXT_HEADING,
-                        italics: true,
-                        line_height: Some(line_height),
-                        ..Default::default()
-                    },
-                );
-            }
-            Inline::Code(s) | Inline::Path(s) => {
-                job.append(
-                    &format!(" {s} "),
-                    0.0,
-                    TextFormat {
-                        font_id: code_font.clone(),
-                        color: palette::CODE_TEXT,
-                        background: palette::SURFACE_2,
-                        line_height: Some(line_height),
-                        ..Default::default()
-                    },
-                );
-            }
-            Inline::Link { label, .. } => {
-                job.append(
-                    &label,
-                    0.0,
-                    TextFormat {
-                        font_id: base_font.clone(),
-                        color: palette::TEAL_TEXT,
-                        line_height: Some(line_height),
-                        ..Default::default()
-                    },
-                );
-            }
-            Inline::DeepLink(dl) => {
-                let raw = match dl {
-                    DeepLinkToken::Address { raw, .. } | DeepLinkToken::ReviewRev { raw, .. } => {
-                        raw
-                    }
-                    DeepLinkToken::OpId(id) => id,
-                    DeepLinkToken::FilePath { path, .. } => path,
-                };
-                job.append(
-                    &format!(" {raw} "),
-                    0.0,
-                    TextFormat {
-                        font_id: code_font.clone(),
-                        color: palette::TEAL_TEXT,
-                        background: palette::TEAL_TINT,
-                        line_height: Some(line_height),
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-    }
-    job
-}
-
-fn render_blockquote(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutput) {
+fn render_blockquote(
+    ui: &mut Ui,
+    t: &Tokens,
+    text: &str,
+    rctx: &mut InlineRenderCtx<'_>,
+    out: &mut MarkdownOutput,
+) {
     let resp = Frame::NONE
         .fill(palette::SURFACE_1)
         .corner_radius(palette::R_CTRL)
@@ -1524,7 +1917,7 @@ fn render_blockquote(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutp
                     if line.trim().is_empty() {
                         continue;
                     }
-                    render_inlines(ui, t, line, out);
+                    render_inlines_styled(ui, t, line, InlineStyle::PROSE, rctx, out);
                 }
             });
         });
@@ -1536,6 +1929,7 @@ fn render_blockquote(ui: &mut Ui, t: &Tokens, text: &str, out: &mut MarkdownOutp
         .rect_filled(bar, CornerRadius::same(2), palette::VIOLET);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_table(
     ui: &mut Ui,
     t: &Tokens,
@@ -1543,6 +1937,7 @@ fn render_table(
     block_idx: usize,
     headers: &[String],
     rows: &[Vec<String>],
+    rctx: &mut InlineRenderCtx<'_>,
     out: &mut MarkdownOutput,
 ) {
     Frame::NONE
@@ -1585,7 +1980,14 @@ fn render_table(
                                         .corner_radius(CornerRadius::same(3))
                                         .inner_margin(egui::Margin::symmetric(8, 3))
                                         .show(ui, |ui| {
-                                            render_inlines(ui, t, cell, out);
+                                            render_inlines_styled(
+                                                ui,
+                                                t,
+                                                cell,
+                                                InlineStyle::PROSE,
+                                                rctx,
+                                                out,
+                                            );
                                         });
                                 }
                                 ui.end_row();
@@ -1595,29 +1997,166 @@ fn render_table(
         });
 }
 
-/// Extra width a chip frame adds around its label (inner margin, padding).
-const CHIP_CHROME_W: f32 = 16.0;
+/// Balanced horizontal padding (5.5px) and tight vertical padding (1.5px) shared by every inline
+/// tag chip across both body prose and headings.
+const INLINE_CHIP_PAD_X: f32 = 5.5;
+const INLINE_CHIP_PAD_Y: f32 = 1.5;
 
-/// Moves a non-wrapping chip of label width `label_w` to a new wrapped row when it would run
-/// past the column edge. Returns `false` when it is wider than a whole row, so the caller
-/// lets it wrap instead.
-fn make_room_for_chip(ui: &mut Ui, label_w: f32) -> bool {
-    let w = label_w + CHIP_CHROME_W;
-    if w > ui.max_rect().width() {
-        return false;
-    }
-    if w > ui.available_size_before_wrap().x {
-        ui.end_row();
-    }
-    true
+fn font_baseline_and_height(ui: &Ui, font: &FontId) -> (f32, f32) {
+    ui.fonts(|f| {
+        let g = f.layout_no_wrap("H".to_string(), font.clone(), Color32::WHITE);
+        let row_h = g.size().y.max(f.row_height(font));
+        let baseline = g
+            .rows
+            .first()
+            .and_then(|r| r.glyphs.first())
+            .map(|gl| gl.pos.y)
+            .unwrap_or(row_h * 0.78);
+        (baseline, row_h)
+    })
 }
 
-fn chip_label_w(ui: &Ui, text: &str, size: f32) -> f32 {
-    ui.fonts(|f| {
-        f.layout_no_wrap(text.to_string(), FontId::monospace(size), Color32::WHITE)
-            .size()
-            .x
-    })
+struct InlineChipSpec<'a> {
+    label: &'a str,
+    bg: Color32,
+    bg_hover: Color32,
+    border: Color32,
+    border_hover: Color32,
+    fg: Color32,
+    fg_hover: Color32,
+    tooltip: String,
+    just_copied: bool,
+}
+
+/// Unified inline pill chip used for all inline code spans, verified project file paths,
+/// git branch/ref chips, and Petard deep links in both prose and headings.
+///
+/// Guarantees:
+/// - Uniform `palette::R_CHIP` (5px) corner radius, crisp 1px inner border, tight `1.5px` vertical
+///   and `5.5px` horizontal padding.
+/// - Baseline alignment with the surrounding proportional text (`body_baseline`, `body_row_h`).
+/// - Atomic wrapping so short/medium tags move cleanly to the next line without splitting or
+///   leaving stray background slivers.
+fn render_inline_chip(
+    ui: &mut Ui,
+    style: InlineStyle,
+    body_baseline: f32,
+    body_row_h: f32,
+    spec: InlineChipSpec<'_>,
+) -> egui::Response {
+    let chip_font = FontId::monospace(style.chip_size);
+    let max_row_w = ui.max_rect().width().max(48.0);
+    let nowrap =
+        ui.painter()
+            .layout_no_wrap(spec.label.to_string(), chip_font.clone(), Color32::WHITE);
+    let single_w = (nowrap.size().x + INLINE_CHIP_PAD_X * 2.0).ceil();
+
+    let galley = if single_w <= max_row_w {
+        if single_w > ui.available_size_before_wrap().x {
+            ui.end_row();
+        }
+        nowrap
+    } else {
+        if ui.available_size_before_wrap().x < max_row_w * 0.9 {
+            ui.end_row();
+        }
+        let wrap_w = (max_row_w - INLINE_CHIP_PAD_X * 2.0).max(24.0);
+        ui.painter()
+            .layout(spec.label.to_string(), chip_font, Color32::WHITE, wrap_w)
+    };
+
+    let chip_baseline = galley
+        .rows
+        .first()
+        .and_then(|r| r.glyphs.first())
+        .map(|gl| gl.pos.y)
+        .unwrap_or(galley.size().y * 0.78);
+    let text_top_offset = (body_baseline - chip_baseline).max(INLINE_CHIP_PAD_Y);
+    let pill_top_offset = text_top_offset - INLINE_CHIP_PAD_Y;
+    let pill_h = (galley.size().y + INLINE_CHIP_PAD_Y * 2.0).ceil();
+    let slot_w = (galley.size().x + INLINE_CHIP_PAD_X * 2.0).ceil();
+    let slot_h = body_row_h.max(pill_top_offset + pill_h).ceil();
+
+    let (slot_rect, resp) = ui.allocate_exact_size(Vec2::new(slot_w, slot_h), Sense::click());
+    let pill_rect = Rect::from_min_size(
+        Pos2::new(slot_rect.left(), slot_rect.top() + pill_top_offset),
+        Vec2::new(slot_w, pill_h),
+    );
+
+    if ui.is_rect_visible(pill_rect) {
+        let hovered = resp.hovered();
+        let (fill, border, ink) = if spec.just_copied {
+            (palette::GREEN_TINT, COPIED_CHIP_BORDER, palette::GREEN_TEXT)
+        } else if hovered {
+            (spec.bg_hover, spec.border_hover, spec.fg_hover)
+        } else {
+            (spec.bg, spec.border, spec.fg)
+        };
+        ui.painter().rect(
+            pill_rect,
+            palette::R_CHIP,
+            fill,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            Pos2::new(
+                pill_rect.left() + INLINE_CHIP_PAD_X,
+                slot_rect.top() + text_top_offset,
+            ),
+            galley,
+            ink,
+        );
+
+        if spec.just_copied {
+            let badge_layer = ui.ctx().layer_painter(egui::LayerId::new(
+                Order::Tooltip,
+                Id::new("petard_inline_chip_copied_badge"),
+            ));
+            let bg_galley = badge_layer.layout_no_wrap(
+                "Copied".to_string(),
+                FontId::proportional(10.5),
+                palette::GREEN_TEXT,
+            );
+            let bw = (bg_galley.size().x + 22.0).ceil();
+            let bh = 18.0;
+            let bx = (pill_rect.center().x - bw * 0.5).max(4.0);
+            let by = (pill_rect.top() - bh - 4.0).max(4.0);
+            let badge_rect = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, bh));
+            badge_layer.rect(
+                badge_rect,
+                palette::R_CHIP,
+                palette::GREEN_TINT,
+                Stroke::new(1.0, COPIED_CHIP_BORDER),
+                StrokeKind::Inside,
+            );
+            palette::paint_glyph_icon(
+                &badge_layer,
+                Pos2::new(badge_rect.left() + 9.0, badge_rect.center().y),
+                palette::GlyphIcon::Check,
+                palette::GREEN_TEXT,
+            );
+            badge_layer.galley(
+                Pos2::new(
+                    badge_rect.left() + 16.0,
+                    badge_rect.center().y - bg_galley.size().y * 0.5,
+                ),
+                bg_galley,
+                palette::GREEN_TEXT,
+            );
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let tip = if spec.just_copied {
+        "Copied to clipboard".to_string()
+    } else {
+        spec.tooltip
+    };
+    resp.on_hover_text(tip)
 }
 
 /// Splits text into word-sized chunks (preserving trailing whitespace on each chunk) so
@@ -1639,21 +2178,31 @@ fn split_word_runs(s: &str) -> Vec<&str> {
     out
 }
 
-fn render_inlines(ui: &mut Ui, _t: &Tokens, text: &str, out: &mut MarkdownOutput) {
-    let tokens = parse_inlines(text);
-    let has_interactive = tokens.iter().any(|tok| {
+fn render_inlines_styled(
+    ui: &mut Ui,
+    _t: &Tokens,
+    text: &str,
+    style: InlineStyle,
+    rctx: &mut InlineRenderCtx<'_>,
+    out: &mut MarkdownOutput,
+) {
+    let tokens = parse_inlines_with_index(text, rctx.file_index);
+    let has_chips_or_links = tokens.iter().any(|tok| {
         matches!(
             tok,
-            Inline::Path(_) | Inline::Link { .. } | Inline::DeepLink(_)
+            Inline::Code(_)
+                | Inline::Path { .. }
+                | Inline::GitRef(_)
+                | Inline::Link { .. }
+                | Inline::DeepLink(_)
         )
     });
 
-    // Single-LayoutJob path for non-interactive prose (plain text, bold, italic, inline code):
-    // wraps natively with editorial 1.6x line height and zero jagged sub-columns.
-    if !has_interactive {
+    // Single-LayoutJob fast path ONLY for pure plain/bold/italic text with zero inline chips:
+    // wraps natively with editorial line height and zero jagged sub-columns.
+    if !has_chips_or_links {
         let mut job = LayoutJob::default();
-        let body_font = FontId::proportional(14.0);
-        let code_font = FontId::monospace(12.0);
+        let body_font = FontId::proportional(style.text_size);
         for tok in tokens {
             match tok {
                 Inline::Text(s) => {
@@ -1662,8 +2211,8 @@ fn render_inlines(ui: &mut Ui, _t: &Tokens, text: &str, out: &mut MarkdownOutput
                         0.0,
                         TextFormat {
                             font_id: body_font.clone(),
-                            color: palette::TEXT_PRIMARY,
-                            line_height: Some(22.5),
+                            color: style.text_color,
+                            line_height: Some(style.line_height),
                             ..Default::default()
                         },
                     );
@@ -1674,8 +2223,8 @@ fn render_inlines(ui: &mut Ui, _t: &Tokens, text: &str, out: &mut MarkdownOutput
                         0.0,
                         TextFormat {
                             font_id: body_font.clone(),
-                            color: palette::TEXT_HEADING,
-                            line_height: Some(22.5),
+                            color: style.bold_color,
+                            line_height: Some(style.line_height),
                             ..Default::default()
                         },
                     );
@@ -1686,36 +2235,30 @@ fn render_inlines(ui: &mut Ui, _t: &Tokens, text: &str, out: &mut MarkdownOutput
                         0.0,
                         TextFormat {
                             font_id: body_font.clone(),
-                            color: palette::TEXT_PRIMARY,
+                            color: style.text_color,
                             italics: true,
-                            line_height: Some(22.5),
+                            line_height: Some(style.line_height),
                             ..Default::default()
                         },
                     );
                 }
-                Inline::Code(s) => {
-                    job.append(
-                        &format!(" {s} "),
-                        0.0,
-                        TextFormat {
-                            font_id: code_font.clone(),
-                            color: palette::CODE_TEXT,
-                            background: INLINE_CODE_BG,
-                            line_height: Some(22.5),
-                            ..Default::default()
-                        },
-                    );
-                }
-                Inline::Path(_) | Inline::Link { .. } | Inline::DeepLink(_) => {}
+                Inline::Code(_)
+                | Inline::Path { .. }
+                | Inline::GitRef(_)
+                | Inline::Link { .. }
+                | Inline::DeepLink(_) => {}
             }
         }
         ui.add(Label::new(job).wrap());
         return;
     }
 
-    // Mixed interactive path (contains clickable file chips, links, or deep links):
-    // emit word-level runs with `item_spacing.x = 0.0` so text wraps seamlessly back to left edge
-    // and punctuation hugs adjacent chips cleanly.
+    let body_font = FontId::proportional(style.text_size);
+    let (body_baseline, body_row_h) = font_baseline_and_height(ui, &body_font);
+    let row_start_x = ui.cursor().left();
+
+    // Unified inline flow path (paragraphs and headings containing any inline code, file chip,
+    // git-ref chip, link, or Petard deep link): every inline tag goes through `render_inline_chip`.
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.spacing_mut().item_spacing.y = 4.0;
@@ -1723,22 +2266,29 @@ fn render_inlines(ui: &mut Ui, _t: &Tokens, text: &str, out: &mut MarkdownOutput
             match tok {
                 Inline::Text(s) => {
                     for chunk in split_word_runs(&s) {
-                        ui.add(
-                            Label::new(
-                                RichText::new(chunk).size(14.0).color(palette::TEXT_PRIMARY),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        );
+                        if chunk.trim().is_empty() && ui.cursor().left() <= row_start_x + 1.0 {
+                            continue;
+                        }
+                        let mut rt = RichText::new(chunk)
+                            .size(style.text_size)
+                            .color(style.text_color);
+                        if style.strong_base {
+                            rt = rt.strong();
+                        }
+                        ui.add(Label::new(rt).wrap_mode(egui::TextWrapMode::Extend));
                     }
                 }
                 Inline::Bold(s) => {
                     for chunk in split_word_runs(&s) {
+                        if chunk.trim().is_empty() && ui.cursor().left() <= row_start_x + 1.0 {
+                            continue;
+                        }
                         ui.add(
                             Label::new(
                                 RichText::new(chunk)
-                                    .size(14.0)
+                                    .size(style.text_size)
                                     .strong()
-                                    .color(palette::TEXT_HEADING),
+                                    .color(style.bold_color),
                             )
                             .wrap_mode(egui::TextWrapMode::Extend),
                         );
@@ -1746,57 +2296,108 @@ fn render_inlines(ui: &mut Ui, _t: &Tokens, text: &str, out: &mut MarkdownOutput
                 }
                 Inline::Italic(s) => {
                     for chunk in split_word_runs(&s) {
-                        ui.add(
-                            Label::new(
-                                RichText::new(chunk)
-                                    .size(14.0)
-                                    .italics()
-                                    .color(palette::TEXT_PRIMARY),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        );
+                        if chunk.trim().is_empty() && ui.cursor().left() <= row_start_x + 1.0 {
+                            continue;
+                        }
+                        let mut rt = RichText::new(chunk)
+                            .size(style.text_size)
+                            .italics()
+                            .color(style.text_color);
+                        if style.strong_base {
+                            rt = rt.strong();
+                        }
+                        ui.add(Label::new(rt).wrap_mode(egui::TextWrapMode::Extend));
                     }
                 }
                 Inline::Code(s) => {
-                    let fits = make_room_for_chip(ui, chip_label_w(ui, &s, 12.0));
-                    Frame::NONE
-                        .fill(INLINE_CODE_BG)
-                        .corner_radius(palette::R_CHIP)
-                        .inner_margin(egui::Margin::symmetric(6, 1))
-                        .show(ui, |ui| {
-                            ui.add(
-                                Label::new(
-                                    RichText::new(s)
-                                        .font(FontId::monospace(12.0))
-                                        .color(palette::CODE_TEXT),
-                                )
-                                .wrap_mode(if fits {
-                                    egui::TextWrapMode::Extend
-                                } else {
-                                    egui::TextWrapMode::Wrap
-                                }),
-                            );
-                        });
-                }
-                Inline::Path(path) => {
-                    let label_w = chip_label_w(ui, &path, 11.8) + 14.0;
-                    let _ = make_room_for_chip(ui, label_w);
-                    let resp = palette::flat_pill_button(
+                    let seq = rctx.chip_seq;
+                    rctx.chip_seq += 1;
+                    let copy_key = format!("chip:{}:{seq}", rctx.msg_key);
+                    let just_copied = rctx
+                        .copied_feedback
+                        .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
+                    let resp = render_inline_chip(
                         ui,
-                        &path,
-                        FontId::monospace(11.8),
-                        palette::TEAL_TINT,
-                        palette::TEAL_TINT_HI,
-                        palette::TEAL_TEXT,
-                        palette::TEAL_TEXT,
-                        Vec2::new(7.0, 1.5),
-                        palette::R_CHIP,
-                    )
-                    .on_hover_text(format!("Open {path}"));
+                        style,
+                        body_baseline,
+                        body_row_h,
+                        InlineChipSpec {
+                            label: &s,
+                            bg: INLINE_CODE_BG,
+                            bg_hover: INLINE_CODE_BG_HOVER,
+                            border: INLINE_CODE_BORDER,
+                            border_hover: INLINE_CODE_BORDER_HOVER,
+                            fg: palette::CODE_TEXT,
+                            fg_hover: palette::TEXT_HEADING,
+                            tooltip: format!("Click to copy `{s}`"),
+                            just_copied,
+                        },
+                    );
                     if resp.clicked() {
-                        let (clean_path, line) = split_path_and_line(&path);
+                        ui.ctx().copy_text(s.clone());
+                        out.copied_key = Some(copy_key);
+                        out.copied_toast = Some(format!("Copied {s}"));
+                    }
+                }
+                Inline::GitRef(branch) => {
+                    let seq = rctx.chip_seq;
+                    rctx.chip_seq += 1;
+                    let copy_key = format!("chip:{}:{seq}", rctx.msg_key);
+                    let just_copied = rctx
+                        .copied_feedback
+                        .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
+                    let resp = render_inline_chip(
+                        ui,
+                        style,
+                        body_baseline,
+                        body_row_h,
+                        InlineChipSpec {
+                            label: &branch,
+                            bg: palette::VIOLET_TINT,
+                            bg_hover: palette::VIOLET_TINT_HI,
+                            border: GIT_REF_BORDER,
+                            border_hover: GIT_REF_BORDER_HOVER,
+                            fg: palette::VIOLET_TEXT,
+                            fg_hover: palette::TEXT_HEADING,
+                            tooltip: format!("Copy git ref `{branch}`"),
+                            just_copied,
+                        },
+                    );
+                    if resp.clicked() {
+                        ui.ctx().copy_text(branch.clone());
+                        out.copied_key = Some(copy_key);
+                        out.copied_toast = Some(format!("Copied {branch}"));
+                    }
+                }
+                Inline::Path {
+                    display,
+                    resolved,
+                    line,
+                } => {
+                    let tip = match line {
+                        Some(l) => format!("Open {resolved}:{l}"),
+                        None => format!("Open {resolved}"),
+                    };
+                    let resp = render_inline_chip(
+                        ui,
+                        style,
+                        body_baseline,
+                        body_row_h,
+                        InlineChipSpec {
+                            label: &display,
+                            bg: palette::TEAL_TINT,
+                            bg_hover: palette::TEAL_TINT_HI,
+                            border: FILE_CHIP_BORDER,
+                            border_hover: FILE_CHIP_BORDER_HOVER,
+                            fg: palette::TEAL_TEXT,
+                            fg_hover: palette::TEAL_TEXT,
+                            tooltip: tip,
+                            just_copied: false,
+                        },
+                    );
+                    if resp.clicked() {
                         out.clicked_links.push(DeepLinkToken::FilePath {
-                            path: clean_path,
+                            path: resolved,
                             line,
                         });
                     }
@@ -1808,7 +2409,7 @@ fn render_inlines(ui: &mut Ui, _t: &Tokens, text: &str, out: &mut MarkdownOutput
                                 RichText::new(label)
                                     .color(palette::TEAL_TEXT)
                                     .underline()
-                                    .size(14.0),
+                                    .size(style.text_size),
                             )
                             .wrap_mode(egui::TextWrapMode::Extend)
                             .sense(Sense::click()),
@@ -1820,11 +2421,13 @@ fn render_inlines(ui: &mut Ui, _t: &Tokens, text: &str, out: &mut MarkdownOutput
                     }
                 }
                 Inline::DeepLink(dl) => {
-                    let (label, bg, bg_hover, fg, tip) = match &dl {
+                    let (label, bg, bg_hover, border, border_hover, fg, tip) = match &dl {
                         DeepLinkToken::Address { raw, .. } => (
                             raw.as_str(),
                             palette::TEAL_TINT,
                             palette::TEAL_TINT_HI,
+                            FILE_CHIP_BORDER,
+                            FILE_CHIP_BORDER_HOVER,
                             palette::TEAL_TEXT,
                             "Inspect address in Memory",
                         ),
@@ -1832,6 +2435,8 @@ fn render_inlines(ui: &mut Ui, _t: &Tokens, text: &str, out: &mut MarkdownOutput
                             id.as_str(),
                             palette::VIOLET_TINT,
                             palette::VIOLET_TINT_HI,
+                            GIT_REF_BORDER,
+                            GIT_REF_BORDER_HOVER,
                             palette::VIOLET_TEXT,
                             "Reveal op in Console",
                         ),
@@ -1839,6 +2444,8 @@ fn render_inlines(ui: &mut Ui, _t: &Tokens, text: &str, out: &mut MarkdownOutput
                             raw.as_str(),
                             palette::AMBER_TINT,
                             palette::AMBER_TINT_HI,
+                            AMBER_CHIP_BORDER,
+                            AMBER_CHIP_BORDER_HOVER,
                             palette::AMBER_TEXT,
                             "Open Review revision",
                         ),
@@ -1846,23 +2453,29 @@ fn render_inlines(ui: &mut Ui, _t: &Tokens, text: &str, out: &mut MarkdownOutput
                             path.as_str(),
                             palette::TEAL_TINT,
                             palette::TEAL_TINT_HI,
+                            FILE_CHIP_BORDER,
+                            FILE_CHIP_BORDER_HOVER,
                             palette::TEAL_TEXT,
                             "Open file",
                         ),
                     };
-                    make_room_for_chip(ui, chip_label_w(ui, label, 11.8));
-                    let resp = palette::flat_pill_button(
+                    let resp = render_inline_chip(
                         ui,
-                        label,
-                        FontId::monospace(11.8),
-                        bg,
-                        bg_hover,
-                        fg,
-                        fg,
-                        Vec2::new(7.0, 1.5),
-                        palette::R_CHIP,
-                    )
-                    .on_hover_text(tip);
+                        style,
+                        body_baseline,
+                        body_row_h,
+                        InlineChipSpec {
+                            label,
+                            bg,
+                            bg_hover,
+                            border,
+                            border_hover,
+                            fg,
+                            fg_hover: fg,
+                            tooltip: tip.to_string(),
+                            just_copied: false,
+                        },
+                    );
                     if resp.clicked() {
                         out.clicked_links.push(dl);
                     }
@@ -2175,29 +2788,68 @@ Go to Developer settings.
     }
 
     #[test]
-    fn backtick_paths_become_file_tags_and_other_code_stays_code() {
-        let inlines = parse_inlines(
-            "Read `docs/info.md`, `crates/ui/src/main.rs`, `./README.md`, `../docs/info.md`, \
-             and `C:\\repos\\petard\\README.md`. Keep `main.rs`, `uint32_t`, `std::vector`, \
-             `foo()`, and `https://example.com/docs/info.md` as code. `op-0012` stays a link.",
+    fn verified_workspace_files_become_file_tags_and_git_branches_do_not() {
+        let idx = WorkspaceFileIndex::from_files(
+            PathBuf::from("/fake/ws"),
+            [
+                "docs/info.md",
+                "crates/ui/src/main.rs",
+                "crates/ui/src/chat/header.rs",
+                "crates/ui/src/chat/mod.rs",
+                "crates/ui/src/review/mod.rs",
+                "README.md",
+            ],
         );
-        let paths: Vec<&str> = inlines
+
+        let inlines = parse_inlines_with_index(
+            "Read `docs/info.md`, `crates/ui/src/main.rs`, `./README.md`, `header.rs`, \
+             `header.rs:42`, and `chat/mod.rs`. Ignore `nonexistent/foo.rs`, `mod.rs`, \
+             `uint32_t`, `std::vector`, `foo()`, `https://example.com/docs/info.md`, and \
+             branches `fix/top-bar-tabs-polish`, `feat/redesign-top-header-tabs`, \
+             `origin/petard/rev-1`, `petard/rev-1`. `op-0012` stays a link.",
+            Some(&idx),
+        );
+
+        let paths: Vec<(&str, &str, Option<usize>)> = inlines
             .iter()
             .filter_map(|t| match t {
-                Inline::Path(p) => Some(p.as_str()),
+                Inline::Path {
+                    display,
+                    resolved,
+                    line,
+                } => Some((display.as_str(), resolved.as_str(), *line)),
                 _ => None,
             })
             .collect();
         assert_eq!(
             paths,
             [
-                "docs/info.md",
-                "crates/ui/src/main.rs",
-                "./README.md",
-                "../docs/info.md",
-                "C:\\repos\\petard\\README.md",
+                ("docs/info.md", "docs/info.md", None),
+                ("crates/ui/src/main.rs", "crates/ui/src/main.rs", None),
+                ("./README.md", "README.md", None),
+                ("header.rs", "crates/ui/src/chat/header.rs", None),
+                ("header.rs:42", "crates/ui/src/chat/header.rs", Some(42)),
+                ("chat/mod.rs", "crates/ui/src/chat/mod.rs", None),
             ]
         );
+
+        let git_refs: Vec<&str> = inlines
+            .iter()
+            .filter_map(|t| match t {
+                Inline::GitRef(b) => Some(b.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            git_refs,
+            [
+                "fix/top-bar-tabs-polish",
+                "feat/redesign-top-header-tabs",
+                "origin/petard/rev-1",
+                "petard/rev-1",
+            ]
+        );
+
         let code: Vec<&str> = inlines
             .iter()
             .filter_map(|t| match t {
@@ -2208,7 +2860,8 @@ Go to Developer settings.
         assert_eq!(
             code,
             [
-                "main.rs",
+                "nonexistent/foo.rs",
+                "mod.rs",
                 "uint32_t",
                 "std::vector",
                 "foo()",
@@ -2221,16 +2874,46 @@ Go to Developer settings.
     }
 
     #[test]
-    fn file_path_tag_paints_a_file_label_and_leaves_plain_code() {
+    fn without_workspace_index_no_token_is_treated_as_clickable_file() {
+        let inlines = parse_inlines(
+            "Check `docs/info.md`, `fix/top-bar-tabs-polish`, `origin/petard/rev-1`, and ` snapshot_ir `.",
+        );
+        assert!(
+            !inlines.iter().any(|t| matches!(t, Inline::Path { .. })),
+            "unverified tokens must never become clickable file paths: {inlines:?}"
+        );
+        assert!(inlines
+            .iter()
+            .any(|t| matches!(t, Inline::GitRef(b) if b == "fix/top-bar-tabs-polish")));
+        assert!(inlines
+            .iter()
+            .any(|t| matches!(t, Inline::GitRef(b) if b == "origin/petard/rev-1")));
+        assert!(
+            inlines
+                .iter()
+                .any(|t| matches!(t, Inline::Code(c) if c == "snapshot_ir")),
+            "leading/trailing whitespace inside inline code must be trimmed: {inlines:?}"
+        );
+    }
+
+    #[test]
+    fn unified_inline_chips_render_with_rounded_1px_border_in_prose_and_headings() {
         let ctx = egui::Context::default();
         let t = Tokens::default();
         let mut expanded = HashSet::new();
-        let md = "See `docs/info.md` and `uint32_t`.";
+        let idx = WorkspaceFileIndex::from_files(
+            PathBuf::from("/fake/ws"),
+            ["docs/info.md", "crates/ui/src/chat/header.rs"],
+        );
+        let md = "## Handling `409 branch_diverged`\n\n\
+                  See `docs/info.md`, `header.rs`, `exec_test`, `chat::`, `snapshot_ir`, `project`, \
+                  and branch `fix/top-bar-tabs-polish`.";
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = render(ui, &t, "m", md, None, &mut expanded);
+                let _ = render_with_index(ui, &t, "m", md, None, &mut expanded, Some(&idx));
             });
         });
+
         let texts: Vec<String> = out
             .shapes
             .iter()
@@ -2239,18 +2922,273 @@ Go to Developer settings.
                 _ => None,
             })
             .collect();
-        assert!(
-            texts.iter().any(|s| s.contains("docs/info.md")),
-            "{texts:?}"
-        );
-        assert!(texts.iter().any(|s| s.contains("uint32_t")), "{texts:?}");
+        for want in [
+            "409 branch_diverged",
+            "docs/info.md",
+            "header.rs",
+            "exec_test",
+            "chat::",
+            "snapshot_ir",
+            "project",
+            "fix/top-bar-tabs-polish",
+        ] {
+            assert!(
+                texts.iter().any(|s| s == want),
+                "missing chip {want}: {texts:?}"
+            );
+        }
+
+        // Verified file chips use teal tint with uniform R_CHIP rounding and 1px border.
         assert!(
             out.shapes.iter().any(|c| matches!(
                 &c.shape,
-                egui::Shape::Rect(r) if r.fill == crate::chat::palette::TEAL_TINT && r.stroke.width == 0.0
+                egui::Shape::Rect(r)
+                    if r.fill == palette::TEAL_TINT
+                        && r.corner_radius == palette::R_CHIP
+                        && (r.stroke.width - 1.0).abs() < 0.01
             )),
-            "file path renders as a borderless teal chip"
+            "verified file path must render as a rounded teal chip with 1px border"
         );
+        // Git branch chips use distinct violet tint with uniform R_CHIP rounding and 1px border.
+        assert!(
+            out.shapes.iter().any(|c| matches!(
+                &c.shape,
+                egui::Shape::Rect(r)
+                    if r.fill == palette::VIOLET_TINT
+                        && r.corner_radius == palette::R_CHIP
+                        && (r.stroke.width - 1.0).abs() < 0.01
+            )),
+            "git branch ref must render as a rounded violet chip with 1px border"
+        );
+        // Inline code chips (including heading tag `409 branch_diverged`) use SURFACE_2 with
+        // uniform R_CHIP rounding and 1px border — never 0px sharp rectangles.
+        let code_rects: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == INLINE_CODE_BG => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            code_rects.len() >= 5,
+            "expected rounded pill rects for all inline code tags (prose + heading): {}",
+            code_rects.len()
+        );
+        assert!(
+            code_rects
+                .iter()
+                .all(|r| r.corner_radius == palette::R_CHIP && (r.stroke.width - 1.0).abs() < 0.01),
+            "every inline code chip must share uniform R_CHIP rounding and 1px border"
+        );
+    }
+
+    #[test]
+    fn clicking_git_branch_copies_instead_of_opening_file_modal() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut expanded = HashSet::new();
+        let idx = WorkspaceFileIndex::from_files(PathBuf::from("/fake/ws"), ["docs/info.md"]);
+        let md = "Branch `fix/top-bar-tabs-polish` is ready.";
+
+        // First frame: locate the violet git-ref pill rect.
+        let out1 = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_with_index(ui, &t, "m", md, None, &mut expanded, Some(&idx));
+            });
+        });
+        let branch_rect = out1
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == palette::VIOLET_TINT => Some(r.rect),
+                _ => None,
+            })
+            .expect("violet git-ref chip rect");
+
+        // Second frame: click center of the git-ref pill.
+        let click_pos = branch_rect.center();
+        let mut clicked_out = MarkdownOutput::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    clicked_out =
+                        render_with_index(ui, &t, "m", md, None, &mut expanded, Some(&idx));
+                });
+            },
+        );
+
+        assert!(
+            clicked_out.clicked_links.is_empty(),
+            "clicking git branch must never emit a FilePath link: {:?}",
+            clicked_out.clicked_links
+        );
+        assert!(
+            clicked_out.copied_key.is_some(),
+            "clicking git branch must record copied_key"
+        );
+        assert_eq!(
+            clicked_out.copied_toast.as_deref(),
+            Some("Copied fix/top-bar-tabs-polish")
+        );
+    }
+
+    #[test]
+    fn clicking_verified_bare_filename_opens_resolved_workspace_path() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut expanded = HashSet::new();
+        let idx = WorkspaceFileIndex::from_files(
+            PathBuf::from("/fake/ws"),
+            ["crates/ui/src/chat/header.rs"],
+        );
+        let md = "Updated `header.rs` for top-bar tabs.";
+
+        let out1 = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_with_index(ui, &t, "m", md, None, &mut expanded, Some(&idx));
+            });
+        });
+        let file_rect = out1
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == palette::TEAL_TINT => Some(r.rect),
+                _ => None,
+            })
+            .expect("teal verified file chip rect");
+
+        let click_pos = file_rect.center();
+        let mut clicked_out = MarkdownOutput::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    clicked_out =
+                        render_with_index(ui, &t, "m", md, None, &mut expanded, Some(&idx));
+                });
+            },
+        );
+
+        assert_eq!(
+            clicked_out.clicked_links,
+            vec![DeepLinkToken::FilePath {
+                path: "crates/ui/src/chat/header.rs".to_string(),
+                line: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn inline_chips_align_baseline_and_wrap_atomically_without_stray_slivers() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut expanded = HashSet::new();
+        let md = "Check `snapshot_ir` after running `exec_test` on `chat::` helpers.";
+
+        // Single-line wide layout: verify chip text baseline aligns with surrounding prose text.
+        let wide_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render(ui, &t, "m", md, None, &mut expanded);
+                });
+            },
+        );
+        let baseline_of = |shapes: &[egui::epaint::ClippedShape], needle: &str| -> f32 {
+            shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(ts) if ts.galley.text().trim() == needle => {
+                        let gl = ts.galley.rows.first()?.glyphs.first()?;
+                        Some(ts.pos.y + gl.pos.y)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text shape {needle}"))
+        };
+        let prose_base = baseline_of(&wide_out.shapes, "Check");
+        let chip_base = baseline_of(&wide_out.shapes, "snapshot_ir");
+        assert!(
+            (prose_base - chip_base).abs() <= 1.25,
+            "inline chip baseline ({chip_base}) must align with prose baseline ({prose_base})"
+        );
+
+        // Narrow wrapping widths: ensure every inline code chip stays a single atomic pill
+        // with no tiny stray sliver rect (< 20px wide) left on the prior line.
+        for width in (140..=260).step_by(12) {
+            let narrow_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(width as f32, 300.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = render(ui, &t, "m", md, None, &mut expanded);
+                    });
+                },
+            );
+            let chip_rects: Vec<Rect> = narrow_out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.fill == INLINE_CODE_BG => Some(r.rect),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                chip_rects.len(),
+                3,
+                "width={width}: expected exactly 3 atomic chip rects, got {chip_rects:?}"
+            );
+            assert!(
+                chip_rects
+                    .iter()
+                    .all(|r| r.width() >= 24.0 && r.height() <= 24.0),
+                "width={width}: stray sliver or oversized chip rect detected: {chip_rects:?}"
+            );
+        }
     }
 
     #[test]

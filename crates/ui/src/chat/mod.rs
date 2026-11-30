@@ -591,12 +591,14 @@ pub fn draw_agents_page(
                 title,
                 model,
                 segments,
+                segment_titles,
                 total_ms,
             } => {
                 view.active_popup = Some(popups::ChatPopup::ThinkingTrace {
                     title,
                     model,
                     segments,
+                    segment_titles,
                     total_ms,
                 });
             }

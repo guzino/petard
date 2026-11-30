@@ -69,6 +69,7 @@ pub enum StreamAction {
         title: String,
         model: String,
         segments: Vec<ThinkingSegment>,
+        segment_titles: Vec<String>,
         total_ms: u64,
     },
     RebuildAndLaunch,
@@ -135,8 +136,10 @@ pub struct StreamState {
     pub rail: TurnRailState,
     /// One-shot vertical scroll offset target (from Turn Rail click/drag or Reply tag jump).
     pending_scroll_y: Option<f32>,
-    /// Workspace root for resolving SVG/image artifact previews.
+    /// Workspace root for resolving SVG/image artifact previews and verified file tags.
     pub workspace_root: Option<PathBuf>,
+    /// Cached workspace file & git-ref index (`(root, last_scan, index)`).
+    file_index_cache: Option<(PathBuf, Instant, markdown::WorkspaceFileIndex)>,
     /// Cached GPU textures for inline image/SVG artifacts.
     pub image_cache: ArtifactImageCache,
     /// Floating text-selection popover state (`↩ Reply` / `Copy`).
@@ -175,6 +178,7 @@ impl Default for StreamState {
             rail: TurnRailState::default(),
             pending_scroll_y: None,
             workspace_root: None,
+            file_index_cache: None,
             image_cache: ArtifactImageCache::default(),
             selection_popover: SelectionPopoverState::default(),
             active_model_label: String::new(),
@@ -186,6 +190,34 @@ impl StreamState {
     pub fn request_jump(&mut self) {
         self.jump_requested = true;
         self.pin_to_bottom = true;
+    }
+
+    /// Updates the workspace root used to resolve artifact images, file viewer paths, and
+    /// verified inline file chips. Resets the cached file index when the root changes.
+    pub fn sync_workspace_root(&mut self, root: Option<PathBuf>) {
+        if self.workspace_root != root {
+            self.workspace_root = root;
+            self.file_index_cache = None;
+        }
+    }
+
+    /// Refreshes the cached workspace file index when absent, root changed, or older than 5s.
+    pub fn refresh_file_index(&mut self) {
+        const FILE_INDEX_TTL: Duration = Duration::from_secs(5);
+        let Some(root) = self.workspace_root.as_ref() else {
+            self.file_index_cache = None;
+            return;
+        };
+        let fresh = self
+            .file_index_cache
+            .as_ref()
+            .is_some_and(|(cached_root, at, _)| {
+                cached_root == root && at.elapsed() < FILE_INDEX_TTL
+            });
+        if !fresh {
+            let idx = markdown::WorkspaceFileIndex::scan(root);
+            self.file_index_cache = Some((root.clone(), Instant::now(), idx));
+        }
     }
 
     /// Updates pinning from the scroll view's last geometry.
@@ -396,6 +428,7 @@ pub fn show(
     );
 
     // Sync auto-collapse + interactive word-chunk reveal for per-round explanations.
+    state.refresh_file_index();
     state.round_collapse.sync_session(session_id);
     let mut round_reveal_items: Vec<(String, bool, String)> = Vec::new();
     for (i, m) in messages.iter().enumerate() {
@@ -1267,6 +1300,7 @@ fn assistant_message(
         //    previous rounds collapse cleanly on new round arrival or turn completion).
         let in_progress = msg.is_placeholder()
             || (is_active_assistant && state.turn_continuing && is_open_promise(msg));
+        let file_index = state.file_index_cache.as_ref().map(|(_, _, idx)| idx);
         let round_items = timeline::collect_round_explanations(msg);
         if !round_items.is_empty() {
             let force_expand_rounds = state.expanded_thinking.contains(&format!("think:{key}"));
@@ -1282,9 +1316,13 @@ fn assistant_message(
                 crate::motion::reduce_motion(),
                 &mut state.expanded_code,
                 state.copied_feedback.as_ref(),
+                file_index,
             );
             if let Some(copied) = round_out.copied_key {
                 state.copied_feedback = Some((copied, Instant::now()));
+            }
+            if let Some(toast) = round_out.copied_toast {
+                state.pending_actions.push(StreamAction::Toast(toast));
             }
             for tok in round_out.clicked_links {
                 match tok {
@@ -1324,10 +1362,22 @@ fn assistant_message(
         );
         if open_thought_popup || popup_from_body {
             let total_ms: u64 = msg.thinking.iter().filter_map(|s| s.duration_ms).sum();
+            let segment_titles: Vec<String> = msg
+                .thinking
+                .iter()
+                .map(|seg| {
+                    timeline::derive_reasoning_title_for_round(
+                        seg.round,
+                        &seg.text,
+                        &msg.tool_steps,
+                    )
+                })
+                .collect();
             state.pending_actions.push(StreamAction::OpenThinkingPopup {
                 title: "Thinking Trace".into(),
                 model: model_str.unwrap_or("").to_string(),
                 segments: msg.thinking.clone(),
+                segment_titles,
                 total_ms,
             });
         }
@@ -1399,16 +1449,21 @@ fn assistant_message(
             );
         } else {
             let reveal_slice = state.reveal.slice(key, &msg.text);
-            let md_out = markdown::render(
+            let file_index = state.file_index_cache.as_ref().map(|(_, _, idx)| idx);
+            let md_out = markdown::render_with_index(
                 ui,
                 t,
                 key,
                 reveal_slice.text,
                 state.copied_feedback.as_ref(),
                 &mut state.expanded_code,
+                file_index,
             );
             if let Some(copied) = md_out.copied_key {
                 state.copied_feedback = Some((copied, Instant::now()));
+            }
+            if let Some(toast) = md_out.copied_toast {
+                state.pending_actions.push(StreamAction::Toast(toast));
             }
             for tok in md_out.clicked_links {
                 match tok {

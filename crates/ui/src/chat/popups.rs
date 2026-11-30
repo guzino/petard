@@ -11,6 +11,7 @@ use super::artifacts::ArtifactImageCache;
 use super::chips::ContextChip;
 use super::client::ThinkingSegment;
 use super::palette;
+use super::timeline;
 use eframe::egui::{
     self, Align, Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout,
     Order, Pos2, Rect, RichText, ScrollArea, Sense, Ui, Vec2,
@@ -24,6 +25,7 @@ pub enum ChatPopup {
         title: String,
         model: String,
         segments: Vec<ThinkingSegment>,
+        segment_titles: Vec<String>,
         total_ms: u64,
     },
     ImagePreview {
@@ -146,8 +148,17 @@ pub fn show_popup(
                             title,
                             model,
                             segments,
+                            segment_titles,
                             total_ms,
-                        } => show_thinking_body(ui, title, model, segments, *total_ms, &mut out),
+                        } => show_thinking_body(
+                            ui,
+                            title,
+                            model,
+                            segments,
+                            segment_titles,
+                            *total_ms,
+                            &mut out,
+                        ),
                         ChatPopup::ImagePreview {
                             title,
                             path,
@@ -197,6 +208,7 @@ fn show_thinking_body(
     title: &str,
     model: &str,
     segments: &[ThinkingSegment],
+    segment_titles: &[String],
     total_ms: u64,
     out: &mut PopupOutput,
 ) {
@@ -269,19 +281,35 @@ fn show_thinking_body(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
+                        let seg_title = segment_titles
+                            .get(idx)
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| timeline::derive_reasoning_title(&seg.text, &[]));
                         ui.label(
-                            RichText::new(format!("Round {}", seg.round.max(idx as u32 + 1)))
-                                .monospace()
-                                .size(11.0)
-                                .color(palette::VIOLET_TEXT),
+                            RichText::new(seg_title)
+                                .size(12.2)
+                                .strong()
+                                .color(palette::TEXT_HEADING),
                         );
-                        if let Some(ms) = seg.duration_ms {
-                            ui.label(
-                                RichText::new(palette::format_compact_duration(ms))
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(palette::TEXT_MUTED),
-                            );
+                        let words = seg.text.split_whitespace().count();
+                        if words > 0 {
+                            let wlbl = if words == 1 {
+                                "1 word".to_string()
+                            } else {
+                                format!("{words} words")
+                            };
+                            ui.label(RichText::new(wlbl).size(10.8).color(palette::TEXT_MUTED));
+                        }
+                        if let Some(ms) = seg.duration_ms.filter(|&m| m > 0) {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(palette::format_compact_duration(ms))
+                                        .monospace()
+                                        .size(10.8)
+                                        .color(palette::TEXT_MUTED),
+                                );
+                            });
                         }
                     });
                     ui.add_space(4.0);
@@ -852,5 +880,42 @@ mod tests {
             state.active.is_none() && state.last_rect.is_none(),
             "clicking outside popover must dismiss it"
         );
+    }
+
+    #[test]
+    fn thinking_trace_modal_renders_semantic_titles_without_round_n() {
+        let ctx = egui::Context::default();
+        let mut popup = ChatPopup::ThinkingTrace {
+            title: "Thinking Trace".into(),
+            model: "gemini-2.5-pro".into(),
+            segments: vec![ThinkingSegment {
+                round: 1,
+                text: "**Initial Success & a Quick Fix**\n\nVerified top-bar layout.".into(),
+                duration_ms: Some(27_600),
+            }],
+            segment_titles: vec!["Initial Success & a Quick Fix".into()],
+            total_ms: 27_600,
+        };
+        let mut cache = ArtifactImageCache::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            ..Default::default()
+        };
+        let out = {
+            let _ = ctx.run(raw.clone(), |ctx| {
+                let _ = show_popup(ctx, &mut popup, None, &mut cache);
+            });
+            ctx.run(raw, |ctx| {
+                let _ = show_popup(ctx, &mut popup, None, &mut cache);
+            })
+        };
+        let painted = format!("{:?}", out.shapes);
+        assert!(
+            !painted.contains("Round 1"),
+            "modal must not render Round 1"
+        );
+        assert!(painted.contains("Initial Success & a Quick Fix"));
+        assert!(painted.contains("words"));
+        assert!(painted.contains("27.6s"));
     }
 }
