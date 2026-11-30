@@ -3793,6 +3793,84 @@ pub fn exec_test_args_summary(args: &Value) -> String {
     parts.join(", ")
 }
 
+/// Fresh GitHub credentials for one direct git network command.
+/// Fetch, pull, clone, ls-remote, and submodule ask for contents read.
+/// Push asks for contents write. A desktop session or host env token is
+/// unchanged by that scope. A mint error falls through to the host env.
+/// Nothing is stored in the sandbox.
+async fn terminal_git_auth(
+    session: Arc<crate::github_auth::DesktopSessionStore>,
+    installs: Arc<crate::github_auth::InstallationStore>,
+    api_base: &str,
+    project_id: Option<&str>,
+    source: Option<&str>,
+    root: &std::path::Path,
+    push: bool,
+) -> Option<crate::mount::CloneAuth> {
+    use crate::github_auth::{EnvFallbackProvider, GitHubTokenProvider, SessionThenEnv};
+
+    let parsed = source
+        .and_then(|value| crate::github_pr::parse_github_repo(value).ok())
+        .or_else(|| {
+            let url = origin_url(root)?;
+            crate::github_pr::parse_github_repo(&url).ok()
+        })?;
+    let (owner, repo) = parsed;
+    let provider = SessionThenEnv {
+        session,
+        installs,
+        api_base: api_base.to_string(),
+    };
+    let scope = crate::github_auth::git_http_scope(push);
+    let token = match provider.resolve(project_id, &owner, &repo, scope).await {
+        Ok(Some(token)) => token,
+        Ok(None) => return None,
+        Err(_) => {
+            tracing::warn!("git installation token was not minted; trying the host env");
+            match EnvFallbackProvider
+                .resolve(project_id, &owner, &repo, scope)
+                .await
+            {
+                Ok(Some(token)) => token,
+                _ => return None,
+            }
+        }
+    };
+    let secret = token.as_str().trim().to_string();
+    drop(token);
+    if secret.is_empty() {
+        return None;
+    }
+    Some(crate::mount::CloneAuth {
+        username: "x-access-token".into(),
+        token: secret,
+    })
+}
+
+fn origin_url(root: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["remote", "get-url", "origin"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .env_remove("PETARD_GITHUB_TOKEN")
+        .env_remove("PETARD_GIT_PASS")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let url = String::from_utf8(output.stdout).ok()?;
+    let url = url.trim();
+    if url.is_empty() {
+        None
+    } else {
+        Some(url.to_string())
+    }
+}
+
 async fn run_host_local_tool(
     state: &Arc<Mutex<HostState>>,
     name: &str,
@@ -3918,8 +3996,30 @@ async fn run_host_local_tool(
             }
         }
         "terminal" => {
+            let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let network = crate::terminal::git_network_invocation(command);
+            let push = network.as_ref().is_some_and(|git| git.subcommand == "push");
+            let session = Arc::clone(&st.github_session);
+            let installs = Arc::clone(&st.github_installs);
+            let api_base = st.github_api_base.clone();
+            let project_id = st.project.as_ref().map(|p| p.id.clone());
+            let source = st.project.as_ref().and_then(|p| p.source.clone());
             drop(st);
-            crate::terminal::run_tool(&root, args).await
+            let auth = if network.is_some() {
+                terminal_git_auth(
+                    session,
+                    installs,
+                    &api_base,
+                    project_id.as_deref(),
+                    source.as_deref(),
+                    &root,
+                    push,
+                )
+                .await
+            } else {
+                None
+            };
+            crate::terminal::run_tool(&root, args, auth.as_ref()).await
         }
         other => Err(anyhow!("not a host-local tool: {other}")),
     }
