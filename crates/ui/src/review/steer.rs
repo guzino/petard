@@ -14,11 +14,17 @@ use crate::review::layout::ChangeUnit;
 use crate::review::{
     DiffLayoutPref, ExportMode, NewConstraintRequest, ReviewAction, ReviewMode, ReviewViewState,
 };
+use crate::shell::{
+    self, TextInputOptions, CONTROL_BG, CONTROL_HEIGHT, CONTROL_HOVER_BG, ISLAND_RADIUS, SHELL_BG,
+    SHELL_GUTTER_X,
+};
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, Key, Layout, Modifiers, RichText, Stroke, Ui,
-    Vec2,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout, Margin,
+    Modal, Modifiers, Pos2, Rect, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, Ui,
+    UiBuilder, Vec2,
 };
+use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
 /// Scoped keyboard commands recognized ONLY when the Human Review pane is hovered/focused and
@@ -219,10 +225,14 @@ pub fn draw_steer_upper_chrome(
     actions: &mut Vec<ReviewAction>,
 ) {
     let active_constraints: Vec<_> = view.constraints.iter().filter(|c| c.active).collect();
+    let has_inline_steer_form = state.pending_restore_snap.is_some()
+        || state.reject_open
+        || state.constraint_open
+        || state.snapshot_open;
     let has_upper = !active_constraints.is_empty()
         || view.working_tree_dirty
         || state.stale_approve_error.is_some()
-        || state.has_inline_form()
+        || has_inline_steer_form
         || state.action_feedback.is_some();
 
     if !has_upper {
@@ -268,17 +278,6 @@ pub fn draw_steer_upper_chrome(
     } else if state.snapshot_open {
         draw_snapshot_form(ui, t, state, actions);
         ui.add_space(4.0);
-    } else if state.commit_open || state.pr_open {
-        if !offers_github_publish(state.github_backed, view.status) {
-            state.commit_open = false;
-            state.pr_open = false;
-        } else if state.commit_open {
-            draw_commit_form(ui, t, view, state, actions);
-            ui.add_space(4.0);
-        } else {
-            draw_pr_form(ui, t, view, state, actions);
-            ui.add_space(4.0);
-        }
     }
 
     // 4. Transient action feedback toast (if any).
@@ -1105,169 +1104,464 @@ fn draw_pr_button(
     }
 }
 
-fn draw_commit_form(
-    ui: &mut Ui,
+const PUBLISH_MODAL_MAX_W: f32 = 560.0;
+const PUBLISH_MODAL_MIN_W: f32 = 360.0;
+const PUBLISH_HEADER_H: f32 = 44.0;
+const PUBLISH_BRANCH_COL_GAP: f32 = 12.0;
+const PUBLISH_TWO_COL_MIN_W: f32 = 380.0;
+const PUBLISH_COMMIT_MSG_H: f32 = 64.0;
+const PUBLISH_PR_BODY_H: f32 = 132.0;
+
+/// Renders the centered Obsidian-Silk Islands modal for `Commit` and `Commit and Create PR`.
+pub fn draw_publish_modal(
+    ctx: &egui::Context,
     t: &Tokens,
     view: &ProjectionViewDto,
     state: &mut ReviewViewState,
     actions: &mut Vec<ReviewAction>,
 ) {
-    egui::Frame::NONE
-        .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, t.border))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.label(RichText::new("Commit").strong().size(11.5).color(t.ink));
-            ui.add_space(4.0);
-            ui.label(RichText::new("Base branch").size(10.5).color(t.muted));
-            ui.add(egui::TextEdit::singleline(&mut state.pr_base).desired_width(f32::INFINITY));
-            ui.label(RichText::new("Head branch").size(10.5).color(t.muted));
-            ui.add(egui::TextEdit::singleline(&mut state.pr_head).desired_width(f32::INFINITY));
-            ui.checkbox(
-                &mut state.pr_update_existing,
-                RichText::new("Update existing branch (commit to an open PR)")
-                    .size(10.5)
-                    .color(t.ink),
-            );
-            ui.label(RichText::new("Commit message").size(10.5).color(t.muted));
-            ui.add(
-                egui::TextEdit::multiline(&mut state.pr_message)
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let ready = !state.pr_base.trim().is_empty()
-                    && !state.pr_head.trim().is_empty()
-                    && !state.pr_message.trim().is_empty();
-                if ui
-                    .add_enabled(
-                        ready,
-                        egui::Button::new(RichText::new("Commit").size(11.0).color(if ready {
-                            Color32::WHITE
-                        } else {
-                            t.muted
-                        }))
-                        .fill(if ready { t.purple_deep } else { t.bg_elevated })
-                        .corner_radius(CornerRadius::same(4)),
-                    )
-                    .clicked()
-                {
-                    actions.push(ReviewAction::Commit {
-                        project_id: view.project_id.clone(),
-                        revision: view.revision,
-                        worktree_hash: view.tree_hash.clone(),
-                        base_branch: state.pr_base.trim().to_string(),
-                        head_branch: state.pr_head.trim().to_string(),
-                        commit_message: state.pr_message.clone(),
-                        update_existing: state.pr_update_existing,
+    if !state.commit_open && !state.pr_open {
+        return;
+    }
+    if !offers_github_publish(state.github_backed, view.status) {
+        state.commit_open = false;
+        state.pr_open = false;
+        return;
+    }
+
+    let is_pr = state.pr_open;
+    let heading = if is_pr {
+        "Commit and Create PR"
+    } else {
+        "Commit"
+    };
+    let screen = ctx.screen_rect();
+    let modal_w = (screen.width() - 48.0).clamp(PUBLISH_MODAL_MIN_W, PUBLISH_MODAL_MAX_W);
+    let island_outer_w = (modal_w - SHELL_GUTTER_X * 2.0).max(240.0);
+    let content_w = (island_outer_w - 32.0).max(200.0);
+    let max_body_h = (screen.height() - 196.0).max(160.0);
+
+    let modal_frame = Frame::NONE
+        .fill(SHELL_BG)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(ISLAND_RADIUS))
+        .shadow(Shadow::NONE)
+        .inner_margin(Margin::ZERO);
+
+    let mut close_requested = false;
+    let mut submit_requested = false;
+
+    let ready = if is_pr {
+        !state.pr_base.trim().is_empty()
+            && !state.pr_head.trim().is_empty()
+            && !state.pr_message.trim().is_empty()
+            && !state.pr_title.trim().is_empty()
+    } else {
+        !state.pr_base.trim().is_empty()
+            && !state.pr_head.trim().is_empty()
+            && !state.pr_message.trim().is_empty()
+    };
+
+    let ctrl_enter = ready
+        && ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Enter));
+
+    let modal_resp = Modal::new(Id::new("review_publish_modal"))
+        .backdrop_color(Color32::from_black_alpha(140))
+        .frame(modal_frame)
+        .show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                ui.set_width(modal_w);
+
+                // 1. Header row (44 pt) on the obsidian-silk shell (Settings modal anatomy).
+                let (hdr_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(modal_w, PUBLISH_HEADER_H), Sense::hover());
+                let cy = hdr_rect.center().y;
+                let title_font = FontId::proportional(15.0);
+                let title_w = ui.fonts(|f| {
+                    f.layout_no_wrap(heading.to_string(), title_font.clone(), t.ink)
+                        .size()
+                        .x
+                });
+                for dx in [0.0, 0.4] {
+                    ui.painter().text(
+                        Pos2::new(hdr_rect.left() + 18.0 + dx, cy),
+                        Align2::LEFT_CENTER,
+                        heading,
+                        title_font.clone(),
+                        t.ink,
+                    );
+                }
+
+                if view.revision > 0 {
+                    let rev_label = format!("rev {}", view.revision);
+                    let rev_font = FontId::monospace(11.0);
+                    let rev_text_w = ui.fonts(|f| {
+                        f.layout_no_wrap(rev_label.clone(), rev_font.clone(), t.muted)
+                            .size()
+                            .x
                     });
-                    state.close_inline_forms();
+                    let badge_w = rev_text_w + 12.0;
+                    let badge_left = hdr_rect.left() + 18.0 + title_w + 10.0;
+                    if badge_left + badge_w + 42.0 < hdr_rect.right() {
+                        let badge_rect = Rect::from_min_size(
+                            Pos2::new(badge_left, cy - 10.0),
+                            Vec2::new(badge_w, 20.0),
+                        );
+                        ui.painter()
+                            .rect_filled(badge_rect, CornerRadius::same(5), CONTROL_BG);
+                        ui.painter().text(
+                            badge_rect.center(),
+                            Align2::CENTER_CENTER,
+                            rev_label,
+                            rev_font,
+                            t.muted,
+                        );
+                    }
                 }
-                if ui
-                    .button(RichText::new("Cancel").size(11.0).color(t.muted))
-                    .clicked()
-                {
-                    state.close_inline_forms();
+
+                let close_rect = Rect::from_center_size(
+                    Pos2::new(hdr_rect.right() - 22.0, cy),
+                    Vec2::splat(28.0),
+                );
+                let close_resp = ui
+                    .interact(
+                        close_rect,
+                        Id::new("review_publish_modal_close"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Close (Esc)");
+                if close_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(close_rect, CornerRadius::same(6), CONTROL_HOVER_BG);
                 }
+                let x_col = if close_resp.hovered() { t.ink } else { t.muted };
+                icons::paint_clear_x_icon(ui.painter(), close_rect.center(), 4.5, x_col);
+                if close_resp.clicked() {
+                    close_requested = true;
+                }
+
+                // 2. Recessed `#09090C` matte content island inset by 8 pt bezel on left/right/bottom.
+                let bezel = SHELL_GUTTER_X as i8;
+                Frame::NONE
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin {
+                        left: bezel,
+                        right: bezel,
+                        top: 0,
+                        bottom: bezel,
+                    })
+                    .show(ui, |ui| {
+                        shell::island_frame(t, Margin::same(16)).show(ui, |ui| {
+                            ui.set_width(content_w);
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("review_publish_modal_scroll")
+                                .max_height(max_body_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.set_width(content_w);
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+
+                                    draw_publish_branch_fields(ui, t, state, content_w);
+
+                                    ui.add_space(10.0);
+                                    let update_label = if is_pr {
+                                        "Update existing branch if already pushed"
+                                    } else {
+                                        "Update existing branch (commit to an open PR)"
+                                    };
+                                    shell::themed_toggle(
+                                        ui,
+                                        t,
+                                        "review_publish_update_existing",
+                                        &mut state.pr_update_existing,
+                                        update_label,
+                                    );
+
+                                    ui.add_space(12.0);
+                                    draw_field_label(ui, t, "Commit message");
+                                    ui.add_space(4.0);
+                                    draw_themed_multiline_input(
+                                        ui,
+                                        t,
+                                        "review_publish_commit_message",
+                                        &mut state.pr_message,
+                                        content_w,
+                                        PUBLISH_COMMIT_MSG_H,
+                                        "Commit message",
+                                    );
+
+                                    if is_pr {
+                                        ui.add_space(12.0);
+                                        draw_field_label(ui, t, "Pull request title");
+                                        ui.add_space(4.0);
+                                        shell::themed_text_input(
+                                            ui,
+                                            t,
+                                            "review_publish_pr_title",
+                                            &mut state.pr_title,
+                                            TextInputOptions::new(
+                                                "Summarize this change",
+                                                content_w,
+                                            ),
+                                        );
+
+                                        ui.add_space(12.0);
+                                        draw_field_label(ui, t, "Pull request body");
+                                        ui.add_space(4.0);
+                                        draw_themed_multiline_input(
+                                            ui,
+                                            t,
+                                            "review_publish_pr_body",
+                                            &mut state.pr_body,
+                                            content_w,
+                                            PUBLISH_PR_BODY_H,
+                                            "Describe your changes (Markdown supported)",
+                                        );
+
+                                        ui.add_space(10.0);
+                                        shell::themed_toggle(
+                                            ui,
+                                            t,
+                                            "review_publish_pr_draft",
+                                            &mut state.pr_draft,
+                                            "Draft pull request",
+                                        );
+                                    }
+                                });
+
+                            ui.add_space(14.0);
+                            draw_publish_footer(
+                                ui,
+                                t,
+                                content_w,
+                                heading,
+                                ready,
+                                &mut submit_requested,
+                                &mut close_requested,
+                            );
+                        });
+                    });
             });
         });
+
+    if submit_requested || ctrl_enter {
+        if is_pr {
+            actions.push(ReviewAction::CreatePr {
+                project_id: view.project_id.clone(),
+                revision: view.revision,
+                worktree_hash: view.tree_hash.clone(),
+                base_branch: state.pr_base.trim().to_string(),
+                head_branch: state.pr_head.trim().to_string(),
+                commit_message: state.pr_message.clone(),
+                title: state.pr_title.trim().to_string(),
+                body: state.pr_body.clone(),
+                draft: state.pr_draft,
+                update_existing: state.pr_update_existing,
+            });
+        } else {
+            actions.push(ReviewAction::Commit {
+                project_id: view.project_id.clone(),
+                revision: view.revision,
+                worktree_hash: view.tree_hash.clone(),
+                base_branch: state.pr_base.trim().to_string(),
+                head_branch: state.pr_head.trim().to_string(),
+                commit_message: state.pr_message.clone(),
+                update_existing: state.pr_update_existing,
+            });
+        }
+        state.close_inline_forms();
+        return;
+    }
+
+    if close_requested || modal_resp.should_close() {
+        state.close_inline_forms();
+    }
 }
 
-fn draw_pr_form(
+fn draw_field_label(ui: &mut Ui, t: &Tokens, text: &str) {
+    ui.label(RichText::new(text).size(11.5).color(t.muted));
+}
+
+fn draw_publish_branch_fields(
     ui: &mut Ui,
     t: &Tokens,
-    view: &ProjectionViewDto,
     state: &mut ReviewViewState,
-    actions: &mut Vec<ReviewAction>,
+    content_w: f32,
 ) {
-    egui::Frame::NONE
-        .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, t.border))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("Commit and Create PR")
-                    .strong()
-                    .size(11.5)
-                    .color(t.ink),
-            );
-            ui.add_space(4.0);
-            ui.label(RichText::new("Base branch").size(10.5).color(t.muted));
-            ui.add(egui::TextEdit::singleline(&mut state.pr_base).desired_width(f32::INFINITY));
-            ui.label(RichText::new("Head branch").size(10.5).color(t.muted));
-            ui.add(egui::TextEdit::singleline(&mut state.pr_head).desired_width(f32::INFINITY));
-            ui.checkbox(
-                &mut state.pr_update_existing,
-                RichText::new("Update existing branch if already pushed")
-                    .size(10.5)
-                    .color(t.ink),
-            );
-            ui.label(RichText::new("Commit message").size(10.5).color(t.muted));
-            ui.add(
-                egui::TextEdit::multiline(&mut state.pr_message)
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.label(
-                RichText::new("Pull request title")
-                    .size(10.5)
-                    .color(t.muted),
-            );
-            ui.add(egui::TextEdit::singleline(&mut state.pr_title).desired_width(f32::INFINITY));
-            ui.label(RichText::new("Pull request body").size(10.5).color(t.muted));
-            ui.add(
-                egui::TextEdit::multiline(&mut state.pr_body)
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.checkbox(
-                &mut state.pr_draft,
-                RichText::new("Draft pull request").size(11.0).color(t.ink),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let ready = !state.pr_base.trim().is_empty()
-                    && !state.pr_head.trim().is_empty()
-                    && !state.pr_message.trim().is_empty()
-                    && !state.pr_title.trim().is_empty();
-                if ui
-                    .add_enabled(
-                        ready,
-                        egui::Button::new(
-                            RichText::new("Commit and Create PR")
-                                .size(11.0)
-                                .color(if ready { Color32::WHITE } else { t.muted }),
-                        )
-                        .fill(if ready { t.purple_deep } else { t.bg_elevated })
-                        .corner_radius(CornerRadius::same(4)),
-                    )
-                    .clicked()
-                {
-                    actions.push(ReviewAction::CreatePr {
-                        project_id: view.project_id.clone(),
-                        revision: view.revision,
-                        worktree_hash: view.tree_hash.clone(),
-                        base_branch: state.pr_base.trim().to_string(),
-                        head_branch: state.pr_head.trim().to_string(),
-                        commit_message: state.pr_message.clone(),
-                        title: state.pr_title.trim().to_string(),
-                        body: state.pr_body.clone(),
-                        draft: state.pr_draft,
-                        update_existing: state.pr_update_existing,
-                    });
-                    state.close_inline_forms();
-                }
-                if ui
-                    .button(RichText::new("Cancel").size(11.0).color(t.muted))
-                    .clicked()
-                {
-                    state.close_inline_forms();
-                }
+    if content_w >= PUBLISH_TWO_COL_MIN_W {
+        let col_w = (content_w - PUBLISH_BRANCH_COL_GAP) * 0.5;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(PUBLISH_BRANCH_COL_GAP, 0.0);
+            ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                draw_field_label(ui, t, "Base branch");
+                ui.add_space(4.0);
+                shell::themed_text_input(
+                    ui,
+                    t,
+                    "review_publish_base_branch",
+                    &mut state.pr_base,
+                    TextInputOptions::new("main", col_w).monospace(true),
+                );
+            });
+            ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                draw_field_label(ui, t, "Head branch");
+                ui.add_space(4.0);
+                shell::themed_text_input(
+                    ui,
+                    t,
+                    "review_publish_head_branch",
+                    &mut state.pr_head,
+                    TextInputOptions::new("petard/rev-1", col_w).monospace(true),
+                );
             });
         });
+    } else {
+        draw_field_label(ui, t, "Base branch");
+        ui.add_space(4.0);
+        shell::themed_text_input(
+            ui,
+            t,
+            "review_publish_base_branch",
+            &mut state.pr_base,
+            TextInputOptions::new("main", content_w).monospace(true),
+        );
+        ui.add_space(10.0);
+        draw_field_label(ui, t, "Head branch");
+        ui.add_space(4.0);
+        shell::themed_text_input(
+            ui,
+            t,
+            "review_publish_head_branch",
+            &mut state.pr_head,
+            TextInputOptions::new("petard/rev-1", content_w).monospace(true),
+        );
+    }
+}
+
+fn draw_themed_multiline_input(
+    ui: &mut Ui,
+    t: &Tokens,
+    id_salt: impl Hash,
+    value: &mut String,
+    width: f32,
+    height: f32,
+    placeholder: &str,
+) {
+    let w = width.max(120.0);
+    let h = height.max(44.0);
+    let (rect, outer_resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let bg_idx = ui.painter().add(Shape::Noop);
+
+    let pad_x = 10.0;
+    let pad_y = 8.0;
+    let inner_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + pad_x, rect.top() + pad_y),
+        Pos2::new(
+            (rect.right() - pad_x).max(rect.left() + pad_x + 16.0),
+            (rect.bottom() - pad_y).max(rect.top() + pad_y + 16.0),
+        ),
+    );
+    let edit_id = ui.make_persistent_id(id_salt);
+    let mut inner_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    inner_ui.set_clip_rect(inner_rect.intersect(ui.clip_rect()));
+
+    let inner_w = inner_rect.width();
+    let inner_h = inner_rect.height();
+    let edit_resp = egui::ScrollArea::vertical()
+        .id_salt(edit_id.with("scroll"))
+        .max_height(inner_h)
+        .min_scrolled_height(inner_h)
+        .auto_shrink([false, false])
+        .show(&mut inner_ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(value)
+                    .id(edit_id)
+                    .frame(false)
+                    .font(FontId::proportional(12.5))
+                    .text_color(t.ink)
+                    .hint_text(
+                        RichText::new(placeholder)
+                            .size(12.5)
+                            .color(t.muted.gamma_multiply(0.85)),
+                    )
+                    .desired_width(f32::INFINITY)
+                    .min_size(Vec2::new(inner_w, inner_h)),
+            )
+        })
+        .inner;
+
+    if outer_resp.clicked() {
+        ui.memory_mut(|m| m.request_focus(edit_id));
+    }
+
+    let focused = edit_resp.has_focus();
+    let hovered = outer_resp.hovered() || edit_resp.hovered();
+    let fill = if hovered && !focused {
+        CONTROL_HOVER_BG
+    } else {
+        CONTROL_BG
+    };
+    let radius = CornerRadius::same(ISLAND_RADIUS);
+    ui.painter()
+        .set(bg_idx, Shape::rect_filled(rect, radius, fill));
+    if focused {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+fn draw_publish_footer(
+    ui: &mut Ui,
+    t: &Tokens,
+    content_w: f32,
+    primary_label: &str,
+    ready: bool,
+    submit_requested: &mut bool,
+    close_requested: &mut bool,
+) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(content_w, CONTROL_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_height(CONTROL_HEIGHT);
+            if !ready {
+                ui.label(
+                    RichText::new("Fill in required fields")
+                        .size(11.5)
+                        .color(t.muted),
+                );
+            }
+            let rest = ui.available_width().max(0.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(rest, CONTROL_HEIGHT),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if shell::themed_primary_button(ui, t, primary_label, ready).clicked() {
+                        *submit_requested = true;
+                    }
+                    if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
+                        *close_requested = true;
+                    }
+                },
+            );
+        },
+    );
 }
 
 fn draw_export_menu_and_badge(
@@ -1565,5 +1859,229 @@ mod tests {
             steer_action_row_height(360.0, true, true)
                 >= steer_action_row_height(360.0, true, false)
         );
+    }
+
+    #[test]
+    fn publish_modal_renders_aligned_obsidian_silk_shell_and_closes_on_escape() {
+        fn collect_rects<'a>(
+            shapes: &'a [egui::epaint::Shape],
+            out: &mut Vec<&'a egui::epaint::RectShape>,
+        ) {
+            for shape in shapes {
+                match shape {
+                    egui::epaint::Shape::Rect(rs) => out.push(rs),
+                    egui::epaint::Shape::Vec(v) => collect_rects(v, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        crate::theme::apply(&ctx, &t);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+
+        let mut view = view_at(4, ProjectionStatus::Approved);
+        view.project_id = "p-test".into();
+        view.tree_hash = "abc123".into();
+        view.provenance.summary = "Align PR modal layout".into();
+
+        let mut state = ReviewViewState {
+            github_backed: true,
+            default_base_branch: "main".into(),
+            ..Default::default()
+        };
+        state.open_pr_form(&view);
+        assert!(state.pr_open);
+
+        let wide_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+        let mut actions = Vec::new();
+        let mut out = None;
+        for frame in 0..3 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(wide_screen),
+                    time: Some(frame as f64),
+                    ..Default::default()
+                },
+                |ctx| {
+                    draw_publish_modal(ctx, &t, &view, &mut state, &mut actions);
+                },
+            ));
+        }
+
+        let top_shapes: Vec<_> = out.unwrap().shapes.into_iter().map(|c| c.shape).collect();
+        let mut rects = Vec::new();
+        collect_rects(&top_shapes, &mut rects);
+
+        let expected_radius = CornerRadius::same(ISLAND_RADIUS);
+        let shell_rect = rects
+            .iter()
+            .find(|rs| {
+                rs.fill == SHELL_BG
+                    && rs.stroke == Stroke::NONE
+                    && rs.corner_radius == expected_radius
+                    && rs.rect.width() > 300.0
+            })
+            .map(|rs| rs.rect)
+            .expect("PR modal should paint borderless SHELL_BG outer frame");
+        let island_rect = rects
+            .iter()
+            .find(|rs| {
+                rs.fill == t.bg_island
+                    && rs.stroke == Stroke::NONE
+                    && rs.corner_radius == expected_radius
+                    && rs.rect.width() > 300.0
+            })
+            .map(|rs| rs.rect)
+            .expect("PR modal should paint borderless bg_island inner content pane");
+
+        assert!(
+            (shell_rect.width() - PUBLISH_MODAL_MAX_W).abs() <= 1.0,
+            "wide PR modal should clamp to {PUBLISH_MODAL_MAX_W}, got {}",
+            shell_rect.width()
+        );
+        assert!(
+            (island_rect.left() - shell_rect.left() - SHELL_GUTTER_X).abs() <= 1.0
+                && (shell_rect.right() - island_rect.right() - SHELL_GUTTER_X).abs() <= 1.0
+                && (shell_rect.bottom() - island_rect.bottom() - SHELL_GUTTER_X).abs() <= 1.0,
+            "inner island should sit inside exact {SHELL_GUTTER_X}pt bezels (shell={shell_rect:?}, island={island_rect:?})"
+        );
+        assert!(
+            (island_rect.top() - shell_rect.top() - PUBLISH_HEADER_H).abs() <= 1.0,
+            "inner island should begin directly below the {PUBLISH_HEADER_H}pt header"
+        );
+
+        // Verify all form input boxes share exact left/right alignment inside the island.
+        let expected_content_w = PUBLISH_MODAL_MAX_W - SHELL_GUTTER_X * 2.0 - 32.0;
+        let expected_col_w = (expected_content_w - PUBLISH_BRANCH_COL_GAP) * 0.5;
+        let expected_left = island_rect.left() + 16.0;
+        let expected_right = island_rect.right() - 16.0;
+
+        let full_width_inputs: Vec<Rect> = rects
+            .iter()
+            .filter(|rs| {
+                rs.fill == CONTROL_BG
+                    && rs.stroke == Stroke::NONE
+                    && rs.corner_radius == expected_radius
+                    && (rs.rect.width() - expected_content_w).abs() <= 1.0
+            })
+            .map(|rs| rs.rect)
+            .collect();
+        assert_eq!(
+            full_width_inputs.len(),
+            3,
+            "expected Commit message, PR title, and PR body to share exact full content width ({expected_content_w}), got {full_width_inputs:?}"
+        );
+        for r in &full_width_inputs {
+            assert!(
+                (r.left() - expected_left).abs() <= 1.0 && (r.right() - expected_right).abs() <= 1.0,
+                "full-width input misaligned with island padding: {r:?} vs [{expected_left}, {expected_right}]"
+            );
+        }
+
+        let branch_inputs: Vec<Rect> = rects
+            .iter()
+            .filter(|rs| {
+                rs.fill == CONTROL_BG
+                    && rs.stroke == Stroke::NONE
+                    && rs.corner_radius == expected_radius
+                    && (rs.rect.width() - expected_col_w).abs() <= 1.0
+                    && (rs.rect.height() - CONTROL_HEIGHT).abs() <= 1.0
+            })
+            .map(|rs| rs.rect)
+            .collect();
+        assert_eq!(
+            branch_inputs.len(),
+            2,
+            "expected Base branch and Head branch side-by-side at equal width ({expected_col_w}), got {branch_inputs:?}"
+        );
+        assert!(
+            (branch_inputs[0].top() - branch_inputs[1].top()).abs() <= 0.5,
+            "Base and Head branch inputs must share the same vertical top"
+        );
+        assert!(
+            (branch_inputs[0].left() - expected_left).abs() <= 1.0
+                && (branch_inputs[1].right() - expected_right).abs() <= 1.0,
+            "Base/Head branch row must align flush with left/right edges"
+        );
+
+        // Narrow screen clamps cleanly without overflowing viewport.
+        let narrow_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 680.0));
+        let mut narrow_out = None;
+        for frame in 3..5 {
+            narrow_out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(narrow_screen),
+                    time: Some(frame as f64),
+                    ..Default::default()
+                },
+                |ctx| {
+                    draw_publish_modal(ctx, &t, &view, &mut state, &mut actions);
+                },
+            ));
+        }
+        let narrow_top: Vec<_> = narrow_out
+            .unwrap()
+            .shapes
+            .into_iter()
+            .map(|c| c.shape)
+            .collect();
+        let mut narrow_rects = Vec::new();
+        collect_rects(&narrow_top, &mut narrow_rects);
+        let narrow_shell = narrow_rects
+            .iter()
+            .find(|rs| {
+                rs.fill == SHELL_BG
+                    && rs.stroke == Stroke::NONE
+                    && rs.corner_radius == expected_radius
+                    && rs.rect.width() > 300.0
+            })
+            .map(|rs| rs.rect)
+            .expect("narrow PR modal should paint shell");
+        assert!(
+            narrow_shell.width() <= narrow_screen.width() - 40.0,
+            "narrow modal must stay within screen margins, got {}",
+            narrow_shell.width()
+        );
+
+        // Escape dismisses the modal cleanly.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(wide_screen),
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                draw_publish_modal(ctx, &t, &view, &mut state, &mut actions);
+            },
+        );
+        assert!(!state.pr_open, "Escape should close the PR modal");
+        assert!(!state.commit_open);
+    }
+
+    #[test]
+    fn publish_modal_auto_closes_when_revision_is_no_longer_approved() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut view = view_at(2, ProjectionStatus::Exported);
+        view.project_id = "p-test".into();
+        let mut state = ReviewViewState {
+            github_backed: true,
+            pr_open: true,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            draw_publish_modal(ctx, &t, &view, &mut state, &mut actions);
+        });
+        assert!(!state.pr_open);
+        assert!(actions.is_empty());
     }
 }

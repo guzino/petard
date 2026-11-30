@@ -4208,7 +4208,9 @@ mod tests {
 
         // Edit a file under a nested `review/` source directory.
         env.write("crates/ui/src/review/feed.rs", "pub fn a() -> i32 { 2 }\n");
-        store.propose(&ir, &[], &args("edit nested review")).unwrap();
+        store
+            .propose(&ir, &[], &args("edit nested review"))
+            .unwrap();
         store.approve(1, None).unwrap();
         let hash = store.test_stamp().1.unwrap();
 

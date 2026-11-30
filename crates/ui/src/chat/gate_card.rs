@@ -13,8 +13,8 @@ use crate::memory::api::decode_hex;
 use crate::theme::Tokens;
 use crate::transport::{self, PauseBoundary, PauseReason, RunSnapshot, RunState};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
-    UiBuilder, Vec2,
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, UiBuilder,
+    Vec2,
 };
 
 const PAD: f32 = 10.0;
@@ -213,17 +213,11 @@ fn draw(ui: &mut Ui, t: &Tokens, v: &GateView) -> (Option<GateAction>, Vec<Rect>
     ui.spacing_mut().item_spacing.y = 0.0;
     let (outer, _) = ui.allocate_exact_size(Vec2::new(w, v.height()), Sense::hover());
     let rect = Rect::from_min_size(outer.min, Vec2::new(w, v.height() - GAP_BELOW));
-    let amber = t.amber;
+    let amber = super::palette::AMBER_TEXT;
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(8), t.bg_chrome);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.5_f32, amber.gamma_multiply(0.8)),
-        StrokeKind::Inside,
-    );
+    painter.rect_filled(rect, super::palette::R_CARD, super::palette::SURFACE_1);
     let bar = Rect::from_min_size(
-        rect.min + Vec2::new(1.5, 6.0),
+        rect.min + Vec2::new(2.0, 6.0),
         Vec2::new(3.0, rect.height() - 12.0),
     );
     painter.rect_filled(bar, CornerRadius::same(2), amber);
@@ -350,15 +344,15 @@ fn draw(ui: &mut Ui, t: &Tokens, v: &GateView) -> (Option<GateAction>, Vec<Rect>
         });
         let bw = (text_w + 20.0).min((right - x).max(0.0));
         let r = Rect::from_min_size(Pos2::new(x, btn_y), Vec2::new(bw, 24.0));
-        let (fill, stroke, color) = match act {
-            GateAction::Approve => (amber.gamma_multiply(0.18), amber.gamma_multiply(0.9), t.ink),
-            GateAction::Reject => (Color32::TRANSPARENT, t.danger.gamma_multiply(0.7), t.danger),
-            GateAction::Inspect => (Color32::TRANSPARENT, t.border, t.ink),
+        let (fill, color) = match act {
+            GateAction::Approve => (super::palette::AMBER_TINT, super::palette::AMBER_TEXT),
+            GateAction::Reject => (super::palette::ROSE_TINT, super::palette::ROSE_TEXT),
+            GateAction::Inspect => (super::palette::SURFACE_2, super::palette::TEXT_PRIMARY),
         };
         let button = egui::Button::new(egui::RichText::new(label).font(small.clone()).color(color))
             .fill(fill)
-            .stroke(Stroke::new(1.0_f32, stroke))
-            .corner_radius(CornerRadius::same(6));
+            .stroke(Stroke::NONE)
+            .corner_radius(super::palette::R_CTRL);
         let mut child = ui.new_child(
             UiBuilder::new()
                 .id_salt(("agents_gate_btn", act))

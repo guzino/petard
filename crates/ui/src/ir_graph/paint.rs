@@ -42,7 +42,10 @@ const POPOVER_SCROLL_FALLBACK_HEIGHT: f32 = 220.0;
 pub enum PopoverAction {
     Close,
     SelectCard(String),
-    ExpandGroupAndSelect { group: String, segment_id: String },
+    ExpandGroupAndSelect {
+        group: String,
+        segment_id: String,
+    },
     CopyId(String),
     InspectInMemory {
         addr: Option<u64>,
@@ -1162,15 +1165,11 @@ fn popover_body(ui: &mut Ui, t: &Tokens, g: &LaidGraph, card: &LaidCard) -> Opti
             .get("addr")
             .or_else(|| card.props.get("start"))
             .and_then(|v| v.as_u64());
-        let btn = egui::Button::new(
-            RichText::new("Inspect in Memory")
-                .size(11.0)
-                .color(t.cyan),
-        )
-        .fill(t.cyan.gamma_multiply(0.14))
-        .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.6)))
-        .corner_radius(CornerRadius::same(4))
-        .min_size(Vec2::new(0.0, 22.0));
+        let btn = egui::Button::new(RichText::new("Inspect in Memory").size(11.0).color(t.cyan))
+            .fill(t.cyan.gamma_multiply(0.14))
+            .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.6)))
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(0.0, 22.0));
         if ui
             .add(btn)
             .on_hover_cursor(CursorIcon::PointingHand)

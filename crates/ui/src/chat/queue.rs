@@ -14,9 +14,7 @@ use super::layout::Tier;
 use super::ComposerIntent;
 use crate::theme::Tokens;
 use crate::transport::RunState;
-use eframe::egui::{
-    self, Align, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke, Ui, Vec2,
-};
+use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use std::collections::VecDeque;
 
 const HEADER_H: f32 = 22.0;
@@ -322,13 +320,7 @@ impl QueueState {
             ui.allocate_exact_size(Vec2::new(w, self.reserved_height()), Sense::hover());
         let rect = Rect::from_min_size(outer.min, Vec2::new(w, outer.height() - GAP_BELOW));
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), t.bg_chrome);
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(8),
-            Stroke::new(1.0_f32, t.border),
-            egui::StrokeKind::Inside,
-        );
+            .rect_filled(rect, super::palette::R_CARD, super::palette::SURFACE_1);
         let inner = rect.shrink2(Vec2::new(10.0, PAD));
         let mut cmd = None;
         let mut child = ui.new_child(
@@ -463,12 +455,12 @@ fn row_actions_width(tier: Tier) -> f32 {
     }
 }
 
-fn small_button(ui: &mut Ui, t: &Tokens, text: &str, color: Color32) -> egui::Response {
+fn small_button(ui: &mut Ui, _t: &Tokens, text: &str, color: Color32) -> egui::Response {
     ui.add(
         egui::Button::new(RichText::new(text).color(color).size(11.0))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, t.border))
-            .corner_radius(CornerRadius::same(5))
+            .fill(super::palette::SURFACE_2)
+            .stroke(Stroke::NONE)
+            .corner_radius(super::palette::R_CHIP)
             .min_size(Vec2::new(0.0, 20.0)),
     )
 }

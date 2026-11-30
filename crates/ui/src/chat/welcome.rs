@@ -6,10 +6,7 @@
 
 use super::layout::{self, Tier};
 use crate::theme::Tokens;
-use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Label, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
-};
+use eframe::egui::{Align2, CursorIcon, FontId, Label, Pos2, Rect, RichText, Sense, Ui, Vec2};
 
 const CARD_H: f32 = 74.0;
 const CARD_GAP: f32 = 10.0;
@@ -132,18 +129,12 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &WelcomeModel, col_w: f32) -> Option<Wel
                 "Click to put this prompt in the composer"
             });
         let p = ui.painter();
-        let border = if resp.hovered() {
-            t.purple.gamma_multiply(0.65)
+        let fill = if resp.hovered() {
+            super::palette::SURFACE_2
         } else {
-            Color32::TRANSPARENT
+            super::palette::SURFACE_1
         };
-        p.rect(
-            rect,
-            CornerRadius::same(8),
-            t.bg_chrome,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
+        p.rect_filled(rect, super::palette::R_CARD, fill);
         let inner = rect.shrink2(Vec2::new(12.0, 10.0));
         let clip = p.with_clip_rect(rect.shrink(1.0));
         clip.text(

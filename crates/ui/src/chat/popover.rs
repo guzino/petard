@@ -8,27 +8,26 @@
 //! `Esc` out of the input queue before its `TextEdit` runs, and sets a focus lock filter so egui
 //! does not move focus on `Tab` or drop it on `Esc` at the start of the next frame.
 
+use super::palette;
 use crate::ir_graph::feed::IrNodeDto;
 use crate::memory::api::RegionDto;
 use crate::theme::Tokens;
 use crate::transport::StepMode;
-use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Event, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind,
-    Vec2,
-};
+use eframe::egui::{self, Align2, CornerRadius, Event, FontId, Key, Pos2, Rect, Sense, Vec2};
 
 /// Foreground `Area` id; listed in `transport::CHAT_POPOVER_AREA_IDS` so `Esc` reaches it first.
 pub const POPOVER_AREA_ID: &str = "agents_composer_popover";
-pub const MAX_W: f32 = 420.0;
-const HEADER_H: f32 = 22.0;
+pub const MAX_W: f32 = 560.0;
+const HEADER_H: f32 = 24.0;
 const ROW_H: f32 = 30.0;
+const GRID_CELL_H: f32 = 30.0;
+const GRID_GAP: f32 = 5.0;
 const VISIBLE_ROWS: usize = 7;
-const PAD: f32 = 4.0;
+const PAD: f32 = 8.0;
 const MAX_SLASH_LEN: usize = 32;
 const MAX_REGIONS: usize = 64;
 const MAX_IR: usize = 120;
 const MAX_FILES: usize = 64;
-const HEADER_BG: Color32 = Color32::from_rgb(0x15, 0x19, 0x23);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKind {
@@ -83,6 +82,10 @@ pub fn detect_trigger(text: &str, caret: usize) -> Option<Trigger> {
 pub enum SlashCommand {
     New,
     Stop,
+    Rebuild,
+    Diff,
+    Console,
+    Settings,
     Mode(StepMode),
     Export,
     Clear,
@@ -90,7 +93,11 @@ pub enum SlashCommand {
 }
 
 impl SlashCommand {
-    pub const ALL: [SlashCommand; 8] = [
+    pub const ALL: [SlashCommand; 12] = [
+        SlashCommand::Rebuild,
+        SlashCommand::Diff,
+        SlashCommand::Console,
+        SlashCommand::Settings,
         SlashCommand::New,
         SlashCommand::Stop,
         SlashCommand::Mode(StepMode::SemanticStep),
@@ -103,6 +110,10 @@ impl SlashCommand {
 
     pub fn name(self) -> &'static str {
         match self {
+            SlashCommand::Rebuild => "rebuild",
+            SlashCommand::Diff => "diff",
+            SlashCommand::Console => "console",
+            SlashCommand::Settings => "settings",
             SlashCommand::New => "new",
             SlashCommand::Stop => "stop",
             SlashCommand::Mode(StepMode::SemanticStep) => "mode semantic",
@@ -116,11 +127,15 @@ impl SlashCommand {
 
     pub fn detail(self) -> &'static str {
         match self {
-            SlashCommand::New => "Start a new chat session (idle only)",
-            SlashCommand::Stop => "Stop the running turn (Shift+F5)",
+            SlashCommand::Rebuild => "Rebuild & launch target",
+            SlashCommand::Diff => "Open Review diff view",
+            SlashCommand::Console => "Focus Console view",
+            SlashCommand::Settings => "Open Settings modal",
+            SlashCommand::New => "Start a new chat session",
+            SlashCommand::Stop => "Stop the running turn",
             SlashCommand::Mode(m) => m.description(),
-            SlashCommand::Export => "Copy the conversation as Markdown",
-            SlashCommand::Clear => "Clear the queued follow-ups",
+            SlashCommand::Export => "Copy conversation as Markdown",
+            SlashCommand::Clear => "Clear queued follow-ups",
             SlashCommand::Help => "Show chat shortcuts",
         }
     }
@@ -376,18 +391,23 @@ pub fn focus_lock_filter() -> egui::EventFilter {
 pub struct PopoverState {
     pub trigger: Option<Trigger>,
     pub selected: usize,
+    /// Manual toggle opened via the `/ Commands` violet shelf pill.
+    pub manual_slash_open: bool,
     /// `(kind, start)` of a trigger closed with `Esc`; it stays closed until the token goes away.
     dismissed: Option<(PopoverKind, usize)>,
 }
 
 impl PopoverState {
     pub fn is_open(&self) -> bool {
-        self.trigger.is_some()
+        self.trigger.is_some() || self.manual_slash_open
     }
 
     #[cfg(test)]
     pub fn kind(&self) -> Option<PopoverKind> {
-        self.trigger.as_ref().map(|t| t.kind)
+        self.trigger
+            .as_ref()
+            .map(|t| t.kind)
+            .or(self.manual_slash_open.then_some(PopoverKind::Slash))
     }
 
     /// Follows the trigger under the caret after the editor ran.
@@ -402,6 +422,7 @@ impl PopoverState {
             return;
         }
         self.dismissed = None;
+        self.manual_slash_open = false;
         let same = self
             .trigger
             .as_ref()
@@ -413,12 +434,14 @@ impl PopoverState {
     }
 
     pub fn dismiss(&mut self) {
+        self.manual_slash_open = false;
         if let Some(t) = self.trigger.take() {
             self.dismissed = Some((t.kind, t.start));
         }
     }
 
     pub fn close(&mut self) {
+        self.manual_slash_open = false;
         self.trigger = None;
     }
 
@@ -458,11 +481,12 @@ pub fn window_start(selected: usize, n: usize) -> usize {
     }
 }
 
-/// Draws the popover with its bottom-left corner at `anchor` (constrained to the screen).
-/// Returns the clicked row index and the popover rect.
+/// Draws the borderless Flat Obsidian-Neon popover above `anchor` (constrained to the screen).
+/// Slash commands render in a responsive 2-column grid of flat `SURFACE_1` cards; `@` mentions
+/// render as a clean single-column borderless list.
 pub fn show(
     ctx: &egui::Context,
-    t: &Tokens,
+    _t: &Tokens,
     kind: PopoverKind,
     anchor: Pos2,
     width: f32,
@@ -470,99 +494,150 @@ pub fn show(
     selected: usize,
 ) -> (Option<usize>, Rect) {
     let mut clicked = None;
-    let w = width.clamp(160.0, MAX_W);
+    let w = width.clamp(220.0, MAX_W);
+    let two_col = kind == PopoverKind::Slash && w >= 400.0 && !rows.is_empty();
     let resp = egui::Area::new(area_id())
         .order(egui::Order::Foreground)
         .pivot(Align2::LEFT_BOTTOM)
         .fixed_pos(anchor)
         .constrain(true)
         .show(ctx, |ui| {
-            let visible = rows.len().min(VISIBLE_ROWS);
-            let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(w, popover_height(visible)), Sense::hover());
-            let p = ui.painter();
-            p.rect(
-                rect,
-                CornerRadius::same(8),
-                t.bg_elevated,
-                Stroke::new(1.0_f32, t.border),
-                StrokeKind::Inside,
-            );
-            let header =
-                Rect::from_min_size(rect.min + Vec2::splat(1.0), Vec2::new(w - 2.0, HEADER_H));
-            p.rect_filled(
-                header,
-                CornerRadius {
-                    nw: 7,
-                    ne: 7,
-                    sw: 0,
-                    se: 0,
-                },
-                HEADER_BG,
-            );
-            let title = match kind {
-                PopoverKind::Slash => "Slash commands | Tab complete | Enter run | Esc close",
-                PopoverKind::Mention => "Mention context (@) | Tab/Enter insert | Esc close",
+            let visible = if two_col {
+                rows.len().min(12)
+            } else {
+                rows.len().min(VISIBLE_ROWS)
             };
+            let h = if two_col {
+                let grid_rows = visible.div_ceil(2).max(1);
+                HEADER_H
+                    + PAD * 2.0
+                    + grid_rows as f32 * GRID_CELL_H
+                    + grid_rows.saturating_sub(1) as f32 * GRID_GAP
+                    + 4.0
+            } else {
+                popover_height(visible)
+            };
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+            let p = ui.painter();
+            palette::paint_soft_shadow(p, rect, CornerRadius::same(11));
+            p.rect_filled(rect, CornerRadius::same(11), palette::SURFACE_2);
+
+            let title = match kind {
+                PopoverKind::Slash => "FAST PETARD COMMANDS (ZERO-REASONING INSTANT DISPATCH)",
+                PopoverKind::Mention => "ATTACH CONTEXT (@) · TAB/ENTER INSERT · ESC CLOSE",
+            };
+            let header = Rect::from_min_size(
+                rect.min + Vec2::new(PAD, 4.0),
+                Vec2::new(w - PAD * 2.0, HEADER_H),
+            );
             p.with_clip_rect(header).text(
-                Pos2::new(header.left() + 10.0, header.center().y),
+                Pos2::new(header.left() + 2.0, header.center().y),
                 Align2::LEFT_CENTER,
                 title,
-                FontId::proportional(11.0),
-                t.muted,
+                FontId::proportional(10.0),
+                palette::TEXT_MUTED,
             );
-            let top = rect.top() + HEADER_H + PAD;
+
+            let top = header.bottom() + 2.0;
             if rows.is_empty() {
                 let msg = match kind {
                     PopoverKind::Slash => "No matching command",
                     PopoverKind::Mention => "No matching live context",
                 };
                 p.text(
-                    Pos2::new(rect.left() + 12.0, top + ROW_H / 2.0),
+                    Pos2::new(rect.left() + PAD + 4.0, top + ROW_H * 0.5),
                     Align2::LEFT_CENTER,
                     msg,
                     FontId::proportional(12.0),
-                    t.muted,
+                    palette::TEXT_MUTED,
                 );
                 return;
             }
-            let first = window_start(selected, rows.len());
-            for (slot, idx) in (first..first + visible).enumerate() {
-                let row = &rows[idx];
-                let r = Rect::from_min_size(
-                    Pos2::new(rect.left() + PAD, top + ROW_H * slot as f32),
-                    Vec2::new(w - PAD * 2.0, ROW_H),
-                );
-                let resp = ui
-                    .interact(r, ui.id().with(("popover_row", idx)), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                let p = ui.painter().with_clip_rect(r);
-                if idx == selected {
-                    p.rect_filled(r, CornerRadius::same(5), t.purple.gamma_multiply(0.18));
-                    p.rect_filled(
-                        Rect::from_min_size(r.min, Vec2::new(1.0, r.height())),
-                        CornerRadius::ZERO,
-                        t.purple,
+
+            if two_col {
+                let col_w = ((w - PAD * 2.0 - GRID_GAP) * 0.5).floor();
+                for (idx, row) in rows.iter().take(visible).enumerate() {
+                    let col = idx % 2;
+                    let gr = idx / 2;
+                    let r = Rect::from_min_size(
+                        Pos2::new(
+                            rect.left() + PAD + col as f32 * (col_w + GRID_GAP),
+                            top + gr as f32 * (GRID_CELL_H + GRID_GAP),
+                        ),
+                        Vec2::new(col_w, GRID_CELL_H),
                     );
-                } else if resp.hovered() {
-                    p.rect_filled(r, CornerRadius::same(5), t.bg_panel);
+                    let resp = ui
+                        .interact(r, ui.id().with(("popover_grid", idx)), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let p = ui.painter().with_clip_rect(r);
+                    let bg = if idx == selected {
+                        palette::VIOLET_TINT
+                    } else if resp.hovered() {
+                        palette::SURFACE_3
+                    } else {
+                        palette::SURFACE_1
+                    };
+                    p.rect_filled(r, palette::R_CTRL, bg);
+                    let label_r = p.text(
+                        Pos2::new(r.left() + 9.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        &row.label,
+                        FontId::monospace(11.5),
+                        palette::VIOLET_TEXT,
+                    );
+                    let detail_x = (label_r.right() + 8.0).min(r.right() - 24.0);
+                    p.text(
+                        Pos2::new(detail_x, r.center().y),
+                        Align2::LEFT_CENTER,
+                        &row.detail,
+                        FontId::proportional(10.5),
+                        palette::TEXT_MUTED,
+                    );
+                    if resp.clicked() {
+                        clicked = Some(idx);
+                    }
                 }
-                let label_r = p.text(
-                    Pos2::new(r.left() + 10.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    &row.label,
-                    FontId::proportional(12.5),
-                    t.ink,
-                );
-                p.text(
-                    Pos2::new(label_r.right().max(r.left() + 120.0) + 10.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    &row.detail,
-                    FontId::proportional(11.0),
-                    t.muted,
-                );
-                if resp.clicked() {
-                    clicked = Some(idx);
+            } else {
+                let first = window_start(selected, rows.len());
+                for (slot, idx) in (first..first + visible).enumerate() {
+                    let row = &rows[idx];
+                    let r = Rect::from_min_size(
+                        Pos2::new(rect.left() + PAD, top + ROW_H * slot as f32),
+                        Vec2::new(w - PAD * 2.0, ROW_H - 2.0),
+                    );
+                    let resp = ui
+                        .interact(r, ui.id().with(("popover_row", idx)), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let p = ui.painter().with_clip_rect(r);
+                    let bg = if idx == selected {
+                        palette::VIOLET_TINT
+                    } else if resp.hovered() {
+                        palette::SURFACE_3
+                    } else {
+                        palette::SURFACE_1
+                    };
+                    p.rect_filled(r, palette::R_CTRL, bg);
+                    let label_r = p.text(
+                        Pos2::new(r.left() + 10.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        &row.label,
+                        FontId::monospace(11.5),
+                        if kind == PopoverKind::Slash {
+                            palette::VIOLET_TEXT
+                        } else {
+                            palette::TEAL_TEXT
+                        },
+                    );
+                    p.text(
+                        Pos2::new(label_r.right().max(r.left() + 112.0) + 10.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        &row.detail,
+                        FontId::proportional(11.0),
+                        palette::TEXT_MUTED,
+                    );
+                    if resp.clicked() {
+                        clicked = Some(idx);
+                    }
                 }
             }
         });
@@ -628,6 +703,10 @@ mod tests {
         assert_eq!(
             names,
             [
+                "/rebuild",
+                "/diff",
+                "/console",
+                "/settings",
                 "/new",
                 "/stop",
                 "/mode semantic",
@@ -839,7 +918,10 @@ mod tests {
                     screen.expand(0.5).contains_rect(rect),
                     "{rect:?} inside {screen:?} for anchor {anchor:?}"
                 );
-                assert_eq!(rect.height(), popover_height(rows.len()));
+                assert!(
+                    rect.height() > 60.0 && rect.height() <= popover_height(rows.len()) + 2.0,
+                    "2-column slash grid fits compactly within max height: {rect:?}"
+                );
             }
         }
     }

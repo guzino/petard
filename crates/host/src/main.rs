@@ -178,6 +178,22 @@ pub(crate) struct GateResolution {
     pub op_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ChatReplyQuote {
+    pub author: String,
+    pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ChatSelectionAttachment {
+    pub path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub code: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ChatMessage {
     #[serde(default)]
@@ -218,6 +234,12 @@ pub(crate) struct ChatMessage {
     /// Multi-agent worker runs delegated by the Coordinator during this assistant turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegations: Vec<multiagent::AgentSummary>,
+    /// Optional reply quote attached to a user turn (`↳ Replying to ...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<ChatReplyQuote>,
+    /// Optional code selection card attached to a user turn (`⌖ Selection · path :start–end`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<ChatSelectionAttachment>,
 }
 
 impl ChatMessage {
@@ -248,6 +270,8 @@ impl ChatMessage {
             command: None,
             expanded_text: None,
             delegations: Vec::new(),
+            reply_to: None,
+            selection: None,
         }
     }
 }
@@ -910,6 +934,8 @@ impl HostState {
             command: None,
             expanded_text: None,
             delegations: Vec::new(),
+            reply_to: None,
+            selection: None,
         });
         id
     }
@@ -1863,10 +1889,32 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
         Some(x) => x.display.clone(),
         None => message.unwrap_or_default().to_string(),
     };
-    let turn_text = expansion
+    let reply_to: Option<ChatReplyQuote> = body
+        .get("reply_to")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .filter(|q: &ChatReplyQuote| !q.snippet.trim().is_empty());
+    let selection: Option<ChatSelectionAttachment> = body
+        .get("selection")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .filter(|s: &ChatSelectionAttachment| !s.path.trim().is_empty());
+    let mut turn_text = expansion
         .as_ref()
         .map(|x| x.prompt.clone())
         .unwrap_or_else(|| text.clone());
+    if reply_to.is_some() || selection.is_some() {
+        let mut prefix = String::new();
+        if let Some(q) = reply_to.as_ref() {
+            prefix.push_str(&format!("[Replying to {}: \"{}\"]\n", q.author, q.snippet));
+        }
+        if let Some(sel) = selection.as_ref() {
+            prefix.push_str(&format!(
+                "[Selection {}:{}–{}]\n```\n{}\n```\n",
+                sel.path, sel.start_line, sel.end_line, sel.code
+            ));
+        }
+        prefix.push_str(&turn_text);
+        turn_text = prefix;
+    }
 
     let mut st = state.lock().await;
     if let Err(err) = check_chat_project_ready(st.project.as_ref()) {
@@ -1897,9 +1945,15 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
 
     let model_ready = st.model.ready();
     let user_msg_id = st.push_chat_msg("user", text.clone(), None, None);
-    if let (Some(x), Some(m)) = (&expansion, st.chat_msg_mut(user_msg_id)) {
-        m.command = Some(x.summary());
-        m.expanded_text = Some(x.prompt.clone());
+    if let Some(m) = st.chat_msg_mut(user_msg_id) {
+        if let Some(x) = &expansion {
+            m.command = Some(x.summary());
+            m.expanded_text = Some(turn_text.clone());
+        } else if reply_to.is_some() || selection.is_some() {
+            m.expanded_text = Some(turn_text.clone());
+        }
+        m.reply_to = reply_to;
+        m.selection = selection;
     }
     let assistant_msg_id = push_turn_placeholder(&mut st, model_ready);
     if !spawn_chat_turn_locked(&mut st, state, turn_text, Some(assistant_msg_id)) {
@@ -2528,10 +2582,7 @@ fn github_human_route(path: &str) -> Option<github_auth::SessionRoute> {
 }
 
 fn github_install_route(path: &str) -> bool {
-    matches!(
-        path,
-        "/github/installation" | "/api/github/installation"
-    )
+    matches!(path, "/github/installation" | "/api/github/installation")
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -4508,8 +4559,7 @@ pub(crate) mod tests {
         let text = snap.to_string();
         assert!(!text.contains("sk-sentinel"));
         assert!(!text.contains("api_key"));
-        st.github_session
-            .set("ghp_snapshot_sentinel", "guzino");
+        st.github_session.set("ghp_snapshot_sentinel", "guzino");
         let with_session = st.snapshot().to_string();
         assert!(!with_session.contains("ghp_snapshot_sentinel"));
         assert_eq!(snap["context_window_tokens"], 256_000);

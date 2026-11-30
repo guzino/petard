@@ -8,17 +8,23 @@
 //! Submodules own one region each; this file wires their outputs to sends, steers and shell
 //! actions.
 
+pub mod artifacts;
 pub mod chips;
 pub mod client;
 pub mod composer;
 pub mod diag;
+pub mod flame;
 pub mod gate_card;
 pub mod header;
 pub mod layout;
+pub mod palette;
 pub mod popover;
+pub mod popups;
 pub mod queue;
+pub mod reveal;
 pub mod stream;
 pub mod timeline;
+pub mod turn_rail;
 pub mod welcome;
 
 pub use client::{apply_status_json, mark_unreachable, refresh_chat, ChatState};
@@ -27,6 +33,17 @@ use crate::theme::Tokens;
 use crate::transport::{RunSnapshot, RunState, StepMode};
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, UiBuilder, Vec2};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const TOAST_TTL: Duration = Duration::from_millis(2200);
+
+/// Local extra agent tab spawned via `+ Agent` in the Multi-Agent Top Bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraAgentTab {
+    pub id: String,
+    pub title: String,
+    pub role: String,
+}
 
 /// What a composer submit means, given the run state when it happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +76,17 @@ pub enum ChatAction {
     RejectGate,
     /// Inline gate band: show the pending write in Memory.
     InspectGate,
+    /// Open Human Review diff view (optionally focused on a file path).
+    OpenDiff(Option<String>),
+    /// Switch to Console view (optionally flashing a specific op_id).
+    OpenConsole(Option<String>),
+    /// Open Settings modal.
+    OpenSettings,
+    /// Dispatch fast-path rebuild & launch target.
+    RebuildAndLaunch,
+    /// Show a global toast notification.
+    #[allow(dead_code)]
+    Toast(String),
 }
 
 #[derive(Debug, Default)]
@@ -68,8 +96,24 @@ pub struct ChatViewState {
     pub queue: queue::QueueState,
     /// One-line note under the composer (declined queue/steer, export copied).
     pub notice: Option<String>,
+    /// Active tab id in the Multi-Agent Top Bar (`"primary"`, a worker `agent_id`, or local extra tab).
+    pub active_tab_id: String,
+    /// Extra local agent tabs created with `+ Agent`.
+    pub extra_tabs: Vec<ExtraAgentTab>,
+    /// Counter for generating unique `+ Agent` tab ids.
+    next_tab_seq: usize,
+    /// Active borderless chat popup (Thinking Trace, Image Preview, File Viewer).
+    pub active_popup: Option<popups::ChatPopup>,
+    /// Subtle flat IDE toast pill anchored bottom-right inside the chat well.
+    pub local_toast: Option<(String, Instant)>,
     /// Last `transport::stop_dispatch_seq` folded into the queue.
     seen_stop_seq: u64,
+}
+
+impl ChatViewState {
+    pub fn show_toast(&mut self, msg: impl Into<String>) {
+        self.local_toast = Some((msg.into(), Instant::now()));
+    }
 }
 
 /// Read-only inputs for one frame of the Agents page.
@@ -165,9 +209,19 @@ pub fn draw_agents_page(
         client::send_message(Arc::clone(slot), text);
     }
     let page_rect = egui::Rect::from_min_size(ui.cursor().min, ui.available_size());
-    let page_frame = crate::shell::island_frame(t, egui::Margin::same(layout::PAGE_PAD as i8));
-    let content = page_rect.shrink(layout::PAGE_PAD);
-    ui.painter().add(page_frame.paint(content));
+    let outer = page_rect.shrink(layout::PAGE_PAD);
+    let outer_w = outer.width().max(1.0);
+    let top_bar_rect = egui::Rect::from_min_size(outer.min, Vec2::new(outer_w, layout::HEADER_H));
+    let well_top = (top_bar_rect.bottom() + layout::TOP_BAR_GAP).min(outer.bottom());
+    let well_rect = egui::Rect::from_min_max(
+        egui::pos2(outer.left(), well_top),
+        egui::pos2(outer.right(), outer.bottom().max(well_top + 1.0)),
+    );
+    // Paint recessed `#08090D` flat obsidian chat island well (zero border, zero line).
+    ui.painter()
+        .rect_filled(well_rect, palette::R_ISLAND, palette::WELL_BG);
+
+    let content = well_rect.shrink2(Vec2::new(0.0, 0.0));
     let page_w = content.width().max(1.0);
     let page_h = content.height().max(1.0);
     let tier = layout::tier(page_w);
@@ -182,6 +236,7 @@ pub fn draw_agents_page(
     };
     let row_h = ui.fonts(|f| f.row_height(&composer::text_font()));
     let metrics = layout::composer_metrics(view.composer.rows, row_h, page_h);
+    let composer_total_h = metrics.box_h + composer::extra_chrome_height(&view.composer);
     let gate_h = gate_card::reserved_height(page.run, col_w);
     let queue_h = view.queue.reserved_height();
     let chips_h = view.composer.chips.reserved_height();
@@ -191,10 +246,21 @@ pub fn draw_agents_page(
         0.0
     };
     view.stream.live_agents = page.run.map(|r| r.agents.clone()).unwrap_or_default();
-    let reg = layout::regions(
-        content,
-        gate_h + queue_h + chips_h + metrics.box_h + notice_h,
+    view.stream.active_model_label = page.model_label.clone();
+
+    let dock_h =
+        (gate_h + queue_h + chips_h + composer_total_h + notice_h + layout::DOCK_GAP + 12.0)
+            .min((page_h - layout::STREAM_MIN_H).max(0.0));
+    let stream_h = (page_h - dock_h).max(layout::STREAM_MIN_H);
+    let stream_region = egui::Rect::from_min_size(content.min, Vec2::new(page_w, stream_h));
+    let dock_region = egui::Rect::from_min_size(
+        egui::pos2(content.left(), stream_region.bottom()),
+        Vec2::new(page_w, dock_h),
     );
+
+    if view.active_tab_id.is_empty() {
+        view.active_tab_id = "primary".into();
+    }
 
     let debugger_lease_holder = page
         .run
@@ -209,6 +275,67 @@ pub fn draw_agents_page(
                 .count()
         })
         .unwrap_or(0);
+
+    // Build Multi-Agent Top Bar tabs: Primary Coordinator + delegated workers + local `+ Agent` tabs.
+    let holder_ref = debugger_lease_holder.as_deref();
+    let primary_holds_dbg = page.target_label.is_some()
+        && holder_ref.is_none_or(|h| h.is_empty() || h == "primary" || h.starts_with("host-"));
+    let mut tabs = vec![header::AgentTabItem {
+        id: "primary".into(),
+        title: header::session_label(
+            chat.project.as_ref().map(|p| p.name.as_str()),
+            &chat.session_id,
+        ),
+        role: if busy { "Running" } else { "Coordinator" }.into(),
+        status: if busy {
+            header::AgentTabStatus::Running
+        } else if chat.has_conversation() {
+            header::AgentTabStatus::Ok
+        } else {
+            header::AgentTabStatus::Idle
+        },
+        active: view.active_tab_id == "primary",
+        holds_debugger_lease: primary_holds_dbg,
+        closable: false,
+    }];
+    if let Some(run) = page.run {
+        for agent in &run.agents {
+            let status = match agent.status.as_str() {
+                "running" | "waiting_gate" => header::AgentTabStatus::Running,
+                "completed" => header::AgentTabStatus::Ok,
+                "failed" => header::AgentTabStatus::Err,
+                _ => header::AgentTabStatus::Idle,
+            };
+            tabs.push(header::AgentTabItem {
+                id: agent.agent_id.clone(),
+                title: agent.agent_id.clone(),
+                role: agent.role.clone(),
+                status,
+                active: view.active_tab_id == agent.agent_id,
+                holds_debugger_lease: agent.holds_debugger_lease,
+                closable: false,
+            });
+        }
+    }
+    for extra in &view.extra_tabs {
+        tabs.push(header::AgentTabItem {
+            id: extra.id.clone(),
+            title: extra.title.clone(),
+            role: extra.role.clone(),
+            status: header::AgentTabStatus::Idle,
+            active: view.active_tab_id == extra.id,
+            holds_debugger_lease: false,
+            closable: true,
+        });
+    }
+    // Ensure active tab exists; fall back to primary if a worker finished and disappeared.
+    if !tabs.iter().any(|tab| tab.active) {
+        view.active_tab_id = "primary".into();
+        if let Some(first) = tabs.first_mut() {
+            first.active = true;
+        }
+    }
+
     let hm = header::HeaderModel {
         session_label: header::session_label(
             chat.project.as_ref().map(|p| p.name.as_str()),
@@ -221,22 +348,49 @@ pub fn draw_agents_page(
         has_messages: chat.has_conversation(),
         debugger_lease_holder,
         active_workers,
+        tabs,
     };
-    let header_action = region(ui, reg.header, 0.0, |ui| header::show(ui, t, &hm).0);
+    // 1. Multi-Agent Top Bar directly on the outer shell backdrop ABOVE the `#08090D` well.
+    let header_action = region(ui, top_bar_rect, 0.0, |ui| header::show(ui, t, &hm).0);
     match header_action {
         Some(header::HeaderAction::InitChat) | Some(header::HeaderAction::New) => {
             client::start_new_chat(Arc::clone(slot));
             view.stream = stream::StreamState::default();
+            view.active_tab_id = "primary".into();
+            view.show_toast("→ session.new()");
         }
         Some(header::HeaderAction::Export) => {
             ui.ctx().copy_text(client::export_markdown(&chat.messages));
-            view.notice = Some("Conversation copied as Markdown.".into());
+            view.show_toast("→ clipboard.export_markdown()");
         }
         Some(header::HeaderAction::OpenTarget) => actions.push(ChatAction::OpenMemory),
+        Some(header::HeaderAction::SelectTab(id)) => {
+            view.active_tab_id = id;
+        }
+        Some(header::HeaderAction::CloseTab(id)) => {
+            view.extra_tabs.retain(|tab| tab.id != id);
+            if view.active_tab_id == id {
+                view.active_tab_id = "primary".into();
+            }
+        }
+        Some(header::HeaderAction::NewAgentTab) => {
+            view.next_tab_seq += 1;
+            let seq = view.next_tab_seq;
+            let id = format!("agent-tab-{seq}");
+            view.extra_tabs.push(ExtraAgentTab {
+                id: id.clone(),
+                title: format!("Agent #{seq}"),
+                role: "Ready".into(),
+            });
+            view.active_tab_id = id;
+            view.show_toast(format!("→ agent.new_tab(#{seq})"));
+            request_focus = true;
+        }
         None => {}
     }
 
-    region(ui, reg.stream, 0.0, |ui| {
+    // 2. Stream / Timeline Stage inside the `#08090D` chat well.
+    region(ui, stream_region, 0.0, |ui| {
         if let Some(err) = alert {
             ui.allocate_ui_with_layout(
                 Vec2::new(page_w, alert_h),
@@ -244,16 +398,18 @@ pub fn draw_agents_page(
                 |ui| {
                     ui.add_space(side_pad);
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 3.5, t.danger);
+                    ui.painter()
+                        .circle_filled(r.center(), 3.5, palette::ROSE_TEXT);
                     ui.add(
-                        egui::Label::new(RichText::new(err).color(t.danger).size(11.5)).truncate(),
+                        egui::Label::new(RichText::new(err).color(palette::ROSE_TEXT).size(11.5))
+                            .truncate(),
                     );
                 },
             );
         }
         let stream_rect = egui::Rect::from_min_size(
             ui.cursor().min,
-            Vec2::new(page_w, (reg.stream.height() - alert_h).max(1.0)),
+            Vec2::new(page_w, (stream_region.height() - alert_h).max(1.0)),
         );
         ui.allocate_new_ui(
             UiBuilder::new()
@@ -261,14 +417,103 @@ pub fn draw_agents_page(
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 ui.set_min_size(stream_rect.size());
-                if !chat.has_conversation() {
+                // Delegated worker tab view: surface worker status + filtered stream.
+                let selected_worker = page.run.and_then(|r| {
+                    r.agents
+                        .iter()
+                        .find(|a| a.agent_id == view.active_tab_id)
+                        .cloned()
+                });
+                if let Some(worker) = selected_worker {
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(side_pad);
+                        egui::Frame::NONE
+                            .fill(palette::SURFACE_1)
+                            .corner_radius(palette::R_CARD)
+                            .inner_margin(egui::Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width((col_w - 28.0).max(160.0));
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&worker.agent_id)
+                                            .strong()
+                                            .size(14.0)
+                                            .color(palette::VIOLET_TEXT),
+                                    );
+                                    egui::Frame::NONE
+                                        .fill(palette::SURFACE_2)
+                                        .corner_radius(palette::R_CHIP)
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(&worker.role)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(palette::TEXT_SECONDARY),
+                                            );
+                                        });
+                                    if worker.holds_debugger_lease {
+                                        egui::Frame::NONE
+                                            .fill(palette::TEAL_TINT)
+                                            .corner_radius(palette::R_CHIP)
+                                            .inner_margin(egui::Margin::symmetric(6, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("EXCLUSIVE DBG LEASE")
+                                                        .monospace()
+                                                        .size(10.0)
+                                                        .color(palette::TEAL_TEXT),
+                                                );
+                                            });
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                if !worker.task_summary.is_empty() {
+                                    ui.label(
+                                        RichText::new(&worker.task_summary)
+                                            .size(13.0)
+                                            .color(palette::TEXT_PRIMARY),
+                                    );
+                                }
+                                if let Some(summary) = worker.summary.as_deref() {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(summary)
+                                            .size(12.5)
+                                            .color(palette::TEXT_SECONDARY),
+                                    );
+                                }
+                                if let Some(err) = worker.error.as_deref() {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(err).size(12.5).color(palette::ROSE_TEXT),
+                                    );
+                                }
+                                if worker.status == "running" || worker.status == "waiting_gate" {
+                                    ui.add_space(10.0);
+                                    let status_txt = worker
+                                        .active_tool
+                                        .as_deref()
+                                        .map(|tool| format!("Running {tool}…"))
+                                        .unwrap_or_else(|| "Working…".into());
+                                    flame::paint_live_flame_pill(
+                                        ui,
+                                        &status_txt,
+                                        None,
+                                        crate::motion::reduce_motion(),
+                                    );
+                                }
+                            });
+                    });
+                } else if !chat.has_conversation() || view.active_tab_id.starts_with("agent-tab-") {
                     let wm = welcome::WelcomeModel {
                         reachable: chat.reachable,
                         has_project: chat.has_active_project(),
                         provider_ready: chat.provider_ready,
                     };
                     let act = egui::ScrollArea::vertical()
-                        .id_salt("agents_welcome")
+                        .id_salt(("agents_welcome", &view.active_tab_id))
                         .auto_shrink([false, false])
                         .show(ui, |ui| welcome::show(ui, t, &wm, col_w))
                         .inner;
@@ -278,6 +523,7 @@ pub fn draw_agents_page(
                             request_focus = true;
                         }
                         Some(welcome::WelcomeAction::Send(text)) if ready && !busy => {
+                            view.active_tab_id = "primary".into();
                             client::send_message(Arc::clone(slot), text);
                         }
                         _ => {}
@@ -297,6 +543,86 @@ pub fn draw_agents_page(
         );
     });
 
+    // Drain rich stream actions (Reply, Diff View, Image/Thinking Popups, Launch, Toast).
+    for sa in view.stream.take_pending_actions() {
+        match sa {
+            stream::StreamAction::ReplyTo(quote) => {
+                view.composer.reply_to = Some(quote);
+                request_focus = true;
+            }
+            stream::StreamAction::OpenDiff(path) => {
+                view.show_toast(match path.as_deref() {
+                    Some(p) => format!("→ petard.open_diff(\"{p}\")"),
+                    None => "→ petard.open_diff()".into(),
+                });
+                actions.push(ChatAction::OpenDiff(path));
+            }
+            stream::StreamAction::OpenImagePopup { title, path } => {
+                view.active_popup = Some(popups::ChatPopup::ImagePreview {
+                    title,
+                    path,
+                    zoom_2x: false,
+                    show_aura: true,
+                });
+            }
+            stream::StreamAction::OpenThinkingPopup {
+                title,
+                model,
+                segments,
+                total_ms,
+            } => {
+                view.active_popup = Some(popups::ChatPopup::ThinkingTrace {
+                    title,
+                    model,
+                    segments,
+                    total_ms,
+                });
+            }
+            stream::StreamAction::RebuildAndLaunch => {
+                view.show_toast("→ petard.rebuild_and_launch()");
+                actions.push(ChatAction::RebuildAndLaunch);
+            }
+            stream::StreamAction::Toast(msg) => {
+                view.show_toast(msg);
+            }
+        }
+    }
+    // Intercept FilePath deep links to open our native borderless FileViewer popup (with Selection attach!).
+    {
+        let mut passthrough = Vec::new();
+        for link in view.stream.take_pending_links() {
+            match link {
+                stream::StreamDeepLink::FilePath { path, line } => {
+                    view.active_popup = Some(popups::ChatPopup::open_file(
+                        view.stream.workspace_root.as_deref(),
+                        path.clone(),
+                        line,
+                    ));
+                    view.show_toast(format!("→ petard.open_file(\"{path}\")"));
+                }
+                other => passthrough.push(other),
+            }
+        }
+        // Re-queue remaining deep links (`MemoryAddr`, `ConsoleOp`, `ReviewRev`) for `main.rs`.
+        for link in passthrough {
+            match link {
+                stream::StreamDeepLink::ConsoleOp { op_id, .. } => {
+                    actions.push(ChatAction::OpenConsole(
+                        (!op_id.is_empty()).then_some(op_id),
+                    ));
+                }
+                stream::StreamDeepLink::ReviewRev(_) => {
+                    actions.push(ChatAction::OpenDiff(None));
+                }
+                stream::StreamDeepLink::MemoryAddr { .. } => {
+                    // Push back so main.rs routes MemoryAddr to exact address!
+                    view.stream.push_deep_link(link);
+                }
+                stream::StreamDeepLink::FilePath { .. } => {}
+            }
+        }
+    }
+
     let centered = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -308,7 +634,7 @@ pub fn draw_agents_page(
         });
     };
 
-    let out = region(ui, reg.dock, layout::DOCK_GAP, |ui| {
+    let out = region(ui, dock_region, layout::DOCK_GAP, |ui| {
         let mut gate_action = None;
         if gate_h > 0.0 {
             centered(ui, &mut |ui| gate_action = gate_card::show(ui, t, page.run));
@@ -406,7 +732,20 @@ pub fn draw_agents_page(
         if out.summarize {
             actions.push(ChatAction::SummarizeContext);
         }
+        if out.rebuild_and_launch {
+            view.show_toast("→ petard.rebuild_and_launch()");
+            actions.push(ChatAction::RebuildAndLaunch);
+        }
+        if out.open_diff {
+            view.show_toast("→ petard.open_diff()");
+            actions.push(ChatAction::OpenDiff(None));
+        }
+        if out.open_console {
+            view.show_toast("→ petard.open_console()");
+            actions.push(ChatAction::OpenConsole(None));
+        }
         if let Some(intent) = out.intent {
+            view.active_tab_id = "primary".into();
             submit(intent, busy, ready, turn_id, draft, view, slot);
         }
         if let Some(cmd) = out.command {
@@ -415,11 +754,43 @@ pub fn draw_agents_page(
         if let Some(note) = view.notice.as_deref() {
             ui.horizontal(|ui| {
                 ui.add_space(side_pad + 12.0);
-                ui.label(RichText::new(note).color(t.muted).size(11.0));
+                ui.label(RichText::new(note).color(palette::TEXT_MUTED).size(11.0));
             });
         }
         out
     });
+
+    // 3. Render active borderless Chat Popup (Thinking Trace, Image Preview, File Viewer).
+    if let Some(mut popup) = view.active_popup.take() {
+        let p_out = popups::show_popup(
+            ui.ctx(),
+            &mut popup,
+            view.stream.workspace_root.as_deref(),
+            &mut view.stream.image_cache,
+        );
+        if let Some(chip) = p_out.attach_chip {
+            view.composer.chips.push(chip);
+            request_focus = true;
+        }
+        if let Some(toast) = p_out.toast {
+            view.show_toast(toast);
+        }
+        if !p_out.close {
+            view.active_popup = Some(popup);
+        }
+    }
+
+    // 4. Render subtle Flat Obsidian-Neon IDE toast inside bottom-right of the chat well.
+    if let Some((ref msg, at)) = view.local_toast {
+        if at.elapsed() < TOAST_TTL {
+            popups::show_chat_toast(ui.ctx(), well_rect, msg);
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
+        } else {
+            view.local_toast = None;
+        }
+    }
+
+    let _ = request_focus;
 
     let tier_label = match tier {
         layout::Tier::Wide => "wide",
@@ -479,6 +850,22 @@ fn run_slash_command(
     use popover::SlashCommand as C;
     view.notice = None;
     match cmd {
+        C::Rebuild => {
+            view.show_toast("→ petard.rebuild_and_launch()");
+            actions.push(ChatAction::RebuildAndLaunch);
+        }
+        C::Diff => {
+            view.show_toast("→ petard.open_diff()");
+            actions.push(ChatAction::OpenDiff(None));
+        }
+        C::Console => {
+            view.show_toast("→ petard.open_console()");
+            actions.push(ChatAction::OpenConsole(None));
+        }
+        C::Settings => {
+            view.show_toast("→ petard.open_popup(\"settings\")");
+            actions.push(ChatAction::OpenSettings);
+        }
         C::New if busy => {
             view.notice = Some("A new session can start once the turn ends.".into());
         }
@@ -524,29 +911,47 @@ fn submit(
     view: &mut ChatViewState,
     slot: &Arc<Mutex<ChatState>>,
 ) {
-    let text = view.composer.chips.format_for_prompt(draft);
-    if text.is_empty() {
+    let selection = view
+        .composer
+        .chips
+        .chips
+        .iter()
+        .find_map(chips::ContextChip::to_selection_attachment);
+    // Exclude Selection chips from the raw `[attached ...]` prompt text when structured selection
+    // attachment carries them cleanly on the user bubble.
+    let mut non_sel = chips::ChipShelf::default();
+    for c in &view.composer.chips.chips {
+        if c.kind != chips::ChipKind::Selection {
+            non_sel.push(c.clone());
+        }
+    }
+    let text = non_sel.format_for_prompt(draft);
+    if text.is_empty() && selection.is_none() {
         return;
     }
+    let reply_to = view.composer.reply_to.clone();
     match resolve_intent(intent, busy) {
         ComposerIntent::Send => {
             if ready && !busy {
                 draft.clear();
                 view.composer.chips.clear();
+                view.composer.reply_to = None;
                 view.notice = None;
                 view.stream.request_jump();
-                client::send_message(Arc::clone(slot), text);
+                client::send_message_with_meta(Arc::clone(slot), text, reply_to, selection);
             }
         }
         busy_intent => match view.queue.offer(busy_intent, &text, turn_id) {
             queue::QueueOutcome::Queued => {
                 draft.clear();
                 view.composer.chips.clear();
+                view.composer.reply_to = None;
                 view.notice = None;
             }
             queue::QueueOutcome::Steer(text) => {
                 draft.clear();
                 view.composer.chips.clear();
+                view.composer.reply_to = None;
                 view.notice = None;
                 view.stream.request_jump();
                 if let Some(tid) = turn_id {
@@ -807,7 +1212,7 @@ mod tests {
         let mut draft = String::new();
         let mut painted = String::new();
         let mut stop = false;
-        let stop_fill = egui::Color32::from_rgb(0x1D, 0x13, 0x18);
+        let stop_fill = palette::ROSE_TINT;
         for _ in 0..2 {
             let out = ctx.run(
                 egui::RawInput {
@@ -906,7 +1311,7 @@ mod tests {
                 let painted = painted_text(&chat);
                 assert!(!painted.contains("Init Chat"), "{kind}: {painted}");
                 assert!(
-                    painted.contains("Message Petard..."),
+                    painted.contains("Ask Petard, type /"),
                     "{kind}: composer enabled: {painted}"
                 );
                 assert!(!painted.contains("Start a chat session"), "{kind}");
@@ -1473,7 +1878,6 @@ mod tests {
 
     #[test]
     fn page_paints_one_borderless_island_and_no_divider_lines() {
-        use crate::shell::ISLAND_RADIUS;
         let t = Tokens::default();
         let cases = [
             (Vec2::new(1152.0, 760.0), ready_chat(false), false),
@@ -1526,8 +1930,7 @@ mod tests {
                 .iter()
                 .filter_map(|s| match s {
                     egui::Shape::Rect(r)
-                        if r.fill == t.bg_island
-                            && r.corner_radius == egui::CornerRadius::same(ISLAND_RADIUS) =>
+                        if r.fill == palette::WELL_BG && r.corner_radius == palette::R_ISLAND =>
                     {
                         assert_eq!(r.stroke, egui::Stroke::NONE, "islands are borderless");
                         Some(r.rect)
@@ -1535,10 +1938,15 @@ mod tests {
                     _ => None,
                 })
                 .collect();
+            let pad = layout::PAGE_PAD;
+            let expected_well = egui::Rect::from_min_max(
+                egui::Pos2::new(pad, pad + layout::HEADER_H + layout::TOP_BAR_GAP),
+                egui::Pos2::new(size.x - pad, size.y - pad),
+            );
             assert_eq!(
                 islands,
-                vec![egui::Rect::from_min_size(egui::Pos2::ZERO, size)],
-                "{size:?}: header, stream and dock share one page-sized island"
+                vec![expected_well],
+                "{size:?}: outer top bar sits above one recessed borderless well island"
             );
 
             if !focus {

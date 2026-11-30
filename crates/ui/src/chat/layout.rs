@@ -7,12 +7,14 @@
 
 use eframe::egui::{Pos2, Rect, Vec2};
 
-/// Readable column cap in Wide and Medium tiers.
-pub const COL_MAX: f32 = 760.0;
+/// Readable column cap in Wide and Medium tiers (840pt matches flat obsidian-neon spec).
+pub const COL_MAX: f32 = 840.0;
 pub const WIDE_MIN: f32 = 960.0;
 pub const MEDIUM_MIN: f32 = 620.0;
 
-pub const HEADER_H: f32 = 34.0;
+pub const HEADER_H: f32 = 36.0;
+/// Gap between the outer agent top bar and the recessed `#08090D` chat well.
+pub const TOP_BAR_GAP: f32 = 8.0;
 pub const ALERT_H: f32 = 26.0;
 /// Smallest stream height kept above the composer on short windows.
 pub const STREAM_MIN_H: f32 = 80.0;
@@ -21,7 +23,10 @@ pub const COMPOSER_MIN_ROWS: usize = 2;
 pub const COMPOSER_MAX_ROWS: usize = 8;
 /// Composer never takes more than this share of the page height.
 pub const COMPOSER_MAX_FRAC: f32 = 0.45;
-pub const COMPOSER_PAD_TOP: f32 = 10.0;
+pub const COMPOSER_PAD_TOP: f32 = 8.0;
+pub const COMPOSER_SHELF_H: f32 = 24.0;
+pub const COMPOSER_SHELF_GAP: f32 = 6.0;
+pub const COMPOSER_WELL_PAD_V: f32 = 12.0;
 pub const COMPOSER_TEXT_GAP: f32 = 6.0;
 pub const COMPOSER_TOOLBAR_H: f32 = 28.0;
 pub const COMPOSER_PAD_BOTTOM: f32 = 8.0;
@@ -33,7 +38,7 @@ pub const DOCK_GAP: f32 = 8.0;
 /// One-line notice under the composer (declined queue/steer, export copied).
 pub const NOTICE_H: f32 = 18.0;
 /// Within this many points of the end, the stream counts as pinned to the bottom.
-pub const STICKY_SLACK: f32 = 48.0;
+pub const STICKY_SLACK: f32 = 110.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
@@ -67,9 +72,14 @@ pub fn side_pad(avail_w: f32) -> f32 {
     ((avail_w - column_width(avail_w)) * 0.5).max(0.0)
 }
 
-/// Chrome around the composer text: paddings, the gap above the toolbar, and the toolbar.
-pub const COMPOSER_CHROME_H: f32 =
-    COMPOSER_PAD_TOP + COMPOSER_TEXT_GAP + COMPOSER_TOOLBAR_H + COMPOSER_PAD_BOTTOM;
+/// Chrome around the composer text: top shelf, recessed well padding, gap, and toolbar.
+pub const COMPOSER_CHROME_H: f32 = COMPOSER_PAD_TOP
+    + COMPOSER_SHELF_H
+    + COMPOSER_SHELF_GAP
+    + COMPOSER_WELL_PAD_V
+    + COMPOSER_TEXT_GAP
+    + COMPOSER_TOOLBAR_H
+    + COMPOSER_PAD_BOTTOM;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ComposerMetrics {
@@ -99,6 +109,7 @@ pub fn composer_metrics(rows: usize, row_h: f32, page_h: f32) -> ComposerMetrics
 }
 
 /// Regions of the Agents page inside its one island, stacked edge to edge with no gutters.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChatRegions {
     /// Thread header (session / target pills, New, Export).
@@ -111,6 +122,7 @@ pub struct ChatRegions {
 
 /// Splits the island `content` rect into header, stream and dock. `dock_content_h` is the
 /// dock's content height; the stream takes what is left, never less than `STREAM_MIN_H`.
+#[allow(dead_code)]
 pub fn regions(content: Rect, dock_content_h: f32) -> ChatRegions {
     let w = content.width().max(0.0);
     let dock_h = dock_content_h.max(0.0) + DOCK_GAP;
@@ -153,10 +165,10 @@ mod tests {
 
     #[test]
     fn column_is_760_centered_in_wide_and_inset_below() {
-        assert_eq!(column_width(1152.0), 760.0);
-        assert_eq!(side_pad(1152.0), 196.0);
-        assert_eq!(column_width(1036.0), 760.0);
-        assert_eq!(column_width(802.0), 760.0);
+        assert_eq!(column_width(1152.0), COL_MAX);
+        assert_eq!(side_pad(1152.0), (1152.0 - COL_MAX) * 0.5);
+        assert_eq!(column_width(1036.0), COL_MAX);
+        assert_eq!(column_width(802.0), 778.0);
         assert_eq!(column_width(686.0), 662.0);
         assert_eq!(side_pad(686.0), 12.0);
         assert_eq!(column_width(422.0), 406.0);

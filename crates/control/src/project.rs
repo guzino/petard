@@ -92,9 +92,14 @@ mod tests {
         let third = projector.project(&ir).unwrap();
         assert_eq!(third["constraints"], 1);
         let patch = fs::read_to_string(review.join("DIFF.ir.patch")).unwrap();
-        assert!(patch.starts_with("diff --git a/ir.json b/ir.json\n"), "{patch}");
         assert!(
-            patch.lines().any(|l| l.starts_with('+') && l.contains("check n")),
+            patch.starts_with("diff --git a/ir.json b/ir.json\n"),
+            "{patch}"
+        );
+        assert!(
+            patch
+                .lines()
+                .any(|l| l.starts_with('+') && l.contains("check n")),
             "{patch}"
         );
         assert_eq!(
