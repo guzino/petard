@@ -1,6 +1,8 @@
 # Multi-Agent Chat with Coordinator and Exclusive Debugger Lease
 
-Status: **Draft plan (for review before implementation)**
+Status: **Implemented (v1 core) + follow-ups (`message_agent`, gate queue prioritization, Run settings toggles)**
+
+> Note on `/api/debug/lease`: `POST /api/debug/lease` is host-token gated (`X-Petard-Host-Token`); `GET /api/debug/lease` is intentionally read-only (like `GET /api/memory/targets`) so `petard-ui` can inspect lease state without holding `PETARD_HOST_TOKEN`.
 
 ## 1. Goals & Core Invariants
 

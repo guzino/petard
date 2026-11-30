@@ -119,19 +119,31 @@ impl DebuggerLeaseState {
                 }),
             ));
         }
-        if let Some(cur) = &self.lease {
-            if let Some(from) = from_agent_id.map(str::trim).filter(|s| !s.is_empty()) {
-                if cur.holder_agent_id != from {
-                    return Err((
-                        409,
-                        json!({
-                            "ok": false,
-                            "error": "debugger_lease_held",
-                            "holder_agent_id": cur.holder_agent_id,
-                            "lease_epoch": cur.lease_epoch,
-                        }),
-                    ));
+        match &self.lease {
+            Some(cur) => {
+                if let Some(from) = from_agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    if cur.holder_agent_id != from {
+                        return Err((
+                            409,
+                            json!({
+                                "ok": false,
+                                "error": "debugger_lease_held",
+                                "holder_agent_id": cur.holder_agent_id,
+                                "lease_epoch": cur.lease_epoch,
+                            }),
+                        ));
+                    }
                 }
+            }
+            None => {
+                return Err((
+                    409,
+                    json!({
+                        "ok": false,
+                        "error": "no_active_lease",
+                        "detail": "cannot hand off debugger lease when no lease is active",
+                    }),
+                ));
             }
         }
         self.next_epoch = self.next_epoch.saturating_add(1);
@@ -1338,5 +1350,57 @@ mod tests {
         assert_eq!(ls.release(Some("primary"), false).unwrap_err().0, 409);
         assert!(ls.release(None, true).unwrap().is_some());
         assert!(ls.lease_value().is_none());
+    }
+
+    #[tokio::test]
+    async fn debugger_lease_round_trip_and_post_force_release_handoff_rejected() {
+        let tmp = std::env::temp_dir().join(format!(
+            "petard-lease-rt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let app = Arc::new(Mutex::new(AppState::new(tmp.clone(), tmp.join("review"))));
+        // Coordinator acquires as its session id (`host-1`), hands off to `debugger-1`,
+        // then `debugger-1` returns the lease back to `host-1`.
+        {
+            let a = app.lock().await;
+            let mut ls = a.debugger_lease.lock().unwrap();
+            ls.acquire("host-1", Some("t-1".into())).unwrap();
+            ls.handoff(Some("host-1"), "debugger-1", Some("t-1".into()))
+                .unwrap();
+            let returned = ls
+                .handoff(Some("debugger-1"), "host-1", Some("t-1".into()))
+                .unwrap();
+            assert_eq!(returned.holder_agent_id, "host-1");
+        }
+        // Coordinator can now execute a debugger tool again under `host-1`.
+        let coord_meta = OpMeta {
+            agent_id: Some("host-1".into()),
+            ..Default::default()
+        };
+        let res = call_tool_with_meta("get_regs", json!({}), coord_meta, &app).await;
+        assert!(
+            !res.unwrap_err()
+                .to_string()
+                .contains("debugger_lease_denied"),
+            "coordinator must regain debugger access after worker returns lease"
+        );
+
+        // After Stop force-releases the lease, a late worker handoff must NOT resurrect it.
+        {
+            let a = app.lock().await;
+            let mut ls = a.debugger_lease.lock().unwrap();
+            ls.release(None, true).unwrap();
+            let (status, body) = ls
+                .handoff(Some("debugger-1"), "host-1", Some("t-1".into()))
+                .unwrap_err();
+            assert_eq!(status, 409);
+            assert_eq!(body["error"], "no_active_lease");
+            assert!(ls.lease_value().is_none());
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

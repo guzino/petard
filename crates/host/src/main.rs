@@ -1324,7 +1324,12 @@ fn spawn_guard_refresh(state: &Arc<Mutex<HostState>>, surface: String) {
 
 /// Best effort call to a control debug route. An older control without it answers 404:
 /// logged, and the caller carries on (the turn still cancels).
-async fn control_debug(surface: &str, token: Option<&str>, path: &str, reason: &str) -> bool {
+pub(crate) async fn control_debug(
+    surface: &str,
+    token: Option<&str>,
+    path: &str,
+    reason: &str,
+) -> bool {
     match review_client::post_host_route(surface, path, &json!({ "reason": reason }), token).await {
         Ok((s, _)) if (200..300).contains(&s) => true,
         Ok((404, _)) => {

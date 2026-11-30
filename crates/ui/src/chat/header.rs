@@ -197,7 +197,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
     if let Some(holder) = m
         .debugger_lease_holder
         .as_deref()
-        .filter(|h| !h.is_empty() && *h != "primary")
+        .filter(|h| !h.is_empty() && *h != "primary" && !h.starts_with("host-"))
     {
         let badge_text = format!("{holder} · DBG");
         let badge = pill_rect(ui, next_x, cy, &badge_text, 11.0, 12.0);
@@ -461,5 +461,19 @@ mod tests {
         assert_eq!(session_label(Some("sandbox"), "host-1"), "Session sandbox");
         assert_eq!(session_label(None, "host-1"), "Session host-1");
         assert_eq!(session_label(Some(""), ""), "No session");
+    }
+
+    #[test]
+    fn debugger_lease_pill_hides_primary_and_host_session_ids() {
+        let mut solo = model(false, true);
+        solo.debugger_lease_holder = Some("host-42".into());
+        let r_host = run_header(900.0, &solo);
+        solo.debugger_lease_holder = Some("primary".into());
+        let r_primary = run_header(900.0, &solo);
+        assert_eq!(r_host.len(), r_primary.len());
+
+        solo.debugger_lease_holder = Some("debugger-1".into());
+        let r_worker = run_header(900.0, &solo);
+        assert!(r_worker.len() > r_host.len());
     }
 }

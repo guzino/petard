@@ -1201,14 +1201,15 @@ async fn model_turn_inner(
     }
     let (surface, host_token, turn_id_for_lease, coord_meta_id) = {
         let st = state.lock().await;
+        let coord_id = st.session_id.clone();
         if let Ok(mut reg) = st.multiagent.lock() {
-            reg.reset_for_turn(crate::DEFAULT_AGENT_ID);
+            reg.reset_for_turn(&coord_id);
         }
         (
             st.surface_url.clone(),
             st.host_token.clone(),
             st.run.turn_id.clone(),
-            st.session_id.clone(),
+            coord_id,
         )
     };
     let is_scripted_cfg = cfg.kind == provider::ProviderKind::Scripted;
@@ -1231,9 +1232,12 @@ async fn model_turn_inner(
         tokio::task::JoinHandle<crate::multiagent::WorkerReport>,
     > = std::collections::HashMap::new();
     let workspace_hint_for_workers = workspace_path.clone().unwrap_or_else(|| ".".to_string());
+    let mut constraints_prompt = String::new();
     let mut seen_constraints = match review_client::fetch_constraints(&surface).await {
         Ok(set) => {
-            sys.push_str(&provider::constraints_section(&set));
+            let section = provider::constraints_section(&set);
+            constraints_prompt = section.clone();
+            sys.push_str(&section);
             Some(set)
         }
         Err(e) => {
@@ -1447,13 +1451,18 @@ async fn model_turn_inner(
             }
             stats.tool_loop_iterations = stats.tool_loop_iterations.saturating_add(1);
             note_rounds(state, &stats).await;
-            let coord_holds_lease = state
+            let (coord_holds_lease, coord_can_write) = state
                 .lock()
                 .await
                 .multiagent
                 .lock()
-                .map(|r| r.holds_debugger_lease(crate::DEFAULT_AGENT_ID))
-                .unwrap_or(true);
+                .map(|r| {
+                    (
+                        r.holds_debugger_lease(&coord_meta_id),
+                        r.coordinator_can_write_workspace(),
+                    )
+                })
+                .unwrap_or((true, true));
             let fact_filtered =
                 crate::facts::tools::filter_openai(&openai_tools, turn_facts.detached_tools());
             let round_tools = if multiagent_on {
@@ -1461,6 +1470,7 @@ async fn model_turn_inner(
                     &fact_filtered,
                     crate::multiagent::AgentRole::Coordinator,
                     coord_holds_lease,
+                    coord_can_write,
                     true,
                 )
             } else {
@@ -1650,6 +1660,7 @@ async fn model_turn_inner(
                         cfg,
                         &openai_tools,
                         &workspace_hint_for_workers,
+                        &constraints_prompt,
                         &mut worker_handles,
                         &name,
                         &args,
@@ -2500,12 +2511,60 @@ pub(crate) async fn mcp_call_meta_for_agent(
     }))
 }
 
+pub(crate) async fn gate_for_worker(
+    state: &Arc<Mutex<HostState>>,
+    worker_cancel: &AtomicBool,
+    turn_cancel: &AtomicBool,
+    agent_id: &str,
+    tool: &str,
+    args: &Value,
+    _client: &mut McpClient,
+) -> Result<bool> {
+    if worker_cancel.load(Ordering::SeqCst) || turn_cancel.load(Ordering::SeqCst) {
+        return Err(anyhow!("cancelled"));
+    }
+    {
+        let mut st = state.lock().await;
+        if let Ok(mut reg) = st.multiagent.lock() {
+            reg.set_worker_status(agent_id, crate::multiagent::AgentRunStatus::WaitingGate);
+        }
+        publish_run(&mut st, None);
+    }
+    let res = gate(state, turn_cancel, Boundary::Pre, Some(tool), Some(args)).await;
+    {
+        let mut st = state.lock().await;
+        if let Ok(mut reg) = st.multiagent.lock() {
+            reg.set_worker_status(agent_id, crate::multiagent::AgentRunStatus::Running);
+        }
+        publish_run(&mut st, None);
+    }
+    match res? {
+        GatePass::Proceed => Ok(true),
+        GatePass::Skip => Ok(false),
+    }
+}
+
+pub(crate) async fn gate_post_for_worker(
+    state: &Arc<Mutex<HostState>>,
+    worker_cancel: &AtomicBool,
+    turn_cancel: &AtomicBool,
+    _agent_id: &str,
+    tool: &str,
+) -> Result<()> {
+    if worker_cancel.load(Ordering::SeqCst) || turn_cancel.load(Ordering::SeqCst) {
+        return Err(anyhow!("cancelled"));
+    }
+    let _ = gate(state, turn_cancel, Boundary::Post, Some(tool), None).await?;
+    Ok(())
+}
+
 pub(crate) async fn run_host_local_tool_for_worker(
     state: &Arc<Mutex<HostState>>,
+    agent_id: &str,
     name: &str,
     args: &Value,
 ) -> Value {
-    match run_host_local_tool(state, name, args, None).await {
+    match run_host_local_tool(state, name, args, None, Some(agent_id)).await {
         Ok(v) => v,
         Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
     }
@@ -2521,6 +2580,7 @@ async fn execute_orchestration_tool(
     cfg: &ModelConfig,
     all_openai_tools: &[Value],
     workspace_hint: &str,
+    constraints_prompt: &str,
     worker_handles: &mut std::collections::HashMap<
         String,
         tokio::task::JoinHandle<crate::multiagent::WorkerReport>,
@@ -2529,8 +2589,8 @@ async fn execute_orchestration_tool(
     args: &Value,
 ) -> Value {
     use crate::multiagent::{
-        sync_control_lease, AgentRole, AgentRunStatus, AgentSummary, MAX_CONCURRENT_WORKERS,
-        MAX_WORKER_ROUNDS,
+        sync_control_lease, AgentRole, AgentRunStatus, AgentSummary, LeaseSyncOutcome,
+        MAX_CONCURRENT_WORKERS, MAX_WORKER_ROUNDS,
     };
 
     match name {
@@ -2583,9 +2643,9 @@ async fn execute_orchestration_tool(
             let (worker_id, worker_cancel, parent_cancel_arc, turn_id, coord_meta_id) = {
                 let mut st = state.lock().await;
                 let turn_id = st.run.turn_id.clone();
-                let coord_meta_id = st.session_id.clone();
                 let parent_arc = Arc::clone(&st.cancel);
                 let mut reg = st.multiagent.lock().unwrap_or_else(|e| e.into_inner());
+                let coord_meta_id = reg.coordinator_id().to_string();
                 if reg.active_worker_count() >= MAX_CONCURRENT_WORKERS {
                     return json!({
                         "ok": false,
@@ -2593,11 +2653,16 @@ async fn execute_orchestration_tool(
                         "limit": MAX_CONCURRENT_WORKERS,
                     });
                 }
+                if role == AgentRole::Debugger && reg.has_active_debugger_worker() {
+                    return json!({
+                        "ok": false,
+                        "error": "debugger_worker_already_active",
+                        "detail": "at most one debugger worker may be active at a time",
+                    });
+                }
                 let worker_id = reg.next_worker_id(role);
                 if want_lease {
-                    if let Err(e) =
-                        reg.handoff_debugger_lease(Some(crate::DEFAULT_AGENT_ID), &worker_id)
-                    {
+                    if let Err(e) = reg.handoff_debugger_lease(Some(&coord_meta_id), &worker_id) {
                         return json!({
                             "ok": false,
                             "error": "debugger_lease_held",
@@ -2609,8 +2674,7 @@ async fn execute_orchestration_tool(
                 if role == AgentRole::Editor {
                     if let Err(e) = reg.acquire_workspace_write(&worker_id) {
                         if want_lease {
-                            let _ =
-                                reg.release_debugger_to(&worker_id, Some(crate::DEFAULT_AGENT_ID));
+                            let _ = reg.release_debugger_to(&worker_id, Some(&coord_meta_id));
                         }
                         return json!({
                             "ok": false,
@@ -2650,7 +2714,7 @@ async fn execute_orchestration_tool(
             };
 
             if want_lease {
-                sync_control_lease(
+                if let LeaseSyncOutcome::Rejected(status, detail) = sync_control_lease(
                     surface_url,
                     host_token,
                     json!({
@@ -2660,7 +2724,30 @@ async fn execute_orchestration_tool(
                         "turn_id": turn_id,
                     }),
                 )
-                .await;
+                .await
+                {
+                    let mut st = state.lock().await;
+                    if let Ok(mut reg) = st.multiagent.lock() {
+                        reg.release_workspace_write(&worker_id);
+                        let _ = reg.release_debugger_to(&worker_id, Some(&coord_meta_id));
+                        reg.finish_worker(
+                            &worker_id,
+                            AgentRunStatus::Failed,
+                            None,
+                            Some(format!("control lease rejected ({status})")),
+                            0,
+                            Vec::new(),
+                            Vec::new(),
+                        );
+                    }
+                    publish_run(&mut st, None);
+                    return json!({
+                        "ok": false,
+                        "error": "control_lease_rejected",
+                        "status": status,
+                        "detail": detail,
+                    });
+                }
             }
 
             let handle = crate::multiagent::spawn_worker_task(
@@ -2678,6 +2765,7 @@ async fn execute_orchestration_tool(
                 want_lease,
                 max_rounds,
                 workspace_hint.to_string(),
+                constraints_prompt.to_string(),
             );
             worker_handles.insert(worker_id.clone(), handle);
             json!({
@@ -2763,37 +2851,51 @@ async fn execute_orchestration_tool(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let existed = {
+            let (existed, held_lease_before) = {
                 let st = state.lock().await;
                 let res = st
                     .multiagent
                     .lock()
-                    .map(|mut r| r.cancel_one(&id))
-                    .unwrap_or(false);
+                    .map(|mut r| (r.cancel_one(&id), r.holds_debugger_lease(&id)))
+                    .unwrap_or((false, false));
                 res
             };
+            // If the worker holds the debugger lease, interrupt any live `continue` so it unwinds.
+            if held_lease_before {
+                let _ = crate::control_debug(
+                    surface_url,
+                    host_token,
+                    "/api/debug/interrupt",
+                    "cancel_agent",
+                )
+                .await;
+            }
+            // Wait for the worker task to finish (abort + await if grace window expires) BEFORE
+            // releasing the workspace write slot or debugger lease so no write can overlap.
             if let Some(mut handle) = worker_handles.remove(&id) {
                 if tokio::time::timeout(Duration::from_secs(2), &mut handle)
                     .await
                     .is_err()
                 {
                     handle.abort();
+                    let _ = handle.await;
                 }
             }
             let (handed_back, coord_meta_id, turn_id) = {
                 let mut st = state.lock().await;
                 let mut reg = st.multiagent.lock().unwrap_or_else(|e| e.into_inner());
+                let coord = reg.coordinator_id().to_string();
                 let had_lease = reg.holds_debugger_lease(&id);
                 reg.release_workspace_write(&id);
                 if had_lease {
-                    let _ = reg.release_debugger_to(&id, Some(crate::DEFAULT_AGENT_ID));
+                    let _ = reg.release_debugger_to(&id, Some(&coord));
                 }
                 drop(reg);
                 publish_run(&mut st, None);
-                (had_lease, st.session_id.clone(), st.run.turn_id.clone())
+                (had_lease, coord, st.run.turn_id.clone())
             };
             if handed_back {
-                sync_control_lease(
+                let _ = sync_control_lease(
                     surface_url,
                     host_token,
                     json!({
@@ -2819,7 +2921,6 @@ async fn execute_orchestration_tool(
                 .unwrap_or("");
             let (result, from_wire, to_wire, turn_id) = {
                 let mut st = state.lock().await;
-                let coord_meta_id = st.session_id.clone();
                 let turn_id = st.run.turn_id.clone();
                 let mut reg = st.multiagent.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(role) = reg.agent_role(to) else {
@@ -2838,29 +2939,23 @@ async fn execute_orchestration_tool(
                     });
                 }
                 let prev = reg.debugger_holder().map(str::to_string);
-                match reg.handoff_debugger_lease(None, to) {
+                let resolved_to = reg.resolve_agent_id(to);
+                match reg.handoff_debugger_lease(prev.as_deref(), &resolved_to) {
                     Ok(lease) => {
                         drop(reg);
                         publish_run(&mut st, None);
-                        let fw = prev.map(|p| {
-                            if p == crate::DEFAULT_AGENT_ID {
-                                coord_meta_id.clone()
-                            } else {
-                                p
-                            }
-                        });
-                        let tw = if to == crate::DEFAULT_AGENT_ID {
-                            coord_meta_id
-                        } else {
-                            to.to_string()
-                        };
-                        (json!({ "ok": true, "lease": lease }), fw, Some(tw), turn_id)
+                        (
+                            json!({ "ok": true, "lease": lease }),
+                            prev,
+                            Some(resolved_to),
+                            turn_id,
+                        )
                     }
                     Err(e) => (json!({ "ok": false, "error": e }), None, None, turn_id),
                 }
             };
             if let Some(tw) = to_wire {
-                sync_control_lease(
+                if let LeaseSyncOutcome::Rejected(status, detail) = sync_control_lease(
                     surface_url,
                     host_token,
                     json!({
@@ -2870,7 +2965,22 @@ async fn execute_orchestration_tool(
                         "turn_id": turn_id,
                     }),
                 )
-                .await;
+                .await
+                {
+                    if let Some(prev_holder) = from_wire {
+                        let mut st = state.lock().await;
+                        if let Ok(mut reg) = st.multiagent.lock() {
+                            let _ = reg.handoff_debugger_lease(Some(&tw), &prev_holder);
+                        }
+                        publish_run(&mut st, None);
+                    }
+                    return json!({
+                        "ok": false,
+                        "error": "control_lease_rejected",
+                        "status": status,
+                        "detail": detail,
+                    });
+                }
             }
             result
         }
@@ -3503,7 +3613,7 @@ async fn execute_one_tool(
     let (result, board_ok, board_err, args_summary) = if provider::is_host_local_tool(&name) {
         let summary = host_local_args_summary(&name, &args);
         let op_id = Some(call_id.as_str()).filter(|s| !s.is_empty());
-        let work = run_host_local_tool(state, &name, &args, op_id);
+        let work = run_host_local_tool(state, &name, &args, op_id, None);
         // Builds, runs, and network reads cancel promptly on Stop/Reset; a workspace write always lands whole.
         let outcome = if matches!(
             name.as_str(),
@@ -3688,9 +3798,23 @@ async fn run_host_local_tool(
     name: &str,
     args: &Value,
     op_id: Option<&str>,
+    caller_agent_id: Option<&str>,
 ) -> Result<Value> {
     if name == "facts_read" {
         return crate::facts::read_tool(state, args).await;
+    }
+    if matches!(name, "workspace_write" | "workspace_patch") {
+        let st = state.lock().await;
+        if let Ok(reg) = st.multiagent.lock() {
+            let caller = caller_agent_id.unwrap_or_else(|| reg.coordinator_id());
+            if let Err(detail) = reg.can_write_workspace(caller) {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "workspace_write_locked",
+                    "detail": detail,
+                }));
+            }
+        };
     }
     if name == crate::web_fetch::TOOL_NAME {
         return crate::web_fetch::run_tool(args).await;

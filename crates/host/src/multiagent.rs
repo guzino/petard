@@ -82,7 +82,6 @@ impl AgentRole {
 #[serde(rename_all = "snake_case")]
 pub enum AgentRunStatus {
     Running,
-    #[allow(dead_code)]
     WaitingGate,
     Completed,
     Failed,
@@ -150,6 +149,7 @@ impl WorkerReport {
 /// Host-side coordinator state for active workers, single-debugger lease, and single-writer lock.
 #[derive(Debug, Default)]
 pub struct MultiAgentRegistry {
+    coordinator_id: String,
     debugger_lease: Option<DebuggerLeaseView>,
     next_epoch: u64,
     workspace_writer: Option<String>,
@@ -159,8 +159,32 @@ pub struct MultiAgentRegistry {
 }
 
 impl MultiAgentRegistry {
+    pub fn coordinator_id(&self) -> &str {
+        if self.coordinator_id.is_empty() {
+            DEFAULT_AGENT_ID
+        } else {
+            &self.coordinator_id
+        }
+    }
+
+    /// Maps `"primary"` / `"coordinator"` aliases to the turn's canonical coordinator id
+    /// (`st.session_id`, matching `_meta.agent_id`).
+    pub fn resolve_agent_id(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed == DEFAULT_AGENT_ID
+            || trimmed == "coordinator"
+            || trimmed == self.coordinator_id()
+        {
+            self.coordinator_id().to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     pub fn reset_for_turn(&mut self, coordinator_id: &str) -> DebuggerLeaseView {
         self.cancel_all();
+        self.coordinator_id = coordinator_id.to_string();
         self.agents.clear();
         self.worker_cancels.clear();
         self.workspace_writer = None;
@@ -173,6 +197,43 @@ impl MultiAgentRegistry {
         };
         self.debugger_lease = Some(lease.clone());
         lease
+    }
+
+    pub fn has_active_debugger_worker(&self) -> bool {
+        self.agents.iter().any(|a| {
+            a.role == AgentRole::Debugger
+                && matches!(
+                    a.status,
+                    AgentRunStatus::Running | AgentRunStatus::WaitingGate
+                )
+        })
+    }
+
+    /// Enforces single-writer workspace access across both Coordinator and Editor workers.
+    /// While an Editor worker holds `workspace_writer`, the Coordinator is blocked from
+    /// mutating files; when no Editor holds it, only the Coordinator may write.
+    pub fn can_write_workspace(&self, agent_id: &str) -> Result<(), String> {
+        let canonical = self.resolve_agent_id(agent_id);
+        match self.workspace_writer.as_deref() {
+            Some(holder) if holder == canonical => Ok(()),
+            Some(holder) => Err(format!(
+                "workspace_write_lease_held: currently held by `{holder}`; wait for or cancel `{holder}` first"
+            )),
+            None if canonical == self.coordinator_id() => Ok(()),
+            None => Err(format!(
+                "workspace_write_not_held: agent `{canonical}` does not hold the workspace write lock"
+            )),
+        }
+    }
+
+    pub fn coordinator_can_write_workspace(&self) -> bool {
+        self.workspace_writer.is_none()
+    }
+
+    pub fn set_worker_status(&mut self, agent_id: &str, status: AgentRunStatus) {
+        if let Some(a) = self.agents.iter_mut().find(|a| a.agent_id == agent_id) {
+            a.status = status;
+        }
     }
 
     pub fn next_worker_id(&mut self, role: AgentRole) -> String {
@@ -201,7 +262,8 @@ impl MultiAgentRegistry {
     }
 
     pub fn holds_debugger_lease(&self, agent_id: &str) -> bool {
-        self.debugger_holder() == Some(agent_id)
+        let canonical = self.resolve_agent_id(agent_id);
+        self.debugger_holder() == Some(canonical.as_str())
     }
 
     pub fn handoff_debugger_lease(
@@ -209,25 +271,28 @@ impl MultiAgentRegistry {
         from: Option<&str>,
         to: &str,
     ) -> Result<DebuggerLeaseView, String> {
-        if let Some(cur) = self.debugger_lease.as_ref() {
-            if let Some(expected) = from {
-                if cur.holder_agent_id != expected {
-                    return Err(format!(
-                        "debugger_lease_held: currently held by `{}` (epoch {})",
-                        cur.holder_agent_id, cur.lease_epoch
-                    ));
-                }
+        let to_id = self.resolve_agent_id(to);
+        let Some(cur) = self.debugger_lease.as_ref() else {
+            return Err("no_active_lease: cannot hand off when no debugger lease is held".into());
+        };
+        if let Some(expected) = from {
+            let expected_id = self.resolve_agent_id(expected);
+            if cur.holder_agent_id != expected_id {
+                return Err(format!(
+                    "debugger_lease_held: currently held by `{}` (epoch {})",
+                    cur.holder_agent_id, cur.lease_epoch
+                ));
             }
         }
         self.next_epoch = self.next_epoch.saturating_add(1);
         let lease = DebuggerLeaseView {
-            holder_agent_id: to.to_string(),
+            holder_agent_id: to_id.clone(),
             lease_epoch: self.next_epoch,
             acquired_at_ms: now_ms(),
         };
         self.debugger_lease = Some(lease.clone());
         for a in &mut self.agents {
-            a.holds_debugger_lease = a.agent_id == to;
+            a.holds_debugger_lease = a.agent_id == to_id;
         }
         Ok(lease)
     }
@@ -237,20 +302,22 @@ impl MultiAgentRegistry {
         from: &str,
         fallback: Option<&str>,
     ) -> Option<DebuggerLeaseView> {
-        if self.debugger_holder() != Some(from) {
+        let from_id = self.resolve_agent_id(from);
+        if self.debugger_holder() != Some(from_id.as_str()) {
             return self.debugger_lease.clone();
         }
         match fallback {
             Some(target) => {
+                let target_id = self.resolve_agent_id(target);
                 self.next_epoch = self.next_epoch.saturating_add(1);
                 let lease = DebuggerLeaseView {
-                    holder_agent_id: target.to_string(),
+                    holder_agent_id: target_id.clone(),
                     lease_epoch: self.next_epoch,
                     acquired_at_ms: now_ms(),
                 };
                 self.debugger_lease = Some(lease.clone());
                 for a in &mut self.agents {
-                    a.holds_debugger_lease = a.agent_id == target;
+                    a.holds_debugger_lease = a.agent_id == target_id;
                 }
                 Some(lease)
             }
@@ -354,12 +421,13 @@ impl MultiAgentRegistry {
     }
 
     pub fn agent_role(&self, agent_id: &str) -> Option<AgentRole> {
-        if agent_id == DEFAULT_AGENT_ID {
+        let canonical = self.resolve_agent_id(agent_id);
+        if canonical == self.coordinator_id() {
             return Some(AgentRole::Coordinator);
         }
         self.agents
             .iter()
-            .find(|a| a.agent_id == agent_id)
+            .find(|a| a.agent_id == canonical)
             .map(|a| a.role)
     }
 }
@@ -399,21 +467,30 @@ pub fn is_orchestration_tool(name: &str) -> bool {
     )
 }
 
-/// Layer-2 policy check: is `tool_name` permitted for `role` given `holds_debugger_lease`?
+/// Layer-2 policy check: is `tool_name` permitted for `role` given `holds_debugger_lease`
+/// and `can_write_workspace`?
 pub fn tool_allowed_for_role(
     tool_name: &str,
     role: AgentRole,
     holds_debugger_lease: bool,
+    can_write_workspace: bool,
     multiagent_enabled: bool,
 ) -> bool {
     if is_orchestration_tool(tool_name) {
         return role == AgentRole::Coordinator && multiagent_enabled;
     }
     if is_debugger_tool(tool_name) {
+        // Snapshot restore remains a human HTTP action; never expose to debugger workers.
+        if tool_name == "restore_snapshot" && role != AgentRole::Coordinator {
+            return false;
+        }
         return role.can_hold_debugger_lease() && holds_debugger_lease;
     }
     if tool_name == "project" {
         return role == AgentRole::Coordinator;
+    }
+    if matches!(tool_name, "workspace_write" | "workspace_patch") && !can_write_workspace {
+        return false;
     }
     match role {
         AgentRole::Coordinator => true,
@@ -576,11 +653,12 @@ pub fn orchestration_tool_defs() -> Vec<Value> {
     ]
 }
 
-/// Filter OpenAI tool definitions for a specific role and current debugger lease ownership.
+/// Filter OpenAI tool definitions for a specific role, debugger lease, and workspace write lock.
 pub fn filter_tools_for_role(
     openai_tools: &[Value],
     role: AgentRole,
     holds_debugger_lease: bool,
+    can_write_workspace: bool,
     multiagent_enabled: bool,
 ) -> Vec<Value> {
     let mut out: Vec<Value> = openai_tools
@@ -590,7 +668,13 @@ pub fn filter_tools_for_role(
                 .pointer("/function/name")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            tool_allowed_for_role(name, role, holds_debugger_lease, multiagent_enabled)
+            tool_allowed_for_role(
+                name,
+                role,
+                holds_debugger_lease,
+                can_write_workspace,
+                multiagent_enabled,
+            )
         })
         .cloned()
         .collect();
@@ -636,6 +720,7 @@ pub fn worker_system_prompt(
     agent_id: &str,
     holds_debugger_lease: bool,
     workspace_hint: &str,
+    constraints_prompt: &str,
 ) -> String {
     let role_guidance = match role {
         AgentRole::Debugger => {
@@ -663,20 +748,51 @@ pub fn worker_system_prompt(
         }
         AgentRole::Coordinator => "You are the Coordinator.",
     };
-    format!(
+    let mut prompt = format!(
         "You are Petard worker `{agent_id}` (role: `{}`).\n{role_guidance}\n\
          Debugger lease held: {holds_debugger_lease}.\n\
          Workspace: {workspace_hint}\n\
          Keep tool calls tight and return a concise structured summary when finished.",
         role.as_str()
-    )
+    );
+    if !constraints_prompt.trim().is_empty() {
+        prompt.push_str("\n\nActive constraints and memory guards (must be respected):\n");
+        prompt.push_str(constraints_prompt.trim());
+    }
+    prompt
 }
 
-/// Best-effort sync of the exclusive debugger lease with `petard-control` `POST /api/debug/lease`.
-pub async fn sync_control_lease(surface_url: &str, host_token: Option<&str>, body: Value) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseSyncOutcome {
+    Synced,
+    Unreachable,
+    Rejected(u16, String),
+}
+
+fn parse_http_status_and_body(raw: &[u8]) -> (Option<u16>, String) {
+    let text = String::from_utf8_lossy(raw);
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok());
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.trim().to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+/// Synchronizes the exclusive debugger lease with `petard-control` `POST /api/debug/lease`,
+/// returning the parsed HTTP outcome so callers can roll back host state on `409 Conflict`.
+pub async fn sync_control_lease(
+    surface_url: &str,
+    host_token: Option<&str>,
+    body: Value,
+) -> LeaseSyncOutcome {
     let trimmed = surface_url.trim();
     if trimmed.is_empty() {
-        return;
+        return LeaseSyncOutcome::Unreachable;
     }
     let addr = trimmed
         .strip_prefix("http://")
@@ -686,7 +802,7 @@ pub async fn sync_control_lease(surface_url: &str, host_token: Option<&str>, bod
         .next()
         .unwrap_or("");
     if addr.is_empty() {
-        return;
+        return LeaseSyncOutcome::Unreachable;
     }
     let payload = body.to_string();
     let mut req = format!(
@@ -702,11 +818,25 @@ pub async fn sync_control_lease(surface_url: &str, host_token: Option<&str>, bod
     let fut = async {
         let mut stream = TcpStream::connect(addr).await?;
         stream.write_all(req.as_bytes()).await?;
-        let mut buf = [0u8; 512];
-        let _ = stream.read(&mut buf).await;
-        Ok::<(), std::io::Error>(())
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        while buf.len() < 8192 {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        Ok::<Vec<u8>, std::io::Error>(buf)
     };
-    let _ = tokio::time::timeout(Duration::from_secs(2), fut).await;
+    match tokio::time::timeout(Duration::from_secs(2), fut).await {
+        Ok(Ok(raw)) => match parse_http_status_and_body(&raw) {
+            (Some(code), _) if (200..300).contains(&code) => LeaseSyncOutcome::Synced,
+            (Some(code), body) => LeaseSyncOutcome::Rejected(code, body),
+            (None, body) => LeaseSyncOutcome::Rejected(502, body),
+        },
+        _ => LeaseSyncOutcome::Unreachable,
+    }
 }
 
 /// Spawns a bounded background worker task that runs its own model+MCP tool loop under
@@ -727,6 +857,7 @@ pub(crate) fn spawn_worker_task(
     holds_debugger_lease: bool,
     max_rounds: u32,
     workspace_hint: String,
+    constraints_prompt: String,
 ) -> JoinHandle<WorkerReport> {
     tokio::spawn(async move {
         let report = run_worker_turn(
@@ -742,6 +873,7 @@ pub(crate) fn spawn_worker_task(
             holds_debugger_lease,
             max_rounds,
             &workspace_hint,
+            &constraints_prompt,
         )
         .await;
 
@@ -750,37 +882,39 @@ pub(crate) fn spawn_worker_task(
             "cancelled" => AgentRunStatus::Cancelled,
             _ => AgentRunStatus::Failed,
         };
-        let handed_back = {
+        let (handed_back, coord_id, turn_id) = {
             let mut st = state.lock().await;
             let mut reg = st.multiagent.lock().unwrap_or_else(|e| e.into_inner());
+            let coord = reg.coordinator_id().to_string();
             let had_lease = reg.holds_debugger_lease(&agent_id);
             reg.finish_worker(
                 &agent_id,
                 status,
-                Some(report.summary.clone()),
+                if report.summary.is_empty() {
+                    None
+                } else {
+                    Some(report.summary.clone())
+                },
                 report.error.clone(),
                 report.rounds_used,
                 report.touched_files.clone(),
                 report.evidence_node_ids.clone(),
             );
-            let next_lease = if had_lease {
-                reg.release_debugger_to(&agent_id, Some(DEFAULT_AGENT_ID))
-            } else {
-                None
-            };
+            if had_lease {
+                let _ = reg.release_debugger_to(&agent_id, Some(&coord));
+            }
             drop(reg);
             crate::publish_run(&mut st, None);
-            (had_lease, next_lease)
+            (had_lease, coord, st.run.turn_id.clone())
         };
-        if handed_back.0 {
-            let turn_id = state.lock().await.run.turn_id.clone();
-            sync_control_lease(
+        if handed_back {
+            let _ = sync_control_lease(
                 &surface_url,
                 host_token.as_deref(),
                 json!({
                     "action": "handoff",
                     "from_agent_id": agent_id,
-                    "to_agent_id": DEFAULT_AGENT_ID,
+                    "to_agent_id": coord_id,
                     "turn_id": turn_id,
                 }),
             )
@@ -788,6 +922,28 @@ pub(crate) fn spawn_worker_task(
         }
         report
     })
+}
+
+async fn cancellable_worker<T, F>(
+    parent_cancel: &AtomicBool,
+    worker_cancel: &AtomicBool,
+    fut: F,
+) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    tokio::pin!(fut);
+    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    loop {
+        tokio::select! {
+            res = &mut fut => return res,
+            _ = tick.tick() => {
+                if parent_cancel.load(Ordering::SeqCst) || worker_cancel.load(Ordering::SeqCst) {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -804,6 +960,7 @@ async fn run_worker_turn(
     holds_debugger_lease: bool,
     max_rounds: u32,
     workspace_hint: &str,
+    constraints_prompt: &str,
 ) -> WorkerReport {
     let is_cancelled =
         || parent_cancel.load(Ordering::SeqCst) || worker_cancel.load(Ordering::SeqCst);
@@ -827,10 +984,14 @@ async fn run_worker_turn(
         }
     };
 
-    let worker_tools = filter_tools_for_role(all_openai_tools, role, holds_debugger_lease, false);
-    let sys = worker_system_prompt(role, agent_id, holds_debugger_lease, workspace_hint);
+    let sys = worker_system_prompt(
+        role,
+        agent_id,
+        holds_debugger_lease,
+        workspace_hint,
+        constraints_prompt,
+    );
     let mut messages = vec![ChatMsg::system(sys), ChatMsg::user(task.to_string())];
-    let mut final_summary = String::new();
 
     for round in 0..max_rounds {
         if is_cancelled() {
@@ -846,17 +1007,44 @@ async fn run_worker_turn(
             };
         }
         rounds_used = round + 1;
-        {
+        let (cur_lease, can_write) = {
             let mut st = state.lock().await;
-            if let Ok(mut reg) = st.multiagent.lock() {
+            let flags = if let Ok(mut reg) = st.multiagent.lock() {
                 reg.update_worker_progress(agent_id, rounds_used, None);
-            }
+                (
+                    reg.holds_debugger_lease(agent_id),
+                    reg.can_write_workspace(agent_id).is_ok(),
+                )
+            } else {
+                (false, false)
+            };
             crate::publish_run(&mut st, None);
-        }
+            flags
+        };
+        let worker_tools =
+            filter_tools_for_role(all_openai_tools, role, cur_lease, can_write, false);
 
-        let outcome = match provider::chat_completions(model_cfg, &messages, &worker_tools).await {
+        let outcome = match cancellable_worker(
+            parent_cancel,
+            worker_cancel,
+            provider::chat_completions(model_cfg, &messages, &worker_tools),
+        )
+        .await
+        {
             Ok(o) => o,
             Err(e) => {
+                if is_cancelled() {
+                    return WorkerReport {
+                        agent_id: agent_id.to_string(),
+                        role: role.as_str().to_string(),
+                        status: "cancelled".into(),
+                        summary: "Cancelled during model call.".into(),
+                        error: None,
+                        rounds_used,
+                        touched_files,
+                        evidence_node_ids,
+                    };
+                }
                 return WorkerReport {
                     agent_id: agent_id.to_string(),
                     role: role.as_str().to_string(),
@@ -872,11 +1060,20 @@ async fn run_worker_turn(
 
         let tool_calls = provider::extract_tool_calls(&outcome.message);
         if tool_calls.is_empty() {
-            final_summary = outcome
+            let final_summary = outcome
                 .message
                 .content
                 .unwrap_or_else(|| "Completed.".into());
-            break;
+            return WorkerReport {
+                agent_id: agent_id.to_string(),
+                role: role.as_str().to_string(),
+                status: "completed".into(),
+                summary: final_summary,
+                error: None,
+                rounds_used,
+                touched_files,
+                evidence_node_ids,
+            };
         }
         messages.push(outcome.message);
 
@@ -901,36 +1098,91 @@ async fn run_worker_turn(
                 crate::publish_run(&mut st, None);
             }
 
-            let cur_lease = state
+            let (cur_lease, can_write) = state
                 .lock()
                 .await
                 .multiagent
                 .lock()
-                .map(|r| r.holds_debugger_lease(agent_id))
-                .unwrap_or(false);
+                .map(|r| {
+                    (
+                        r.holds_debugger_lease(agent_id),
+                        r.can_write_workspace(agent_id).is_ok(),
+                    )
+                })
+                .unwrap_or((false, false));
 
-            let result = if !tool_allowed_for_role(&name, role, cur_lease, false) {
+            let result = if !tool_allowed_for_role(&name, role, cur_lease, can_write, false) {
                 json!({
                     "ok": false,
                     "error": if is_debugger_tool(&name) {
                         "debugger_lease_denied"
+                    } else if matches!(name.as_str(), "workspace_write" | "workspace_patch") {
+                        "workspace_write_locked"
                     } else {
                         "tool_not_allowed_for_role"
                     },
                     "tool": name,
                     "role": role.as_str(),
                 })
-            } else if provider::is_host_local_tool(&name) {
-                turn::run_host_local_tool_for_worker(state, &name, &args).await
             } else {
-                let meta = turn::mcp_call_meta_for_agent(state, &call_id, agent_id).await;
-                match client.tool_with_meta(&name, args.clone(), meta).await {
-                    Ok(v) => v,
-                    Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+                match turn::gate_for_worker(
+                    state,
+                    worker_cancel,
+                    parent_cancel,
+                    agent_id,
+                    &name,
+                    &args,
+                    &mut client,
+                )
+                .await
+                {
+                    Err(_) if is_cancelled() => {
+                        return WorkerReport {
+                            agent_id: agent_id.to_string(),
+                            role: role.as_str().to_string(),
+                            status: "cancelled".into(),
+                            summary: "Cancelled while waiting on gate.".into(),
+                            error: None,
+                            rounds_used,
+                            touched_files,
+                            evidence_node_ids,
+                        };
+                    }
+                    Err(e) => json!({ "ok": false, "error": format!("gate error: {e:#}") }),
+                    Ok(false) => json!({
+                        "ok": false,
+                        "rejected": true,
+                        "error": "rejected_by_human",
+                        "tool": name,
+                    }),
+                    Ok(true) => {
+                        let out = if provider::is_host_local_tool(&name) {
+                            turn::run_host_local_tool_for_worker(state, agent_id, &name, &args)
+                                .await
+                        } else {
+                            let meta =
+                                turn::mcp_call_meta_for_agent(state, &call_id, agent_id).await;
+                            match client.tool_with_meta(&name, args.clone(), meta).await {
+                                Ok(v) => v,
+                                Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+                            }
+                        };
+                        let _ = turn::gate_post_for_worker(
+                            state,
+                            worker_cancel,
+                            parent_cancel,
+                            agent_id,
+                            &name,
+                        )
+                        .await;
+                        out
+                    }
                 }
             };
 
-            if matches!(name.as_str(), "workspace_write" | "workspace_patch") {
+            if matches!(name.as_str(), "workspace_write" | "workspace_patch")
+                && result.get("ok").and_then(Value::as_bool) == Some(true)
+            {
                 if let Some(p) = args.get("path").and_then(Value::as_str) {
                     if !touched_files.iter().any(|x| x == p) {
                         touched_files.push(p.to_string());
@@ -956,16 +1208,14 @@ async fn run_worker_turn(
         }
     }
 
-    if final_summary.is_empty() {
-        final_summary = format!("Worker `{agent_id}` reached its {max_rounds}-round budget.");
-    }
-
     WorkerReport {
         agent_id: agent_id.to_string(),
         role: role.as_str().to_string(),
-        status: "completed".into(),
-        summary: final_summary,
-        error: None,
+        status: "failed".into(),
+        summary: String::new(),
+        error: Some(format!(
+            "Worker `{agent_id}` reached its {max_rounds}-round budget without completing."
+        )),
         rounds_used,
         touched_files,
         evidence_node_ids,
@@ -1027,7 +1277,8 @@ mod tests {
         ] {
             // Even if someone erroneously passes holds_debugger_lease=true, non-debugger roles
             // cannot hold debugger tools.
-            let filtered = filter_tools_for_role(&tools, role, true, true);
+            let filtered =
+                filter_tools_for_role(&tools, role, true, role == AgentRole::Editor, true);
             let names = tool_names(&filtered);
             assert!(
                 names.iter().all(|n| !is_debugger_tool(n)),
@@ -1047,6 +1298,7 @@ mod tests {
             &tools,
             AgentRole::Researcher,
             false,
+            false,
             true,
         ));
         assert!(r_names.iter().any(|n| n == "workspace_read"));
@@ -1062,6 +1314,7 @@ mod tests {
             AgentRole::Coordinator,
             true,
             true,
+            true,
         ));
         assert!(solo.iter().any(|n| n == "write_memory"));
         assert!(solo.iter().any(|n| n == "spawn_agent"));
@@ -1072,6 +1325,7 @@ mod tests {
             AgentRole::Coordinator,
             false,
             true,
+            true,
         ));
         assert!(delegated.iter().all(|n| !is_debugger_tool(n)));
         assert!(delegated.iter().any(|n| n == "spawn_agent"));
@@ -1081,6 +1335,7 @@ mod tests {
             &tools,
             AgentRole::Debugger,
             true,
+            false,
             true,
         ));
         assert!(dbg.iter().any(|n| n == "write_memory"));
@@ -1088,6 +1343,104 @@ mod tests {
         assert!(!dbg.iter().any(|n| n == "workspace_write"));
         assert!(!dbg.iter().any(|n| n == "project"));
         assert!(!dbg.iter().any(|n| is_orchestration_tool(n)));
+    }
+
+    #[test]
+    fn coordinator_and_editor_workspace_write_lock_are_mutually_exclusive() {
+        let mut reg = MultiAgentRegistry::default();
+        reg.reset_for_turn("host-7");
+        assert!(reg.can_write_workspace("host-7").is_ok());
+        assert!(reg.can_write_workspace("primary").is_ok());
+        assert!(reg.coordinator_can_write_workspace());
+
+        reg.acquire_workspace_write("editor-1").unwrap();
+        assert!(reg.can_write_workspace("editor-1").is_ok());
+        assert!(reg.can_write_workspace("host-7").is_err());
+        assert!(reg.can_write_workspace("primary").is_err());
+        assert!(!reg.coordinator_can_write_workspace());
+
+        let tools = sample_tools();
+        let names = tool_names(&filter_tools_for_role(
+            &tools,
+            AgentRole::Coordinator,
+            true,
+            false,
+            true,
+        ));
+        assert!(names.iter().any(|n| n == "workspace_read"));
+        assert!(names.iter().any(|n| n == "project"));
+        assert!(!names.iter().any(|n| n == "workspace_write"));
+        assert!(!names.iter().any(|n| n == "workspace_patch"));
+
+        reg.release_workspace_write("editor-1");
+        assert!(reg.can_write_workspace("host-7").is_ok());
+        assert!(reg.can_write_workspace("editor-1").is_err());
+    }
+
+    #[test]
+    fn at_most_one_debugger_worker_enforced_even_without_lease_flag() {
+        let mut reg = MultiAgentRegistry::default();
+        reg.reset_for_turn("host-9");
+        assert!(!reg.has_active_debugger_worker());
+        reg.register_worker(
+            AgentSummary {
+                agent_id: "debugger-1".into(),
+                role: AgentRole::Debugger,
+                status: AgentRunStatus::Running,
+                task_summary: "inspect crash".into(),
+                holds_debugger_lease: false,
+                active_tool: None,
+                rounds_used: 0,
+                rounds_budget: 8,
+                started_at_ms: 0,
+                finished_at_ms: None,
+                summary: None,
+                error: None,
+                touched_files: vec![],
+                evidence_node_ids: vec![],
+            },
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(reg.has_active_debugger_worker());
+        reg.finish_worker(
+            "debugger-1",
+            AgentRunStatus::Completed,
+            Some("done".into()),
+            None,
+            1,
+            vec![],
+            vec![],
+        );
+        assert!(!reg.has_active_debugger_worker());
+    }
+
+    #[test]
+    fn restore_snapshot_is_excluded_from_debugger_worker_tools() {
+        assert!(!tool_allowed_for_role(
+            "restore_snapshot",
+            AgentRole::Debugger,
+            true,
+            false,
+            false
+        ));
+        assert!(tool_allowed_for_role(
+            "write_memory",
+            AgentRole::Debugger,
+            true,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn sync_control_lease_parses_http_status_and_rejects_409() {
+        let (st_ok, _) = parse_http_status_and_body(b"HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}");
+        assert_eq!(st_ok, Some(200));
+        let (st_409, body) = parse_http_status_and_body(
+            b"HTTP/1.1 409 Conflict\r\n\r\n{\"error\":\"debugger_lease_held\"}",
+        );
+        assert_eq!(st_409, Some(409));
+        assert!(body.contains("debugger_lease_held"));
     }
 
     #[test]
