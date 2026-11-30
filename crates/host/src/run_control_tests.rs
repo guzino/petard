@@ -3921,18 +3921,16 @@ async fn finished_sentence_does_not_start_another_burst() {
 #[tokio::test]
 async fn four_continuations_then_a_final_with_tools_removed() {
     let control = project_case_mcp().await;
-    let mut steps = Vec::new();
-    for _ in 0..5 {
-        steps.push(continue_tool("read_memory", ""));
-        steps.push(continue_text("I will continue"));
-    }
+    let steps: Vec<provider::ScriptStep> = (0..6)
+        .map(|_| continue_text("I will continue"))
+        .collect();
     let (state, model_cfg, root) = run_scripted_chat(control, steps, 1).await;
     let log = model_cfg.script_log_snapshot();
     let tools = model_cfg.script_tools_snapshot();
     assert_eq!(
         log.len(),
         6,
-        "three tool rounds, two closers, then a stripped final"
+        "five idle closers (four continuations), then a stripped final"
     );
     assert_eq!(tools.len(), 6);
     assert!(tools[..5].iter().all(|t| !t.is_empty()));
@@ -3952,8 +3950,29 @@ async fn four_continuations_then_a_final_with_tools_removed() {
     let st = state.lock().await;
     assert_eq!(st.chat.last().unwrap().text, "I will continue");
     assert_eq!(st.last_model_rounds, 6);
-    assert_eq!(model_cfg.pending_script_steps(), 4);
+    assert_eq!(model_cfg.pending_script_steps(), 0);
     assert!(!st.run.proposed);
+    drop(st);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn tool_bursts_do_not_stop_at_four_continuations_before_turn_cap() {
+    let control = project_case_mcp().await;
+    // 12 tool calls with max_rounds=2 requires 6 bursts (5 burst boundaries),
+    // which exceeds MAX_CONTINUATIONS (4) but stays well below MAX_TURN_MODEL_ROUNDS (64).
+    let mut steps: Vec<provider::ScriptStep> = (0..12)
+        .map(|_| continue_tool("read_memory", ""))
+        .collect();
+    steps.push(continue_text("done after 12 tool calls"));
+    let (state, model_cfg, root) = run_scripted_chat(control, steps, 2).await;
+    let log = model_cfg.script_log_snapshot();
+    let tools = model_cfg.script_tools_snapshot();
+    assert_eq!(log.len(), 13);
+    assert!(tools.iter().all(|t| !t.is_empty()));
+    let st = state.lock().await;
+    assert_eq!(st.chat.last().unwrap().text, "done after 12 tool calls");
+    assert_eq!(st.last_model_rounds, 13);
     drop(st);
     let _ = std::fs::remove_dir_all(root);
 }

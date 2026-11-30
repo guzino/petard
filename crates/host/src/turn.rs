@@ -495,7 +495,7 @@ fn closer_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_tool_intent_word(word: &str) -> bool {
+fn is_in_progress_intent_word(word: &str) -> bool {
     matches!(
         word,
         "investigate"
@@ -508,7 +508,74 @@ fn is_tool_intent_word(word: &str) -> bool {
             | "continuing"
             | "continuation"
             | "fixing"
+            | "checking"
+            | "inspecting"
+            | "reading"
+            | "running"
+            | "testing"
+            | "patching"
+            | "editing"
+            | "building"
+            | "compiling"
+            | "debugging"
+            | "tracing"
+            | "searching"
+            | "looking"
+            | "opening"
+            | "locating"
+            | "launching"
+            | "attaching"
+            | "stepping"
+            | "applying"
+            | "updating"
+            | "implementing"
+            | "modifying"
+            | "writing"
+            | "examining"
+            | "reviewing"
+            | "finding"
+            | "proceeding"
+            | "refactoring"
     )
+}
+
+fn is_action_intent_word(word: &str) -> bool {
+    is_in_progress_intent_word(word)
+        || matches!(
+            word,
+            "fix"
+                | "check"
+                | "inspect"
+                | "read"
+                | "run"
+                | "test"
+                | "patch"
+                | "edit"
+                | "build"
+                | "compile"
+                | "debug"
+                | "trace"
+                | "search"
+                | "grep"
+                | "look"
+                | "open"
+                | "locate"
+                | "launch"
+                | "attach"
+                | "step"
+                | "apply"
+                | "update"
+                | "implement"
+                | "modify"
+                | "write"
+                | "examine"
+                | "review"
+                | "find"
+                | "proceed"
+                | "refactor"
+                | "rerun"
+                | "retest"
+        )
 }
 
 fn is_fix_cue(word: &str) -> bool {
@@ -530,17 +597,46 @@ fn is_fix_cue(word: &str) -> bool {
 
 /// The reply still asks to use tools. A finished sentence that only mentions "the fix" does not.
 fn closer_asks_for_tools(text: &str) -> bool {
-    let words = closer_words(text);
-    if words.iter().any(|w| is_tool_intent_word(w)) {
-        return true;
-    }
-    let Some(fix_at) = words.iter().position(|w| w == "fix") else {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
         return false;
+    }
+    let words = closer_words(trimmed);
+    if words.is_empty() {
+        return false;
+    }
+    // For longer replies, only inspect the trailing paragraph/window so an
+    // earlier narrative in a final summary does not trigger a continuation,
+    // while a longer plan that ends with "Next, I'll patch ..." still resumes.
+    let tail_words: Vec<String> = if words.len() > 80 {
+        let last_para = trimmed
+            .rsplit("\n\n")
+            .find(|p| !p.trim().is_empty())
+            .unwrap_or(trimmed);
+        let para_words = closer_words(last_para);
+        if para_words.len() <= 80 {
+            para_words
+        } else {
+            words[words.len() - 60..].to_vec()
+        }
+    } else {
+        words
     };
-    if words.len() <= 4 && (fix_at == 0 || (fix_at == 1 && is_fix_cue(&words[0]))) {
+    if tail_words.iter().any(|w| is_in_progress_intent_word(w)) {
         return true;
     }
-    words.iter().any(|w| is_fix_cue(w))
+    let has_action = tail_words.iter().any(|w| is_action_intent_word(w));
+    if !has_action {
+        return false;
+    }
+    if tail_words.len() <= 4 {
+        if let Some(fix_at) = tail_words.iter().position(|w| w == "fix") {
+            if fix_at == 0 || (fix_at == 1 && is_fix_cue(&tail_words[0])) {
+                return true;
+            }
+        }
+    }
+    tail_words.iter().any(|w| is_fix_cue(w))
 }
 
 fn value_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -1588,6 +1684,20 @@ async fn model_turn_inner(
                         }
                     }
                 }
+                if !is_scripted
+                    && !project_ok
+                    && stats.ops > 0
+                    && is_blank_reply(outcome.message.content.as_deref())
+                    && continuations < MAX_CONTINUATIONS
+                    && stats.model_rounds < MAX_TURN_MODEL_ROUNDS
+                {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(anyhow!("cancelled"));
+                    }
+                    arm_continuation(&mut messages, &mut final_text, &mut continuations);
+                    round = 0;
+                    continue;
+                }
                 match closer_decision(
                     &final_text,
                     continuations,
@@ -2196,13 +2306,12 @@ async fn model_turn_inner(
         if cancel.load(Ordering::SeqCst) && final_text.is_empty() {
             return Err(anyhow!("cancelled"));
         }
-        if final_text.is_empty()
-            && continuations < MAX_CONTINUATIONS
-            && stats.model_rounds < MAX_TURN_MODEL_ROUNDS
-        {
+        if final_text.is_empty() && stats.model_rounds < MAX_TURN_MODEL_ROUNDS {
             // Budget spent on tool calls. A tool-less summary is not a closer, so
-            // start another burst with tools still available.
-            arm_continuation(&mut messages, &mut final_text, &mut continuations);
+            // start another burst with tools still available without burning the
+            // idle-closer continuation cap.
+            messages.push(ChatMsg::user(CONTINUE_NUDGE.to_string()));
+            final_text.clear();
             continue 'bursts;
         }
         if final_text.is_empty() {
@@ -4563,6 +4672,32 @@ mod tests {
         );
         assert_eq!(
             closer_decision("I will continue", 0, 10, false, true),
+            CloserDecision::Accept
+        );
+        // Additional tool-intent verbs and longer (>80 words) trailing plans.
+        assert_eq!(
+            closer_decision("I'll apply the patch and update the test.", 0, 1, false, false),
+            CloserDecision::Resume
+        );
+        assert_eq!(
+            closer_decision("Now checking the test suite.", 0, 1, false, false),
+            CloserDecision::Resume
+        );
+        let long_plan = format!(
+            "{}\n\nNext, I'll apply the fix and run the tests.",
+            "word ".repeat(90).trim()
+        );
+        assert_eq!(
+            closer_decision(&long_plan, 0, 1, false, false),
+            CloserDecision::Resume
+        );
+        // Completed summaries must not false-positive on "now ".
+        assert_eq!(
+            closer_decision("The fix now works.", 0, 1, false, false),
+            CloserDecision::Accept
+        );
+        assert_eq!(
+            closer_decision("The test now passes.", 0, 1, false, false),
             CloserDecision::Accept
         );
     }
