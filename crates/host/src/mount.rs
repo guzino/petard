@@ -640,9 +640,11 @@ impl AskPassGuard {
 
 /// One-command GitHub askpass. The token is an environment variable of the git
 /// process only. The script does not contain it and is removed on drop.
-/// Callers must exec git directly and drop any `-c credential.helper` argument:
-/// command-line config is applied after the empty `credential.helper` env and
-/// would otherwise store the token.
+/// Callers must exec the PATH git, reject `--exec-path`, and append an empty
+/// `credential.helper` after every other `-c`. URL-specific helpers and
+/// `include.path` are applied before that empty value and would otherwise
+/// store the token. `core.fsmonitor` and `core.hooksPath` are cleared so a
+/// repo helper does not inherit the token.
 pub struct GitAskPass {
     guard: AskPassGuard,
     token: String,
@@ -662,7 +664,8 @@ impl GitAskPass {
             .env("GIT_ASKPASS", &self.guard.path)
             .env("PETARD_GIT_USER", username)
             .env("PETARD_GIT_PASS", &self.token)
-            // Empty helper resets the list. It does not beat a later `-c credential.helper`.
+            // Empty helper resets the list. A later `-c` still wins, so the caller
+            // also appends `-c credential.helper=` as the last config.
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "credential.helper")
             .env("GIT_CONFIG_VALUE_0", "");

@@ -24,6 +24,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub enum TokenScope {
     /// Read-only access for `github_read` (issues, pull requests, comments, repo metadata).
     ReadIssues,
+    /// Contents read for HTTP git fetch, pull, clone, ls-remote, and submodule.
+    /// A desktop session or host env token ignores this scope.
+    ReadContents,
     /// Read/write access for a later human-only commit and pull-request route.
     /// The minter maps this scope. No commit or pull-request route constructs it yet.
     #[allow(dead_code)]
@@ -340,6 +343,7 @@ impl InstallationStore {
     fn cache_key(installation_id: u64, repo: &str, scope: TokenScope) -> String {
         let scope = match scope {
             TokenScope::ReadIssues => "read",
+            TokenScope::ReadContents => "contents",
             TokenScope::WriteRepoAndPr => "write",
         };
         format!("{installation_id}\n{repo}\n{scope}")
@@ -557,11 +561,26 @@ pub(crate) fn connect_record(body: &Value) -> Result<InstallationRecord, &'stati
     parse_record(body).ok_or("installation_id, login, and repos are required")
 }
 
+/// Installation-token scope for one sandbox git command.
+/// Push can write contents. Every other git network command can read contents.
+/// Session and env tokens do not use this scope.
+pub(crate) fn git_http_scope(push: bool) -> TokenScope {
+    if push {
+        TokenScope::WriteRepoAndPr
+    } else {
+        TokenScope::ReadContents
+    }
+}
+
 pub(crate) fn access_token_body(repo: &str, scope: TokenScope) -> Value {
     let permissions = match scope {
         TokenScope::ReadIssues => json!({
             "issues": "read",
             "pull_requests": "read",
+            "metadata": "read",
+        }),
+        TokenScope::ReadContents => json!({
+            "contents": "read",
             "metadata": "read",
         }),
         TokenScope::WriteRepoAndPr => json!({
@@ -1446,6 +1465,14 @@ mod tests {
     }
 
     #[test]
+    fn git_http_scope_reads_contents_unless_push() {
+        assert_eq!(git_http_scope(false), TokenScope::ReadContents);
+        assert_eq!(git_http_scope(true), TokenScope::WriteRepoAndPr);
+        let body = access_token_body("petard", git_http_scope(false));
+        assert_eq!(body["permissions"]["contents"], "read");
+    }
+
+    #[test]
     fn access_token_permissions_follow_the_scope() {
         let read = access_token_body("petard", TokenScope::ReadIssues);
         assert_eq!(read["repositories"][0], "petard");
@@ -1453,6 +1480,11 @@ mod tests {
         assert_eq!(read["permissions"]["pull_requests"], "read");
         assert_eq!(read["permissions"]["metadata"], "read");
         assert!(read["permissions"].get("contents").is_none());
+        let contents = access_token_body("petard", TokenScope::ReadContents);
+        assert_eq!(contents["permissions"]["contents"], "read");
+        assert_eq!(contents["permissions"]["metadata"], "read");
+        assert!(contents["permissions"].get("issues").is_none());
+        assert!(contents["permissions"].get("pull_requests").is_none());
         let write = access_token_body("petard", TokenScope::WriteRepoAndPr);
         assert_eq!(write["repositories"], json!(["petard"]));
         assert_eq!(write["permissions"]["contents"], "write");

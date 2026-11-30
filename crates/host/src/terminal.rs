@@ -6,9 +6,11 @@
 //! The command string is passed to the platform shell with no allowlist. The tool can be
 //! left unassigned in Facts; this module does not add a mutation gate.
 //!
-//! A single `git fetch`, `pull`, `push`, `clone`, `ls-remote`, or `submodule` invocation
-//! is exec'd directly with a fresh ephemeral askpass. A shell line that only mentions
-//! those words, or that chains another command, does not receive the token. GitHub env
+//! A single PATH `git fetch`, `pull`, `push`, `clone`, `ls-remote`, or `submodule`
+//! invocation is exec'd directly with a fresh ephemeral askpass. A path to
+//! another git, `--exec-path`, a shell line that only mentions those words, or
+//! a chained command does not receive the token. The process clears fsmonitor
+//! and the hooks path, and ends with an empty credential helper. GitHub env
 //! tokens are removed from every child, and tool output is scrubbed.
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -161,34 +163,36 @@ pub async fn run_tool(
     }))
 }
 
-/// One git network command, ready to exec. `credential.helper` config is already gone.
+/// One PATH git network command. Credential helpers, includes, fsmonitor, and
+/// the hooks path are already overridden.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GitNetwork {
     pub argv: Vec<String>,
     pub subcommand: String,
 }
 
-/// `Some` only when `command` is a single git invocation of fetch, pull, push,
-/// clone, ls-remote, or submodule. Shell syntax, a different program, or a
-/// non-network git command is `None`.
+/// `Some` only when `command` is a single PATH `git` of fetch, pull, push,
+/// clone, ls-remote, or submodule. A different program path, `--exec-path`,
+/// shell syntax, or a non-network git command is `None`.
 pub(crate) fn git_network_invocation(command: &str) -> Option<GitNetwork> {
     let words = shell_words(command)?;
     let program = words.first()?;
-    let base = std::path::Path::new(program)
-        .file_name()
-        .and_then(|name| name.to_str())?;
-    if !base.eq_ignore_ascii_case("git") && !base.eq_ignore_ascii_case("git.exe") {
+    if !is_path_git(program) {
         return None;
     }
-    let mut argv = vec![program.clone()];
+    let mut argv = vec!["git".to_string()];
     let mut index = 1usize;
     let mut subcommand = None;
+    let mut subcommand_at = None;
     while index < words.len() {
         let arg = &words[index];
+        if is_exec_path(arg) {
+            return None;
+        }
         let class = if subcommand.is_none() {
             classify_global(arg)
         } else {
-            classify_helper_override(arg)
+            classify_config_override(arg)
         };
         match class {
             Some(GlobalOpt::Keep) => {
@@ -198,9 +202,12 @@ pub(crate) fn git_network_invocation(command: &str) -> Option<GitNetwork> {
             Some(GlobalOpt::Drop) => {
                 index += 1;
             }
-            Some(GlobalOpt::Pair { drop_helper }) => {
+            Some(GlobalOpt::Pair { drop_unsafe }) => {
                 let value = words.get(index + 1)?;
-                let drop_it = drop_helper && config_is_credential_helper(value);
+                if is_exec_path(value) {
+                    return None;
+                }
+                let drop_it = drop_unsafe && config_is_unsafe(value);
                 if !drop_it {
                     argv.push(arg.clone());
                     argv.push(value.clone());
@@ -209,6 +216,7 @@ pub(crate) fn git_network_invocation(command: &str) -> Option<GitNetwork> {
             }
             None => {
                 if subcommand.is_none() {
+                    subcommand_at = Some(argv.len());
                     subcommand = Some(arg.clone());
                 }
                 argv.push(arg.clone());
@@ -223,21 +231,56 @@ pub(crate) fn git_network_invocation(command: &str) -> Option<GitNetwork> {
     ) {
         return None;
     }
+    let at = subcommand_at?;
+    let mut locked = Vec::new();
+    push_lockdown(&mut locked);
+    argv.splice(at..at, locked);
     Some(GitNetwork { argv, subcommand })
+}
+
+fn is_path_git(program: &str) -> bool {
+    if program.contains('/') || program.contains('\\') || program.contains(':') {
+        return false;
+    }
+    program.eq_ignore_ascii_case("git") || program.eq_ignore_ascii_case("git.exe")
+}
+
+fn is_exec_path(arg: &str) -> bool {
+    arg == "--exec-path" || arg.starts_with("--exec-path=")
+}
+
+fn push_lockdown(argv: &mut Vec<String>) {
+    argv.push("-c".to_string());
+    argv.push("core.fsmonitor=false".to_string());
+    argv.push("-c".to_string());
+    argv.push(format!("core.hooksPath={}", locked_hooks_path()));
+    argv.push("-c".to_string());
+    argv.push("credential.helper=".to_string());
+}
+
+fn locked_hooks_path() -> String {
+    let dir = std::env::temp_dir().join(format!("petard-no-hooks-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir.to_string_lossy().replace('\\', "/")
 }
 
 enum GlobalOpt {
     Keep,
     Drop,
-    Pair { drop_helper: bool },
+    Pair { drop_unsafe: bool },
 }
 
-fn classify_helper_override(arg: &str) -> Option<GlobalOpt> {
+fn classify_config_override(arg: &str) -> Option<GlobalOpt> {
     if arg == "-c" || arg == "--config-env" {
-        return Some(GlobalOpt::Pair { drop_helper: true });
+        return Some(GlobalOpt::Pair { drop_unsafe: true });
     }
     if let Some(spec) = arg.strip_prefix("--config-env=") {
-        return Some(if config_is_credential_helper(spec) {
+        return Some(if config_is_unsafe(spec) {
             GlobalOpt::Drop
         } else {
             GlobalOpt::Keep
@@ -248,29 +291,28 @@ fn classify_helper_override(arg: &str) -> Option<GlobalOpt> {
 
 fn classify_global(arg: &str) -> Option<GlobalOpt> {
     if arg == "-c" || arg == "--config-env" {
-        return Some(GlobalOpt::Pair { drop_helper: true });
+        return Some(GlobalOpt::Pair { drop_unsafe: true });
     }
     if arg == "-C" {
-        return Some(GlobalOpt::Pair { drop_helper: false });
+        return Some(GlobalOpt::Pair { drop_unsafe: false });
     }
     if let Some(spec) = arg.strip_prefix("--config-env=") {
-        return Some(if config_is_credential_helper(spec) {
+        return Some(if config_is_unsafe(spec) {
             GlobalOpt::Drop
         } else {
             GlobalOpt::Keep
         });
     }
-    const WITH_VALUE: [&str; 6] = [
+    const WITH_VALUE: [&str; 5] = [
         "--git-dir",
         "--work-tree",
         "--namespace",
         "--super-prefix",
-        "--exec-path",
         "--list-cmds",
     ];
     for name in WITH_VALUE {
         if arg == name {
-            return Some(GlobalOpt::Pair { drop_helper: false });
+            return Some(GlobalOpt::Pair { drop_unsafe: false });
         }
         if arg.starts_with(name) && arg[name.len()..].starts_with('=') {
             return Some(GlobalOpt::Keep);
@@ -282,9 +324,17 @@ fn classify_global(arg: &str) -> Option<GlobalOpt> {
     None
 }
 
-fn config_is_credential_helper(spec: &str) -> bool {
+/// Config that can store a credential or start a helper process.
+fn config_is_unsafe(spec: &str) -> bool {
     let key = spec.split_once('=').map(|(key, _)| key).unwrap_or(spec);
-    key.trim().eq_ignore_ascii_case("credential.helper")
+    let key = key.trim().to_ascii_lowercase();
+    if key.starts_with("credential.") && key.ends_with(".helper") {
+        return true;
+    }
+    if key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path")) {
+        return true;
+    }
+    key == "core.fsmonitor" || key == "core.hookspath"
 }
 
 /// Split one simple command. Shell operators, expansions, and globs are rejected
@@ -520,11 +570,15 @@ mod tests {
     fn only_a_single_git_network_command_gets_auth() {
         let fetch = git_network_invocation("git fetch origin main").unwrap();
         assert_eq!(fetch.subcommand, "fetch");
-        assert_eq!(fetch.argv, vec!["git", "fetch", "origin", "main"]);
+        assert_eq!(fetch.argv, argv(&["git"], &["fetch", "origin", "main"]));
+        assert_lockdown_shape(&lockdown());
 
         let pull = git_network_invocation("git -C proj pull --ff-only").unwrap();
         assert_eq!(pull.subcommand, "pull");
-        assert_eq!(pull.argv, vec!["git", "-C", "proj", "pull", "--ff-only"]);
+        assert_eq!(
+            pull.argv,
+            argv(&["git", "-C", "proj"], &["pull", "--ff-only"])
+        );
 
         assert_eq!(
             git_network_invocation("git push origin HEAD")
@@ -546,23 +600,54 @@ mod tests {
         );
         let submodule = git_network_invocation("git submodule update --init").unwrap();
         assert_eq!(submodule.subcommand, "submodule");
-        assert_eq!(submodule.argv, vec!["git", "submodule", "update", "--init"]);
+        assert_eq!(
+            submodule.argv,
+            argv(&["git"], &["submodule", "update", "--init"])
+        );
+        let exe = git_network_invocation("git.exe fetch origin").unwrap();
+        assert_eq!(exe.argv[0], "git");
+        assert_eq!(exe.subcommand, "fetch");
 
         let stripped =
             git_network_invocation("git -c credential.helper=store fetch origin").unwrap();
-        assert_eq!(stripped.argv, vec!["git", "fetch", "origin"]);
-        assert!(stripped
+        assert_eq!(stripped.argv, argv(&["git"], &["fetch", "origin"]));
+        assert!(stripped.argv.iter().all(|arg| !arg.contains("=store")));
+        let url_helper = git_network_invocation(
+            "git -c credential.https://github.com.helper=store fetch origin",
+        )
+        .unwrap();
+        assert!(url_helper
             .argv
             .iter()
-            .all(|arg| !arg.to_ascii_lowercase().contains("credential.helper")));
+            .all(|arg| !arg.contains("github.com.helper")));
+        let included =
+            git_network_invocation("git -c include.path=/tmp/inc.gitconfig fetch origin").unwrap();
+        assert!(included
+            .argv
+            .iter()
+            .all(|arg| !arg.to_ascii_lowercase().contains("include.path")));
+        let include_if = git_network_invocation(
+            "git -c includeIf.gitdir:/tmp.path=/tmp/inc.gitconfig fetch origin",
+        )
+        .unwrap();
+        assert!(include_if
+            .argv
+            .iter()
+            .all(|arg| !arg.to_ascii_lowercase().contains("includeif.")));
+        let fsm = git_network_invocation("git -c core.fsmonitor=/tmp/fsm.sh fetch origin").unwrap();
+        assert!(fsm.argv.iter().all(|arg| !arg.contains("fsm.sh")));
+        assert!(fsm.argv.iter().any(|arg| arg == "core.fsmonitor=false"));
+        let hooks =
+            git_network_invocation("git -c core.hooksPath=/tmp/hooks fetch origin").unwrap();
+        assert!(hooks.argv.iter().all(|arg| !arg.contains("/tmp/hooks")));
         let trailing =
             git_network_invocation("git fetch origin -c credential.helper=store").unwrap();
-        assert_eq!(trailing.argv, vec!["git", "fetch", "origin"]);
+        assert_eq!(trailing.argv, argv(&["git"], &["fetch", "origin"]));
 
         let kept = git_network_invocation("git -c user.name=Ada fetch origin").unwrap();
         assert_eq!(
             kept.argv,
-            vec!["git", "-c", "user.name=Ada", "fetch", "origin"]
+            argv(&["git", "-c", "user.name=Ada"], &["fetch", "origin"])
         );
 
         for command in [
@@ -578,12 +663,41 @@ mod tests {
             "ls",
             "grep fetch README",
             "cat .git/config",
+            "/tmp/project/git fetch origin",
+            "./git fetch origin",
+            "git --exec-path=/tmp/evil fetch origin",
+            "git --exec-path /tmp/evil fetch origin",
         ] {
             assert!(
                 git_network_invocation(command).is_none(),
-                "expected no git auth for a command that is not a single network invocation"
+                "expected no git auth for a command that is not a single PATH git"
             );
         }
+    }
+
+    fn lockdown() -> Vec<String> {
+        let sample = git_network_invocation("git fetch").unwrap();
+        sample.argv[1..sample.argv.len() - 1].to_vec()
+    }
+
+    fn argv(head: &[&str], command: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = head.iter().map(|part| (*part).to_string()).collect();
+        out.extend(lockdown());
+        out.extend(command.iter().map(|part| (*part).to_string()));
+        out
+    }
+
+    fn assert_lockdown_shape(args: &[String]) {
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-c" && pair[1] == "core.fsmonitor=false"));
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "-c"
+                && pair[1].contains("petard-no-hooks")
+                && pair[1].starts_with("core.hooksPath=")
+        }));
+        assert_eq!(args[args.len() - 2], "-c");
+        assert_eq!(args[args.len() - 1], "credential.helper=");
     }
 
     #[test]
@@ -670,6 +784,42 @@ mod tests {
             .await
             .unwrap();
         assert_result_clean(&echoed, secret, sentinel);
+
+        clear_log(&log_path);
+        let watched = run_tool(
+            &dir,
+            &json!({ "command": "git -c core.fsmonitor=/tmp/fsm.sh -c credential.https://github.com.helper=store -c include.path=/tmp/inc.gitconfig fetch origin" }),
+            Some(&auth),
+        )
+        .await
+        .unwrap();
+        assert_eq!(watched["exit_code"], 0, "fake git should exit 0");
+        assert_pass(&log_text(&log_path), secret, true);
+        assert_no_helper(&log_text(&log_path));
+        assert_result_clean(&watched, secret, sentinel);
+
+        let path_git = format!(
+            "{} fetch origin",
+            dir.join(if cfg!(windows) { "git.exe" } else { "git" })
+                .display()
+        );
+        for command in [
+            "git --exec-path=/tmp/evil fetch origin".to_string(),
+            path_git,
+        ] {
+            clear_log(&log_path);
+            let out = run_tool(&dir, &json!({ "command": command }), Some(&auth))
+                .await
+                .unwrap();
+            let log = log_text(&log_path);
+            assert!(
+                log.lines().any(|line| line.starts_with("ARGS=")),
+                "the other git did not run"
+            );
+            assert_pass(&log, secret, false);
+            assert_marker_empty(&log, "ASK");
+            assert_result_clean(&out, secret, sentinel);
+        }
 
         drop(restore);
         let _ = std::fs::remove_dir_all(&dir);
@@ -807,10 +957,25 @@ fn main() {
     }
 
     fn assert_no_helper(log: &str) {
+        let line = log
+            .lines()
+            .find(|line| line.starts_with("ARGS="))
+            .unwrap_or("");
         assert!(
-            log.lines().any(|line| line.starts_with("ARGS=")
-                && !line.to_ascii_lowercase().contains("credential.helper")),
-            "credential.helper config should be stripped before exec"
+            line.contains("credential.helper=") && !line.contains("helper=store"),
+            "credential helper was not forced empty"
+        );
+        assert!(
+            !line.to_ascii_lowercase().contains("include.path"),
+            "include.path was not stripped"
+        );
+        assert!(
+            line.contains("core.fsmonitor=false") && !line.contains("fsm.sh"),
+            "fsmonitor was not disabled"
+        );
+        assert!(
+            line.contains("core.hooksPath=") && !line.contains("/tmp/hooks"),
+            "hooks path was not replaced"
         );
     }
 

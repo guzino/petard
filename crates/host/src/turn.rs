@@ -3794,9 +3794,10 @@ pub fn exec_test_args_summary(args: &Value) -> String {
 }
 
 /// Fresh GitHub credentials for one direct git network command.
-/// Fetch, pull, clone, ls-remote, and submodule use a read token. Push uses
-/// a write token. A mint error falls through to the host env. Nothing is
-/// stored in the sandbox.
+/// Fetch, pull, clone, ls-remote, and submodule ask for contents read.
+/// Push asks for contents write. A desktop session or host env token is
+/// unchanged by that scope. A mint error falls through to the host env.
+/// Nothing is stored in the sandbox.
 async fn terminal_git_auth(
     session: Arc<crate::github_auth::DesktopSessionStore>,
     installs: Arc<crate::github_auth::InstallationStore>,
@@ -3806,9 +3807,7 @@ async fn terminal_git_auth(
     root: &std::path::Path,
     push: bool,
 ) -> Option<crate::mount::CloneAuth> {
-    use crate::github_auth::{
-        EnvFallbackProvider, GitHubTokenProvider, SessionThenEnv, TokenScope,
-    };
+    use crate::github_auth::{EnvFallbackProvider, GitHubTokenProvider, SessionThenEnv};
 
     let parsed = source
         .and_then(|value| crate::github_pr::parse_github_repo(value).ok())
@@ -3822,11 +3821,7 @@ async fn terminal_git_auth(
         installs,
         api_base: api_base.to_string(),
     };
-    let scope = if push {
-        TokenScope::WriteRepoAndPr
-    } else {
-        TokenScope::ReadIssues
-    };
+    let scope = crate::github_auth::git_http_scope(push);
     let token = match provider.resolve(project_id, &owner, &repo, scope).await {
         Ok(Some(token)) => token,
         Ok(None) => return None,
