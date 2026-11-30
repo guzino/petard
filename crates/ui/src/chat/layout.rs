@@ -72,6 +72,30 @@ pub fn side_pad(avail_w: f32) -> f32 {
     ((avail_w - column_width(avail_w)) * 0.5).max(0.0)
 }
 
+/// Computes `(col_w, side_pad)` so the stream timeline and bottom dock (composer, gate card,
+/// queue strip) always share the exact same left and right edges, whether or not the right-hand
+/// Semantic Turn Rail (`rail_w`) is visible.
+///
+/// - When the natural right gutter already fits `rail_w + 2pt`, both columns stay centered in
+///   the full `page_w` and the rail sits cleanly in the right gutter.
+/// - When `rail_w > 0` and the right gutter is narrower than `rail_w + 2pt`, both stream and
+///   dock center inside `page_w - rail_w` to the left of the rail so the composer is never
+///   shifted relative to the timeline or overlapping the scrollbar column.
+pub fn aligned_column(page_w: f32, rail_w: f32) -> (f32, f32) {
+    let full_col = column_width(page_w);
+    let full_pad = side_pad(page_w);
+    if rail_w <= 0.0 {
+        return (full_col, full_pad);
+    }
+    let right_gutter = page_w - (full_pad + full_col);
+    if right_gutter >= rail_w + 2.0 {
+        (full_col, full_pad)
+    } else {
+        let avail = (page_w - rail_w).max(0.0);
+        (column_width(avail), side_pad(avail))
+    }
+}
+
 /// Chrome around the composer text: top shelf, recessed well padding, gap, and toolbar.
 pub const COMPOSER_CHROME_H: f32 = COMPOSER_PAD_TOP
     + COMPOSER_SHELF_H
@@ -185,6 +209,25 @@ mod tests {
             let col = column_width(w);
             assert!(col >= 0.0 && col <= w.max(0.0), "w={w} col={col}");
             assert!(side_pad(w) * 2.0 + col <= w.max(0.0) + 0.01, "w={w}");
+        }
+    }
+
+    #[test]
+    fn aligned_column_keeps_stream_and_composer_aligned_with_rail() {
+        let rail_w = 34.0;
+        let (col, pad) = aligned_column(1280.0, rail_w);
+        assert_eq!(col, COL_MAX);
+        assert_eq!(pad, (1280.0 - COL_MAX) * 0.5);
+        assert!(pad + col <= 1280.0 - rail_w);
+
+        for w in [900.0, 860.0, 780.0, 620.0, 520.0, 360.0] {
+            let (col, pad) = aligned_column(w, rail_w);
+            assert!(
+                pad + col <= w - rail_w + 0.01,
+                "w={w}: pad={pad} col={col} overlaps rail at {}",
+                w - rail_w
+            );
+            assert!(pad >= 0.0 && col > 0.0, "w={w}: pad={pad} col={col}");
         }
     }
 
