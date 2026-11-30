@@ -820,14 +820,50 @@ async fn github_send(
         return Err(fail(502, "redirect", "GitHub returned a redirect"));
     }
     let value = response.json::<Value>().await.unwrap_or(Value::Null);
+    if value_contains_secret(&value, token.as_str()) {
+        return Err(fail(502, "github", "GitHub response included a secret"));
+    }
     if status.as_u16() == 422 && path.ends_with("/git/refs") {
         return Err(fail(409, "branch_exists", "that branch already exists"));
     }
     if !status.is_success() {
-        return Err(fail(502, "github", "GitHub rejected the publish request"));
-    }
-    if value_contains_secret(&value, token.as_str()) {
-        return Err(fail(502, "github", "GitHub response included a secret"));
+        let detail = value
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if status.as_u16() == 404 && path.contains("/git/commits/") {
+            return Err(fail(
+                409,
+                "base_not_on_remote",
+                "base commit is not on GitHub yet; pull or push the base branch first",
+            ));
+        }
+        if matches!(status.as_u16(), 401 | 403) {
+            let msg = match detail {
+                Some(d) => format!("GitHub denied access (HTTP {}): {d}", status.as_u16()),
+                None => format!("GitHub denied access (HTTP {})", status.as_u16()),
+            };
+            return Err(fail(status.as_u16(), "github_auth", &msg));
+        }
+        if status.as_u16() == 422 && path.ends_with("/pulls") {
+            let msg = match detail {
+                Some(d) => format!("GitHub rejected pull request: {d}"),
+                None => "GitHub rejected pull request".to_string(),
+            };
+            return Err(fail(409, "pr_rejected", &msg));
+        }
+        let msg = match detail {
+            Some(d) => format!(
+                "GitHub rejected the publish request (HTTP {}): {d}",
+                status.as_u16()
+            ),
+            None => format!(
+                "GitHub rejected the publish request (HTTP {})",
+                status.as_u16()
+            ),
+        };
+        return Err(fail(502, "github", &msg));
     }
     Ok(value)
 }
@@ -1562,6 +1598,80 @@ mod tests {
             assert!(!value.to_string().contains(secret));
             assert!(!value.to_string().contains("pr_url"));
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_surfaces_missing_base_commit_and_auth_errors() {
+        let secret = "ghp_error_surface_sentinel_0123456789";
+        let bytes = b"hello";
+        let snapshot = json!({
+            "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "worktree_hash": "5fbd6dc6aa6b",
+            "files": [{
+                "path": "src/main.rs",
+                "mode": "100644",
+                "encoding": "base64",
+                "content_base64": "aGVsbG8=",
+                "sha256": sha256_hex(bytes),
+            }],
+            "deleted": [],
+        });
+        let fields = Fields {
+            revision: 1,
+            worktree_hash: "5fbd6dc6aa6b".into(),
+            base_branch: "main".into(),
+            head_branch: "petard/rev-1-fix".into(),
+            commit_message: "Fix".into(),
+            title: String::new(),
+            body: String::new(),
+            draft: false,
+            create_pull_request: false,
+        };
+
+        for (status_line, body, want_code, want_reason) in [
+            (
+                "404 Not Found",
+                r#"{"message":"Not Found"}"#,
+                409u16,
+                "base_not_on_remote",
+            ),
+            (
+                "403 Forbidden",
+                r#"{"message":"Resource not accessible by integration"}"#,
+                403u16,
+                "github_auth",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let status_line = status_line.to_string();
+            let body = body.to_string();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let raw = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(raw.as_bytes()).await;
+            });
+            let token = ResolvedToken::new(secret.to_string(), TokenSource::OneShotRequest, None);
+            let err = publish(
+                &format!("http://{addr}"),
+                &token,
+                "guzino",
+                "petard",
+                &fields,
+                &snapshot,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, want_code, "{err:?}");
+            assert_eq!(err.1["reason"], want_reason, "{err:?}");
+            assert!(!err.1.to_string().contains(secret));
         }
     }
 }

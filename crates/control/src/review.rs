@@ -515,6 +515,22 @@ impl ReviewStore {
             if s.state.git_head.is_none() {
                 s.state.git_head = git_head.map(str::to_string);
             }
+            if s.state.latest_rev == 0 {
+                if let Some(head) = git_head
+                    .map(str::to_string)
+                    .or_else(|| read_git_head(&root))
+                {
+                    if s.state.git_head.as_deref() != Some(head.as_str()) {
+                        let (baseline, source) = capture_baseline(&dir, &root, Some(&head))?;
+                        write_json(&dir.join("baseline.json"), &baseline)?;
+                        s.baseline_hash = tree_hash(&baseline);
+                        s.baseline = baseline;
+                        s.state.git_head = Some(head);
+                        s.state.baseline_at_ms = now_ms();
+                        s.state.baseline_source = source;
+                    }
+                }
+            }
             s
         } else {
             if dir.exists() {
@@ -622,11 +638,37 @@ impl ReviewStore {
         ))
     }
 
+    /// Re-snapshot `baseline/` from `git HEAD` when `HEAD` has moved since this session's
+    /// recorded `git_head` (for example after `git pull`, `git checkout`, or a commit).
+    fn sync_baseline_to_git_head(&mut self) -> ReviewResult<bool> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(false);
+        };
+        let Some(live_head) = read_git_head(&session.state.root) else {
+            return Ok(false);
+        };
+        if session.state.git_head.as_deref() == Some(live_head.as_str()) {
+            return Ok(false);
+        }
+        let (baseline, source) =
+            capture_baseline(&session.dir, &session.state.root, Some(&live_head))?;
+        write_json(&session.dir.join("baseline.json"), &baseline)?;
+        session.baseline_hash = tree_hash(&baseline);
+        session.baseline = baseline;
+        session.state.git_head = Some(live_head);
+        session.state.baseline_at_ms = now_ms();
+        session.state.baseline_source = source;
+        write_json(&session.dir.join("state.json"), &session.state)?;
+        self.live = None;
+        self.dirty = true;
+        Ok(true)
+    }
+
     /// Rescan the live project tree (cached unless dirty, stale, or forced) and re-derive status.
     pub fn refresh_live(&mut self, force: bool) -> ReviewResult<()> {
-        let Some(session) = self.session.as_mut() else {
+        if self.session.is_none() {
             return Ok(());
-        };
+        }
         let fresh = self
             .live
             .as_ref()
@@ -634,6 +676,16 @@ impl ReviewStore {
         if !force && !self.dirty && fresh {
             return Ok(());
         }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.state.latest_rev == 0)
+        {
+            let _ = self.sync_baseline_to_git_head()?;
+        }
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
         let manifest = scan_tree(&session.state.root)?;
         let hash = tree_hash(&manifest);
         let changed_at_ms = match &self.live {
@@ -717,6 +769,11 @@ impl ReviewStore {
             let workspace = self.workspace.clone();
             fs::create_dir_all(&workspace)?;
             self.register_session("workspace", &workspace, None, ir)?;
+        }
+        if self.session.as_ref().is_some_and(|s| {
+            s.state.latest_rev == 0 || s.state.status != ProjectionStatus::Proposed
+        }) {
+            let _ = self.sync_baseline_to_git_head()?;
         }
         self.refresh_live(true)?;
         if skip_grounding {
@@ -978,12 +1035,15 @@ impl ReviewStore {
         let Some(rec) = session.revs.get(&latest) else {
             return Err(stale(Vec::new()));
         };
-        if revision != latest || rec.tree_hash != live.tree_hash {
+        if revision != latest {
             return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
         }
         let current = history_status(&session.state.history, latest);
         if current != ProjectionStatus::Proposed {
             return Err(not_proposed(latest, current));
+        }
+        if rec.tree_hash != live.tree_hash {
+            return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
         }
         self.finish_approve(revision, note, false, &[])
     }
@@ -2038,18 +2098,38 @@ fn export_too_large(files: usize, bytes: u64) -> ReviewError {
     }
 }
 
+fn read_git_head(root: &Path) -> Option<String> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("-c")
+        .arg("safe.directory=*")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    validate_git_rev(&sha).ok()?;
+    Some(sha)
+}
+
 fn export_path_ok(rel: &str) -> bool {
     if rel.is_empty() || rel.contains('\0') || rel.starts_with('/') || rel.starts_with('\\') {
         return false;
     }
-    rel.split(['/', '\\']).all(|part| {
-        !part.is_empty()
-            && part != "."
-            && part != ".."
-            && part != ".git"
-            && part != ".petard"
-            && part != "review"
-    })
+    let mut parts = rel.split(['/', '\\']);
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if matches!(first, "" | "." | ".." | ".git" | ".petard" | "review") {
+        return false;
+    }
+    parts.all(|part| !part.is_empty() && part != "." && part != ".." && part != ".git")
 }
 
 struct ExportLink {
@@ -4024,15 +4104,19 @@ mod tests {
         );
         assert_eq!(
             sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9c51622a3b0a6c1c0d"
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(base64_encode(b"a"), "YQ==");
         assert_eq!(base64_encode(b"ab"), "YWI=");
         assert_eq!(base64_encode(b"abc"), "YWJj");
         assert!(!export_path_ok("../escape.rs"));
         assert!(!export_path_ok(".git/config"));
+        assert!(!export_path_ok("sub/.git/config"));
         assert!(!export_path_ok("/etc/passwd"));
         assert!(!export_path_ok("review/secret.md"));
+        assert!(!export_path_ok(".petard/chat.json"));
+        assert!(export_path_ok("crates/ui/src/review/feed.rs"));
+        assert!(export_path_ok("src/review/mod.rs"));
 
         let env = Env::new("review-export-files");
         env.write("src/a.c", &c_source("<="));
@@ -4098,5 +4182,45 @@ mod tests {
         symlink("/etc/passwd", env.root.join("src/leak")).unwrap();
         let err = store.export_files("p1", 1, &hash).unwrap_err();
         assert_eq!(reason(&err), "symlink_escape");
+    }
+
+    #[test]
+    fn export_files_allows_nested_review_dir_and_rebaselines_on_git_head_move() {
+        let env = Env::new("review-nested-rebaseline");
+        env.write("crates/ui/src/review/feed.rs", "pub fn a() -> i32 { 1 }\n");
+        git(&env.root, None, &["init"]).unwrap();
+        git(&env.root, None, &["add", "."]).unwrap();
+        git(&env.root, None, &["commit", "-m", "init"]).unwrap();
+        let head1 = git(&env.root, None, &["rev-parse", "HEAD"]).unwrap();
+
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(&head1), &ir)
+            .unwrap();
+
+        // Simulate `git pull` moving HEAD forward while no revision exists.
+        env.write("src/upstream.rs", "pub fn upstream() {}\n");
+        git(&env.root, None, &["add", "src/upstream.rs"]).unwrap();
+        git(&env.root, None, &["commit", "-m", "pull main"]).unwrap();
+        let head2 = git(&env.root, None, &["rev-parse", "HEAD"]).unwrap();
+        assert_ne!(head1, head2);
+
+        // Edit a file under a nested `review/` source directory.
+        env.write("crates/ui/src/review/feed.rs", "pub fn a() -> i32 { 2 }\n");
+        store.propose(&ir, &[], &args("edit nested review")).unwrap();
+        store.approve(1, None).unwrap();
+        let hash = store.test_stamp().1.unwrap();
+
+        let exported = store.export_files("p1", 1, &hash).unwrap();
+        assert_eq!(exported["ok"], true);
+        assert_eq!(exported["base_sha"], head2);
+        let paths: Vec<&str> = exported["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert_eq!(paths, vec!["crates/ui/src/review/feed.rs"]);
     }
 }
