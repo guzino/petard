@@ -190,11 +190,25 @@ pub fn draw_agents_page(
     } else {
         0.0
     };
+    view.stream.live_agents = page.run.map(|r| r.agents.clone()).unwrap_or_default();
     let reg = layout::regions(
         content,
         gate_h + queue_h + chips_h + metrics.box_h + notice_h,
     );
 
+    let debugger_lease_holder = page
+        .run
+        .and_then(|r| r.debugger_lease.as_ref())
+        .map(|l| l.holder_agent_id.clone());
+    let active_workers = page
+        .run
+        .map(|r| {
+            r.agents
+                .iter()
+                .filter(|a| a.status == "running" || a.status == "waiting_gate")
+                .count()
+        })
+        .unwrap_or(0);
     let hm = header::HeaderModel {
         session_label: header::session_label(
             chat.project.as_ref().map(|p| p.name.as_str()),
@@ -205,6 +219,8 @@ pub fn draw_agents_page(
         has_project: chat.has_active_project(),
         busy,
         has_messages: chat.has_conversation(),
+        debugger_lease_holder,
+        active_workers,
     };
     let header_action = region(ui, reg.header, 0.0, |ui| header::show(ui, t, &hm).0);
     match header_action {

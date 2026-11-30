@@ -20,6 +20,8 @@ pub struct OpStarted {
     pub args_summary: String,
     pub target_pid: Option<i32>,
     pub press: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub t0_unix_ms: u64,
 }
 
@@ -34,6 +36,8 @@ pub struct OpEnded {
     pub error: Option<String>,
     pub target_pid: Option<i32>,
     pub links: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub t1_unix_ms: u64,
 }
 
@@ -60,6 +64,8 @@ pub struct EventBus {
     project_state: std::sync::Arc<Mutex<Option<Value>>>,
     /// Latest host async project job progress (`job_id`, `state`, `phase`, `progress_pct`, ...).
     project_job: std::sync::Arc<Mutex<Option<Value>>>,
+    /// Latest single-debugger lease snapshot (`holder_agent_id`, `lease_epoch`, ...).
+    debugger_lease: std::sync::Arc<Mutex<Option<Value>>>,
     next_id: std::sync::Arc<AtomicU64>,
 }
 
@@ -79,6 +85,7 @@ impl EventBus {
             chat_state: std::sync::Arc::new(Mutex::new(None)),
             project_state: std::sync::Arc::new(Mutex::new(None)),
             project_job: std::sync::Arc::new(Mutex::new(None)),
+            debugger_lease: std::sync::Arc::new(Mutex::new(None)),
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
         }
     }
@@ -146,12 +153,18 @@ impl EventBus {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let debugger_lease = self
+            .debugger_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         json!({
             "type": "snapshot",
             "agent_state": agent_state,
             "chat_state": chat_state,
             "project_state": project_state,
             "project_job": project_job,
+            "debugger_lease": debugger_lease,
             "events": recent.iter().cloned().collect::<Vec<_>>(),
             "target": {
                 "pid": target.pid,
@@ -164,7 +177,7 @@ impl EventBus {
     }
 
     pub fn emit_started(&self, started: OpStarted) {
-        let v = json!({
+        let mut v = json!({
             "type": "op_started",
             "op_id": started.op_id,
             "tool": started.tool,
@@ -173,11 +186,16 @@ impl EventBus {
             "press": started.press,
             "t0_unix_ms": started.t0_unix_ms,
         });
+        if let Some(agent_id) = started.agent_id {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("agent_id".into(), json!(agent_id));
+            }
+        }
         self.push_and_broadcast(v);
     }
 
     pub fn emit_ended(&self, ended: OpEnded) {
-        let v = json!({
+        let mut v = json!({
             "type": "op_ended",
             "op_id": ended.op_id,
             "tool": ended.tool,
@@ -190,6 +208,11 @@ impl EventBus {
             "links": ended.links,
             "t1_unix_ms": ended.t1_unix_ms,
         });
+        if let Some(ref agent_id) = ended.agent_id {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("agent_id".into(), json!(agent_id));
+            }
+        }
         self.push_and_broadcast(v);
         // Any tool that sets a press chip also gets a timeline tick (launch/reset/attach/…).
         if let Some(press) = ended.press {
@@ -203,6 +226,19 @@ impl EventBus {
                 "t_unix_ms": ended.t1_unix_ms,
             }));
         }
+    }
+
+    /// Cache and broadcast the active single-debugger lease (`None` when released).
+    pub fn emit_debugger_lease(&self, lease: Option<Value>) {
+        if let Ok(mut slot) = self.debugger_lease.lock() {
+            *slot = lease.clone();
+        }
+        let payload = json!({
+            "type": "debugger_lease",
+            "lease": lease,
+            "ts_ms": now_ms(),
+        });
+        let _ = self.tx.send(payload.to_string());
     }
 
     /// Copy of the recent ring (oldest first), for projection evidence chips.
@@ -559,6 +595,7 @@ mod tests {
             error: None,
             target_pid: Some(42),
             links: vec![],
+            agent_id: None,
             t1_unix_ms: 1000,
         });
         bus.emit_ended(OpEnded {
@@ -571,6 +608,7 @@ mod tests {
             error: None,
             target_pid: None,
             links: vec![],
+            agent_id: None,
             t1_unix_ms: 1003,
         });
 

@@ -68,6 +68,7 @@ impl HostRoutes {
                 path,
                 "/api/debug/interrupt"
                     | "/api/debug/reset"
+                    | "/api/debug/lease"
                     | "/api/review/session/clear"
                     | "/events/agent_state"
                     | "/events/chat_state"
@@ -110,6 +111,7 @@ impl HostRoutes {
         match path {
             "/api/debug/interrupt" => self.interrupt(&body, bus),
             "/api/debug/reset" => self.reset(&body, bus, state).await,
+            "/api/debug/lease" => debug_lease(&body, bus, state).await,
             "/api/review/session/clear" => clear_review_session(bus, state).await,
             "/events/agent_state" => agent_state(&body, bus),
             "/events/chat_state" => chat_state(&body, bus),
@@ -223,6 +225,80 @@ async fn clear_review_session(bus: &EventBus, state: &Arc<Mutex<AppState>>) -> H
     };
     bus.emit_projection_cleared();
     HostReply::json(200, summary)
+}
+
+async fn debug_lease(body: &Value, bus: &EventBus, state: &Arc<Mutex<AppState>>) -> HostReply {
+    let Some(action) = body
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HostReply::bad("action required (acquire | handoff | release)");
+    };
+    let turn_id = body
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let lease_arc = Arc::clone(&state.lock().await.debugger_lease);
+    let (reply, broadcast) = {
+        let mut lg = lease_arc.lock().unwrap_or_else(|e| e.into_inner());
+        match action {
+            "acquire" => {
+                let holder = body
+                    .get("holder_agent_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match lg.acquire(holder, turn_id) {
+                    Ok(lease) => (
+                        HostReply::json(200, json!({ "ok": true, "lease": lease })),
+                        Some(lg.lease_value()),
+                    ),
+                    Err((status, err)) => (HostReply::json(status, err), None),
+                }
+            }
+            "handoff" => {
+                let from = body.get("from_agent_id").and_then(Value::as_str);
+                let to = body
+                    .get("to_agent_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match lg.handoff(from, to, turn_id) {
+                    Ok(lease) => (
+                        HostReply::json(200, json!({ "ok": true, "lease": lease })),
+                        Some(lg.lease_value()),
+                    ),
+                    Err((status, err)) => (HostReply::json(status, err), None),
+                }
+            }
+            "release" => {
+                let holder = body.get("holder_agent_id").and_then(Value::as_str);
+                let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+                match lg.release(holder, force) {
+                    Ok(prev) => (
+                        HostReply::json(
+                            200,
+                            json!({ "ok": true, "released": prev, "lease": Value::Null }),
+                        ),
+                        Some(None),
+                    ),
+                    Err((status, err)) => (HostReply::json(status, err), None),
+                }
+            }
+            other => (
+                HostReply::bad(format!(
+                    "unknown action {other:?}; expected acquire, handoff, or release"
+                )),
+                None,
+            ),
+        }
+    };
+    if let Some(lease_val) = broadcast {
+        bus.emit_debugger_lease(lease_val);
+    }
+    reply
 }
 
 fn project_state(body: &Value, bus: &EventBus) -> HostReply {
@@ -624,7 +700,10 @@ mod tests {
                 &state,
             )
             .await;
-        assert!(rx.try_recv().is_err(), "duplicate/stale rev must be dropped");
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate/stale rev must be dropped"
+        );
 
         let snap = bus.recent_snapshot();
         assert_eq!(snap["event_count"], 0);
@@ -637,10 +716,7 @@ mod tests {
         let r = routes(Some("tok"));
         let base = scratch("host-routes-clear");
         let ws = base.join("workspace");
-        let state = Arc::new(Mutex::new(AppState::new(
-            ws.clone(),
-            base.join("review"),
-        )));
+        let state = Arc::new(Mutex::new(AppState::new(ws.clone(), base.join("review"))));
         let bus = state.lock().await.events.clone();
         let mut rx = bus.subscribe();
         {
@@ -656,7 +732,13 @@ mod tests {
         }
 
         let reply = r
-            .handle("/api/review/session/clear", Some("tok"), b"{}", &bus, &state)
+            .handle(
+                "/api/review/session/clear",
+                Some("tok"),
+                b"{}",
+                &bus,
+                &state,
+            )
             .await;
         assert_eq!(reply.status, 200);
         let body = reply.body.unwrap();

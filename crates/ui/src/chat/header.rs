@@ -17,7 +17,7 @@ const PILL_H: f32 = 24.0;
 const GAP: f32 = 6.0;
 const ICON_SLOT: f32 = 18.0;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HeaderModel {
     pub session_label: String,
     pub target_label: Option<String>,
@@ -25,6 +25,10 @@ pub struct HeaderModel {
     pub has_project: bool,
     pub busy: bool,
     pub has_messages: bool,
+    /// Active non-primary worker holding the exclusive debugger lease (e.g. `debugger-1`).
+    pub debugger_lease_holder: Option<String>,
+    /// Number of currently running delegated worker agents.
+    pub active_workers: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +192,64 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         action = Some(HeaderAction::OpenTarget);
     }
 
+    // Multi-agent badges (islands borderless tonal pills): debugger lease holder & active workers.
+    let mut next_x = target.right() + GAP;
+    if let Some(holder) = m
+        .debugger_lease_holder
+        .as_deref()
+        .filter(|h| !h.is_empty() && *h != "primary")
+    {
+        let badge_text = format!("{holder} · DBG");
+        let badge = pill_rect(ui, next_x, cy, &badge_text, 11.0, 12.0);
+        if badge.right() <= left_clip.right() {
+            let p = ui.painter().with_clip_rect(left_clip);
+            p.rect_filled(
+                badge,
+                CornerRadius::same(6),
+                crate::shell::CONTROL_SELECTED_BG,
+            );
+            p.circle_filled(
+                Pos2::new(badge.left() + 11.5, badge.center().y),
+                3.0,
+                t.purple,
+            );
+            p.text(
+                Pos2::new(badge.left() + 20.0, badge.center().y),
+                Align2::LEFT_CENTER,
+                &badge_text,
+                FontId::proportional(11.0),
+                t.ink,
+            );
+            rects.push(badge);
+            next_x = badge.right() + GAP;
+        }
+    }
+    if m.active_workers > 0 {
+        let badge_text = if m.active_workers == 1 {
+            "1 worker".to_string()
+        } else {
+            format!("{} workers", m.active_workers)
+        };
+        let badge = pill_rect(ui, next_x, cy, &badge_text, 11.0, 12.0);
+        if badge.right() <= left_clip.right() {
+            let p = ui.painter().with_clip_rect(left_clip);
+            p.rect_filled(badge, CornerRadius::same(6), crate::shell::CONTROL_BG);
+            p.circle_filled(
+                Pos2::new(badge.left() + 11.5, badge.center().y),
+                3.0,
+                t.cyan,
+            );
+            p.text(
+                Pos2::new(badge.left() + 20.0, badge.center().y),
+                Align2::LEFT_CENTER,
+                &badge_text,
+                FontId::proportional(11.0),
+                t.muted,
+            );
+            rects.push(badge);
+        }
+    }
+
     let mut bx = right_left;
     for (spec, w) in specs.iter().zip(widths) {
         let r = Rect::from_center_size(Pos2::new(bx + w * 0.5, cy), Vec2::new(w, PILL_H));
@@ -337,6 +399,22 @@ mod tests {
             has_project,
             busy,
             has_messages: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn debugger_lease_and_worker_badges_fit_inside_wide_header() {
+        let mut m = model(true, true);
+        m.debugger_lease_holder = Some("debugger-1".into());
+        m.active_workers = 2;
+        let rects = run_header(900.0, &m);
+        assert!(
+            rects.len() >= 4,
+            "expected session, target, debugger-lease, and workers pills: {rects:?}"
+        );
+        for pair in rects.windows(2) {
+            assert!(pair[0].right() <= pair[1].left() + 0.5);
         }
     }
 

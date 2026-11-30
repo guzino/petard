@@ -169,6 +169,8 @@ pub struct ChatMessage {
     pub gate_resolutions: Vec<GateResolution>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub usage: Option<TokenUsage>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub delegations: Vec<crate::transport::AgentRunSummary>,
 }
 
 impl Default for ChatMessage {
@@ -200,6 +202,7 @@ impl ChatMessage {
             tool_steps: Vec::new(),
             gate_resolutions: Vec::new(),
             usage: None,
+            delegations: Vec::new(),
         }
     }
 

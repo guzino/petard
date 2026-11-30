@@ -79,6 +79,10 @@ pub struct StreamState {
     pub expanded_steps: HashSet<String>,
     /// Expanded long code-block keys (`code:<msg_key>:<block_idx>`).
     pub expanded_code: HashSet<String>,
+    /// Expanded delegated worker cards (`deleg:<msg_key>:<agent_id>`).
+    pub expanded_delegations: HashSet<String>,
+    /// Live worker summaries for the currently running turn.
+    pub live_agents: Vec<crate::transport::AgentRunSummary>,
     /// Most recent copy-button flash (`(key, when)`).
     pub copied_feedback: Option<(String, Instant)>,
     /// Start instant while `RunSubstate::WaitingModel` is active, for live `"Thinking Ns"`.
@@ -110,6 +114,8 @@ impl Default for StreamState {
             expanded_groups: HashSet::new(),
             expanded_steps: HashSet::new(),
             expanded_code: HashSet::new(),
+            expanded_delegations: HashSet::new(),
+            live_agents: Vec::new(),
             copied_feedback: None,
             waiting_model_since: None,
             live_run: None,
@@ -689,6 +695,23 @@ fn assistant_message(
         }
     }
 
+    let live_delegations: &[crate::transport::AgentRunSummary] = if !msg.delegations.is_empty() {
+        &msg.delegations
+    } else if is_active_assistant {
+        &state.live_agents
+    } else {
+        &[]
+    };
+    if !live_delegations.is_empty() {
+        render_delegations(
+            ui,
+            t,
+            key,
+            live_delegations,
+            &mut state.expanded_delegations,
+        );
+    }
+
     render_gate_resolutions(ui, t, &msg.gate_resolutions, &mut state.pending_links);
 
     // Placeholders and an open promise closer share the live line. A stopped turn, a
@@ -996,6 +1019,117 @@ fn copy_action_button(
         }
     });
     clicked
+}
+
+/// Collapsible obsidian-silk Agent Run Cards for delegated worker agents.
+fn render_delegations(
+    ui: &mut Ui,
+    t: &Tokens,
+    msg_key: &str,
+    delegations: &[crate::transport::AgentRunSummary],
+    expanded: &mut HashSet<String>,
+) {
+    for d in delegations {
+        let card_key = format!("deleg:{msg_key}:{}", d.agent_id);
+        let is_open = expanded.contains(&card_key);
+        let dot_color = match d.status.as_str() {
+            "running" | "waiting_gate" => t.cyan,
+            "completed" => t.ok,
+            "failed" => t.danger,
+            _ => t.muted,
+        };
+        let fill = if d.holds_debugger_lease {
+            crate::shell::CONTROL_SELECTED_BG
+        } else {
+            crate::shell::CONTROL_BG
+        };
+        egui::Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(crate::shell::ISLAND_RADIUS))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let hdr = ui
+                    .horizontal(|ui| {
+                        let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter().circle_filled(dot_r.center(), 3.2, dot_color);
+                        ui.label(RichText::new(&d.agent_id).size(11.5).strong().color(t.ink));
+                        ui.label(RichText::new(&d.role).size(11.0).color(t.muted));
+                        if d.holds_debugger_lease {
+                            egui::Frame::NONE
+                                .fill(t.purple.gamma_multiply(0.25))
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("DBG").size(9.5).strong().color(t.purple),
+                                    );
+                                });
+                        }
+                        if d.rounds_budget > 0 {
+                            ui.label(
+                                RichText::new(format!("{}/{}", d.rounds_used, d.rounds_budget))
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(t.muted),
+                            );
+                        }
+                        if let Some(tool) = d.active_tool.as_deref() {
+                            ui.label(RichText::new(tool).size(10.5).monospace().color(t.cyan));
+                        }
+                    })
+                    .response
+                    .interact(Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if hdr.clicked() {
+                    if is_open {
+                        expanded.remove(&card_key);
+                    } else {
+                        expanded.insert(card_key.clone());
+                    }
+                }
+                if !d.task_summary.is_empty() && !is_open {
+                    ui.add(
+                        Label::new(RichText::new(&d.task_summary).size(11.0).color(t.muted))
+                            .truncate(),
+                    );
+                }
+                if is_open {
+                    ui.add_space(4.0);
+                    if !d.task_summary.is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(format!("Task: {}", d.task_summary))
+                                    .size(11.0)
+                                    .color(t.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if let Some(summary) = d.summary.as_deref().filter(|s| !s.is_empty()) {
+                        ui.add(Label::new(RichText::new(summary).size(11.5).color(t.ink)).wrap());
+                    }
+                    if let Some(err) = d.error.as_deref().filter(|s| !s.is_empty()) {
+                        ui.add(Label::new(RichText::new(err).size(11.5).color(t.danger)).wrap());
+                    }
+                    if !d.touched_files.is_empty() || !d.evidence_node_ids.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "files: {} · evidence: {}",
+                                d.touched_files.len(),
+                                d.evidence_node_ids.len()
+                            ))
+                            .size(10.5)
+                            .monospace()
+                            .color(t.muted),
+                        );
+                    }
+                }
+            });
+        ui.add_space(4.0);
+    }
 }
 
 /// Floating pill centered above the bottom of the stream; returns true when clicked.

@@ -256,6 +256,51 @@ pub struct ReviewSummaryInfo {
     pub queued_rejections: u32,
 }
 
+/// Summary of a coordinated worker agent run surfaced in `/status`, `/events/agent_state`,
+/// and `ChatMessage.delegations`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRunSummary {
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub task_summary: String,
+    #[serde(default)]
+    pub holds_debugger_lease: bool,
+    #[serde(default)]
+    pub active_tool: Option<String>,
+    #[serde(default)]
+    pub rounds_used: u32,
+    #[serde(default)]
+    pub rounds_budget: u32,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub touched_files: Vec<String>,
+    #[serde(default)]
+    pub evidence_node_ids: Vec<String>,
+}
+
+/// Active exclusive debugger lease holder reported by `petard-host` and `petard-control`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebuggerLeaseView {
+    #[serde(default)]
+    pub holder_agent_id: String,
+    #[serde(default)]
+    pub lease_epoch: u64,
+    #[serde(default)]
+    pub acquired_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunSnapshot {
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -294,6 +339,10 @@ pub struct RunSnapshot {
     pub last_error: Option<String>,
     #[serde(default)]
     pub guard: Option<String>,
+    #[serde(default)]
+    pub agents: Vec<AgentRunSummary>,
+    #[serde(default)]
+    pub debugger_lease: Option<DebuggerLeaseView>,
 }
 
 impl RunSnapshot {
@@ -399,6 +448,19 @@ impl RunControlStore {
                             .get("last_error")
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
+                    }
+                    if run.agents.is_empty() {
+                        if let Some(arr) = value.get("agents").and_then(|v| v.as_array()) {
+                            run.agents = arr
+                                .iter()
+                                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                                .collect();
+                        }
+                    }
+                    if run.debugger_lease.is_none() {
+                        if let Some(lease_val) = value.get("debugger_lease") {
+                            run.debugger_lease = serde_json::from_value(lease_val.clone()).ok();
+                        }
                     }
                     self.apply_run_snapshot(run);
                 }

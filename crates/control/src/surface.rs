@@ -286,6 +286,22 @@ async fn handle_conn(
         let sub = with_query(sub, query);
         return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
     }
+    if path == "/api/debug/lease" && method_of(&req) == "GET" {
+        let lease_arc = Arc::clone(&state.lock().await.debugger_lease);
+        let body = lease_arc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+            .to_string();
+        write_http(
+            &mut stream,
+            200,
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await?;
+        return Ok(());
+    }
     if path == "/events/recent" {
         let body = bus.recent_snapshot().to_string();
         write_http(
@@ -357,6 +373,12 @@ async fn handle_conn(
             .get("duration_ms")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
+        let agent_id = payload
+            .get("agent_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let op_id = bus.next_op_id();
         let t0 = crate::events::now_ms();
         bus.emit_started(crate::events::OpStarted {
@@ -365,6 +387,7 @@ async fn handle_conn(
             args_summary,
             target_pid: None,
             press: None,
+            agent_id: agent_id.clone(),
             t0_unix_ms: t0,
         });
         bus.emit_ended(crate::events::OpEnded {
@@ -377,6 +400,7 @@ async fn handle_conn(
             error,
             target_pid: None,
             links: Vec::new(),
+            agent_id,
             t1_unix_ms: t0.saturating_add(duration_ms),
         });
         write_http(
