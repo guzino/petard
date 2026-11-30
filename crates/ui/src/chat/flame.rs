@@ -235,6 +235,7 @@ pub fn paint_live_flame_pill(
 }
 
 /// Compact animated burning flame (`13×17`) for active/running Agent Tabs.
+#[allow(dead_code)]
 pub fn paint_mini_tab_flame(painter: &Painter, center: Pos2, t_secs: f32, reduced_motion: bool) {
     let t = if reduced_motion { 0.0 } else { t_secs };
     let pal = FlamePalette::at_time(t);
