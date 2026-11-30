@@ -15,6 +15,8 @@ use tokio::net::TcpStream;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 /// Baseline capture copies or archives the project tree, so session gets longer.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(15);
+/// Export snapshots scan the working tree and transfer up to 25 MiB of base64 files.
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn surface_url_from_env() -> String {
     std::env::var("PETARD_SURFACE_URL")
@@ -337,7 +339,7 @@ pub async fn fetch_export_files(
 /// Approved revision view. The request carries no GitHub token.
 pub async fn fetch_review_view(base: &str, revision: u32) -> Result<(u16, Value)> {
     let path = format!("/api/review?scope=cumulative&rev={revision}");
-    request_json(base, "GET", &path, None, REQUEST_TIMEOUT, None).await
+    request_json(base, "GET", &path, None, SESSION_TIMEOUT, None).await
 }
 
 /// Approved file snapshot, including a non-2xx status. The request carries no GitHub token.
@@ -350,7 +352,7 @@ pub async fn fetch_export_files_response(
     let path = format!(
         "/review/revisions/{revision}/export-files?project_id={project_id}&worktree_hash={worktree_hash}"
     );
-    request_json(base, "GET", &path, None, REQUEST_TIMEOUT, None).await
+    request_json(base, "GET", &path, None, EXPORT_TIMEOUT, None).await
 }
 
 pub async fn fetch_constraints(base: &str) -> Result<ConstraintSet> {
