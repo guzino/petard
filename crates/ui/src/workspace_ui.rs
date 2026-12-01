@@ -149,18 +149,13 @@ pub fn show_drift_banner(ctx: &egui::Context, t: &Tokens, banner: &Banner) -> Op
                     ui.horizontal_centered(|ui| {
                         ui.label(RichText::new(msg).size(12.0).color(t.amber));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let back =
-                                egui::Button::new(RichText::new("Back to start").color(t.ink))
-                                    .frame(false);
-                            if ui.add(back).clicked() {
+                            if crate::shell::themed_ghost_button(ui, t, "Back to start", true)
+                                .clicked()
+                            {
                                 action = Some(DriftAction::BackToStart);
                             }
                             if follow
-                                && ui
-                                    .add(
-                                        egui::Button::new(RichText::new("Follow").color(t.cyan))
-                                            .frame(false),
-                                    )
+                                && crate::shell::themed_secondary_button(ui, t, "Follow", true)
                                     .clicked()
                             {
                                 action = Some(DriftAction::Follow);

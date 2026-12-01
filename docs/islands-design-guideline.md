@@ -8,24 +8,34 @@ Reference for `petard-ui` surfaces, modals, and reusable form/filter primitives.
 | --- | --- | --- | --- |
 | Obsidian-silk shell | `shell::SHELL_BG` | `#131419` | Window shell backdrop, modal shell container, navigation rail background (transparent over shell), dropdown menu popover surface. |
 | Matte recessed island | `Tokens::bg_island` / `shell::island_frame` | `#09090C` | Primary content panes recessed inside the `#131419` shell (Settings content pane, Entry panel, Memory/Facts/Chat/Review islands). |
-| Control fill (rest) | `shell::CONTROL_BG` | `#11151E` | Inputs, search boxes, segmented control tracks, dropdown triggers, off-state toggles, secondary buttons, steppers, slider tracks, keycap chips. |
-| Control hover | `shell::CONTROL_HOVER_BG` | `#151A25` | Hover lift on idle controls, close buttons, rail items, dropdown rows. |
-| Control active / pressed | `shell::CONTROL_ACTIVE_BG` | `#1B2130` | Active press feedback on tonal controls and secondary buttons. |
-| Control disabled | `shell::CONTROL_DISABLED_BG` | `#0E1118` | Disabled tonal controls (`t.muted` text at reduced opacity). |
-| Selected pill | `shell::CONTROL_SELECTED_BG` | `#231E4A` | Active segmented control option, active category rail item, selected dropdown row (borderless purple-tinted fill). |
-| Primary accent | `Tokens::purple` | `#7C5CFF` | Primary action buttons, on-state toggle track, active slider fill, active rail icon, focus rings (`gamma_multiply(0.85)`). |
-| Danger accent | `Tokens::danger` | `#FF5C7A` | Destructive buttons (borderless crimson tint at `0.20` alpha at rest, `0.32` hover). |
+| Control fill (rest) | `shell::CONTROL_BG` (= chat `SURFACE_2`) | `#171A25` | Buttons, dropdown triggers, steppers, segmented tracks, toolbar bars. |
+| Control hover | `shell::CONTROL_HOVER_BG` (= chat `SURFACE_3`) | `#202433` | Hover lift on controls and list rows. |
+| Control pressed | `shell::CONTROL_ACTIVE_BG` (= chat `BTN_HOVER`) | `#242737` | Pressed feedback. |
+| Control disabled | `shell::CONTROL_DISABLED_BG` (= chat `SURFACE_1`) | `#11131B` | Disabled controls (`t.muted` text at reduced opacity). |
+| Input fill | `shell::INPUT_BG` (= chat `SURFACE_1`) | `#11131B` | Single- and multi-line text inputs, search fields, checkbox boxes. |
+| Control border | `shell::CONTROL_BORDER` (= chat `DOT_SEP`) / `CONTROL_BORDER_HOVER` | `#2D3247` / `#3E4560` | 1 pt border on every control at rest / on hover. |
+| Selected pill | `shell::CONTROL_SELECTED_BG` (= chat `VIOLET_TINT_HI`) | `#272045` | Active segment, selected row, active dropdown row (text in `VIOLET_TEXT`). |
+| Accent | `shell::ACCENT` (= chat `VIOLET`) / `ACCENT_FOCUS` | `#7C4DFF` / `#8D63FF` | Primary buttons, on-state toggles/checkboxes, slider fill, focus/open border. |
+| Danger accent | `Tokens::danger` | `#FF5C7A` | Destructive buttons (crimson tint fill + tinted border). |
+
+The Agents chat (`crate::chat::palette`) is the reference: every other surface uses the same tokens through `crate::shell`, never its own colors.
 
 ## 2. Geometry, Borders, and Focus Rings
 
-- **Corner radius:** `shell::ISLAND_RADIUS = 8` pt on recessed content islands, modal shells, inputs, dropdown triggers, segmented tracks, steppers, buttons, and rail selection pills. Inner nested pills (active segments, dropdown option rows, keycaps) use `6` pt; small status badges (`Local`, `Host`) use `5` pt.
-- **Zero borders at rest:** `Stroke::NONE` on modal chrome, content islands, rail items, segmented tracks, toggles, dropdowns, inputs, buttons, and rows. Never draw 1 px outer chrome frames or 1 px hairline dividers between setting rows or between a navigation rail and its content island.
-- **Negative space over hairlines:** Separate structural panes using the `shell::SHELL_GUTTER_X` (8 pt) shell bezel/gutter and tonal contrast (`#131419` shell vs `#09090C` recessed matte island). Separate rows vertically with whitespace (`14` pt item spacing + `4` pt breathing room).
-- **Focus cue:** Paint a crisp 1.0 pt inside stroke in `t.purple.gamma_multiply(0.85)` (`StrokeKind::Inside`) only when a control has keyboard focus (or a dropdown menu is open).
+- **Corner radius:** content islands and modal shells use `shell::ISLAND_RADIUS` (8 pt). Controls use `shell::CONTROL_RADIUS` (7 pt, chat `R_CTRL`); nested pills/rows use 6 pt; small badges 5 pt.
+- **Control height:** `shell::CONTROL_HEIGHT` (27 pt), the same as the chat header tabs and composer pills.
+- **Control borders:** every control carries a 1 pt `CONTROL_BORDER` at rest and `CONTROL_BORDER_HOVER` on hover; it turns `ACCENT_FOCUS` when focused or open (`shell::paint_control_border`). Primary buttons use a soft violet border; danger buttons a crimson one. Ghost and icon buttons are borderless and only show a `CONTROL_BG` wash on hover.
+- **No structural hairlines:** islands, modal chrome and rail items stay borderless; separate panes with the 8 pt shell gutter and tonal contrast, rows with whitespace.
 
 ## 3. Reusable Islands Primitives (`crates/ui/src/widgets.rs`, re-exported from `crate::shell`)
 
-Use these primitives for every new form, filter bar, popover, or settings surface instead of raw `egui::TextEdit`, `ui.checkbox`, `ui.selectable_label`, `egui::ComboBox`, `egui::Slider`, `egui::DragValue`, or `ui.button`:
+Use these primitives for every form, filter bar, popover, toolbar, or settings surface instead of raw `egui::TextEdit`, `ui.checkbox`, `ui.selectable_label`, `egui::ComboBox`, `egui::Slider`, `egui::DragValue`, `egui::RadioButton`, or `ui.button`:
+
+- **`shell::themed_text_area`** — Multi-line input (`INPUT_BG`, shared border, violet focus).
+- **`shell::themed_checkbox`** — 14 pt box; violet fill + check when on.
+- **`shell::themed_selectable`** — Selectable row/pill (replaces `selectable_label` and radio lists).
+- **`shell::themed_ghost_button`** — Low-emphasis text action (chat "subtle" button).
+- **`shell::themed_icon_button`** — Icon-only action with tooltip + accessible label (chat ghost icon button).
 
 - **`shell::themed_search_input`** — Frameless single-line search bar with geometric magnifying glass, optional clear `X`, `#11151E` fill, and purple focus ring. Used in Facts, Entry, and filter bars.
 - **`shell::themed_text_input`** (`TextInputOptions`) — General-purpose single-line text and masked password input (`.password(true)`, `.clearable(true)`, `.monospace(true)`). Used in Settings Connection URLs and Model configuration; reusable for Memory address/filter inputs and Facts editors.

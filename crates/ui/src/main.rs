@@ -542,14 +542,7 @@ impl PetardApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(msg.as_str()).color(t.ink).size(12.0));
                             if let Some(label) = offer.label() {
-                                clicked = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(label).color(t.cyan).size(12.0),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .clicked();
+                                clicked = shell::themed_ghost_button(ui, t, label, true).clicked();
                             }
                         });
                     });

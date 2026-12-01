@@ -6,6 +6,7 @@
 
 use crate::activity::{self, Activity, ActivityKind};
 use crate::settings::StopBehavior;
+use crate::shell::ButtonVariant;
 use crate::theme::{Tokens, ZONE_GAP};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout, Margin, Order,
@@ -2993,13 +2994,7 @@ fn draw_open_overlay(
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            let reset_btn = popover_btn(
-                                ui,
-                                "Reset Session",
-                                COLOR_CONTROL_FILL,
-                                t.purple,
-                                t.ink,
-                            );
+                            let reset_btn = popover_btn(ui, t, "Reset Session", ButtonVariant::Primary);
                             if just_opened {
                                 reset_btn.request_focus();
                             }
@@ -3016,13 +3011,7 @@ fn draw_open_overlay(
 
                             if let Some(snap) = &bar_ctx.latest_snapshot {
                                 let label = format!("Restore \"{}\"", snap.display_name);
-                                let restore_btn = popover_btn(
-                                    ui,
-                                    &label,
-                                    COLOR_CONTROL_FILL,
-                                    t.cyan.gamma_multiply(0.75),
-                                    t.ink,
-                                );
+                                let restore_btn = popover_btn(ui, t, &label, ButtonVariant::Secondary);
                                 if restore_btn.clicked() {
                                     bar.close_overlay();
                                     dispatch_reset_and_restore_async(
@@ -3035,13 +3024,7 @@ fn draw_open_overlay(
                                 }
                             }
 
-                            let cancel_btn = popover_btn(
-                                ui,
-                                "Cancel",
-                                Color32::TRANSPARENT,
-                                COLOR_CONTROL_BORDER,
-                                t.muted,
-                            );
+                            let cancel_btn = popover_btn(ui, t, "Cancel", ButtonVariant::Secondary);
                             if cancel_btn.clicked() {
                                 bar.close_overlay();
                             }
@@ -3090,10 +3073,9 @@ fn draw_open_overlay(
                             if active_turn {
                                 let keep_btn = popover_btn(
                                     ui,
+                                    t,
                                     "Stop, keep target frozen",
-                                    COLOR_CONTROL_FILL,
-                                    t.purple,
-                                    t.ink,
+                                    ButtonVariant::Primary,
                                 );
                                 if just_opened {
                                     keep_btn.request_focus();
@@ -3111,10 +3093,9 @@ fn draw_open_overlay(
 
                                 let kill_btn = popover_btn(
                                     ui,
+                                    t,
                                     "Stop and kill target",
-                                    COLOR_STOP_HOVER_FILL,
-                                    COLOR_DOT_RED,
-                                    t.ink,
+                                    ButtonVariant::Danger,
                                 );
                                 if kill_btn.clicked() {
                                     bar.close_overlay();
@@ -3127,23 +3108,17 @@ fn draw_open_overlay(
                                     );
                                 }
 
-                                let cancel_btn = popover_btn(
-                                    ui,
-                                    "Cancel",
-                                    Color32::TRANSPARENT,
-                                    COLOR_CONTROL_BORDER,
-                                    t.muted,
-                                );
+                                let cancel_btn =
+                                    popover_btn(ui, t, "Cancel", ButtonVariant::Secondary);
                                 if cancel_btn.clicked() {
                                     bar.close_overlay();
                                 }
                             } else {
                                 let kill_btn = popover_btn(
                                     ui,
+                                    t,
                                     "Kill and detach target(s)",
-                                    COLOR_STOP_HOVER_FILL,
-                                    COLOR_DOT_RED,
-                                    t.ink,
+                                    ButtonVariant::Danger,
                                 );
                                 if kill_btn.clicked() {
                                     bar.close_overlay();
@@ -3156,13 +3131,8 @@ fn draw_open_overlay(
                                     );
                                 }
 
-                                let cancel_btn = popover_btn(
-                                    ui,
-                                    "Cancel",
-                                    COLOR_CONTROL_FILL,
-                                    COLOR_CONTROL_BORDER_HOVER,
-                                    t.ink,
-                                );
+                                let cancel_btn =
+                                    popover_btn(ui, t, "Cancel", ButtonVariant::Secondary);
                                 if just_opened {
                                     cancel_btn.request_focus();
                                 }
@@ -3204,21 +3174,9 @@ fn popover_frame(_t: &Tokens) -> Frame {
         .inner_margin(Margin::same(12))
 }
 
-fn popover_btn(
-    ui: &mut Ui,
-    label: &str,
-    fill: Color32,
-    border: Color32,
-    text_color: Color32,
-) -> Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.0).color(text_color))
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(0.0, 28.0)),
-    )
-    .on_hover_cursor(CursorIcon::PointingHand)
+/// Popover action button: the shared kit button (chat control language).
+fn popover_btn(ui: &mut Ui, t: &Tokens, label: &str, variant: ButtonVariant) -> Response {
+    crate::shell::themed_button(ui, t, label, variant, true)
 }
 
 fn draw_mode_menu_item(

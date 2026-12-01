@@ -17,8 +17,8 @@ use eframe::egui::{
 };
 use eframe::epaint::{text::TextWrapping, CubicBezierShape};
 use egui_material_icons::icons::{
-    ICON_ADD, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_CONTENT_COPY, ICON_EXPAND_MORE, ICON_FULLSCREEN,
-    ICON_INFO, ICON_LOCK, ICON_LOCK_OPEN, ICON_REMOVE,
+    ICON_ADD, ICON_CHEVRON_RIGHT, ICON_EXPAND_MORE, ICON_FULLSCREEN, ICON_INFO, ICON_LOCK,
+    ICON_LOCK_OPEN, ICON_REMOVE,
 };
 use std::sync::Arc;
 
@@ -42,7 +42,10 @@ const POPOVER_SCROLL_FALLBACK_HEIGHT: f32 = 220.0;
 pub enum PopoverAction {
     Close,
     SelectCard(String),
-    ExpandGroupAndSelect { group: String, segment_id: String },
+    ExpandGroupAndSelect {
+        group: String,
+        segment_id: String,
+    },
     CopyId(String),
     InspectInMemory {
         addr: Option<u64>,
@@ -692,15 +695,7 @@ pub fn draw_header(
             } else {
                 format!("{past} past processes")
             };
-            let chip = egui::Button::new(RichText::new(text).size(11.0).color(t.ink))
-                .fill(t.purple.gamma_multiply(0.12))
-                .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.45)))
-                .corner_radius(10);
-            if ui
-                .add(chip)
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            {
+            if crate::shell::themed_selectable(ui, t, showing_past, &text, false).clicked() {
                 action = Some(ChromeAction::TogglePastProcesses);
             }
         }
@@ -815,8 +810,9 @@ pub fn draw_footer(
             (t.danger, "IR offline".to_string(), err)
         };
         Frame::NONE
-            .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.7)))
-            .corner_radius(12)
+            .fill(crate::shell::CONTROL_BG)
+            .stroke(Stroke::new(1.0_f32, crate::shell::CONTROL_BORDER))
+            .corner_radius(crate::shell::CONTROL_RADIUS)
             .inner_margin(Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -830,7 +826,11 @@ pub fn draw_footer(
             ui.label(RichText::new("truncated").color(t.amber).size(11.0));
         }
         if view.locked {
-            ui.label(RichText::new("locked").color(t.purple).size(11.0));
+            ui.label(
+                RichText::new("locked")
+                    .color(crate::chat::palette::VIOLET_TEXT)
+                    .size(11.0),
+            );
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -848,15 +848,16 @@ fn segmented_zoom_bar(ui: &mut Ui, t: &Tokens, view: &IrViewState) -> Option<Chr
         (FooterSegment::Fit, 28.0),
         (FooterSegment::Reset100, 48.0),
     ];
-    let height = 28.0;
+    // Chat control language: one bordered `CONTROL_BG` track, hover lift per segment.
+    let height = crate::shell::CONTROL_HEIGHT;
     let width: f32 = segments.iter().map(|(_, w)| w).sum();
     let (bar, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter().clone();
     painter.rect(
         bar,
-        CornerRadius::same(6),
-        t.bg_panel,
-        Stroke::new(1.0_f32, t.border),
+        CornerRadius::same(crate::shell::CONTROL_RADIUS),
+        crate::shell::CONTROL_BG,
+        Stroke::new(1.0_f32, crate::shell::CONTROL_BORDER),
         StrokeKind::Inside,
     );
 
@@ -867,17 +868,18 @@ fn segmented_zoom_bar(ui: &mut Ui, t: &Tokens, view: &IrViewState) -> Option<Chr
         let resp = ui
             .interact(rect, ui.id().with(("ir_zoom_bar", i)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
+        let inner_r = crate::shell::CONTROL_RADIUS - 1;
         let corner = CornerRadius {
-            nw: if i == 0 { 5 } else { 0 },
-            sw: if i == 0 { 5 } else { 0 },
-            ne: if i + 1 == segments.len() { 5 } else { 0 },
-            se: if i + 1 == segments.len() { 5 } else { 0 },
+            nw: if i == 0 { inner_r } else { 0 },
+            sw: if i == 0 { inner_r } else { 0 },
+            ne: if i + 1 == segments.len() { inner_r } else { 0 },
+            se: if i + 1 == segments.len() { inner_r } else { 0 },
         };
         let locked = matches!(segment, FooterSegment::Lock) && view.locked;
         if locked {
-            painter.rect_filled(rect.shrink(1.0), corner, t.purple.gamma_multiply(0.14));
+            painter.rect_filled(rect.shrink(1.0), corner, crate::shell::CONTROL_SELECTED_BG);
         } else if resp.hovered() {
-            painter.rect_filled(rect.shrink(1.0), corner, t.bg_elevated);
+            painter.rect_filled(rect.shrink(1.0), corner, crate::shell::CONTROL_HOVER_BG);
         }
         let (label, font, color, tip, chrome) = match segment {
             FooterSegment::Lock => (
@@ -888,7 +890,11 @@ fn segmented_zoom_bar(ui: &mut Ui, t: &Tokens, view: &IrViewState) -> Option<Chr
                 }
                 .to_string(),
                 FontId::proportional(14.0),
-                if view.locked { t.purple } else { t.muted },
+                if view.locked {
+                    crate::chat::palette::VIOLET_TEXT
+                } else {
+                    t.muted
+                },
                 if view.locked {
                     "Unlock layout (L)"
                 } else {
@@ -937,7 +943,7 @@ fn segmented_zoom_bar(ui: &mut Ui, t: &Tokens, view: &IrViewState) -> Option<Chr
                     Pos2::new(rect.right(), bar.top() + 1.0),
                     Pos2::new(rect.right(), bar.bottom() - 1.0),
                 ],
-                Stroke::new(1.0_f32, t.border.gamma_multiply(0.7)),
+                Stroke::new(1.0_f32, crate::shell::CONTROL_BORDER),
             );
         }
         if resp.on_hover_text(tip).clicked() {
@@ -1066,9 +1072,22 @@ pub fn draw_selection_popover(
                         );
                         badge(ui, accent, &card.display.badge);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let close = egui::Button::new(icons::glyph(ICON_CLOSE, 14.0, t.muted))
-                                .frame(false);
-                            if ui.add(close).on_hover_text("Close (Esc)").clicked() {
+                            if crate::shell::themed_icon_button(
+                                ui,
+                                t,
+                                "Close (Esc)",
+                                true,
+                                |p, c, col| {
+                                    crate::chat::palette::paint_glyph_icon(
+                                        p,
+                                        c,
+                                        crate::chat::palette::GlyphIcon::Close,
+                                        col,
+                                    )
+                                },
+                            )
+                            .clicked()
+                            {
                                 action = Some(PopoverAction::Close);
                             }
                         });
@@ -1162,18 +1181,7 @@ fn popover_body(ui: &mut Ui, t: &Tokens, g: &LaidGraph, card: &LaidCard) -> Opti
             .get("addr")
             .or_else(|| card.props.get("start"))
             .and_then(|v| v.as_u64());
-        let btn = egui::Button::new(
-            RichText::new("Inspect in Memory")
-                .size(11.0)
-                .color(t.cyan),
-        )
-        .fill(t.cyan.gamma_multiply(0.14))
-        .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.6)))
-        .corner_radius(CornerRadius::same(4))
-        .min_size(Vec2::new(0.0, 22.0));
-        if ui
-            .add(btn)
-            .on_hover_cursor(CursorIcon::PointingHand)
+        if crate::shell::themed_secondary_button(ui, t, "Inspect in Memory", true)
             .on_hover_text("Open this node in the Memory tab")
             .clicked()
         {
@@ -1188,8 +1196,11 @@ fn popover_body(ui: &mut Ui, t: &Tokens, g: &LaidGraph, card: &LaidCard) -> Opti
 
     section_label(ui, t, "ID");
     ui.horizontal(|ui| {
-        let copy = egui::Button::new(icons::glyph(ICON_CONTENT_COPY, 13.0, t.muted)).frame(false);
-        if ui.add(copy).on_hover_text("Copy id").clicked() {
+        if crate::shell::themed_icon_button(ui, t, "Copy id", true, |p, c, col| {
+            crate::chat::palette::paint_glyph_icon(p, c, crate::chat::palette::GlyphIcon::Copy, col)
+        })
+        .clicked()
+        {
             action = Some(PopoverAction::CopyId(node_id.clone()));
         }
         ui.add(
