@@ -14,7 +14,7 @@ use super::layout::Tier;
 use super::ComposerIntent;
 use crate::theme::Tokens;
 use crate::transport::RunState;
-use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, Align, Color32, Layout, Rect, RichText, Sense, Ui, Vec2};
 use std::collections::VecDeque;
 
 const HEADER_H: f32 = 22.0;
@@ -476,14 +476,9 @@ fn row_actions_width(tier: Tier) -> f32 {
     }
 }
 
+/// Queue row action: the chat's own subtle button (transparent, `SURFACE_2` on hover).
 fn small_button(ui: &mut Ui, _t: &Tokens, text: &str, color: Color32) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(text).color(color).size(11.0))
-            .fill(super::palette::SURFACE_2)
-            .stroke(Stroke::NONE)
-            .corner_radius(super::palette::R_CHIP)
-            .min_size(Vec2::new(0.0, 20.0)),
-    )
+    super::palette::subtle_icon_button(ui, None, text, color)
 }
 
 #[cfg(test)]
