@@ -173,7 +173,7 @@ impl Flow {
 pub(crate) fn status_line(ui: &mut egui::Ui, t: &Tokens, job: &Job, busy_text: &str) {
     if job.busy() {
         ui.horizontal(|ui| {
-            ui.add(egui::Spinner::new().size(12.0).color(t.purple));
+            ui.add(egui::Spinner::new().size(12.0).color(crate::shell::ACCENT));
             ui.label(egui::RichText::new(busy_text).size(12.0).color(t.muted));
         });
     } else if let Some(e) = job.error() {

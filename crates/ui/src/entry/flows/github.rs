@@ -9,6 +9,7 @@ use super::clone::{parse_clone_url, validate_branch, AuthSource};
 use super::{FlowAction, FlowEnv};
 use crate::entry::sheet::{self, Job, JobEvent};
 use crate::github::{self, GhAuthStatus, GithubRepo, RepoFilter, RepoScope, TransientToken};
+use crate::shell::{self, TextInputOptions};
 use crate::theme::Tokens;
 use eframe::egui::{self, RichText, Ui};
 
@@ -328,14 +329,14 @@ impl GithubFlow {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&self.session_text).size(12.5).color(t.ink));
                     if self.session_busy {
-                        ui.add(egui::Spinner::new().size(12.0).color(t.purple));
+                        ui.add(egui::Spinner::new().size(12.0).color(shell::ACCENT));
                     } else if self.session_connected {
-                        if ui.button("Disconnect").clicked() {
+                        if shell::themed_secondary_button(ui, t, "Disconnect", true).clicked() {
                             self.session_busy = true;
                             self.session_error = None;
                             out.push(FlowAction::DisconnectSession);
                         }
-                    } else if ui.button("Connect").clicked() {
+                    } else if shell::themed_secondary_button(ui, t, "Connect", true).clicked() {
                         if let Some(action) = self.connect_clicked() {
                             out.push(action);
                         }
@@ -369,7 +370,7 @@ impl GithubFlow {
         match self.status.clone() {
             None => {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(12.0).color(t.purple));
+                    ui.add(egui::Spinner::new().size(12.0).color(shell::ACCENT));
                     ui.label(
                         RichText::new("Checking the GitHub CLI sign-in...")
                             .size(12.5)
@@ -384,13 +385,7 @@ impl GithubFlow {
                             .size(13.0)
                             .color(t.ink),
                     );
-                    if ui
-                        .add_enabled(
-                            !self.loading,
-                            egui::Button::new(RichText::new("Refresh").color(t.cyan)).frame(false),
-                        )
-                        .clicked()
-                    {
+                    if shell::themed_ghost_button(ui, t, "Refresh", !self.loading).clicked() {
                         out.extend(self.list_action());
                     }
                 });
@@ -434,10 +429,14 @@ impl GithubFlow {
         out: &mut Vec<FlowAction>,
     ) {
         let busy = self.job.busy();
-        ui.add(
-            egui::TextEdit::singleline(&mut self.query)
-                .hint_text("Search repositories")
-                .desired_width(f32::INFINITY),
+        let w = ui.available_width();
+        shell::themed_search_input(
+            ui,
+            t,
+            "github_repo_search",
+            &mut self.query,
+            "Search repositories",
+            w,
         );
         ui.horizontal(|ui| {
             let changed = sheet::segmented(
@@ -447,7 +446,7 @@ impl GithubFlow {
                 &[(Scope::Mine, "Mine"), (Scope::Org, "Org")],
                 !busy,
             );
-            ui.checkbox(&mut self.private_only, "Private");
+            shell::themed_checkbox(ui, t, &mut self.private_only, "Private");
             if changed {
                 self.selected = None;
                 self.repos.clear();
@@ -458,15 +457,20 @@ impl GithubFlow {
         });
         if self.scope == Scope::Org {
             ui.horizontal(|ui| {
-                let enter = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.org)
-                            .hint_text("Organization, e.g. rust-lang")
-                            .desired_width((ui.available_width() - 60.0).max(80.0)),
-                    )
-                    .lost_focus()
+                let org_w = (ui.available_width() - 60.0).max(80.0);
+                let enter = shell::themed_text_input(
+                    ui,
+                    t,
+                    "github_org",
+                    &mut self.org,
+                    TextInputOptions::new("Organization, e.g. rust-lang", org_w),
+                )
+                .text_response
+                .lost_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("List").clicked() || enter) && !self.loading {
+                if (shell::themed_secondary_button(ui, t, "List", true).clicked() || enter)
+                    && !self.loading
+                {
                     out.extend(self.list_action());
                 }
             });
@@ -480,7 +484,7 @@ impl GithubFlow {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 if self.loading {
-                    ui.add(egui::Spinner::new().size(12.0).color(t.purple));
+                    ui.add(egui::Spinner::new().size(12.0).color(shell::ACCENT));
                 } else if rows.is_empty() {
                     ui.label(
                         RichText::new("No repositories match.")
@@ -495,20 +499,10 @@ impl GithubFlow {
                         text.push_str("   private");
                     }
                     let resp = ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(RichText::new(text).size(12.5).color(if sel {
-                                t.ink
-                            } else {
-                                t.muted
-                            }))
-                            .fill(if sel {
-                                crate::entry::SELECTED_FILL
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            })
-                            .stroke(egui::Stroke::NONE),
-                        )
+                        .add_enabled_ui(!busy, |ui| {
+                            shell::themed_selectable(ui, t, sel, &text, true)
+                        })
+                        .inner
                         .on_hover_text(r.description.clone().unwrap_or_default());
                     if resp.clicked() {
                         self.selected = Some(r.name_with_owner.clone());
@@ -518,9 +512,7 @@ impl GithubFlow {
                 if !self.loading
                     && self.repos.len() >= self.limit
                     && self.limit < LIST_MAX
-                    && ui
-                        .button(RichText::new("Load more").color(t.cyan))
-                        .clicked()
+                    && shell::themed_ghost_button(ui, t, "Load more", true).clicked()
                 {
                     self.limit = (self.limit + LIST_STEP).min(LIST_MAX);
                     out.extend(self.list_action());
@@ -533,13 +525,15 @@ impl GithubFlow {
             .and_then(|s| self.repos.iter().find(|r| r.name_with_owner == s))
             .and_then(|r| r.default_branch.clone())
             .unwrap_or_else(|| "Default branch".into());
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut self.branch)
-                    .hint_text(default_branch)
-                    .desired_width(f32::INFINITY),
-            )
-            .changed()
+        if sheet::text_field(
+            ui,
+            t,
+            "github_branch",
+            &mut self.branch,
+            TextInputOptions::new(&default_branch, w),
+            true,
+        )
+        .changed()
         {
             self.job.apply(JobEvent::Edit);
         }
@@ -572,57 +566,54 @@ impl GithubFlow {
         env: &FlowEnv<'_>,
         out: &mut Vec<FlowAction>,
     ) {
-        if ui
-            .button(RichText::new("Check again").color(t.cyan))
-            .clicked()
-        {
+        if shell::themed_secondary_button(ui, t, "Check again", true).clicked() {
             self.status = None;
             out.push(FlowAction::GhStatus);
         }
         ui.add_space(4.0);
+        let w = ui.available_width();
         sheet::field_label(ui, t, "REPOSITORY");
-        let mut edited = ui
-            .add(
-                egui::TextEdit::singleline(&mut self.manual)
-                    .hint_text("owner/repo or https://github.com/owner/repo")
-                    .desired_width(f32::INFINITY),
-            )
-            .changed();
+        let mut edited = sheet::text_field(
+            ui,
+            t,
+            "github_manual_repo",
+            &mut self.manual,
+            TextInputOptions::new("owner/repo or https://github.com/owner/repo", w),
+            true,
+        )
+        .changed();
         sheet::field_label(ui, t, "BRANCH (OPTIONAL)");
-        edited |= ui
-            .add(
-                egui::TextEdit::singleline(&mut self.branch)
-                    .hint_text("Default branch")
-                    .desired_width(f32::INFINITY),
-            )
-            .changed();
+        edited |= sheet::text_field(
+            ui,
+            t,
+            "github_manual_branch",
+            &mut self.branch,
+            TextInputOptions::new("Default branch", w),
+            true,
+        )
+        .changed();
         sheet::field_label(ui, t, "TOKEN (PRIVATE REPOSITORIES ONLY)");
-        let pat_id = egui::Id::new(PAT_ID);
+        // `themed_text_input` keys its editor on `ui.make_persistent_id(PAT_ID)`.
+        let pat_id = ui.make_persistent_id(PAT_ID);
         if std::mem::take(&mut self.wipe_editor) {
             egui::text_edit::TextEditState::default().store(ui.ctx(), pat_id);
         }
-        edited |= ui
-            .add(
-                egui::TextEdit::singleline(&mut self.pat)
-                    .id(pat_id)
-                    .password(true)
-                    .hint_text("Used for this clone only, then wiped")
-                    .desired_width(f32::INFINITY),
-            )
-            .changed();
+        edited |= shell::themed_text_input(
+            ui,
+            t,
+            PAT_ID,
+            &mut self.pat,
+            TextInputOptions::new("Used for this clone only, then wiped", w).password(true),
+        )
+        .text_response
+        .changed();
         if edited {
             self.job.apply(JobEvent::Edit);
         }
         if let Some(e) = self.job.error() {
             ui.label(RichText::new(e).size(12.0).color(t.danger));
         }
-        if ui
-            .add(
-                egui::Button::new(RichText::new("Clone a public URL instead").color(t.cyan))
-                    .frame(false),
-            )
-            .clicked()
-        {
+        if shell::themed_ghost_button(ui, t, "Clone a public URL instead", true).clicked() {
             out.push(self.public_shortcut());
         }
         if !env.can_submit {
@@ -681,6 +672,42 @@ mod tests {
             });
         });
         actions
+    }
+
+    #[test]
+    fn one_shot_token_field_is_a_masked_kit_input() {
+        let mut f = GithubFlow::new();
+        f.on_status(GhAuthStatus::GhNotInstalled);
+        f.set_pat("ghp_FixtureOnly0");
+        let ctx = egui::Context::default();
+        let env = FlowEnv::test();
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    f.show(ui, &Tokens::default(), &env);
+                });
+            }));
+        }
+        let out = out.unwrap();
+        for c in &out.shapes {
+            if let egui::epaint::Shape::Text(ts) = &c.shape {
+                assert!(
+                    !ts.galley.text().contains("FixtureOnly"),
+                    "token painted in clear: {:?}",
+                    ts.galley.text()
+                );
+            }
+        }
+        let rects = crate::entry::sheet::rect_shapes(&out.shapes);
+        assert!(
+            crate::entry::sheet::has_kit_frame(&rects, shell::INPUT_BG, shell::CONTROL_HEIGHT),
+            "fields use the kit input frame"
+        );
+        assert!(
+            crate::entry::sheet::has_kit_frame(&rects, shell::CONTROL_BG, shell::CONTROL_HEIGHT),
+            "Check again / Cancel use the kit secondary button"
+        );
     }
 
     #[test]

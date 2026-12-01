@@ -10,6 +10,7 @@ use crate::app_state::ProjectSpec;
 use crate::entry::recents::{rel_time, ProjectList, SandboxProject};
 use crate::entry::sheet::{self, Job, JobEvent};
 use crate::entry::{fit_text, Elide, HOVER_FILL};
+use crate::shell::{self, TextInputOptions};
 use crate::theme::Tokens;
 use eframe::egui::{self, Align2, CornerRadius, FontId, Key, Pos2, RichText, Sense, Ui, Vec2};
 use std::path::PathBuf;
@@ -205,19 +206,17 @@ impl OpenProjectFlow {
         let mut commit = false;
         ui.horizontal(|ui| {
             let w = (ui.available_width() - browse_w).max(80.0);
-            let resp = ui.add_enabled(
+            let resp = sheet::text_field(
+                ui,
+                t,
+                "open_project_path",
+                &mut self.path_text,
+                TextInputOptions::new("Paste a folder path, or drop a folder here", w),
                 !busy,
-                egui::TextEdit::singleline(&mut self.path_text)
-                    .hint_text("Paste a folder path, or drop a folder here")
-                    .desired_width(w),
             );
             commit = resp.lost_focus();
             if local::PICKER_AVAILABLE
-                && ui
-                    .add_enabled(
-                        !busy && !self.picking,
-                        egui::Button::new(RichText::new("Browse...").color(t.cyan)).frame(false),
-                    )
+                && shell::themed_secondary_button(ui, t, "Browse...", !busy && !self.picking)
                     .clicked()
             {
                 out.push(FlowAction::Browse);
@@ -247,7 +246,7 @@ impl OpenProjectFlow {
 
         if self.job.phase == sheet::JobPhase::Validating {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(12.0).color(t.purple));
+                ui.add(egui::Spinner::new().size(12.0).color(shell::ACCENT));
                 ui.label(
                     RichText::new("Checking the folder...")
                         .size(12.0)
@@ -280,13 +279,17 @@ impl OpenProjectFlow {
             ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
             ui.add_space(4.0);
             sheet::field_label(ui, t, "NAME");
-            let resp = ui.add_enabled(
+            let w = ui.available_width();
+            let resp = sheet::text_field(
+                ui,
+                t,
+                "open_project_name",
+                &mut self.name,
+                TextInputOptions::new("", w),
                 !busy,
-                egui::TextEdit::singleline(&mut self.name)
-                    .char_limit(super::new_project::NAME_MAX)
-                    .desired_width(f32::INFINITY),
             );
             if resp.changed() {
+                sheet::clamp_chars(&mut self.name, super::new_project::NAME_MAX);
                 self.name_touched = true;
                 self.job.apply(JobEvent::Edit);
             }
@@ -344,12 +347,7 @@ impl OpenProjectFlow {
         ui.horizontal(|ui| {
             sheet::field_label(ui, t, "PROJECTS IN THE SANDBOX");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        !self.sandbox.loading && !busy,
-                        egui::Button::new(RichText::new("Refresh").size(12.0).color(t.cyan))
-                            .frame(false),
-                    )
+                if shell::themed_ghost_button(ui, t, "Refresh", !self.sandbox.loading && !busy)
                     .clicked()
                 {
                     out.push(FlowAction::RefreshSandbox);
@@ -429,7 +427,11 @@ fn sandbox_row(
     let openable = p.exists_on_disk && env.can_submit && !busy;
     let painter = ui.painter();
     if resp.hovered() && openable {
-        painter.rect_filled(rect, CornerRadius::same(4), HOVER_FILL);
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(crate::entry::ROW_RADIUS),
+            HOVER_FILL,
+        );
     }
     let y = rect.center().y;
     let mut right = rect.max.x - 8.0;
