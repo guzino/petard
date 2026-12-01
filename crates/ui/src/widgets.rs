@@ -5,10 +5,11 @@
 //! future forms.
 //!
 //! All primitives follow Petard's islands rules (`docs/islands-design-guideline.md`):
-//! - Controls sit inside `#09090C` matte islands using `#11151E` (`CONTROL_BG`) tonal fills.
-//! - Zero border stroke (`Stroke::NONE`) at rest; a crisp 1 pt purple ring (`ACCENT * 0.85`)
-//!   appears only when focused or open.
-//! - Shared `ISLAND_RADIUS` (8 pt) corners and `CONTROL_HEIGHT` (28 pt) single-line rhythm.
+//! - Same control language as the Agents chat (`crate::chat::palette`): `CONTROL_BG`
+//!   (`SURFACE_2`) fills with a 1 pt `CONTROL_BORDER`, lighter fill + border on hover, and an
+//!   `ACCENT_FOCUS` border when focused or open (`shell::paint_control_border`).
+//! - Text inputs sit on `INPUT_BG` (`SURFACE_1`) with the same border rules.
+//! - Shared `CONTROL_RADIUS` (7 pt) corners and `CONTROL_HEIGHT` (27 pt) single-line rhythm.
 
 use crate::icons::{self, ChevronDir};
 use crate::shell::{
@@ -86,7 +87,7 @@ pub struct TextInputResponse {
 
 /// Reusable islands-themed single-line text or password input.
 ///
-/// Renders a `#11151E` tonal pill with `Stroke::NONE` at rest, hover lift `#151A25`, and a 1 pt
+/// Renders an `INPUT_BG` field with the shared 1 pt control border (lighter on hover) and a 1 pt
 /// purple focus ring when focused. Generalizes `shell::themed_search_input` for general forms.
 pub fn themed_text_input(
     ui: &mut Ui,
@@ -340,10 +341,10 @@ pub struct SegmentedResponse {
     pub segment_rects: Vec<Rect>,
 }
 
-/// Borderless tonal mutual-exclusion segmented control.
+/// Tonal mutual-exclusion segmented control.
 ///
-/// Renders a `#11151E` container pill (`CornerRadius::same(CONTROL_RADIUS)`, `Stroke::NONE`) with
-/// a `#231E4A` selected segment pill. Automatically switches to `short_label` when full labels
+/// Renders a `CONTROL_BG` track with the shared control border and a `CONTROL_SELECTED_BG`
+/// selected segment pill. Automatically switches to `short_label` when full labels
 /// exceed available width (attaching the full label as a tooltip) and wraps cleanly onto a second
 /// row inside the container when narrow viewports cannot fit all segments on one line.
 pub fn themed_segmented_control<T: Copy + PartialEq>(
@@ -553,11 +554,11 @@ pub struct DropdownResponse {
     pub open: bool,
 }
 
-/// Borderless tonal select menu replacing raw `egui::ComboBox`.
+/// Tonal select menu replacing raw `egui::ComboBox`.
 ///
-/// Trigger pill uses `#11151E` (`CONTROL_BG`), `Stroke::NONE` at rest, purple focus/open ring,
-/// and a crisp geometric chevron. Popup menu floats without outer borders and highlights the
-/// selected option with `#231E4A` and a trailing geometric checkmark.
+/// Trigger pill uses `CONTROL_BG` with the shared control border (violet when open/focused)
+/// and a crisp geometric chevron. The popup menu highlights the selected option with
+/// `CONTROL_SELECTED_BG` and a trailing geometric checkmark.
 pub fn themed_dropdown(
     ui: &mut Ui,
     t: &Tokens,
@@ -729,7 +730,8 @@ pub fn themed_dropdown(
 
 /// Reusable islands-themed button (`Primary`, `Secondary`, or `Danger`).
 ///
-/// Zero border at rest (`Stroke::NONE`), `ISLAND_RADIUS` corners, purple focus ring when focused.
+/// Chat control language: `CONTROL_RADIUS` corners, 1 pt border (soft violet on primary, crimson
+/// on danger, `CONTROL_BORDER` on secondary), `ACCENT_FOCUS` border when focused.
 pub fn themed_button(
     ui: &mut Ui,
     t: &Tokens,
@@ -831,17 +833,17 @@ pub fn themed_button(
     resp
 }
 
-/// Primary call-to-action button (purple fill, zero border at rest).
+/// Primary call-to-action button (`ACCENT` fill, soft violet border).
 pub fn themed_primary_button(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) -> Response {
     themed_button(ui, t, label, ButtonVariant::Primary, enabled)
 }
 
-/// Secondary tonal button (`#11151E` fill, zero border at rest).
+/// Secondary tonal button (`CONTROL_BG` fill, `CONTROL_BORDER`).
 pub fn themed_secondary_button(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) -> Response {
     themed_button(ui, t, label, ButtonVariant::Secondary, enabled)
 }
 
-/// Destructive tonal button (crimson tint, zero border at rest).
+/// Destructive tonal button (crimson tint fill and border).
 pub fn themed_danger_button(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) -> Response {
     themed_button(ui, t, label, ButtonVariant::Danger, enabled)
 }
@@ -980,7 +982,7 @@ pub fn themed_slider_i32(
     resp
 }
 
-/// Unified islands-themed integer stepper pill (`-  value  +`) with zero borders at rest.
+/// Unified integer stepper pill (`-  value  +`) with the shared control border.
 ///
 /// Replaces raw `-`/`+` button clusters and raw `egui::DragValue` controls.
 pub fn themed_stepper_i32(
