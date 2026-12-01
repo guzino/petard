@@ -39,35 +39,70 @@ pub const SUBHEADER_ISLAND_H: f32 = 38.0;
 
 /// Base obsidian-silk shell fill (`#131419`), lifted above `#09090C` recessed matte islands.
 pub const SHELL_BG: Color32 = Color32::from_rgb(0x13, 0x14, 0x19);
-/// Soft dark tonal fill for reusable islands controls, subtly lifted above `#09090C` islands.
-pub const CONTROL_BG: Color32 = Color32::from_rgb(0x11, 0x15, 0x1E);
-/// Subtle hover lift for reusable islands controls when idle.
-pub const CONTROL_HOVER_BG: Color32 = Color32::from_rgb(0x15, 0x1A, 0x25);
-/// Pressed / active tonal fill for reusable islands controls.
-pub const CONTROL_ACTIVE_BG: Color32 = Color32::from_rgb(0x1B, 0x21, 0x30);
-/// Disabled tonal fill for reusable islands controls.
-pub const CONTROL_DISABLED_BG: Color32 = Color32::from_rgb(0x0E, 0x11, 0x18);
-/// Borderless purple-tinted fill for selected pills (rail rows, segmented controls, dropdown rows).
-pub const CONTROL_SELECTED_BG: Color32 = Color32::from_rgb(0x23, 0x1E, 0x4A);
-/// Comfortable single-line height shared across islands controls.
-pub const CONTROL_HEIGHT: f32 = 28.0;
+// ── Shared control language (mirrors the Agents chat: `crate::chat::palette`) ─────────────
+// Buttons, dropdown triggers, steppers and segmented tracks: `SURFACE_2` fill with a 1 px
+// `DOT_SEP` border, a lighter fill + border on hover, violet border when focused or open.
+// Text inputs sit one step lower (`SURFACE_1`) with the same border rules.
 
-/// Soft dark tonal fill for reusable themed search fields, subtly lifted above `#09090C` islands
-/// (matches the Chat composer idle dark pill aesthetic).
-pub const SEARCH_INPUT_BG: Color32 = CONTROL_BG;
-/// Subtle hover lift for the themed search field when idle.
-pub const SEARCH_INPUT_HOVER_BG: Color32 = CONTROL_HOVER_BG;
-/// Rounded pill corner radius for themed search fields.
-pub const SEARCH_INPUT_RADIUS: u8 = ISLAND_RADIUS;
-/// Comfortable single-line height for themed search fields.
+/// Rest fill for controls (`#171A25`, chat `SURFACE_2`).
+pub const CONTROL_BG: Color32 = crate::chat::palette::SURFACE_2;
+/// Hover fill for controls (`#202433`, chat `SURFACE_3`).
+pub const CONTROL_HOVER_BG: Color32 = crate::chat::palette::SURFACE_3;
+/// Pressed fill for controls (`#242737`, chat `BTN_HOVER`).
+pub const CONTROL_ACTIVE_BG: Color32 = crate::chat::palette::BTN_HOVER;
+/// Disabled fill for controls (`#11131B`, chat `SURFACE_1`).
+pub const CONTROL_DISABLED_BG: Color32 = crate::chat::palette::SURFACE_1;
+/// Selected pill / row fill (`#272045`, chat `VIOLET_TINT_HI`).
+pub const CONTROL_SELECTED_BG: Color32 = crate::chat::palette::VIOLET_TINT_HI;
+/// 1 px control border at rest (`#2D3247`, chat `DOT_SEP`).
+pub const CONTROL_BORDER: Color32 = crate::chat::palette::DOT_SEP;
+/// 1 px control border on hover (`#3E4560`).
+pub const CONTROL_BORDER_HOVER: Color32 = Color32::from_rgb(0x3E, 0x45, 0x60);
+/// Fill for text inputs (`#11131B`, chat `SURFACE_1`).
+pub const INPUT_BG: Color32 = crate::chat::palette::SURFACE_1;
+/// Control corner radius (chat `R_CTRL`).
+pub const CONTROL_RADIUS: u8 = 7;
+/// Single-line control height (chat header / composer pills).
+pub const CONTROL_HEIGHT: f32 = 27.0;
+/// Accent for primary actions, on-states, focus (chat `VIOLET`).
+pub const ACCENT: Color32 = crate::chat::palette::VIOLET;
+pub const ACCENT_HOVER: Color32 = crate::chat::palette::VIOLET_HOVER;
+/// Focus / open border.
+pub const ACCENT_FOCUS: Color32 = Color32::from_rgb(0x8D, 0x63, 0xFF);
+
+/// Fill for themed search fields (same as text inputs).
+pub const SEARCH_INPUT_BG: Color32 = INPUT_BG;
+/// Hover fill for themed search fields.
+pub const SEARCH_INPUT_HOVER_BG: Color32 = INPUT_BG;
+/// Corner radius for themed search fields.
+pub const SEARCH_INPUT_RADIUS: u8 = CONTROL_RADIUS;
+/// Single-line height for themed search fields.
 pub const SEARCH_INPUT_HEIGHT: f32 = CONTROL_HEIGHT;
+
+/// Paints the chat-style 1 px control border: violet when focused/open, lighter on hover.
+pub fn paint_control_border(ui: &egui::Ui, rect: Rect, hovered: bool, focused: bool) {
+    let color = if focused {
+        ACCENT_FOCUS
+    } else if hovered {
+        CONTROL_BORDER_HOVER
+    } else {
+        CONTROL_BORDER
+    };
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(CONTROL_RADIUS),
+        Stroke::new(1.0_f32, color),
+        StrokeKind::Inside,
+    );
+}
 
 #[allow(unused_imports)]
 pub use crate::widgets::{
-    themed_button, themed_danger_button, themed_dropdown, themed_primary_button,
-    themed_secondary_button, themed_segmented_control, themed_slider_i32, themed_stepper_i32,
-    themed_text_input, themed_toggle, ButtonVariant, DropdownOption, DropdownResponse,
-    SegmentOption, SegmentedResponse, TextInputOptions, TextInputResponse,
+    themed_button, themed_checkbox, themed_danger_button, themed_dropdown, themed_ghost_button,
+    themed_icon_button, themed_primary_button, themed_secondary_button, themed_segmented_control,
+    themed_selectable, themed_slider_i32, themed_stepper_i32, themed_text_area, themed_text_input,
+    themed_toggle, ButtonVariant, DropdownOption, DropdownResponse, SegmentOption,
+    SegmentedResponse, TextInputOptions, TextInputResponse,
 };
 
 /// Subdivided grid columns for the cached obsidian-silk backdrop mesh.

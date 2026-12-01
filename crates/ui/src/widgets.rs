@@ -6,14 +6,15 @@
 //!
 //! All primitives follow Petard's islands rules (`docs/islands-design-guideline.md`):
 //! - Controls sit inside `#09090C` matte islands using `#11151E` (`CONTROL_BG`) tonal fills.
-//! - Zero border stroke (`Stroke::NONE`) at rest; a crisp 1 pt purple ring (`t.purple * 0.85`)
+//! - Zero border stroke (`Stroke::NONE`) at rest; a crisp 1 pt purple ring (`ACCENT * 0.85`)
 //!   appears only when focused or open.
 //! - Shared `ISLAND_RADIUS` (8 pt) corners and `CONTROL_HEIGHT` (28 pt) single-line rhythm.
 
 use crate::icons::{self, ChevronDir};
 use crate::shell::{
-    CONTROL_ACTIVE_BG, CONTROL_BG, CONTROL_DISABLED_BG, CONTROL_HEIGHT, CONTROL_HOVER_BG,
-    CONTROL_SELECTED_BG, ISLAND_RADIUS, SHELL_BG,
+    paint_control_border, ACCENT, ACCENT_FOCUS, ACCENT_HOVER, CONTROL_ACTIVE_BG, CONTROL_BG,
+    CONTROL_DISABLED_BG, CONTROL_HEIGHT, CONTROL_HOVER_BG, CONTROL_RADIUS, CONTROL_SELECTED_BG,
+    INPUT_BG, SHELL_BG,
 };
 use crate::theme::Tokens;
 use eframe::egui::{
@@ -182,22 +183,10 @@ pub fn themed_text_input(
 
     let has_focus = ui.memory(|m| m.has_focus(edit_id));
     let hovered = outer_resp.hovered() || text_response.hovered() || ui.rect_contains_pointer(rect);
-    let fill = if has_focus || !hovered {
-        CONTROL_BG
-    } else {
-        CONTROL_HOVER_BG
-    };
-    let radius = CornerRadius::same(ISLAND_RADIUS);
+    let radius = CornerRadius::same(CONTROL_RADIUS);
     ui.painter()
-        .set(bg_idx, Shape::rect_filled(rect, radius, fill));
-    if has_focus {
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
-            StrokeKind::Inside,
-        );
-    }
+        .set(bg_idx, Shape::rect_filled(rect, radius, INPUT_BG));
+    paint_control_border(ui, rect, hovered, has_focus);
 
     TextInputResponse {
         rect,
@@ -259,9 +248,9 @@ pub fn themed_toggle(
         );
         let track_fill = if *checked {
             if hovered {
-                Color32::from_rgb(0x8D, 0x70, 0xFF)
+                ACCENT_HOVER
             } else {
-                t.purple
+                ACCENT
             }
         } else if hovered {
             CONTROL_HOVER_BG
@@ -275,7 +264,7 @@ pub fn themed_toggle(
             ui.painter().rect_stroke(
                 track_rect.expand(1.0),
                 CornerRadius::same((TRACK_H * 0.5 + 1.0) as u8),
-                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
+                Stroke::new(1.0_f32, ACCENT_FOCUS),
                 StrokeKind::Inside,
             );
         }
@@ -353,7 +342,7 @@ pub struct SegmentedResponse {
 
 /// Borderless tonal mutual-exclusion segmented control.
 ///
-/// Renders a `#11151E` container pill (`CornerRadius::same(ISLAND_RADIUS)`, `Stroke::NONE`) with
+/// Renders a `#11151E` container pill (`CornerRadius::same(CONTROL_RADIUS)`, `Stroke::NONE`) with
 /// a `#231E4A` selected segment pill. Automatically switches to `short_label` when full labels
 /// exceed available width (attaching the full label as a tooltip) and wraps cleanly onto a second
 /// row inside the container when narrow viewports cannot fit all segments on one line.
@@ -442,9 +431,10 @@ pub fn themed_segmented_control<T: Copy + PartialEq>(
 
     let (rect, _) = ui.allocate_exact_size(Vec2::new(container_w, container_h), Sense::hover());
     let base_id = ui.make_persistent_id(id_salt);
-    let radius = CornerRadius::same(ISLAND_RADIUS);
+    let radius = CornerRadius::same(CONTROL_RADIUS);
     if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(rect, radius, CONTROL_BG);
+        paint_control_border(ui, rect, false, false);
     }
 
     let mut changed = false;
@@ -511,7 +501,7 @@ pub fn themed_segmented_control<T: Copy + PartialEq>(
                     ui.painter().rect_stroke(
                         seg_rect,
                         CornerRadius::same(6),
-                        Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
+                        Stroke::new(1.0_f32, ACCENT_FOCUS),
                         StrokeKind::Inside,
                     );
                 }
@@ -602,7 +592,7 @@ pub fn themed_dropdown(
         .find(|o| o.value == selected.as_str())
         .map_or(selected.as_str(), |o| o.label);
 
-    let radius = CornerRadius::same(ISLAND_RADIUS);
+    let radius = CornerRadius::same(CONTROL_RADIUS);
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let fill = if hovered && !is_open {
@@ -611,14 +601,7 @@ pub fn themed_dropdown(
             CONTROL_BG
         };
         ui.painter().rect_filled(rect, radius, fill);
-        if is_open || resp.has_focus() {
-            ui.painter().rect_stroke(
-                rect,
-                radius,
-                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
-                StrokeKind::Inside,
-            );
-        }
+        paint_control_border(ui, rect, hovered, is_open || resp.has_focus());
         let font = FontId::proportional(12.5);
         let text_max_w = (rect.width() - 32.0).max(12.0);
         let fitted = fit_single_line(ui, current_label, &font, text_max_w);
@@ -710,7 +693,7 @@ pub fn themed_dropdown(
                                 icons::paint_check_icon(
                                     ui.painter(),
                                     Pos2::new(row_rect.right() - 12.0, row_rect.center().y),
-                                    t.purple,
+                                    ACCENT,
                                 );
                             }
                             if row_resp.clicked() {
@@ -776,7 +759,7 @@ pub fn themed_button(
         let (fill, text_col) = if !enabled {
             match variant {
                 ButtonVariant::Primary => {
-                    (t.purple.gamma_multiply(0.22), t.muted.gamma_multiply(0.75))
+                    (ACCENT.gamma_multiply(0.22), t.muted.gamma_multiply(0.75))
                 }
                 ButtonVariant::Secondary | ButtonVariant::Danger => {
                     (CONTROL_DISABLED_BG, t.muted.gamma_multiply(0.55))
@@ -788,9 +771,9 @@ pub fn themed_button(
                     let bg = if active {
                         t.purple_deep
                     } else if hovered {
-                        Color32::from_rgb(0x8D, 0x70, 0xFF)
+                        ACCENT_HOVER
                     } else {
-                        t.purple
+                        ACCENT
                     };
                     (bg, Color32::from_rgb(0xF6, 0xF7, 0xFB))
                 }
@@ -818,15 +801,24 @@ pub fn themed_button(
             }
         };
 
-        let radius = CornerRadius::same(ISLAND_RADIUS);
+        let radius = CornerRadius::same(CONTROL_RADIUS);
         ui.painter().rect_filled(rect, radius, fill);
-        if enabled && resp.has_focus() {
-            ui.painter().rect_stroke(
-                rect,
-                radius,
-                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
-                StrokeKind::Inside,
-            );
+        let focused = enabled && resp.has_focus();
+        match variant {
+            ButtonVariant::Secondary => paint_control_border(ui, rect, hovered, focused),
+            ButtonVariant::Primary | ButtonVariant::Danger => {
+                let rest = if variant == ButtonVariant::Primary {
+                    Color32::from_rgba_unmultiplied(0xC4, 0xA5, 0xFF, 90)
+                } else {
+                    t.danger.gamma_multiply(0.45)
+                };
+                ui.painter().rect_stroke(
+                    rect,
+                    radius,
+                    Stroke::new(1.0_f32, if focused { ACCENT_FOCUS } else { rest }),
+                    StrokeKind::Inside,
+                );
+            }
         }
         let fitted = fit_single_line(ui, label, &font, (rect.width() - 12.0).max(12.0));
         ui.painter()
@@ -945,14 +937,14 @@ pub fn themed_slider_i32(
         );
         if active_rect.width() > 0.5 {
             ui.painter()
-                .rect_filled(active_rect, CornerRadius::same(3), t.purple);
+                .rect_filled(active_rect, CornerRadius::same(3), ACCENT);
         }
         // Subtle focus ring around the slider track when focused.
         if resp.has_focus() {
             ui.painter().rect_stroke(
                 rect,
-                CornerRadius::same(ISLAND_RADIUS),
-                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
+                CornerRadius::same(CONTROL_RADIUS),
+                Stroke::new(1.0_f32, ACCENT_FOCUS),
                 StrokeKind::Inside,
             );
         }
@@ -961,7 +953,7 @@ pub fn themed_slider_i32(
             ui.painter().circle_filled(
                 Pos2::new(thumb_x, rect.center().y),
                 8.5,
-                t.purple.gamma_multiply(0.28),
+                ACCENT.gamma_multiply(0.28),
             );
         }
         ui.painter().circle_filled(
@@ -1019,7 +1011,7 @@ pub fn themed_stepper_i32(
     let (rect, mut resp) =
         ui.allocate_exact_size(Vec2::new(total_w, CONTROL_HEIGHT), Sense::hover());
     let base_id = ui.make_persistent_id(id_salt);
-    let radius = CornerRadius::same(ISLAND_RADIUS);
+    let radius = CornerRadius::same(CONTROL_RADIUS);
 
     if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(rect, radius, CONTROL_BG);
@@ -1110,14 +1102,13 @@ pub fn themed_stepper_i32(
             t.ink,
         );
 
-        if dec_resp.has_focus() || inc_resp.has_focus() {
-            ui.painter().rect_stroke(
-                rect,
-                radius,
-                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
-                StrokeKind::Inside,
-            );
-        }
+        let _ = radius;
+        paint_control_border(
+            ui,
+            rect,
+            ui.rect_contains_pointer(rect),
+            dec_resp.has_focus() || inc_resp.has_focus(),
+        );
     }
 
     resp
@@ -1154,6 +1145,261 @@ fn fit_single_line(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {
     }
 }
 
+/// Multi-line text field in the chat language (`INPUT_BG`, 1 pt border, violet when focused).
+/// `rows` sets the minimum visible lines; the field grows with content up to `max_rows`.
+#[allow(clippy::too_many_arguments)]
+pub fn themed_text_area(
+    ui: &mut Ui,
+    _t: &Tokens,
+    id_salt: impl Hash,
+    value: &mut String,
+    placeholder: &str,
+    width: f32,
+    rows: usize,
+    monospace: bool,
+) -> Response {
+    let font = if monospace {
+        FontId::monospace(12.0)
+    } else {
+        FontId::proportional(12.5)
+    };
+    let w = width.min(ui.available_width()).max(60.0);
+    let bg_idx = ui.painter().add(Shape::Noop);
+    let inner = Frame::NONE
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(w - 20.0);
+            ui.add(
+                egui::TextEdit::multiline(value)
+                    .id_salt(id_salt)
+                    .frame(false)
+                    .font(font)
+                    .desired_rows(rows.max(1))
+                    .desired_width(w - 20.0)
+                    .hint_text(RichText::new(placeholder).color(crate::chat::palette::TEXT_MUTED)),
+            )
+        });
+    let rect = inner.response.rect;
+    let edit = inner.inner;
+    let focused = edit.has_focus();
+    let hovered = ui.rect_contains_pointer(rect);
+    ui.painter().set(
+        bg_idx,
+        Shape::rect_filled(rect, CornerRadius::same(CONTROL_RADIUS), INPUT_BG),
+    );
+    paint_control_border(ui, rect, hovered, focused);
+    edit
+}
+
+/// Checkbox in the chat language: 14 pt box (`INPUT_BG` + border), violet fill + check when on.
+pub fn themed_checkbox(ui: &mut Ui, t: &Tokens, checked: &mut bool, label: &str) -> Response {
+    let font = FontId::proportional(12.5);
+    let label_w = if label.is_empty() {
+        0.0
+    } else {
+        ui.fonts(|f| {
+            f.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        }) + 8.0
+    };
+    let (rect, mut resp) =
+        ui.allocate_exact_size(Vec2::new(14.0 + label_w, CONTROL_HEIGHT), Sense::click());
+    if resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let box_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 7.0, rect.center().y),
+            Vec2::splat(14.0),
+        );
+        let radius = CornerRadius::same(4);
+        if *checked {
+            ui.painter().rect_filled(
+                box_rect,
+                radius,
+                if hovered { ACCENT_HOVER } else { ACCENT },
+            );
+            icons::paint_check_icon(ui.painter(), box_rect.center(), Color32::WHITE);
+        } else {
+            ui.painter().rect_filled(box_rect, radius, INPUT_BG);
+            ui.painter().rect_stroke(
+                box_rect,
+                radius,
+                Stroke::new(
+                    1.0_f32,
+                    if hovered {
+                        crate::shell::CONTROL_BORDER_HOVER
+                    } else {
+                        crate::shell::CONTROL_BORDER
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                box_rect.expand(2.0),
+                CornerRadius::same(5),
+                Stroke::new(1.0_f32, ACCENT_FOCUS),
+                StrokeKind::Inside,
+            );
+        }
+        if !label.is_empty() {
+            ui.painter().text(
+                Pos2::new(box_rect.right() + 8.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                font,
+                if hovered {
+                    t.ink
+                } else {
+                    crate::chat::palette::TEXT_PRIMARY
+                },
+            );
+        }
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *checked, label)
+    });
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Selectable row / pill (replaces `ui.selectable_label`): transparent at rest, `SURFACE_2` on
+/// hover, `CONTROL_SELECTED_BG` + bright text when selected. `full_width` makes a list row.
+pub fn themed_selectable(
+    ui: &mut Ui,
+    t: &Tokens,
+    selected: bool,
+    label: &str,
+    full_width: bool,
+) -> Response {
+    let font = FontId::proportional(12.5);
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let w = if full_width {
+        ui.available_width().max(text_w + 20.0)
+    } else {
+        text_w + 20.0
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, CONTROL_HEIGHT - 1.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let fill = if selected {
+            CONTROL_SELECTED_BG
+        } else if hovered {
+            CONTROL_BG
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(CONTROL_RADIUS - 1), fill);
+        }
+        let ink = if selected {
+            crate::chat::palette::VIOLET_TEXT
+        } else if hovered {
+            t.ink
+        } else {
+            crate::chat::palette::TEXT_SECONDARY
+        };
+        let fitted = fit_single_line(ui, label, &font, (rect.width() - 16.0).max(12.0));
+        ui.painter().text(
+            Pos2::new(rect.left() + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            fitted,
+            font,
+            ink,
+        );
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+    });
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Low-emphasis text action (chat `subtle` button): transparent at rest, `SURFACE_2` on hover.
+pub fn themed_ghost_button(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) -> Response {
+    let font = FontId::proportional(12.0);
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(text_w + 16.0, CONTROL_HEIGHT - 3.0), sense);
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && resp.hovered();
+        if hovered {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(CONTROL_RADIUS - 2), CONTROL_BG);
+        }
+        let ink = if !enabled {
+            t.muted.gamma_multiply(0.6)
+        } else if hovered {
+            t.ink
+        } else {
+            crate::chat::palette::TEXT_SECONDARY
+        };
+        ui.painter()
+            .text(rect.center(), Align2::CENTER_CENTER, label, font, ink);
+    }
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Icon-only action (chat ghost icon button): 24 x 22, transparent at rest, `SURFACE_2` on
+/// hover; the label lives in the tooltip and accessible name.
+pub fn themed_icon_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    tooltip: &str,
+    enabled: bool,
+    paint_icon: impl FnOnce(&egui::Painter, Pos2, Color32),
+) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), sense);
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && resp.hovered();
+        if hovered {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(CONTROL_RADIUS - 2), CONTROL_BG);
+        }
+        let ink = if !enabled {
+            t.muted.gamma_multiply(0.5)
+        } else if hovered {
+            t.ink
+        } else {
+            t.muted
+        };
+        paint_icon(ui.painter(), rect.center(), ink);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tooltip));
+    let resp = resp.on_hover_text(tooltip);
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1178,7 +1424,7 @@ mod tests {
     }
 
     #[test]
-    fn themed_text_input_is_borderless_at_rest_and_paints_purple_focus_ring() {
+    fn themed_text_input_has_quiet_border_at_rest_and_violet_focus_border() {
         let ctx = egui::Context::default();
         let t = Tokens::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 120.0));
@@ -1206,19 +1452,26 @@ mod tests {
                 });
         });
 
-        let radius = CornerRadius::same(ISLAND_RADIUS);
+        let radius = CornerRadius::same(CONTROL_RADIUS);
         assert!(out_idle.shapes.iter().any(|cs| matches!(
             &cs.shape,
             Shape::Rect(r)
-                if r.fill == CONTROL_BG
+                if r.fill == INPUT_BG
                     && r.corner_radius == radius
-                    && r.stroke == Stroke::NONE
+                    && (r.rect.min - pill_rect.min).length() < 0.5
+        )));
+        // Chat control language: a quiet 1 pt border at rest, violet only when focused.
+        assert!(out_idle.shapes.iter().any(|cs| matches!(
+            &cs.shape,
+            Shape::Rect(r)
+                if r.stroke.color == crate::shell::CONTROL_BORDER
+                    && (r.stroke.width - 1.0).abs() < 0.05
                     && (r.rect.min - pill_rect.min).length() < 0.5
         )));
         assert!(!out_idle.shapes.iter().any(|cs| matches!(
             &cs.shape,
             Shape::Rect(r)
-                if r.stroke.width > 0.0
+                if r.stroke.color == ACCENT_FOCUS
                     && (r.rect.min - pill_rect.min).length() < 0.5
         )));
 
@@ -1236,7 +1489,7 @@ mod tests {
                     );
                 });
         });
-        let expected_ring = t.purple.gamma_multiply(0.85);
+        let expected_ring = ACCENT_FOCUS;
         assert!(out_focused.shapes.iter().any(|cs| matches!(
             &cs.shape,
             Shape::Rect(r)
@@ -1296,7 +1549,7 @@ mod tests {
         assert!(out_on.shapes.iter().any(|cs| matches!(
             &cs.shape,
             Shape::Rect(r)
-                if (r.fill == t.purple || r.fill == Color32::from_rgb(0x8D, 0x70, 0xFF))
+                if (r.fill == ACCENT || r.fill == ACCENT_HOVER)
                     && r.stroke == Stroke::NONE
         )));
     }
@@ -1340,7 +1593,7 @@ mod tests {
             &cs.shape,
             Shape::Rect(r)
                 if r.fill == CONTROL_BG
-                    && r.corner_radius == CornerRadius::same(ISLAND_RADIUS)
+                    && r.corner_radius == CornerRadius::same(CONTROL_RADIUS)
                     && r.stroke == Stroke::NONE
         )));
         assert!(out.shapes.iter().any(|cs| matches!(
@@ -1544,7 +1797,7 @@ mod tests {
         );
         assert!(out.shapes.iter().any(|cs| matches!(
             &cs.shape,
-            Shape::Rect(r) if r.fill == t.purple && r.stroke == Stroke::NONE
+            Shape::Rect(r) if r.fill == ACCENT && r.stroke == Stroke::NONE
         )));
         assert!(out.shapes.iter().any(|cs| matches!(
             &cs.shape,

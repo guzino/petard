@@ -106,10 +106,46 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
     visuals.hyperlink_color = t.cyan;
     visuals.extreme_bg_color = t.scrollbar.track;
     visuals.faint_bg_color = t.bg_elevated;
+    // Any raw egui button / combo / text field left in the app wears the chat control language
+    // (`weak_bg_fill` + `bg_stroke` drive buttons; `bg_fill` stays on scrollbar handles).
+    {
+        use crate::chat::palette as p;
+        use crate::shell::{ACCENT_FOCUS, CONTROL_BORDER, CONTROL_BORDER_HOVER, CONTROL_RADIUS};
+        let r = egui::CornerRadius::same(CONTROL_RADIUS);
+        let w = &mut visuals.widgets;
+        for (wv, fill, border, ink) in [
+            (
+                &mut w.inactive,
+                p::SURFACE_2,
+                CONTROL_BORDER,
+                p::TEXT_PRIMARY,
+            ),
+            (
+                &mut w.hovered,
+                p::SURFACE_3,
+                CONTROL_BORDER_HOVER,
+                p::TEXT_HEADING,
+            ),
+            (&mut w.active, p::BTN_HOVER, ACCENT_FOCUS, p::TEXT_HEADING),
+            (&mut w.open, p::SURFACE_3, ACCENT_FOCUS, p::TEXT_HEADING),
+        ] {
+            wv.weak_bg_fill = fill;
+            wv.bg_stroke = egui::Stroke::new(1.0_f32, border);
+            wv.fg_stroke = egui::Stroke::new(1.0_f32, ink);
+            wv.corner_radius = r;
+            wv.expansion = 0.0;
+        }
+        w.noninteractive.corner_radius = r;
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, p::VIOLET_TEXT);
+        visuals.menu_corner_radius = egui::CornerRadius::same(8);
+    }
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    // Raw buttons / combos land on the shared 27 pt control height.
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.interact_size.y = crate::shell::CONTROL_HEIGHT;
     style.spacing.window_margin = egui::Margin::same(0);
     style.spacing.scroll = ScrollStyle {
         floating: true,
