@@ -549,29 +549,68 @@ fn show_file_body(
         .corner_radius(palette::R_CTRL)
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
-            ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for (idx, line) in text.lines().take(2000).enumerate() {
-                    let ln = idx + 1;
-                    let selected = lo > 0 && ln >= lo && ln <= hi;
-                    let is_target = target_line == Some(ln);
-                    let row_w = ui.available_width();
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, 17.0), Sense::click());
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        if shift_held && sel_start.is_some() {
-                            *sel_end = Some(ln);
-                        } else {
-                            *sel_start = Some(ln);
-                            *sel_end = Some(ln);
+            // Long lines scroll horizontally inside the inset well instead of painting past the
+            // card; the line-number gutter stays pinned while the code scrolls under it.
+            let code_font = FontId::monospace(11.5);
+            let lines: Vec<String> = text
+                .lines()
+                .take(FILE_VIEW_MAX_LINES)
+                .map(|l| l.replace('\t', "    "))
+                .collect();
+            let char_w = ui.fonts(|f| f.glyph_width(&code_font, 'M')).max(1.0);
+            let widest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32;
+            let content_w = FILE_GUTTER_W + widest * char_w + 16.0;
+            // Solid (non-floating) bars reserve their own lanes, and the viewport gets a fixed
+            // height, so the code clip is exactly the visible box: nothing paints under the bars
+            // or leaks into the well padding left of the gutter.
+            let scroll_style = egui::style::ScrollStyle::solid();
+            let bar_lane = scroll_style.allocated_width();
+            ui.spacing_mut().scroll = scroll_style;
+            let needs_h_bar = content_w > ui.available_width();
+            let view_h = (lines.len() as f32 * 17.0 + if needs_h_bar { bar_lane } else { 0.0 })
+                .clamp(17.0, 460.0);
+            let view =
+                Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), view_h));
+            let needs_v_bar = lines.len() as f32 * 17.0 > view_h;
+            let code_clip = Rect::from_min_max(
+                view.min,
+                Pos2::new(
+                    view.right() - if needs_v_bar { bar_lane } else { 0.0 },
+                    view.bottom() - if needs_h_bar { bar_lane } else { 0.0 },
+                ),
+            )
+            .intersect(ui.clip_rect());
+            ScrollArea::both()
+                .max_height(view_h)
+                .min_scrolled_height(view_h)
+                .auto_shrink([false, false])
+                .show_viewport(ui, |ui, viewport| {
+                    ui.set_clip_rect(code_clip);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let row_w = ui.available_width().max(content_w);
+                    for (idx, line) in lines.iter().enumerate() {
+                        let ln = idx + 1;
+                        let selected = lo > 0 && ln >= lo && ln <= hi;
+                        let is_target = target_line == Some(ln);
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(row_w, 17.0), Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
-                    }
-                    if is_target {
-                        ui.scroll_to_rect(r, Some(Align::Center));
-                    }
-                    if ui.is_rect_visible(r) {
+                        if resp.clicked() {
+                            if shift_held && sel_start.is_some() {
+                                *sel_end = Some(ln);
+                            } else {
+                                *sel_start = Some(ln);
+                                *sel_end = Some(ln);
+                            }
+                        }
+                        if is_target {
+                            ui.scroll_to_rect(r, Some(Align::Center));
+                        }
+                        if !ui.is_rect_visible(r) {
+                            continue;
+                        }
                         let bg = if selected {
                             palette::VIOLET_TINT
                         } else if is_target {
@@ -585,7 +624,25 @@ fn show_file_body(
                             ui.painter().rect_filled(r, CornerRadius::same(3), bg);
                         }
                         ui.painter().text(
-                            Pos2::new(r.left() + 34.0, r.center().y),
+                            Pos2::new(r.left() + FILE_GUTTER_W, r.center().y),
+                            Align2::LEFT_CENTER,
+                            line,
+                            code_font.clone(),
+                            palette::CODE_TEXT,
+                        );
+                        // Pinned gutter: opaque strip at the visible left edge, then the number.
+                        let gutter_left = r.left() + viewport.min.x;
+                        let gutter = Rect::from_min_max(
+                            Pos2::new(gutter_left, r.top()),
+                            Pos2::new(gutter_left + FILE_GUTTER_W - 6.0, r.bottom()),
+                        );
+                        ui.painter()
+                            .rect_filled(gutter, CornerRadius::ZERO, palette::INSET_BG);
+                        if bg != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(gutter, CornerRadius::same(3), bg);
+                        }
+                        ui.painter().text(
+                            Pos2::new(gutter_left + 34.0, r.center().y),
                             Align2::RIGHT_CENTER,
                             format!("{ln}"),
                             FontId::monospace(10.5),
@@ -595,18 +652,14 @@ fn show_file_body(
                                 palette::TEXT_MUTED
                             },
                         );
-                        ui.painter().text(
-                            Pos2::new(r.left() + 44.0, r.center().y),
-                            Align2::LEFT_CENTER,
-                            line,
-                            FontId::monospace(11.5),
-                            palette::CODE_TEXT,
-                        );
                     }
-                }
-            });
+                });
         });
 }
+
+/// Line-number gutter width (numbers right-aligned at 34, code starts at 44).
+const FILE_GUTTER_W: f32 = 44.0;
+const FILE_VIEW_MAX_LINES: usize = 2000;
 
 fn close_pill(ui: &mut Ui) -> bool {
     palette::flat_icon_pill_button(
@@ -765,57 +818,6 @@ pub fn show_selection_popover(
     out
 }
 
-/// Paint the subtle flat IDE toast anchored at bottom-right inside the chat well.
-pub fn show_chat_toast(ctx: &egui::Context, well_rect: Rect, text: &str) {
-    let clean = text.trim_start_matches("→ ").trim_start();
-    let galley = ctx.fonts(|f| {
-        f.layout_no_wrap(
-            clean.to_string(),
-            FontId::monospace(11.8),
-            palette::VIOLET_TEXT,
-        )
-    });
-    let w = galley.size().x + 42.0;
-    let h = galley.size().y + 16.0;
-    let pos = Pos2::new(
-        (well_rect.right() - w - 42.0).max(well_rect.left() + 12.0),
-        (well_rect.bottom() - h - 134.0).max(well_rect.top() + 12.0),
-    );
-    Area::new(Id::new("petard_chat_flat_toast"))
-        .order(Order::Tooltip)
-        .interactable(false)
-        .fixed_pos(pos)
-        .show(ctx, |ui| {
-            let inner = Frame::NONE
-                .fill(palette::SURFACE_3)
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(13, 8))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-                        palette::paint_glyph_icon(
-                            ui.painter(),
-                            ic_r.center(),
-                            palette::GlyphIcon::ArrowRight,
-                            palette::VIOLET_TEXT,
-                        );
-                        ui.label(
-                            RichText::new(clean)
-                                .monospace()
-                                .size(11.8)
-                                .color(palette::VIOLET_TEXT),
-                        );
-                    });
-                });
-            let shadow = ui.ctx().layer_painter(egui::LayerId::new(
-                Order::Foreground,
-                Id::new("petard_chat_flat_toast_shadow"),
-            ));
-            palette::paint_soft_shadow(&shadow, inner.response.rect, CornerRadius::same(8));
-        });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,5 +919,81 @@ mod tests {
         assert!(painted.contains("Initial Success & a Quick Fix"));
         assert!(painted.contains("words"));
         assert!(painted.contains("27.6s"));
+    }
+
+    #[test]
+    fn file_viewer_clips_long_lines_inside_the_code_well() {
+        let filler = "line\n".repeat(80);
+        let long = format!("short\n{}\n\tindented\n{filler}", "x".repeat(600));
+        let mut popup = ChatPopup::FileViewer {
+            path: "AGENTS.md".into(),
+            target_line: None,
+            content: Some(long),
+            error: None,
+            sel_start: None,
+            sel_end: None,
+        };
+        let ctx = egui::Context::default();
+        let mut cache = ArtifactImageCache::default();
+        let mut out = None;
+        for frame in 0..30 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    time: Some(frame as f64 * 0.05),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 705.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = show_popup(ctx, &mut popup, None, &mut cache);
+                },
+            ));
+        }
+        let shapes = out.unwrap().shapes;
+        let well = shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == palette::INSET_BG && r.rect.height() > 40.0 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                let fills: Vec<_> = shapes
+                    .iter()
+                    .filter_map(|c| match &c.shape {
+                        egui::Shape::Rect(r) => Some((r.fill, r.rect)),
+                        _ => None,
+                    })
+                    .collect();
+                panic!("code well missing: {fills:?}")
+            });
+        let long_line = shapes
+            .iter()
+            .find(
+                |c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text().starts_with("xxxx")),
+            )
+            .expect("long line painted");
+        // Inside the well's 8 pt padding on the left, and clear of the vertical bar lane.
+        let inner = well.shrink(8.0);
+        let bar_lane = egui::style::ScrollStyle::solid().allocated_width();
+        let clip = long_line.clip_rect;
+        assert!(
+            clip.left() >= inner.left() - 0.5,
+            "code leaks left of the gutter: clip {clip:?} inner {inner:?}"
+        );
+        assert!(
+            clip.right() <= inner.right() - bar_lane + 0.5,
+            "code paints under the scrollbar: clip {clip:?} inner {inner:?}"
+        );
+        assert!(
+            clip.bottom() <= inner.bottom() - bar_lane + 0.5,
+            "code paints under the horizontal bar: clip {clip:?} inner {inner:?}"
+        );
+        assert!(
+            shapes.iter().any(
+                |c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == "    indented")
+            ),
+            "tabs expand to spaces"
+        );
     }
 }

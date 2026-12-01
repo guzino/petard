@@ -1147,46 +1147,42 @@ fn user_message(
                 });
         });
 
-        // 4. Quiet right-aligned `Reply · Reuse · Copy` action strip beneath user bubble.
+        // 4. Quiet right-aligned icon-only `Reply · Reuse · Copy` strip beneath user bubble.
         ui.allocate_ui_with_layout(
             Vec2::new(col_w, 22.0),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 2.0;
                 let copy_key = format!("user_copy:{key}");
                 let just_copied = state
                     .copied_feedback
                     .as_ref()
                     .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
-                let (c_ic, c_lbl, c_col) = if just_copied {
-                    (
-                        Some(palette::GlyphIcon::Check),
-                        "Copied",
-                        palette::GREEN_TEXT,
-                    )
+                let (c_ic, c_tip, c_col) = if just_copied {
+                    (palette::GlyphIcon::Check, "Copied", palette::GREEN_TEXT)
                 } else {
-                    (None, "Copy", palette::TEXT_MUTED)
+                    (palette::GlyphIcon::Copy, "Copy prompt", palette::TEXT_MUTED)
                 };
-                if palette::subtle_icon_button(ui, c_ic, c_lbl, c_col)
-                    .on_hover_text("Copy prompt")
-                    .clicked()
-                {
+                if palette::ghost_icon_button(ui, c_ic, c_col, c_tip).clicked() {
                     ui.ctx().copy_text(msg.text.clone());
                     state.copied_feedback = Some((copy_key, Instant::now()));
                 }
-                if palette::subtle_icon_button(ui, None, "Reuse", palette::TEXT_MUTED)
-                    .on_hover_text("Load prompt into composer")
-                    .clicked()
+                if palette::ghost_icon_button(
+                    ui,
+                    palette::GlyphIcon::Reuse,
+                    palette::TEXT_MUTED,
+                    "Reuse: load prompt into composer",
+                )
+                .clicked()
                 {
                     state.pending_reuse = Some(msg.text.clone());
                 }
-                if palette::subtle_icon_button(
+                if palette::ghost_icon_button(
                     ui,
-                    Some(palette::GlyphIcon::Reply),
-                    "Reply",
+                    palette::GlyphIcon::Reply,
                     palette::TEXT_MUTED,
+                    "Reply: quote this prompt in composer",
                 )
-                .on_hover_text("Quote this prompt in composer")
                 .clicked()
                 {
                     state
@@ -1667,16 +1663,15 @@ fn assistant_message(
                     }
                 });
             } else {
-                // 4. Flat Obsidian-Neon Turn Footer: `Reply · Copy · N rounds · 12.4s · 19.2k tok`.
+                // 4. Flat Obsidian-Neon Turn Footer: icon-only Reply + Copy, then `N rounds · 12.4s · 19.2k tok`.
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    if palette::subtle_icon_button(
+                    if palette::ghost_icon_button(
                         ui,
-                        Some(palette::GlyphIcon::Reply),
-                        "Reply",
+                        palette::GlyphIcon::Reply,
                         palette::TEXT_MUTED,
+                        "Reply to this response",
                     )
-                    .on_hover_text("Reply to this response")
                     .clicked()
                     {
                         state
@@ -1693,19 +1688,16 @@ fn assistant_message(
                         .copied_feedback
                         .as_ref()
                         .is_some_and(|(k, at)| k == &copy_key && at.elapsed() < COPY_FLASH);
-                    let (c_ic, c_lbl, c_col) = if just_copied {
-                        (
-                            Some(palette::GlyphIcon::Check),
-                            "Copied",
-                            palette::GREEN_TEXT,
-                        )
+                    let (c_ic, c_tip, c_col) = if just_copied {
+                        (palette::GlyphIcon::Check, "Copied", palette::GREEN_TEXT)
                     } else {
-                        (None, "Copy", palette::TEXT_MUTED)
+                        (
+                            palette::GlyphIcon::Copy,
+                            "Copy response",
+                            palette::TEXT_MUTED,
+                        )
                     };
-                    if palette::subtle_icon_button(ui, c_ic, c_lbl, c_col)
-                        .on_hover_text("Copy response")
-                        .clicked()
-                    {
+                    if palette::ghost_icon_button(ui, c_ic, c_col, c_tip).clicked() {
                         ui.ctx().copy_text(msg.text.clone());
                         state.copied_feedback = Some((copy_key, Instant::now()));
                     }
@@ -2557,6 +2549,7 @@ mod tests {
 
     fn painted_lines(msg: &ChatMessage, state: &mut StreamState) -> Vec<String> {
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let mut texts = Vec::new();
         for _ in 0..2 {
             let t = Tokens::default();
@@ -2590,12 +2583,76 @@ mod tests {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
+            texts.extend(palette::accessible_labels(&out));
         }
         texts
     }
 
     fn has_line(lines: &[String], needle: &str) -> bool {
         lines.iter().any(|s| s.contains(needle))
+    }
+
+    #[test]
+    fn message_actions_are_icon_only_with_accessible_labels() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let mut done = ChatMessage::local("assistant", "Fixed the clamp.");
+        done.status = Some("final".into());
+        let msgs = vec![ChatMessage::local("user", "fix it"), done];
+        let mut state = StreamState::default();
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(900.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            &msgs,
+                            StreamGeom {
+                                col_w: 760.0,
+                                side_pad: 50.0,
+                            },
+                            &mut state,
+                        );
+                    });
+                },
+            ));
+        }
+        let out = out.unwrap();
+        let painted: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        for word in ["Reply", "Reuse", "Copy"] {
+            assert!(
+                !painted.iter().any(|s| s == word),
+                "{word} must be icon-only: {painted:?}"
+            );
+        }
+        let labels = palette::accessible_labels(&out);
+        for label in [
+            "Copy prompt",
+            "Reuse: load prompt into composer",
+            "Reply: quote this prompt in composer",
+            "Reply to this response",
+            "Copy response",
+        ] {
+            assert!(labels.iter().any(|l| l == label), "{label}: {labels:?}");
+        }
     }
 
     #[test]
@@ -2637,7 +2694,10 @@ mod tests {
         state.sync_live_run(None);
         let capped = painted_lines(&msg, &mut state);
         assert!(has_line(&capped, "investigate"), "{capped:?}");
-        assert!(has_line(&capped, "Copy"), "a capped closer is the answer");
+        assert!(
+            has_line(&capped, "Copy response"),
+            "a capped closer is the answer"
+        );
 
         let mut stopped = ChatMessage::local("assistant", "Turn stopped.");
         stopped.status = Some("stopped".into());
