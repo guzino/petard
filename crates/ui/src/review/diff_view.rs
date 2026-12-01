@@ -4,7 +4,7 @@
 //! Virtualized Unified and Side-by-Side diff explorer with intraline UTF-8 byte spans,
 //! opaque 2 px gutter bars, hatched split fillers, context folding, and IR diff tab.
 
-use crate::icons;
+use crate::chat::palette::VIOLET_TEXT;
 use crate::review::feed::{
     DiffFileDto, DiffHunkDto, DiffLineDto, DiffLineKind, FileChangeKind, ProjectionViewDto,
     ReviewFeedState,
@@ -13,12 +13,14 @@ use crate::review::layout::{
     build_ribbon_marks, build_split_rows, build_unified_rows, ChangeUnit, CodeMetrics,
     ExpandedGapState, FoldKey, GapSpec, SplitRow, UnifiedRow, VirtualMetrics, CHANGE_RIBBON_WIDTH,
 };
-use crate::review::navigator::draw_change_ribbon;
+use crate::review::navigator::{draw_change_ribbon, paint_reviewed_check};
 use crate::review::ReviewAction;
+use crate::shell::{paint_control_border, CONTROL_BG, CONTROL_HOVER_BG, CONTROL_RADIUS};
 use crate::theme::Tokens;
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke,
+    Ui, Vec2,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -582,28 +584,7 @@ fn paint_hunk_header(
         Sense::click(),
     );
     let is_reviewed = reviewed_hunks.contains(&hunk.id);
-    let chk_stroke = if is_reviewed {
-        t.ok.gamma_multiply(0.85)
-    } else if chk_resp.hovered() {
-        t.ink.gamma_multiply(0.6)
-    } else {
-        t.border
-    };
-    painter.rect_stroke(
-        chk_rect.shrink(1.5),
-        2.5,
-        Stroke::new(1.0_f32, chk_stroke),
-        egui::StrokeKind::Inside,
-    );
-    if is_reviewed {
-        painter.text(
-            chk_rect.center(),
-            Align2::CENTER_CENTER,
-            icons::APPROVE,
-            FontId::proportional(11.0),
-            t.ok,
-        );
-    }
+    paint_reviewed_check(painter, chk_rect, is_reviewed, chk_resp.hovered());
     if chk_resp.clicked() {
         out.toggle_reviewed = Some(hunk.id.clone());
     }
@@ -623,18 +604,20 @@ fn paint_hunk_header(
             ui.id().with(("hunk_ir_pill", &hunk.id)),
             Sense::click(),
         );
-        let fill = if pill_resp.hovered() {
-            t.purple.gamma_multiply(0.35)
+        let hovered = pill_resp.hovered();
+        let fill = if hovered {
+            CONTROL_HOVER_BG
         } else {
-            t.purple.gamma_multiply(0.20)
+            CONTROL_BG
         };
-        painter.rect_filled(pill_rect, 3.0, fill);
+        painter.rect_filled(pill_rect, CornerRadius::same(CONTROL_RADIUS), fill);
+        paint_control_border(ui, pill_rect, hovered, pill_resp.has_focus());
         painter.text(
             pill_rect.center(),
             Align2::CENTER_CENTER,
             "IR",
             FontId::monospace(10.0),
-            t.ink,
+            if hovered { t.ink } else { VIOLET_TEXT },
         );
         if pill_resp.clicked() {
             out.actions
