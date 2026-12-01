@@ -4,8 +4,10 @@
 //! Flat Obsidian-Neon tonal palette and borderless paint helpers for the Chat surface.
 //!
 //! Source of truth: `docs/flat-obsidian-neon-chat.html`.
-//! Rule: zero strokes and zero hairline dividers at rest; depth comes purely from surface steps
+//! Rule: no structural strokes or hairline dividers; depth comes from surface steps
 //! (`SHELL_BG -> WELL_BG -> SURFACE_1 -> SURFACE_2 -> SURFACE_3`) and nested `INSET_BG` wells.
+//! Controls carry the shared 1 pt border. This palette is the app-wide reference; see
+//! `docs/design-guidelines.md`.
 
 use eframe::egui::{Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, Ui, Vec2};
 

@@ -223,12 +223,7 @@ pub fn draw_tool_detail(
     }
 
     ui.add_space(10.0);
-    let raw_label = if *raw_schema_open {
-        "v Raw JSON Schema"
-    } else {
-        "> Raw JSON Schema"
-    };
-    if themed_ghost_button(ui, t, raw_label, true).clicked() {
+    if crate::shell::themed_disclosure(ui, t, "Raw JSON Schema", *raw_schema_open).clicked() {
         *raw_schema_open = !*raw_schema_open;
     }
     if *raw_schema_open {

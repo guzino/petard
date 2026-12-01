@@ -495,7 +495,16 @@ fn draw_snapshots_controls(
             .color(t.muted),
     );
 
-    if themed_secondary_button(ui, t, "+ Snap", true).clicked() {
+    if crate::shell::themed_button_with_icon(
+        ui,
+        t,
+        Some(crate::shell::KitIcon::Plus),
+        "Snap",
+        crate::shell::ButtonVariant::Secondary,
+        true,
+    )
+    .clicked()
+    {
         state.open_snapshot_form(view.revision);
     }
 

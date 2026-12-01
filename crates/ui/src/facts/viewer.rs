@@ -48,7 +48,16 @@ pub fn draw_center_detail(
 ) {
     if show_back_button || show_inspector_toggle {
         ui.horizontal(|ui| {
-            if show_back_button && themed_ghost_button(ui, t, "<- Back to Index", true).clicked() {
+            if show_back_button
+                && crate::shell::themed_ghost_button_with_icon(
+                    ui,
+                    t,
+                    Some(crate::shell::KitIcon::Back),
+                    "Back to Index",
+                    true,
+                )
+                .clicked()
+            {
                 state.compact_detail_open = false;
             }
             if show_inspector_toggle {

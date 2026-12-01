@@ -735,7 +735,14 @@ fn draw_guards_section(
         .collect();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-        let resp = shell::themed_secondary_button(ui, t, "+ Guard (M)", true);
+        let resp = shell::themed_button_with_icon(
+            ui,
+            t,
+            Some(shell::KitIcon::Plus),
+            "Guard (M)",
+            shell::ButtonVariant::Secondary,
+            true,
+        );
         report.record("rail", col_rect, resp.rect);
         if resp
             .on_hover_text("Guard the selection, the cursor word, or the region")

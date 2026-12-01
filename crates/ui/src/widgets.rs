@@ -4,7 +4,7 @@
 //! Reusable obsidian-silk islands UI primitives shared across Settings, Memory, Facts, and
 //! future forms.
 //!
-//! All primitives follow Petard's islands rules (`docs/islands-design-guideline.md`):
+//! All primitives follow Petard's design rules (`docs/design-guidelines.md`):
 //! - Same control language as the Agents chat (`crate::chat::palette`): `CONTROL_BG`
 //!   (`SURFACE_2`) fills with a 1 pt `CONTROL_BORDER`, lighter fill + border on hover, and an
 //!   `ACCENT_FOCUS` border when focused or open (`shell::paint_control_border`).
@@ -739,13 +739,64 @@ pub fn themed_button(
     variant: ButtonVariant,
     enabled: bool,
 ) -> Response {
+    themed_button_with_icon(ui, t, None, label, variant, enabled)
+}
+
+/// Vector icons for kit buttons. Never spell icons with text glyphs (`>`, `v`, `+`, `<-`, `x`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KitIcon {
+    /// Add / create (`+`).
+    Plus,
+    /// Navigate back (left arrow).
+    Back,
+    /// Collapsed disclosure.
+    ChevronRight,
+    /// Expanded disclosure.
+    ChevronDown,
+}
+
+/// Paints a [`KitIcon`] centered at `c` (about 10 x 10 pt).
+pub fn paint_kit_icon(p: &egui::Painter, c: Pos2, icon: KitIcon, color: Color32) {
+    match icon {
+        KitIcon::Plus => {
+            let stroke = Stroke::new(1.5_f32, color);
+            p.line_segment([c + Vec2::new(-4.0, 0.0), c + Vec2::new(4.0, 0.0)], stroke);
+            p.line_segment([c + Vec2::new(0.0, -4.0), c + Vec2::new(0.0, 4.0)], stroke);
+        }
+        KitIcon::Back => {
+            let stroke = Stroke::new(1.4_f32, color);
+            p.line_segment([c + Vec2::new(-4.2, 0.0), c + Vec2::new(4.2, 0.0)], stroke);
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-1.0, -3.2),
+                    c + Vec2::new(-4.2, 0.0),
+                    c + Vec2::new(-1.0, 3.2),
+                ],
+                stroke,
+            ));
+        }
+        KitIcon::ChevronRight => icons::paint_chevron(p, c, ChevronDir::Right, 8.0, color),
+        KitIcon::ChevronDown => icons::paint_chevron(p, c, ChevronDir::Down, 8.0, color),
+    }
+}
+
+/// Kit button with an optional leading vector icon (e.g. `KitIcon::Plus` + "New").
+pub fn themed_button_with_icon(
+    ui: &mut Ui,
+    t: &Tokens,
+    icon: Option<KitIcon>,
+    label: &str,
+    variant: ButtonVariant,
+    enabled: bool,
+) -> Response {
     let font = FontId::proportional(12.5);
     let text_w = ui.fonts(|f| {
         f.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
             .size()
             .x
     });
-    let w = (text_w + 24.0)
+    let icon_w = if icon.is_some() { 16.0 } else { 0.0 };
+    let w = (text_w + 24.0 + icon_w)
         .min(ui.available_width().max(40.0))
         .max(40.0);
     let sense = if enabled {
@@ -822,9 +873,31 @@ pub fn themed_button(
                 );
             }
         }
-        let fitted = fit_single_line(ui, label, &font, (rect.width() - 12.0).max(12.0));
-        ui.painter()
-            .text(rect.center(), Align2::CENTER_CENTER, fitted, font, text_col);
+        let fitted = fit_single_line(ui, label, &font, (rect.width() - 12.0 - icon_w).max(12.0));
+        if let Some(icon) = icon {
+            let fitted_w = ui.fonts(|f| {
+                f.layout_no_wrap(fitted.clone(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            });
+            let left = rect.center().x - (fitted_w + icon_w) * 0.5;
+            paint_kit_icon(
+                ui.painter(),
+                Pos2::new(left + 5.0, rect.center().y),
+                icon,
+                text_col,
+            );
+            ui.painter().text(
+                Pos2::new(left + icon_w, rect.center().y),
+                Align2::LEFT_CENTER,
+                fitted,
+                font,
+                text_col,
+            );
+        } else {
+            ui.painter()
+                .text(rect.center(), Align2::CENTER_CENTER, fitted, font, text_col);
+        }
     }
 
     if enabled {
@@ -1327,6 +1400,28 @@ pub fn themed_selectable(
 
 /// Low-emphasis text action (chat `subtle` button): transparent at rest, `SURFACE_2` on hover.
 pub fn themed_ghost_button(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) -> Response {
+    themed_ghost_button_with_icon(ui, t, None, label, enabled)
+}
+
+/// Expand / collapse row toggle: ghost button with a vector chevron (right when closed, down
+/// when open). Use instead of `>` / `v` text prefixes.
+pub fn themed_disclosure(ui: &mut Ui, t: &Tokens, label: &str, open: bool) -> Response {
+    let icon = if open {
+        KitIcon::ChevronDown
+    } else {
+        KitIcon::ChevronRight
+    };
+    themed_ghost_button_with_icon(ui, t, Some(icon), label, true)
+}
+
+/// Ghost button with an optional leading vector icon (e.g. `KitIcon::Back` + "Back to Index").
+pub fn themed_ghost_button_with_icon(
+    ui: &mut Ui,
+    t: &Tokens,
+    icon: Option<KitIcon>,
+    label: &str,
+    enabled: bool,
+) -> Response {
     let font = FontId::proportional(12.0);
     let text_w = ui.fonts(|f| {
         f.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
@@ -1338,8 +1433,11 @@ pub fn themed_ghost_button(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) 
     } else {
         Sense::hover()
     };
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(text_w + 16.0, CONTROL_HEIGHT - 3.0), sense);
+    let icon_w = if icon.is_some() { 15.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(text_w + 16.0 + icon_w, CONTROL_HEIGHT - 3.0),
+        sense,
+    );
     if ui.is_rect_visible(rect) {
         let hovered = enabled && resp.hovered();
         if hovered {
@@ -1353,8 +1451,24 @@ pub fn themed_ghost_button(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) 
         } else {
             crate::chat::palette::TEXT_SECONDARY
         };
-        ui.painter()
-            .text(rect.center(), Align2::CENTER_CENTER, label, font, ink);
+        if let Some(icon) = icon {
+            paint_kit_icon(
+                ui.painter(),
+                Pos2::new(rect.left() + 13.0, rect.center().y),
+                icon,
+                ink,
+            );
+            ui.painter().text(
+                Pos2::new(rect.left() + 8.0 + icon_w, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                font,
+                ink,
+            );
+        } else {
+            ui.painter()
+                .text(rect.center(), Align2::CENTER_CENTER, label, font, ink);
+        }
     }
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -1928,5 +2042,49 @@ mod tests {
         );
         assert!(slider_changed);
         assert_eq!(pct, 80);
+    }
+
+    /// Icons are vector shapes (`KitIcon`, `icons::*`, `GlyphIcon`) or the material icon font,
+    /// never text glyphs. Fails on UI labels spelled like `"> Raw JSON Schema"`, `"v Details"`,
+    /// `"<- Back"` or `"+ New"` anywhere in non-test UI source.
+    #[test]
+    fn ui_labels_never_use_text_glyphs_as_icons() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        let mut hits = Vec::new();
+        for f in files {
+            let src = std::fs::read_to_string(&f).unwrap();
+            let body = src.split("#[cfg(test)]").next().unwrap_or("");
+            for (i, line) in body.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains("\"v\"") && code.contains("\">\"") {
+                    hits.push(format!("{}:{}: {}", f.display(), i + 1, line.trim()));
+                }
+                for prefix in ["\"> ", "\"v ", "\"<- ", "\"-> ", "\"+ "] {
+                    if let Some(pos) = code.find(prefix) {
+                        let next = code[pos + prefix.len()..].chars().next();
+                        if next.is_some_and(|c| c.is_ascii_uppercase()) {
+                            hits.push(format!("{}:{}: {}", f.display(), i + 1, line.trim()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "use KitIcon / vector icons instead of text glyphs:\n{}",
+            hits.join("\n")
+        );
     }
 }

@@ -276,14 +276,17 @@ fn draw_group_header(
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let arrow = if open { "v" } else { ">" };
         let p = ui.painter();
-        p.text(
-            Pos2::new(rect.left() + 4.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            arrow,
-            FontId::monospace(10.0),
-            t.muted,
+        crate::icons::paint_chevron(
+            p,
+            Pos2::new(rect.left() + 7.0, rect.center().y),
+            if open {
+                crate::icons::ChevronDir::Down
+            } else {
+                crate::icons::ChevronDir::Right
+            },
+            7.0,
+            if resp.hovered() { t.ink } else { t.muted },
         );
         p.text(
             Pos2::new(rect.left() + 16.0, rect.center().y),

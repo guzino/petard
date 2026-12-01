@@ -420,7 +420,16 @@ fn draw_reject_button(
 }
 
 fn draw_constraint_button(ui: &mut Ui, t: &Tokens, state: &mut ReviewViewState, busy: bool) {
-    if shell::themed_secondary_button(ui, t, "+ Constraint", !busy).clicked() {
+    if shell::themed_button_with_icon(
+        ui,
+        t,
+        Some(shell::KitIcon::Plus),
+        "Constraint",
+        shell::ButtonVariant::Secondary,
+        !busy,
+    )
+    .clicked()
+    {
         state.open_constraint_form();
     }
 }
@@ -2011,7 +2020,7 @@ mod tests {
             .collect();
         assert!(
             secondary.len() >= 2,
-            "+ Constraint and Cancel are kit secondary buttons, got {secondary:?}"
+            "Constraint (plus icon) and Cancel are kit secondary buttons, got {secondary:?}"
         );
         for r in &secondary {
             assert!(

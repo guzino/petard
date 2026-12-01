@@ -912,9 +912,16 @@ fn draw_header_actions(
         };
 
     let draw_new = |ui: &mut Ui, state: &mut FactsViewState| {
-        if themed_primary_button(ui, t, "+ New", true)
-            .on_hover_text("Create a new guideline, rule, or command (Ctrl+N)")
-            .clicked()
+        if crate::shell::themed_button_with_icon(
+            ui,
+            t,
+            Some(crate::shell::KitIcon::Plus),
+            "New",
+            crate::shell::ButtonVariant::Primary,
+            true,
+        )
+        .on_hover_text("Create a new guideline, rule, or command (Ctrl+N)")
+        .clicked()
         {
             state.open_new_item_strip();
         }
@@ -2241,7 +2248,7 @@ mod tests {
             rects
                 .iter()
                 .any(|rs| rs.fill == ACCENT && is_control_frame(rs)),
-            "+ New renders as the violet primary button"
+            "New (plus icon) renders as the violet primary button"
         );
         assert!(
             rects

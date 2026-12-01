@@ -1083,7 +1083,12 @@ fn collapsed_group_display(
             ("size".into(), format_bytes(total_bytes)),
             ("perms".into(), perms_summary.clone()),
         ],
-        tag: Some(format!("> {}", members.len())),
+        // Same material chevron glyph as the cluster cards' expand tag (an icon font, not text).
+        tag: Some(format!(
+            "{} {}",
+            egui_material_icons::icons::ICON_CHEVRON_RIGHT,
+            members.len()
+        )),
         group: Some(key.to_string()),
         dimmed: false,
     };
