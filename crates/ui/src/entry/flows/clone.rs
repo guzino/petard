@@ -9,6 +9,7 @@ use crate::app_state::ProjectSpec;
 use crate::entry::recents::strip_userinfo;
 use crate::entry::sheet::{self, Job, JobEvent, JobPhase};
 use crate::github::{GithubRepo, TransientToken};
+use crate::shell::{self, TextInputOptions};
 use crate::theme::Tokens;
 use eframe::egui::{self, RichText, Ui};
 use serde_json::Value;
@@ -389,15 +390,23 @@ impl CloneFlow {
         ui.horizontal(|ui| {
             sheet::field_label(ui, t, "REPOSITORY URL");
             if parsed.as_ref().is_ok_and(|p| p.github) {
-                ui.label(RichText::new("GITHUB").size(10.0).strong().color(t.purple));
+                ui.label(
+                    RichText::new("GITHUB")
+                        .size(10.0)
+                        .strong()
+                        .color(shell::ACCENT),
+                );
             }
         });
         let mut text = self.url.clone();
-        let resp = ui.add_enabled(
+        let w = ui.available_width();
+        let resp = sheet::text_field(
+            ui,
+            t,
+            "clone_url",
+            &mut text,
+            TextInputOptions::new("https://github.com/owner/repo.git", w),
             !busy,
-            egui::TextEdit::singleline(&mut text)
-                .hint_text("https://github.com/owner/repo.git")
-                .desired_width(f32::INFINITY),
         );
         if self.focus_url {
             resp.request_focus();
@@ -421,36 +430,34 @@ impl CloneFlow {
                     .size(12.0)
                     .color(t.amber),
                 );
-                if ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new(RichText::new("Forget").size(12.0).color(t.cyan))
-                            .frame(false),
-                    )
-                    .clicked()
-                {
+                if shell::themed_ghost_button(ui, t, "Forget", !busy).clicked() {
                     self.forget_credentials();
                 }
             });
         }
 
         sheet::field_label(ui, t, "NAME");
-        let resp = ui.add_enabled(
+        let resp = sheet::text_field(
+            ui,
+            t,
+            "clone_name",
+            &mut self.name,
+            TextInputOptions::new("", w),
             !busy,
-            egui::TextEdit::singleline(&mut self.name)
-                .char_limit(super::new_project::NAME_MAX)
-                .desired_width(f32::INFINITY),
         );
         if resp.changed() {
+            sheet::clamp_chars(&mut self.name, super::new_project::NAME_MAX);
             self.name_touched = true;
             self.job.apply(JobEvent::Edit);
         }
         sheet::field_label(ui, t, "BRANCH");
-        let resp = ui.add_enabled(
+        let resp = sheet::text_field(
+            ui,
+            t,
+            "clone_branch",
+            &mut self.branch,
+            TextInputOptions::new("Default branch", w),
             !busy,
-            egui::TextEdit::singleline(&mut self.branch)
-                .hint_text("Default branch")
-                .desired_width(f32::INFINITY),
         );
         if resp.changed() {
             self.job.apply(JobEvent::Edit);
@@ -513,11 +520,11 @@ impl CloneFlow {
         let bar = match fraction {
             Some(f) => egui::ProgressBar::new(f)
                 .text(format!("{label} - {:.0}%", f * 100.0))
-                .fill(t.purple),
+                .fill(shell::ACCENT),
             None => egui::ProgressBar::new(0.0)
                 .text(label)
                 .animate(true)
-                .fill(t.purple),
+                .fill(shell::ACCENT),
         };
         ui.add(bar.desired_width(ui.available_width()));
         let detail = progress
