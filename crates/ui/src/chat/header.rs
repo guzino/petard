@@ -3,14 +3,13 @@
 
 //! Flat Obsidian-Neon Multi-Agent Top Bar (`agent-bar`).
 //!
-//! Floating pill header bar sitting cleanly above the rounded `#08090D` workspace island:
-//! - Left: sleek floating rounded pill tabs aligned flush with the island's left edge and
-//!   vertically centered (matching the height, radius, and 1px border language of `+ New Chat`
-//!   and `Export` on the right). The active tab uses an elevated violet-tinted dark pill with a
-//!   crisp full-perimeter 1px subtle border (no flat top-edge stripe), glowing status dot, bright
-//!   white title, and clean `×` close button; inactive tabs stay transparent at rest with a subtle
-//!   `rgba(255,255,255,0.05)` rounded hover surface and reserved `×` slot revealed on hover; a
-//!   subtle ghost `+` icon button sits neatly right after the last tab.
+//! - Left: every agent lives in one recessed segmented track (`INSET_BG`, concentric radii),
+//!   flush with the workspace island's left edge and matching the height of the right controls.
+//!   The active agent is a raised violet-tinted segment that glides between tabs. Each tab
+//!   leads with a calm status glyph (yellow rotating arc while running, green dot ready, gray
+//!   ring idle, rose dot on error);
+//!   inactive tabs stay quiet with a faint hover wash and a hover-revealed `×`. A ghost `+`
+//!   segment docks at the end of the track.
 //! - Right: restrained, high-contrast `New Chat` and `Export` floating pill controls.
 
 use super::layout::{self, Tier};
@@ -19,24 +18,96 @@ use crate::icons;
 use crate::motion;
 use crate::theme::Tokens;
 use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Painter, Pos2, Rect, Response, Sense, Shape,
+    Stroke, StrokeKind, Ui, Vec2,
 };
 
 const PILL_H: f32 = 27.0;
 const GAP: f32 = 6.0;
 const ICON_SLOT: f32 = 16.0;
-/// Elevated dark pill surface with subtle low-opacity violet tint for the active floating tab.
-const ACTIVE_TAB_BG: Color32 = Color32::from_rgb(0x18, 0x17, 0x28);
-const ACTIVE_TAB_BG_HOVER: Color32 = Color32::from_rgb(0x1E, 0x1C, 0x32);
-/// Crisp full-perimeter 1px muted-purple border around all four edges of the active pill tab
-/// (`rgba(139, 92, 246, 0.35)` premultiplied).
-const ACTIVE_TAB_BORDER: Color32 = Color32::from_rgba_premultiplied(49, 32, 87, 90);
-/// Clean rounded hover surface (`rgba(255, 255, 255, 0.05)` premultiplied) for inactive tabs & `+`.
-const INACTIVE_HOVER_BG: Color32 = Color32::from_rgba_premultiplied(13, 13, 13, 13);
-const INACTIVE_HOVER_BORDER: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
+/// Inner padding between the recessed track and its segments.
+const TRACK_PAD: f32 = 3.0;
+const SEG_GAP: f32 = 2.0;
+const SEG_PAD_X: f32 = 9.0;
+const GLYPH_W: f32 = 16.0;
+const CLOSE_W: f32 = 18.0;
+const MAX_TAB_W: f32 = 248.0;
+/// Seconds for the active indicator to glide between tabs.
+const INDICATOR_ANIM_S: f32 = 0.16;
+/// Concentric radii: track `8`, inner segments `8 - TRACK_PAD`.
+const R_TRACK: CornerRadius = CornerRadius::same(8);
+const R_SEG: CornerRadius = CornerRadius::same(5);
+/// Recessed track the tabs sit in (one step below the shell, same inset language as wells).
+const TRACK_BG: Color32 = palette::INSET_BG;
+const TRACK_BORDER: Color32 = Color32::from_rgb(0x1C, 0x1F, 0x2C);
+/// Raised violet-tinted segment marking the active agent.
+const ACTIVE_SEG_BG: Color32 = Color32::from_rgb(0x1A, 0x18, 0x2D);
+/// `rgba(139, 92, 246, 0.35)` premultiplied.
+const ACTIVE_SEG_BORDER: Color32 = Color32::from_rgba_premultiplied(49, 32, 87, 90);
+/// `rgba(255, 255, 255, 0.04)` premultiplied hover wash for inactive segments and `+`.
+const SEG_HOVER_BG: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
 const UTILITY_BORDER: Color32 = palette::DOT_SEP;
 const UTILITY_BORDER_HOVER: Color32 = Color32::from_rgb(0x3E, 0x45, 0x60);
+
+/// Calm, readable status colours (no neon glow): green ready, yellow running, gray idle,
+/// muted rose for errors.
+const STATUS_READY: Color32 = Color32::from_rgb(0x4F, 0xC2, 0x86);
+const STATUS_RUNNING: Color32 = Color32::from_rgb(0xE3, 0xB3, 0x41);
+const STATUS_IDLE: Color32 = Color32::from_rgb(0x7A, 0x81, 0x97);
+const STATUS_ERROR: Color32 = Color32::from_rgb(0xE5, 0x6B, 0x7D);
+
+fn status_color(status: AgentTabStatus) -> Color32 {
+    match status {
+        AgentTabStatus::Running => STATUS_RUNNING,
+        AgentTabStatus::Ok => STATUS_READY,
+        AgentTabStatus::Err => STATUS_ERROR,
+        AgentTabStatus::Idle => STATUS_IDLE,
+    }
+}
+
+fn with_alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Per-status glyph: rotating yellow arc (running), flat dot (ready / error), hollow gray ring
+/// (idle). Inactive tabs draw the same colour slightly dimmed; no halos.
+fn paint_status_glyph(
+    ui: &Ui,
+    p: &Painter,
+    c: Pos2,
+    status: AgentTabStatus,
+    active: bool,
+    reduced: bool,
+    now_t: f32,
+) {
+    let base = status_color(status);
+    let col = if active { base } else { with_alpha(base, 170) };
+    match status {
+        AgentTabStatus::Running => {
+            p.circle_stroke(c, 4.5, Stroke::new(1.5_f32, palette::RING_TRACK));
+            let start = if reduced {
+                -std::f32::consts::FRAC_PI_2
+            } else {
+                ui.ctx().request_repaint_after(motion::PULSE_REPAINT);
+                now_t * std::f32::consts::TAU / 1.1
+            };
+            let sweep = std::f32::consts::TAU * 0.68;
+            let pts: Vec<Pos2> = (0..=18)
+                .map(|i| {
+                    let a = start + sweep * i as f32 / 18.0;
+                    Pos2::new(c.x + 4.5 * a.cos(), c.y + 4.5 * a.sin())
+                })
+                .collect();
+            p.add(Shape::line(pts, Stroke::new(1.6_f32, col)));
+        }
+        AgentTabStatus::Ok | AgentTabStatus::Err => {
+            p.circle_filled(c, 3.3, col);
+        }
+        AgentTabStatus::Idle => {
+            p.circle_stroke(c, 3.4, Stroke::new(1.3_f32, col));
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentTabStatus {
@@ -206,8 +277,6 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         rect.min,
         Pos2::new((right_left - GAP).max(rect.left()), rect.max.y),
     );
-    let mut x = rect.left();
-
     // Synthesize default primary tab when caller hasn't populated multi-agent tabs.
     let synthesized;
     let tabs: &[AgentTabItem] = if m.tabs.is_empty() {
@@ -238,38 +307,93 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
     let reduced = motion::reduce_motion();
     let now_t = ui.ctx().input(|i| i.time as f32);
 
-    // 1. Agent tabs (left cluster, flush with `well_rect.left()`).
+    // 1. Agent tabs: one recessed segmented track flush with `well_rect.left()`. Layout pass
+    //    first so the track and the sliding active indicator paint beneath the tab contents.
+    struct TabLayout<'a> {
+        tab: &'a AgentTabItem,
+        rect: Rect,
+        title: String,
+        title_w: f32,
+    }
+    let seg_h = PILL_H - TRACK_PAD * 2.0;
+    let mut layouts: Vec<TabLayout<'_>> = Vec::new();
+    let mut sx = rect.left() + TRACK_PAD;
     for tab in tabs {
         let role_w = if tab.role.is_empty() {
             0.0
         } else {
-            mono_width(ui, &tab.role, 10.5) + 12.0 + 6.0
+            mono_width(ui, &tab.role, 10.5) + 10.0 + 6.0
         };
         let dbg_w = if tab.holds_debugger_lease {
             mono_width(ui, "DBG", 9.5) + 8.0 + 5.0
         } else {
             0.0
         };
-        // Always reserve consistent close-button space on closable tabs (active & inactive)
-        // so tab widths never shift horizontally when switching tabs.
-        let close_w = if tab.closable { 20.0 } else { 0.0 };
-        let lead_w = 14.0;
-        let pad_x = 11.0;
-        let max_tab_w = 248.0_f32;
-        let max_title_w = (max_tab_w - pad_x * 2.0 - lead_w - role_w - dbg_w - close_w).max(40.0);
-        let display_title = truncate_title(ui, &tab.title, 12.5, max_title_w);
-        let title_w = text_width(ui, &display_title, 12.5);
-        let tab_w = (pad_x + lead_w + title_w + role_w + dbg_w + close_w + pad_x).min(max_tab_w);
-
-        // Floating pill tab vertically centered inside the header strip, matching the height
-        // (`PILL_H = 27.0`), border radius (`palette::R_CTRL`), and 1px border language of
-        // `+ New Chat` and `Export` on the right.
-        let tab_rect =
-            Rect::from_center_size(Pos2::new(x + tab_w * 0.5, cy), Vec2::new(tab_w, PILL_H));
-        if tab_rect.left() >= left_clip.right() {
+        // Reserve close-button space on closable tabs (active & inactive) so tab widths never
+        // shift horizontally when switching tabs.
+        let close_w = if tab.closable { CLOSE_W } else { 0.0 };
+        let max_title_w =
+            (MAX_TAB_W - SEG_PAD_X * 2.0 - GLYPH_W - role_w - dbg_w - close_w).max(40.0);
+        let title = truncate_title(ui, &tab.title, 12.5, max_title_w);
+        let title_w = text_width(ui, &title, 12.5);
+        let seg_w =
+            (SEG_PAD_X + GLYPH_W + title_w + role_w + dbg_w + close_w + SEG_PAD_X).min(MAX_TAB_W);
+        let seg = Rect::from_center_size(Pos2::new(sx + seg_w * 0.5, cy), Vec2::new(seg_w, seg_h));
+        if seg.left() >= left_clip.right() {
             break;
         }
-        let clipped_tab = tab_rect.intersect(left_clip);
+        layouts.push(TabLayout {
+            tab,
+            rect: seg,
+            title,
+            title_w,
+        });
+        sx = seg.right() + SEG_GAP;
+    }
+    let add_seg = Rect::from_min_size(Pos2::new(sx, cy - seg_h * 0.5), Vec2::splat(seg_h));
+    let show_add = add_seg.right() + TRACK_PAD <= left_clip.right();
+    let track_right = if show_add {
+        add_seg.right()
+    } else {
+        sx - SEG_GAP
+    } + TRACK_PAD;
+    let track = Rect::from_min_max(
+        Pos2::new(rect.left(), cy - PILL_H * 0.5),
+        Pos2::new(track_right.min(left_clip.right()), cy + PILL_H * 0.5),
+    );
+    let p = ui.painter().with_clip_rect(left_clip);
+    p.rect(
+        track,
+        R_TRACK,
+        TRACK_BG,
+        Stroke::new(1.0_f32, TRACK_BORDER),
+        StrokeKind::Inside,
+    );
+
+    // Sliding active indicator: eases between segments (snaps under reduced motion).
+    if let Some(active) = layouts.iter().find(|l| l.tab.active) {
+        let anim_t = if reduced { 0.0 } else { INDICATOR_ANIM_S };
+        let ctx = ui.ctx().clone();
+        let base = ui.id().with("agent_tab_indicator");
+        let l = ctx.animate_value_with_time(base.with("l"), active.rect.left(), anim_t);
+        let r = ctx.animate_value_with_time(base.with("r"), active.rect.right(), anim_t);
+        let ind = Rect::from_min_max(
+            Pos2::new(l, active.rect.top()),
+            Pos2::new(r.max(l + 1.0), active.rect.bottom()),
+        );
+        p.rect(
+            ind,
+            R_SEG,
+            ACTIVE_SEG_BG,
+            Stroke::new(1.0_f32, ACTIVE_SEG_BORDER),
+            StrokeKind::Inside,
+        );
+    }
+
+    for lay in &layouts {
+        let tab = lay.tab;
+        let seg = lay.rect;
+        let clipped_seg = seg.intersect(left_clip);
         let status_word = match tab.status {
             AgentTabStatus::Running => "Running",
             AgentTabStatus::Ok => "Ready",
@@ -285,19 +409,16 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         }
         let tab_resp = ui
             .interact(
-                clipped_tab,
+                clipped_seg,
                 ui.id().with(("agent_tab", &tab.id)),
                 Sense::click(),
             )
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tip_parts.join(" · "));
 
-        let content_cy = tab_rect.center().y;
+        let ccy = seg.center().y;
         let close_rect = if tab.closable {
-            Rect::from_center_size(
-                Pos2::new(tab_rect.right() - 14.0, content_cy),
-                Vec2::splat(16.0),
-            )
+            Rect::from_center_size(Pos2::new(seg.right() - 12.0, ccy), Vec2::splat(16.0))
         } else {
             Rect::NOTHING
         };
@@ -316,101 +437,14 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         };
 
         let hovered = tab_resp.hovered() || close_resp.as_ref().is_some_and(|r| r.hovered());
-        let p = ui.painter().with_clip_rect(left_clip);
-        if tab.active {
-            p.rect(
-                tab_rect,
-                palette::R_CTRL,
-                if hovered {
-                    ACTIVE_TAB_BG_HOVER
-                } else {
-                    ACTIVE_TAB_BG
-                },
-                Stroke::new(1.0, ACTIVE_TAB_BORDER),
-                StrokeKind::Inside,
-            );
-        } else if hovered {
-            p.rect(
-                tab_rect,
-                palette::R_CTRL,
-                INACTIVE_HOVER_BG,
-                Stroke::new(1.0, INACTIVE_HOVER_BORDER),
-                StrokeKind::Inside,
-            );
+        if !tab.active && hovered {
+            p.rect_filled(seg, R_SEG, SEG_HOVER_BG);
         }
 
-        // Glowing status dot (subtle radial aura + crisp core dot, tooltip on hover).
-        let lead_c = Pos2::new(tab_rect.left() + pad_x + 3.5, content_cy);
-        let dot_col = match tab.status {
-            AgentTabStatus::Running => {
-                if !reduced {
-                    ui.ctx().request_repaint_after(motion::PULSE_REPAINT);
-                }
-                let alpha = if reduced {
-                    230
-                } else {
-                    ((0.55 + 0.45 * (now_t * 4.5).sin().abs()) * 255.0) as u8
-                };
-                p.circle_filled(
-                    lead_c,
-                    6.0,
-                    Color32::from_rgba_unmultiplied(
-                        palette::AMBER_TEXT.r(),
-                        palette::AMBER_TEXT.g(),
-                        palette::AMBER_TEXT.b(),
-                        46,
-                    ),
-                );
-                Color32::from_rgba_unmultiplied(
-                    palette::AMBER_TEXT.r(),
-                    palette::AMBER_TEXT.g(),
-                    palette::AMBER_TEXT.b(),
-                    alpha,
-                )
-            }
-            AgentTabStatus::Ok => {
-                if tab.active {
-                    p.circle_filled(
-                        lead_c,
-                        6.0,
-                        Color32::from_rgba_unmultiplied(0xA7, 0x8B, 0xFA, 44),
-                    );
-                    Color32::from_rgba_unmultiplied(0xC4, 0xA5, 0xFF, 0xEB)
-                } else {
-                    Color32::from_rgba_unmultiplied(0x8B, 0x7A, 0xB8, 0x98)
-                }
-            }
-            AgentTabStatus::Err => {
-                if tab.active {
-                    p.circle_filled(
-                        lead_c,
-                        6.0,
-                        Color32::from_rgba_unmultiplied(
-                            palette::ROSE_TEXT.r(),
-                            palette::ROSE_TEXT.g(),
-                            palette::ROSE_TEXT.b(),
-                            42,
-                        ),
-                    );
-                }
-                palette::ROSE_TEXT
-            }
-            AgentTabStatus::Idle => {
-                if tab.active {
-                    p.circle_filled(
-                        lead_c,
-                        5.5,
-                        Color32::from_rgba_unmultiplied(0xA7, 0x8B, 0xFA, 30),
-                    );
-                    Color32::from_rgb(0x88, 0x90, 0xAA)
-                } else {
-                    palette::DOT_IDLE
-                }
-            }
-        };
-        palette::paint_status_dot(&p, lead_c, 3.2, dot_col);
+        let glyph_c = Pos2::new(seg.left() + SEG_PAD_X + 4.5, ccy);
+        paint_status_glyph(ui, &p, glyph_c, tab.status, tab.active, reduced, now_t);
 
-        let mut tx = tab_rect.left() + pad_x + lead_w;
+        let mut tx = seg.left() + SEG_PAD_X + GLYPH_W;
         let title_col = if tab.active {
             palette::TEXT_HEADING
         } else if hovered {
@@ -419,30 +453,30 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             palette::TEXT_SECONDARY
         };
         let title_clip = Rect::from_min_max(
-            Pos2::new(tx, tab_rect.top()),
+            Pos2::new(tx, seg.top()),
             Pos2::new(
-                (tx + title_w + 2.0).min(left_clip.right()),
-                tab_rect.bottom(),
+                (tx + lay.title_w + 2.0).min(left_clip.right()),
+                seg.bottom(),
             ),
         );
         p.with_clip_rect(title_clip).text(
-            Pos2::new(tx, content_cy),
+            Pos2::new(tx, ccy),
             Align2::LEFT_CENTER,
-            &display_title,
+            &lay.title,
             FontId::proportional(12.5),
             title_col,
         );
-        tx += title_w + 7.0;
+        tx += lay.title_w + 6.0;
 
         if !tab.role.is_empty() {
-            let rw = mono_width(ui, &tab.role, 10.5) + 12.0;
-            let r_rect = Rect::from_min_size(Pos2::new(tx, content_cy - 8.5), Vec2::new(rw, 17.0));
+            let rw = mono_width(ui, &tab.role, 10.5) + 10.0;
+            let r_rect = Rect::from_min_size(Pos2::new(tx, ccy - 7.5), Vec2::new(rw, 15.0));
             let (r_bg, r_fg) = if tab.active {
-                (palette::VIOLET_TINT, palette::VIOLET_TEXT)
+                (palette::VIOLET_TINT_HI, palette::VIOLET_TEXT)
             } else {
                 (palette::SURFACE_2, palette::TEXT_MUTED)
             };
-            p.rect_filled(r_rect, CornerRadius::same(4), r_bg);
+            p.rect_filled(r_rect, palette::R_CHIP, r_bg);
             p.text(
                 r_rect.center(),
                 Align2::CENTER_CENTER,
@@ -455,8 +489,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
 
         if tab.holds_debugger_lease {
             let dw = mono_width(ui, "DBG", 9.5) + 8.0;
-            let d_rect = Rect::from_min_size(Pos2::new(tx, content_cy - 8.5), Vec2::new(dw, 17.0));
-            p.rect_filled(d_rect, CornerRadius::same(4), palette::TEAL_TINT);
+            let d_rect = Rect::from_min_size(Pos2::new(tx, ccy - 7.5), Vec2::new(dw, 15.0));
+            p.rect_filled(d_rect, palette::R_CHIP, palette::TEAL_TINT);
             p.text(
                 d_rect.center(),
                 Align2::CENTER_CENTER,
@@ -466,25 +500,16 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             );
         }
 
-        // Always visible on the active tab, revealed cleanly on hover for inactive tabs
-        // (with reserved `close_w` so tab widths never shift when switching).
+        // Always visible on the active tab, revealed on hover for inactive tabs.
         if let Some(cr) = close_resp {
             if tab.active || hovered {
                 if cr.hovered() {
-                    p.circle_filled(
-                        close_rect.center(),
-                        7.5,
-                        if tab.active {
-                            palette::SURFACE_2
-                        } else {
-                            palette::SURFACE_3
-                        },
-                    );
+                    p.circle_filled(close_rect.center(), 7.0, palette::SURFACE_3);
                 }
                 let close_col = if cr.hovered() {
                     palette::TEXT_HEADING
                 } else {
-                    palette::TEXT_SECONDARY
+                    palette::TEXT_MUTED
                 };
                 palette::paint_glyph_icon(
                     &p,
@@ -501,43 +526,33 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         if tab_resp.clicked() && action.is_none() {
             action = Some(HeaderAction::SelectTab(tab.id.clone()));
         }
-
-        x = tab_rect.right() + GAP;
     }
 
-    // 2. Subtle ghost `+` icon button tucked neatly right after the last tab, vertically centered.
-    let add_rect = Rect::from_center_size(Pos2::new(x + PILL_H * 0.5, cy), Vec2::splat(PILL_H));
-    if add_rect.right() <= left_clip.right() {
+    // 2. Ghost `+` segment docked at the end of the track.
+    if show_add {
         let add_resp = ui
             .interact(
-                add_rect,
+                add_seg,
                 ui.id().with("agents_header_add_agent"),
                 Sense::click(),
             )
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text("New Agent");
-        let p = ui.painter().with_clip_rect(left_clip);
         let add_hovered = add_resp.hovered();
         if add_hovered {
-            p.rect(
-                add_rect,
-                palette::R_CTRL,
-                INACTIVE_HOVER_BG,
-                Stroke::new(1.0, INACTIVE_HOVER_BORDER),
-                StrokeKind::Inside,
-            );
+            p.rect_filled(add_seg, R_SEG, SEG_HOVER_BG);
         }
         let add_ink = if add_hovered {
-            palette::TEXT_HEADING
+            palette::VIOLET_TEXT
         } else {
-            palette::TEXT_SECONDARY
+            palette::TEXT_MUTED
         };
-        icons::paint_plus(&p, add_rect.center(), add_ink);
+        icons::paint_plus(&p, add_seg.center(), add_ink);
         if add_resp.clicked() {
             action = Some(HeaderAction::NewAgentTab);
         }
-        x = add_rect.right() + GAP;
     }
+    let mut x = track.right() + GAP + 2.0;
 
     // 3. Compact live target pill + debugger lease / worker count badges (when space permits).
     if let Some(label) = m.target_label.as_deref() {
@@ -699,7 +714,7 @@ fn header_button(ui: &mut Ui, _t: &Tokens, r: Rect, spec: &ButtonSpec) -> Respon
         r,
         palette::R_CTRL,
         fill,
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
 
@@ -849,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn top_bar_uses_floating_pill_tabs_with_full_perimeter_border_and_no_top_stripe() {
+    fn top_bar_tabs_sit_in_segmented_track_with_status_underglow() {
         let ctx = egui::Context::default();
         let t = Tokens::default();
         let m = HeaderModel {
@@ -901,21 +916,24 @@ mod tests {
                     });
             },
         );
-        let mut active_pill_rect = None;
+        let mut track_rect = None;
+        let mut indicators = Vec::new();
         let mut right_pill_rects = Vec::new();
-        let mut has_flat_top_stripe = false;
         let mut has_connected_square_bottom = false;
         let mut solid_violet_rect = false;
+        let mut underglow_bars = Vec::new();
         let mut painted_labels = Vec::new();
         for clipped in &out.shapes {
             match &clipped.shape {
                 egui::Shape::Rect(r) => {
-                    if r.fill == ACTIVE_TAB_BG
-                        && r.corner_radius == palette::R_CTRL
-                        && (r.stroke.width - 1.0).abs() < 0.05
-                        && r.stroke.color == ACTIVE_TAB_BORDER
+                    if r.fill == TRACK_BG && r.corner_radius == R_TRACK {
+                        track_rect = Some(r.rect);
+                    }
+                    if r.fill == ACTIVE_SEG_BG
+                        && r.corner_radius == R_SEG
+                        && r.stroke.color == ACTIVE_SEG_BORDER
                     {
-                        active_pill_rect = Some(r.rect);
+                        indicators.push(r.rect);
                     }
                     if r.fill == palette::SURFACE_2
                         && r.corner_radius == palette::R_CTRL
@@ -930,8 +948,8 @@ mod tests {
                     {
                         has_connected_square_bottom = true;
                     }
-                    if (r.rect.height() - 1.0).abs() < 0.2 && r.rect.width() > 20.0 {
-                        has_flat_top_stripe = true;
+                    if r.rect.height() <= 2.5 && r.rect.width() > 8.0 {
+                        underglow_bars.push(r.rect);
                     }
                     if r.fill == palette::VIOLET {
                         solid_violet_rect = true;
@@ -941,12 +959,16 @@ mod tests {
                 _ => {}
             }
         }
-        let active_r = active_pill_rect.expect(
-            "active tab must render as an elevated floating pill with full-perimeter 1px muted-purple border",
+        let track = track_rect.expect("tabs must sit in one recessed segmented track");
+        assert_eq!(indicators.len(), 1, "exactly one active indicator segment");
+        let ind = indicators[0];
+        assert!(
+            track.contains_rect(ind),
+            "active indicator {ind:?} must sit inside the track {track:?}"
         );
         assert!(
-            (active_r.height() - PILL_H).abs() <= 1.0,
-            "active tab height must match PILL_H: {active_r:?}"
+            (track.height() - PILL_H).abs() <= 0.5,
+            "track height must match PILL_H: {track:?}"
         );
         assert!(
             !right_pill_rects.is_empty(),
@@ -954,21 +976,25 @@ mod tests {
         );
         for rr in &right_pill_rects {
             assert!(
-                (rr.height() - active_r.height()).abs() <= 0.5,
-                "active tab ({active_r:?}) must match height of right controls ({rr:?})"
+                (rr.height() - track.height()).abs() <= 0.5,
+                "track ({track:?}) must match height of right controls ({rr:?})"
             );
             assert!(
-                (rr.center().y - active_r.center().y).abs() <= 0.5,
+                (rr.center().y - track.center().y).abs() <= 0.5,
                 "tabs and right controls must share vertical alignment"
+            );
+            assert!(
+                track.right() < rr.left(),
+                "track must not overlap right controls"
             );
         }
         assert!(
-            !has_connected_square_bottom,
-            "tabs must not use square-bottom connected-tab geometry"
+            underglow_bars.is_empty(),
+            "tabs must not paint a bottom underline / underglow bar: {underglow_bars:?}"
         );
         assert!(
-            !has_flat_top_stripe,
-            "active tab must not render a flat purple top-edge stripe"
+            !has_connected_square_bottom,
+            "tabs must not use square-bottom connected-tab geometry"
         );
         assert!(
             !solid_violet_rect,
