@@ -740,6 +740,38 @@ impl ReviewViewState {
     }
 }
 
+/// Secondary kit button that opens a dropdown menu below it. Any click (including on a menu
+/// row) closes the menu, so rows only need to record their action.
+pub(crate) fn themed_menu_button(
+    ui: &mut egui::Ui,
+    t: &crate::theme::Tokens,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    enabled: bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let resp = crate::shell::themed_secondary_button(ui, t, label, enabled);
+    let popup_id = ui.make_persistent_id(id_salt).with("menu");
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    egui::popup_below_widget(
+        ui,
+        popup_id,
+        &resp,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_min_width(MENU_WIDTH);
+            ui.set_max_width(MENU_WIDTH);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            add_contents(ui);
+        },
+    );
+    resp
+}
+
+const MENU_WIDTH: f32 = 320.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;

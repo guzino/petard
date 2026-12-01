@@ -23,6 +23,10 @@ use crate::review::steer::{
     steer_action_row_height,
 };
 use crate::review::{DiffLayoutPref, ReviewAction, ReviewMode, ReviewTab, ReviewViewState};
+use crate::shell::{
+    themed_danger_button, themed_dropdown, themed_ghost_button, themed_icon_button,
+    themed_secondary_button, themed_segmented_control, DropdownOption, SegmentOption, ACCENT,
+};
 use crate::theme::Tokens;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Order, Pos2,
@@ -801,32 +805,27 @@ fn draw_header(
         let badge_color = status_color(t, status);
 
         if let Some(view) = projection.filter(|v| !v.history.is_empty()) {
-            egui::ComboBox::from_id_salt("review_rev_selector")
-                .selected_text(
-                    RichText::new(badge_text)
-                        .size(11.0)
-                        .color(badge_color)
-                        .strong(),
-                )
-                .width(126.0)
-                .show_ui(ui, |ui| {
-                    for h in view.history.iter().rev() {
-                        let label = format!(
-                            "rev {} · {} (+{} -{})",
-                            h.rev,
-                            status_label(h.status),
-                            h.additions,
-                            h.deletions
-                        );
-                        let selected = h.rev == view.revision;
-                        if ui.selectable_label(selected, label).clicked() {
-                            if let Ok(mut g) = feed_slot.lock() {
-                                g.query.rev = Some(h.rev);
-                                g.query_dirty = true;
-                            }
-                        }
-                    }
-                });
+            icons::status_dot(ui, badge_color);
+            let entries = revision_selector_entries(view, &badge_text);
+            let options: Vec<DropdownOption<'_>> = entries
+                .iter()
+                .map(|(value, label)| DropdownOption::new(value, label))
+                .collect();
+            let mut selected = view.revision.to_string();
+            let picked = themed_dropdown(
+                ui,
+                t,
+                "review_rev_selector",
+                &mut selected,
+                &options,
+                REV_SELECTOR_W,
+            );
+            if picked.changed {
+                if let (Ok(rev), Ok(mut g)) = (selected.parse::<u32>(), feed_slot.lock()) {
+                    g.query.rev = Some(rev);
+                    g.query_dirty = true;
+                }
+            }
         } else {
             ui.label(
                 RichText::new(badge_text)
@@ -840,36 +839,40 @@ fn draw_header(
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let collapse_btn = ui
-                .add(
-                    egui::Button::new(icons::glyph(icons::CHEVRON_RIGHT, 15.0, t.muted))
-                        .fill(t.bg_elevated)
-                        .corner_radius(CornerRadius::same(4))
-                        .min_size(Vec2::splat(24.0)),
-                )
-                .on_hover_text("Collapse review to 40 px strip");
+            let collapse_btn = themed_icon_button(
+                ui,
+                t,
+                "Collapse review to 40 px strip",
+                true,
+                |p, c, ink| {
+                    p.text(
+                        c,
+                        Align2::CENTER_CENTER,
+                        icons::CHEVRON_RIGHT,
+                        FontId::proportional(15.0),
+                        ink,
+                    );
+                },
+            );
             if collapse_btn.clicked() {
                 state.collapse();
             }
 
-            let expand_tip = if state.mode == ReviewMode::Expanded {
+            let expanded = state.mode == ReviewMode::Expanded;
+            let expand_tip = if expanded {
                 "Return to Docked width (390 px)"
             } else {
                 "Expand Review (68%, side-by-side)"
             };
-            let expand_tint = if state.mode == ReviewMode::Expanded {
-                t.purple
-            } else {
-                t.muted
-            };
-            let expand_btn = ui
-                .add(
-                    egui::Button::new(icons::glyph(icons::EXPAND, 14.0, expand_tint))
-                        .fill(t.bg_elevated)
-                        .corner_radius(CornerRadius::same(4))
-                        .min_size(Vec2::splat(24.0)),
-                )
-                .on_hover_text(expand_tip);
+            let expand_btn = themed_icon_button(ui, t, expand_tip, true, |p, c, ink| {
+                p.text(
+                    c,
+                    Align2::CENTER_CENTER,
+                    icons::EXPAND,
+                    FontId::proportional(14.0),
+                    if expanded { ACCENT } else { ink },
+                );
+            });
             if expand_btn.clicked() {
                 state.toggle_docked_expanded();
             }
@@ -892,42 +895,54 @@ fn draw_header(
         } else {
             "Auto·U"
         };
-        if seg_button(ui, t, auto_label, state.layout_pref == DiffLayoutPref::Auto) {
-            state.layout_pref = DiffLayoutPref::Auto;
-        }
-        if seg_button(ui, t, "U", state.layout_pref == DiffLayoutPref::Unified) {
-            state.layout_pref = DiffLayoutPref::Unified;
-        }
-        if seg_button(ui, t, "S", state.layout_pref == DiffLayoutPref::Split) {
-            state.layout_pref = DiffLayoutPref::Split;
-        }
+        themed_segmented_control(
+            ui,
+            t,
+            "review_layout_pref",
+            &mut state.layout_pref,
+            &[
+                SegmentOption::new(DiffLayoutPref::Auto, auto_label),
+                SegmentOption::new(DiffLayoutPref::Unified, "U").tooltip("Unified diff"),
+                SegmentOption::new(DiffLayoutPref::Split, "S").tooltip("Side-by-side diff"),
+            ],
+        );
 
         ui.add_space(4.0);
-        let cur_scope = feed_slot
+        let mut scope = feed_slot
             .lock()
             .map(|g| g.query.scope)
             .unwrap_or(view.scope);
-        if seg_button(ui, t, "Cumul", cur_scope == DiffScope::Cumulative) {
+        let scope_pick = themed_segmented_control(
+            ui,
+            t,
+            "review_diff_scope",
+            &mut scope,
+            &[
+                SegmentOption::new(DiffScope::Cumulative, "Cumul"),
+                SegmentOption::new(DiffScope::Delta, "Delta"),
+            ],
+        );
+        if scope_pick.changed {
             if let Ok(mut g) = feed_slot.lock() {
-                g.query.scope = DiffScope::Cumulative;
-                g.query.base = None;
-                g.query_dirty = true;
-            }
-        }
-        if seg_button(ui, t, "Delta", cur_scope == DiffScope::Delta) {
-            if let Ok(mut g) = feed_slot.lock() {
-                g.query.scope = DiffScope::Delta;
+                g.query.scope = scope;
+                if scope == DiffScope::Cumulative {
+                    g.query.base = None;
+                }
                 g.query_dirty = true;
             }
         }
 
         ui.add_space(4.0);
-        if seg_button(ui, t, "Source", state.tab == ReviewTab::Source) {
-            state.tab = ReviewTab::Source;
-        }
-        if seg_button(ui, t, "IR", state.tab == ReviewTab::Ir) {
-            state.tab = ReviewTab::Ir;
-        }
+        themed_segmented_control(
+            ui,
+            t,
+            "review_tab",
+            &mut state.tab,
+            &[
+                SegmentOption::new(ReviewTab::Source, "Source"),
+                SegmentOption::new(ReviewTab::Ir, "IR"),
+            ],
+        );
 
         if let Some((additions, deletions)) = open_header_totals(view) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -966,34 +981,17 @@ fn draw_delete_last_button(
     let has_revision =
         projection.is_some_and(|v| v.revision > 0 || v.history.iter().any(|h| h.rev > 0));
     let can_delete = has_revision && !state.action_in_flight;
-    let button = egui::Button::new(
-        RichText::new("Delete last revision")
-            .size(11.0)
-            .color(if can_delete { t.ink } else { t.muted }),
-    )
-    .fill(t.bg_elevated)
-    .stroke(Stroke::new(
-        1.0_f32,
-        if can_delete {
-            t.border
-        } else {
-            t.border.gamma_multiply(0.5)
-        },
-    ))
-    .corner_radius(CornerRadius::same(4));
-    let resp = ui
-        .add_enabled(can_delete, button)
-        .on_hover_text("Delete the newest revision stored for this review");
+    let tip = if can_delete {
+        "Delete the newest revision stored for this review"
+    } else if state.action_in_flight {
+        "Action in flight"
+    } else {
+        "No revision to delete"
+    };
+    let resp = themed_ghost_button(ui, t, "Delete last revision", can_delete).on_hover_text(tip);
     if resp.clicked() {
         state.close_inline_forms();
         state.confirm_delete_last = true;
-    }
-    if !can_delete {
-        resp.on_disabled_hover_text(if state.action_in_flight {
-            "Action in flight"
-        } else {
-            "No revision to delete"
-        });
     }
 }
 
@@ -1024,27 +1022,13 @@ fn draw_delete_last_popup(
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let confirm = ui
-                    .add_enabled(
-                        !state.action_in_flight,
-                        egui::Button::new(
-                            RichText::new("Delete revision")
-                                .size(12.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(t.danger.gamma_multiply(0.85))
-                        .corner_radius(CornerRadius::same(4)),
-                    )
-                    .clicked();
-                if confirm {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let can_confirm = !state.action_in_flight;
+                if themed_danger_button(ui, t, "Delete revision", can_confirm).clicked() {
                     actions.push(ReviewAction::DeleteLastRevision);
                     dismiss = true;
                 }
-                if ui
-                    .button(RichText::new("Cancel").size(12.0).color(t.muted))
-                    .clicked()
-                {
+                if themed_secondary_button(ui, t, "Cancel", true).clicked() {
                     dismiss = true;
                 }
             });
@@ -1052,25 +1036,37 @@ fn draw_delete_last_popup(
     state.confirm_delete_last = open && !dismiss;
 }
 
-fn seg_button(ui: &mut Ui, t: &Tokens, label: &str, active: bool) -> bool {
-    let (fill, text_color) = if active {
-        (t.purple.gamma_multiply(0.24), Color32::WHITE)
-    } else {
-        (t.bg_elevated, t.muted)
-    };
-    let stroke = if active {
-        Stroke::new(1.0_f32, t.purple.gamma_multiply(0.65))
-    } else {
-        Stroke::new(1.0_f32, t.border.gamma_multiply(0.45))
-    };
-    ui.add(
-        egui::Button::new(RichText::new(label).size(10.5).color(text_color))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(22.0, 20.0)),
-    )
-    .clicked()
+/// Width of the header revision selector.
+const REV_SELECTOR_W: f32 = 126.0;
+
+/// `(value, label)` rows for the header revision selector, newest first. When the shown
+/// revision is not in history (live diff), it is listed first under its status badge so the
+/// trigger still names what is on screen.
+fn revision_selector_entries(
+    view: &ProjectionViewDto,
+    current_badge: &str,
+) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = view
+        .history
+        .iter()
+        .rev()
+        .map(|h| {
+            (
+                h.rev.to_string(),
+                format!(
+                    "rev {} · {} (+{} -{})",
+                    h.rev,
+                    status_label(h.status),
+                    h.additions,
+                    h.deletions
+                ),
+            )
+        })
+        .collect();
+    if !view.history.iter().any(|h| h.rev == view.revision) {
+        entries.insert(0, (view.revision.to_string(), current_badge.to_string()));
+    }
+    entries
 }
 
 fn draw_empty_state(ui: &mut Ui, t: &Tokens) {

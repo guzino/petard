@@ -8,10 +8,14 @@ use crate::review::feed::FileChangeKind;
 use crate::review::layout::{
     ChangeUnit, RibbonMark, CHANGE_RIBBON_WIDTH, CHANGE_STORY_DOCKED_MAX_ROWS,
 };
+use crate::shell::{
+    ACCENT, ACCENT_HOVER, CONTROL_BG, CONTROL_BORDER, CONTROL_BORDER_HOVER, CONTROL_SELECTED_BG,
+    INPUT_BG,
+};
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Color32, CursorIcon, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke,
-    Ui, Vec2,
+    self, Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Painter, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::collections::HashSet;
 
@@ -149,14 +153,14 @@ fn draw_change_unit_row(
 
     let painter = ui.painter();
     if is_active {
-        painter.rect_filled(rect, 0.0, t.purple.gamma_multiply(0.14));
+        painter.rect_filled(rect, 0.0, CONTROL_SELECTED_BG);
         painter.rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
             0.0,
-            t.purple,
+            ACCENT,
         );
     } else if row_resp.hovered() {
-        painter.rect_filled(rect, 0.0, t.bg_elevated.gamma_multiply(0.75));
+        painter.rect_filled(rect, 0.0, CONTROL_BG);
     }
 
     // Status dot: green added, red deleted, neutral muted hollow ring for modified/renamed.
@@ -173,29 +177,7 @@ fn draw_change_unit_row(
         }
     }
 
-    // Reviewed checkmark on far right.
-    let check_border = if is_reviewed {
-        t.ok.gamma_multiply(0.8)
-    } else if check_resp.hovered() {
-        t.ink.gamma_multiply(0.55)
-    } else {
-        t.border
-    };
-    painter.rect_stroke(
-        check_rect.shrink(2.5),
-        2.5,
-        Stroke::new(1.0_f32, check_border),
-        egui::StrokeKind::Inside,
-    );
-    if is_reviewed {
-        painter.text(
-            check_rect.center(),
-            Align2::CENTER_CENTER,
-            icons::APPROVE,
-            FontId::proportional(11.0),
-            t.ok,
-        );
-    }
+    paint_reviewed_check(painter, check_rect, is_reviewed, check_resp.hovered());
 
     // Stats `+A -D` or binary/large badge just left of checkmark.
     let stats_right = check_rect.left() - 5.0;
@@ -296,8 +278,38 @@ fn draw_change_unit_row(
     ));
 }
 
+/// Kit checkbox look for the per-hunk "reviewed" mark: a 14 pt `INPUT_BG` box with the control
+/// border at rest, violet fill and white check when reviewed. Centered in `hit_rect`.
+pub(crate) fn paint_reviewed_check(
+    painter: &Painter,
+    hit_rect: Rect,
+    reviewed: bool,
+    hovered: bool,
+) {
+    let box_rect = Rect::from_center_size(hit_rect.center(), Vec2::splat(14.0));
+    let radius = CornerRadius::same(4);
+    if reviewed {
+        let fill = if hovered { ACCENT_HOVER } else { ACCENT };
+        painter.rect_filled(box_rect, radius, fill);
+        icons::paint_check_icon(painter, box_rect.center(), Color32::WHITE);
+    } else {
+        painter.rect_filled(box_rect, radius, INPUT_BG);
+        let border = if hovered {
+            CONTROL_BORDER_HOVER
+        } else {
+            CONTROL_BORDER
+        };
+        painter.rect_stroke(
+            box_rect,
+            radius,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+    }
+}
+
 /// Paints the `6 px` vertical Change Ribbon minimap on the right edge of the diff viewport.
-/// Green/red marks show hunk distribution; active hunk is purple; clicking jumps straight to it.
+/// Green/red marks show hunk distribution; active hunk is the violet accent; clicking jumps straight to it.
 pub fn draw_change_ribbon(
     ui: &mut Ui,
     t: &Tokens,
@@ -339,7 +351,7 @@ pub fn draw_change_ribbon(
         );
         let is_active = active_unit_id == Some(m.unit_id.as_str());
         if is_active {
-            painter.rect_filled(mark_rect, 1.0, t.purple);
+            painter.rect_filled(mark_rect, 1.0, ACCENT);
         } else if m.additions > 0 && m.deletions > 0 {
             let mid_x = mark_rect.center().x;
             painter.rect_filled(
@@ -376,4 +388,43 @@ pub fn draw_change_ribbon(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn painted_rects(reviewed: bool) -> Vec<egui::epaint::RectShape> {
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let hit = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::splat(18.0));
+                paint_reviewed_check(ui.painter(), hit, reviewed, false);
+            });
+        });
+        out.shapes
+            .into_iter()
+            .filter_map(|c| match c.shape {
+                egui::epaint::Shape::Rect(rs) => Some(rs),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reviewed_check_uses_kit_checkbox_look() {
+        let open = painted_rects(false);
+        let body = open
+            .iter()
+            .find(|rs| rs.fill == INPUT_BG)
+            .expect("unreviewed box sits on INPUT_BG");
+        assert!((body.rect.width() - 14.0).abs() < 0.01);
+        assert!(open
+            .iter()
+            .any(|rs| rs.rect == body.rect && rs.stroke.color == CONTROL_BORDER));
+
+        let done = painted_rects(true);
+        assert!(done.iter().any(|rs| rs.fill == ACCENT));
+        assert!(!done.iter().any(|rs| rs.fill == INPUT_BG));
+    }
 }

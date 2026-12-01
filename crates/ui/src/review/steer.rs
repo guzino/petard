@@ -5,6 +5,7 @@
 //! confirmation forms, Approve rev N with 409 stale banner, Approved -> Export menu) and
 //! strictly scoped Review keyboard shortcuts (no single-key Approve shortcut).
 
+use crate::chat::palette::{paint_glyph_icon, GlyphIcon};
 use crate::icons;
 use crate::review::feed::{
     ConstraintAuthor, ConstraintKind, DiffScope, ProjectionStatus, ProjectionViewDto,
@@ -12,17 +13,17 @@ use crate::review::feed::{
 };
 use crate::review::layout::ChangeUnit;
 use crate::review::{
-    DiffLayoutPref, ExportMode, NewConstraintRequest, ReviewAction, ReviewMode, ReviewViewState,
+    themed_menu_button, DiffLayoutPref, ExportMode, NewConstraintRequest, ReviewAction, ReviewMode,
+    ReviewViewState,
 };
 use crate::shell::{
-    self, TextInputOptions, CONTROL_BG, CONTROL_HEIGHT, CONTROL_HOVER_BG, ISLAND_RADIUS, SHELL_BG,
-    SHELL_GUTTER_X,
+    self, SegmentOption, TextInputOptions, ACCENT, CONTROL_BG, CONTROL_HEIGHT, CONTROL_HOVER_BG,
+    CONTROL_RADIUS, CONTROL_SELECTED_BG, INPUT_BG, ISLAND_RADIUS, SHELL_BG, SHELL_GUTTER_X,
 };
 use crate::theme::Tokens;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout, Margin,
-    Modal, Modifiers, Pos2, Rect, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, Ui,
-    UiBuilder, Vec2,
+    Modal, Modifiers, Pos2, Rect, RichText, Sense, Shadow, Shape, Stroke, Ui, UiBuilder, Vec2,
 };
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
@@ -286,10 +287,7 @@ pub fn draw_steer_upper_chrome(
             let color = if is_err { t.danger } else { t.ok };
             ui.label(RichText::new(msg).size(11.0).color(color));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new(icons::glyph(icons::REJECT, 12.0, t.muted)).frame(false))
-                    .clicked()
-                {
+                if close_icon_button(ui, t, "Dismiss").clicked() {
                     state.action_feedback = None;
                 }
             });
@@ -300,7 +298,7 @@ pub fn draw_steer_upper_chrome(
 
 /// Island row gap. Same 6 pt as the silk gutter and the accountability strip.
 pub const STEER_ROW_GAP: f32 = 6.0;
-pub const STEER_BUTTON_H: f32 = 30.0;
+pub const STEER_BUTTON_H: f32 = CONTROL_HEIGHT;
 /// Widths that hold the full label.
 pub const STEER_REJECT_W: f32 = 84.0;
 pub const STEER_CONSTRAINT_W: f32 = 108.0;
@@ -317,6 +315,8 @@ pub fn offers_github_publish(github_backed: bool, status: ProjectionStatus) -> b
     github_backed && status == ProjectionStatus::Approved
 }
 const STEER_ROW_TOP: f32 = 4.0;
+/// Gap between the action buttons of an inline Steer form.
+const FORM_BUTTON_GAP: f32 = 8.0;
 
 /// How many lines the action row needs so every label stays intact at `inner_w`.
 pub fn steer_action_row_count(inner_w: f32, approved: bool, show_github: bool) -> u32 {
@@ -413,34 +413,14 @@ fn draw_reject_button(
     is_approved: bool,
 ) {
     let can_reject = !busy && view.revision > 0 && !is_approved;
-    let reject_btn = egui::Button::new(
-        RichText::new(format!("{}  Reject", icons::REJECT))
-            .size(12.5)
-            .color(if can_reject { t.ink } else { t.muted }),
-    )
-    .fill(t.bg_elevated)
-    .stroke(Stroke::new(
-        1.0_f32,
-        if can_reject {
-            t.danger.gamma_multiply(0.75)
-        } else {
-            t.border.gamma_multiply(0.5)
-        },
-    ))
-    .corner_radius(CornerRadius::same(5))
-    .min_size(Vec2::new(STEER_REJECT_W, STEER_BUTTON_H));
-    if ui.add_enabled(can_reject, reject_btn).clicked() {
+    let label = format!("{}  Reject", icons::REJECT);
+    if shell::themed_danger_button(ui, t, &label, can_reject).clicked() {
         state.open_reject_form();
     }
 }
 
 fn draw_constraint_button(ui: &mut Ui, t: &Tokens, state: &mut ReviewViewState, busy: bool) {
-    let constraint_btn = egui::Button::new(RichText::new("+ Constraint").size(12.0).color(t.cyan))
-        .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.65)))
-        .corner_radius(CornerRadius::same(5))
-        .min_size(Vec2::new(STEER_CONSTRAINT_W, STEER_BUTTON_H));
-    if ui.add_enabled(!busy, constraint_btn).clicked() {
+    if shell::themed_secondary_button(ui, t, "+ Constraint", !busy).clicked() {
         state.open_constraint_form();
     }
 }
@@ -484,7 +464,7 @@ fn draw_decision_cluster_reading_order(
                     .color(t.ok),
             );
         });
-        draw_export_button(ui, view.revision, busy, actions);
+        draw_export_button(ui, t, view.revision, busy, actions);
         draw_commit_button(ui, t, view, state, busy);
         draw_pr_button(ui, t, view, state, busy);
     } else {
@@ -502,30 +482,14 @@ fn draw_force_button(
     busy: bool,
 ) {
     let can_force = force_approve_button_enabled(view, state.stale_approve_error.is_some(), busy);
-    let force_btn = egui::Button::new(
-        RichText::new("Force approve")
-            .size(12.0)
-            .color(if can_force { t.ink } else { t.muted }),
-    )
-    .fill(t.bg_elevated)
-    .stroke(Stroke::new(
-        1.0_f32,
-        if can_force {
-            t.border
-        } else {
-            t.border.gamma_multiply(0.5)
-        },
-    ))
-    .corner_radius(CornerRadius::same(5))
-    .min_size(Vec2::new(STEER_FORCE_W, STEER_BUTTON_H));
-    let force_resp = ui.add_enabled(can_force, force_btn);
+    let force_resp = shell::themed_secondary_button(ui, t, "Force approve", can_force);
     if force_resp.clicked() {
         actions.push(ReviewAction::ForceApprove {
             revision: view.revision,
         });
     }
     if !can_force {
-        force_resp.on_disabled_hover_text(if busy {
+        force_resp.on_hover_text(if busy {
             "Action in flight"
         } else if view.revision == 0 {
             "Nothing changed since the review baseline"
@@ -555,20 +519,7 @@ fn draw_approve_button(
     } else {
         format!("{}  Approve", icons::APPROVE)
     };
-    let approve_btn = egui::Button::new(
-        RichText::new(label)
-            .size(12.5)
-            .strong()
-            .color(if can_approve { Color32::WHITE } else { t.muted }),
-    )
-    .fill(if can_approve {
-        t.purple_deep
-    } else {
-        t.bg_elevated
-    })
-    .corner_radius(CornerRadius::same(5))
-    .min_size(Vec2::new(STEER_APPROVE_W, STEER_BUTTON_H));
-    let resp = ui.add_enabled(can_approve, approve_btn);
+    let resp = shell::themed_primary_button(ui, t, &label, can_approve);
     if resp.clicked() {
         actions.push(ReviewAction::Approve {
             revision: view.revision,
@@ -583,7 +534,7 @@ fn draw_approve_button(
         } else {
             "Action in flight"
         };
-        resp.on_disabled_hover_text(tip);
+        resp.on_hover_text(tip);
     }
 }
 
@@ -652,18 +603,19 @@ fn draw_constraint_chip(
     actions: &mut Vec<ReviewAction>,
 ) {
     let (fill, border, kind_label) = match c.kind {
-        ConstraintKind::Contract => (
-            t.purple.gamma_multiply(0.22),
-            t.purple.gamma_multiply(0.65),
-            "Contract",
-        ),
-        ConstraintKind::Intent => (t.bg_elevated, t.cyan.gamma_multiply(0.65), "Intent"),
+        ConstraintKind::Contract => (CONTROL_SELECTED_BG, ACCENT.gamma_multiply(0.65), "Contract"),
+        ConstraintKind::Intent => (CONTROL_BG, t.cyan.gamma_multiply(0.65), "Intent"),
     };
     egui::Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(6, 2))
+        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+        .inner_margin(Margin {
+            left: 8,
+            right: 0,
+            top: 0,
+            bottom: 0,
+        })
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -677,12 +629,8 @@ fn draw_constraint_chip(
                     ui.label(RichText::new("agent").monospace().size(9.5).color(t.muted))
                         .on_hover_text("Agent-authored constraint (via MCP apply_constraint)");
                 }
-                let retire = ui
-                    .add(egui::Button::new(icons::glyph(icons::REJECT, 11.0, t.muted)).frame(false))
-                    .on_hover_text("Retire constraint (DELETE /api/constraints/:id)");
-                if retire.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
+                let retire =
+                    close_icon_button(ui, t, "Retire constraint (DELETE /api/constraints/:id)");
                 if retire.clicked() {
                     actions.push(ReviewAction::RetireConstraint(c.id.clone()));
                 }
@@ -727,17 +675,7 @@ fn draw_stale_banner(
                     .size(11.0)
                     .color(t.amber),
                 );
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("View delta").size(10.5).strong().color(t.ink),
-                        )
-                        .fill(t.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.7)))
-                        .corner_radius(CornerRadius::same(4)),
-                    )
-                    .clicked()
-                {
+                if shell::themed_secondary_button(ui, t, "View delta", true).clicked() {
                     if let Ok(mut g) = feed_slot.lock() {
                         g.query.scope = DiffScope::Delta;
                         g.query.rev = None;
@@ -769,11 +707,15 @@ fn draw_reject_form(
                     .color(t.danger),
             );
             ui.add_space(4.0);
-            let edit = ui.add(
-                egui::TextEdit::multiline(&mut state.reject_note)
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Describe what the agent should fix... (Ctrl+Enter to submit)"),
+            let edit = shell::themed_text_area(
+                ui,
+                t,
+                "review_reject_note",
+                &mut state.reject_note,
+                "Describe what the agent should fix... (Ctrl+Enter to submit)",
+                ui.available_width(),
+                2,
+                false,
             );
             let ctrl_enter = edit.has_focus()
                 && ui.input(|i| {
@@ -784,53 +726,37 @@ fn draw_reject_form(
             ui.horizontal_wrapped(|ui| {
                 if let Some(hunk_id) = state.active_unit_id.as_deref() {
                     if !hunk_id.starts_with("file:") {
-                        ui.checkbox(
-                            &mut state.reject_attach_hunk,
-                            RichText::new(format!("Attach current hunk ({hunk_id})"))
-                                .size(10.5)
-                                .color(t.muted),
-                        );
+                        let label = format!("Attach current hunk ({hunk_id})");
+                        shell::themed_checkbox(ui, t, &mut state.reject_attach_hunk, &label);
                     }
                 }
-                ui.checkbox(
+                shell::themed_checkbox(
+                    ui,
+                    t,
                     &mut state.reject_add_constraint,
-                    RichText::new("Also add as constraint")
-                        .size(10.5)
-                        .color(t.muted),
+                    "Also add as constraint",
                 );
             });
 
             if state.reject_add_constraint {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.reject_constraint_text)
-                            .desired_width(ui.available_width())
-                            .hint_text("Persistent rule (optional)..."),
-                    );
-                });
+                ui.add_space(4.0);
+                let width = ui.available_width();
+                shell::themed_text_input(
+                    ui,
+                    t,
+                    "review_reject_constraint",
+                    &mut state.reject_constraint_text,
+                    TextInputOptions::new("Persistent rule (optional)...", width),
+                );
             }
 
             let trimmed = state.reject_note.trim().to_string();
             let can_submit = !trimmed.is_empty();
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let submit_clicked = ui
-                    .add_enabled(
-                        can_submit,
-                        egui::Button::new(
-                            RichText::new("Submit Reject")
-                                .size(11.5)
-                                .strong()
-                                .color(if can_submit { Color32::WHITE } else { t.muted }),
-                        )
-                        .fill(if can_submit {
-                            t.danger.gamma_multiply(0.85)
-                        } else {
-                            t.bg_panel
-                        })
-                        .corner_radius(CornerRadius::same(4)),
-                    )
-                    .clicked();
+                ui.spacing_mut().item_spacing.x = FORM_BUTTON_GAP;
+                let submit_clicked =
+                    shell::themed_danger_button(ui, t, "Submit Reject", can_submit).clicked();
                 if (submit_clicked || (ctrl_enter && can_submit)) && can_submit {
                     let hunk_ids = if state.reject_attach_hunk {
                         state
@@ -859,10 +785,7 @@ fn draw_reject_form(
                     });
                     state.close_inline_forms();
                 }
-                if ui
-                    .button(RichText::new("Cancel").size(11.0).color(t.muted))
-                    .clicked()
-                {
+                if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
                     state.close_inline_forms();
                 }
             });
@@ -889,49 +812,35 @@ fn draw_constraint_form(
                         .color(t.cyan),
                 );
                 ui.add_space(6.0);
-                if ui
-                    .selectable_label(
-                        state.constraint_kind == ConstraintKind::Contract,
-                        RichText::new("Contract").size(10.5).color(t.purple),
-                    )
-                    .clicked()
-                {
-                    state.constraint_kind = ConstraintKind::Contract;
-                }
-                if ui
-                    .selectable_label(
-                        state.constraint_kind == ConstraintKind::Intent,
-                        RichText::new("Intent").size(10.5).color(t.cyan),
-                    )
-                    .clicked()
-                {
-                    state.constraint_kind = ConstraintKind::Intent;
-                }
+                shell::themed_segmented_control(
+                    ui,
+                    t,
+                    "review_constraint_kind",
+                    &mut state.constraint_kind,
+                    &[
+                        SegmentOption::new(ConstraintKind::Contract, "Contract"),
+                        SegmentOption::new(ConstraintKind::Intent, "Intent"),
+                    ],
+                );
             });
             ui.add_space(4.0);
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut state.constraint_draft)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Rule injected into IR & agent prompt..."),
-            );
+            let width = ui.available_width();
+            let edit = shell::themed_text_input(
+                ui,
+                t,
+                "review_constraint_draft",
+                &mut state.constraint_draft,
+                TextInputOptions::new("Rule injected into IR & agent prompt...", width),
+            )
+            .text_response;
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let trimmed = state.constraint_draft.trim().to_string();
             let can_apply = !trimmed.is_empty();
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let apply_clicked = ui
-                    .add_enabled(
-                        can_apply,
-                        egui::Button::new(
-                            RichText::new("Apply")
-                                .size(11.5)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(if can_apply { t.purple_deep } else { t.bg_panel })
-                        .corner_radius(CornerRadius::same(4)),
-                    )
-                    .clicked();
+                ui.spacing_mut().item_spacing.x = FORM_BUTTON_GAP;
+                let apply_clicked =
+                    shell::themed_primary_button(ui, t, "Apply", can_apply).clicked();
                 if (apply_clicked || enter) && can_apply {
                     actions.push(ReviewAction::AddConstraint(NewConstraintRequest {
                         kind: state.constraint_kind,
@@ -939,10 +848,7 @@ fn draw_constraint_form(
                     }));
                     state.close_inline_forms();
                 }
-                if ui
-                    .button(RichText::new("Cancel").size(11.0).color(t.muted))
-                    .clicked()
-                {
+                if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
                     state.close_inline_forms();
                 }
             });
@@ -968,30 +874,26 @@ fn draw_snapshot_form(
                     .color(t.ink),
             );
             ui.add_space(4.0);
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut state.snapshot_note)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Snapshot note..."),
-            );
+            let width = ui.available_width();
+            let edit = shell::themed_text_input(
+                ui,
+                t,
+                "review_snapshot_note",
+                &mut state.snapshot_note,
+                TextInputOptions::new("Snapshot note...", width),
+            )
+            .text_response;
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let save = ui
-                    .add(
-                        egui::Button::new(RichText::new("Save Snapshot").size(11.0).color(t.ink))
-                            .fill(t.purple_deep)
-                            .corner_radius(CornerRadius::same(4)),
-                    )
-                    .clicked();
+                ui.spacing_mut().item_spacing.x = FORM_BUTTON_GAP;
+                let save = shell::themed_primary_button(ui, t, "Save Snapshot", true).clicked();
                 if save || enter {
                     let note = state.snapshot_note.trim().to_string();
                     actions.push(ReviewAction::CreateSnapshot { note });
                     state.close_inline_forms();
                 }
-                if ui
-                    .button(RichText::new("Cancel").size(11.0).color(t.muted))
-                    .clicked()
-                {
+                if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
                     state.close_inline_forms();
                 }
             });
@@ -1018,28 +920,14 @@ fn draw_restore_confirm_form(
                 .size(11.5)
                 .color(t.ink),
             );
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Confirm Restore")
-                                .size(11.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(t.danger.gamma_multiply(0.85))
-                        .corner_radius(CornerRadius::same(4)),
-                    )
-                    .clicked()
-                {
+                ui.spacing_mut().item_spacing.x = FORM_BUTTON_GAP;
+                if shell::themed_danger_button(ui, t, "Confirm Restore", true).clicked() {
                     actions.push(ReviewAction::RestoreSnapshot(snap_id.to_string()));
                     state.close_inline_forms();
                 }
-                if ui
-                    .button(RichText::new("Cancel").size(11.0).color(t.muted))
-                    .clicked()
-                {
+                if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
                     state.close_inline_forms();
                 }
             });
@@ -1057,20 +945,7 @@ fn draw_commit_button(
         return;
     }
     let enabled = !busy && view.revision > 0 && !view.working_tree_dirty;
-    let button = egui::Button::new(
-        RichText::new("Commit")
-            .size(12.0)
-            .strong()
-            .color(if enabled { Color32::WHITE } else { t.muted }),
-    )
-    .fill(if enabled {
-        t.purple_deep
-    } else {
-        t.bg_elevated
-    })
-    .corner_radius(CornerRadius::same(5))
-    .min_size(Vec2::new(STEER_COMMIT_W, STEER_BUTTON_H));
-    if ui.add_enabled(enabled, button).clicked() {
+    if shell::themed_secondary_button(ui, t, "Commit", enabled).clicked() {
         state.open_commit_form(view);
     }
 }
@@ -1086,20 +961,7 @@ fn draw_pr_button(
         return;
     }
     let enabled = !busy && view.revision > 0 && !view.working_tree_dirty;
-    let button = egui::Button::new(
-        RichText::new("Commit and Create PR")
-            .size(12.0)
-            .strong()
-            .color(if enabled { Color32::WHITE } else { t.muted }),
-    )
-    .fill(if enabled {
-        t.purple_deep
-    } else {
-        t.bg_elevated
-    })
-    .corner_radius(CornerRadius::same(5))
-    .min_size(Vec2::new(STEER_PR_W, STEER_BUTTON_H));
-    if ui.add_enabled(enabled, button).clicked() {
+    if shell::themed_primary_button(ui, t, "Commit and Create PR", enabled).clicked() {
         state.open_pr_form(view);
     }
 }
@@ -1506,23 +1368,12 @@ fn draw_themed_multiline_input(
     }
 
     let focused = edit_resp.has_focus();
-    let hovered = outer_resp.hovered() || edit_resp.hovered();
-    let fill = if hovered && !focused {
-        CONTROL_HOVER_BG
-    } else {
-        CONTROL_BG
-    };
-    let radius = CornerRadius::same(ISLAND_RADIUS);
-    ui.painter()
-        .set(bg_idx, Shape::rect_filled(rect, radius, fill));
-    if focused {
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0_f32, t.purple.gamma_multiply(0.85)),
-            StrokeKind::Inside,
-        );
-    }
+    let hovered = outer_resp.hovered() || edit_resp.hovered() || ui.rect_contains_pointer(rect);
+    ui.painter().set(
+        bg_idx,
+        Shape::rect_filled(rect, CornerRadius::same(CONTROL_RADIUS), INPUT_BG),
+    );
+    shell::paint_control_border(ui, rect, hovered, focused);
 }
 
 fn draw_publish_footer(
@@ -1571,7 +1422,7 @@ fn draw_export_menu_and_badge(
     busy: bool,
     actions: &mut Vec<ReviewAction>,
 ) {
-    draw_export_button(ui, revision, busy, actions);
+    draw_export_button(ui, t, revision, busy, actions);
     ui.allocate_ui(Vec2::new(STEER_APPROVED_W, STEER_BUTTON_H), |ui| {
         ui.label(
             RichText::new(format!("Approved {} rev {revision}", icons::APPROVE))
@@ -1582,47 +1433,39 @@ fn draw_export_menu_and_badge(
     });
 }
 
-fn draw_export_button(ui: &mut Ui, revision: u32, busy: bool, actions: &mut Vec<ReviewAction>) {
-    ui.add_enabled_ui(!busy, |ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(STEER_EXPORT_W, STEER_BUTTON_H),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.menu_button(
-                    RichText::new("Export")
-                        .size(12.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                    |ui| {
-                        if ui.button("Copy Patch (git apply)").clicked() {
-                            actions.push(ReviewAction::CopyPatch { revision });
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button("Download Patch (/review/ACCEPTED.rev-N.patch)")
-                            .clicked()
-                        {
-                            actions.push(ReviewAction::Export {
-                                revision,
-                                mode: ExportMode::Patch,
-                            });
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button(format!("Commit to Local Branch (petard/rev-{revision})"))
-                            .clicked()
-                        {
-                            actions.push(ReviewAction::Export {
-                                revision,
-                                mode: ExportMode::Branch,
-                            });
-                            ui.close_menu();
-                        }
-                    },
-                );
-            },
-        );
+fn draw_export_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    revision: u32,
+    busy: bool,
+    actions: &mut Vec<ReviewAction>,
+) {
+    themed_menu_button(ui, t, "review_export_menu", "Export", !busy, |ui| {
+        if shell::themed_selectable(ui, t, false, "Copy Patch (git apply)", true).clicked() {
+            actions.push(ReviewAction::CopyPatch { revision });
+        }
+        let download = "Download Patch (/review/ACCEPTED.rev-N.patch)";
+        if shell::themed_selectable(ui, t, false, download, true).clicked() {
+            actions.push(ReviewAction::Export {
+                revision,
+                mode: ExportMode::Patch,
+            });
+        }
+        let branch = format!("Commit to Local Branch (petard/rev-{revision})");
+        if shell::themed_selectable(ui, t, false, &branch, true).clicked() {
+            actions.push(ReviewAction::Export {
+                revision,
+                mode: ExportMode::Branch,
+            });
+        }
     });
+}
+
+/// Low-emphasis close / dismiss icon action (chat ghost icon button with the chat close glyph).
+fn close_icon_button(ui: &mut Ui, t: &Tokens, tooltip: &str) -> egui::Response {
+    shell::themed_icon_button(ui, t, tooltip, true, |p, c, ink| {
+        paint_glyph_icon(p, c, GlyphIcon::Close, ink)
+    })
 }
 
 fn short_text(s: &str, max: usize) -> String {
@@ -1638,6 +1481,7 @@ fn short_text(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::{ACCENT_FOCUS, CONTROL_BORDER, CONTROL_BORDER_HOVER};
 
     #[test]
     fn shortcuts_never_fire_outside_review_pane_or_while_typing() {
@@ -1958,12 +1802,32 @@ mod tests {
         let expected_left = island_rect.left() + 16.0;
         let expected_right = island_rect.right() - 16.0;
 
+        // Inputs use the chat control language: `INPUT_BG` body at `CONTROL_RADIUS`, plus a
+        // separate 1 pt control border painted over the same rect.
+        let control_radius = CornerRadius::same(CONTROL_RADIUS);
+        let has_control_border = |r: Rect| {
+            rects.iter().any(|rs| {
+                rs.rect == r
+                    && rs.fill == Color32::TRANSPARENT
+                    && rs.corner_radius == control_radius
+                    && (rs.stroke.width - 1.0).abs() < f32::EPSILON
+                    && [CONTROL_BORDER, CONTROL_BORDER_HOVER, ACCENT_FOCUS]
+                        .contains(&rs.stroke.color)
+            })
+        };
+        assert!(
+            !rects.iter().any(|rs| rs.fill == CONTROL_BG
+                && rs.stroke == Stroke::NONE
+                && rs.corner_radius == expected_radius),
+            "publish modal inputs must not use the old borderless CONTROL_BG pill"
+        );
+
         let full_width_inputs: Vec<Rect> = rects
             .iter()
             .filter(|rs| {
-                rs.fill == CONTROL_BG
+                rs.fill == INPUT_BG
                     && rs.stroke == Stroke::NONE
-                    && rs.corner_radius == expected_radius
+                    && rs.corner_radius == control_radius
                     && (rs.rect.width() - expected_content_w).abs() <= 1.0
             })
             .map(|rs| rs.rect)
@@ -1978,14 +1842,27 @@ mod tests {
                 (r.left() - expected_left).abs() <= 1.0 && (r.right() - expected_right).abs() <= 1.0,
                 "full-width input misaligned with island padding: {r:?} vs [{expected_left}, {expected_right}]"
             );
+            assert!(
+                has_control_border(*r),
+                "full-width input {r:?} must carry the shared 1 pt control border"
+            );
         }
+        let single_line: Vec<&Rect> = full_width_inputs
+            .iter()
+            .filter(|r| (r.height() - CONTROL_HEIGHT).abs() <= 0.5)
+            .collect();
+        assert_eq!(
+            single_line.len(),
+            1,
+            "PR title should be the one single-line input at CONTROL_HEIGHT, got {full_width_inputs:?}"
+        );
 
         let branch_inputs: Vec<Rect> = rects
             .iter()
             .filter(|rs| {
-                rs.fill == CONTROL_BG
+                rs.fill == INPUT_BG
                     && rs.stroke == Stroke::NONE
-                    && rs.corner_radius == expected_radius
+                    && rs.corner_radius == control_radius
                     && (rs.rect.width() - expected_col_w).abs() <= 1.0
                     && (rs.rect.height() - CONTROL_HEIGHT).abs() <= 1.0
             })
@@ -1996,6 +1873,12 @@ mod tests {
             2,
             "expected Base branch and Head branch side-by-side at equal width ({expected_col_w}), got {branch_inputs:?}"
         );
+        for r in &branch_inputs {
+            assert!(
+                has_control_border(*r),
+                "branch input {r:?} must carry the shared 1 pt control border"
+            );
+        }
         assert!(
             (branch_inputs[0].top() - branch_inputs[1].top()).abs() <= 0.5,
             "Base and Head branch inputs must share the same vertical top"
@@ -2064,6 +1947,90 @@ mod tests {
         );
         assert!(!state.pr_open, "Escape should close the PR modal");
         assert!(!state.commit_open);
+    }
+
+    #[test]
+    fn steer_row_and_reject_form_use_the_shared_control_kit() {
+        fn collect_rects(shapes: &[egui::epaint::Shape], out: &mut Vec<egui::epaint::RectShape>) {
+            for shape in shapes {
+                match shape {
+                    egui::epaint::Shape::Rect(rs) => out.push(rs.clone()),
+                    egui::epaint::Shape::Vec(v) => collect_rects(v, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        crate::theme::apply(&ctx, &t);
+        let mut view = view_at(2, ProjectionStatus::Proposed);
+        view.history = vec![brief(2, ProjectionStatus::Proposed)];
+        let mut state = ReviewViewState {
+            reject_open: true,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let feed = Arc::new(Mutex::new(ReviewFeedState::default()));
+                    draw_steer_upper_chrome(ui, &t, &view, &mut state, &feed, &mut actions);
+                    draw_steer_action_row(ui, &t, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let shapes: Vec<_> = out.shapes.into_iter().map(|c| c.shape).collect();
+        let mut rects = Vec::new();
+        collect_rects(&shapes, &mut rects);
+        let radius = CornerRadius::same(CONTROL_RADIUS);
+        let at_control_height = |rs: &egui::epaint::RectShape| {
+            rs.corner_radius == radius && (rs.rect.height() - CONTROL_HEIGHT).abs() <= 0.5
+        };
+
+        let approve = rects
+            .iter()
+            .filter(|rs| at_control_height(rs) && rs.fill == ACCENT)
+            .count();
+        assert_eq!(approve, 1, "Approve rev N is the single primary action");
+        assert!(
+            rects
+                .iter()
+                .any(|rs| at_control_height(rs) && rs.fill == t.danger.gamma_multiply(0.18)),
+            "Reject / Submit Reject use the kit danger button"
+        );
+        let secondary: Vec<Rect> = rects
+            .iter()
+            .filter(|rs| at_control_height(rs) && rs.fill == CONTROL_BG)
+            .map(|rs| rs.rect)
+            .collect();
+        assert!(
+            secondary.len() >= 2,
+            "+ Constraint and Cancel are kit secondary buttons, got {secondary:?}"
+        );
+        for r in &secondary {
+            assert!(
+                rects.iter().any(|rs| rs.rect == *r
+                    && rs.fill == Color32::TRANSPARENT
+                    && rs.stroke.color == CONTROL_BORDER),
+                "secondary button {r:?} must carry the control border"
+            );
+        }
+        assert!(
+            rects.iter().any(|rs| rs.fill == INPUT_BG
+                && rs.corner_radius == radius
+                && rs.rect.height() > CONTROL_HEIGHT),
+            "reject note is a kit text area on INPUT_BG"
+        );
+        assert!(
+            !rects.iter().any(|rs| rs.fill == t.purple_deep),
+            "no Steer control should keep the old purple_deep fill"
+        );
     }
 
     #[test]
