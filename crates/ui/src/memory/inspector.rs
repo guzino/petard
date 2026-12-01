@@ -7,6 +7,8 @@ use super::anchors::find_region;
 use super::feed::MemoryRegionItem;
 use super::layout::MemoryLayoutReport;
 use super::live::RegsState;
+use crate::chat::palette;
+use crate::shell;
 use crate::theme::Tokens;
 use eframe::egui::{self, CursorIcon, Rect, RichText, Sense, Ui, Vec2};
 use std::collections::{BTreeMap, BTreeSet};
@@ -138,24 +140,27 @@ pub fn slot_label(slot: u64, rsp: u64, rbp: Option<u64>) -> String {
     s
 }
 
-/// Fixed-width, non-wrapping chip; returns the response.
+/// Height of a list chip (register / stack rows, status badges).
+pub const CHIP_H: f32 = 18.0;
+
+/// Fixed-width, non-wrapping list chip in the chat chip language (`CONTROL_BG` rest,
+/// `CONTROL_HOVER_BG` hover, chip radius); returns the response.
 pub fn chip(
     ui: &mut Ui,
-    t: &Tokens,
+    _t: &Tokens,
     text: &str,
     color: egui::Color32,
     width: f32,
 ) -> egui::Response {
     let font = egui::FontId::monospace(10.5);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, CHIP_H), Sense::click());
     if ui.is_rect_visible(rect) {
         let bg = if resp.hovered() {
-            t.bg_elevated
+            shell::CONTROL_HOVER_BG
         } else {
-            t.bg_elevated.gamma_multiply(0.6)
+            shell::CONTROL_BG
         };
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(3), bg);
+        ui.painter().rect_filled(rect, palette::R_CHIP, bg);
         ui.painter().with_clip_rect(rect.shrink(1.0)).text(
             rect.left_center() + Vec2::new(5.0, 0.0),
             egui::Align2::LEFT_CENTER,
@@ -165,6 +170,39 @@ pub fn chip(
         );
     }
     resp
+}
+
+/// Fixed-width toolbar pill at `CONTROL_HEIGHT`: `CONTROL_BG` + the 1 pt kit border (lighter
+/// on hover), so toolbar toggles and anchors match the chat buttons.
+pub fn control_chip(
+    ui: &mut Ui,
+    _t: &Tokens,
+    text: &str,
+    color: egui::Color32,
+    width: f32,
+) -> egui::Response {
+    let font = egui::FontId::monospace(11.0);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(width, shell::CONTROL_HEIGHT), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let bg = if hovered {
+            shell::CONTROL_HOVER_BG
+        } else {
+            shell::CONTROL_BG
+        };
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(shell::CONTROL_RADIUS), bg);
+        shell::paint_control_border(ui, rect, hovered, resp.has_focus());
+        ui.painter().with_clip_rect(rect.shrink(1.0)).text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            font,
+            color,
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Register chips laid out in fixed-width columns; returns a clicked register's value.
