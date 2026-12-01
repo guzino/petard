@@ -1360,8 +1360,6 @@ pub struct BottomBarState {
     pub reset_anchor: Option<Rect>,
     pub mode_anchor: Option<Rect>,
     pub stop_anchor: Option<Rect>,
-    /// Brief `t.ok` checkmark confirmation window after clicking the project chip to copy.
-    pub project_copied_until: Option<Instant>,
     /// Session choice for the indexing strip. Not written to disk.
     pub index_progress_hidden: bool,
 }
@@ -1374,10 +1372,6 @@ impl BottomBarState {
     fn is_pressed(&self, kind: TransportButtonKind) -> bool {
         self.pressed
             .is_some_and(|(k, at)| k == kind && at.elapsed().as_millis() < PRESSED_FLASH_MS)
-    }
-
-    pub fn is_project_copied(&self, now: Instant) -> bool {
-        self.project_copied_until.is_some_and(|until| now < until)
     }
 
     pub fn close_overlay(&mut self) {
@@ -1399,84 +1393,6 @@ impl BottomBarState {
 pub struct LatestSnapshotInfo {
     pub id: String,
     pub display_name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct BottomBarProjectInfo {
-    pub name: String,
-    pub id: String,
-    pub workspace_path: Option<String>,
-    pub origin: Option<String>,
-}
-
-impl BottomBarProjectInfo {
-    pub fn display_name(&self) -> Option<&str> {
-        let name = self.name.trim();
-        if !name.is_empty() {
-            Some(name)
-        } else {
-            let id = self.id.trim();
-            (!id.is_empty()).then_some(id)
-        }
-    }
-
-    pub fn copy_value(&self) -> Option<&str> {
-        if let Some(p) = self
-            .workspace_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(p)
-        } else {
-            self.display_name()
-        }
-    }
-
-    pub fn origin_label(&self) -> Option<String> {
-        let raw = self.origin.as_deref()?.trim();
-        if raw.is_empty() {
-            return None;
-        }
-        let label = match raw.to_ascii_lowercase().as_str() {
-            "local" => "Local".to_string(),
-            "git" => "Git".to_string(),
-            "ssh" => "SSH".to_string(),
-            "github" => "GitHub".to_string(),
-            "upload" => "Upload".to_string(),
-            "chat" => "Chat".to_string(),
-            _ => raw.to_string(),
-        };
-        Some(label)
-    }
-
-    pub fn tooltip_text(&self) -> String {
-        let Some(display) = self.display_name() else {
-            return String::new();
-        };
-        let mut lines = vec![display.to_string()];
-        let id = self.id.trim();
-        if !id.is_empty() && id != display {
-            lines.push(format!("Project ID: {id}"));
-        }
-        let path = self
-            .workspace_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(p) = path {
-            lines.push(format!("Path: {p}"));
-        }
-        if let Some(src) = self.origin_label() {
-            lines.push(format!("Source: {src}"));
-        }
-        if path.is_some() {
-            lines.push("Click to copy workspace path".to_string());
-        } else {
-            lines.push("Click to copy project name".to_string());
-        }
-        lines.join("\n")
-    }
 }
 
 /// `GET /api/index/status` phase. The UI does not walk the workspace.
@@ -1560,7 +1476,6 @@ pub fn fetch_index_status() -> Option<IndexStatus> {
 pub struct BottomBarContext {
     pub latest_snapshot: Option<LatestSnapshotInfo>,
     pub live_target_labels: Vec<String>,
-    pub project: Option<BottomBarProjectInfo>,
     pub index_status: Option<IndexStatus>,
 }
 
@@ -1575,7 +1490,6 @@ pub enum TransportUiEffect {
 pub struct BottomBarLayoutReport {
     pub footer_rect: Rect,
     pub control_rects: Vec<Rect>,
-    pub project_rect: Option<Rect>,
     pub status_rect: Option<Rect>,
     pub meter_rect: Option<Rect>,
     pub meter_ratio: f32,
@@ -1593,7 +1507,6 @@ impl Default for BottomBarLayoutReport {
         Self {
             footer_rect: Rect::NOTHING,
             control_rects: Vec::new(),
-            project_rect: None,
             status_rect: None,
             meter_rect: None,
             meter_ratio: 0.0,
@@ -1995,7 +1908,6 @@ pub fn show_bottom_bar(
                 notice.as_ref(),
                 store,
                 review_dirty,
-                bar_ctx.project.as_ref(),
                 bar_ctx.index_status.as_ref(),
             );
             effect = eff;
@@ -2013,47 +1925,22 @@ pub fn show_bottom_bar(
         }
     }
 
-    // Keep project copy checkmark crisp for 1.5 s without jitter.
-    if let Some(until) = bar.project_copied_until {
-        let now = Instant::now();
-        if now < until {
-            let rem = until.saturating_duration_since(now);
-            ctx.request_repaint_after(rem.min(Duration::from_millis(100)));
-        } else {
-            bar.project_copied_until = None;
-        }
-    }
-
     // Draw upward-opening dropdown or inline popovers on foreground layer.
     draw_open_overlay(ctx, t, bar, &view, store, review_dirty, bar_ctx);
 
     (effect, report)
 }
 
-const PROJECT_LEFT_MIN_GAP: f32 = 12.0;
-const PROJECT_RIGHT_GAP: f32 = 14.0;
-const PROJECT_MIN_WIDTH: f32 = 64.0;
-const PROJECT_PILL_HEIGHT: f32 = 26.0;
-const PROJECT_PAD_X: f32 = 8.0;
-const PROJECT_ICON_W: f32 = 13.0;
-const PROJECT_ICON_GAP: f32 = 6.0;
-const PROJECT_COPIED_FLASH_MS: u64 = 1500;
+/// Height of the bottom-bar pills (index progress, toggle).
+const BAR_PILL_HEIGHT: f32 = 26.0;
+/// Minimum gap between the left controls and the right-anchored status cluster.
+const STATUS_LEFT_MIN_GAP: f32 = 12.0;
 const INDEX_TRACK_W: f32 = 64.0;
 const INDEX_TRACK_H: f32 = 4.0;
 const INDEX_TEXT_GAP: f32 = 6.0;
 const INDEX_INNER_GAP: f32 = 6.0;
 const INDEX_TOGGLE: f32 = 22.0;
 const INDEX_AFTER_MODE: f32 = 12.0;
-
-fn project_tier_cap_width(total_w: f32) -> f32 {
-    if total_w >= 1100.0 {
-        260.0
-    } else if total_w >= 760.0 {
-        180.0
-    } else {
-        120.0
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 fn draw_bottom_bar_inner(
@@ -2064,7 +1951,6 @@ fn draw_bottom_bar_inner(
     notice: Option<&(String, bool)>,
     store: &Arc<Mutex<RunControlStore>>,
     review_dirty: &Arc<AtomicBool>,
-    project: Option<&BottomBarProjectInfo>,
     index: Option<&IndexStatus>,
 ) -> (TransportUiEffect, BottomBarLayoutReport) {
     let mut effect = TransportUiEffect::None;
@@ -2224,10 +2110,10 @@ fn draw_bottom_bar_inner(
                 bar.toggle_overlay(OpenOverlay::StepModeMenu);
             }
 
-            // Push project chip (when present and budget >= 64 pt) + agent status + circular
-            // rounds ring to the right edge of the bottom bar while keeping transport buttons
-            // and step mode selector anchored on the left. Fixed status slot width keeps both
-            // the project chip and the ring anchored when the inspect-write icon appears.
+            // Push agent status + circular rounds ring to the right edge of the bottom bar while
+            // keeping transport buttons and step mode selector anchored on the left. A fixed
+            // status slot width keeps the ring anchored when the inspect-write icon appears.
+            // (The project name lives in the titlebar.)
             let status_w = 44.0;
             let ring_gap = if show_meter { 8.0 } else { 0.0 };
             let right_cluster_w = status_w
@@ -2239,16 +2125,10 @@ fn draw_bottom_bar_inner(
 
             if let Some(status) = index.filter(|s| index_toggle_visible(Some(s))) {
                 let full_w = index_cluster_width(ui, status, bar.index_progress_hidden);
-                let project_reserve = if project.is_some_and(|p| p.display_name().is_some()) {
-                    PROJECT_MIN_WIDTH + PROJECT_RIGHT_GAP
-                } else {
-                    0.0
-                };
                 let budget = (ui.available_width()
                     - right_cluster_w
                     - INDEX_AFTER_MODE
-                    - PROJECT_LEFT_MIN_GAP
-                    - project_reserve)
+                    - STATUS_LEFT_MIN_GAP)
                     .max(0.0);
                 if budget + 0.5 >= full_w {
                     ui.add_space(INDEX_AFTER_MODE);
@@ -2264,46 +2144,10 @@ fn draw_bottom_bar_inner(
                 }
             }
 
-            let remaining_budget =
-                (ui.available_width() - right_cluster_w - PROJECT_LEFT_MIN_GAP - PROJECT_RIGHT_GAP)
-                    .max(0.0);
-            let effective_max_w = project_tier_cap_width(total_w).min(remaining_budget);
-
-            if let Some(proj) = project.filter(|p| p.display_name().is_some()) {
-                if effective_max_w >= PROJECT_MIN_WIDTH {
-                    let display = proj.display_name().unwrap_or("");
-                    let font = FontId::proportional(12.0);
-                    let chrome_w = PROJECT_PAD_X * 2.0 + PROJECT_ICON_W + PROJECT_ICON_GAP;
-                    let text_max_w = (effective_max_w - chrome_w).max(16.0);
-                    let fitted = truncate_single_line_ascii(ui, display, &font, text_max_w);
-                    let text_w = ui
-                        .fonts(|f| f.layout_no_wrap(fitted.clone(), font.clone(), t.muted))
-                        .size()
-                        .x;
-                    let chip_w = (chrome_w + text_w).min(effective_max_w);
-                    let spacer =
-                        (ui.available_width() - chip_w - PROJECT_RIGHT_GAP - right_cluster_w)
-                            .max(PROJECT_LEFT_MIN_GAP);
-                    if spacer > 0.5 {
-                        ui.add_space(spacer);
-                    }
-                    let chip_rect = draw_project_chip(ui, t, bar, proj, &fitted, chip_w, font);
-                    report.project_rect = Some(chip_rect);
-                    report.control_rects.push(chip_rect);
-                    ui.add_space(PROJECT_RIGHT_GAP);
-                } else {
-                    let spacer = (ui.available_width() - right_cluster_w)
-                        .max(ZONE_GAP.min((ui.available_width() - right_cluster_w).max(0.0)));
-                    if spacer > 0.5 {
-                        ui.add_space(spacer);
-                    }
-                }
-            } else {
-                let spacer = (ui.available_width() - right_cluster_w)
-                    .max(ZONE_GAP.min((ui.available_width() - right_cluster_w).max(0.0)));
-                if spacer > 0.5 {
-                    ui.add_space(spacer);
-                }
+            let spacer = (ui.available_width() - right_cluster_w)
+                .max(ZONE_GAP.min((ui.available_width() - right_cluster_w).max(0.0)));
+            if spacer > 0.5 {
+                ui.add_space(spacer);
             }
 
             let (status_rect, inspect_write) = draw_status_block(ui, view, notice, status_w);
@@ -2324,101 +2168,6 @@ fn draw_bottom_bar_inner(
     );
 
     (effect, report)
-}
-
-/// Tail-truncates `text` to a single line within `max_w` using plain ASCII `"..."`.
-fn truncate_single_line_ascii(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {
-    let measure = |s: &str| {
-        ui.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE))
-            .size()
-            .x
-    };
-    if measure(text) <= max_w {
-        return text.to_string();
-    }
-    let ellipsis = "...";
-    if measure(ellipsis) >= max_w {
-        return ellipsis.to_string();
-    }
-    let char_bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-    let mut lo = 0usize;
-    let mut hi = char_bounds.len();
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        let prefix = if mid == char_bounds.len() {
-            text
-        } else {
-            &text[..char_bounds[mid]]
-        };
-        let candidate = format!("{prefix}{ellipsis}");
-        if measure(&candidate) <= max_w {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let prefix = if lo == char_bounds.len() {
-        text
-    } else {
-        &text[..char_bounds[lo]]
-    };
-    format!("{}{ellipsis}", prefix.trim_end())
-}
-
-/// Renders the right-anchored, borderless project chip in the workspace bottom bar.
-fn draw_project_chip(
-    ui: &mut Ui,
-    t: &Tokens,
-    bar: &mut BottomBarState,
-    proj: &BottomBarProjectInfo,
-    fitted_label: &str,
-    chip_w: f32,
-    font: FontId,
-) -> Rect {
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(chip_w, PROJECT_PILL_HEIGHT), Sense::click());
-    let hovered = resp.hovered();
-    let copied = bar.is_project_copied(Instant::now());
-
-    if ui.is_rect_visible(rect) {
-        if hovered {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(8), crate::NAV_ITEM_HOVER_FILL);
-        }
-        let fg = if hovered { t.ink } else { t.muted };
-        let icon_center = Pos2::new(
-            rect.left() + PROJECT_PAD_X + PROJECT_ICON_W * 0.5,
-            rect.center().y,
-        );
-        if copied {
-            crate::icons::paint_check_icon(ui.painter(), icon_center, t.ok);
-        } else {
-            crate::icons::paint_folder_icon(ui.painter(), icon_center, fg);
-        }
-        let text_x = rect.left() + PROJECT_PAD_X + PROJECT_ICON_W + PROJECT_ICON_GAP;
-        let galley = ui.fonts(|f| f.layout_no_wrap(fitted_label.to_string(), font, fg));
-        let text_pos = Pos2::new(text_x, rect.center().y - galley.size().y * 0.5);
-        let clip = Rect::from_min_max(
-            Pos2::new(text_x, rect.top()),
-            Pos2::new((rect.right() - PROJECT_PAD_X).max(text_x), rect.bottom()),
-        );
-        ui.painter()
-            .with_clip_rect(clip)
-            .galley(text_pos, galley, fg);
-    }
-
-    let resp = resp
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(proj.tooltip_text());
-    if resp.clicked() {
-        if let Some(copy_text) = proj.copy_value() {
-            ui.ctx().copy_text(copy_text.to_string());
-            bar.project_copied_until =
-                Some(Instant::now() + Duration::from_millis(PROJECT_COPIED_FLASH_MS));
-            ui.ctx().request_repaint();
-        }
-    }
-    rect
 }
 
 fn index_progress_width(ui: &Ui, label: &str) -> f32 {
@@ -2451,7 +2200,7 @@ fn draw_index_cluster(
         let font = FontId::proportional(11.5);
         let width = index_progress_width(ui, &label);
         let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(width, PROJECT_PILL_HEIGHT), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(width, BAR_PILL_HEIGHT), Sense::hover());
         let fg = if resp.hovered() { t.ink } else { t.muted };
         if ui.is_rect_visible(rect) {
             if resp.hovered() {
@@ -3669,7 +3418,6 @@ mod tests {
                 display_name: "before-patch".into(),
             }),
             live_target_labels: vec!["pid 4242 bugsum".into()],
-            project: None,
             index_status: None,
         };
 
@@ -3993,7 +3741,6 @@ mod tests {
                 display_name: "clean-baseline".into(),
             }),
             live_target_labels: vec!["pid 4242 bugsum".into()],
-            project: None,
             index_status: None,
         };
         let dirty = Arc::new(AtomicBool::new(false));
@@ -4830,267 +4577,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn project_chip_respects_tier_caps_gaps_and_fixed_status_alignment() {
-        let long_name = "super-long-workspace-project-name-that-must-tail-truncate-cleanly-across-every-viewport-tier";
-        let proj = BottomBarProjectInfo {
-            name: long_name.into(),
-            id: "proj-42".into(),
-            workspace_path: Some("/workspace/super-long-project".into()),
-            origin: Some("github".into()),
-        };
-
-        for (fixture_name, raw_json) in [
-            (
-                "running",
-                include_str!("../fixtures/bottom_bar/running.json"),
-            ),
-            (
-                "paused_guard_write_memory",
-                include_str!("../fixtures/bottom_bar/paused_guard_write_memory.json"),
-            ),
-        ] {
-            let view = parse_status_fixture(raw_json);
-            for (w, h, tier_cap) in [
-                (1920.0, 1080.0, 260.0),
-                (1280.0, 800.0, 260.0),
-                (900.0, 700.0, 180.0),
-                (740.0, 700.0, 120.0),
-            ] {
-                let ctx = egui::Context::default();
-                let t = Tokens::default();
-                crate::theme::apply(&ctx, &t);
-                let store = Arc::new(Mutex::new(RunControlStore {
-                    view: view.clone(),
-                    last_notice: None,
-                }));
-                let dirty = Arc::new(AtomicBool::new(false));
-                let mut bar = BottomBarState::default();
-                let bar_ctx = BottomBarContext {
-                    project: Some(proj.clone()),
-                    ..Default::default()
-                };
-                let mut report = BottomBarLayoutReport::default();
-                let _ = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        let (_eff, rep) =
-                            show_bottom_bar(ctx, &t, &mut bar, &store, &dirty, &bar_ctx);
-                        report = rep;
-                    },
-                );
-                let project_rect = report
-                    .project_rect
-                    .unwrap_or_else(|| panic!("expected project_rect at {w}x{h} ({fixture_name})"));
-                let status_rect = report.status_rect.expect("status_rect present");
-                let mode_rect = bar.mode_anchor.expect("mode_anchor present");
-
-                assert!(
-                    project_rect.width() <= tier_cap + 0.5,
-                    "{fixture_name}@{w}: project width {} exceeded cap {tier_cap}",
-                    project_rect.width()
-                );
-                assert!(
-                    project_rect.height() <= PROJECT_PILL_HEIGHT + 0.5,
-                    "{fixture_name}@{w}: single-line pill height exceeded: {}",
-                    project_rect.height()
-                );
-                assert!(
-                    (report.footer_rect.height() - FOOTER_HEIGHT).abs() <= 0.5,
-                    "{fixture_name}@{w}: footer stretched to {}",
-                    report.footer_rect.height()
-                );
-                assert!(
-                    project_rect.left() >= mode_rect.right() + PROJECT_LEFT_MIN_GAP - 0.5,
-                    "{fixture_name}@{w}: project_rect {project_rect:?} collided with mode_rect {mode_rect:?}"
-                );
-                assert!(
-                    project_rect.right() + PROJECT_RIGHT_GAP <= status_rect.left() + 0.5,
-                    "{fixture_name}@{w}: project_rect {project_rect:?} collided with status_rect {status_rect:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn project_chip_hides_below_min_budget_and_when_project_is_none() {
-        let view = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
-        let store = Arc::new(Mutex::new(RunControlStore {
-            view,
-            last_notice: None,
-        }));
-        let dirty = Arc::new(AtomicBool::new(false));
-        let t = Tokens::default();
-
-        // 1. None project renders nothing even at wide viewport.
-        let ctx_none = egui::Context::default();
-        crate::theme::apply(&ctx_none, &t);
-        let mut bar_none = BottomBarState::default();
-        let mut rep_none = BottomBarLayoutReport::default();
-        let _ = ctx_none.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
-                ..Default::default()
-            },
-            |ctx| {
-                let (_, rep) = show_bottom_bar(
-                    ctx,
-                    &t,
-                    &mut bar_none,
-                    &store,
-                    &dirty,
-                    &BottomBarContext::default(),
-                );
-                rep_none = rep;
-            },
-        );
-        assert_eq!(rep_none.project_rect, None);
-
-        // 2. Ultra-narrow viewport (< 64 pt remaining budget) hides the project chip cleanly.
-        let ctx_narrow = egui::Context::default();
-        crate::theme::apply(&ctx_narrow, &t);
-        let mut bar_narrow = BottomBarState::default();
-        let mut rep_narrow = BottomBarLayoutReport::default();
-        let bar_ctx = BottomBarContext {
-            project: Some(BottomBarProjectInfo {
-                name: "petard".into(),
-                id: "petard".into(),
-                workspace_path: Some("/workspace/petard".into()),
-                origin: Some("local".into()),
-            }),
-            ..Default::default()
-        };
-        let _ = ctx_narrow.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(460.0, 600.0))),
-                ..Default::default()
-            },
-            |ctx| {
-                let (_, rep) = show_bottom_bar(ctx, &t, &mut bar_narrow, &store, &dirty, &bar_ctx);
-                rep_narrow = rep;
-            },
-        );
-        assert_eq!(
-            rep_narrow.project_rect, None,
-            "ultra-narrow viewport must hide project chip cleanly"
-        );
-    }
-
-    #[test]
-    fn project_chip_tooltip_and_click_to_copy_confirmation_window() {
-        let proj = BottomBarProjectInfo {
-            name: "petard".into(),
-            id: "proj-99".into(),
-            workspace_path: Some("/workspace/petard".into()),
-            origin: Some("git".into()),
-        };
-        let tip = proj.tooltip_text();
-        assert!(tip.contains("petard"), "tip={tip}");
-        assert!(tip.contains("Project ID: proj-99"), "tip={tip}");
-        assert!(tip.contains("Path: /workspace/petard"), "tip={tip}");
-        assert!(tip.contains("Source: Git"), "tip={tip}");
-        assert!(tip.contains("Click to copy workspace path"), "tip={tip}");
-
-        let proj_same_id = BottomBarProjectInfo {
-            name: "petard".into(),
-            id: "petard".into(),
-            workspace_path: None,
-            origin: Some("local".into()),
-        };
-        let tip2 = proj_same_id.tooltip_text();
-        assert!(!tip2.contains("Project ID:"), "tip2={tip2}");
-        assert!(tip2.contains("Source: Local"), "tip2={tip2}");
-        assert!(tip2.contains("Click to copy project name"), "tip2={tip2}");
-
-        // Click on the chip triggers the 1.5 s copied confirmation state.
-        let ctx = egui::Context::default();
-        let t = Tokens::default();
-        crate::theme::apply(&ctx, &t);
-        let view = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
-        let store = Arc::new(Mutex::new(RunControlStore {
-            view,
-            last_notice: None,
-        }));
-        let dirty = Arc::new(AtomicBool::new(false));
-        let mut bar = BottomBarState::default();
-        let bar_ctx = BottomBarContext {
-            project: Some(proj),
-            ..Default::default()
-        };
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
-        let mut chip_rect = Rect::NOTHING;
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ctx| {
-                let (_, rep) = show_bottom_bar(ctx, &t, &mut bar, &store, &dirty, &bar_ctx);
-                chip_rect = rep.project_rect.expect("project_rect");
-            },
-        );
-        assert!(!bar.is_project_copied(Instant::now()));
-
-        let center = chip_rect.center();
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                events: vec![
-                    egui::Event::PointerMoved(center),
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                ..Default::default()
-            },
-            |ctx| {
-                let _ = show_bottom_bar(ctx, &t, &mut bar, &store, &dirty, &bar_ctx);
-            },
-        );
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                events: vec![
-                    egui::Event::PointerMoved(center),
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                ..Default::default()
-            },
-            |ctx| {
-                let _ = show_bottom_bar(ctx, &t, &mut bar, &store, &dirty, &bar_ctx);
-            },
-        );
-        let now = Instant::now();
-        assert!(
-            bar.is_project_copied(now),
-            "clicking project chip should activate 1.5 s copied confirmation"
-        );
-        assert!(
-            !bar.is_project_copied(now + Duration::from_secs(2)),
-            "copied confirmation must expire after 1.5 s"
-        );
-    }
-
-    fn sample_project() -> BottomBarProjectInfo {
-        BottomBarProjectInfo {
-            name: "petard".into(),
-            id: "petard".into(),
-            workspace_path: Some("/workspace/petard".into()),
-            origin: Some("local".into()),
-        }
-    }
-
     fn indexing_body() -> Value {
         json!({
             "phase": "indexing",
@@ -5110,7 +4596,6 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> BottomBarLayoutReport {
         let bar_ctx = BottomBarContext {
-            project: Some(sample_project()),
             index_status: status,
             ..Default::default()
         };
@@ -5151,14 +4636,12 @@ mod tests {
         let rep = render_bar(&ctx, &t, &mut bar, &store, &dirty, Some(status), vec![]);
         let progress = rep.index_rect.expect("progress while indexing");
         let toggle = rep.index_toggle_rect.expect("toggle while indexing");
-        let project = rep.project_rect.expect("project chip");
         let status_rect = rep.status_rect.expect("status");
         let mode = bar.mode_anchor.expect("mode");
         assert_eq!(rep.zone_dividers_drawn, 0);
         assert!(progress.left() >= mode.right() + INDEX_AFTER_MODE - 0.5);
         assert!(toggle.left() >= progress.right() - 0.5);
-        assert!(toggle.right() <= project.left() + 0.5);
-        assert!(project.right() <= status_rect.left() + 0.5);
+        assert!(toggle.right() <= status_rect.left() + 0.5);
         assert!((rep.footer_rect.height() - FOOTER_HEIGHT).abs() <= 0.5);
     }
 

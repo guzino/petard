@@ -4,7 +4,8 @@
 //! Custom 40 pt flat dark-neon titlebar for Petard.
 //!
 //! Layout (left / center / right):
-//! - Left: app icon, menu button, sidebar toggle (Workspace only), GitHub mark.
+//! - Left: app icon, menu button, sidebar toggle (Workspace only), then the project name and
+//!   the current repository (`owner/repo · branch`); each copies on click.
 //! - Center: the name `Petard`. Sandbox and live status are icon and dot only, parked
 //!   just left of the right-hand tools. Model name is not painted.
 //! - Right: Settings gear, `panel-right` Review toggle (with unseen-proposed purple dot), and
@@ -96,6 +97,187 @@ impl SourceBadge {
             Self::Github => "GITHUB",
         }
     }
+
+    /// Human wording for tooltips.
+    pub fn display(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Git => "Git",
+            Self::Ssh => "SSH",
+            Self::Github => "GitHub",
+        }
+    }
+}
+
+/// Active project identity shown at the left of the titlebar (click copies the workspace path).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectInfo {
+    pub name: String,
+    pub id: String,
+    pub workspace_path: Option<String>,
+    pub origin: Option<String>,
+}
+
+impl ProjectInfo {
+    pub fn display_name(&self) -> Option<&str> {
+        let name = self.name.trim();
+        if !name.is_empty() {
+            Some(name)
+        } else {
+            let id = self.id.trim();
+            (!id.is_empty()).then_some(id)
+        }
+    }
+
+    pub fn copy_value(&self) -> Option<&str> {
+        if let Some(p) = self
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p)
+        } else {
+            self.display_name()
+        }
+    }
+
+    pub fn origin_label(&self) -> Option<String> {
+        let raw = self.origin.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let label = match raw.to_ascii_lowercase().as_str() {
+            "local" => "Local".to_string(),
+            "git" => "Git".to_string(),
+            "ssh" => "SSH".to_string(),
+            "github" => "GitHub".to_string(),
+            "upload" => "Upload".to_string(),
+            "chat" => "Chat".to_string(),
+            _ => raw.to_string(),
+        };
+        Some(label)
+    }
+
+    pub fn tooltip_text(&self) -> String {
+        let Some(display) = self.display_name() else {
+            return String::new();
+        };
+        let mut lines = vec![display.to_string()];
+        let id = self.id.trim();
+        if !id.is_empty() && id != display {
+            lines.push(format!("Project ID: {id}"));
+        }
+        let path = self
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(p) = path {
+            lines.push(format!("Path: {p}"));
+        }
+        if let Some(src) = self.origin_label() {
+            lines.push(format!("Source: {src}"));
+        }
+        if path.is_some() {
+            lines.push("Click to copy workspace path".to_string());
+        } else {
+            lines.push("Click to copy project name".to_string());
+        }
+        lines.join("\n")
+    }
+}
+
+/// Repository indicator next to the project name: `owner/repo` from the clone URL plus branch.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RepoInfo {
+    /// `owner/repo` (or the last path segment for non-hosted remotes).
+    pub slug: Option<String>,
+    pub branch: Option<String>,
+    /// Sanitized clone URL / origin as reported by the host.
+    pub source: Option<String>,
+}
+
+impl RepoInfo {
+    pub fn from_host(source: Option<&str>, branch: Option<&str>) -> Option<Self> {
+        let source = source.map(str::trim).filter(|s| !s.is_empty());
+        let branch = branch
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let slug = source.and_then(repo_slug);
+        if slug.is_none() && branch.is_none() {
+            return None;
+        }
+        Some(Self {
+            slug,
+            branch,
+            source: source.map(str::to_string),
+        })
+    }
+
+    /// Painted label: `owner/repo · branch`, or whichever part is known.
+    pub fn label(&self) -> String {
+        match (&self.slug, &self.branch) {
+            (Some(s), Some(b)) => format!("{s} \u{00B7} {b}"),
+            (Some(s), None) => s.clone(),
+            (None, Some(b)) => b.clone(),
+            (None, None) => String::new(),
+        }
+    }
+
+    pub fn tooltip_text(&self, badge: Option<SourceBadge>) -> String {
+        let mut lines = Vec::new();
+        if let Some(slug) = &self.slug {
+            lines.push(format!("Repository: {slug}"));
+        }
+        if let Some(src) = &self.source {
+            lines.push(format!("Remote: {src}"));
+        }
+        if let Some(b) = &self.branch {
+            lines.push(format!("Branch: {b}"));
+        }
+        if let Some(badge) = badge {
+            lines.push(format!("Source: {}", badge.display()));
+        }
+        lines.push(if self.source.is_some() {
+            "Click to copy remote URL".to_string()
+        } else {
+            "Click to copy branch name".to_string()
+        });
+        lines.join("\n")
+    }
+
+    pub fn copy_value(&self) -> Option<&str> {
+        self.source.as_deref().or(self.branch.as_deref())
+    }
+}
+
+/// `owner/repo` from `https://host/owner/repo(.git)`, `git@host:owner/repo.git`, or
+/// `ssh://git@host/owner/repo`; the last path segment for anything else (upload names, paths).
+pub fn repo_slug(source: &str) -> Option<String> {
+    let s = source.trim().trim_end_matches('/');
+    let path = if let Some((_, rest)) = s.split_once("://") {
+        rest.split_once('/').map(|(_, p)| p).unwrap_or("")
+    } else if let Some((host, rest)) = s.split_once(':') {
+        if host.contains('@') || host.contains('.') {
+            rest
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+    let segs: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    let clean = |seg: &str| seg.trim_end_matches(".git").to_string();
+    match segs.as_slice() {
+        [] => None,
+        [one] => Some(clean(one)).filter(|v| !v.is_empty()),
+        [.., owner, repo] if s.contains("://") || s.contains('@') => {
+            Some(format!("{owner}/{}", clean(repo)))
+        }
+        [.., last] => Some(clean(last)).filter(|v| !v.is_empty()),
+    }
 }
 
 /// Entry breadcrumb text.
@@ -108,8 +290,12 @@ pub struct TitlebarModel {
     pub project_meta: Option<String>,
     pub project_tooltip: String,
     pub has_project: bool,
-    /// Project source (`LOCAL`, `GIT`, `SSH`, `GITHUB`). Not painted; the GitHub button uses it.
+    /// Project source (`LOCAL`, `GIT`, `SSH`, `GITHUB`). Not painted; named in the repo tooltip.
     pub source_badge: Option<SourceBadge>,
+    /// Project identity painted at the left of the bar (Workspace only).
+    pub project: Option<ProjectInfo>,
+    /// Current repository + branch indicator painted after the project name.
+    pub repo: Option<RepoInfo>,
     /// Entry screen: no sidebar toggle, passive `Start` breadcrumb, Review toggle disabled.
     pub entry: bool,
     pub menu_open: bool,
@@ -152,6 +338,20 @@ impl TitlebarModel {
         let source_badge = host
             .and_then(|h| h.project.as_ref())
             .and_then(|p| SourceBadge::from_kind(&p.kind));
+
+        let host_project = host.and_then(|h| h.project.as_ref());
+        let project = host_project.map(|hp| ProjectInfo {
+            name: hp.name.clone(),
+            id: hp.id.clone(),
+            workspace_path: Some(hp.workspace_path.trim())
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
+            origin: Some(hp.kind.trim())
+                .filter(|k| !k.is_empty())
+                .map(str::to_string),
+        });
+        let repo = host_project
+            .and_then(|hp| RepoInfo::from_host(hp.source.as_deref(), hp.git_branch.as_deref()));
 
         // Project identity.
         let (has_project, project_name, project_meta, project_tooltip) =
@@ -350,6 +550,8 @@ impl TitlebarModel {
             project_tooltip,
             has_project,
             source_badge,
+            project,
+            repo,
             entry: false,
             menu_open: false,
             sandbox_state,
@@ -375,6 +577,8 @@ impl TitlebarModel {
         self.project_name = ENTRY_CRUMB.into();
         self.project_meta = None;
         self.source_badge = None;
+        self.project = None;
+        self.repo = None;
         self.project_tooltip = "No project open".into();
         self.review_open = false;
         self.review_unseen_pulse = false;
@@ -461,14 +665,17 @@ fn approx_text_w(text: &str, font_size: f32) -> f32 {
     text.chars().count() as f32 * font_size * 0.56
 }
 
-/// Width of the icon cluster on the left: app icon, menu, optional sidebar, GitHub mark.
+/// Width of the icon cluster on the left: app icon, menu, optional sidebar toggle.
 fn left_cluster_w(entry: bool) -> f32 {
     let mut w = MENU_PAD + LOGO_SLOT + ITEM_GAP + TOOL_BTN;
     if !entry {
         w += ITEM_GAP + TOOL_BTN;
     }
-    w + ITEM_GAP + TOOL_BTN
+    w
 }
+
+/// Upper bound for the project + repo identity cluster.
+const PROJECT_CLUSTER_MAX_W: f32 = 460.0;
 
 /// Computes the titlebar width budget. The name stays centered, so the drag gap is whatever
 /// remains around that name and the icon clusters.
@@ -478,13 +685,23 @@ pub fn compute_layout(model: &TitlebarModel, total_w: f32) -> TitlebarLayout {
     let left_w = left_cluster_w(model.entry);
     let center_w = approx_text_w("Petard", 14.0);
     let chips_w = TOOL_BTN + ITEM_GAP + TOOL_BTN;
-    let drag_gap = (total_w - left_w - center_w - chips_w - right_w - 16.0).max(0.0);
-    let _meets_drag_floor = drag_gap + 0.5 >= MIN_DRAG_GAP;
+    let free = (total_w - left_w - center_w - chips_w - right_w - 16.0).max(0.0);
+    // The identity cluster only borrows what is left after the drag gap floor, and never
+    // crosses into the centered wordmark.
+    let half_left = (total_w * 0.5 - center_w * 0.5 - 12.0 - left_w - ITEM_GAP).max(0.0);
+    let project_max_w = if model.project.is_some() || model.repo.is_some() {
+        (free - MIN_DRAG_GAP)
+            .min(half_left)
+            .clamp(0.0, PROJECT_CLUSTER_MAX_W)
+    } else {
+        0.0
+    };
+    let drag_gap = free - project_max_w;
     TitlebarLayout {
         tier: t,
         show_wordmark: true,
         show_project_meta: false,
-        project_max_w: 0.0,
+        project_max_w,
         show_sandbox_label: false,
         show_connection_label: false,
         center_chips: false,
@@ -592,7 +809,7 @@ pub fn show(
         t.muted.gamma_multiply(0.7)
     };
 
-    // 2. Left zone: app icon, menu (already hit-tested), sidebar toggle, GitHub mark.
+    // 2. Left zone: app icon, menu (already hit-tested), sidebar toggle, project + repo.
     let cy = bar_rect.center().y;
     let logo_aspect = {
         let s = logo.size_vec2();
@@ -638,21 +855,20 @@ pub fn show(
         }
         x = left_toggle_rect.right();
     }
-    x += ITEM_GAP;
-    let github_rect =
-        Rect::from_center_size(Pos2::new(x + TOOL_BTN * 0.5, cy), Vec2::splat(TOOL_BTN));
-    let gh_tip = github_button_tooltip(model);
-    let _ = tool_icon_button(
-        ui,
-        t,
-        github_rect,
-        "tb_github",
-        &gh_tip,
-        model.source_badge == Some(SourceBadge::Github),
-        focused,
-        icons::paint_github_mark,
-    );
-    let left_end_x = github_rect.right();
+    let left_end_x = if layout.project_max_w > 0.0 {
+        paint_identity_cluster(
+            ui,
+            t,
+            model,
+            x + ITEM_GAP,
+            cy,
+            layout.project_max_w,
+            focused,
+        )
+        .unwrap_or(x)
+    } else {
+        x
+    };
 
     // 3. Right zone: [Settings] [panel-right] [min][max][close].
     let RightZone {
@@ -811,12 +1027,188 @@ pub fn show(
     actions
 }
 
-fn github_button_tooltip(model: &TitlebarModel) -> String {
-    if model.source_badge == Some(SourceBadge::Github) && model.has_project {
-        format!("GitHub\n{}", model.project_tooltip)
-    } else {
-        "GitHub".to_string()
+const COPIED_FLASH_S: f64 = 1.5;
+const IDENT_H: f32 = 26.0;
+const IDENT_PAD_X: f32 = 7.0;
+const IDENT_ICON_W: f32 = 14.0;
+const IDENT_ICON_GAP: f32 = 6.0;
+const IDENT_MIN_TEXT_W: f32 = 40.0;
+/// Project name text kept before the repo indicator may take any room.
+const IDENT_NAME_CAP: f32 = 200.0;
+
+fn text_w(ui: &Ui, text: &str, font: &FontId) -> f32 {
+    ui.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE))
+        .size()
+        .x
+}
+
+/// Tail-truncates `text` with ASCII `...` to fit `max_w`.
+fn fit_text(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {
+    if text_w(ui, text, font) <= max_w {
+        return text.to_string();
     }
+    let chars: Vec<char> = text.chars().collect();
+    for n in (1..chars.len()).rev() {
+        let candidate = format!("{}...", chars[..n].iter().collect::<String>().trim_end());
+        if text_w(ui, &candidate, font) <= max_w {
+            return candidate;
+        }
+    }
+    "...".into()
+}
+
+/// One borderless, hoverable identity segment (icon + label); click copies `copy`.
+#[allow(clippy::too_many_arguments)]
+fn identity_segment(
+    ui: &mut Ui,
+    t: &Tokens,
+    id_salt: &str,
+    left: f32,
+    cy: f32,
+    label: &str,
+    font: FontId,
+    strong: bool,
+    tooltip: &str,
+    copy: Option<&str>,
+    focused: bool,
+    paint_icon: impl FnOnce(&egui::Painter, Pos2, Color32),
+) -> Rect {
+    let label_w = text_w(ui, label, &font);
+    let w = IDENT_PAD_X * 2.0 + IDENT_ICON_W + IDENT_ICON_GAP + label_w;
+    let rect = Rect::from_min_size(Pos2::new(left, cy - IDENT_H * 0.5), Vec2::new(w, IDENT_H));
+    let id = ui.id().with(id_salt);
+    let resp = ui.interact(rect, id, Sense::click());
+    let now = ui.input(|i| i.time);
+    let copied_until: Option<f64> = ui.ctx().data(|d| d.get_temp(id.with("copied")));
+    let copied = copied_until.is_some_and(|until| now < until);
+    if copied {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    if ui.is_rect_visible(rect) {
+        if resp.is_pointer_button_down_on() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(6), t.caption_pressed);
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(6), t.caption_hover);
+        }
+        let ink = if resp.hovered() || (strong && focused) {
+            t.ink
+        } else if focused {
+            t.muted
+        } else {
+            t.muted.gamma_multiply(0.7)
+        };
+        let icon_c = Pos2::new(rect.left() + IDENT_PAD_X + IDENT_ICON_W * 0.5, cy);
+        if copied {
+            icons::paint_check_icon(ui.painter(), icon_c, t.ok);
+        } else {
+            let icon_ink = if resp.hovered() { t.ink } else { t.muted };
+            paint_icon(ui.painter(), icon_c, icon_ink);
+        }
+        ui.painter().text(
+            Pos2::new(
+                rect.left() + IDENT_PAD_X + IDENT_ICON_W + IDENT_ICON_GAP,
+                cy,
+            ),
+            Align2::LEFT_CENTER,
+            label,
+            font,
+            ink,
+        );
+    }
+    let resp = resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    if resp.clicked() {
+        if let Some(text) = copy {
+            ui.ctx().copy_text(text.to_string());
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(id.with("copied"), now + COPIED_FLASH_S));
+        }
+    }
+    rect
+}
+
+/// Project name, then the current repository + branch. Drops the repo first, then
+/// tail-truncates the project name, to stay inside `max_w`. Returns the cluster's right edge.
+fn paint_identity_cluster(
+    ui: &mut Ui,
+    t: &Tokens,
+    model: &TitlebarModel,
+    left: f32,
+    cy: f32,
+    max_w: f32,
+    focused: bool,
+) -> Option<f32> {
+    let chrome = IDENT_PAD_X * 2.0 + IDENT_ICON_W + IDENT_ICON_GAP;
+    let name_font = FontId::proportional(13.0);
+    let repo_font = FontId::proportional(12.0);
+    let name = model.project.as_ref().and_then(|p| p.display_name());
+    let repo_label = model.repo.as_ref().map(RepoInfo::label);
+
+    let repo_full_w = repo_label
+        .as_deref()
+        .map(|l| chrome + text_w(ui, l, &repo_font))
+        .unwrap_or(0.0);
+    let gap = if name.is_some() && repo_label.is_some() {
+        2.0
+    } else {
+        0.0
+    };
+    // The project name has priority: it keeps up to `IDENT_NAME_CAP` of text, and the repo
+    // only appears when it fits next to that.
+    let name_keep_w = name
+        .map(|n| chrome + text_w(ui, n, &name_font).min(IDENT_NAME_CAP))
+        .unwrap_or(0.0);
+    let show_repo = repo_label.is_some() && name_keep_w + gap + repo_full_w <= max_w;
+    let repo_w = if show_repo { repo_full_w + gap } else { 0.0 };
+    let mut x = left;
+    let mut right = None;
+
+    if let (Some(name), Some(proj)) = (name, model.project.as_ref()) {
+        let text_max = max_w - repo_w - chrome;
+        if text_max >= IDENT_MIN_TEXT_W.min(text_w(ui, name, &name_font)) {
+            let fitted = fit_text(ui, name, &name_font, text_max);
+            let r = identity_segment(
+                ui,
+                t,
+                "tb_project",
+                x,
+                cy,
+                &fitted,
+                name_font,
+                true,
+                &proj.tooltip_text(),
+                proj.copy_value(),
+                focused,
+                icons::paint_folder_icon,
+            );
+            x = r.right() + gap;
+            right = Some(r.right());
+        }
+    }
+    if show_repo {
+        if let (Some(repo), Some(label)) = (model.repo.as_ref(), repo_label.as_deref()) {
+            let r = identity_segment(
+                ui,
+                t,
+                "tb_repo",
+                x,
+                cy,
+                label,
+                repo_font,
+                false,
+                &repo.tooltip_text(model.source_badge),
+                repo.copy_value(),
+                focused,
+                icons::paint_git_branch,
+            );
+            right = Some(r.right());
+        }
+    }
+    right
 }
 
 fn icon_hover_button(
@@ -1756,7 +2148,7 @@ mod tests {
         let ctx = egui::Context::default();
         let logo = dummy_logo(&ctx);
         let _ = run_titlebar_frame(&ctx, &logo, &entry, vec![], false, 0.0);
-        // Entry has no sidebar. The scan covers the GitHub button that sits after the menu.
+        // Entry has no sidebar toggle anywhere after the menu.
         let mut hit_sidebar = false;
         for x in (90..200).step_by(6) {
             let (acts, _) = gesture(
@@ -1790,5 +2182,148 @@ mod tests {
             TitlebarModel::from_state(&snap, &ir, &bus, ReviewMode::Docked, true, false);
         assert!(docked_with_pulse.review_open);
         assert!(!docked_with_pulse.review_unseen_pulse);
+    }
+
+    fn painted_texts(model: &TitlebarModel, width: f32) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let logo = dummy_logo(&ctx);
+        let t = Tokens::default();
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 800.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::TopBottomPanel::top("tb_test")
+                .exact_height(TITLEBAR_H)
+                .show(ctx, |ui| {
+                    let _ = show(ui, &t, model, &logo, false);
+                });
+        });
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn github_model(name: &str) -> TitlebarModel {
+        let mut snap = sample_status(Some("on"), Some("on"), name);
+        if let Some(p) = snap.host.as_mut().and_then(|h| h.project.as_mut()) {
+            p.kind = "github".into();
+            p.source = Some("https://github.com/guzino/petard.git".into());
+            p.git_branch = Some("main".into());
+        }
+        TitlebarModel::from_state(
+            &snap,
+            &ir_with_backend("docker"),
+            &BusState::default(),
+            ReviewMode::Docked,
+            false,
+            false,
+        )
+    }
+
+    #[test]
+    fn repo_slug_parses_common_remote_forms() {
+        for (src, want) in [
+            ("https://github.com/guzino/petard", Some("guzino/petard")),
+            (
+                "https://github.com/guzino/petard.git",
+                Some("guzino/petard"),
+            ),
+            ("git@github.com:guzino/petard.git", Some("guzino/petard")),
+            ("ssh://git@gitlab.example.com/team/fw.git", Some("team/fw")),
+            ("petard.zip", Some("petard.zip")),
+            ("/home/me/src/petard", Some("petard")),
+            ("", None),
+        ] {
+            assert_eq!(repo_slug(src).as_deref(), want, "{src}");
+        }
+        let repo = RepoInfo::from_host(Some("https://github.com/guzino/petard"), Some("main"))
+            .expect("repo");
+        assert_eq!(repo.label(), "guzino/petard \u{00B7} main");
+        let tip = repo.tooltip_text(Some(SourceBadge::Github));
+        assert!(
+            tip.contains("Branch: main") && tip.contains("Source: GitHub"),
+            "{tip}"
+        );
+        assert_eq!(repo.copy_value(), Some("https://github.com/guzino/petard"));
+        assert!(RepoInfo::from_host(None, Some("  ")).is_none());
+        assert_eq!(
+            RepoInfo::from_host(None, Some("dev")).map(|r| r.label()),
+            Some("dev".to_string())
+        );
+    }
+
+    #[test]
+    fn project_info_tooltip_and_copy_value() {
+        let proj = ProjectInfo {
+            name: "petard".into(),
+            id: "proj-99".into(),
+            workspace_path: Some("/workspace/petard".into()),
+            origin: Some("git".into()),
+        };
+        let tip = proj.tooltip_text();
+        assert!(tip.contains("Project ID: proj-99"), "tip={tip}");
+        assert!(tip.contains("Path: /workspace/petard"), "tip={tip}");
+        assert!(tip.contains("Source: Git"), "tip={tip}");
+        assert!(tip.contains("Click to copy workspace path"), "tip={tip}");
+        assert_eq!(proj.copy_value(), Some("/workspace/petard"));
+        let bare = ProjectInfo {
+            name: "petard".into(),
+            id: "petard".into(),
+            workspace_path: None,
+            origin: Some("local".into()),
+        };
+        assert!(!bare.tooltip_text().contains("Project ID:"));
+        assert!(bare.tooltip_text().contains("Click to copy project name"));
+    }
+
+    #[test]
+    fn titlebar_paints_project_and_repo_on_the_left_and_nothing_on_entry() {
+        let ws = github_model("petard");
+        let texts = painted_texts(&ws, 1280.0);
+        assert!(texts.iter().any(|s| s == "petard"), "{texts:?}");
+        assert!(
+            texts.iter().any(|s| s == "guzino/petard \u{00B7} main"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|s| s == "Petard"),
+            "wordmark stays: {texts:?}"
+        );
+
+        let entry = ws.clone().on_entry();
+        let entry_texts = painted_texts(&entry, 1280.0);
+        assert!(
+            !entry_texts
+                .iter()
+                .any(|s| s == "petard" || s.contains("guzino")),
+            "{entry_texts:?}"
+        );
+        assert_eq!(compute_layout(&entry, 1280.0).project_max_w, 0.0);
+    }
+
+    #[test]
+    fn narrow_titlebar_drops_repo_before_project_and_keeps_drag_gap() {
+        let ws = github_model(&"a".repeat(60));
+        for w in [760.0_f32, 900.0, 1280.0, 1920.0] {
+            let l = compute_layout(&ws, w);
+            assert!(l.drag_gap >= MIN_DRAG_GAP - 0.5, "{w}: {}", l.drag_gap);
+            assert!(l.project_max_w <= PROJECT_CLUSTER_MAX_W);
+        }
+        let narrow = painted_texts(&ws, 760.0);
+        assert!(
+            !narrow.iter().any(|s| s.contains("guzino")),
+            "repo hides first when tight: {narrow:?}"
+        );
+        assert!(
+            narrow
+                .iter()
+                .any(|s| s.starts_with('a') && s.ends_with("...")),
+            "long project name tail-truncates: {narrow:?}"
+        );
     }
 }

@@ -1932,7 +1932,6 @@ impl PetardApp {
         let bar_ctx = BottomBarContext {
             latest_snapshot: extract_latest_snapshot(&self.review_feed),
             live_target_labels: extract_live_target_labels(ir_feed),
-            project: Some(build_bottom_bar_project_info(&ws.project, snap)),
             index_status,
         };
         let (bar_effect, _bar_report) = transport::show_bottom_bar(
@@ -2644,7 +2643,9 @@ impl eframe::App for PetardApp {
             self.review_view.unseen_proposed_pulse,
             collapsed,
         );
-        if !self.state.is_workspace() {
+        if let Some(project) = self.state.workspace_project() {
+            tb_model.project = Some(build_titlebar_project_info(project, &snap));
+        } else {
             tb_model = tb_model.on_entry();
         }
         tb_model.menu_open = self.app_menu.open;
@@ -3311,10 +3312,10 @@ fn resolve_project_workspace_root(
     None
 }
 
-fn build_bottom_bar_project_info(
+fn build_titlebar_project_info(
     project: &app_state::ProjectRef,
     snap: &StatusSnapshot,
-) -> transport::BottomBarProjectInfo {
+) -> titlebar::ProjectInfo {
     let host_match = snap
         .host
         .as_ref()
@@ -3335,7 +3336,7 @@ fn build_bottom_bar_project_info(
         .map(|hp| hp.kind.trim())
         .filter(|k| !k.is_empty())
         .map(str::to_string);
-    transport::BottomBarProjectInfo {
+    titlebar::ProjectInfo {
         name,
         id: project.id.clone(),
         workspace_path,
