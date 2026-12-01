@@ -1,7 +1,7 @@
 # Flat Obsidian-Neon Chat Refactoring Plan
 
 Reference mockup: [`docs/flat-obsidian-neon-chat.html`](flat-obsidian-neon-chat.html)
-Companion specs: [`docs/islands-design-guideline.md`](islands-design-guideline.md), [`docs/multiagent-coordinator-plan.md`](multiagent-coordinator-plan.md), [`docs/engineering-guidelines.md`](engineering-guidelines.md)
+Companion specs: [`docs/design-guidelines.md`](design-guidelines.md), [`docs/multiagent-coordinator-plan.md`](multiagent-coordinator-plan.md), [`docs/engineering-guidelines.md`](engineering-guidelines.md)
 Status: **Implemented & Verified** (`cargo fmt --check`, zero clippy warnings across `crates/ui/src/chat/`, `petard-ui` 623/623 tests passing, `petard-host` 334/334 tests passing with clean env)
 
 ---

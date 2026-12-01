@@ -1,6 +1,6 @@
 # Petard Agent Guide
 
-Read this alongside [docs/use-cases.md](docs/use-cases.md) and [docs/engineering-guidelines.md](docs/engineering-guidelines.md) whenever scoping features, designing UI layouts, choosing tools, or reviewing PRs.
+Read this alongside [docs/use-cases.md](docs/use-cases.md), [docs/engineering-guidelines.md](docs/engineering-guidelines.md), and [docs/design-guidelines.md](docs/design-guidelines.md) whenever scoping features, designing UI layouts, choosing tools, or reviewing PRs.
 
 ## Product Destination
 
@@ -27,6 +27,7 @@ Apply these on every feature, tool, and UI decision:
 
 - **Product name:** always **`Petard`** (never `Petard IDE`).
 - **UI architecture:** the native desktop app (`crates/ui`, `petard-ui`, egui) is the only human UI. Keep the flat dark neon palette (`#0B0D11`) without decorative card chrome, with consistent dark-neon scrollbars and crisp DPI-aware iconography.
+- **Design system:** follow [docs/design-guidelines.md](docs/design-guidelines.md). The Agents chat palette is the reference; build every control from the shared kit (`crate::shell` / `crate::widgets`), never raw egui widgets or surface-specific colors, and draw icons as vectors, never text glyphs.
 - **No HTML dashboard regressions:** `petard-control` (`:7410`) serves JSON and WebSocket APIs only, never HTML pages.
 - **Boundaries & hygiene:** enforce per-project scoping on review state/feedback/tests/constraints, keep commits/PRs UTF-8 with `[Role]` prefixes, and follow [docs/engineering-guidelines.md](docs/engineering-guidelines.md).
 

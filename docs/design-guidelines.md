@@ -1,0 +1,248 @@
+# Petard Design Guidelines
+
+Status: **current baseline** (adopted after PRs #249-#253 and the chat-language alignment). Every
+surface of `petard-ui` (Agents, Review and git controls, Welcome/Entry, Memory, IR Graph, Facts,
+Settings, dialogs, title bar, bottom bar) follows these rules until a later decision changes them.
+When this document and the code disagree, fix one of them in the same PR.
+
+Read together with [`AGENTS.md`](../AGENTS.md) (product direction) and
+[`engineering-guidelines.md`](engineering-guidelines.md) (process).
+
+---
+
+## 1. Principles
+
+1. **The Agents chat is the reference.** Its palette (`crate::chat::palette`) is the single source
+   of color. Other surfaces reach it through `crate::shell` tokens and the control kit, never
+   through their own hex values.
+2. **One control kit.** Buttons, inputs, selectors, toggles and rows come from
+   `crate::widgets` (re-exported by `crate::shell`). Raw egui widgets (`ui.button`,
+   `egui::Button`, `TextEdit`, `ComboBox`, `ui.checkbox`, `RadioButton`, `selectable_label`,
+   `Slider`, `DragValue`) are not used for UI controls.
+3. **Icons are vectors, never text.** No `>`, `v`, `<-`, `->`, `+`, `x`, `▶`, `✕` spelled in labels.
+4. **Flat, dark, quiet.** Depth comes from surface steps, not shadows or chrome. Structural panes
+   have no borders; only controls carry a 1 pt border.
+5. **Runtime state first.** Status, progress and results are shown where the user is already
+   looking, in plain language, and never as developer pseudo-API text.
+
+---
+
+## 2. Color tokens
+
+### 2.1 Surfaces (darkest to lightest)
+
+| Token | Hex | Use |
+| --- | --- | --- |
+| `Tokens::bg_island` / `bg_deep` | `#09090C` | Recessed content islands (Settings pane, Entry, Memory, Facts, Review). |
+| `palette::WELL_BG` | `#08090D` | Agents chat island canvas. |
+| `palette::INSET_BG` | `#0B0D13` | Nested wells: code/diff blocks, composer input well, tab track, file-viewer body. |
+| `shell::SHELL_BG` | `#131419` | Window shell, gutters, modal shell, menu popovers. |
+| `palette::SURFACE_1` = `shell::INPUT_BG` | `#11131B` | Text inputs, cards, tool groups, thought rows, composer dock, disabled controls. |
+| `palette::SURFACE_2` = `shell::CONTROL_BG` | `#171A25` | Controls at rest, elevated pills, hover wash on rows and ghost buttons. |
+| `palette::SURFACE_3` = `shell::CONTROL_HOVER_BG` | `#202433` | Control hover. |
+| `palette::BTN_HOVER` = `shell::CONTROL_ACTIVE_BG` | `#242737` | Control pressed. |
+| `palette::VIOLET_TINT_HI` = `shell::CONTROL_SELECTED_BG` | `#272045` | Selected row, active segment, active dropdown row. |
+
+### 2.2 Text
+
+| Token | Hex | Use |
+| --- | --- | --- |
+| `TEXT_HEADING` | `#F0F2F8` | Titles, active tab, hovered control text. |
+| `TEXT_PRIMARY` | `#D9DDE8` | Body text, control labels at rest. |
+| `TEXT_SECONDARY` | `#98A0B5` | Secondary labels, ghost buttons, inactive tabs. |
+| `TEXT_MUTED` | `#5C637A` | Meta text (durations, counts, word counts), placeholders, icons at rest. |
+| `CODE_TEXT` | `#CBD5E1` | Monospace code, paths, addresses. |
+
+### 2.3 Accent and semantic colors
+
+| Role | Token | Hex | Use |
+| --- | --- | --- | --- |
+| Accent | `shell::ACCENT` (= `VIOLET`) | `#7C4DFF` | Primary buttons, on-state toggles/checkboxes, slider fill, selection bar. |
+| Accent hover / focus | `ACCENT_HOVER` / `ACCENT_FOCUS` | `#8D63FF` | Primary hover; 1 pt focus/open border on controls. |
+| Accent text | `VIOLET_TEXT` | `#C4A5FF` | Text on selected rows/segments, "locked" labels. |
+| Danger | `Tokens::danger` / `ROSE_TEXT` | `#FF5C7A` / `#FB7185` | Destructive buttons, errors. |
+| File / link | `TEAL_TEXT` | `#5EEAD4` | Workspace file tags, file activity. |
+| Code / diff | `DIFF_ADD_*`, `DIFF_DEL_*` | | Diff lines only. |
+
+### 2.4 Status colors (calm, no glow)
+
+| State | Hex | Glyph |
+| --- | --- | --- |
+| Ready / done | `#4FC286` (green) | Solid dot / check |
+| Running | `#E3B341` (yellow) | Rotating arc |
+| Idle | `#7A8197` (gray) | Hollow ring |
+| Error | `#E56B7D` (muted rose) | Solid dot |
+
+Status is never shown with neon halos, glows or underglow bars. Inactive items draw the same
+color slightly dimmed (alpha ~170).
+
+---
+
+## 3. Geometry
+
+| Token | Value | Use |
+| --- | --- | --- |
+| `shell::CONTROL_HEIGHT` | 27 pt | Every single-line control: buttons, inputs, dropdowns, steppers, segmented tracks, chat header tabs, composer pills. |
+| `shell::CONTROL_RADIUS` (= `R_CTRL`) | 7 pt | Controls. Nested segments/rows inside a control use `CONTROL_RADIUS - 1`. |
+| `shell::ISLAND_RADIUS` | 8 pt | Content islands, modal shells. |
+| `palette::R_ISLAND` | 12 pt | Agents chat island. |
+| `palette::R_CARD` | 10 pt | Cards, tool-call and thought rows. |
+| `palette::R_CHIP` | 5 pt | Small badges and chips. |
+| Summary row height | 33 pt (`timeline::SUMMARY_ROW_H`) | Collapsible thought rows and the tool-call group share one height, radius and 12 pt padding. |
+| Icon-only button | 24 x 22 pt | `themed_icon_button`, chat `ghost_icon_button`. |
+| Gutters | 8 pt (`SHELL_GUTTER_X`) | Space between islands; no divider lines. |
+
+---
+
+## 4. Control language
+
+All controls follow the same states (`shell::paint_control_border` draws the border):
+
+| State | Fill | Border (1 pt) | Text |
+| --- | --- | --- | --- |
+| Rest | `CONTROL_BG` (inputs: `INPUT_BG`) | `CONTROL_BORDER` `#2D3247` | `TEXT_PRIMARY` |
+| Hover | `CONTROL_HOVER_BG` (inputs keep fill) | `CONTROL_BORDER_HOVER` `#3E4560` | `TEXT_HEADING` |
+| Pressed | `CONTROL_ACTIVE_BG` | hover border | `TEXT_HEADING` |
+| Focused / open | unchanged | `ACCENT_FOCUS` | unchanged |
+| Disabled | `CONTROL_DISABLED_BG` | rest border | `TEXT_MUTED` at reduced opacity |
+
+### 4.1 Emphasis
+
+- **Primary** (`themed_primary_button`): solid `ACCENT`, soft violet border. **At most one per
+  form, dialog step, or action group** (Approve, Commit and Create PR, Create, Clone, Save, Go).
+- **Secondary** (`themed_secondary_button`): everything else that is a real action.
+- **Danger** (`themed_danger_button`): destructive or irreversible (Reject, Delete, Kill target,
+  Overwrite on disk, Exit anyway). Confirmation dialogs pair one danger with a secondary Cancel.
+- **Ghost** (`themed_ghost_button`): low-emphasis text actions (Back, Refresh, Load more,
+  Remove from list). Transparent at rest, `CONTROL_BG` wash on hover.
+- **Icon-only** (`themed_icon_button`, chat `ghost_icon_button`): row actions (close, copy,
+  pin, reply, reuse). Must have a tooltip and an accessible label (`widget_info`).
+- Choices that should not push the user (for example SSH "Trust and continue" vs "Do not trust")
+  use **equal emphasis**.
+
+### 4.2 Control kit (`crate::shell` re-exports `crate::widgets`)
+
+| Need | Primitive |
+| --- | --- |
+| Button | `themed_button(variant)`, `themed_primary_button`, `themed_secondary_button`, `themed_danger_button` |
+| Button with leading icon | `themed_button_with_icon(Some(KitIcon::Plus), "New", variant, enabled)` |
+| Low-emphasis action | `themed_ghost_button`, `themed_ghost_button_with_icon(Some(KitIcon::Back), "Back to Index")` |
+| Expand / collapse | `themed_disclosure(label, open)` |
+| Icon-only action | `themed_icon_button(tooltip, enabled, paint_icon)` |
+| Single-line input | `themed_text_input(TextInputOptions)` (`.password`, `.monospace`, `.clearable`) |
+| Multi-line input | `themed_text_area(rows, monospace)` |
+| Search | `themed_search_input` |
+| Pick one of many | `themed_dropdown(DropdownOption)` |
+| Pick one of 2-5 | `themed_segmented_control(SegmentOption)` |
+| Selectable row / pill / radio list | `themed_selectable(selected, label, full_width)` |
+| On/off setting | `themed_toggle` |
+| Checkbox | `themed_checkbox` |
+| Numbers | `themed_stepper_i32`, `themed_slider_i32` |
+
+If a surface needs something the kit lacks, **add it to the kit** (with a test), then use it.
+Local one-off controls are allowed only with a comment explaining why, painted with the shell
+tokens and `paint_control_border`.
+
+Known kit gaps to close next: menu button, dropdown with sections/scroll, fixed-height
+scrolling text area, `enabled` on selectable/checkbox/segmented, a warning/success style for
+selectables, explicit ids on text inputs.
+
+---
+
+## 5. Icons
+
+- Use vector icons: `shell::KitIcon` / `paint_kit_icon` (plus, back, chevrons),
+  `crate::icons` (folder, check, chevron, plus, copy, git branch, gear, panel toggles, nav),
+  and `chat::palette::GlyphIcon` (reply, copy, reuse, check, close, triangles, bolt, ...).
+- The material icon font (`egui_material_icons`) is acceptable where it is already used (IR
+  graph cards and zoom bar), since it renders real icons.
+- **Never** spell an icon with text. `widgets::tests::ui_labels_never_use_text_glyphs_as_icons`
+  fails the build on labels like `"> Details"`, `"v Details"`, `"<- Back"`, `"+ New"` or an
+  `"v"`/`">"` arrow pair. Data notation (for example `0x401000 <- 2a` in a write log) is not
+  an icon and is fine.
+- New icons are drawn at about 10 x 10 pt, 1.3-1.6 pt strokes, in the control's text color.
+
+---
+
+## 6. Typography
+
+| Use | Font |
+| --- | --- |
+| Control labels | proportional 12.5 pt |
+| Ghost buttons, meta rows, activity line | proportional 11.5-12 pt |
+| Section labels | proportional 10.5-11 pt, `TEXT_MUTED` |
+| Code, paths, addresses, file viewer | monospace 11.5-12 pt, `CODE_TEXT` |
+| Durations, counts in rows | monospace 10.8 pt, `TEXT_MUTED` |
+
+Text truncates with ASCII `...` (tail) and the full value goes in the tooltip. Copy is plain
+English: "Opened ir.rs:12", not `petard.open_file("...")`.
+
+---
+
+## 7. Layout patterns
+
+- **Shell:** `SHELL_BG` window with recessed islands separated by 8 pt gutters. Islands and
+  modal chrome are borderless; no hairline dividers between panes or rows.
+- **Title bar (left):** app icon, menu, sidebar toggle, then project name (folder icon, click
+  copies the workspace path) and repository indicator (git-branch icon, `owner/repo · branch`,
+  click copies the remote). Repo hides first, then the name truncates; the centered wordmark
+  and the drag gap are never crowded.
+- **Agent tabs:** one recessed segmented track (`INSET_BG`), raised violet-tinted active segment
+  that glides between tabs (snaps under reduced motion), status glyph per tab, `+` docked in
+  the track, close icon (`GlyphIcon::Close`) on hover.
+- **Chat island:** borderless, symmetric `R_ISLAND` corners, content clipped to the island,
+  top fade scrim inset from the rounded corners.
+- **Collapsible rows:** thought rounds and the tool-call group share `SUMMARY_ROW_H`.
+- **Popups (file viewer, thinking trace):** `SURFACE_1` card, `INSET_BG` body. Scrollable code
+  uses solid (non-floating) scroll bars and an exact clip so text never paints under bars or
+  outside the well; long lines scroll horizontally with a pinned line-number gutter.
+- **Bottom bar (right corner):** the activity slot (see 8); the pending-write inspect button
+  appears only at a write gate.
+
+---
+
+## 8. Feedback and activity
+
+- Results of actions go to the **activity feed** (`crate::activity::post`), shown in the bottom
+  bar's right corner for ~6 s (fading over the last second) with a history list (last 12, with
+  ages). File entries reopen the file.
+- Post only what the user cannot already see: copies, exports, attachments, opened files,
+  queued messages, rebuilds, run notices, pauses, warnings. Do not post visible navigation
+  (opening Settings, switching tabs, starting a new chat).
+- Kinds: `Done` (green check), `File` (teal page), `Warn` (yellow `!` ring), `Info` (violet dot).
+- No floating toasts inside content islands.
+
+---
+
+## 9. Motion
+
+- Animations are short (about 0.16 s) and only between real state changes (tab indicator,
+  meters). No idle shimmer.
+- Always respect `motion::reduce_motion()`: snap instead of animating, static instead of
+  spinning.
+
+---
+
+## 10. Accessibility
+
+- Every icon-only control has a tooltip and an accessible label (`resp.widget_info(...)`).
+  Tests find icon-only buttons by those labels (`palette::accessible_labels`).
+- Focus is always visible (`ACCENT_FOCUS` border).
+- Disabled controls explain why in their tooltip.
+
+---
+
+## 11. Testing the design
+
+- UI tests assert tokens, not pixels: fills, border colors and widths, radius, height, and
+  that old colors are absent.
+- When changing a surface, extend its existing layout/paint test rather than deleting it.
+- The glyph scan test (section 5) and per-surface "uses the chat control kit" tests must stay
+  green.
+
+---
+
+## 12. Changing these rules
+
+Design changes start here: update this document and the shared tokens/kit in the same PR,
+then migrate surfaces. Do not introduce a surface-specific palette or control style.

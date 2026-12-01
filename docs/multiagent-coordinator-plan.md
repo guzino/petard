@@ -240,7 +240,7 @@ All additions are **additive and optional** so older UI/host/control builds stay
 
 ## 8. Petard Desktop UI Plan (`crates/ui/src/chat/`, Islands-Compliant)
 
-Follow `docs/islands-design-guideline.md` (recessed `#09090C` islands, `#11151E` borderless tonal controls, `#231E4A` selected pills, purple focus ring, zero 1 px dividers):
+Follow `docs/design-guidelines.md` (recessed `#09090C` islands, chat control kit with 1 pt control borders, `#272045` selected pills, violet focus border, zero structural dividers):
 
 1. **Thread Header (`crates/ui/src/chat/header.rs`):**
    - Next to the existing live-target pill (`pid:1234`), display a subtle debugger-lease indicator when delegated (e.g. `pid:1234 · debugger-1`) and an active-workers count pill (`2 workers`) while workers are running.
