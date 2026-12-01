@@ -490,12 +490,33 @@ pub fn paint_queue_icon(p: &Painter, c: Pos2, color: Color32) {
     ));
 }
 
-/// GitHub mark: a round head with two ears. Geometric, not a font glyph.
-pub fn paint_github_mark(p: &Painter, c: Pos2, color: Color32) {
+/// Git branch: a trunk with two commits and a branch curving off to a third.
+pub fn paint_git_branch(p: &Painter, c: Pos2, color: Color32) {
     let c = snap_center(p, c);
-    p.circle_filled(c + Vec2::new(0.0, 1.4), 4.4, color);
-    p.circle_filled(c + Vec2::new(-3.5, -3.2), 1.7, color);
-    p.circle_filled(c + Vec2::new(3.5, -3.2), 1.7, color);
+    let stroke = Stroke::new(1.3_f32, color);
+    let trunk_x = c.x - 3.0;
+    let top = Pos2::new(trunk_x, c.y - 4.5);
+    let bottom = Pos2::new(trunk_x, c.y + 4.5);
+    let tip = Pos2::new(c.x + 3.5, c.y - 2.5);
+    p.line_segment(
+        [top + Vec2::new(0.0, 1.8), bottom - Vec2::new(0.0, 1.8)],
+        stroke,
+    );
+    p.circle_stroke(top, 1.7, stroke);
+    p.circle_stroke(bottom, 1.7, stroke);
+    p.circle_stroke(tip, 1.7, stroke);
+    let start = tip + Vec2::new(0.0, 1.8);
+    let end = Pos2::new(trunk_x, c.y + 1.8);
+    let ctrl = Pos2::new(tip.x, end.y);
+    let pts: Vec<Pos2> = (0..=8)
+        .map(|i| {
+            let u = i as f32 / 8.0;
+            let a = start.lerp(ctrl, u);
+            let b = ctrl.lerp(end, u);
+            a.lerp(b, u)
+        })
+        .collect();
+    p.add(Shape::line(pts, stroke));
 }
 
 /// Titlebar app menu: three 12 pt horizontal strokes, 4.5 pt apart.
