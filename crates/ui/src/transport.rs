@@ -4,6 +4,7 @@
 //! Bottom Bar App Control: run-state DTOs, `(epoch, seq)` ordering, state-to-enable matrix,
 //! `/api/host/run/*` HTTP client, Painter glyphs, inline popovers, shortcuts, and responsive bar.
 
+use crate::activity::{self, Activity, ActivityKind};
 use crate::settings::StopBehavior;
 use crate::theme::{Tokens, ZONE_GAP};
 use eframe::egui::{
@@ -17,10 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const FOOTER_HEIGHT: f32 = 50.0;
-const ROUND_RING_SIZE: f32 = 16.0;
-const ROUND_RING_RADIUS: f32 = 6.0;
 const PRESSED_FLASH_MS: u128 = 150;
-const ROUND_METER_TOOLTIP: &str = "Model rounds used of this turn's budget. Turns usually finish before the budget; this is not a time or completion estimate.";
 
 /// Hit square shared by every bottom-bar transport button, Stop included.
 const TRANSPORT_BTN: f32 = 30.0;
@@ -35,16 +33,12 @@ const COLOR_CONTROL_FILL: Color32 = Color32::from_rgb(0x11, 0x15, 0x1E);
 const COLOR_CONTROL_BORDER: Color32 = Color32::from_rgb(0x27, 0x2E, 0x3D);
 const COLOR_CONTROL_BORDER_HOVER: Color32 = Color32::from_rgb(0x3A, 0x44, 0x5A);
 const COLOR_STOP_HOVER_FILL: Color32 = Color32::from_rgb(0x1D, 0x13, 0x18);
-const COLOR_METER_TRACK: Color32 = Color32::from_rgb(0x22, 0x27, 0x36);
 
 const COLOR_PLAY_ENABLED: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
 const COLOR_PLAY_HOVER: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
 const COLOR_PLAY_DISABLED: Color32 = Color32::from_rgb(0x5B, 0x44, 0x9C);
 
-const COLOR_DOT_RUNNING: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
-const COLOR_DOT_PURPLE: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
 const COLOR_DOT_AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
-const COLOR_DOT_IDLE: Color32 = Color32::from_rgb(0x6B, 0x72, 0x80);
 const COLOR_DOT_RED: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -351,38 +345,6 @@ impl RunSnapshot {
             self.state,
             RunState::Running | RunState::Pausing | RunState::Paused
         )
-    }
-
-    pub fn never_run(&self) -> bool {
-        self.turn_id.is_none() && self.rounds.used == 0 && !self.rounds.r#final
-    }
-
-    pub fn meter_ratio(&self) -> f32 {
-        if self.never_run() || self.rounds.budget == 0 {
-            0.0
-        } else {
-            (self.rounds.used as f32 / self.rounds.budget as f32).clamp(0.0, 1.0)
-        }
-    }
-
-    pub fn meter_color(&self) -> Color32 {
-        let raw_ratio = if self.rounds.budget == 0 {
-            0.0
-        } else {
-            self.rounds.used as f32 / self.rounds.budget as f32
-        };
-        let base = if raw_ratio >= 1.0 {
-            COLOR_DOT_RED
-        } else if raw_ratio >= 0.75 {
-            COLOR_DOT_AMBER
-        } else {
-            COLOR_DOT_PURPLE
-        };
-        if self.rounds.r#final {
-            base.gamma_multiply(0.55)
-        } else {
-            base
-        }
     }
 }
 
@@ -1362,6 +1324,13 @@ pub struct BottomBarState {
     pub stop_anchor: Option<Rect>,
     /// Session choice for the indexing strip. Not written to disk.
     pub index_progress_hidden: bool,
+    /// Recent-activity list above the history button is open.
+    pub activity_open: bool,
+    activity_anchor: Option<Rect>,
+    /// Last run notice already posted to the activity feed.
+    last_notice_posted: Option<String>,
+    /// Last pause already posted to the activity feed.
+    last_pause_posted: Option<String>,
 }
 
 impl BottomBarState {
@@ -1490,13 +1459,11 @@ pub enum TransportUiEffect {
 pub struct BottomBarLayoutReport {
     pub footer_rect: Rect,
     pub control_rects: Vec<Rect>,
-    pub status_rect: Option<Rect>,
-    pub meter_rect: Option<Rect>,
-    pub meter_ratio: f32,
+    /// Right-corner activity slot (latest result, history, inspect-write).
+    pub activity_rect: Option<Rect>,
     /// Always 0. The bar no longer paints zone dividers. Tests still read the count.
     #[allow(dead_code)]
     pub zone_dividers_drawn: usize,
-    pub showed_meter: bool,
     pub compact_stop: bool,
     pub index_rect: Option<Rect>,
     pub index_toggle_rect: Option<Rect>,
@@ -1507,11 +1474,8 @@ impl Default for BottomBarLayoutReport {
         Self {
             footer_rect: Rect::NOTHING,
             control_rects: Vec::new(),
-            status_rect: None,
-            meter_rect: None,
-            meter_ratio: 0.0,
+            activity_rect: None,
             zone_dividers_drawn: 0,
-            showed_meter: false,
             compact_stop: false,
             index_rect: None,
             index_toggle_rect: None,
@@ -1927,6 +1891,7 @@ pub fn show_bottom_bar(
 
     // Draw upward-opening dropdown or inline popovers on foreground layer.
     draw_open_overlay(ctx, t, bar, &view, store, review_dirty, bar_ctx);
+    draw_activity_history(ctx, t, bar);
 
     (effect, report)
 }
@@ -1957,9 +1922,7 @@ fn draw_bottom_bar_inner(
     let mut report = BottomBarLayoutReport::default();
 
     let total_w = ui.ctx().screen_rect().width();
-    let show_meter = total_w >= 760.0;
     let compact_stop = total_w < 760.0;
-    report.showed_meter = show_meter;
     report.compact_stop = compact_stop;
 
     let matrix = compute_control_matrix(view);
@@ -2110,18 +2073,9 @@ fn draw_bottom_bar_inner(
                 bar.toggle_overlay(OpenOverlay::StepModeMenu);
             }
 
-            // Push agent status + circular rounds ring to the right edge of the bottom bar while
-            // keeping transport buttons and step mode selector anchored on the left. A fixed
-            // status slot width keeps the ring anchored when the inspect-write icon appears.
-            // (The project name lives in the titlebar.)
-            let status_w = 44.0;
-            let ring_gap = if show_meter { 8.0 } else { 0.0 };
-            let right_cluster_w = status_w
-                + if show_meter {
-                    ring_gap + ROUND_RING_SIZE
-                } else {
-                    0.0
-                };
+            // Right corner: the app's activity slot (latest result + history), plus the
+            // inspect-pending-write button while the run is parked on a write gate.
+            let right_cluster_w = activity_slot_width(total_w);
 
             if let Some(status) = index.filter(|s| index_toggle_visible(Some(s))) {
                 let full_w = index_cluster_width(ui, status, bar.index_progress_hidden);
@@ -2150,20 +2104,13 @@ fn draw_bottom_bar_inner(
                 ui.add_space(spacer);
             }
 
-            let (status_rect, inspect_write) = draw_status_block(ui, view, notice, status_w);
+            let (slot_rect, inspect_write) =
+                draw_activity_slot(ui, t, bar, view, notice, right_cluster_w);
             if inspect_write {
                 effect = TransportUiEffect::InspectPendingWrite;
             }
-            report.status_rect = Some(status_rect);
-            report.control_rects.push(status_rect);
-
-            if show_meter {
-                ui.add_space(ring_gap);
-                let (m_rect, ratio) = draw_round_meter(ui, view, ROUND_RING_SIZE);
-                report.meter_rect = Some(m_rect);
-                report.meter_ratio = ratio;
-                report.control_rects.push(m_rect);
-            }
+            report.activity_rect = Some(slot_rect);
+            report.control_rects.push(slot_rect);
         },
     );
 
@@ -2529,110 +2476,6 @@ fn stop_session_button(ui: &mut Ui, slot: &ControlSlot, pressed: bool) -> Respon
     response.on_hover_text(tip)
 }
 
-fn status_presentation(view: &HostRunView) -> (&'static str, Color32, bool, String) {
-    match view {
-        HostRunView::Offline { reason } => (
-            "Offline",
-            COLOR_DOT_RED,
-            false,
-            format!("Host unreachable: {reason}"),
-        ),
-        HostRunView::Legacy { status, last_error } => {
-            let (label, color) = match status.as_str() {
-                "running" | "starting" => ("Running", COLOR_DOT_RUNNING),
-                "error" => ("Error", COLOR_DOT_RED),
-                _ => ("Idle", COLOR_DOT_IDLE),
-            };
-            let tip = last_error
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|e| format!("Legacy host error: {e}"))
-                .unwrap_or_else(|| "Legacy petard-host (upgrade for run control)".into());
-            (label, color, false, tip)
-        }
-        HostRunView::ParseError { detail } => (
-            "Parse error",
-            COLOR_DOT_RED,
-            false,
-            format!("Failed to parse host run state: {detail}"),
-        ),
-        HostRunView::Live(run) => match run.state {
-            RunState::Idle => ("Idle", COLOR_DOT_IDLE, false, "Agent idle".into()),
-            RunState::Running => match run.substate {
-                Some(RunSubstate::FastForward) => (
-                    "Fast-Forward",
-                    COLOR_DOT_PURPLE,
-                    false,
-                    "Running to next Human Review proposal".into(),
-                ),
-                Some(RunSubstate::Stepping) => (
-                    "Stepping",
-                    COLOR_DOT_RUNNING,
-                    false,
-                    format!("Stepping ({})", run.mode.label()),
-                ),
-                Some(RunSubstate::Starting) => {
-                    ("Starting", COLOR_DOT_RUNNING, false, "Starting turn".into())
-                }
-                _ => ("Running", COLOR_DOT_RUNNING, false, "Agent running".into()),
-            },
-            RunState::Pausing => {
-                let label = match run.substate {
-                    Some(RunSubstate::WaitingModel) => "Pausing - model reply",
-                    Some(RunSubstate::Interrupting) => "Interrupting target",
-                    Some(RunSubstate::WaitingTool) => "Pausing - tool",
-                    _ => "Pausing",
-                };
-                let tip = match run.substate {
-                    Some(RunSubstate::WaitingModel) => {
-                        "Pausing: waiting for in-flight model reply, then holding tool calls"
-                    }
-                    Some(RunSubstate::Interrupting) => {
-                        "Pausing: interrupting live debuggee target (SIGSTOP)"
-                    }
-                    _ => "Pausing at next safe boundary",
-                };
-                (label, COLOR_DOT_AMBER, true, tip.into())
-            }
-            RunState::Paused => {
-                let mut tip = match run.pause.as_ref() {
-                    Some(p) => format!("Paused {}", format_pause_body(p)),
-                    None => "Paused at boundary".into(),
-                };
-                if run.review.queued_rejections > 0 {
-                    tip.push_str(&format!(
-                        "\n{} rejection(s) queued",
-                        run.review.queued_rejections
-                    ));
-                }
-                ("Paused", COLOR_DOT_AMBER, false, tip)
-            }
-            RunState::AwaitingReview => {
-                let tip = match run.review.revision {
-                    Some(rev) => format!("Awaiting human review (rev {rev})"),
-                    None => "Awaiting human review".into(),
-                };
-                ("Awaiting review", COLOR_DOT_PURPLE, false, tip)
-            }
-            RunState::Stopping => (
-                "Stopping",
-                COLOR_DOT_AMBER,
-                true,
-                "Stopping active turn and targets".into(),
-            ),
-            RunState::Error => {
-                let tip = run
-                    .last_error
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(|e| format!("Turn failed: {e}"))
-                    .unwrap_or_else(|| "Last turn failed".into());
-                ("Error", COLOR_DOT_RED, false, tip)
-            }
-        },
-    }
-}
-
 /// Formats `<tool> <summary>` without repeating `<tool>` when `summary` already starts with it.
 pub fn format_pause_action_detail(p: &PauseInfo) -> String {
     let tool = p.tool.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -2672,65 +2515,149 @@ pub fn format_pause_body(p: &PauseInfo) -> String {
     }
 }
 
-pub fn format_round_counter(view: &HostRunView) -> String {
-    match view {
-        HostRunView::Offline { .. }
-        | HostRunView::Legacy { .. }
-        | HostRunView::ParseError { .. } => "Round: - / -".into(),
-        HostRunView::Live(run) => {
-            if run.never_run() {
-                if run.rounds.budget == 0 {
-                    "Round: - / -".into()
-                } else {
-                    format!("Round: - / {}", run.rounds.budget)
-                }
-            } else if run.rounds.nudge > 0 {
-                format!(
-                    "Round: {} / {} +{}",
-                    run.rounds.used, run.rounds.budget, run.rounds.nudge
-                )
-            } else if run.rounds.r#final {
-                format!("Round: {} / {} · done", run.rounds.used, run.rounds.budget)
-            } else {
-                format!("Round: {} / {}", run.rounds.used, run.rounds.budget)
-            }
+fn activity_slot_width(total_w: f32) -> f32 {
+    if total_w >= 1100.0 {
+        360.0
+    } else if total_w >= 760.0 {
+        240.0
+    } else {
+        72.0
+    }
+}
+
+const COLOR_ACTIVITY_DONE: Color32 = Color32::from_rgb(0x4F, 0xC2, 0x86);
+const COLOR_ACTIVITY_WARN: Color32 = Color32::from_rgb(0xE3, 0xB3, 0x41);
+const COLOR_ACTIVITY_FILE: Color32 = Color32::from_rgb(0x5E, 0xEA, 0xD4);
+const COLOR_ACTIVITY_INFO: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
+
+fn activity_color(kind: ActivityKind) -> Color32 {
+    match kind {
+        ActivityKind::Done => COLOR_ACTIVITY_DONE,
+        ActivityKind::Warn => COLOR_ACTIVITY_WARN,
+        ActivityKind::File => COLOR_ACTIVITY_FILE,
+        ActivityKind::Info => COLOR_ACTIVITY_INFO,
+    }
+}
+
+/// Small per-kind glyph: check (done), page (file), `!` ring (warn), dot (info).
+fn paint_activity_icon(p: &egui::Painter, c: Pos2, kind: ActivityKind, color: Color32) {
+    let stroke = Stroke::new(1.3_f32, color);
+    match kind {
+        ActivityKind::Done => crate::icons::paint_check_icon(p, c, color),
+        ActivityKind::File => {
+            let page = Rect::from_center_size(c, Vec2::new(8.0, 10.0));
+            p.add(Shape::line(
+                vec![
+                    page.left_top(),
+                    Pos2::new(page.right() - 2.6, page.top()),
+                    Pos2::new(page.right(), page.top() + 2.6),
+                    page.right_bottom(),
+                    page.left_bottom(),
+                    page.left_top(),
+                ],
+                stroke,
+            ));
+        }
+        ActivityKind::Warn => {
+            p.circle_stroke(c, 4.6, stroke);
+            p.line_segment([c + Vec2::new(0.0, -2.4), c + Vec2::new(0.0, 0.6)], stroke);
+            p.circle_filled(c + Vec2::new(0.0, 2.4), 0.8, color);
+        }
+        ActivityKind::Info => {
+            p.circle_filled(c, 2.6, color);
         }
     }
 }
 
-fn draw_status_block(
+/// Clock face for the history button.
+fn paint_history_icon(p: &egui::Painter, c: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.3_f32, color);
+    p.circle_stroke(c, 5.0, stroke);
+    p.add(Shape::line(
+        vec![c + Vec2::new(0.0, -3.0), c, c + Vec2::new(2.2, 1.4)],
+        stroke,
+    ));
+}
+
+fn format_age(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else {
+        format!("{}h", s / 3600)
+    }
+}
+
+fn fit_activity_text(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {
+    let w = |s: &str| {
+        ui.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE))
+            .size()
+            .x
+    };
+    if w(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for n in (1..chars.len()).rev() {
+        let cand = format!("{}...", chars[..n].iter().collect::<String>().trim_end());
+        if w(&cand) <= max_w {
+            return cand;
+        }
+    }
+    String::new()
+}
+
+/// Right-corner activity slot. Shows the newest activity for a few seconds (fading out at the
+/// end), a history button once anything was posted, and the inspect-pending-write button when
+/// the run is paused on a `write_memory` gate. Run notices are posted into the feed here.
+fn draw_activity_slot(
     ui: &mut Ui,
+    t: &Tokens,
+    bar: &mut BottomBarState,
     view: &HostRunView,
     notice: Option<&(String, bool)>,
     width: f32,
 ) -> (Rect, bool) {
-    let (state_text, dot_color, spinning, mut line1_tip) = status_presentation(view);
-    if let Some((msg, _)) = notice {
-        line1_tip.push_str(&format!("\n{msg}"));
+    let ctx = ui.ctx().clone();
+    if let Some((msg, is_err)) = notice {
+        if bar.last_notice_posted.as_deref() != Some(msg.as_str()) {
+            bar.last_notice_posted = Some(msg.clone());
+            let kind = if *is_err {
+                ActivityKind::Warn
+            } else {
+                ActivityKind::Info
+            };
+            activity::post(&ctx, Activity::new(kind, msg.clone()));
+        }
     }
     let pause_info = match view {
         HostRunView::Live(r) if r.state == RunState::Paused => r.pause.as_ref(),
         _ => None,
     };
     let is_write_gate = pause_info.is_some_and(|p| p.tool.as_deref() == Some("write_memory"));
-    let mut tip = format!("{state_text}\n{line1_tip}");
-    if let Some(p) = pause_info {
-        tip.push_str(&format!("\n{}", format_pause_body(p)));
-        if let Some(detail) = p.args_detail.as_deref().filter(|s| !s.is_empty()) {
-            tip.push('\n');
-            tip.push_str(detail);
+    // A pause is news the user may not be looking at: post it once per distinct pause.
+    let pause_key = pause_info.map(format_pause_body);
+    if pause_key.is_some() && bar.last_pause_posted != pause_key {
+        if let (Some(body), Some(p)) = (pause_key.as_ref(), pause_info) {
+            let mut a = Activity::new(ActivityKind::Warn, format!("Paused {body}"));
+            if let Some(detail) = p.args_detail.as_deref().filter(|d| !d.is_empty()) {
+                a.detail = Some(detail.to_string());
+            }
+            activity::post(&ctx, a);
         }
     }
+    bar.last_pause_posted = pause_key;
 
-    let (block_rect, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
+    let (slot, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
     let mut child = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(block_rect)
+            .max_rect(slot)
             .layout(Layout::right_to_left(Align::Center)),
     );
-    child.set_clip_rect(block_rect);
+    child.set_clip_rect(slot.intersect(ui.clip_rect()));
     child.spacing_mut().item_spacing.x = 4.0;
-    paint_status_indicator(&mut child, dot_color, spinning).on_hover_text(&tip);
 
     let mut inspect_write_clicked = false;
     if is_write_gate {
@@ -2760,87 +2687,199 @@ fn draw_status_block(
         }
     }
 
-    (block_rect, inspect_write_clicked)
-}
-
-fn paint_status_indicator(ui: &mut Ui, color: Color32, spinning: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return resp;
+    let recent = activity::recent(&ctx);
+    if recent.is_empty() {
+        bar.activity_open = false;
+        return (slot, inspect_write_clicked);
     }
-    let c = rect.center();
-    if spinning {
-        let t = ui.input(|i| i.time) as f32;
-        let start = t * 5.0;
-        let segs = 14usize;
-        let r = 3.8_f32;
-        let pts: Vec<Pos2> = (0..=segs)
-            .map(|k| {
-                let a = start + (std::f32::consts::PI * 1.35) * (k as f32 / segs as f32);
-                Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
-            })
-            .collect();
-        ui.painter()
-            .add(Shape::line(pts, Stroke::new(1.6_f32, color)));
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
-    } else {
-        ui.painter().circle_filled(c, 3.5, color);
+
+    let (hist_rect, hist) = child.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    bar.activity_anchor = Some(hist_rect);
+    if child.is_rect_visible(hist_rect) {
+        if hist.hovered() || bar.activity_open {
+            child.painter().rect_filled(
+                hist_rect,
+                CornerRadius::same(6),
+                crate::NAV_ITEM_HOVER_FILL,
+            );
+        }
+        let ink = if hist.hovered() || bar.activity_open {
+            t.ink
+        } else {
+            t.muted
+        };
+        paint_history_icon(child.painter(), hist_rect.center(), ink);
     }
-    resp
-}
+    if hist
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Recent activity")
+        .clicked()
+    {
+        bar.activity_open = !bar.activity_open;
+    }
 
-fn draw_round_meter(ui: &mut Ui, view: &HostRunView, diameter: f32) -> (Rect, f32) {
-    let (target_ratio, fill_color, host_local) = match view {
-        HostRunView::Live(run) => (run.meter_ratio(), run.meter_color(), run.rounds.host_local),
-        HostRunView::Offline { .. }
-        | HostRunView::Legacy { .. }
-        | HostRunView::ParseError { .. } => (0.0, COLOR_DOT_PURPLE, 0),
-    };
-
-    // Animate only between real value changes (no shimmer / idle motion).
-    let animated = ui.ctx().animate_value_with_time(
-        ui.id().with("bottom_bar_round_meter"),
-        target_ratio,
-        0.16,
-    );
-
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let c = rect.center();
-        let r = ROUND_RING_RADIUS.min((diameter * 0.5) - 1.5).max(3.0);
-        // Subtle muted circular track.
-        ui.painter().circle_stroke(
-            c,
-            r,
-            Stroke::new(1.6_f32, COLOR_METER_TRACK.gamma_multiply(0.65)),
-        );
-        // Subtle clockwise progress arc starting at 12 o'clock (-PI/2).
-        if animated >= 0.999 {
-            ui.painter()
-                .circle_stroke(c, r, Stroke::new(1.8_f32, fill_color.gamma_multiply(0.75)));
-        } else if animated > 0.001 {
-            let start = -std::f32::consts::FRAC_PI_2;
-            let sweep = std::f32::consts::TAU * animated;
-            let segs = ((animated * 28.0).ceil() as usize).clamp(4, 28);
-            let pts: Vec<Pos2> = (0..=segs)
-                .map(|k| {
-                    let a = start + sweep * (k as f32 / segs as f32);
-                    Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
-                })
-                .collect();
-            ui.painter().add(Shape::line(
-                pts,
-                Stroke::new(1.8_f32, fill_color.gamma_multiply(0.75)),
-            ));
+    // Newest entry, visible while fresh; fades over its final second.
+    let latest = &recent[0];
+    let age = ctx.input(|i| i.time) - latest.at;
+    if age < activity::FRESH_SECS {
+        ctx.request_repaint_after(Duration::from_millis(100));
+        let fade = ((activity::FRESH_SECS - age) as f32).clamp(0.0, 1.0);
+        let font = FontId::proportional(11.5);
+        let text_max = (child.available_width() - 22.0).max(0.0);
+        let label = fit_activity_text(&child, &latest.text, &font, text_max);
+        if !label.is_empty() {
+            let text_w = child
+                .fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE))
+                .size()
+                .x;
+            let (r, resp) =
+                child.allocate_exact_size(Vec2::new(text_w + 26.0, 24.0), Sense::click());
+            let hovered = resp.hovered();
+            if hovered {
+                child
+                    .painter()
+                    .rect_filled(r, CornerRadius::same(6), crate::NAV_ITEM_HOVER_FILL);
+            }
+            let icon_col = activity_color(latest.kind).gamma_multiply(fade);
+            let text_col = if hovered { t.ink } else { t.muted }.gamma_multiply(fade);
+            paint_activity_icon(
+                child.painter(),
+                Pos2::new(r.left() + 11.0, r.center().y),
+                latest.kind,
+                icon_col,
+            );
+            child.painter().text(
+                Pos2::new(r.left() + 20.0, r.center().y),
+                egui::Align2::LEFT_CENTER,
+                &label,
+                font,
+                text_col,
+            );
+            let tip = match (&latest.detail, &latest.file) {
+                (Some(d), Some(_)) => format!("{d}\nClick to open again"),
+                (Some(d), None) => d.clone(),
+                (None, _) => latest.text.clone(),
+            };
+            if resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                match &latest.file {
+                    Some(target) => activity::request_reopen(&ctx, target.clone()),
+                    None => bar.activity_open = true,
+                }
+            }
         }
     }
 
-    let mut tip = format!("{}\n{ROUND_METER_TOOLTIP}", format_round_counter(view));
-    if host_local > 0 {
-        tip.push_str(&format!("\n+{host_local} host-local"));
+    (slot, inspect_write_clicked)
+}
+
+/// Upward list of recent activity above the history button. File entries reopen the file.
+fn draw_activity_history(ctx: &egui::Context, t: &Tokens, bar: &mut BottomBarState) {
+    if !bar.activity_open {
+        return;
     }
-    resp.on_hover_text(tip);
-    (rect, target_ratio)
+    let Some(anchor) = bar.activity_anchor else {
+        bar.activity_open = false;
+        return;
+    };
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        bar.activity_open = false;
+        return;
+    }
+    let recent = activity::recent(ctx);
+    let now = ctx.input(|i| i.time);
+    let pos = Pos2::new(anchor.right(), anchor.top() - 6.0);
+    let area = egui::Area::new(egui::Id::new("bottom_bar_activity_history"))
+        .order(Order::Foreground)
+        .pivot(egui::Align2::RIGHT_BOTTOM)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            popover_frame(t).show(ui, |ui| {
+                ui.set_width(320.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new("Recent activity").size(11.0).color(t.muted));
+                ui.add_space(4.0);
+                for entry in &recent {
+                    let (r, resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 24.0),
+                        if entry.file.is_some() {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        },
+                    );
+                    let clickable = entry.file.is_some();
+                    if clickable && resp.hovered() {
+                        ui.painter().rect_filled(
+                            r,
+                            CornerRadius::same(5),
+                            crate::NAV_ITEM_HOVER_FILL,
+                        );
+                    }
+                    paint_activity_icon(
+                        ui.painter(),
+                        Pos2::new(r.left() + 10.0, r.center().y),
+                        entry.kind,
+                        activity_color(entry.kind),
+                    );
+                    let age = format_age(now - entry.at);
+                    let age_font = FontId::monospace(10.5);
+                    let age_w = ui
+                        .fonts(|f| f.layout_no_wrap(age.clone(), age_font.clone(), t.muted))
+                        .size()
+                        .x;
+                    ui.painter().text(
+                        Pos2::new(r.right() - 6.0, r.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        &age,
+                        age_font,
+                        t.muted,
+                    );
+                    let font = FontId::proportional(11.5);
+                    let text_max = (r.width() - 20.0 - age_w - 16.0).max(0.0);
+                    let label = fit_activity_text(ui, &entry.text, &font, text_max);
+                    ui.painter().text(
+                        Pos2::new(r.left() + 20.0, r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        font,
+                        if clickable && resp.hovered() {
+                            t.ink
+                        } else {
+                            Color32::from_rgb(0xC9, 0xCE, 0xDA)
+                        },
+                    );
+                    let mut resp = resp;
+                    if let Some(d) = &entry.detail {
+                        resp = resp.on_hover_text(if clickable {
+                            format!("{d}\nClick to open again")
+                        } else {
+                            d.clone()
+                        });
+                    }
+                    if clickable {
+                        resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        if let Some(target) = &entry.file {
+                            activity::request_reopen(ctx, target.clone());
+                            bar.activity_open = false;
+                        }
+                    }
+                }
+            });
+        });
+    // Click anywhere else closes the list (the history button toggles it itself).
+    let clicked_outside = ctx.input(|i| i.pointer.any_click())
+        && ctx
+            .pointer_interact_pos()
+            .is_some_and(|p| !area.response.rect.contains(p) && !anchor.contains(p));
+    if clicked_outside {
+        bar.activity_open = false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3653,10 +3692,6 @@ mod tests {
     fn all_fixtures_render_cleanly_at_1280_900_and_740_without_clipping() {
         for &(name, raw) in FIXTURES {
             let view = parse_status_fixture(raw);
-            let expected_ratio = match &view {
-                HostRunView::Live(r) => r.meter_ratio(),
-                _ => 0.0,
-            };
 
             for (w, h) in [(1280.0_f32, 800.0_f32), (900.0, 700.0), (740.0, 700.0)] {
                 let (rep, out) = render_fixture_at(view.clone(), w, h);
@@ -3673,19 +3708,11 @@ mod tests {
                     !format!("{:?}", out.shapes).contains("Step Mode"),
                     "{name} @ {w}: the bar paints no Step Mode label"
                 );
-                assert_eq!(rep.showed_meter, w >= 760.0, "{name} @ {w}");
                 assert_eq!(rep.compact_stop, w < 760.0, "{name} @ {w}");
                 assert_eq!(
                     rep.zone_dividers_drawn, 0,
                     "{name} @ {w}: the bottom bar draws no zone dividers"
                 );
-                if w >= 760.0 {
-                    assert!(
-                        (rep.meter_ratio - expected_ratio).abs() < 1e-5,
-                        "fixture {name}: meter_ratio {} != expected {expected_ratio}",
-                        rep.meter_ratio
-                    );
-                }
                 for rect in &rep.control_rects {
                     assert!(
                         rect.left() >= -0.5 && rect.right() <= w + 0.5,
@@ -3797,35 +3824,6 @@ mod tests {
                 let _ = show_bottom_bar(ctx, &t, &mut bar, &store, &dirty, &bar_ctx);
             });
             assert_eq!(bar.open_overlay, None, "Esc must close {overlay:?}");
-        }
-    }
-
-    #[test]
-    fn round_counter_and_meter_colors_follow_budget_thresholds() {
-        let never = parse_status_fixture(include_str!("../fixtures/bottom_bar/idle_never.json"));
-        assert_eq!(format_round_counter(&never), "Round: - / 8");
-        if let HostRunView::Live(r) = &never {
-            assert_eq!(r.meter_ratio(), 0.0);
-        }
-
-        let running = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
-        assert_eq!(format_round_counter(&running), "Round: 3 / 8");
-        if let HostRunView::Live(r) = &running {
-            assert!((r.meter_ratio() - 3.0 / 8.0).abs() < 1e-5);
-            assert_eq!(r.meter_color(), COLOR_DOT_PURPLE);
-        }
-
-        let ff = parse_status_fixture(include_str!("../fixtures/bottom_bar/fast_forward.json"));
-        if let HostRunView::Live(r) = &ff {
-            // 6 / 8 == 0.75 -> amber budget threshold.
-            assert_eq!(r.meter_color(), COLOR_DOT_AMBER);
-        }
-
-        let over = parse_status_fixture(include_str!("../fixtures/bottom_bar/over_budget.json"));
-        assert_eq!(format_round_counter(&over), "Round: 9 / 8 +1");
-        if let HostRunView::Live(r) = &over {
-            assert_eq!(r.meter_ratio(), 1.0);
-            assert_eq!(r.meter_color(), COLOR_DOT_RED);
         }
     }
 
@@ -4150,154 +4148,167 @@ mod tests {
     }
 
     #[test]
-    fn meter_left_edge_stays_anchored_across_running_and_paused_states() {
-        let running = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
-        let paused = parse_status_fixture(include_str!(
-            "../fixtures/bottom_bar/paused_guard_write_memory.json"
-        ));
-        let (rep_run, _) = render_fixture_at(running, 1280.0, 800.0);
-        let (rep_paused, _) = render_fixture_at(paused, 1280.0, 800.0);
-        let mr_run = rep_run.meter_rect.expect("running meter");
-        let mr_paused = rep_paused.meter_rect.expect("paused meter");
-        assert!(
-            (mr_run.left() - mr_paused.left()).abs() < 0.5,
-            "meter left edge shifted: running={} paused={}",
-            mr_run.left(),
-            mr_paused.left()
-        );
-        assert!(
-            (mr_run.width() - mr_paused.width()).abs() < 0.5,
-            "meter width shifted: running={} paused={}",
-            mr_run.width(),
-            mr_paused.width()
-        );
-    }
-
-    #[test]
-    fn status_and_round_ring_are_right_aligned_without_overflow() {
+    fn activity_slot_is_right_aligned_without_overflow() {
         let running = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
         for w in [1280.0_f32, 900.0, 760.0, 740.0] {
             let (rep, _) = render_fixture_at(running.clone(), w, 800.0);
-            let status_r = rep.status_rect.expect("status rect");
+            let slot = rep.activity_rect.expect("activity slot");
             assert!(
-                status_r.left() > rep.footer_rect.center().x,
-                "status should sit on right half at width {w}: {status_r:?}"
+                slot.left() > rep.footer_rect.center().x,
+                "activity slot should sit on the right half at width {w}: {slot:?}"
             );
+            let inner_right = rep.footer_rect.right() - 14.0;
             assert!(
-                status_r.right() <= rep.footer_rect.right() + 0.5,
-                "status overflows right edge at width {w}: {status_r:?}"
+                (slot.right() - inner_right).abs() < 1.5,
+                "activity slot should be flush with the right inner edge at {w}: {slot:?}"
             );
-            // Transport icons + step mode stay on the left half.
             let mode_rect = rep.control_rects[6];
             assert!(
-                mode_rect.right() < status_r.left(),
-                "step mode should stay left of right-aligned status at width {w}"
+                mode_rect.right() < slot.left(),
+                "step mode stays left of the activity slot at width {w}"
             );
-            if w >= 760.0 {
-                let mr = rep.meter_rect.expect("meter ring");
-                assert!(
-                    (mr.width() - ROUND_RING_SIZE).abs() < 0.5
-                        && (mr.height() - ROUND_RING_SIZE).abs() < 0.5,
-                    "round meter should be {ROUND_RING_SIZE}x{ROUND_RING_SIZE} ring: {mr:?}"
-                );
-                assert!(
-                    mr.left() > status_r.right(),
-                    "ring should sit to the right of status dot at width {w}: status={status_r:?} ring={mr:?}"
-                );
-                let inner_right = rep.footer_rect.right() - 14.0;
-                assert!(
-                    (mr.right() - inner_right).abs() < 1.5,
-                    "ring should align flush to right inner edge at width {w}: mr={mr:?} inner_right={inner_right}"
-                );
-            } else {
-                assert!(rep.meter_rect.is_none());
-            }
         }
     }
 
+    fn run_bar_frames(
+        ctx: &egui::Context,
+        bar: &mut BottomBarState,
+        store: &Arc<Mutex<RunControlStore>>,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> (BottomBarLayoutReport, egui::FullOutput) {
+        let t = Tokens::default();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let bar_ctx = BottomBarContext::default();
+        let mut report = BottomBarLayoutReport::default();
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let (_, rep) = show_bottom_bar(ctx, &t, bar, store, &dirty, &bar_ctx);
+                report = rep;
+            },
+        );
+        (report, out)
+    }
+
+    fn painted_text(out: &egui::FullOutput) -> Vec<String> {
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn click_at(p: Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
     #[test]
-    fn round_progress_renders_circular_ring_track_and_clockwise_arc() {
-        let collect = |view: HostRunView| {
-            let ctx = egui::Context::default();
-            let t = Tokens::default();
-            let store = Arc::new(Mutex::new(RunControlStore {
-                view,
-                last_notice: None,
-            }));
-            let review_dirty = Arc::new(AtomicBool::new(false));
-            let mut bar = BottomBarState::default();
-            let mut rep = BottomBarLayoutReport::default();
-            let out = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
-                    ..Default::default()
-                },
-                |ctx| {
-                    let (_, r) = show_bottom_bar(
-                        ctx,
-                        &t,
-                        &mut bar,
-                        &store,
-                        &review_dirty,
-                        &BottomBarContext::default(),
-                    );
-                    rep = r;
-                },
-            );
-            (rep, out)
-        };
+    fn activity_shows_fresh_then_fades_and_history_reopens_files() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, &Tokens::default());
+        let view = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view,
+            last_notice: None,
+        }));
+        let mut bar = BottomBarState::default();
 
-        // Running fixture has rounds.used > 0 -> track circle + clockwise progress arc from 12 o'clock.
-        let running = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
-        let (rep_run, out_run) = collect(running);
-        let mr = rep_run.meter_rect.expect("running ring rect");
-        let c = mr.center();
-        let has_track = out_run.shapes.iter().any(|cs| {
-            matches!(
-                &cs.shape,
-                Shape::Circle(circle)
-                    if (circle.center - c).length() < 0.75
-                        && (circle.radius - ROUND_RING_RADIUS).abs() < 0.5
-                        && circle.stroke.width > 0.0
-            )
-        });
-        assert!(has_track, "expected circular track stroke inside {mr:?}");
+        // Nothing posted: no history button, no text.
+        let (_, out) = run_bar_frames(&ctx, &mut bar, &store, 1.0, vec![]);
+        assert!(!painted_text(&out).iter().any(|s| s.starts_with("Opened")));
 
-        let progress_arc = out_run.shapes.iter().find_map(|cs| match &cs.shape {
-            Shape::Path(path)
-                if path.points.len() >= 4 && mr.expand(2.0).contains(path.points[0]) =>
-            {
-                Some(&path.points)
-            }
-            _ => None,
-        });
-        let pts = progress_arc.expect("expected clockwise progress arc path for active rounds");
-        // Starts at 12 o'clock (c.x, c.y - r) and sweeps clockwise (+x).
-        assert!(
-            (pts[0].x - c.x).abs() < 0.5 && (pts[0].y - (c.y - ROUND_RING_RADIUS)).abs() < 0.5,
-            "arc must start at 12 o'clock: start={:?} center={c:?}",
-            pts[0]
+        activity::post(
+            &ctx,
+            Activity::opened_file("crates/control/src/ir.rs", Some(12)),
         );
+        let (rep, out) = run_bar_frames(&ctx, &mut bar, &store, 1.5, vec![]);
         assert!(
-            pts[1].x > pts[0].x,
-            "arc must sweep clockwise from 12 o'clock: p0={:?} p1={:?}",
-            pts[0],
-            pts[1]
+            painted_text(&out).iter().any(|s| s == "Opened ir.rs:12"),
+            "{:?}",
+            painted_text(&out)
         );
+        let slot = rep.activity_rect.expect("slot");
 
-        // Idle never-run snapshot has 0 rounds -> track circle only, no progress arc inside ring rect.
-        let idle = HostRunView::Live(Box::default());
-        let (rep_idle, out_idle) = collect(idle);
-        let mr_idle = rep_idle.meter_rect.expect("idle ring rect");
-        let has_idle_arc = out_idle.shapes.iter().any(|cs| {
-            matches!(
-                &cs.shape,
-                Shape::Path(path) if !path.points.is_empty() && mr_idle.expand(1.0).contains(path.points[0])
-            )
-        });
-        assert!(
-            !has_idle_arc,
-            "idle 0-round ring must not draw a progress arc"
+        // Long after: the line is gone but history keeps it.
+        let later = 1.5 + activity::FRESH_SECS + 1.0;
+        let (_, out) = run_bar_frames(&ctx, &mut bar, &store, later, vec![]);
+        assert!(!painted_text(&out).iter().any(|s| s == "Opened ir.rs:12"));
+
+        // History button sits at the slot's right edge; open it and click the file row.
+        let hist = Pos2::new(slot.right() - 11.0, slot.center().y);
+        let _ = run_bar_frames(&ctx, &mut bar, &store, later + 0.1, click_at(hist));
+        assert!(bar.activity_open, "history opens from the clock button");
+        let (_, out) = run_bar_frames(&ctx, &mut bar, &store, later + 0.2, vec![]);
+        let row =
+            out.shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(ts) if ts.galley.text() == "Opened ir.rs:12" => Some(
+                        Pos2::new(ts.pos.x + 4.0, ts.pos.y + ts.galley.size().y * 0.5),
+                    ),
+                    _ => None,
+                })
+                .expect("history row");
+        let _ = run_bar_frames(&ctx, &mut bar, &store, later + 0.3, click_at(row));
+        assert_eq!(
+            activity::take_reopen(&ctx),
+            Some(activity::FileTarget {
+                path: "crates/control/src/ir.rs".into(),
+                line: Some(12),
+            })
+        );
+        assert!(!bar.activity_open, "picking a file closes the list");
+    }
+
+    #[test]
+    fn run_notices_and_pauses_post_once_to_the_activity_feed() {
+        let ctx = egui::Context::default();
+        let paused = parse_status_fixture(include_str!(
+            "../fixtures/bottom_bar/paused_guard_write_memory.json"
+        ));
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view: paused,
+            last_notice: Some(("Stop sent".into(), false)),
+        }));
+        let mut bar = BottomBarState::default();
+        for frame in 0..3 {
+            let _ = run_bar_frames(&ctx, &mut bar, &store, frame as f64 * 0.1, vec![]);
+        }
+        let recent = activity::recent(&ctx);
+        assert_eq!(
+            recent.iter().filter(|a| a.text == "Stop sent").count(),
+            1,
+            "{recent:?}"
+        );
+        assert_eq!(
+            recent
+                .iter()
+                .filter(|a| a.text.starts_with("Paused "))
+                .count(),
+            1,
+            "{recent:?}"
         );
     }
 
@@ -4636,7 +4647,7 @@ mod tests {
         let rep = render_bar(&ctx, &t, &mut bar, &store, &dirty, Some(status), vec![]);
         let progress = rep.index_rect.expect("progress while indexing");
         let toggle = rep.index_toggle_rect.expect("toggle while indexing");
-        let status_rect = rep.status_rect.expect("status");
+        let status_rect = rep.activity_rect.expect("activity slot");
         let mode = bar.mode_anchor.expect("mode");
         assert_eq!(rep.zone_dividers_drawn, 0);
         assert!(progress.left() >= mode.right() + INDEX_AFTER_MODE - 0.5);

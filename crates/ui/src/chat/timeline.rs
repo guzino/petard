@@ -27,6 +27,10 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 const DETAIL_BG: Color32 = palette::INSET_BG;
 const ROW_BG: Color32 = palette::SURFACE_1;
+/// Shared height for every collapsible summary row (thought rounds and the tool-call group).
+pub const SUMMARY_ROW_H: f32 = 33.0;
+/// Shared horizontal inset inside summary rows.
+const SUMMARY_PAD_X: f32 = 12.0;
 /// Width a link chip adds around its label (inner margin, item spacing).
 const CHIP_CHROME_W: f32 = 16.0;
 
@@ -973,7 +977,8 @@ pub fn render_round_explanations(
             if !open {
                 // Compact collapsed summary row (`▶ <semantic title>  193 words          27.6s`).
                 let row_w = ui.available_width().max(80.0);
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 28.0), Sense::click());
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(row_w, SUMMARY_ROW_H), Sense::click());
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
@@ -982,12 +987,12 @@ pub fn render_round_explanations(
                     let bg = if resp.hovered() {
                         palette::SURFACE_2
                     } else {
-                        palette::SURFACE_1
+                        ROW_BG
                     };
-                    p.rect_filled(rect, palette::R_CTRL, bg);
+                    p.rect_filled(rect, palette::R_CARD, bg);
 
                     let cy = rect.center().y;
-                    let mut x = rect.left() + 10.0;
+                    let mut x = rect.left() + SUMMARY_PAD_X;
                     palette::paint_glyph_icon(
                         p,
                         Pos2::new(x + 4.0, cy),
@@ -998,10 +1003,10 @@ pub fn render_round_explanations(
                             palette::TEXT_MUTED
                         },
                     );
-                    x += 14.0;
+                    x += 15.0;
 
                     // Right-aligned duration.
-                    let mut right_x = rect.right() - 10.0;
+                    let mut right_x = rect.right() - SUMMARY_PAD_X;
                     if let Some(dur) = &dur_label {
                         let dg = p.layout_no_wrap(
                             dur.clone(),
@@ -1035,7 +1040,7 @@ pub fn render_round_explanations(
                         let title_txt = truncate_chars(&item.title, max_chars);
                         let tg = p.layout_no_wrap(
                             title_txt,
-                            FontId::proportional(12.0),
+                            FontId::proportional(12.2),
                             if resp.hovered() {
                                 palette::TEXT_HEADING
                             } else {
@@ -1090,7 +1095,7 @@ pub fn render_round_explanations(
                     // Header bar (`▼ [dot] <semantic title>  193 words  [Typing]   [Skip] 27.6s`)
                     let hdr_w = ui.available_width().max(80.0);
                     let (hdr_rect, hdr_resp) =
-                        ui.allocate_exact_size(Vec2::new(hdr_w, 30.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::new(hdr_w, SUMMARY_ROW_H), Sense::click());
                     if hdr_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
@@ -1109,7 +1114,7 @@ pub fn render_round_explanations(
                     if ui.is_rect_visible(hdr_rect) {
                         let p = ui.painter();
                         let cy = hdr_rect.center().y;
-                        let mut x = hdr_rect.left() + 11.0;
+                        let mut x = hdr_rect.left() + SUMMARY_PAD_X;
                         palette::paint_glyph_icon(
                             p,
                             Pos2::new(x + 4.0, cy),
@@ -1135,7 +1140,7 @@ pub fn render_round_explanations(
                         }
 
                         // Right side: optional Skip pill + right-aligned duration.
-                        let mut right_x = hdr_rect.right() - 10.0;
+                        let mut right_x = hdr_rect.right() - SUMMARY_PAD_X;
                         if let Some(dur) = &dur_label {
                             let dg = p.layout_no_wrap(
                                 dur.clone(),
@@ -1435,7 +1440,7 @@ fn render_tool_group(
             // Summary header bar (`padding: 8px 12px`, hover `SURFACE_2`).
             let hdr_w = ui.available_width();
             let (hdr_rect, hdr_resp) =
-                ui.allocate_exact_size(Vec2::new(hdr_w, 33.0), Sense::click());
+                ui.allocate_exact_size(Vec2::new(hdr_w, SUMMARY_ROW_H), Sense::click());
             if hdr_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 let hdr_round = if open {
@@ -1461,7 +1466,7 @@ fn render_tool_group(
             if ui.is_rect_visible(hdr_rect) {
                 let p = ui.painter();
                 let cy = hdr_rect.center().y;
-                let mut x = hdr_rect.left() + 12.0;
+                let mut x = hdr_rect.left() + SUMMARY_PAD_X;
                 let tri = if open {
                     palette::GlyphIcon::TriDown
                 } else {
@@ -1507,7 +1512,7 @@ fn render_tool_group(
                 if total_ms > 0 {
                     let dur_txt = palette::format_compact_duration(total_ms);
                     p.text(
-                        Pos2::new(hdr_rect.right() - 12.0, cy),
+                        Pos2::new(hdr_rect.right() - SUMMARY_PAD_X, cy),
                         Align2::RIGHT_CENTER,
                         dur_txt,
                         FontId::monospace(11.0),

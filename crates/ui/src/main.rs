@@ -5,6 +5,7 @@
 
 //! Petard native shell: mockup chrome + host status + Console nav (WS logs) + Agents chat + IR graph.
 
+mod activity;
 mod app_state;
 mod brand;
 mod bus;
@@ -1942,6 +1943,10 @@ impl PetardApp {
             &self.review_dirty,
             &bar_ctx,
         );
+        // A file picked from the bottom-bar activity history reopens on the Agents page.
+        if activity::has_pending_reopen(ctx) {
+            ws.nav = NavId::Agents;
+        }
         match bar_effect {
             TransportUiEffect::FocusComposer => {
                 ws.nav = NavId::Agents;

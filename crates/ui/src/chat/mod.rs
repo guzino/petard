@@ -29,13 +29,11 @@ pub mod welcome;
 
 pub use client::{apply_status_json, mark_unreachable, refresh_chat, ChatState};
 
+use crate::activity::ActivityKind;
 use crate::theme::Tokens;
 use crate::transport::{RunSnapshot, RunState, StepMode};
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, UiBuilder, Vec2};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-const TOAST_TTL: Duration = Duration::from_millis(2200);
 
 /// Local extra agent tab spawned via `+ Agent` in the Multi-Agent Top Bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,8 +104,8 @@ pub struct ChatViewState {
     next_tab_seq: usize,
     /// Active borderless chat popup (Thinking Trace, Image Preview, File Viewer).
     pub active_popup: Option<popups::ChatPopup>,
-    /// Subtle flat IDE toast pill anchored bottom-right inside the chat well.
-    pub local_toast: Option<(String, Instant)>,
+    /// Activity results waiting to be posted to the app-wide feed (bottom bar, right corner).
+    outbox: Vec<crate::activity::Activity>,
     /// Optimistic per-session context window override applied until the host status reflects it.
     pub pending_context_window: Option<u32>,
     /// Last `transport::stop_dispatch_seq` folded into the queue.
@@ -115,8 +113,13 @@ pub struct ChatViewState {
 }
 
 impl ChatViewState {
-    pub fn show_toast(&mut self, msg: impl Into<String>) {
-        self.local_toast = Some((msg.into(), Instant::now()));
+    /// Queues a short result line for the bottom-bar activity slot.
+    pub fn post(&mut self, kind: crate::activity::ActivityKind, text: impl Into<String>) {
+        self.outbox.push(crate::activity::Activity::new(kind, text));
+    }
+
+    pub fn post_activity(&mut self, activity: crate::activity::Activity) {
+        self.outbox.push(activity);
     }
 }
 
@@ -180,6 +183,14 @@ pub fn draw_agents_page(
 ) -> Vec<ChatAction> {
     let chat = page.chat;
     let mut actions = Vec::new();
+    // Reopen a file picked from the bottom-bar activity history.
+    if let Some(target) = crate::activity::take_reopen(ui.ctx()) {
+        view.active_popup = Some(popups::ChatPopup::open_file(
+            view.stream.workspace_root.as_deref(),
+            target.path,
+            target.line,
+        ));
+    }
     if chat.rejected_draft.is_some() || chat.steer_notice.is_some() {
         let (rejected, steer_notice) = slot
             .lock()
@@ -373,11 +384,10 @@ pub fn draw_agents_page(
             client::start_new_chat(Arc::clone(slot));
             view.stream = stream::StreamState::default();
             view.active_tab_id = "primary".into();
-            view.show_toast("session.new()");
         }
         Some(header::HeaderAction::Export) => {
             ui.ctx().copy_text(client::export_markdown(&chat.messages));
-            view.show_toast("clipboard.export_markdown()");
+            view.post(ActivityKind::Done, "Copied conversation as Markdown");
         }
         Some(header::HeaderAction::OpenTarget) => actions.push(ChatAction::OpenMemory),
         Some(header::HeaderAction::SelectTab(id)) => {
@@ -399,7 +409,6 @@ pub fn draw_agents_page(
                 role: String::new(),
             });
             view.active_tab_id = id;
-            view.show_toast(format!("agent.new_tab(#{seq})"));
             request_focus = true;
         }
         None => {}
@@ -570,10 +579,6 @@ pub fn draw_agents_page(
                 request_focus = true;
             }
             stream::StreamAction::OpenDiff(path) => {
-                view.show_toast(match path.as_deref() {
-                    Some(p) => format!("petard.open_diff(\"{p}\")"),
-                    None => "petard.open_diff()".into(),
-                });
                 actions.push(ChatAction::OpenDiff(path));
             }
             stream::StreamAction::OpenImagePopup { title, path } => {
@@ -600,11 +605,11 @@ pub fn draw_agents_page(
                 });
             }
             stream::StreamAction::RebuildAndLaunch => {
-                view.show_toast("petard.rebuild_and_launch()");
+                view.post(ActivityKind::Info, "Rebuilding and launching");
                 actions.push(ChatAction::RebuildAndLaunch);
             }
             stream::StreamAction::Toast(msg) => {
-                view.show_toast(msg);
+                view.post(ActivityKind::Done, msg);
             }
         }
     }
@@ -619,7 +624,7 @@ pub fn draw_agents_page(
                         path.clone(),
                         line,
                     ));
-                    view.show_toast(format!("petard.open_file(\"{path}\")"));
+                    view.post_activity(crate::activity::Activity::opened_file(&path, line));
                 }
                 other => passthrough.push(other),
             }
@@ -747,13 +752,13 @@ pub fn draw_agents_page(
         if let Some(prompt) = out.quick_send.clone() {
             view.active_tab_id = "primary".into();
             if !ready {
-                view.show_toast("Start a chat session first");
+                view.post(ActivityKind::Warn, "Start a chat session first");
             } else if busy {
                 match turn_id {
                     Some(tid) => client::steer(Arc::clone(slot), prompt, tid.to_string()),
                     None => {
                         view.queue.push(&prompt);
-                        view.show_toast("Queued message for next turn");
+                        view.post(ActivityKind::Info, "Queued for the next turn");
                     }
                 }
             } else {
@@ -762,11 +767,9 @@ pub fn draw_agents_page(
             }
         }
         if out.open_diff {
-            view.show_toast("petard.open_diff()");
             actions.push(ChatAction::OpenDiff(None));
         }
         if out.open_console {
-            view.show_toast("petard.open_console()");
             actions.push(ChatAction::OpenConsole(None));
         }
         if let Some(intent) = out.intent {
@@ -798,21 +801,16 @@ pub fn draw_agents_page(
             request_focus = true;
         }
         if let Some(toast) = p_out.toast {
-            view.show_toast(toast);
+            view.post(ActivityKind::Done, toast);
         }
         if !p_out.close {
             view.active_popup = Some(popup);
         }
     }
 
-    // 4. Render subtle Flat Obsidian-Neon IDE toast inside bottom-right of the chat well.
-    if let Some((ref msg, at)) = view.local_toast {
-        if at.elapsed() < TOAST_TTL {
-            popups::show_chat_toast(ui.ctx(), well_rect, msg);
-            ui.ctx().request_repaint_after(Duration::from_millis(120));
-        } else {
-            view.local_toast = None;
-        }
+    // 4. Hand this frame's results to the app-wide activity feed (bottom bar, right corner).
+    for activity in view.outbox.drain(..) {
+        crate::activity::post(ui.ctx(), activity);
     }
 
     let _ = request_focus;
@@ -876,19 +874,16 @@ fn run_slash_command(
     view.notice = None;
     match cmd {
         C::Rebuild => {
-            view.show_toast("petard.rebuild_and_launch()");
+            view.post(ActivityKind::Info, "Rebuilding and launching");
             actions.push(ChatAction::RebuildAndLaunch);
         }
         C::Diff => {
-            view.show_toast("petard.open_diff()");
             actions.push(ChatAction::OpenDiff(None));
         }
         C::Console => {
-            view.show_toast("petard.open_console()");
             actions.push(ChatAction::OpenConsole(None));
         }
         C::Settings => {
-            view.show_toast("petard.open_popup(\"settings\")");
             actions.push(ChatAction::OpenSettings);
         }
         C::New if busy => {
@@ -1231,6 +1226,7 @@ mod tests {
     /// Text on the page, and whether the busy-turn stop square is painted.
     fn page_paint(chat: &ChatState) -> (String, bool) {
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let t = Tokens::default();
         let slot = Arc::new(Mutex::new(chat.clone()));
         let mut view = ChatViewState::default();
@@ -1272,6 +1268,7 @@ mod tests {
                     egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
                     _ => None,
                 })
+                .chain(palette::accessible_labels(&out))
                 .collect::<Vec<_>>()
                 .join("\n");
             stop = out.shapes.iter().any(|c| match &c.shape {
@@ -1304,7 +1301,7 @@ mod tests {
         done.messages[1].status = Some("final".into());
         let (painted, stop) = page_paint(&done);
         assert!(painted.contains("I'll investigate the crash."), "{painted}");
-        assert!(painted.contains("Copy"), "{painted}");
+        assert!(painted.contains("Copy response"), "{painted}");
         assert!(!stop, "an idle turn has no stop control");
 
         let mut answer = ready_chat(true);
@@ -1312,7 +1309,7 @@ mod tests {
         answer.messages[1].status = Some("final".into());
         let (painted, stop) = page_paint(&answer);
         assert!(painted.contains("Fixed the clamp in decode."), "{painted}");
-        assert!(painted.contains("Copy"), "{painted}");
+        assert!(painted.contains("Copy response"), "{painted}");
         assert!(
             stop,
             "a finished answer while the host is busy still has stop"

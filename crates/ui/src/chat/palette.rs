@@ -126,13 +126,15 @@ pub enum GlyphIcon {
     Close,
     /// Downward scroll arrow (`↓ Live`).
     ScrollDown,
-    /// Rightward arrow (`→` toast prefix).
-    ArrowRight,
     /// Return/Enter key arrow (`⏎`).
     #[allow(dead_code)]
     ReturnKey,
     /// Crisp checkmark (`✓ Copied`).
     Check,
+    /// Two offset rounded sheets (`Copy`).
+    Copy,
+    /// Pencil (`Reuse`: load a prompt back into the composer to edit and resend).
+    Reuse,
 }
 
 /// Paint a crisp geometric `GlyphIcon` centered at `c` (roughly 10×10 pt visual bounds).
@@ -248,17 +250,6 @@ pub fn paint_glyph_icon(p: &Painter, c: Pos2, icon: GlyphIcon, color: Color32) {
         GlyphIcon::ScrollDown => {
             crate::icons::paint_scroll_down(p, c, color);
         }
-        GlyphIcon::ArrowRight => {
-            p.line_segment([c + Vec2::new(-4.0, 0.0), c + Vec2::new(3.6, 0.0)], s);
-            p.add(Shape::line(
-                vec![
-                    c + Vec2::new(1.0, -2.8),
-                    c + Vec2::new(3.8, 0.0),
-                    c + Vec2::new(1.0, 2.8),
-                ],
-                s,
-            ));
-        }
         GlyphIcon::ReturnKey => {
             // Down-from-right then left arrowhead (`⏎`).
             let thin = Stroke::new(1.25_f32, color);
@@ -282,7 +273,82 @@ pub fn paint_glyph_icon(p: &Painter, c: Pos2, icon: GlyphIcon, color: Color32) {
         GlyphIcon::Check => {
             crate::icons::paint_check_icon(p, c, color);
         }
+        GlyphIcon::Copy => {
+            // Back sheet (only its exposed top/right edge) + front sheet outline.
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-2.2, -2.4),
+                    c + Vec2::new(-2.2, -4.3),
+                    c + Vec2::new(4.3, -4.3),
+                    c + Vec2::new(4.3, 2.2),
+                    c + Vec2::new(2.4, 2.2),
+                ],
+                s,
+            ));
+            p.rect_stroke(
+                Rect::from_min_max(c + Vec2::new(-4.3, -2.2), c + Vec2::new(2.2, 4.3)),
+                CornerRadius::same(1),
+                s,
+                eframe::egui::StrokeKind::Middle,
+            );
+        }
+        GlyphIcon::Reuse => {
+            // Diagonal pencil: two parallel body edges, a pointed tip, and a capped end.
+            let n = Vec2::new(1.1, 1.1);
+            let top = c + Vec2::new(2.8, -4.4);
+            let base = c + Vec2::new(-2.4, 0.8);
+            let tip = c + Vec2::new(-4.2, 4.2);
+            p.add(Shape::line(
+                vec![top - n, base - n, tip, base + n, top + n],
+                s,
+            ));
+            p.add(Shape::line(vec![top - n, top + n], s));
+        }
     }
+}
+
+/// Icon-only ghost button for message action rows: transparent at rest, `SURFACE_2` wash on
+/// hover, icon `fg` -> `TEXT_HEADING`. The label lives in the tooltip.
+pub fn ghost_icon_button(
+    ui: &mut Ui,
+    icon: GlyphIcon,
+    fg: Color32,
+    tooltip: &str,
+) -> eframe::egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), eframe::egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        if hovered {
+            ui.painter().rect_filled(rect, R_CHIP, SURFACE_2);
+        }
+        let ink = if hovered && fg == TEXT_MUTED {
+            TEXT_HEADING
+        } else {
+            fg
+        };
+        paint_glyph_icon(ui.painter(), rect.center(), icon, ink);
+    }
+    resp.widget_info(|| {
+        eframe::egui::WidgetInfo::labeled(eframe::egui::WidgetType::Button, true, tooltip)
+    });
+    resp.on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+/// Test helper: accessible labels of every widget in a frame's output (icon-only buttons have
+/// no painted text, so tests find them by label).
+#[cfg(test)]
+pub fn accessible_labels(out: &eframe::egui::FullOutput) -> Vec<String> {
+    out.platform_output
+        .accesskit_update
+        .as_ref()
+        .map(|u| {
+            u.nodes
+                .iter()
+                .filter_map(|(_, n)| n.label().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

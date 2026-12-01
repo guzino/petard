@@ -229,12 +229,14 @@ impl WorkspaceFileIndex {
         let (base_raw, line) = split_path_and_line(trimmed);
         let base_path = Path::new(&base_raw);
 
-        // 1. Absolute path that exists on disk.
-        if base_path.is_absolute() || windows_drive_rest(&base_raw).is_some() {
+        // 1. Absolute path: a real file on this machine, or a sandbox/container path such as
+        //    `/workspace/projects/<id>/src/a.c` that maps onto a file in this workspace.
+        let posix_abs = base_raw.starts_with('/');
+        if base_path.is_absolute() || posix_abs || windows_drive_rest(&base_raw).is_some() {
             if base_path.is_file() {
                 return Some((base_raw, line));
             }
-            return None;
+            return self.map_foreign_absolute(&base_raw).map(|rel| (rel, line));
         }
 
         // Reject stray colons (e.g. `nw: 0` or `foo:bar`) after stripping `:line`.
@@ -280,6 +282,23 @@ impl WorkspaceFileIndex {
         }
 
         None
+    }
+}
+
+impl WorkspaceFileIndex {
+    /// Maps an absolute path from another filesystem (the sandbox container, a teammate's
+    /// checkout) onto this workspace: the longest trailing segment run that is an exact
+    /// workspace-relative file wins, so `/workspace/projects/p-x/src/a.c` -> `src/a.c`.
+    fn map_foreign_absolute(&self, raw: &str) -> Option<String> {
+        let norm = raw.replace('\\', "/");
+        let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.contains(&"..") {
+            return None;
+        }
+        (1..segs.len()).find_map(|i| {
+            let cand = segs[i..].join("/");
+            (self.relative_paths.contains(&cand) || self.root.join(&cand).is_file()).then_some(cand)
+        })
     }
 }
 
@@ -1344,10 +1363,22 @@ pub fn parse_inlines_with_index(
         if bytes[i] == b'[' {
             if let Some((label, url, consumed)) = parse_link(&text[i..]) {
                 flush_buf(&mut buf, &mut out);
-                out.push(Inline::Link {
-                    label: label.to_string(),
-                    url: url.to_string(),
-                });
+                // `[header.rs](crates/ui/src/chat/header.rs:42)` is a file tag, not a web link.
+                let file = file_index
+                    .filter(|_| !url.contains("://"))
+                    .and_then(|idx| idx.resolve_file(url));
+                if let Some((resolved, line)) = file {
+                    out.push(Inline::Path {
+                        display: label.to_string(),
+                        resolved,
+                        line,
+                    });
+                } else {
+                    out.push(Inline::Link {
+                        label: label.to_string(),
+                        url: url.to_string(),
+                    });
+                }
                 i += consumed;
                 continue;
             }
@@ -3048,6 +3079,47 @@ Go to Developer settings.
         assert_eq!(
             clicked_out.copied_toast.as_deref(),
             Some("Copied fix/top-bar-tabs-polish")
+        );
+    }
+
+    #[test]
+    fn sandbox_absolute_paths_and_file_links_become_file_tags() {
+        let idx = WorkspaceFileIndex::from_files(
+            PathBuf::from("/fake/ws"),
+            ["crates/ui/src/chat/header.rs", "AGENTS.md"],
+        );
+        let tag = |raw: &str| match classify_inline_code(raw, Some(&idx)) {
+            Some(Inline::Path { resolved, line, .. }) => Some((resolved, line)),
+            _ => None,
+        };
+        assert_eq!(
+            tag("/workspace/projects/p-x/crates/ui/src/chat/header.rs:12"),
+            Some(("crates/ui/src/chat/header.rs".into(), Some(12)))
+        );
+        assert_eq!(
+            tag("/workspace/AGENTS.md"),
+            Some(("AGENTS.md".into(), None))
+        );
+        assert_eq!(tag("/workspace/projects/p-x/missing.rs"), None);
+        assert_eq!(tag("/workspace/../etc/passwd"), None);
+
+        let inlines = parse_inlines_with_index(
+            "See [header.rs](crates/ui/src/chat/header.rs:7) and [docs](https://example.com).",
+            Some(&idx),
+        );
+        assert!(
+            inlines.iter().any(|t| matches!(
+                t,
+                Inline::Path { display, resolved, line: Some(7) }
+                    if display == "header.rs" && resolved == "crates/ui/src/chat/header.rs"
+            )),
+            "{inlines:?}"
+        );
+        assert!(
+            inlines
+                .iter()
+                .any(|t| matches!(t, Inline::Link { url, .. } if url == "https://example.com")),
+            "{inlines:?}"
         );
     }
 
