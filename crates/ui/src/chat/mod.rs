@@ -223,10 +223,8 @@ pub fn draw_agents_page(
         egui::pos2(outer.left(), well_top),
         egui::pos2(outer.right(), outer.bottom().max(well_top + 1.0)),
     );
-    // Workspace island: symmetric rounded corners on all four corners (`R_ISLAND`).
-    // Outer corner spandrel masks and the unbroken 1px perimeter border are painted after the
-    // stream and dock finish so scrolled messages and the top fade scrim stay strictly inside the
-    // rounded silhouette without smudging the border.
+    // Workspace island: borderless `#08090D` well with symmetric `R_ISLAND` corners. Separation
+    // comes from tonal contrast alone (no stroke, no corner masks painted over the backdrop).
     ui.painter()
         .rect_filled(well_rect, palette::R_ISLAND, palette::WELL_BG);
 
@@ -409,6 +407,9 @@ pub fn draw_agents_page(
 
     // 2. Stream / Timeline Stage inside the `#08090D` chat well.
     region(ui, stream_region, 0.0, |ui| {
+        // Hard-clip the stream to the island: egui's ScrollArea otherwise widens its content clip
+        // by `clip_rect_margin`, letting scrolled rows bleed above the island's top edge.
+        ui.set_clip_rect(stream_region.intersect(ui.clip_rect()));
         if let Some(err) = alert {
             ui.allocate_ui_with_layout(
                 Vec2::new(page_w, alert_h),
@@ -783,21 +784,6 @@ pub fn draw_agents_page(
         }
         out
     });
-
-    // Enforce rounded island corner clipping (`overflow: hidden`) over scrolled viewport content
-    // and top fade scrim, then stroke a clean unbroken 1px border around all four symmetric corners.
-    palette::paint_island_corner_masks(
-        ui.painter(),
-        well_rect,
-        palette::R_ISLAND,
-        palette::SHELL_BG,
-    );
-    ui.painter().rect_stroke(
-        well_rect,
-        palette::R_ISLAND,
-        egui::Stroke::new(1.0, palette::ISLAND_BORDER),
-        egui::StrokeKind::Inside,
-    );
 
     // 3. Render active borderless Chat Popup (Thinking Trace, Image Preview, File Viewer).
     if let Some(mut popup) = view.active_popup.take() {
@@ -1978,28 +1964,25 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            let island_borders: Vec<egui::Rect> = shapes
-                .iter()
-                .filter_map(|s| match s {
+            assert!(
+                !shapes.iter().any(|s| matches!(
+                    s,
                     egui::Shape::Rect(r)
-                        if r.fill == egui::Color32::TRANSPARENT
-                            && r.rect.height() > 100.0
+                        if r.rect.height() > 100.0
                             && r.corner_radius == palette::R_ISLAND
-                            && (r.stroke.width - 1.0).abs() < 0.05
-                            && r.stroke.color == palette::ISLAND_BORDER =>
-                    {
-                        Some(r.rect)
-                    }
-                    _ => None,
-                })
-                .collect();
-            let has_corner_mask_mesh = shapes.iter().any(|s| match s {
-                egui::Shape::Mesh(m) => {
-                    !m.vertices.is_empty()
-                        && m.vertices.iter().all(|v| v.color == palette::SHELL_BG)
-                }
-                _ => false,
-            });
+                            && r.stroke.width > 0.0
+                )),
+                "{size:?}: workspace island is borderless"
+            );
+            assert!(
+                !shapes.iter().any(|s| match s {
+                    egui::Shape::Mesh(m) =>
+                        !m.vertices.is_empty()
+                            && m.vertices.iter().all(|v| v.color == palette::SHELL_BG),
+                    _ => false,
+                }),
+                "{size:?}: no opaque corner masks painted over the page backdrop"
+            );
             let pad = layout::PAGE_PAD;
             let expected_well = egui::Rect::from_min_max(
                 egui::Pos2::new(pad, pad + layout::HEADER_H + layout::TOP_BAR_GAP),
@@ -2010,16 +1993,6 @@ mod tests {
                 vec![expected_well],
                 "{size:?}: workspace island must have symmetric R_ISLAND corners on all four sides (no nw: 0 hack)"
             );
-            assert_eq!(
-                island_borders.len(),
-                1,
-                "{size:?}: workspace island must have a clean unbroken 1px border around all four symmetric corners"
-            );
-            assert!(
-                has_corner_mask_mesh,
-                "{size:?}: workspace island must paint corner masks so scrolled content respects rounded corners"
-            );
-
             if !focus {
                 assert!(
                     !shapes.iter().any(|s| matches!(
