@@ -132,7 +132,10 @@ pub(super) const UNCAPTURED_MSG: &str = "Not captured before exit";
 
 /// Fixed-width chip widths so anchor rows never wrap (E2).
 const ANCHOR_CHIP_W: f32 = 46.0;
-const NAV_BTN_W: f32 = 22.0;
+/// Width of the kit icon button (`themed_icon_button`).
+const NAV_BTN_W: f32 = 24.0;
+/// Approximate width of the kit "Go" primary button.
+const GO_BTN_W: f32 = 38.0;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_goto_bar(
@@ -148,47 +151,39 @@ pub(super) fn draw_goto_bar(
     let input_w = match layout.tier {
         MemoryTier::Wide => 230.0,
         MemoryTier::Medium => 180.0,
-        MemoryTier::Compact => (avail_w - 2.0 * NAV_BTN_W - 36.0 - 30.0).clamp(120.0, 240.0),
+        MemoryTier::Compact => (avail_w - 2.0 * NAV_BTN_W - GO_BTN_W - 30.0).clamp(120.0, 240.0),
     };
-    let row_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(avail_w, 24.0));
+    let row_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(avail_w, CONTROL_HEIGHT));
     let mut ltr = Vec::new();
     let mut submit = false;
 
     ui.allocate_ui_with_layout(
-        Vec2::new(avail_w, 24.0),
+        Vec2::new(avail_w, CONTROL_HEIGHT),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.set_max_width(avail_w);
             ui.spacing_mut().item_spacing.x = 6.0;
             let (back, fwd) = state.nav.depth();
-            let b = crate::icons::chevron_icon_button(
+            let b = nav_button(
                 ui,
+                t,
                 crate::icons::ChevronDir::Left,
                 back > 0,
-                Vec2::new(NAV_BTN_W, 22.0),
-                t.bg_elevated,
-                t.border.gamma_multiply(0.55),
-                t.ink,
-                t.muted.gamma_multiply(0.5),
-            )
-            .on_hover_text("Back (Alt+Left)");
+                "Back (Alt+Left)",
+            );
             ltr.push(b.rect);
             if b.clicked() && state.history_back() {
                 if let Some(a) = state.hex.cursor {
                     state.set_location_caption(&model.regions, a);
                 }
             }
-            let f = crate::icons::chevron_icon_button(
+            let f = nav_button(
                 ui,
+                t,
                 crate::icons::ChevronDir::Right,
                 fwd > 0,
-                Vec2::new(NAV_BTN_W, 22.0),
-                t.bg_elevated,
-                t.border.gamma_multiply(0.55),
-                t.ink,
-                t.muted.gamma_multiply(0.5),
-            )
-            .on_hover_text("Forward (Alt+Right)");
+                "Forward (Alt+Right)",
+            );
             ltr.push(f.rect);
             if f.clicked() && state.history_forward() {
                 if let Some(a) = state.hex.cursor {
@@ -196,29 +191,29 @@ pub(super) fn draw_goto_bar(
                 }
             }
 
-            let goto_id = Id::new(GOTO_INPUT_ID);
-            if std::mem::take(&mut state.goto_sync) && !ui.memory(|m| m.has_focus(goto_id)) {
+            let goto_id = ui.make_persistent_id(GOTO_INPUT_ID);
+            state.goto_edit_id = Some(goto_id);
+            if std::mem::take(&mut state.goto_sync) && !state.goto_has_focus(ui.ctx()) {
                 if let Some(c) = state.hex.cursor {
                     state.goto_input = format_addr_compact(c);
                 }
             }
-            let edit = egui::TextEdit::singleline(&mut state.goto_input)
-                .id(goto_id)
-                .desired_width(input_w)
-                .font(egui::TextStyle::Monospace)
-                .hint_text("Go to (Ctrl+G): 0x... / $rsp / [heap]");
-            let edit_resp = ui.add(edit);
-            ltr.push(edit_resp.rect);
+            let edit = shell::themed_text_input(
+                ui,
+                t,
+                GOTO_INPUT_ID,
+                &mut state.goto_input,
+                TextInputOptions::new("Go to (Ctrl+G): 0x... / $rsp / [heap]", input_w)
+                    .monospace(true),
+            );
+            debug_assert_eq!(edit.text_response.id, goto_id);
+            let edit_resp = edit.text_response;
+            ltr.push(edit.rect);
             if std::mem::take(&mut state.focus_goto) {
                 edit_resp.request_focus();
             }
             let entered = edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let go_btn = egui::Button::new(RichText::new("Go").size(11.5).color(t.ink))
-                .fill(t.bg_elevated)
-                .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.55)))
-                .corner_radius(CornerRadius::same(4))
-                .min_size(Vec2::new(36.0, 22.0));
-            let go = ui.add(go_btn).on_hover_cursor(CursorIcon::PointingHand);
+            let go = shell::themed_primary_button(ui, t, "Go", true);
             ltr.push(go.rect);
             if entered {
                 edit_resp.surrender_focus();
@@ -241,7 +236,7 @@ pub(super) fn draw_goto_bar(
                     }
                     room -= ANCHOR_CHIP_W + 6.0;
                     let color = if a.addr.is_some() { t.cyan } else { t.muted };
-                    let resp = inspector::chip(ui, t, a.label, color, ANCHOR_CHIP_W);
+                    let resp = inspector::control_chip(ui, t, a.label, color, ANCHOR_CHIP_W);
                     ltr.push(resp.rect);
                     let clicked = resp.clicked();
                     resp.on_hover_text(&a.hint);
@@ -276,6 +271,19 @@ pub(super) fn draw_goto_bar(
     }
 }
 
+/// Back / Forward history button: the kit icon button with a crisp chevron.
+fn nav_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    dir: crate::icons::ChevronDir,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    shell::themed_icon_button(ui, t, tooltip, enabled, |p, c, color| {
+        crate::icons::paint_chevron(p, c, dir, 7.5, color)
+    })
+}
+
 fn draw_pins_menu(
     ui: &mut Ui,
     t: &Tokens,
@@ -285,54 +293,43 @@ fn draw_pins_menu(
 ) -> Rect {
     let mut jump = None;
     let resp = ui.allocate_ui_with_layout(
-        Vec2::new(width, 22.0),
+        Vec2::new(width, CONTROL_HEIGHT),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.menu_button(RichText::new("Pins").size(11.0).color(t.cyan), |ui| {
                 ui.set_max_width(260.0);
+                ui.set_min_width(160.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
                 for a in &overflow {
-                    if ui
-                        .add_enabled(a.addr.is_some(), egui::Button::new(a.label))
-                        .on_hover_text(&a.hint)
-                        .clicked()
-                    {
+                    let item = ui
+                        .add_enabled_ui(a.addr.is_some(), |ui| {
+                            shell::themed_selectable(ui, t, false, a.label, true)
+                        })
+                        .inner;
+                    if item.on_hover_text(&a.hint).clicked() {
                         jump = a.addr;
                         ui.close_menu();
                     }
                 }
                 if let Some(c) = state.hex.cursor {
-                    if ui
-                        .button(format!("Pin {}", format_addr_compact(c)))
-                        .clicked()
-                    {
+                    let label = format!("Pin {}", format_addr_compact(c));
+                    if shell::themed_selectable(ui, t, false, &label, true).clicked() {
                         if !state.pinned.contains(&c) {
                             state.pinned.push(c);
                         }
                         ui.close_menu();
                     }
                 }
-                if !state.pinned.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new("PINNED").size(10.0).color(t.muted));
-                    for p in state.pinned.clone() {
-                        if ui
-                            .button(RichText::new(format_addr_compact(p)).monospace())
-                            .clicked()
-                        {
-                            jump = Some(p);
-                            ui.close_menu();
-                        }
+                for (title, list) in [("PINNED", &state.pinned), ("RECENT", &state.recent)] {
+                    if list.is_empty() {
+                        continue;
                     }
-                }
-                if !state.recent.is_empty() {
                     ui.separator();
-                    ui.label(RichText::new("RECENT").size(10.0).color(t.muted));
-                    for p in state.recent.clone() {
-                        if ui
-                            .button(RichText::new(format_addr_compact(p)).monospace())
-                            .clicked()
-                        {
-                            jump = Some(p);
+                    ui.label(RichText::new(title).size(10.0).color(t.muted));
+                    for p in list {
+                        let label = format_addr_compact(*p);
+                        if shell::themed_selectable(ui, t, false, &label, true).clicked() {
+                            jump = Some(*p);
                             ui.close_menu();
                         }
                     }
@@ -495,9 +492,9 @@ pub(super) fn draw_hex_canvas(
 
     // Sub-header: context, density (W), source badge.
     let mut ltr = Vec::new();
-    let sub_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(inner_w, 20.0));
+    let sub_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(inner_w, CONTROL_HEIGHT));
     ui.allocate_ui_with_layout(
-        Vec2::new(inner_w, 20.0),
+        Vec2::new(inner_w, CONTROL_HEIGHT),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.set_max_width(inner_w);
@@ -536,7 +533,7 @@ pub(super) fn draw_hex_canvas(
             } else {
                 1.0
             };
-            let d = inspector::chip(ui, t, &density, t.muted.gamma_multiply(pulse), 78.0);
+            let d = inspector::control_chip(ui, t, &density, t.muted.gamma_multiply(pulse), 78.0);
             ltr.push(d.rect);
             if d.on_hover_text(format!(
                 "Row width {} (W cycles Auto/8/16)",
@@ -572,7 +569,8 @@ pub(super) fn draw_hex_canvas(
     let font = egui::FontId::monospace(code_font_size);
     let rect = Rect::from_min_size(
         ui.cursor().min,
-        Vec2::new(inner_w, (inner_h - 28.0).max(60.0)),
+        // Sub-header row (CONTROL_HEIGHT) + item spacing + slack.
+        Vec2::new(inner_w, (inner_h - CONTROL_HEIGHT - 8.0).max(60.0)),
     );
     ui.allocate_rect(rect, Sense::hover());
     let prov = Provenance::build(model, state, base, end);
@@ -790,11 +788,7 @@ fn draw_empty_state(
     report.record("canvas", col_rect, r1.rect);
     let r2 = ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(t.muted)).truncate());
     report.record("canvas", col_rect, r2.rect);
-    let cta = egui::Button::new(RichText::new("Open Agents").size(12.0).color(t.ink))
-        .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.7)))
-        .corner_radius(CornerRadius::same(6));
-    let cta_resp = ui.add(cta).on_hover_cursor(CursorIcon::PointingHand);
+    let cta_resp = shell::themed_primary_button(ui, t, "Open Agents", true);
     report.record("canvas", col_rect, cta_resp.rect);
     if cta_resp.clicked() {
         actions.push(MemoryAction::OpenAgents);
@@ -859,20 +853,16 @@ pub(super) fn draw_drawer_tabs(
     col_rect: Rect,
     report: &mut MemoryLayoutReport,
 ) {
-    let mut ltr = Vec::new();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (tab, label) in DrawerTab::ALL {
-            let active = state.drawer_tab == tab;
-            let resp = inspector::chip(ui, t, label, if active { t.cyan } else { t.muted }, 54.0);
-            ltr.push(resp.rect);
-            if resp.clicked() {
-                state.drawer_tab = tab;
-            }
-        }
-    });
-    report.record_ltr("drawer_tabs", ltr.clone());
-    for r in ltr {
+    let options = DrawerTab::ALL.map(|(tab, label)| SegmentOption::new(tab, label));
+    let seg = shell::themed_segmented_control(
+        ui,
+        t,
+        "memory_drawer_tabs",
+        &mut state.drawer_tab,
+        &options,
+    );
+    report.record_ltr("drawer_tabs", vec![seg.rect]);
+    for r in seg.segment_rects {
         report.record("drawer", col_rect, r);
     }
 }
@@ -918,12 +908,12 @@ pub(super) fn draw_value_section(
         );
         ltr.push(a.rect);
         let label = if state.decode_be { "BE" } else { "LE" };
-        let e = inspector::chip(ui, t, label, t.cyan, 34.0);
+        let e = inspector::control_chip(ui, t, label, t.cyan, 34.0);
         ltr.push(e.rect);
         if e.on_hover_text("Toggle little/big endian").clicked() {
             state.decode_be = !state.decode_be;
         }
-        let f = inspector::chip(ui, t, "Follow", t.purple, 54.0);
+        let f = inspector::control_chip(ui, t, "Follow", palette::VIOLET_TEXT, 54.0);
         ltr.push(f.rect);
         if f.on_hover_text("Chase the pointer at the cursor (Enter / double-click)")
             .clicked()

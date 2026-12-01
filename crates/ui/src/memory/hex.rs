@@ -11,11 +11,15 @@ use super::cache::{Cell, CellKind};
 use super::feed::format_addr_compact;
 use super::layout::{row_chars, ADDR_CHARS, ADDR_CHARS_FULL, HEX_SCROLLBAR_W};
 use super::ledger::{CellMarks, Overlays};
+use crate::shell;
 use crate::theme::Tokens;
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, Event, EventFilter, FontId, Id, Key, Pos2, Rect,
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
+
+/// Minimum width of the hex canvas context menu (rows are full-width kit selectables).
+const CONTEXT_MENU_W: f32 = 180.0;
 
 /// Rows of a `[base, end)` window at `bpr` bytes per row; `top_row` is the first visible row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,26 +565,29 @@ pub fn draw_hex(
     }
 
     let _ = resp.context_menu(|ui| {
+        ui.set_min_width(CONTEXT_MENU_W);
+        ui.spacing_mut().item_spacing.y = 1.0;
+        let item = |ui: &mut Ui, label: &str| shell::themed_selectable(ui, t, false, label, true);
         for (label, kind) in [
             ("Copy hex", CopyKind::Hex),
             ("Copy ASCII", CopyKind::Ascii),
             ("Copy address", CopyKind::Address),
         ] {
-            if ui.button(label).clicked() {
+            if item(ui, label).clicked() {
                 out.copied = copy_selection(state, kind, &mut *input.cells);
                 ui.close_menu();
             }
         }
-        if ui.button("Follow pointer (Enter)").clicked() {
+        if item(ui, "Follow pointer (Enter)").clicked() {
             out.follow_cursor = true;
             ui.close_menu();
         }
         ui.separator();
-        if ui.button("Guard / constrain (M)").clicked() {
+        if item(ui, "Guard / constrain (M)").clicked() {
             out.guard_requested = true;
             ui.close_menu();
         }
-        if ui.button("Ask Agent about this").clicked() {
+        if item(ui, "Ask Agent about this").clicked() {
             out.ask_agent = true;
             ui.close_menu();
         }

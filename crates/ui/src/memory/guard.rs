@@ -8,6 +8,8 @@
 //! hex canvas stops taking input while it is open (E11).
 
 use super::live::GuardStatus;
+use crate::chat::palette;
+use crate::shell::{self, SegmentOption, TextInputOptions};
 use crate::theme::Tokens;
 use eframe::egui::{
     self, Align2, CornerRadius, Frame, Id, Key, Order, Pos2, Rect, RichText, Sense, Stroke, Vec2,
@@ -79,6 +81,8 @@ pub struct GuardPopover {
     pub submitted: bool,
     /// Last painted rect, for layout checks.
     pub last_rect: Option<Rect>,
+    /// Last painted "Add guard" button rect, for layout checks.
+    pub last_add_rect: Option<Rect>,
     focus_text: bool,
 }
 
@@ -233,8 +237,8 @@ pub fn draw_guard_popover(
         .show(ctx, |ui| {
             Frame::NONE
                 .fill(t.bg_chrome)
-                .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.7)))
-                .corner_radius(CornerRadius::same(6))
+                .stroke(Stroke::new(1.0_f32, shell::CONTROL_BORDER))
+                .corner_radius(CornerRadius::same(shell::CONTROL_RADIUS + 3))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     let inner = w - 20.0;
@@ -262,7 +266,13 @@ fn draw_form(
         pop.len_input.trim()
     );
     ui.add(
-        egui::Label::new(RichText::new(title).monospace().size(12.0).color(t.purple)).truncate(),
+        egui::Label::new(
+            RichText::new(title)
+                .monospace()
+                .size(12.0)
+                .color(palette::VIOLET_TEXT),
+        )
+        .truncate(),
     );
     let sub = match pop.region.as_deref() {
         Some(r) => format!("{} - {r}", pop.target_id),
@@ -270,69 +280,50 @@ fn draw_form(
     };
     ui.add(egui::Label::new(RichText::new(sub).size(10.5).color(t.muted)).truncate());
 
-    let field_w = ((inner - 12.0) / 2.0).max(60.0);
+    let field_w = ((inner - 6.0) / 2.0).max(60.0);
     ui.horizontal_wrapped(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut pop.addr_input)
-                .id(Id::new("memory_guard_addr"))
-                .font(egui::TextStyle::Monospace)
-                .desired_width(field_w),
+        shell::themed_text_input(
+            ui,
+            t,
+            "memory_guard_addr",
+            &mut pop.addr_input,
+            TextInputOptions::new("0x...", field_w).monospace(true),
         );
-        ui.add(
-            egui::TextEdit::singleline(&mut pop.len_input)
-                .id(Id::new("memory_guard_len"))
-                .font(egui::TextStyle::Monospace)
-                .desired_width(field_w),
+        shell::themed_text_input(
+            ui,
+            t,
+            "memory_guard_len",
+            &mut pop.len_input,
+            TextInputOptions::new("Length (B)", field_w).monospace(true),
         );
     });
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-        for rule in GuardRule::ALL {
-            let on = pop.rule == rule;
-            let btn = egui::Button::new(
-                RichText::new(rule.wire())
-                    .monospace()
-                    .size(10.0)
-                    .color(if on { t.purple } else { t.muted }),
-            )
-            .fill(if on {
-                t.purple.gamma_multiply(0.18)
-            } else {
-                t.bg_elevated
-            })
-            .stroke(Stroke::new(
-                1.0_f32,
-                t.purple.gamma_multiply(if on { 0.7 } else { 0.3 }),
-            ))
-            .corner_radius(CornerRadius::same(4));
-            if ui.add(btn).clicked() {
-                pop.rule = rule;
-            }
-        }
-    });
+    let options: Vec<SegmentOption<'_, GuardRule>> = GuardRule::ALL
+        .iter()
+        .map(|r| SegmentOption::new(*r, r.wire()))
+        .collect();
+    shell::themed_segmented_control(ui, t, "memory_guard_rule", &mut pop.rule, &options);
     if pop.rule.needs_expr() {
-        ui.add(
-            egui::TextEdit::singleline(&mut pop.expr)
-                .id(Id::new("memory_guard_expr"))
-                .font(egui::TextStyle::Monospace)
-                .hint_text(pop.rule.expr_hint())
-                .desired_width(inner),
+        shell::themed_text_input(
+            ui,
+            t,
+            "memory_guard_expr",
+            &mut pop.expr,
+            TextInputOptions::new(pop.rule.expr_hint(), inner).monospace(true),
         );
     }
-    let text = ui.add(
-        egui::TextEdit::singleline(&mut pop.text)
-            .id(Id::new("memory_guard_text"))
-            .hint_text("Why (optional)")
-            .desired_width(inner),
-    );
+    let text = shell::themed_text_input(
+        ui,
+        t,
+        "memory_guard_text",
+        &mut pop.text,
+        TextInputOptions::new("Why (optional)", inner),
+    )
+    .text_response;
     if std::mem::take(&mut pop.focus_text) {
         text.request_focus();
     }
-    ui.checkbox(
-        &mut pop.intent,
-        RichText::new("Intent (soft) instead of contract").size(10.5),
-    );
+    shell::themed_checkbox(ui, t, &mut pop.intent, "Intent (soft) instead of contract");
     ui.add(
         egui::Label::new(
             RichText::new("Advisory: flags agent writes at the Mutation Gate; no HW watch")
@@ -349,12 +340,10 @@ fn draw_form(
     }
 
     ui.horizontal(|ui| {
-        let add = egui::Button::new(RichText::new("Add guard").size(11.0).color(t.ink))
-            .fill(t.purple.gamma_multiply(0.22))
-            .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.8)))
-            .corner_radius(CornerRadius::same(4));
         let enter = text.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        if ui.add_enabled(!pop.submitted, add).clicked() || (enter && !pop.submitted) {
+        let add = shell::themed_primary_button(ui, t, "Add guard", !pop.submitted);
+        pop.last_add_rect = Some(add.rect);
+        if add.clicked() || (enter && !pop.submitted) {
             match pop.body() {
                 Ok(body) => {
                     pop.error = None;
@@ -364,11 +353,7 @@ fn draw_form(
                 Err(e) => pop.error = Some(e),
             }
         }
-        let cancel = egui::Button::new(RichText::new("Cancel").size(11.0).color(t.muted))
-            .fill(t.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.55)))
-            .corner_radius(CornerRadius::same(4));
-        if ui.add(cancel).clicked() {
+        if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
             pop.close();
             *outcome = GuardOutcome::Closed;
         }
@@ -472,6 +457,26 @@ mod tests {
             assert!(r.width() <= POPOVER_W + 2.5, "too wide at {w}: {r:?}");
             assert!(r.width() >= 150.0, "usable at {w}: {r:?}");
         }
+    }
+
+    #[test]
+    fn add_guard_is_a_control_height_kit_button() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut p = GuardPopover::default();
+        p.open_for("pid:40", 0x404000, 16, None);
+        for _ in 0..2 {
+            run(&ctx, 760.0, 700.0, |ctx| {
+                let _ = draw_guard_popover(ctx, &t, &mut p, None);
+            });
+        }
+        let add = p.last_add_rect.expect("Add guard painted");
+        assert!(
+            (add.height() - shell::CONTROL_HEIGHT).abs() < 0.5,
+            "Add guard lands on CONTROL_HEIGHT: {add:?}"
+        );
+        let pop = p.last_rect.expect("popover painted");
+        assert!(pop.contains_rect(add), "{add:?} inside {pop:?}");
     }
 
     #[test]
