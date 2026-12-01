@@ -4,6 +4,7 @@
 //! Center read-only detail/preview views (Guidelines, Rules, Commands/Skills, Detected files)
 //! and the Right Provenance / Inspector Island (also rendered inline in Medium/Compact tiers).
 
+use crate::chat::palette::{VIOLET_TEXT, VIOLET_TINT_HI};
 use crate::facts::editor::{
     draw_compiled_preview_panel, draw_conflict_banner, draw_delete_confirm_strip, draw_item_editor,
     draw_new_fact_strip, ConflictState, DeleteConfirmState, FactDraft,
@@ -14,8 +15,11 @@ use crate::facts::model::{
 };
 use crate::facts::tools::{badge_pill, draw_mcp_server_detail, draw_tool_detail, safety_colors};
 use crate::facts::{FactsAction, FactsSelection, FactsViewState};
+use crate::shell::{
+    themed_danger_button, themed_ghost_button, themed_primary_button, themed_secondary_button,
+};
 use crate::theme::Tokens;
-use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke, Ui, Vec2};
+use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Ui, Vec2};
 
 /// Live status snapshot passed into `draw_center_detail` for editor, conflict, and compiled views.
 #[derive(Debug, Clone, Default)]
@@ -44,16 +48,7 @@ pub fn draw_center_detail(
 ) {
     if show_back_button || show_inspector_toggle {
         ui.horizontal(|ui| {
-            if show_back_button
-                && ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("<- Back to Index").size(11.5).color(t.cyan),
-                        )
-                        .frame(false),
-                    )
-                    .clicked()
-            {
+            if show_back_button && themed_ghost_button(ui, t, "<- Back to Index", true).clicked() {
                 state.compact_detail_open = false;
             }
             if show_inspector_toggle {
@@ -63,16 +58,7 @@ pub fn draw_center_detail(
                     } else {
                         "Details"
                     };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(label).size(11.0).color(t.muted))
-                                .fill(t.bg_elevated)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(5))
-                                .min_size(Vec2::new(0.0, 22.0)),
-                        )
-                        .clicked()
-                    {
+                    if themed_secondary_button(ui, t, label, true).clicked() {
                         state.inspector_open = !state.inspector_open;
                     }
                 });
@@ -257,7 +243,7 @@ fn draw_item_header(
         badge_pill(ui, t.bg_elevated, t.muted, item.origin.badge());
         badge_pill(ui, t.bg_elevated, t.muted, item.link_mode.short_badge());
         if item.kind == FactKind::Skill {
-            badge_pill(ui, t.purple.gamma_multiply(0.24), t.ink, "Skill");
+            badge_pill(ui, VIOLET_TINT_HI, VIOLET_TEXT, "Skill");
         }
         if item.enabled {
             badge_pill(ui, t.ok.gamma_multiply(0.18), t.ok, "Active");
@@ -274,16 +260,7 @@ fn draw_item_header(
         }
 
         let toggle_label = if item.enabled { "Disable" } else { "Enable" };
-        if ui
-            .add(
-                egui::Button::new(RichText::new(toggle_label).size(11.0).color(t.muted))
-                    .fill(t.bg_elevated)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(5))
-                    .min_size(Vec2::new(0.0, 22.0)),
-            )
-            .clicked()
-        {
+        if themed_secondary_button(ui, t, toggle_label, true).clicked() {
             actions.push(FactsAction::ToggleItemEnabled {
                 id: item.id.clone(),
                 enabled: !item.enabled,
@@ -292,25 +269,7 @@ fn draw_item_header(
 
         if !item.read_only {
             let edit_label = if editing { "Preview" } else { "Edit" };
-            let edit_fill = if editing {
-                t.purple.gamma_multiply(0.24)
-            } else {
-                t.bg_elevated
-            };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(edit_label).size(11.0).color(if editing {
-                        t.ink
-                    } else {
-                        t.muted
-                    }))
-                    .fill(edit_fill)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(5))
-                    .min_size(Vec2::new(0.0, 22.0)),
-                )
-                .clicked()
-            {
+            if themed_secondary_button(ui, t, edit_label, true).clicked() {
                 if editing {
                     state.editing_item_id = None;
                 } else {
@@ -322,16 +281,7 @@ fn draw_item_header(
                 }
             }
 
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("Delete").size(11.0).color(t.danger))
-                        .fill(t.bg_elevated)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(0.0, 22.0)),
-                )
-                .clicked()
-            {
+            if themed_danger_button(ui, t, "Delete", true).clicked() {
                 state.delete_confirm = Some(DeleteConfirmState {
                     item_id: item.id.clone(),
                     rel_path: item.rel_path.clone(),
@@ -342,20 +292,7 @@ fn draw_item_header(
         }
 
         if matches!(item.kind, FactKind::Command | FactKind::Skill)
-            && ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Run in Chat")
-                            .size(11.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(t.purple_deep)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(5))
-                    .min_size(Vec2::new(82.0, 24.0)),
-                )
-                .clicked()
+            && themed_primary_button(ui, t, "Run in Chat", true).clicked()
         {
             actions.push(FactsAction::InsertCommandInChat(format!(
                 "{} ",
@@ -506,51 +443,13 @@ fn draw_detected_detail(
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Link in-place")
-                        .size(11.5)
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(t.purple_deep)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(0.0, 26.0)),
-            )
-            .clicked()
-        {
+        if themed_primary_button(ui, t, "Link in-place", true).clicked() {
             actions.push(FactsAction::LinkDetected(det.rel_path.clone()));
         }
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Import copy to .petard/")
-                        .size(11.5)
-                        .color(t.ink),
-                )
-                .fill(t.bg_elevated)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(0.0, 26.0)),
-            )
-            .clicked()
-        {
+        if themed_secondary_button(ui, t, "Import copy to .petard/", true).clicked() {
             actions.push(FactsAction::CopyDetected(det.rel_path.clone()));
         }
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new(if det.ignored { "Restore" } else { "Ignore" })
-                        .size(11.5)
-                        .color(t.muted),
-                )
-                .fill(t.bg_elevated)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(0.0, 26.0)),
-            )
+        if themed_secondary_button(ui, t, if det.ignored { "Restore" } else { "Ignore" }, true)
             .clicked()
         {
             actions.push(FactsAction::IgnoreDetected(
@@ -674,16 +573,7 @@ fn draw_tool_inspector(
         ui.label(RichText::new(&tool.health_detail).size(11.0).color(t.muted));
     }
     if matches!(tool.health, ToolHealth::Offline | ToolHealth::ExternalOnly)
-        && ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Open Connection Settings")
-                        .size(11.0)
-                        .color(t.cyan),
-                )
-                .frame(false),
-            )
-            .clicked()
+        && themed_ghost_button(ui, t, "Open Connection Settings", true).clicked()
     {
         actions.push(FactsAction::OpenConnectionSettings);
     }
