@@ -4,17 +4,33 @@
 //! Inline Markdown + lossless frontmatter editor, `+ New` creation strip, 409 conflict banner,
 //! safe delete confirmation strip, and compiled prompt preview for the Facts tab.
 //!
-//! All surfaces are borderless matte tonal frames (`#0E1117` / `#11151E`, `Stroke::NONE`) with
-//! zero 1 px structural dividers.
+//! Panels are borderless matte tonal frames with zero 1 px structural dividers; every control
+//! comes from the shared chat control kit in `crate::shell`.
 
 use crate::facts::model::{ApplyMode, CompiledFactsDto, FactItemDto, FactKind, LinkMode};
 use crate::facts::tools::badge_pill;
-use crate::facts::FactsAction;
+use crate::facts::{labeled_dropdown, FactsAction};
+use crate::shell::{
+    themed_danger_button, themed_primary_button, themed_secondary_button, themed_segmented_control,
+    themed_stepper_i32, themed_text_area, themed_text_input, SegmentOption, TextInputOptions,
+};
 use crate::theme::Tokens;
-use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Stroke, Ui, Vec2};
+use eframe::egui::{self, CornerRadius, Margin, RichText, Ui, Vec2};
 use serde_json::{json, Value};
+use std::hash::Hash;
 
-const INPUT_BG: Color32 = Color32::from_rgb(0x11, 0x15, 0x1E);
+const APPLY_MODES: [ApplyMode; 4] = [
+    ApplyMode::Always,
+    ApplyMode::AutoGlob,
+    ApplyMode::AgentRequested,
+    ApplyMode::Manual,
+];
+
+const NEW_FACT_KINDS: [SegmentOption<'static, FactKind>; 3] = [
+    SegmentOption::new(FactKind::Guideline, "Guideline"),
+    SegmentOption::new(FactKind::Rule, "Rule"),
+    SegmentOption::new(FactKind::Command, "Command"),
+];
 
 /// Per-item dirty draft held in `FactsViewState::drafts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,57 +272,37 @@ pub fn draw_new_fact_strip(
                         .size(11.0)
                         .color(t.ink),
                 );
-                for (k, label) in [
-                    (FactKind::Guideline, "Guideline"),
-                    (FactKind::Rule, "Rule"),
-                    (FactKind::Command, "Command"),
-                ] {
-                    let active = draft.kind == k;
-                    let fill = if active {
-                        t.purple.gamma_multiply(0.24)
-                    } else {
-                        t.bg_elevated
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(label).size(11.0).color(if active {
-                                t.ink
-                            } else {
-                                t.muted
-                            }))
-                            .fill(fill)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(0.0, 22.0)),
-                        )
-                        .clicked()
-                    {
-                        draft.kind = k;
-                    }
-                }
+                ui.scope(|ui| {
+                    ui.set_max_width(260.0);
+                    themed_segmented_control(
+                        ui,
+                        t,
+                        "new_fact_kind",
+                        &mut draft.kind,
+                        &NEW_FACT_KINDS,
+                    );
+                });
             });
 
             ui.horizontal_wrapped(|ui| {
-                tonal_text_field(ui, t, "slug (e.g. rust-safety)", &mut draft.slug, 170.0);
-                tonal_text_field(ui, t, "Title (optional)", &mut draft.title, 180.0);
+                tonal_text_field(
+                    ui,
+                    t,
+                    "new_fact_slug",
+                    "slug (e.g. rust-safety)",
+                    &mut draft.slug,
+                    170.0,
+                );
+                tonal_text_field(
+                    ui,
+                    t,
+                    "new_fact_title",
+                    "Title (optional)",
+                    &mut draft.title,
+                    180.0,
+                );
                 if draft.kind == FactKind::Rule {
-                    egui::ComboBox::from_id_salt("new_fact_apply_mode")
-                        .selected_text(
-                            RichText::new(draft.apply_mode.label())
-                                .size(11.0)
-                                .color(t.ink),
-                        )
-                        .width(126.0)
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                ApplyMode::Always,
-                                ApplyMode::AutoGlob,
-                                ApplyMode::AgentRequested,
-                                ApplyMode::Manual,
-                            ] {
-                                ui.selectable_value(&mut draft.apply_mode, mode, mode.label());
-                            }
-                        });
+                    apply_mode_dropdown(ui, t, "new_fact_apply_mode", &mut draft.apply_mode);
                 }
             });
 
@@ -315,6 +311,7 @@ pub fn draw_new_fact_strip(
                     tonal_text_field(
                         ui,
                         t,
+                        "new_fact_globs",
                         "Globs (comma-separated, e.g. crates/**/*.rs)",
                         &mut draft.globs_csv,
                         240.0,
@@ -322,52 +319,45 @@ pub fn draw_new_fact_strip(
                     tonal_text_field(
                         ui,
                         t,
+                        "new_fact_description",
                         "Description (for Agent Requested)",
                         &mut draft.description,
                         220.0,
                     );
                 });
             } else if draft.kind == FactKind::Command {
+                let width = (ui.available_width() - 16.0).clamp(180.0, 380.0);
                 tonal_text_field(
                     ui,
                     t,
+                    "new_fact_description",
                     "Command description",
                     &mut draft.description,
-                    (ui.available_width() - 16.0).clamp(180.0, 380.0),
+                    width,
                 );
             }
 
-            tonal_multiline_field(ui, t, "Markdown body...", &mut draft.body, 4);
+            tonal_multiline_field(
+                ui,
+                t,
+                "new_fact_body",
+                "Markdown body...",
+                &mut draft.body,
+                4,
+            );
 
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        draft.can_submit() && !submitting,
-                        egui::Button::new(
-                            RichText::new(if submitting { "Creating..." } else { "Create" })
-                                .size(11.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(t.purple_deep)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(72.0, 24.0)),
-                    )
-                    .clicked()
+                if themed_primary_button(
+                    ui,
+                    t,
+                    if submitting { "Creating..." } else { "Create" },
+                    draft.can_submit() && !submitting,
+                )
+                .clicked()
                 {
                     actions.push(FactsAction::SubmitNewFact);
                 }
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Cancel").size(11.0).color(t.muted))
-                            .fill(t.bg_elevated)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(0.0, 24.0)),
-                    )
-                    .clicked()
-                {
+                if themed_secondary_button(ui, t, "Cancel", true).clicked() {
                     actions.push(FactsAction::CancelNewFact);
                 }
             });
@@ -395,52 +385,17 @@ pub fn draw_conflict_banner(
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Reload Latest")
-                                .size(11.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(t.purple_deep)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(0.0, 24.0)),
-                    )
-                    .clicked()
-                {
+                if themed_primary_button(ui, t, "Reload Latest", true).clicked() {
                     actions.push(FactsAction::ResolveConflictReload(conflict.item_id.clone()));
                 }
                 if conflict.current.is_some()
-                    && ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Overwrite with My Draft")
-                                    .size(11.0)
-                                    .color(t.amber),
-                            )
-                            .fill(t.bg_elevated)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(0.0, 24.0)),
-                        )
-                        .clicked()
+                    && themed_danger_button(ui, t, "Overwrite with My Draft", true).clicked()
                 {
                     actions.push(FactsAction::ResolveConflictOverwrite(
                         conflict.item_id.clone(),
                     ));
                 }
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Dismiss").size(11.0).color(t.muted))
-                            .fill(t.bg_elevated)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(0.0, 24.0)),
-                    )
-                    .clicked()
-                {
+                if themed_secondary_button(ui, t, "Dismiss", true).clicked() {
                     actions.push(FactsAction::DismissConflict(conflict.item_id.clone()));
                 }
             });
@@ -480,18 +435,7 @@ pub fn draw_delete_confirm_strip(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if confirm.link_mode == LinkMode::Linked
-                    && ui
-                        .add_enabled(
-                            !deleting,
-                            egui::Button::new(
-                                RichText::new("Unlink Only").size(11.0).color(t.ink),
-                            )
-                            .fill(t.bg_elevated)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(0.0, 24.0)),
-                        )
-                        .clicked()
+                    && themed_secondary_button(ui, t, "Unlink Only", !deleting).clicked()
                 {
                     actions.push(FactsAction::ConfirmDeleteItem {
                         id: confirm.item_id.clone(),
@@ -499,25 +443,17 @@ pub fn draw_delete_confirm_strip(
                         expected_etag: None,
                     });
                 }
-                if ui
-                    .add_enabled(
-                        !deleting,
-                        egui::Button::new(
-                            RichText::new(if deleting {
-                                "Deleting..."
-                            } else {
-                                "Move to Trash"
-                            })
-                            .size(11.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                        )
-                        .fill(t.danger)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(0.0, 24.0)),
-                    )
-                    .clicked()
+                if themed_danger_button(
+                    ui,
+                    t,
+                    if deleting {
+                        "Deleting..."
+                    } else {
+                        "Move to Trash"
+                    },
+                    !deleting,
+                )
+                .clicked()
                 {
                     actions.push(FactsAction::ConfirmDeleteItem {
                         id: confirm.item_id.clone(),
@@ -525,16 +461,7 @@ pub fn draw_delete_confirm_strip(
                         expected_etag: Some(confirm.etag.clone()),
                     });
                 }
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Cancel").size(11.0).color(t.muted))
-                            .fill(t.bg_elevated)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(0.0, 24.0)),
-                    )
-                    .clicked()
-                {
+                if themed_secondary_button(ui, t, "Cancel", true).clicked() {
                     actions.push(FactsAction::CancelDelete);
                 }
             });
@@ -563,34 +490,33 @@ pub fn draw_item_editor(
 
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Title").size(11.0).color(t.muted));
-                tonal_text_field(ui, t, "Title", &mut draft.title, 180.0);
+                tonal_text_field(
+                    ui,
+                    t,
+                    ("edit_title", &item.id),
+                    "Title",
+                    &mut draft.title,
+                    180.0,
+                );
 
                 ui.label(RichText::new("Precedence").size(11.0).color(t.muted));
-                ui.add(
-                    egui::DragValue::new(&mut draft.precedence)
-                        .speed(1)
-                        .range(0..=999),
+                themed_stepper_i32(
+                    ui,
+                    t,
+                    ("edit_precedence", &item.id),
+                    &mut draft.precedence,
+                    0..=999,
+                    "",
                 );
 
                 if item.kind == FactKind::Rule {
                     ui.label(RichText::new("Apply").size(11.0).color(t.muted));
-                    egui::ComboBox::from_id_salt(("edit_rule_apply", &item.id))
-                        .selected_text(
-                            RichText::new(draft.apply_mode.label())
-                                .size(11.0)
-                                .color(t.ink),
-                        )
-                        .width(126.0)
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                ApplyMode::Always,
-                                ApplyMode::AutoGlob,
-                                ApplyMode::AgentRequested,
-                                ApplyMode::Manual,
-                            ] {
-                                ui.selectable_value(&mut draft.apply_mode, mode, mode.label());
-                            }
-                        });
+                    apply_mode_dropdown(
+                        ui,
+                        t,
+                        ("edit_rule_apply", &item.id),
+                        &mut draft.apply_mode,
+                    );
                 }
             });
 
@@ -600,19 +526,41 @@ pub fn draw_item_editor(
                     tonal_text_field(
                         ui,
                         t,
+                        ("edit_globs", &item.id),
                         "crates/**/*.rs, src/**/*.ts",
                         &mut draft.globs_csv,
                         220.0,
                     );
                     ui.label(RichText::new("Description").size(11.0).color(t.muted));
-                    tonal_text_field(ui, t, "Rule description", &mut draft.description, 220.0);
+                    tonal_text_field(
+                        ui,
+                        t,
+                        ("edit_description", &item.id),
+                        "Rule description",
+                        &mut draft.description,
+                        220.0,
+                    );
                 });
             } else if matches!(item.kind, FactKind::Command | FactKind::Skill) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Description").size(11.0).color(t.muted));
-                    tonal_text_field(ui, t, "Command description", &mut draft.description, 220.0);
+                    tonal_text_field(
+                        ui,
+                        t,
+                        ("edit_description", &item.id),
+                        "Command description",
+                        &mut draft.description,
+                        220.0,
+                    );
                     ui.label(RichText::new("Args hint").size(11.0).color(t.muted));
-                    tonal_text_field(ui, t, "<arg>", &mut draft.argument_hint, 140.0);
+                    tonal_text_field(
+                        ui,
+                        t,
+                        ("edit_argument_hint", &item.id),
+                        "<arg>",
+                        &mut draft.argument_hint,
+                        140.0,
+                    );
                 });
             }
 
@@ -627,43 +575,35 @@ pub fn draw_item_editor(
         });
 
     ui.add_space(6.0);
-    tonal_multiline_field(ui, t, "Markdown body...", &mut draft.body, 14);
+    tonal_multiline_field(
+        ui,
+        t,
+        ("edit_body", &item.id),
+        "Markdown body...",
+        &mut draft.body,
+        14,
+    );
 
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        if ui
-            .add_enabled(
-                dirty && !saving,
-                egui::Button::new(
-                    RichText::new(if saving { "Saving..." } else { "Save (Ctrl+S)" })
-                        .size(11.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(t.purple_deep)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(96.0, 24.0)),
-            )
-            .clicked()
+        if themed_primary_button(
+            ui,
+            t,
+            if saving { "Saving..." } else { "Save (Ctrl+S)" },
+            dirty && !saving,
+        )
+        .clicked()
         {
             actions.push(FactsAction::SaveDraft(item.id.clone()));
         }
-        if ui
-            .add_enabled(
-                !saving,
-                egui::Button::new(
-                    RichText::new(if dirty { "Discard (Esc)" } else { "Done (Esc)" })
-                        .size(11.0)
-                        .color(t.muted),
-                )
-                .fill(t.bg_elevated)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(0.0, 24.0)),
-            )
-            .clicked()
+        if themed_secondary_button(
+            ui,
+            t,
+            if dirty { "Discard (Esc)" } else { "Done (Esc)" },
+            !saving,
+        )
+        .clicked()
         {
             actions.push(FactsAction::DiscardDraft(item.id.clone()));
         }
@@ -694,37 +634,22 @@ pub fn draw_compiled_preview_panel(
         tonal_text_field(
             ui,
             t,
+            "compiled_preview_paths",
             "Simulate paths (e.g. crates/ui/src/main.rs)",
             paths_input,
             240.0,
         );
-        if ui
-            .add_enabled(
-                !loading,
-                egui::Button::new(
-                    RichText::new(if loading { "Loading..." } else { "Refresh" })
-                        .size(11.0)
-                        .color(t.ink),
-                )
-                .fill(t.bg_elevated)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(0.0, 24.0)),
-            )
-            .clicked()
+        if themed_secondary_button(
+            ui,
+            t,
+            if loading { "Loading..." } else { "Refresh" },
+            !loading,
+        )
+        .clicked()
         {
             actions.push(FactsAction::RefreshCompiledPreview);
         }
-        if ui
-            .add(
-                egui::Button::new(RichText::new("Close (Esc)").size(11.0).color(t.muted))
-                    .fill(t.bg_elevated)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(5))
-                    .min_size(Vec2::new(0.0, 24.0)),
-            )
-            .clicked()
-        {
+        if themed_secondary_button(ui, t, "Close (Esc)", true).clicked() {
             actions.push(FactsAction::CloseCompiledPreview);
         }
     });
@@ -810,44 +735,30 @@ pub fn draw_compiled_preview_panel(
         });
 }
 
-fn tonal_text_field(ui: &mut Ui, t: &Tokens, hint: &str, value: &mut String, width: f32) {
-    egui::Frame::NONE
-        .fill(INPUT_BG)
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.add_sized(
-                Vec2::new(width.max(80.0), 18.0),
-                egui::TextEdit::singleline(value)
-                    .frame(false)
-                    .font(FontId::proportional(11.5))
-                    .text_color(t.ink)
-                    .hint_text(RichText::new(hint).size(11.5).color(t.muted)),
-            );
-        });
+fn tonal_text_field(
+    ui: &mut Ui,
+    t: &Tokens,
+    id_salt: impl Hash,
+    hint: &str,
+    value: &mut String,
+    width: f32,
+) {
+    themed_text_input(ui, t, id_salt, value, TextInputOptions::new(hint, width));
 }
 
 fn tonal_multiline_field(
     ui: &mut Ui,
     t: &Tokens,
+    id_salt: impl Hash,
     hint: &str,
     value: &mut String,
     desired_rows: usize,
 ) {
-    egui::Frame::NONE
-        .fill(INPUT_BG)
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.add(
-                egui::TextEdit::multiline(value)
-                    .frame(false)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(desired_rows)
-                    .font(FontId::monospace(12.0))
-                    .text_color(t.ink)
-                    .hint_text(RichText::new(hint).size(12.0).color(t.muted)),
-            );
-        });
+    let width = ui.available_width();
+    themed_text_area(ui, t, id_salt, value, hint, width, desired_rows, true);
+}
+
+/// Apply-mode selector shared by the `+ New` strip and the rule frontmatter editor.
+fn apply_mode_dropdown(ui: &mut Ui, t: &Tokens, id_salt: impl Hash, mode: &mut ApplyMode) {
+    labeled_dropdown(ui, t, id_salt, mode, &APPLY_MODES, ApplyMode::label, 140.0);
 }

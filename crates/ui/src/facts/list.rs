@@ -4,6 +4,7 @@
 //! Left Index Island for the Facts tab: collapsible group headers, semantic status dots,
 //! origin badges, and Detected IDE files section.
 
+use crate::chat::palette::{VIOLET_TEXT, VIOLET_TINT_HI};
 use crate::facts::model::{
     DetectedFileDto, FactItemDto, FactKind, FactsGroup, FactsIndexDto, McpServerEntryDto,
     ToolEntryDto, ToolHealth,
@@ -12,6 +13,7 @@ use crate::facts::{
     FactsKindFilter, FactsSelection, FactsSourceFilter, FactsStateFilter, FactsViewState,
     ToolAttachFilter,
 };
+use crate::shell::{ACCENT, CONTROL_BG, CONTROL_RADIUS, CONTROL_SELECTED_BG};
 use crate::theme::Tokens;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Ui, Vec2,
@@ -317,7 +319,7 @@ fn draw_item_row(
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     if ui.is_rect_visible(rect) {
-        paint_row_bg(ui, t, rect, selected, resp.hovered());
+        paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();
 
         let demoted = index.is_demoted(&item.id);
@@ -382,7 +384,7 @@ fn draw_detected_row(ui: &mut Ui, t: &Tokens, detected: &DetectedFileDto, select
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     if ui.is_rect_visible(rect) {
-        paint_row_bg(ui, t, rect, selected, resp.hovered());
+        paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();
         p.circle_filled(Pos2::new(rect.left() + 12.0, rect.center().y), 3.2, t.amber);
 
@@ -413,7 +415,7 @@ fn draw_tool_row(ui: &mut Ui, t: &Tokens, tool: &ToolEntryDto, selected: bool) -
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     if ui.is_rect_visible(rect) {
-        paint_row_bg(ui, t, rect, selected, resp.hovered());
+        paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();
         let dot_color = match tool.health {
             ToolHealth::Ready if tool.attached => t.ok,
@@ -453,7 +455,7 @@ fn draw_mcp_row(ui: &mut Ui, t: &Tokens, mcp: &McpServerEntryDto, selected: bool
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     if ui.is_rect_visible(rect) {
-        paint_row_bg(ui, t, rect, selected, resp.hovered());
+        paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();
         p.circle_filled(
             Pos2::new(rect.left() + 13.0, rect.center().y - 5.5),
@@ -482,20 +484,23 @@ fn draw_mcp_row(ui: &mut Ui, t: &Tokens, mcp: &McpServerEntryDto, selected: bool
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
-fn paint_row_bg(ui: &Ui, t: &Tokens, rect: Rect, selected: bool, hovered: bool) {
+/// Row fill in the `themed_selectable` language: `CONTROL_SELECTED_BG` + accent bar when
+/// selected, `CONTROL_BG` on hover, transparent at rest.
+fn paint_row_bg(ui: &Ui, rect: Rect, selected: bool, hovered: bool) {
     let p = ui.painter();
+    let radius = CornerRadius::same(CONTROL_RADIUS - 1);
     if selected {
-        p.rect_filled(rect, CornerRadius::same(6), t.purple.gamma_multiply(0.18));
+        p.rect_filled(rect, radius, CONTROL_SELECTED_BG);
         p.rect_filled(
             Rect::from_min_size(
                 Pos2::new(rect.left(), rect.top() + 5.0),
                 Vec2::new(2.5, (rect.height() - 10.0).max(4.0)),
             ),
             CornerRadius::same(1),
-            t.purple,
+            ACCENT,
         );
     } else if hovered {
-        p.rect_filled(rect, CornerRadius::same(6), t.bg_panel);
+        p.rect_filled(rect, radius, CONTROL_BG);
     }
 }
 
@@ -506,11 +511,11 @@ fn paint_trailing_pill(p: &egui::Painter, t: &Tokens, row: Rect, text: &str, acc
         Vec2::new(w, 16.0),
     );
     let fill = if accent {
-        t.purple.gamma_multiply(0.22)
+        VIOLET_TINT_HI
     } else {
         t.bg_elevated
     };
-    let fg = if accent { t.ink } else { t.muted };
+    let fg = if accent { VIOLET_TEXT } else { t.muted };
     p.rect_filled(r, CornerRadius::same(4), fill);
     p.text(
         r.center(),
