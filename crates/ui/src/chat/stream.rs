@@ -365,6 +365,9 @@ const TOP_SHADOW_H: f32 = 12.0;
 /// Horizontal clearance on the right so the fade scrim stays clear of egui's vertical scrollbar
 /// when the right-hand Semantic Turn Rail is hidden.
 const SCROLLBAR_CLEARANCE: f32 = 14.0;
+/// Left inset keeping the opaque top of the scrim off the island's rounded top-left corner
+/// (the right edge already clears the top-right corner via the rail or `SCROLLBAR_CLEARANCE`).
+const SCRIM_CORNER_INSET: f32 = palette::R_ISLAND.nw as f32;
 
 /// Paints a pointer-event-transparent vertical gradient fade scrim (`WELL_BG` 100% -> 0%) and
 /// subtle top elevation shadow across the top `TOP_FADE_H` px of the chat scroll viewport when
@@ -380,12 +383,13 @@ pub fn paint_top_scroll_scrim(
     if scroll_offset_y <= 0.5 || viewport_rect.width() <= 4.0 || viewport_rect.height() < 16.0 {
         return;
     }
+    let left = viewport_rect.left() + SCRIM_CORNER_INSET;
     let scrim_right = if show_rail {
         viewport_rect.right()
     } else {
-        (viewport_rect.right() - SCROLLBAR_CLEARANCE).max(viewport_rect.left())
+        (viewport_rect.right() - SCROLLBAR_CLEARANCE).max(left)
     };
-    if scrim_right <= viewport_rect.left() + 2.0 {
+    if scrim_right <= left + 2.0 {
         return;
     }
 
@@ -393,7 +397,6 @@ pub fn paint_top_scroll_scrim(
     let shadow_t = (scroll_offset_y / 24.0).clamp(0.0, 1.0);
     let fade_h = TOP_FADE_H.min(viewport_rect.height());
     let top = viewport_rect.top();
-    let left = viewport_rect.left();
 
     // 1. Multi-stop smooth ease-out gradient transitioning from 100% `WELL_BG` down to 0%.
     const BANDS: usize = 8;
@@ -3478,6 +3481,15 @@ mod tests {
         assert!(
             max_x <= viewport.right() - SCROLLBAR_CLEARANCE + 0.1,
             "scrim must stop clear of the scrollbar when rail is hidden: max_x={max_x}"
+        );
+        let min_x = fade
+            .vertices
+            .iter()
+            .map(|v| v.pos.x)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_x >= viewport.left() + palette::R_ISLAND.nw as f32 - 0.1,
+            "scrim must stay off the island's rounded top-left corner: min_x={min_x}"
         );
         let top_col = fade.vertices.first().unwrap().color;
         let bot_col = fade.vertices.last().unwrap().color;
