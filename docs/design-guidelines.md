@@ -190,9 +190,22 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
 - **Agent tabs:** one recessed segmented track (`INSET_BG`), raised violet-tinted active segment
   that glides between tabs (snaps under reduced motion), status glyph per tab, `+` docked in
   the track, close icon (`GlyphIcon::Close`) on hover.
-- **Chat island:** borderless, symmetric `R_ISLAND` corners, content clipped to the island,
-  top fade scrim inset from the rounded corners.
+- **Chat island:** borderless, symmetric `R_ISLAND` corners, content clipped to the island.
+  Matching fade scrims at both scroll edges: top (inset from the rounded corners) once scrolled
+  down, bottom (just above the composer) whenever more transcript is below.
 - **Collapsible rows:** thought rounds and the tool-call group share `SUMMARY_ROW_H`.
+- **Streaming stability:** content that streams or reveals must never make the transcript jump.
+  The live (latest) round renders in a fixed `LIVE_ROUND_BODY_H` window pinned to its newest
+  lines with a top fade; finished rounds become collapsed rows, so each round adds one row. The
+  tool-call group never auto-expands while steps run; its header carries the live state (amber
+  count + running tool name). The live assistant turn holds its height for a moment when its
+  content gets shorter, then eases the slack out, so it never jumps and never leaves blank space.
+  Indicators that appear while revealing (typing bar) reserve their space even when hidden.
+- **Working state** (`chat::working::paint_working_pill`): 32 pt flat `SURFACE_1` capsule with the
+  control border; the real Petard mark (from `assets/petard-logo.svg`) inside a thin orbit ring
+  with a fading violet comet (1.25 s per revolution); the status line in `TEXT_SECONDARY` with a
+  soft `TEXT_HEADING` shimmer sweep; muted monospace elapsed timer. No glow, color cycling,
+  particles or lightning. Reduced motion parks the comet at 12 o'clock and turns the shimmer off.
 - **Popups (file viewer, thinking trace):** `SURFACE_1` card, `INSET_BG` body. Scrollable code
   uses solid (non-floating) scroll bars and an exact clip so text never paints under bars or
   outside the well; long lines scroll horizontally with a pinned line-number gutter.

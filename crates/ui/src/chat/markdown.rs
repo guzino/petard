@@ -2434,20 +2434,29 @@ fn render_inlines_styled(
                     }
                 }
                 Inline::Link { label, url } => {
-                    let resp = ui
-                        .add(
-                            Label::new(
-                                RichText::new(label)
-                                    .color(palette::TEAL_TEXT)
-                                    .underline()
-                                    .size(style.text_size),
+                    // Word by word, like plain text: one non-wrapping label ran a long link
+                    // past the column edge.
+                    let mut clicked = false;
+                    for chunk in split_word_runs(&label) {
+                        if chunk.trim().is_empty() && ui.cursor().left() <= row_start_x + 1.0 {
+                            continue;
+                        }
+                        clicked |= ui
+                            .add(
+                                Label::new(
+                                    RichText::new(chunk)
+                                        .color(palette::TEAL_TEXT)
+                                        .underline()
+                                        .size(style.text_size),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .sense(Sense::click()),
                             )
-                            .wrap_mode(egui::TextWrapMode::Extend)
-                            .sense(Sense::click()),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(&url);
-                    if resp.clicked() {
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(&url)
+                            .clicked();
+                    }
+                    if clicked {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                     }
                 }

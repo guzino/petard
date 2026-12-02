@@ -16,13 +16,13 @@ use super::artifacts::{self, ArtifactImageCache};
 use super::client::{
     is_ready_banner, ChatMessage, ChatReplyQuote, ChatToolStep, GateResolution, ThinkingSegment,
 };
-use super::flame;
 use super::layout;
 use super::palette;
 use super::popups::{self, ActiveTextSelection, SelectionPopoverState};
 use super::reveal::{RevealTracker, REVEAL_REPAINT};
 use super::timeline::{self, TimelineLink};
 use super::turn_rail::{self, TurnRailEntry, TurnRailState, RAIL_COL_W};
+use super::working;
 use crate::theme::Tokens;
 use crate::transport::{PauseBoundary, PauseReason, RunSnapshot, RunState, RunSubstate};
 use eframe::egui::{
@@ -46,6 +46,52 @@ const BOTTOM_PAD: f32 = 26.0;
 const USER_MAX_FRAC: f32 = 0.76;
 const PILL_H: f32 = 28.0;
 const COPY_FLASH: Duration = Duration::from_millis(1400);
+/// How long the live turn keeps its height after its content gets shorter (a round collapsing
+/// just before the next one opens) before the slack starts to ease out.
+const LIVE_FLOOR_HOLD_S: f64 = 0.5;
+/// Time constant of the ease that releases lasting slack below the live turn.
+const LIVE_FLOOR_EASE_S: f32 = 0.12;
+
+/// Grow-only-for-a-moment height floor of the live assistant turn, keyed by position.
+#[derive(Debug, Clone, PartialEq)]
+struct LiveTurnFloor {
+    key: String,
+    h: f32,
+    /// When the content first fell below `h` (None while the content fills the floor).
+    slack_since: Option<f64>,
+    last_t: f64,
+}
+
+impl LiveTurnFloor {
+    fn new(key: String, h: f32, now: f64) -> Self {
+        Self {
+            key,
+            h,
+            slack_since: None,
+            last_t: now,
+        }
+    }
+
+    /// Fold in this frame's natural content height. Growth is taken at once; a dip is held for
+    /// [`LIVE_FLOOR_HOLD_S`] and then eased out, so a momentary tall frame (a finished round
+    /// drawn in full before it collapses) cannot leave blank space under the turn for the rest
+    /// of the stream. Returns true while slack is still being held or released.
+    fn update(&mut self, natural: f32, now: f64) -> bool {
+        let dt = (now - self.last_t).clamp(0.0, 0.1) as f32;
+        self.last_t = now;
+        if natural >= self.h - 0.5 {
+            self.h = natural;
+            self.slack_since = None;
+            return false;
+        }
+        let since = *self.slack_since.get_or_insert(now);
+        if now - since >= LIVE_FLOOR_HOLD_S {
+            let slack = (self.h - natural) * (-dt / LIVE_FLOOR_EASE_S).exp();
+            self.h = if slack < 0.5 { natural } else { natural + slack };
+        }
+        true
+    }
+}
 
 /// Deep link clicked inside markdown prose, a tool-call timeline row, or a gate audit pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +133,10 @@ pub enum GateDecisionTone {
 pub struct StreamState {
     /// True while the view follows new output.
     pub pin_to_bottom: bool,
+    /// Height floor for the live assistant turn while it streams or reveals, so partial markdown
+    /// or round hand-offs cannot make the transcript jump. Brief dips are held; lasting slack
+    /// eases out (see [`LiveTurnFloor::update`]). Cleared once the turn is settled.
+    live_turn_floor: Option<LiveTurnFloor>,
     /// Scroll to the end on the next frame (pill click or a fresh send).
     pub jump_requested: bool,
     /// Message count when the user scrolled away, to tell "new output" from plain history.
@@ -179,6 +229,7 @@ impl Default for StreamState {
             pending_scroll_y: None,
             workspace_root: None,
             file_index_cache: None,
+            live_turn_floor: None,
             image_cache: ArtifactImageCache::default(),
             selection_popover: SelectionPopoverState::default(),
             active_model_label: String::new(),
@@ -368,6 +419,22 @@ const SCROLLBAR_CLEARANCE: f32 = 14.0;
 /// Left inset keeping the opaque top of the scrim off the island's rounded top-left corner
 /// (the right edge already clears the top-right corner via the rail or `SCROLLBAR_CLEARANCE`).
 const SCRIM_CORNER_INSET: f32 = palette::R_ISLAND.nw as f32;
+/// How far the scroll scrims reach past the text column on each side (the turn-flash outset), so
+/// they cover the transcript blocks without painting a band across the empty gutters.
+const SCRIM_COLUMN_MARGIN: f32 = 8.0;
+
+/// Horizontal span of a scroll scrim: the text `column` plus [`SCRIM_COLUMN_MARGIN`], kept off the
+/// island's rounded corner and clear of the scrollbar. `None` when too narrow to paint.
+fn scrim_x_span(viewport_rect: Rect, column: egui::Rangef, show_rail: bool) -> Option<(f32, f32)> {
+    let left = (viewport_rect.left() + SCRIM_CORNER_INSET).max(column.min - SCRIM_COLUMN_MARGIN);
+    let right = if show_rail {
+        viewport_rect.right()
+    } else {
+        viewport_rect.right() - SCROLLBAR_CLEARANCE
+    }
+    .min(column.max + SCRIM_COLUMN_MARGIN);
+    (right > left + 2.0).then_some((left, right))
+}
 
 /// Paints a pointer-event-transparent vertical gradient fade scrim (`WELL_BG` 100% -> 0%) and
 /// subtle top elevation shadow across the top `TOP_FADE_H` px of the chat scroll viewport when
@@ -375,6 +442,7 @@ const SCRIM_CORNER_INSET: f32 = palette::R_ISLAND.nw as f32;
 pub fn paint_top_scroll_scrim(
     painter: &egui::Painter,
     viewport_rect: Rect,
+    column: egui::Rangef,
     show_rail: bool,
     scroll_offset_y: f32,
 ) {
@@ -383,15 +451,9 @@ pub fn paint_top_scroll_scrim(
     if scroll_offset_y <= 0.5 || viewport_rect.width() <= 4.0 || viewport_rect.height() < 16.0 {
         return;
     }
-    let left = viewport_rect.left() + SCRIM_CORNER_INSET;
-    let scrim_right = if show_rail {
-        viewport_rect.right()
-    } else {
-        (viewport_rect.right() - SCROLLBAR_CLEARANCE).max(left)
-    };
-    if scrim_right <= left + 2.0 {
+    let Some((left, scrim_right)) = scrim_x_span(viewport_rect, column, show_rail) else {
         return;
-    }
+    };
 
     let scrim_t = (scroll_offset_y / 14.0).clamp(0.0, 1.0);
     let shadow_t = (scroll_offset_y / 24.0).clamp(0.0, 1.0);
@@ -464,6 +526,101 @@ pub fn paint_top_scroll_scrim(
         }
         painter.add(egui::Shape::mesh(shadow_mesh));
     }
+}
+
+/// Mirror of [`paint_top_scroll_scrim`] for the bottom edge, just above the composer: fades
+/// `WELL_BG` from opaque at the bottom to clear over `TOP_FADE_H`, with a soft upward shadow,
+/// whenever there is more transcript below (`below_px > 0.5`). Nothing is painted when the view
+/// sits at the newest message.
+pub fn paint_bottom_scroll_scrim(
+    painter: &egui::Painter,
+    viewport_rect: Rect,
+    column: egui::Rangef,
+    show_rail: bool,
+    below_px: f32,
+) {
+    use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
+
+    if below_px <= 0.5 || viewport_rect.width() <= 4.0 || viewport_rect.height() < 16.0 {
+        return;
+    }
+    let Some((left, right)) = scrim_x_span(viewport_rect, column, show_rail) else {
+        return;
+    };
+    let scrim_t = (below_px / 14.0).clamp(0.0, 1.0);
+    let shadow_t = (below_px / 24.0).clamp(0.0, 1.0);
+    let fade_h = TOP_FADE_H.min(viewport_rect.height());
+    let bottom = viewport_rect.bottom();
+
+    let band =
+        |painter: &egui::Painter, h: f32, bands: usize, rgb: Color32, peak: f32, pow: f32| {
+            let mut mesh = Mesh::default();
+            for i in 0..=bands {
+                let frac = i as f32 / bands as f32;
+                let y = bottom - h * frac;
+                let a = (peak * (1.0 - frac).powf(pow)).round().clamp(0.0, 255.0) as u8;
+                let col = Color32::from_rgba_unmultiplied(rgb.r(), rgb.g(), rgb.b(), a);
+                mesh.vertices.push(Vertex {
+                    pos: Pos2::new(left, y),
+                    uv: WHITE_UV,
+                    color: col,
+                });
+                mesh.vertices.push(Vertex {
+                    pos: Pos2::new(right, y),
+                    uv: WHITE_UV,
+                    color: col,
+                });
+            }
+            for i in 0..bands as u32 {
+                let row = i * 2;
+                mesh.indices
+                    .extend_from_slice(&[row, row + 1, row + 2, row + 1, row + 3, row + 2]);
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        };
+    // 1. `WELL_BG` fade (opaque at the bottom edge, clear at the top of the band).
+    band(painter, fade_h, 8, palette::WELL_BG, 255.0 * scrim_t, 1.85);
+    // 2. Soft upward elevation shadow right at the edge.
+    let shadow_peak = 68.0 * shadow_t;
+    if shadow_peak >= 1.0 {
+        band(
+            painter,
+            TOP_SHADOW_H.min(fade_h),
+            4,
+            Color32::BLACK,
+            shadow_peak,
+            2.0,
+        );
+    }
+}
+
+/// Lays one transcript turn out in a child exactly `width` wide and reserves `width` x
+/// `max(content, min_h)` in `ui`. Reserving the fixed width (rather than the child's `min_rect`)
+/// keeps an over-wide widget inside (a long unbreakable token) from widening the transcript
+/// column: egui grows a parent's `max_rect` to fit any overflow, and every later block that sizes
+/// itself from `available_width()` would then run past the composer. Overflow is clipped just
+/// outside the column. Returns the content height.
+fn column_block(ui: &mut Ui, width: f32, min_h: f32, add: impl FnOnce(&mut Ui)) -> f32 {
+    let origin = ui.cursor().min;
+    let avail_h = ui.available_rect_before_wrap().height().max(0.0);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_size(origin, Vec2::new(width, avail_h)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    let clip = ui.clip_rect();
+    let clip_l = (origin.x - SCRIM_COLUMN_MARGIN).max(clip.left());
+    let clip_r = (origin.x + width + SCRIM_COLUMN_MARGIN).min(clip.right());
+    if clip_r > clip_l {
+        child.set_clip_rect(Rect::from_x_y_ranges(clip_l..=clip_r, clip.y_range()));
+    }
+    add(&mut child);
+    let content_h = (child.min_rect().bottom() - origin.y).max(0.0);
+    ui.advance_cursor_after_rect(Rect::from_min_size(
+        origin,
+        Vec2::new(width, content_h.max(min_h)),
+    ));
+    content_h
 }
 
 pub fn show(
@@ -713,17 +870,53 @@ pub fn show(
                                     && (msg.is_placeholder()
                                         || open_promise
                                         || state.waiting_model_since.is_some());
-                                message(
-                                    ui,
-                                    t,
-                                    i,
-                                    msg,
-                                    inner_col_w,
-                                    is_active_assistant,
-                                    messages,
-                                    state,
-                                );
+                                // While the last assistant turn streams or reveals, lay it out
+                                // no shorter than it has already been (grow-only).
+                                // Keyed by position: the placeholder -> final swap keeps it.
+                                let live_key = format!("turn:{i}");
+                                let live = last
+                                    && msg.role != "user"
+                                    && (is_active_assistant || state.reveal.has_active());
+                                let floor = state
+                                    .live_turn_floor
+                                    .as_ref()
+                                    .filter(|f| live && f.key == live_key)
+                                    .map_or(0.0, |f| f.h);
+                                // Measure the content itself (not the cursor, which includes
+                                // the trailing item spacing and would ratchet the floor up
+                                // every frame).
+                                // Measured before the floor is applied, which would otherwise
+                                // echo back and never let slack go.
+                                let natural_h = column_block(ui, inner_col_w, floor, |ui| {
+                                    message(
+                                        ui,
+                                        t,
+                                        i,
+                                        msg,
+                                        inner_col_w,
+                                        is_active_assistant,
+                                        messages,
+                                        state,
+                                    );
+                                });
                                 let turn_bot = ui.cursor().top();
+                                if live {
+                                    let now_t = ui.input(|inp| inp.time);
+                                    let mut f = match state.live_turn_floor.take() {
+                                        Some(f) if f.key == live_key => f,
+                                        _ => LiveTurnFloor::new(live_key, 0.0, now_t),
+                                    };
+                                    if f.update(natural_h, now_t) {
+                                        ui.ctx().request_repaint();
+                                    }
+                                    state.live_turn_floor = Some(f);
+                                } else if state
+                                    .live_turn_floor
+                                    .as_ref()
+                                    .is_some_and(|f| f.key == live_key)
+                                {
+                                    state.live_turn_floor = None;
+                                }
                                 let turn_rect = Rect::from_min_max(
                                     Pos2::new(ui.min_rect().left() - 8.0, turn_top - 4.0),
                                     Pos2::new(
@@ -826,7 +1019,19 @@ pub fn show(
 
     // Smooth top-edge gradient fade scrim + subtle elevation shadow dissolving scrolled messages
     // cleanly under the top border of the rounded workspace island (pointer-event transparent).
-    paint_top_scroll_scrim(ui.painter(), scroll_rect, show_rail, out.state.offset.y);
+    let column_x = egui::Rangef::new(
+        scroll_rect.left() + inner_side_pad,
+        scroll_rect.left() + inner_side_pad + inner_col_w,
+    );
+    paint_top_scroll_scrim(
+        ui.painter(),
+        scroll_rect,
+        column_x,
+        show_rail,
+        out.state.offset.y,
+    );
+    let below_px = (out.content_size.y - out.inner_rect.height() - out.state.offset.y).max(0.0);
+    paint_bottom_scroll_scrim(ui.painter(), scroll_rect, column_x, show_rail, below_px);
 
     // Semantic Turn Rail on the right side of the `#08090D` chat well.
     if show_rail {
@@ -1551,7 +1756,7 @@ fn assistant_message(
                 None
             };
             let text = live.unwrap_or_else(|| placeholder_fallback(&msg.text).to_string());
-            flame::paint_live_flame_pill(ui, &text, elapsed_secs, crate::motion::reduce_motion());
+            working::paint_working_pill(ui, &text, elapsed_secs, crate::motion::reduce_motion());
         } else if msg.is_steer_segment() {
             ui.add(
                 Label::new(
@@ -2020,7 +2225,7 @@ pub fn humanize_tool_step(step: &ChatToolStep) -> String {
 }
 
 /// What the active turn is doing right now, rendered inside the live flame capsule pill
-/// (elapsed duration is rendered separately by `flame::paint_live_flame_pill` as secondary
+/// (elapsed duration is rendered separately by `working::paint_working_pill` as secondary
 /// metadata on the right). Returns `None` once the run is no longer in a turn.
 pub fn live_status_line(
     run: &LiveRun,
@@ -2545,6 +2750,202 @@ mod tests {
         let long = format!("I'll investigate the crash. {}", "x".repeat(280));
         assert!(!promise_closer_text(&long));
         assert!(!promise_closer_text(""));
+    }
+
+    /// Content height of the transcript after rendering `msgs` for a couple of frames.
+    fn content_height(msgs: &[ChatMessage], state: &mut StreamState, time: f64) -> f32 {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        for frame in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time + frame as f64 * 0.016),
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(900.0, 2000.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            msgs,
+                            StreamGeom {
+                                col_w: 760.0,
+                                side_pad: 50.0,
+                            },
+                            state,
+                        );
+                    });
+                },
+            );
+        }
+        state.last_content_h
+    }
+
+    #[test]
+    fn live_turn_height_is_steady_across_frames_when_nothing_changes() {
+        let user = ChatMessage::local("user", "run the tests");
+        let mut running = ChatMessage::local("assistant", "Running model...");
+        running.status = Some("running".into());
+        let msgs = [user, running];
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut state = StreamState::default();
+        let mut heights = Vec::new();
+        for frame in 0..60 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(frame as f64 * 0.016),
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(900.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            &msgs,
+                            StreamGeom {
+                                col_w: 760.0,
+                                side_pad: 50.0,
+                            },
+                            &mut state,
+                        );
+                    });
+                },
+            );
+            heights.push(state.last_content_h);
+        }
+        let settled = heights[5];
+        let last = *heights.last().unwrap();
+        assert!(
+            (last - settled).abs() < 0.5,
+            "a live turn must not keep growing frame after frame: {settled} -> {last}"
+        );
+    }
+
+    #[test]
+    fn live_turn_never_gets_shorter_while_it_streams_and_reveals() {
+        let user = ChatMessage::local("user", "why does the layout jump?");
+        let mut running = ChatMessage::local("assistant", "Running model...");
+        running.status = Some("running".into());
+        running.thinking = vec![crate::chat::client::ThinkingSegment {
+            round: 1,
+            text: "Reading the stream and timeline layout code to see what changes height. "
+                .repeat(8),
+            duration_ms: Some(2_000),
+        }];
+        let mut state = StreamState::default();
+        let live_h = content_height(&[user.clone(), running.clone()], &mut state, 1.0);
+
+        // The same turn becomes final with a short answer that starts revealing word by word;
+        // the long round collapses in the same frame.
+        let mut done = running.clone();
+        done.status = Some("final".into());
+        done.text = "Fixed: the live round now keeps a fixed height while it streams.".into();
+        let revealing_h = content_height(&[user, done], &mut state, 1.1);
+        assert!(
+            revealing_h + 0.5 >= live_h,
+            "transcript shrank while the turn was still revealing: {live_h} -> {revealing_h}"
+        );
+    }
+
+    #[test]
+    fn live_turn_floor_holds_a_brief_dip_then_eases_the_slack_out() {
+        let mut f = LiveTurnFloor::new("turn:1".into(), 0.0, 0.0);
+        assert!(!f.update(600.0, 0.0));
+        // Content drops (a tall group collapses): the height is held at first...
+        let mut t = 0.0;
+        while t < LIVE_FLOOR_HOLD_S - 0.05 {
+            t += 0.016;
+            assert!(f.update(200.0, t));
+            assert_eq!(f.h, 600.0, "a brief dip must be held at t={t}");
+        }
+        // ...then released smoothly (no single-frame snap) down to the content.
+        let mut prev = f.h;
+        let mut max_step = 0.0_f32;
+        for _ in 0..120 {
+            t += 0.016;
+            f.update(200.0, t);
+            max_step = max_step.max(prev - f.h);
+            prev = f.h;
+        }
+        assert_eq!(f.h, 200.0, "lasting slack must be released");
+        assert!(max_step < 100.0, "release must ease, not snap: {max_step}");
+        // Growth is taken at once and resets the hold.
+        assert!(!f.update(700.0, t + 0.016));
+        assert_eq!(f.h, 700.0);
+        assert_eq!(f.slack_since, None);
+    }
+
+    fn running_turn_with_steps(status: &str) -> [ChatMessage; 2] {
+        let user = ChatMessage::local("user", "read the files");
+        let mut running = ChatMessage::local("assistant", "Running model...");
+        running.status = Some("running".into());
+        running.tool_steps = (0..14)
+            .map(|n| ChatToolStep {
+                name: format!("workspace_read_{n}"),
+                status: Some(status.into()),
+                ..Default::default()
+            })
+            .collect();
+        [user, running]
+    }
+
+    #[test]
+    fn running_tool_batch_does_not_expand_the_live_turn() {
+        // Auto-opening the group while a batch ran grew the turn by a row per step and snapped
+        // it shut when the batch finished.
+        let running_h = content_height(
+            &running_turn_with_steps("running"),
+            &mut StreamState::default(),
+            1.0,
+        );
+        let done_h = content_height(
+            &running_turn_with_steps("ok"),
+            &mut StreamState::default(),
+            1.0,
+        );
+        assert!(
+            (running_h - done_h).abs() < 1.0,
+            "a running batch changed the turn height: {running_h} vs {done_h}"
+        );
+    }
+
+    #[test]
+    fn live_turn_does_not_keep_blank_space_after_it_gets_shorter() {
+        let msgs = running_turn_with_steps("ok");
+        let mut state = StreamState::default();
+        // The user opens the tool group mid-stream, then closes it again.
+        state.expanded_groups.insert("tools:idx:1".into());
+        let tall_h = content_height(&msgs, &mut state, 1.0);
+        state.expanded_groups.clear();
+        let held_h = content_height(&msgs, &mut state, 1.05);
+        assert!(
+            held_h + 0.5 >= tall_h,
+            "a momentary dip must be held: {tall_h} -> {held_h}"
+        );
+        let mut settled_h = held_h;
+        for step in 0..150 {
+            settled_h = content_height(&msgs, &mut state, 1.1 + step as f64 * 0.016);
+        }
+        let natural_h = content_height(&msgs, &mut StreamState::default(), 10.0);
+        assert!(
+            tall_h - natural_h > 100.0,
+            "fixture must actually shrink: {tall_h} -> {natural_h}"
+        );
+        assert!(
+            (settled_h - natural_h).abs() < 2.0,
+            "blank space stayed under the live turn: settled {settled_h}, content {natural_h}"
+        );
     }
 
     fn painted_lines(msg: &ChatMessage, state: &mut StreamState) -> Vec<String> {
@@ -3493,7 +3894,13 @@ mod tests {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE)
                         .show(ctx, |ui| {
-                            paint_top_scroll_scrim(ui.painter(), viewport, show_rail, offset_y);
+                            paint_top_scroll_scrim(
+                                ui.painter(),
+                                viewport,
+                                viewport.x_range(),
+                                show_rail,
+                                offset_y,
+                            );
                         });
                 },
             );
@@ -3565,5 +3972,195 @@ mod tests {
             .map(|v| v.pos.x)
             .fold(f32::NEG_INFINITY, f32::max);
         assert!((rail_max_x - viewport.right()).abs() < 0.1);
+    }
+
+    #[test]
+    fn bottom_scroll_scrim_fades_above_the_composer_only_when_more_is_below() {
+        let viewport = Rect::from_min_size(Pos2::new(10.0, 40.0), Vec2::new(600.0, 400.0));
+        let column = viewport.x_range();
+        let render = |below: f32| -> Vec<egui::epaint::Mesh> {
+            let ctx = egui::Context::default();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            paint_bottom_scroll_scrim(
+                                ui.painter(),
+                                viewport,
+                                column,
+                                false,
+                                below,
+                            );
+                        });
+                },
+            );
+            out.shapes
+                .into_iter()
+                .filter_map(|c| match c.shape {
+                    egui::Shape::Mesh(m) => Some((*m).clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert!(
+            render(0.0).is_empty(),
+            "no bottom scrim while the view sits at the newest message"
+        );
+
+        let scrolled = render(120.0);
+        assert_eq!(scrolled.len(), 2, "fade + soft shadow when more is below");
+        let fade = &scrolled[0];
+        let ys: Vec<f32> = fade.vertices.iter().map(|v| v.pos.y).collect();
+        let max_y = ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let min_y = ys.iter().cloned().fold(f32::INFINITY, f32::min);
+        assert!((max_y - viewport.bottom()).abs() < 0.1);
+        assert!((min_y - (viewport.bottom() - TOP_FADE_H)).abs() < 0.1);
+        // Opaque WELL_BG at the bottom edge, clear at the top of the band.
+        assert_eq!(fade.vertices.first().unwrap().color, palette::WELL_BG);
+        assert_eq!(fade.vertices.last().unwrap().color.a(), 0);
+        let max_x = fade
+            .vertices
+            .iter()
+            .map(|v| v.pos.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_x <= viewport.right() - SCROLLBAR_CLEARANCE + 0.1);
+    }
+
+    #[test]
+    fn transcript_blocks_stay_within_the_column_even_with_a_long_link() {
+        // At a wide window a long markdown link was laid out as one non-wrapping label; egui
+        // grew the column to fit it and every later block (tool group, round rows) ran ~80 pt
+        // past the composer's right edge.
+        let user = ChatMessage::local("user", "summarize the risks");
+        let mut done = ChatMessage::local(
+            "assistant",
+            &format!(
+                "Risk: [{}](https://example.com/very/long) and the rest of the sentence.",
+                "at the exact end of the prefix and counts lines for code fences ".repeat(3)
+            ),
+        );
+        done.status = Some("final".into());
+        done.tool_steps = vec![
+            ChatToolStep {
+                name: "workspace_read".into(),
+                status: Some("ok".into()),
+                ..Default::default()
+            },
+            ChatToolStep {
+                name: "workspace_grep".into(),
+                status: Some("error".into()),
+                ..Default::default()
+            },
+        ];
+        let msgs = [user, done];
+        let (col_w, side_pad) = (840.0, 300.0);
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut state = StreamState::default();
+        let mut panel_left = 0.0;
+        let mut out = None;
+        for _ in 0..3 {
+            // Show the whole answer, not the first words of its reveal.
+            state.reveal.finish_key("idx:1");
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        panel_left = ui.max_rect().left();
+                        show(ui, &t, "s", &msgs, StreamGeom { col_w, side_pad }, &mut state);
+                    });
+                },
+            ));
+        }
+        let out = out.unwrap();
+        let col_l = panel_left + side_pad;
+        let col_r = col_l + col_w;
+        let mut checked = 0;
+        for c in &out.shapes {
+            let rect = match &c.shape {
+                egui::Shape::Rect(r) => r.rect,
+                egui::Shape::Text(ts) => ts.visual_bounding_rect(),
+                _ => continue,
+            };
+            // Only transcript content (starts inside the column); the rail sits to the right.
+            if rect.left() < col_l - 4.0 || rect.left() > col_r || !rect.is_positive() {
+                continue;
+            }
+            let visible = rect.intersect(c.clip_rect);
+            if !visible.is_positive() {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                visible.right() <= col_r + SCRIM_COLUMN_MARGIN + 0.5,
+                "block at x {:.0}..{:.0} runs past the column (..{col_r:.0})",
+                visible.left(),
+                visible.right()
+            );
+        }
+        assert!(checked > 10, "expected transcript shapes, got {checked}");
+        let painted = format!("{:?}", out.shapes);
+        assert!(painted.contains("sentence."), "answer must be fully shown");
+        let group_row = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Rect(r) => {
+                r.fill == palette::SURFACE_1 && (r.rect.right() - col_r).abs() < 0.5
+            }
+            _ => false,
+        });
+        assert!(group_row, "tool group row should end exactly at the column edge");
+    }
+
+    #[test]
+    fn scroll_scrims_stay_within_the_text_column() {
+        // Wide window: an 840 pt column centred in a 1500 pt viewport leaves empty gutters
+        // that must not get a dark band.
+        let viewport = Rect::from_min_size(Pos2::new(0.0, 40.0), Vec2::new(1500.0, 600.0));
+        let column = egui::Rangef::new(330.0, 1170.0);
+        let ctx = egui::Context::default();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 800.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        paint_top_scroll_scrim(ui.painter(), viewport, column, true, 80.0);
+                        paint_bottom_scroll_scrim(ui.painter(), viewport, column, true, 80.0);
+                    });
+            },
+        );
+        let meshes: Vec<_> = out
+            .shapes
+            .into_iter()
+            .filter_map(|c| match c.shape {
+                egui::Shape::Mesh(m) => Some((*m).clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(meshes.len(), 4, "top and bottom fade + shadow");
+        for m in &meshes {
+            for v in &m.vertices {
+                assert!(
+                    v.pos.x >= column.min - SCRIM_COLUMN_MARGIN - 0.1
+                        && v.pos.x <= column.max + SCRIM_COLUMN_MARGIN + 0.1,
+                    "scrim painted into the gutter at x={}",
+                    v.pos.x
+                );
+            }
+            let min_x = m.vertices.iter().map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
+            let max_x = m.vertices.iter().map(|v| v.pos.x).fold(f32::NEG_INFINITY, f32::max);
+            assert!(min_x <= column.min && max_x >= column.max, "scrim must cover the column");
+        }
     }
 }
