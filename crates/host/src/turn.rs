@@ -655,48 +655,92 @@ fn is_fix_cue(word: &str) -> bool {
     )
 }
 
-/// The reply still asks to use tools. A finished sentence that only mentions "the fix" does not.
+/// The reply still asks to use tools. A finished sentence that only mentions "the fix" does not,
+/// and neither does a description that happens to use an intent verb ("text reading ORCHID").
 fn closer_asks_for_tools(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let words = closer_words(trimmed);
-    if words.is_empty() {
+    let total = closer_words(trimmed).len();
+    if total == 0 {
         return false;
     }
-    // For longer replies, only inspect the trailing paragraph/window so an
-    // earlier narrative in a final summary does not trigger a continuation,
-    // while a longer plan that ends with "Next, I'll patch ..." still resumes.
-    let tail_words: Vec<String> = if words.len() > 80 {
-        let last_para = trimmed
+    // For longer replies, only inspect the trailing paragraph (or its last sentences) so an
+    // earlier narrative in a final summary does not trigger a continuation, while a longer
+    // plan that ends with "Next, I'll patch ..." still resumes.
+    let tail = if total > 80 {
+        trimmed
             .rsplit("\n\n")
             .find(|p| !p.trim().is_empty())
-            .unwrap_or(trimmed);
-        let para_words = closer_words(last_para);
-        if para_words.len() <= 80 {
-            para_words
-        } else {
-            words[words.len() - 60..].to_vec()
-        }
+            .unwrap_or(trimmed)
     } else {
-        words
+        trimmed
     };
-    if tail_words.iter().any(|w| is_in_progress_intent_word(w)) {
-        return true;
+    let mut sentences: Vec<Vec<String>> = closer_sentences(tail);
+    if total > 80 {
+        let mut kept = 0;
+        let mut cut = sentences.len();
+        while cut > 0 && kept < 60 {
+            cut -= 1;
+            kept += sentences[cut].len();
+        }
+        sentences.drain(..cut);
     }
-    let has_action = tail_words.iter().any(|w| is_action_intent_word(w));
-    if !has_action {
-        return false;
-    }
-    if tail_words.len() <= 4 {
-        if let Some(fix_at) = tail_words.iter().position(|w| w == "fix") {
-            if fix_at == 0 || (fix_at == 1 && is_fix_cue(&tail_words[0])) {
+    let tail_len: usize = sentences.iter().map(Vec::len).sum();
+    if tail_len <= 4 {
+        let words: Vec<&String> = sentences.iter().flatten().collect();
+        if let Some(fix_at) = words.iter().position(|w| *w == "fix") {
+            if fix_at == 0 || (fix_at == 1 && is_fix_cue(words[0])) {
                 return true;
             }
         }
     }
-    tail_words.iter().any(|w| is_fix_cue(w))
+    sentences.iter().any(|s| sentence_asks_for_tools(s))
+}
+
+/// Sentences of `text` as lowercase words.
+fn closer_sentences(text: &str) -> Vec<Vec<String>> {
+    text.split(['.', '!', '?', ';', ':', '\n'])
+        .map(closer_words)
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Words that put an in-progress verb in the speaker's own voice ("I'm reading", "now
+/// checking", "still fixing").
+fn is_progress_subject(word: &str) -> bool {
+    is_fix_cue(word)
+        || matches!(
+            word,
+            "i" | "m"
+                | "am"
+                | "we"
+                | "re"
+                | "are"
+                | "now"
+                | "still"
+                | "currently"
+                | "be"
+                | "start"
+                | "starting"
+                | "begin"
+                | "keep"
+                | "then"
+                | "first"
+        )
+}
+
+fn sentence_asks_for_tools(words: &[String]) -> bool {
+    let progress = words.iter().enumerate().any(|(i, w)| {
+        is_in_progress_intent_word(w)
+            && (i == 0
+                || words[i.saturating_sub(2)..i]
+                    .iter()
+                    .any(|p| is_progress_subject(p)))
+    });
+    progress
+        || (words.iter().any(|w| is_action_intent_word(w)) && words.iter().any(|w| is_fix_cue(w)))
 }
 
 fn value_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -4711,6 +4755,8 @@ mod tests {
             "I will fix this",
             "Let me verify the build",
             "Still fixing the crash",
+            "I'm reading the attached file now.",
+            "The image is blurry. Checking the original next.",
         ] {
             assert!(closer_asks_for_tools(text), "{text}");
             assert_eq!(
@@ -4729,6 +4775,9 @@ mod tests {
             "Compiles; stopping.",
             "scripted provider: script complete",
             "Regression test and fix are both in.",
+            "A solid red background, bold yellow text reading ORCHID 7731 on the left, and a green circle.",
+            "The banner shows a man looking at the sea; the caption says opening night.",
+            "The file covers building and running the app.",
         ] {
             assert!(!closer_asks_for_tools(text), "{text}");
             assert_eq!(

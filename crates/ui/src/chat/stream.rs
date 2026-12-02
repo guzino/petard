@@ -1141,7 +1141,14 @@ fn message(
 /// A minimized window reports a column of 0 or a few points. The 48 pt floor must
 /// not sit above that ceiling: `f32::clamp` panics when `min > max`.
 /// One sent attachment under a user bubble: image or file glyph, name, size.
-fn attachment_chip(ui: &mut Ui, a: &super::client::ChatAttachmentMeta) -> egui::Response {
+/// One sent-attachment chip. `id` is stable per message and chip, so a press that began on
+/// another widget (the composer's Send button, a shelf chip that just went away) can never
+/// complete as a click here once this chip appears under the pointer.
+fn attachment_chip(
+    ui: &mut Ui,
+    id: egui::Id,
+    a: &super::client::ChatAttachmentMeta,
+) -> egui::Response {
     let label = clip(&a.label, 28);
     let size = if a.bytes > 0 {
         super::chips::human_bytes(a.bytes as usize)
@@ -1163,8 +1170,8 @@ fn attachment_chip(ui: &mut Ui, a: &super::client::ChatAttachmentMeta) -> egui::
                 .x
         }) + 6.0
     };
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(text_w + size_w + 32.0, 22.0), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(text_w + size_w + 32.0, 22.0), Sense::hover());
+    let resp = ui.interact(rect, id, Sense::click());
     let hovered = resp.hovered();
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -1415,8 +1422,10 @@ fn user_message(
                 egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
                 |ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                    for a in msg.attachments.iter().rev() {
-                        if attachment_chip(ui, a).clicked() {
+                    for (i, a) in msg.attachments.iter().enumerate().rev() {
+                        let id = egui::Id::new(("chat_sent_attachment", key, i));
+                        // Pointer clicks only: the Enter that sent the message must not open it.
+                        if attachment_chip(ui, id, a).clicked_by(egui::PointerButton::Primary) {
                             state
                                 .pending_actions
                                 .push(StreamAction::OpenAttachment(a.clone()));
