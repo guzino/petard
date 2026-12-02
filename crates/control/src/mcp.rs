@@ -16,7 +16,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -221,6 +221,9 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "evaluate"
             | "runtime_info"
             | "restore_snapshot"
+            | "backtrace"
+            | "lookup_symbol"
+            | "read_output"
     )
 }
 
@@ -288,13 +291,14 @@ pub fn tool_schemas() -> Value {
     json!([
         {
             "name": "launch",
-            "description": "Launch a binary under ptrace. Returns pid and initial memory maps.",
+            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Returns pid and initial memory maps.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "binary": { "type": "string", "description": "Path to executable inside the sandbox" },
+                    "binary": { "type": "string", "description": "Executable path inside the sandbox; relative to cwd when not absolute" },
                     "args": { "type": "array", "items": { "type": "string" }, "default": [] },
-                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} }
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
+                    "cwd": { "type": "string", "description": "Working directory; relative to the project root. Default: the project root" }
                 },
                 "required": ["binary"]
             }
@@ -325,7 +329,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "continue",
-            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason.",
+            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -344,7 +348,7 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "addr": { "type": "integer", "description": "Start address (integer)" },
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line" },
                     "len": { "type": "integer", "description": "Byte length" }
                 },
                 "required": ["addr", "len"]
@@ -352,11 +356,11 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "write_memory",
-            "description": "Write target memory from hex-encoded bytes. For wrong live values / traps: call this to prove golden under the debugger BEFORE workspace_write. Live patch proves a fix only for this process; you must still promote with workspace_write and call project before ending the turn.",
+            "description": "Write target memory from hex-encoded bytes. For wrong live values / traps: call this to prove the fix under the debugger BEFORE editing source. A live patch proves a fix only for this process; you must still promote it to source (workspace_patch or workspace_write), build and test, and call project before ending the turn.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "addr": { "type": "integer" },
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line" },
                     "data": { "type": "string", "description": "Hex-encoded bytes" }
                 },
                 "required": ["addr", "data"]
@@ -364,7 +368,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "get_regs",
-            "description": "Get general-purpose registers (x86_64).",
+            "description": "Get general-purpose registers (x86_64) and pc_location (symbol+off (file:line) of rip).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -380,14 +384,43 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "set_breakpoint",
-            "description": "Plant a breakpoint at addr. kind=software (int3, default) or hardware (DR0..DR3, max 4 on x86_64).",
+            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line or address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "addr": { "type": "integer" },
-                    "kind": { "type": "string", "enum": ["software", "hardware"], "default": "software" }
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line" },
+                    "kind": { "type": "string", "enum": ["software", "hardware", "watch_write", "watch_rw"], "default": "software" },
+                    "len": { "type": "integer", "enum": [1, 2, 4, 8], "description": "Watchpoint length in bytes (default 8)" }
                 },
                 "required": ["addr"]
+            }
+        },
+        {
+            "name": "backtrace",
+            "description": "Call stack of the stopped target: each frame's pc with symbol+off (file:line). Unwinds with .eh_frame rules, falling back to frame pointers.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "max_frames": { "type": "integer", "default": 32 } }
+            }
+        },
+        {
+            "name": "lookup_symbol",
+            "description": "Resolve symbols in the live target. An address returns its symbol+off and file:line; a name, symbol+off or file:line returns its runtime address (PIE base applied); any other text searches symbol names.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "default": 20 }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "read_output",
+            "description": "Tail of the launched target's captured stdout and stderr (also after it exits).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "max_bytes": { "type": "integer", "default": 4096 } }
             }
         },
         {
@@ -764,7 +797,17 @@ pub(crate) async fn call_tool_with_meta(
                             .collect()
                     })
                     .unwrap_or_default();
-                app.session.launch(binary, &arg_list, &env_map)
+                let root = app.review.project_root().map(Path::to_path_buf);
+                let cwd = match (args.get("cwd").and_then(|v| v.as_str()), root) {
+                    (Some(dir), Some(root)) if Path::new(dir).is_relative() => Some(root.join(dir)),
+                    (Some(dir), _) => Some(PathBuf::from(dir)),
+                    (None, root) => root.filter(|r| r.is_dir()),
+                };
+                if let Some(dir) = cwd.as_deref().filter(|d| !d.is_dir()) {
+                    anyhow::bail!("cwd is not a directory: {}", dir.display());
+                }
+                app.session
+                    .launch(binary, &arg_list, &env_map, cwd.as_deref())
             }
             "attach" => {
                 let pid =
@@ -780,10 +823,7 @@ pub(crate) async fn call_tool_with_meta(
             "step" => app.session.step(),
             "step_over" => app.session.step_over(),
             "read_memory" => {
-                let addr = args
-                    .get("addr")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| anyhow::anyhow!("addr required"))?;
+                let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
                 let len = args
                     .get("len")
                     .and_then(|v| v.as_u64())
@@ -817,10 +857,7 @@ pub(crate) async fn call_tool_with_meta(
                 Ok(val)
             }
             "write_memory" => {
-                let addr = args
-                    .get("addr")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| anyhow::anyhow!("addr required"))?;
+                let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
                 let data = args
                     .get("data")
                     .and_then(|v| v.as_str())
@@ -871,15 +908,38 @@ pub(crate) async fn call_tool_with_meta(
                 app.session.set_regs(&regs)
             }
             "set_breakpoint" => {
-                let addr = args
-                    .get("addr")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| anyhow::anyhow!("addr required"))?;
+                let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
                 let kind = args
                     .get("kind")
                     .and_then(|v| v.as_str())
                     .unwrap_or("software");
-                app.session.set_breakpoint_kind(addr, kind)
+                let len = match args.get("len").and_then(|v| v.as_u64()) {
+                    Some(n) => Some(u8::try_from(n).context("len must be 1, 2, 4 or 8")?),
+                    None => None,
+                };
+                app.session.set_breakpoint(addr, kind, len)
+            }
+            "backtrace" => {
+                let max = args
+                    .get("max_frames")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(32) as usize;
+                app.session.backtrace(max)
+            }
+            "lookup_symbol" => {
+                let query = args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("query required"))?;
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                app.session.lookup_symbol(query, limit)
+            }
+            "read_output" => {
+                let max = args
+                    .get("max_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(4096) as usize;
+                app.session.read_output(max)
             }
             "remove_breakpoint" => {
                 let id = args
