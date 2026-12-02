@@ -243,7 +243,15 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
 - **Dialogs:** `shell::themed_modal` (or `shell::modal_chrome` inside `modal_shell_frame` for a
   dialog that owns its own scrim): `SHELL_BG` shell, 44 pt header with the 15 pt title and a
   vector close X, the body in an inset `bg_island` island. Confirmations put the danger action
-  right, then Cancel. Never ship a bare egui `Window` or a bordered `bg_panel` card.
+  right, then Cancel. Never ship a bare egui `Window` or a bordered `bg_panel` card. A dialog
+  with its own body layout (Settings' rail + island) still takes its header from
+  `shell::modal_header`. Every dialog, flow sheet and drawer dims the window with the one
+  `shell::MODAL_BACKDROP`.
+- **Popovers, menus and toasts:** `shell::popover_frame(margin)`: `SHELL_BG`, island radius,
+  no border or shadow (the transport Stop/Reset/step-mode popovers, the File and recent-projects
+  menus, the memory guard and graph-node popovers, the settings toast). A toast marks its tone
+  with a dot, not a colored border. The composer's `/`, `@` and model menus keep the Agents chat
+  palette (`SURFACE_2` card).
 - **Movable popups:** every dialog and popover moves by dragging its header
   (`shell::popup_drag_handle`, offset from `popup_offset` / `keyed_popup_offset`); the header's
   buttons stay clickable on top of the handle. Anchored popovers (graph node, memory guard)

@@ -638,6 +638,31 @@ mod tests {
     use super::*;
     use crate::entry::sheet::JobPhase;
 
+    #[test]
+    fn open_project_local_tab_renders_borderless_at_every_width() {
+        use crate::widgets::overlay_test as ot;
+        let t = Tokens::default();
+        let env = FlowEnv::test();
+        for width in ot::TIERS {
+            let ctx = ot::context();
+            let mut flow = super::super::Flow::Open(OpenProjectFlow::new(OpenTab::Local));
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(ctx.run(ot::input(width, 760.0), |ctx| {
+                    flow.show(ctx, &t, &env);
+                }));
+            }
+            let out = out.unwrap();
+            ot::assert_fits(&out, width, "Open Project");
+            assert!(
+                ot::assert_borderless(&out, "Open Project") >= 1,
+                "sheet shell at {width}"
+            );
+            let texts = ot::texts(&out);
+            assert!(texts.iter().any(|s| s == TAB_LOCAL), "{width}: {texts:?}");
+        }
+    }
+
     fn list() -> ProjectList {
         ProjectList {
             active_project_id: Some("p-a".into()),

@@ -11,9 +11,7 @@ use super::live::GuardStatus;
 use crate::chat::palette;
 use crate::shell::{self, SegmentOption, TextInputOptions};
 use crate::theme::Tokens;
-use eframe::egui::{
-    self, Align2, CornerRadius, Frame, Id, Key, Order, Pos2, Rect, RichText, Sense, Stroke, Vec2,
-};
+use eframe::egui::{self, Align2, Id, Key, Order, Pos2, Rect, RichText, Sense, Vec2};
 use serde_json::{json, Value};
 
 /// Mirrors the control's `MAX_MEMORY_CONSTRAINT_LEN`.
@@ -244,25 +242,20 @@ pub fn draw_guard_popover(
         .fixed_pos(pos + offset)
         .pivot(Align2::LEFT_TOP)
         .show(ctx, |ui| {
-            Frame::NONE
-                .fill(t.bg_chrome)
-                .stroke(Stroke::new(1.0_f32, shell::CONTROL_BORDER))
-                .corner_radius(CornerRadius::same(shell::CONTROL_RADIUS + 3))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    let inner = w - 20.0;
-                    ui.set_width(inner);
-                    ui.set_max_width(inner);
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    // The title and target lines drag the popover; the fields sit on top.
-                    let band = Rect::from_min_size(
-                        ui.max_rect().min - Vec2::splat(10.0),
-                        Vec2::new(w, 10.0 + 36.0),
-                    );
-                    shell::popup_drag_handle(ui, pop_id, band);
-                    ui.style_mut().interaction.selectable_labels = false;
-                    draw_form(ui, t, pop, inner, status, &mut outcome);
-                });
+            shell::popover_frame(egui::Margin::same(10)).show(ui, |ui| {
+                let inner = w - 20.0;
+                ui.set_width(inner);
+                ui.set_max_width(inner);
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                // The title and target lines drag the popover; the fields sit on top.
+                let band = Rect::from_min_size(
+                    ui.max_rect().min - Vec2::splat(10.0),
+                    Vec2::new(w, 10.0 + 36.0),
+                );
+                shell::popup_drag_handle(ui, pop_id, band);
+                ui.style_mut().interaction.selectable_labels = false;
+                draw_form(ui, t, pop, inner, status, &mut outcome);
+            });
         });
     pop.last_rect = Some(area.response.rect);
     outcome

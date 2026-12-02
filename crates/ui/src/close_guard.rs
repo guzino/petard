@@ -396,6 +396,42 @@ mod tests {
     use super::*;
     use crate::transport::{PauseBoundary, PauseInfo, PauseReason, RunSnapshot};
 
+    #[test]
+    fn close_guard_dialog_renders_borderless_at_every_width() {
+        use crate::widgets::overlay_test as ot;
+        let t = Tokens::default();
+        let session = crate::app_state::GuardSession {
+            kind: GuardKind::Exit,
+            facts: GuardFacts {
+                draft_chars: 5,
+                queued_messages: 2,
+                ..facts()
+            },
+            choice: GuardChoice::Proceed,
+            phase: crate::app_state::GuardPhase::Asking,
+            focus_cancel: false,
+        };
+        let heading = title(GuardKind::Exit, Some("demo"));
+        for width in ot::TIERS {
+            let ctx = ot::context();
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(ctx.run(ot::input(width, 700.0), |ctx| {
+                    let _ = show_dialog(ctx, &t, &session, Some("demo"));
+                }));
+            }
+            let out = out.unwrap();
+            ot::assert_fits(&out, width, "Close/Exit guard");
+            assert!(
+                ot::assert_borderless(&out, "Close/Exit guard") >= 1,
+                "dialog shell at {width}"
+            );
+            let texts = ot::texts(&out);
+            assert!(texts.contains(&heading), "{width}: {texts:?}");
+            assert!(texts.iter().any(|s| s == "Cancel"), "{width}: {texts:?}");
+        }
+    }
+
     fn facts() -> GuardFacts {
         GuardFacts::default()
     }

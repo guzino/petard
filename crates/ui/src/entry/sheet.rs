@@ -8,7 +8,7 @@ use crate::shell::{self, SegmentOption, TextInputOptions};
 use crate::shortcuts;
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Color32, Id, Key, Layout, Modifiers, Response, RichText, Sense, Ui, Vec2,
+    self, Align, Align2, Id, Key, Layout, Modifiers, Response, RichText, Sense, Ui, Vec2,
 };
 use std::hash::Hash;
 
@@ -157,8 +157,7 @@ pub fn show<R>(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            ui.painter().rect_filled(rect, 0.0, shell::MODAL_BACKDROP);
         });
 
     let width = SHEET_W.min(screen.width() - 2.0 * SHEET_MARGIN).max(0.0);
@@ -283,7 +282,11 @@ pub(crate) fn rect_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::ep
 
 /// A kit control frame at `rect`: `fill` at rest plus the 1 pt `CONTROL_BORDER` (test helper).
 #[cfg(test)]
-pub(crate) fn has_kit_frame(rects: &[egui::epaint::RectShape], fill: Color32, height: f32) -> bool {
+pub(crate) fn has_kit_frame(
+    rects: &[egui::epaint::RectShape],
+    fill: egui::Color32,
+    height: f32,
+) -> bool {
     rects.iter().any(|f| {
         f.fill == fill
             && (f.rect.height() - height).abs() < 0.5
@@ -685,7 +688,7 @@ mod tests {
 
         // Verify paint order: scrim rect must paint BEFORE the sheet card (bg_panel).
         let mut flat_rects = Vec::new();
-        fn collect_rects(shape: &egui::Shape, out: &mut Vec<(Rect, Color32)>) {
+        fn collect_rects(shape: &egui::Shape, out: &mut Vec<(Rect, egui::Color32)>) {
             match shape {
                 egui::Shape::Rect(rs) => out.push((rs.rect, rs.fill)),
                 egui::Shape::Vec(vs) => {

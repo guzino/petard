@@ -2823,7 +2823,7 @@ fn draw_activity_history(ctx: &egui::Context, t: &Tokens, bar: &mut BottomBarSta
         .pivot(egui::Align2::RIGHT_BOTTOM)
         .fixed_pos(pos)
         .show(ctx, |ui| {
-            popover_frame(t).show(ui, |ui| {
+            crate::shell::popover_frame(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(320.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(RichText::new("Recent activity").size(11.0).color(t.muted));
@@ -2944,7 +2944,7 @@ fn draw_open_overlay(
                 .pivot(egui::Align2::LEFT_BOTTOM)
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
-                    popover_frame(t).show(ui, |ui| {
+                    crate::shell::popover_frame(Margin::same(12)).show(ui, |ui| {
                         ui.set_min_width(292.0);
                         ui.set_max_width(320.0);
                         for mode in StepMode::ALL {
@@ -2980,7 +2980,7 @@ fn draw_open_overlay(
                 .pivot(egui::Align2::LEFT_BOTTOM)
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
-                    popover_frame(t).show(ui, |ui| {
+                    crate::shell::popover_frame(Margin::same(12)).show(ui, |ui| {
                         ui.set_max_width(360.0);
                         ui.label(
                             RichText::new("Reset session")
@@ -3067,7 +3067,7 @@ fn draw_open_overlay(
                 .pivot(egui::Align2::LEFT_BOTTOM)
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
-                    popover_frame(t).show(ui, |ui| {
+                    crate::shell::popover_frame(Margin::same(12)).show(ui, |ui| {
                         ui.set_max_width(370.0);
                         ui.label(
                             RichText::new(if active_turn {
@@ -3182,14 +3182,6 @@ fn draw_open_overlay(
             bar.close_overlay();
         }
     }
-}
-
-fn popover_frame(_t: &Tokens) -> Frame {
-    Frame::NONE
-        .fill(Color32::from_rgb(0x13, 0x17, 0x22))
-        .stroke(Stroke::new(1.0_f32, COLOR_CONTROL_BORDER_HOVER))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(12))
 }
 
 /// Popover action button: the shared kit button (chat control language).
@@ -3729,6 +3721,38 @@ mod tests {
             };
             let eff = trigger_play(&ctx, &mut bar, &store, &run, &dirty);
             assert_eq!(eff, TransportUiEffect::FocusComposer);
+        }
+    }
+
+    #[test]
+    fn stop_popover_renders_borderless_at_every_width() {
+        use crate::widgets::overlay_test as ot;
+        let t = Tokens::default();
+        let bar_ctx = BottomBarContext::default();
+        let dirty = Arc::new(AtomicBool::new(false));
+        for width in ot::TIERS {
+            let ctx = ot::context();
+            crate::theme::apply(&ctx, &t);
+            let view = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
+            let store = Arc::new(Mutex::new(RunControlStore {
+                view,
+                last_notice: None,
+            }));
+            let mut bar = BottomBarState::default();
+            bar.toggle_overlay(OpenOverlay::StopPopover);
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(ctx.run(ot::input(width, 800.0), |ctx| {
+                    let _ = show_bottom_bar(ctx, &t, &mut bar, &store, &dirty, &bar_ctx);
+                }));
+            }
+            let out = out.unwrap();
+            assert_eq!(bar.open_overlay, Some(OpenOverlay::StopPopover));
+            ot::assert_fits(&out, width, "Stop popover");
+            assert!(
+                ot::assert_borderless(&out, "Stop popover") >= 1,
+                "popover at {width}"
+            );
         }
     }
 

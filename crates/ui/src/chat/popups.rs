@@ -114,11 +114,8 @@ pub fn show_popup(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let resp = ui.allocate_response(screen.size(), Sense::click());
-            ui.painter().rect_filled(
-                screen,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(4, 5, 10, 178),
-            );
+            ui.painter()
+                .rect_filled(screen, CornerRadius::ZERO, crate::shell::MODAL_BACKDROP);
             if resp.clicked() {
                 out.close = true;
             }

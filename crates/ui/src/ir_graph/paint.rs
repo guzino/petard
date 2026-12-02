@@ -1056,70 +1056,65 @@ pub fn draw_selection_popover(
         .fixed_pos(rect.min + offset)
         .constrain(true)
         .show(ctx, |ui| {
-            Frame::NONE
-                .fill(t.bg_elevated)
-                .stroke(Stroke::new(1.0_f32, accent))
-                .corner_radius(8)
-                .inner_margin(Margin::same(POPOVER_PADDING as i8))
-                .show(ui, |ui| {
-                    // The title band drags the popover; registered first so the close
-                    // button stays on top of it.
-                    let band = Rect::from_min_size(
-                        ui.max_rect().min - Vec2::splat(POPOVER_PADDING),
-                        Vec2::new(POPOVER_WIDTH, POPOVER_PADDING + 24.0),
+            crate::shell::popover_frame(Margin::same(POPOVER_PADDING as i8)).show(ui, |ui| {
+                // The title band drags the popover; registered first so the close
+                // button stays on top of it.
+                let band = Rect::from_min_size(
+                    ui.max_rect().min - Vec2::splat(POPOVER_PADDING),
+                    Vec2::new(POPOVER_WIDTH, POPOVER_PADDING + 24.0),
+                );
+                crate::shell::popup_drag_handle(ui, id, band);
+                ui.set_width(POPOVER_WIDTH - 2.0 * POPOVER_PADDING - 2.0);
+                ui.horizontal(|ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    ui.label(
+                        RichText::new(&card.display.title)
+                            .strong()
+                            .size(12.5)
+                            .color(title_color(t, accent))
+                            .extra_letter_spacing(0.6),
                     );
-                    crate::shell::popup_drag_handle(ui, id, band);
-                    ui.set_width(POPOVER_WIDTH - 2.0 * POPOVER_PADDING - 2.0);
-                    ui.horizontal(|ui| {
-                        ui.style_mut().interaction.selectable_labels = false;
-                        ui.label(
-                            RichText::new(&card.display.title)
-                                .strong()
-                                .size(12.5)
-                                .color(title_color(t, accent))
-                                .extra_letter_spacing(0.6),
-                        );
-                        badge(ui, accent, &card.display.badge);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if crate::shell::themed_icon_button(
-                                ui,
-                                t,
-                                "Close (Esc)",
-                                true,
-                                |p, c, col| {
-                                    crate::chat::palette::paint_glyph_icon(
-                                        p,
-                                        c,
-                                        crate::chat::palette::GlyphIcon::Close,
-                                        col,
-                                    )
-                                },
-                            )
-                            .clicked()
-                            {
-                                action = Some(PopoverAction::Close);
-                            }
-                        });
-                    });
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&card.display.primary)
-                                .monospace()
-                                .size(12.0)
-                                .color(t.ink),
+                    badge(ui, accent, &card.display.badge);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if crate::shell::themed_icon_button(
+                            ui,
+                            t,
+                            "Close (Esc)",
+                            true,
+                            |p, c, col| {
+                                crate::chat::palette::paint_glyph_icon(
+                                    p,
+                                    c,
+                                    crate::chat::palette::GlyphIcon::Close,
+                                    col,
+                                )
+                            },
                         )
-                        .wrap(),
-                    );
-                    ui.add_space(6.0);
-                    ScrollArea::vertical()
-                        .max_height(scroll_height)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            if let Some(a) = popover_body(ui, t, g, card) {
-                                action = Some(a);
-                            }
-                        });
+                        .clicked()
+                        {
+                            action = Some(PopoverAction::Close);
+                        }
+                    });
                 });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&card.display.primary)
+                            .monospace()
+                            .size(12.0)
+                            .color(t.ink),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                ScrollArea::vertical()
+                    .max_height(scroll_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if let Some(a) = popover_body(ui, t, g, card) {
+                            action = Some(a);
+                        }
+                    });
+            });
         });
 
     let rect = shown.response.rect;
