@@ -504,6 +504,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "lookup_symbol"
             | "read_output"
             | "select_thread"
+            | "hit_summary"
+            | "type_layout"
     )
 }
 
@@ -583,6 +585,7 @@ pub fn tool_allowed_for_role(
                 | "snapshot_ir_delta"
                 | "list_memory_guards"
                 | "terminal"
+                | "sweep"
         ),
         AgentRole::Verifier => matches!(
             tool_name,
@@ -597,6 +600,7 @@ pub fn tool_allowed_for_role(
                 | "snapshot_ir_delta"
                 | "list_memory_guards"
                 | "terminal"
+                | "sweep"
         ),
     }
 }

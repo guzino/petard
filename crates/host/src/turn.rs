@@ -2211,14 +2211,20 @@ async fn model_turn_inner(
                         .iter()
                         .any(|t| provider::is_workspace_write_tool(t));
                     let has_wm = turn_tools.iter().any(|t| t == "write_memory");
-                    if has_launch && has_ww && !has_wm {
+                    // A logic or accounting fix verified by experiments has no live value
+                    // to patch; do not push write_memory on it (#315).
+                    let verifying_logic = turn_tools
+                        .iter()
+                        .any(|t| t == "sweep" || t == "record_test");
+                    if has_launch && has_ww && !has_wm && !verifying_logic {
                         tracing::info!("host mid-turn live-proof-before-promote nudge");
                         close_loop_nudges += 1;
                         messages.push(ChatMsg::user(
                             "Host check: you promoted after launch/attach without write_memory. \
-                         If this is a wrong live value or trap, call write_memory NOW to prove \
-                         golden under the debugger before further workspace_write. Then promote \
-                         source to match; host will verify and project."
+                         If the bug is a wrong live value or a trap, prove the fix with \
+                         write_memory before further source edits. If the fix changes logic or \
+                         accounting that no single memory write can show, skip this (no reply \
+                         needed) and verify with sweep and tests instead."
                                 .to_string(),
                         ));
                     }
@@ -4097,7 +4103,7 @@ fn host_local_args_summary(name: &str, args: &Value) -> String {
                 }
             }
         }
-        "terminal" => {
+        "terminal" | "sweep" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("-");
             let shown: String = cmd.chars().take(80).collect();
             format!("command={shown}")
@@ -4357,6 +4363,10 @@ async fn run_host_local_tool(
                 None
             };
             crate::terminal::run_tool(&root, args, auth.as_ref()).await
+        }
+        "sweep" => {
+            drop(st);
+            crate::sweep::run_tool(&root, args).await
         }
         other => Err(anyhow!("not a host-local tool: {other}")),
     }

@@ -16,7 +16,7 @@ use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{IoSlice, IoSliceMut};
 use std::os::unix::process::CommandExt;
@@ -54,6 +54,34 @@ pub struct StopReason {
     /// Number of threads, when the target has more than one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<usize>,
+    /// Hits recorded by `action: "log"` breakpoints (and skipped by false conditions)
+    /// during this continue; details via `hit_summary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logged: Option<Value>,
+}
+
+/// Bounded record of logging-breakpoint hits, kept across relaunches until cleared.
+#[derive(Default)]
+struct HitLog {
+    total: u64,
+    /// (breakpoint id, source pc, tid) -> hits.
+    by_site: BTreeMap<(u64, u64, i32), u64>,
+    /// (breakpoint id, old hex, new hex) -> hits, for watchpoints.
+    changes: BTreeMap<(u64, String, String), u64>,
+    recent: VecDeque<Value>,
+    /// `symbol+off (file:line)` per logged pc, resolved while the target is alive.
+    labels: HashMap<u64, Option<String>>,
+}
+
+const HIT_LOG_RECENT: usize = 200;
+/// A logging `continue` hands back to the agent after this many hits or this long.
+const MAX_AUTO_HITS: u64 = 100_000;
+const MAX_AUTO_TIME: Duration = Duration::from_secs(120);
+
+enum AutoResume {
+    Stop,
+    Logged,
+    Skipped,
 }
 
 /// x86_64 debug-register hardware breakpoint capacity (DR0..DR3).
@@ -104,6 +132,10 @@ struct Breakpoint {
     hit_count: u64,
     /// Watchpoints: bytes at the watched address when last seen (set or last hit).
     last_bytes: Option<Vec<u8>>,
+    /// Only stop (or log) when this register/memory condition holds.
+    condition: Option<String>,
+    /// `action: "log"`: record the hit and resume instead of stopping.
+    log: bool,
 }
 
 struct TargetSlot {
@@ -245,6 +277,7 @@ pub struct DebugSession {
     symbols: SymbolCache,
     /// Output of the most recent launched target, kept after it exits for `read_output`.
     last_output: Option<(i32, Arc<OutputCapture>)>,
+    hit_log: HitLog,
 }
 
 impl DebugSession {
@@ -257,6 +290,7 @@ impl DebugSession {
             ir: IrGraph::new(),
             symbols: SymbolCache::default(),
             last_output: None,
+            hit_log: HitLog::default(),
         }
     }
 
@@ -683,12 +717,44 @@ impl DebugSession {
     pub fn cont(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?.as_raw();
         self.memory.resumed(pid);
-        let out = self.cont_inner();
+        let out = self.cont_auto(pid);
         self.mem_settle(pid, &out);
         out
     }
 
-    fn cont_inner(&mut self) -> Result<serde_json::Value> {
+    /// `continue`, resuming by itself past false conditions and logging breakpoints.
+    fn cont_auto(&mut self, pid: i32) -> Result<serde_json::Value> {
+        let started = std::time::Instant::now();
+        let (mut logged, mut skipped) = (0u64, 0u64);
+        let mut reason = loop {
+            let reason = self.cont_inner()?;
+            match self.auto_resume(&reason)? {
+                AutoResume::Stop => break reason,
+                AutoResume::Logged => logged += 1,
+                AutoResume::Skipped => skipped += 1,
+            }
+            if logged + skipped >= MAX_AUTO_HITS || started.elapsed() >= MAX_AUTO_TIME {
+                let mut r = reason;
+                r.kind = "log_limit".into();
+                break r;
+            }
+            if !self.targets.contains_key(&pid) {
+                break reason;
+            }
+        };
+        if logged + skipped > 0 {
+            reason.logged = Some(serde_json::json!({
+                "logged_hits": logged,
+                "condition_false_hits": skipped,
+                "seconds": started.elapsed().as_secs_f32(),
+                "details": "hit_summary",
+            }));
+        }
+        let reason = self.annotate_stop(reason, pid);
+        Ok(serde_json::json!({ "stop_reason": reason }))
+    }
+
+    fn cont_inner(&mut self) -> Result<StopReason> {
         // Classic soft-BP: step off the restored site before re-planting int3.
         self.step_past_pending_rearm()?;
         let pid = self.require_live_pid()?;
@@ -697,9 +763,7 @@ impl DebugSession {
         // A second thread stopped while the first stop was being reported: report it now
         // without resuming anything.
         if let Some((tid, status)) = self.active_slot_mut()?.tasks.take_held() {
-            let reason = self.report_task_stop(tid, status)?;
-            let reason = self.annotate_stop(reason, pid.as_raw());
-            return Ok(serde_json::json!({ "stop_reason": reason }));
+            return self.report_task_stop(tid, status);
         }
         self.gate.enter(pid.as_raw());
         if let Err(e) = self.resume_all_tasks() {
@@ -745,8 +809,7 @@ impl DebugSession {
             }
             break self.report_task_stop(tid, status.expect("stopped status"))?;
         };
-        let reason = self.annotate_stop(reason, pid.as_raw());
-        Ok(serde_json::json!({ "stop_reason": reason }))
+        Ok(reason)
     }
 
     pub fn step(&mut self) -> Result<serde_json::Value> {
@@ -956,7 +1019,20 @@ impl DebugSession {
         addr: u64,
         kind: &str,
         len: Option<u8>,
+        condition: Option<&str>,
+        log: bool,
     ) -> Result<serde_json::Value> {
+        if let Some(cond) = condition {
+            // Reject a malformed condition now, not at the first hit.
+            let tid = self.current_tid()?;
+            let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
+            crate::eval::eval_condition(cond, &regs, |a, l| {
+                let mut buf = vec![0u8; l];
+                read_proc_mem(tid, a, &mut buf)?;
+                Ok(buf)
+            })
+            .map_err(|e| anyhow!("condition `{cond}`: {e:#}"))?;
+        }
         let mut out = match kind.trim().to_ascii_lowercase().as_str() {
             k @ ("watch" | "watch_write" | "watch_rw" | "watch_readwrite") => {
                 let rw = if k.starts_with("watch_r") {
@@ -972,6 +1048,214 @@ impl DebugSession {
             out["location"] = serde_json::json!(label);
         }
         out["addr_hex"] = serde_json::json!(format!("0x{addr:x}"));
+        if let Some(id) = out["id"].as_u64() {
+            if let Some(bp) = self.active_slot_mut()?.breakpoints.get_mut(&id) {
+                bp.condition = condition.map(str::to_string);
+                bp.log = log;
+            }
+            if let Some(cond) = condition {
+                out["condition"] = serde_json::json!(cond);
+            }
+            if log {
+                out["action"] = serde_json::json!("log");
+            }
+        }
+        Ok(out)
+    }
+
+    /// After a breakpoint/watchpoint stop: stop for the agent, or (false condition /
+    /// logging breakpoint) resume automatically.
+    fn auto_resume(&mut self, reason: &StopReason) -> Result<AutoResume> {
+        let Some(id) = reason.breakpoint_id else {
+            return Ok(AutoResume::Stop);
+        };
+        if !matches!(
+            reason.kind.as_str(),
+            "breakpoint" | "hardware_breakpoint" | "watchpoint"
+        ) {
+            return Ok(AutoResume::Stop);
+        }
+        let Some((condition, log)) = self
+            .active_slot()?
+            .breakpoints
+            .get(&id)
+            .map(|b| (b.condition.clone(), b.log))
+        else {
+            return Ok(AutoResume::Stop);
+        };
+        if condition.is_none() && !log {
+            return Ok(AutoResume::Stop);
+        }
+        let tid = self.current_tid()?;
+        let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
+        if let Some(cond) = &condition {
+            let holds = crate::eval::eval_condition(cond, &regs, |a, l| {
+                let mut buf = vec![0u8; l];
+                read_proc_mem(tid, a, &mut buf)?;
+                Ok(buf)
+            })
+            .unwrap_or(true);
+            if !holds {
+                return Ok(AutoResume::Skipped);
+            }
+        }
+        if !log {
+            return Ok(AutoResume::Stop);
+        }
+        // Source pc: the breakpoint site, or for a watchpoint the writing instruction
+        // (the trap fires after it, so pc_after - 1 lies inside it).
+        let rip = regs.get("rip").and_then(Value::as_u64).unwrap_or(0);
+        let (pc, old, new) = match &reason.watch {
+            Some(w) => (
+                w["pc_after"].as_u64().unwrap_or(rip).saturating_sub(1),
+                w["old_hex"].as_str().unwrap_or("").to_string(),
+                w["new_hex"].as_str().unwrap_or("").to_string(),
+            ),
+            None => (rip, String::new(), String::new()),
+        };
+        if !self.hit_log.labels.contains_key(&pc) {
+            let label = self.resolver().ok().and_then(|r| r.label(pc));
+            self.hit_log.labels.insert(pc, label);
+        }
+        let log = &mut self.hit_log;
+        log.total += 1;
+        *log.by_site.entry((id, pc, tid.as_raw())).or_default() += 1;
+        if reason.watch.is_some() {
+            *log.changes
+                .entry((id, old.clone(), new.clone()))
+                .or_default() += 1;
+        }
+        if log.recent.len() >= HIT_LOG_RECENT {
+            log.recent.pop_front();
+        }
+        log.recent.push_back(serde_json::json!({
+            "n": log.total,
+            "breakpoint_id": id,
+            "tid": tid.as_raw(),
+            "pc": pc,
+            "old_hex": (!old.is_empty()).then_some(old),
+            "new_hex": (!new.is_empty()).then_some(new),
+        }));
+        Ok(AutoResume::Logged)
+    }
+
+    /// `type_layout`: a struct's DWARF members; with `addr`, each member's address and
+    /// (for scalars up to 8 bytes) its current value.
+    pub fn type_layout(&mut self, name: &str, addr: Option<u64>) -> Result<serde_json::Value> {
+        let resolver = self.resolver()?;
+        let path = resolver
+            .main_module_path()
+            .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
+        let (resolved, size, members) = crate::symbols::type_layout(&path, name)?;
+        let tid = self.current_tid().ok();
+        let members: Vec<Value> = members
+            .into_iter()
+            .map(|m| {
+                let mut v = serde_json::json!({
+                    "name": m.name,
+                    "offset": m.offset,
+                    "size": m.size,
+                    "type": m.type_name,
+                });
+                if let Some(bits) = m.bit_size {
+                    v["bit_size"] = serde_json::json!(bits);
+                    v["bit_offset"] = serde_json::json!(m.bit_offset);
+                }
+                if let Some(base) = addr {
+                    let at = base + m.offset;
+                    v["addr"] = serde_json::json!(at);
+                    v["addr_hex"] = serde_json::json!(format!("0x{at:x}"));
+                    if let (Some(n @ 1..=8), Some(t), None) = (m.size, tid, m.bit_size) {
+                        let mut buf = vec![0u8; n as usize];
+                        if read_proc_mem(t, at, &mut buf).is_ok() {
+                            let mut word = [0u8; 8];
+                            word[..buf.len()].copy_from_slice(&buf);
+                            v["value"] = serde_json::json!(u64::from_le_bytes(word));
+                        }
+                    }
+                }
+                v
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "type": resolved,
+            "size": size,
+            "module": path,
+            "addr": addr,
+            "members": members,
+        }))
+    }
+
+    /// `hit_summary`: logged hits grouped by breakpoint, source line and thread.
+    pub fn hit_summary(
+        &mut self,
+        breakpoint_id: Option<u64>,
+        clear: bool,
+    ) -> Result<serde_json::Value> {
+        let resolver = self.resolver().ok();
+        let labels = self.hit_log.labels.clone();
+        let label = |pc: u64| {
+            labels
+                .get(&pc)
+                .cloned()
+                .flatten()
+                .or_else(|| resolver.as_ref().and_then(|r| r.label(pc)))
+        };
+        let log = &self.hit_log;
+        let keep = |id: u64| breakpoint_id.is_none_or(|b| b == id);
+        let mut by_line: BTreeMap<(u64, String), (u64, BTreeMap<i32, u64>)> = BTreeMap::new();
+        for ((id, pc, tid), n) in &log.by_site {
+            if !keep(*id) {
+                continue;
+            }
+            let at = label(*pc).unwrap_or_else(|| format!("0x{pc:x}"));
+            let entry = by_line.entry((*id, at)).or_default();
+            entry.0 += n;
+            *entry.1.entry(*tid).or_default() += n;
+        }
+        let mut sites: Vec<Value> = by_line
+            .into_iter()
+            .map(|((id, at), (hits, tids))| {
+                serde_json::json!({
+                    "breakpoint_id": id,
+                    "at": at,
+                    "hits": hits,
+                    "by_tid": tids.into_iter().map(|(t, n)| serde_json::json!({ "tid": t, "hits": n })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        sites.sort_by(|a, b| b["hits"].as_u64().cmp(&a["hits"].as_u64()));
+        let changes: Vec<Value> = log
+            .changes
+            .iter()
+            .filter(|((id, _, _), _)| keep(*id))
+            .map(|((id, old, new), n)| serde_json::json!({ "breakpoint_id": id, "old_hex": old, "new_hex": new, "hits": n }))
+            .collect();
+        let recent: Vec<Value> = log
+            .recent
+            .iter()
+            .filter(|r| r["breakpoint_id"].as_u64().is_some_and(keep))
+            .rev()
+            .take(20)
+            .map(|r| {
+                let mut r = r.clone();
+                if let Some(pc) = r["pc"].as_u64() {
+                    r["at"] = serde_json::json!(label(pc));
+                }
+                r
+            })
+            .collect();
+        let total: u64 = sites.iter().filter_map(|s| s["hits"].as_u64()).sum();
+        let out = serde_json::json!({
+            "total_hits": total,
+            "sites": sites,
+            "watch_changes": changes,
+            "recent": recent,
+            "cleared": clear,
+        });
+        if clear {
+            self.hit_log = HitLog::default();
+        }
         Ok(out)
     }
 
@@ -1022,6 +1306,8 @@ impl DebugSession {
                 enabled: true,
                 hit_count: 0,
                 last_bytes: current.clone(),
+                condition: None,
+                log: false,
             },
         );
         self.sync_ir_breakpoints();
@@ -1226,6 +1512,9 @@ impl DebugSession {
                 if let Some(w) = reason.watch.as_mut() {
                     if let Some(pc) = w["pc_after"].as_u64() {
                         w["pc_after_location"] = serde_json::json!(resolver.label(pc));
+                        // The trap fires after the access: pc_after - 1 is inside the
+                        // instruction that made it, so its line is the writer's line.
+                        w["writer_location"] = serde_json::json!(resolver.label(pc - 1));
                     }
                     if let Some(addr) = w["addr"].as_u64() {
                         w["addr_location"] = serde_json::json!(resolver.label(addr));
@@ -1265,6 +1554,8 @@ impl DebugSession {
                         enabled: true,
                         hit_count: 0,
                         last_bytes: None,
+                        condition: None,
+                        log: false,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -1299,6 +1590,8 @@ impl DebugSession {
                         enabled: true,
                         hit_count: 0,
                         last_bytes: None,
+                        condition: None,
+                        log: false,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -1456,7 +1749,8 @@ impl DebugSession {
     }
 
     pub fn evaluate(&mut self, expr: &str) -> Result<serde_json::Value> {
-        let pid = self.require_live_pid()?;
+        self.require_live_pid()?;
+        let pid = self.current_tid()?;
         let regs = get_user_regs(pid).map_err(|e| self.escalate_gone(e))?;
         crate::eval::evaluate_expr(expr, &regs, |addr, len| {
             let mut buf = vec![0u8; len];

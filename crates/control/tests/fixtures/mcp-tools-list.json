@@ -172,12 +172,25 @@
       "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line or address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access.",
       "inputSchema": {
         "properties": {
+          "action": {
+            "default": "stop",
+            "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits",
+            "enum": [
+              "stop",
+              "log"
+            ],
+            "type": "string"
+          },
           "addr": {
             "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line",
             "type": [
               "integer",
               "string"
             ]
+          },
+          "condition": {
+            "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"",
+            "type": "string"
           },
           "kind": {
             "default": "software",
@@ -206,6 +219,47 @@
         "type": "object"
       },
       "name": "set_breakpoint"
+    },
+    {
+      "description": "Hits recorded by action=log breakpoints/watchpoints, grouped by breakpoint and source line (watchpoints: the writing instruction's line) with per-thread counts, watched-value changes and the latest hits.",
+      "inputSchema": {
+        "properties": {
+          "breakpoint_id": {
+            "description": "Only this breakpoint",
+            "type": "integer"
+          },
+          "clear": {
+            "default": false,
+            "description": "Reset the log after reading",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "hit_summary"
+    },
+    {
+      "description": "DWARF layout of a struct/union/typedef in the target binary: members with offset, size and type. With addr (an address or symbol), also each member's address and current scalar value, so a field can be read or watched by name.",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "description": "Optional base address of an instance",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "type": {
+            "description": "Type name, e.g. WavpackContext",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      "name": "type_layout"
     },
     {
       "description": "Make a thread current: get_regs, set_regs, backtrace and step act on it. Stops make the stopping thread current; list_threads shows every thread with its pc.",

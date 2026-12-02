@@ -17,6 +17,7 @@ mod project_store;
 mod provider;
 mod review_client;
 mod run_control;
+mod sweep;
 #[cfg(test)]
 mod run_control_tests;
 mod terminal;
