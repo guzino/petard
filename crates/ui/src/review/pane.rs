@@ -785,14 +785,18 @@ fn draw_header(
     let rev = projection.map(|p| p.revision).unwrap_or(0);
 
     // Row 1: Title, status/revision selector, and Expand/Collapse mode buttons.
+    let mut compact_delete_out = false;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            RichText::new("HUMAN REVIEW")
-                .strong()
-                .color(t.ink)
-                .size(12.5),
-        );
+        ui.spacing_mut().item_spacing.x = HEADER_GAP;
+        // At the narrowest widths even the compact row (kit-minimum selector, icon Delete) does
+        // not fit beside the full title, so the title shortens instead of the buttons overlapping.
+        let title = if ui.available_width() >= header_min_row_width(ui, HEADER_TITLE) {
+            HEADER_TITLE
+        } else {
+            HEADER_TITLE_SHORT
+        };
+        ui.label(RichText::new(title).strong().color(t.ink).size(12.5))
+            .on_hover_text("Human Review");
 
         let badge_text = if rev > 0 {
             format!("{} · rev {rev}", status_label(status))
@@ -808,15 +812,24 @@ fn draw_header(
                 .iter()
                 .map(|(value, label)| DropdownOption::new(value, label))
                 .collect();
+            // Fit the row to the pane: the selector shrinks toward the kit minimum first, then
+            // Delete drops to its icon. A row wider than the pane would widen the side panel
+            // past the window edge.
+            let avail = ui.available_width() - HEADER_GAP;
+            let full_delete_w = delete_label_width(ui);
+            let compact_delete =
+                avail < REV_SELECTOR_MIN_W + full_delete_w + HEADER_ICON_GROUP_W + 2.0 * HEADER_GAP;
+            let delete_w = if compact_delete {
+                COMPACT_DELETE_W
+            } else {
+                full_delete_w
+            };
+            let rev_w = (avail - delete_w - HEADER_ICON_GROUP_W - 2.0 * HEADER_GAP)
+                .clamp(REV_SELECTOR_MIN_W, REV_SELECTOR_W);
+            compact_delete_out = compact_delete;
             let mut selected = view.revision.to_string();
-            let picked = themed_dropdown(
-                ui,
-                t,
-                "review_rev_selector",
-                &mut selected,
-                &options,
-                REV_SELECTOR_W,
-            );
+            let picked =
+                themed_dropdown(ui, t, "review_rev_selector", &mut selected, &options, rev_w);
             if picked.changed {
                 if let (Ok(rev), Ok(mut g)) = (selected.parse::<u32>(), feed_slot.lock()) {
                     g.query.rev = Some(rev);
@@ -832,7 +845,7 @@ fn draw_header(
             );
         }
 
-        draw_delete_last_button(ui, t, state, projection);
+        draw_delete_last_button(ui, t, state, projection, compact_delete_out);
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -942,6 +955,21 @@ fn draw_header(
         );
 
         if let Some((additions, deletions)) = open_header_totals(view) {
+            // Right-aligned in what is left of the row; when that is narrower than the totals
+            // they move to their own line instead of painting over the Source / IR toggle.
+            let totals_w = ui.fonts(|f| {
+                [format!("+{additions}"), format!("-{deletions}")]
+                    .into_iter()
+                    .map(|s| {
+                        f.layout_no_wrap(s, FontId::monospace(11.0), Color32::WHITE)
+                            .size()
+                            .x
+                    })
+                    .sum::<f32>()
+            }) + ui.spacing().item_spacing.x * 2.0;
+            if ui.available_size_before_wrap().x < totals_w {
+                ui.end_row();
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("-{deletions}"))
@@ -969,11 +997,59 @@ fn open_header_totals(view: &ProjectionViewDto) -> Option<(usize, usize)> {
     Some((view.stats.additions, view.stats.deletions))
 }
 
+const DELETE_LAST_LABEL: &str = "Delete last revision";
+const HEADER_TITLE: &str = "HUMAN REVIEW";
+const HEADER_TITLE_SHORT: &str = "REVIEW";
+/// `icons::status_dot` footprint.
+const STATUS_DOT_W: f32 = 10.0;
+
+/// Narrowest header row 1 with `title`: status dot, kit-minimum selector, icon-only Delete and
+/// the Expand / Collapse icons.
+fn header_min_row_width(ui: &Ui, title: &str) -> f32 {
+    let title_w = ui.fonts(|f| {
+        f.layout_no_wrap(
+            title.to_string(),
+            FontId::proportional(12.5),
+            Color32::WHITE,
+        )
+        .size()
+        .x
+    });
+    title_w
+        + STATUS_DOT_W
+        + REV_SELECTOR_MIN_W
+        + COMPACT_DELETE_W
+        + HEADER_ICON_GROUP_W
+        + 4.0 * HEADER_GAP
+}
+/// Horizontal gap between header row 1 controls.
+const HEADER_GAP: f32 = 6.0;
+/// Expand + Collapse icon buttons (24 pt each, 4 pt apart).
+const HEADER_ICON_GROUP_W: f32 = 24.0 * 2.0 + 4.0;
+/// Icon-only Delete (kit icon button width).
+const COMPACT_DELETE_W: f32 = 24.0;
+/// `themed_dropdown` never draws narrower than this.
+const REV_SELECTOR_MIN_W: f32 = 96.0;
+
+/// Width of the full-label Delete ghost button (kit: text + 16 pt padding).
+fn delete_label_width(ui: &Ui) -> f32 {
+    ui.fonts(|f| {
+        f.layout_no_wrap(
+            DELETE_LAST_LABEL.to_string(),
+            FontId::proportional(12.0),
+            Color32::WHITE,
+        )
+        .size()
+        .x
+    }) + 16.0
+}
+
 fn draw_delete_last_button(
     ui: &mut Ui,
     t: &Tokens,
     state: &mut ReviewViewState,
     projection: Option<&ProjectionViewDto>,
+    compact: bool,
 ) {
     let has_revision =
         projection.is_some_and(|v| v.revision > 0 || v.history.iter().any(|h| h.rev > 0));
@@ -985,7 +1061,14 @@ fn draw_delete_last_button(
     } else {
         "No revision to delete"
     };
-    let resp = themed_ghost_button(ui, t, "Delete last revision", can_delete).on_hover_text(tip);
+    let resp = if compact {
+        let tooltip = format!("{DELETE_LAST_LABEL}: {tip}");
+        crate::widgets::themed_icon_button(ui, t, &tooltip, can_delete, |p, c, ink| {
+            crate::widgets::paint_kit_icon(p, c, crate::widgets::KitIcon::Trash, ink);
+        })
+    } else {
+        themed_ghost_button(ui, t, DELETE_LAST_LABEL, can_delete).on_hover_text(tip)
+    };
     if resp.clicked() {
         state.close_inline_forms();
         state.confirm_delete_last = true;
@@ -1389,6 +1472,283 @@ mod tests {
         assert!(
             vertical_dividers.is_empty(),
             "unexpected vertical divider line in expanded review gutter: {vertical_dividers:?}"
+        );
+    }
+
+    /// Realistic narrow-pane fixture: long title, evidence chips, a snapshot, revision history.
+    fn sample_busy_projection() -> ProjectionViewDto {
+        use crate::review::feed::{EvidenceChipDto, OpChipDto, RevisionBriefDto, SnapshotMetaDto};
+        let mut view = sample_active_projection();
+        view.revision = 1;
+        view.status = ProjectionStatus::Approved;
+        view.provenance.summary =
+            "[Petard UI] Add open-project loading island, non-blocking project switch".into();
+        view.provenance.ir_node_ids = vec![EvidenceChipDto {
+            id: "n1".into(),
+            kind: "fn".into(),
+            label: "ui::open_project".into(),
+            ..Default::default()
+        }];
+        view.provenance.evidence_ops = [
+            "record_test",
+            "workspace_read",
+            "exec_test",
+            "record_snapshot",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(n, tool)| OpChipDto {
+            op_id: format!("op-00{}", 49 + n),
+            tool: (*tool).into(),
+            summary: "evidence".into(),
+        })
+        .collect();
+        view.snapshots = vec![SnapshotMetaDto {
+            id: "phase2-smoke".into(),
+            ..Default::default()
+        }];
+        view.history = vec![RevisionBriefDto {
+            rev: 1,
+            status: ProjectionStatus::Approved,
+            ..Default::default()
+        }];
+        view
+    }
+
+    /// Renders the open pane at `screen_w` x 900 with the docked width at `docked_w` and returns
+    /// the pane's islands plus every painted rect / text shape (full extent, clip rect).
+    fn render_review_shapes(
+        screen_w: f32,
+        docked_w: f32,
+        projection: ProjectionViewDto,
+    ) -> (Vec<Rect>, Vec<(Rect, Rect, String)>) {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(screen_w, 900.0));
+        let mut state = ReviewViewState {
+            mode: ReviewMode::Docked,
+            docked_width: docked_w,
+            github_backed: true,
+            ..Default::default()
+        };
+        let feed_slot = Arc::new(Mutex::new(ReviewFeedState {
+            projection: Some(projection),
+            ..Default::default()
+        }));
+        ctx.enable_accesskit();
+        let mut out = None;
+        for _ in 0..3 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = show_review_panel(ctx, &t, 60.0, false, &mut state, &feed_slot);
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE.fill(Color32::TRANSPARENT))
+                        .show(ctx, |_| {});
+                },
+            ));
+        }
+        let out = out.unwrap();
+        let mut islands = Vec::new();
+        let mut shapes = Vec::new();
+        // Labeled widgets (icon buttons) by their accessibility bounds, as `a11y:<label>`.
+        if let Some(update) = out.platform_output.accesskit_update.as_ref() {
+            for (_, node) in &update.nodes {
+                if let (Some(label), Some(b)) = (node.label(), node.bounds()) {
+                    let r = Rect::from_min_max(
+                        Pos2::new(b.x0 as f32, b.y0 as f32),
+                        Pos2::new(b.x1 as f32, b.y1 as f32),
+                    );
+                    shapes.push((r, Rect::EVERYTHING, format!("a11y:{label}")));
+                }
+            }
+        }
+        for c in &out.shapes {
+            match &c.shape {
+                egui::epaint::Shape::Rect(rs) => {
+                    if rs.fill == t.bg_island && rs.rect.width() > 100.0 && rs.rect.height() > 24.0
+                    {
+                        islands.push(rs.rect);
+                    } else {
+                        shapes.push((rs.rect, c.clip_rect, format!("rect fill={:?}", rs.fill)));
+                    }
+                }
+                egui::epaint::Shape::Text(ts) => {
+                    shapes.push((
+                        ts.visual_bounding_rect(),
+                        c.clip_rect,
+                        ts.galley.text().to_string(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        (islands, shapes)
+    }
+
+    fn find_text<'a>(shapes: &'a [(Rect, Rect, String)], text: &str) -> Option<&'a Rect> {
+        // Labels may carry a leading icon glyph (`✕  Reject`).
+        shapes
+            .iter()
+            .find(|(_, _, w)| w.trim() == text || w.ends_with(&format!("  {text}")))
+            .map(|(r, _, _)| r)
+    }
+
+    #[test]
+    fn review_controls_stay_inside_the_pane_at_min_and_medium_widths() {
+        // A header row wider than the pane (title + 126 pt selector + "Delete last revision" +
+        // icons, ~386 pt) made egui widen the side panel past the window edge, clipping
+        // Delete, the Source/IR toggle and the verification pill.
+        let screen_w = 1400.0;
+        for docked_w in [DOCKED_MIN_WIDTH, 360.0, 390.0] {
+            let (islands, shapes) =
+                render_review_shapes(screen_w, docked_w, sample_busy_projection());
+            assert_eq!(islands.len(), 3, "{docked_w}: header, diff, steer islands");
+            let pane_l = islands
+                .iter()
+                .map(|r| r.left())
+                .fold(f32::INFINITY, f32::min);
+            let pane_r = islands
+                .iter()
+                .map(|r| r.right())
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                pane_r <= screen_w + 0.5,
+                "{docked_w}: pane runs past the window edge ({pane_r} > {screen_w})"
+            );
+            assert!(
+                pane_r - pane_l <= docked_w + 0.5,
+                "{docked_w}: pane widened to {}",
+                pane_r - pane_l
+            );
+            for (r, clip, what) in &shapes {
+                // Skip content clipped by its own scroll area (diff lines scroll horizontally).
+                let in_inner_scroll = clip.right() < pane_r - 1.0;
+                if in_inner_scroll || r.left() < pane_l - 1.0 || r.left() >= pane_r {
+                    continue;
+                }
+                assert!(
+                    r.right() <= pane_r + 0.5,
+                    "{docked_w}: `{what}` at x {:.0}..{:.0} runs past the pane edge {pane_r:.0}",
+                    r.left(),
+                    r.right()
+                );
+            }
+            assert!(
+                find_text(&shapes, "HUMAN REVIEW")
+                    .or_else(|| find_text(&shapes, "REVIEW"))
+                    .is_some(),
+                "{docked_w}: header title not painted"
+            );
+            for label in [
+                "Source",
+                "IR",
+                "Unverified",
+                "Reject",
+                "Constraint",
+                "Commit",
+                "Commit and Create PR",
+                "Restore",
+            ] {
+                let r = find_text(&shapes, label)
+                    .unwrap_or_else(|| panic!("{docked_w}: `{label}` not painted"));
+                assert!(r.left() >= pane_l - 0.5 && r.right() <= pane_r + 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_review_header_buttons_never_overlap() {
+        // At the minimum width the Expand / Collapse group was squeezed left over the Delete
+        // icon because even the compact row did not fit beside the full title.
+        for docked_w in [DOCKED_MIN_WIDTH, 340.0, 360.0, 390.0, 460.0] {
+            let (islands, shapes) =
+                render_review_shapes(1400.0, docked_w, sample_busy_projection());
+            let pane_r = islands
+                .iter()
+                .map(|r| r.right())
+                .fold(f32::NEG_INFINITY, f32::max);
+            let button = |prefix: &str| {
+                shapes
+                    .iter()
+                    .find(|(_, _, w)| w.starts_with(&format!("a11y:{prefix}")))
+                    .map(|(r, _, _)| *r)
+                    .unwrap_or_else(|| panic!("{docked_w}: no `{prefix}` button"))
+            };
+            let delete = shapes
+                .iter()
+                .find(|(_, _, w)| {
+                    w.starts_with("a11y:Delete last revision") || w.trim() == "Delete last revision"
+                })
+                .map(|(r, _, _)| *r)
+                .unwrap_or_else(|| panic!("{docked_w}: no Delete control"));
+            let expand = button("Expand Review");
+            let collapse = button("Collapse review");
+            let title = find_text(&shapes, "HUMAN REVIEW")
+                .or_else(|| find_text(&shapes, "REVIEW"))
+                .copied()
+                .unwrap();
+            assert!(
+                delete.right() <= expand.left() + 0.5,
+                "{docked_w}: Delete {delete:?} overlaps Expand {expand:?}"
+            );
+            assert!(expand.right() <= collapse.left() + 0.5);
+            assert!(title.right() <= delete.left(), "{docked_w}: title overlaps");
+            assert!(collapse.right() <= pane_r + 0.5);
+        }
+    }
+
+    #[test]
+    fn header_totals_never_paint_over_the_toggles() {
+        let mut view = sample_busy_projection();
+        view.stats.additions = 1772;
+        view.stats.deletions = 201;
+        let mut w = DOCKED_MIN_WIDTH;
+        while w <= 480.0 {
+            let (_, shapes) = render_review_shapes(1400.0, w, view.clone());
+            let totals: Vec<Rect> = ["+1772", "-201"]
+                .iter()
+                .map(|s| *find_text(&shapes, s).unwrap_or_else(|| panic!("{w}: {s} missing")))
+                .collect();
+            for toggle in ["Source", "IR", "Delta", "S"] {
+                let r = find_text(&shapes, toggle).unwrap();
+                for tr in &totals {
+                    assert!(
+                        !r.expand(2.0).intersects(*tr),
+                        "{w}: totals {tr:?} overlap `{toggle}` {r:?}"
+                    );
+                }
+            }
+            w += 4.0;
+        }
+    }
+
+    #[test]
+    fn narrow_review_wraps_button_pairs_together_inside_the_steer_island() {
+        let (mut islands, shapes) =
+            render_review_shapes(1400.0, DOCKED_MIN_WIDTH, sample_busy_projection());
+        islands.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        let steer = *islands.last().unwrap();
+        let row_y = |label: &str| find_text(&shapes, label).unwrap().center().y;
+        assert!(
+            (row_y("Commit") - row_y("Commit and Create PR")).abs() < 2.0,
+            "Commit and Commit and Create PR must wrap together"
+        );
+        assert!(
+            row_y("Reject") < row_y("Commit") - 1.0,
+            "the decision cluster starts its own line when the row wraps"
+        );
+        assert!(
+            (row_y("Snap") - row_y("Restore")).abs() < 2.0,
+            "+ Snap and Restore must wrap together"
+        );
+        let last = find_text(&shapes, "Commit and Create PR").unwrap();
+        assert!(
+            last.bottom() <= steer.bottom() + 0.5,
+            "wrapped Steer row must fit its island: {last:?} vs {steer:?}"
         );
     }
 

@@ -753,6 +753,8 @@ pub enum KitIcon {
     ChevronRight,
     /// Expanded disclosure.
     ChevronDown,
+    /// Delete / discard (trash can).
+    Trash,
 }
 
 /// Paints a [`KitIcon`] centered at `c` (about 10 x 10 pt).
@@ -777,6 +779,35 @@ pub fn paint_kit_icon(p: &egui::Painter, c: Pos2, icon: KitIcon, color: Color32)
         }
         KitIcon::ChevronRight => icons::paint_chevron(p, c, ChevronDir::Right, 8.0, color),
         KitIcon::ChevronDown => icons::paint_chevron(p, c, ChevronDir::Down, 8.0, color),
+        KitIcon::Trash => {
+            let stroke = Stroke::new(1.3_f32, color);
+            // Lid, handle, and a slightly tapered can with two ribs.
+            p.line_segment(
+                [c + Vec2::new(-5.0, -3.0), c + Vec2::new(5.0, -3.0)],
+                stroke,
+            );
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-1.8, -3.0),
+                    c + Vec2::new(-1.8, -4.8),
+                    c + Vec2::new(1.8, -4.8),
+                    c + Vec2::new(1.8, -3.0),
+                ],
+                stroke,
+            ));
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-3.8, -3.0),
+                    c + Vec2::new(-3.1, 5.0),
+                    c + Vec2::new(3.1, 5.0),
+                    c + Vec2::new(3.8, -3.0),
+                ],
+                stroke,
+            ));
+            let rib = Stroke::new(1.0_f32, color);
+            p.line_segment([c + Vec2::new(-1.1, -1.0), c + Vec2::new(-1.0, 3.2)], rib);
+            p.line_segment([c + Vec2::new(1.1, -1.0), c + Vec2::new(1.0, 3.2)], rib);
+        }
     }
 }
 

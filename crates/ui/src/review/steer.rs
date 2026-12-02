@@ -318,28 +318,38 @@ const FORM_BUTTON_GAP: f32 = 8.0;
 
 /// How many lines the action row needs so every label stays intact at `inner_w`.
 pub fn steer_action_row_count(inner_w: f32, approved: bool, show_github: bool) -> u32 {
-    let mut widths = vec![STEER_REJECT_W, STEER_CONSTRAINT_W];
-    if approved {
+    let lead = [STEER_REJECT_W, STEER_CONSTRAINT_W];
+    let decision: &[f32] = if approved {
         if show_github {
-            widths.push(STEER_COMMIT_W);
-            widths.push(STEER_PR_W);
+            &[STEER_COMMIT_W, STEER_PR_W]
+        } else {
+            &[]
         }
     } else {
-        widths.push(STEER_FORCE_W);
-        widths.push(STEER_APPROVE_W);
-    }
+        &[STEER_FORCE_W, STEER_APPROVE_W]
+    };
     if inner_w <= 0.0 {
-        return widths.len() as u32;
+        return (lead.len() + decision.len()) as u32;
     }
-    let mut rows = 1u32;
+    let one_line: f32 = lead.iter().chain(decision).sum::<f32>()
+        + STEER_ROW_GAP * (lead.len() + decision.len()).saturating_sub(1) as f32;
+    if one_line <= inner_w + 0.5 {
+        return 1;
+    }
+    // Wrapped: the edit actions and the decision cluster each start their own line, so a pair
+    // like Commit / Commit and Create PR never splits with one button left behind.
+    greedy_rows(&lead, inner_w) + greedy_rows(decision, inner_w)
+}
+
+fn greedy_rows(widths: &[f32], inner_w: f32) -> u32 {
+    let mut rows = 0u32;
     let mut used = 0.0f32;
-    for w in widths {
-        let gap = if used == 0.0 { 0.0 } else { STEER_ROW_GAP };
-        if used > 0.0 && used + gap + w > inner_w + 0.5 {
+    for &w in widths {
+        if rows == 0 || used + STEER_ROW_GAP + w > inner_w + 0.5 {
             rows += 1;
             used = w;
         } else {
-            used += gap + w;
+            used += STEER_ROW_GAP + w;
         }
     }
     rows
@@ -388,11 +398,29 @@ pub fn draw_steer_action_row(
             );
         });
     } else {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(STEER_ROW_GAP, STEER_ROW_GAP);
-            draw_reject_button(ui, t, view, state, busy, is_approved);
-            draw_constraint_button(ui, t, state, busy);
-            draw_decision_cluster_reading_order(ui, t, view, state, actions, busy, is_approved);
+        // Edit actions on one line, the decision cluster on the next (matching
+        // `steer_action_row_count`).
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = STEER_ROW_GAP;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(STEER_ROW_GAP, STEER_ROW_GAP);
+                draw_reject_button(ui, t, view, state, busy, is_approved);
+                draw_constraint_button(ui, t, state, busy);
+            });
+            if !is_approved || show_github {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(STEER_ROW_GAP, STEER_ROW_GAP);
+                    draw_decision_cluster_reading_order(
+                        ui,
+                        t,
+                        view,
+                        state,
+                        actions,
+                        busy,
+                        is_approved,
+                    );
+                });
+            }
         });
     }
 }
