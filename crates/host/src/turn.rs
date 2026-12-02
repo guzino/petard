@@ -3935,12 +3935,33 @@ async fn record_sweep_evidence(
         },
     };
     match result {
-        Ok(v) => v["node_id"].as_str().map(str::to_string),
+        Ok(v) => {
+            let id = mcp_result_str(&v, "node_id");
+            if id.is_none() {
+                tracing::warn!("sweep evidence: record_trace returned no node_id");
+            }
+            id
+        }
         Err(e) => {
             tracing::warn!("sweep evidence not recorded: {e:#}");
             None
         }
     }
+}
+
+/// A string field of an MCP `tools/call` result: top level, `structuredContent`, or the
+/// JSON text in `content[0]` (control returns the last two).
+fn mcp_result_str(result: &Value, key: &str) -> Option<String> {
+    let direct = result
+        .get(key)
+        .or_else(|| result.get("structuredContent").and_then(|s| s.get(key)))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    direct.or_else(|| {
+        let text = result.pointer("/content/0/text")?.as_str()?;
+        let parsed: Value = serde_json::from_str(text).ok()?;
+        parsed.get(key)?.as_str().map(str::to_string)
+    })
 }
 
 /// Closing chat message from a `project` resolution (markdown, ASCII only).
@@ -5277,6 +5298,104 @@ mod resolution_tests {
         state.lock().await.model.kind = provider::ProviderKind::Scripted;
         let mut bare = json!({ "summary": "fix" });
         assert!(prepare_project_args(&state, &mut bare).await.is_none());
+    }
+
+    /// MCP server answering `record_trace` the way petard-control does
+    /// (`structuredContent` + JSON text content).
+    async fn control_shaped_mcp() -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = sock.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                            continue;
+                        };
+                        let Some(id) = req.get("id").cloned() else {
+                            continue;
+                        };
+                        let result = match req["method"].as_str() {
+                            Some("tools/call") => {
+                                let key = req["params"]["arguments"]["key"].as_str().unwrap_or("");
+                                let body = json!({ "ok": true, "node_id": format!("trace:{key}") });
+                                json!({
+                                    "content": [{ "type": "text", "text": body.to_string() }],
+                                    "isError": false,
+                                    "structuredContent": body,
+                                })
+                            }
+                            Some("tools/list") => json!({ "tools": [] }),
+                            _ => json!({ "protocolVersion": "2024-11-05" }),
+                        };
+                        let resp = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                        if w.write_all(
+                            format!(
+                                "{resp}
+"
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn sweep_traces_reach_the_project_evidence() {
+        let control = control_shaped_mcp().await;
+        let cancel = AtomicBool::new(false);
+        let sweep = json!({
+            "command": "tool {t}",
+            "by_param": { "t": { "changes_value": false } },
+            "distinct_values": ["69"],
+            "table": [],
+        });
+        let id = record_sweep_evidence(&control, &cancel, None, &sweep)
+            .await
+            .expect("node id from a control-shaped result");
+        assert!(id.starts_with("trace:sweep-"), "{id}");
+        let state = live_state();
+        state.lock().await.turn_sweep_evidence.push(id.clone());
+        let mut args = json!({ "resolution": { "cause": "c", "ground_truth": "g" } });
+        assert!(prepare_project_args(&state, &mut args).await.is_none());
+        assert_eq!(args["evidence_node_ids"], json!([id]));
+    }
+
+    #[test]
+    fn mcp_result_fields_are_found_in_every_result_shape() {
+        let structured = json!({
+            "content": [{ "type": "text", "text": "{\"node_id\":\"trace:sweep-1\"}" }],
+            "isError": false,
+            "structuredContent": { "node_id": "trace:sweep-1", "ok": true }
+        });
+        assert_eq!(
+            mcp_result_str(&structured, "node_id").as_deref(),
+            Some("trace:sweep-1")
+        );
+        let text_only = json!({
+            "content": [{ "type": "text", "text": "{\"node_id\":\"trace:sweep-2\"}" }]
+        });
+        assert_eq!(
+            mcp_result_str(&text_only, "node_id").as_deref(),
+            Some("trace:sweep-2")
+        );
+        let flat = json!({ "node_id": "trace:sweep-3" });
+        assert_eq!(
+            mcp_result_str(&flat, "node_id").as_deref(),
+            Some("trace:sweep-3")
+        );
+        assert_eq!(mcp_result_str(&json!({ "ok": true }), "node_id"), None);
     }
 
     #[test]
