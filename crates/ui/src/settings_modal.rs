@@ -24,7 +24,7 @@ use crate::transport::{self, RunControlStore, StepMode};
 use crate::{StatusSnapshot, APP_NAME};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Modal, RichText,
-    ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -328,12 +328,7 @@ pub fn show_modal(
     let rail_w = if compact_rail { 48.0 } else { 172.0 };
 
     let t = mctx.t;
-    let modal_frame = Frame::NONE
-        .fill(shell::SHELL_BG)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(shell::ISLAND_RADIUS))
-        .shadow(Shadow::NONE)
-        .inner_margin(Margin::ZERO);
+    let modal_frame = shell::modal_shell_frame();
 
     let mut close_requested = false;
     #[cfg(test)]
@@ -342,7 +337,7 @@ pub fn show_modal(
     let mut measured_content_rect: Option<egui::Rect> = None;
 
     let modal_resp = Modal::new(Id::new("settings_modal"))
-        .backdrop_color(Color32::from_black_alpha(140))
+        .backdrop_color(shell::MODAL_BACKDROP)
         .frame(modal_frame)
         .show(ctx, |ui| {
             ui.set_min_size(Vec2::new(modal_w, modal_h));
@@ -351,44 +346,18 @@ pub fn show_modal(
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.set_width(modal_w);
 
-                // 1. Header row (44 pt) sitting directly on the obsidian-silk shell (no 1 px hairline).
-                let (hdr_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(modal_w, 44.0), Sense::hover());
-                let cy = hdr_rect.center().y;
-                ui.painter().text(
-                    egui::pos2(hdr_rect.left() + 18.0, cy),
-                    egui::Align2::LEFT_CENTER,
+                // 1. The shared 44 pt dialog header. Settings is the one fixed dialog: no drag.
+                if shell::modal_header(
+                    ui,
+                    t,
+                    Id::new("settings_modal"),
                     "Settings",
-                    egui::FontId::proportional(15.0),
-                    t.ink,
-                );
-                // Subtle bold pass for 15 pt strong title.
-                ui.painter().text(
-                    egui::pos2(hdr_rect.left() + 18.4, cy),
-                    egui::Align2::LEFT_CENTER,
-                    "Settings",
-                    egui::FontId::proportional(15.0),
-                    t.ink,
-                );
-
-                let close_rect = egui::Rect::from_center_size(
-                    egui::pos2(hdr_rect.right() - 22.0, cy),
-                    Vec2::splat(28.0),
-                );
-                let close_resp = ui
-                    .interact(close_rect, Id::new("settings_modal_close"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Close (Esc)");
-                if close_resp.hovered() {
-                    ui.painter().rect_filled(
-                        close_rect,
-                        CornerRadius::same(6),
-                        shell::CONTROL_HOVER_BG,
-                    );
-                }
-                let x_col = if close_resp.hovered() { t.ink } else { t.muted };
-                icons::paint_clear_x_icon(ui.painter(), close_rect.center(), 4.5, x_col);
-                if close_resp.clicked() {
+                    modal_w,
+                    true,
+                    false,
+                )
+                .close_clicked
+                {
                     close_requested = true;
                 }
 
@@ -2367,6 +2336,46 @@ fn open_settings_folder(path: &Path) {
 mod tests {
     use super::*;
     use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+    #[test]
+    fn settings_frame_is_borderless_with_the_shared_header_at_every_width() {
+        use crate::widgets::overlay_test as ot;
+        let t = Tokens::default();
+        let snap = StatusSnapshot::default();
+        let ir = IrFeedState::default();
+        let bus = BusState::default();
+        let run_store = Arc::new(Mutex::new(RunControlStore::default()));
+        for width in ot::TIERS {
+            let ctx = ot::context();
+            let (mut store, _) = SettingsStore::open(None);
+            let mut state = SettingsModalState::default();
+            state.open_to(SettingsCategory::ALL[0].0, &store.get());
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(ctx.run(ot::input(width, 800.0), |ctx| {
+                    let mut mctx = ModalContext {
+                        t: &t,
+                        snap: &snap,
+                        ir_feed: &ir,
+                        bus: &bus,
+                        run_store: &run_store,
+                        store: &mut store,
+                    };
+                    let _ = show_modal(ctx, &mut state, &mut mctx);
+                }));
+            }
+            let out = out.unwrap();
+            ot::assert_fits(&out, width, "Settings");
+            assert!(
+                ot::assert_borderless(&out, "Settings") >= 1,
+                "modal shell at {width}"
+            );
+            assert!(
+                ot::texts(&out).iter().any(|s| s == "Settings"),
+                "shared header title at {width}"
+            );
+        }
+    }
 
     #[test]
     fn host_mode_controller_posts_once_per_change_and_reverts_on_4xx() {

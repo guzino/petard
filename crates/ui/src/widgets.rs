@@ -1617,6 +1617,20 @@ pub struct ModalResponse<R> {
 /// Height of the [`themed_modal`] header row.
 pub const MODAL_HEADER_H: f32 = 44.0;
 
+/// The one backdrop behind every dialog, flow sheet and drawer.
+pub const MODAL_BACKDROP: Color32 = Color32::from_black_alpha(140);
+
+/// Anchored popovers, menus and toasts: `SHELL_BG` (a step up from the islands they float
+/// over), island corners, no border or shadow. `inner_margin` is the content inset.
+pub fn popover_frame(inner_margin: Margin) -> Frame {
+    Frame::NONE
+        .fill(SHELL_BG)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(crate::shell::ISLAND_RADIUS))
+        .shadow(egui::epaint::Shadow::NONE)
+        .inner_margin(inner_margin)
+}
+
 /// App dialog in the shared modal anatomy (Settings / publish modal): dimmed backdrop, borderless
 /// `SHELL_BG` shell with island corners, a 44 pt header (title + close icon), and `body` inside a
 /// recessed `bg_island` content island inset by the 8 pt shell bezel. Dragging the header moves
@@ -1633,7 +1647,7 @@ pub fn themed_modal<R>(
     let modal_id = egui::Id::new(("petard_modal", id_salt));
     let resp = egui::Modal::new(modal_id)
         .area(movable_modal_area(ctx, modal_id))
-        .backdrop_color(Color32::from_black_alpha(140))
+        .backdrop_color(MODAL_BACKDROP)
         .frame(modal_shell_frame())
         .show(ctx, |ui| {
             modal_chrome(ui, t, modal_id, title, w, true, body)
@@ -1656,29 +1670,41 @@ pub fn modal_shell_frame() -> Frame {
         .inner_margin(Margin::ZERO)
 }
 
-/// Dialog anatomy inside [`modal_shell_frame`]: a 44 pt header (title, drag handle for popup
-/// `id`, close X) above an inset island holding `body`. Returns the body's value and whether
-/// the close X was clicked. `close_enabled` false greys the X out (a busy dialog).
-pub fn modal_chrome<R>(
+/// What [`modal_header`] drew, so a dialog can add to it (a revision badge after the title).
+pub struct ModalHeader {
+    pub rect: Rect,
+    /// Right edge of the painted title.
+    pub title_right: f32,
+    pub close_clicked: bool,
+}
+
+/// The shared 44 pt dialog header: 15 pt title, a vector close X, and (when `draggable`) a drag
+/// handle for popup `id` under everything but the X. [`modal_chrome`] uses it; dialogs with
+/// their own body layout (Settings) call it directly.
+pub fn modal_header(
     ui: &mut Ui,
     t: &Tokens,
     id: egui::Id,
     title: &str,
     w: f32,
     close_enabled: bool,
-    body: impl FnOnce(&mut Ui) -> R,
-) -> (R, bool) {
-    let bezel = crate::shell::SHELL_GUTTER_X;
-    ui.set_width(w);
-    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    draggable: bool,
+) -> ModalHeader {
     let (hdr, _) = ui.allocate_exact_size(Vec2::new(w, MODAL_HEADER_H), Sense::hover());
-    // The header (minus the close button) drags the dialog.
-    let handle = Rect::from_min_max(hdr.min, Pos2::new(hdr.right() - 44.0, hdr.bottom()));
-    popup_drag_handle(ui, id, handle);
+    if draggable {
+        // The header (minus the close button) drags the dialog.
+        let handle = Rect::from_min_max(hdr.min, Pos2::new(hdr.right() - 44.0, hdr.bottom()));
+        popup_drag_handle(ui, id, handle);
+    }
     let cy = hdr.center().y;
     let title_font = FontId::proportional(15.0);
     let max_title_w = (w - 18.0 - 44.0).max(40.0);
     let fitted = fit_single_line(ui, title, &title_font, max_title_w);
+    let title_w = ui.fonts(|f| {
+        f.layout_no_wrap(fitted.clone(), title_font.clone(), t.ink)
+            .size()
+            .x
+    });
     for dx in [0.0, 0.4] {
         ui.painter().text(
             Pos2::new(hdr.left() + 18.0 + dx, cy),
@@ -1715,7 +1741,29 @@ pub fn modal_chrome<R>(
     close.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, close_enabled, "Close")
     });
-    let close_clicked = close_enabled && close.clicked();
+    ModalHeader {
+        rect: hdr,
+        title_right: hdr.left() + 18.0 + title_w,
+        close_clicked: close_enabled && close.clicked(),
+    }
+}
+
+/// Dialog anatomy inside [`modal_shell_frame`]: a 44 pt header (title, drag handle for popup
+/// `id`, close X) above an inset island holding `body`. Returns the body's value and whether
+/// the close X was clicked. `close_enabled` false greys the X out (a busy dialog).
+pub fn modal_chrome<R>(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: egui::Id,
+    title: &str,
+    w: f32,
+    close_enabled: bool,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    let bezel = crate::shell::SHELL_GUTTER_X;
+    ui.set_width(w);
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    let close_clicked = modal_header(ui, t, id, title, w, close_enabled, true).close_clicked;
     let b = bezel as i8;
     let inner = Frame::NONE
         .inner_margin(Margin {
@@ -1738,6 +1786,99 @@ pub fn modal_chrome<R>(
         })
         .inner;
     (inner, close_clicked)
+}
+
+/// Checks shared by the per-width overlay render tests (Open Project, Close/Exit guard, Stop
+/// popover, Settings).
+#[cfg(test)]
+pub(crate) mod overlay_test {
+    use eframe::egui::{self, epaint::Shape, Rect};
+
+    /// The window widths overlays are checked at: narrow, medium, wide.
+    pub const TIERS: [f32; 3] = [740.0, 1024.0, 1440.0];
+
+    fn walk<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
+        match shape {
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            s => out.push(s),
+        }
+    }
+
+    pub fn shapes(out: &egui::FullOutput) -> Vec<&Shape> {
+        let mut v = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, &mut v);
+        }
+        v
+    }
+
+    /// Every painted rect and text stays inside a window `width` wide.
+    pub fn assert_fits(out: &egui::FullOutput, width: f32, what: &str) {
+        for s in shapes(out) {
+            let r: Rect = match s {
+                Shape::Rect(r) => r.rect,
+                Shape::Text(t) => t.visual_bounding_rect(),
+                _ => continue,
+            };
+            if !r.is_finite() || r.width() <= 0.0 {
+                continue;
+            }
+            assert!(
+                r.left() >= -0.5 && r.right() <= width + 0.5,
+                "{what} at {width}: {r:?} leaves the window"
+            );
+        }
+    }
+
+    /// No overlay surface (a `SHELL_BG` panel larger than a control) carries a border.
+    pub fn assert_borderless(out: &egui::FullOutput, what: &str) -> usize {
+        let mut panels = 0;
+        for s in shapes(out) {
+            if let Shape::Rect(r) = s {
+                if r.fill == crate::shell::SHELL_BG
+                    && r.rect.width() > 60.0
+                    && r.rect.height() > 40.0
+                {
+                    panels += 1;
+                    assert!(
+                        r.stroke.width == 0.0,
+                        "{what}: overlay panel {:?} has a {} px border",
+                        r.rect,
+                        r.stroke.width
+                    );
+                }
+            }
+        }
+        panels
+    }
+
+    /// Text painted in the frame (for "the dialog drew" checks).
+    pub fn texts(out: &egui::FullOutput) -> Vec<String> {
+        shapes(out)
+            .into_iter()
+            .filter_map(|s| match s {
+                Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A context with animations off, so overlays are fully faded in on the first frames.
+    pub fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        ctx
+    }
+
+    pub fn input(width: f32, height: f32) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(width, height),
+            )),
+            ..Default::default()
+        }
+    }
 }
 
 #[cfg(test)]

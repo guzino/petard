@@ -16,13 +16,13 @@ use crate::review::{
     DiffLayoutPref, NewConstraintRequest, ReviewAction, ReviewMode, ReviewViewState,
 };
 use crate::shell::{
-    self, SegmentOption, TextInputOptions, ACCENT, CONTROL_BG, CONTROL_HEIGHT, CONTROL_HOVER_BG,
-    CONTROL_RADIUS, CONTROL_SELECTED_BG, INPUT_BG, ISLAND_RADIUS, SHELL_BG, SHELL_GUTTER_X,
+    self, SegmentOption, TextInputOptions, CONTROL_BG, CONTROL_HEIGHT, CONTROL_RADIUS,
+    CONTROL_SELECTED_BG, INPUT_BG, ISLAND_RADIUS, SHELL_GUTTER_X,
 };
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout, Margin,
-    Modal, Modifiers, Pos2, Rect, RichText, Sense, Shadow, Shape, Stroke, Ui, UiBuilder, Vec2,
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Modal,
+    Modifiers, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, UiBuilder, Vec2,
 };
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
@@ -607,13 +607,14 @@ fn draw_constraint_chip(
     c: &crate::review::feed::ConstraintItemDto,
     actions: &mut Vec<ReviewAction>,
 ) {
-    let (fill, border, kind_label) = match c.kind {
-        ConstraintKind::Contract => (CONTROL_SELECTED_BG, ACCENT.gamma_multiply(0.65), "Contract"),
-        ConstraintKind::Intent => (CONTROL_BG, t.cyan.gamma_multiply(0.65), "Intent"),
+    // The fill and the kind label tell Contract from Intent; islands carry no border.
+    let (fill, kind_label) = match c.kind {
+        ConstraintKind::Contract => (CONTROL_SELECTED_BG, "Contract"),
+        ConstraintKind::Intent => (CONTROL_BG, "Intent"),
     };
     egui::Frame::NONE
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
         .inner_margin(Margin {
             left: 8,
@@ -668,8 +669,8 @@ fn draw_stale_banner(
 
     egui::Frame::NONE
         .fill(t.amber.gamma_multiply(0.14))
-        .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.60)))
-        .corner_radius(CornerRadius::same(4))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(ISLAND_RADIUS))
         .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -701,8 +702,8 @@ fn draw_reject_form(
 ) {
     egui::Frame::NONE
         .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.55)))
-        .corner_radius(CornerRadius::same(4))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(ISLAND_RADIUS))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.label(
@@ -805,8 +806,8 @@ fn draw_constraint_form(
 ) {
     egui::Frame::NONE
         .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, t.cyan.gamma_multiply(0.55)))
-        .corner_radius(CornerRadius::same(4))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(ISLAND_RADIUS))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -868,8 +869,8 @@ fn draw_snapshot_form(
 ) {
     egui::Frame::NONE
         .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, t.border))
-        .corner_radius(CornerRadius::same(4))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(ISLAND_RADIUS))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.label(
@@ -914,8 +915,8 @@ fn draw_restore_confirm_form(
 ) {
     egui::Frame::NONE
         .fill(t.danger.gamma_multiply(0.14))
-        .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.65)))
-        .corner_radius(CornerRadius::same(4))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(ISLAND_RADIUS))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.label(
@@ -973,7 +974,6 @@ fn draw_pr_button(
 
 const PUBLISH_MODAL_MAX_W: f32 = 560.0;
 const PUBLISH_MODAL_MIN_W: f32 = 360.0;
-const PUBLISH_HEADER_H: f32 = 44.0;
 const PUBLISH_BRANCH_COL_GAP: f32 = 12.0;
 const PUBLISH_TWO_COL_MIN_W: f32 = 380.0;
 const PUBLISH_COMMIT_MSG_H: f32 = 64.0;
@@ -1008,12 +1008,7 @@ pub fn draw_publish_modal(
     let content_w = (island_outer_w - 32.0).max(200.0);
     let max_body_h = (screen.height() - 196.0).max(160.0);
 
-    let modal_frame = Frame::NONE
-        .fill(SHELL_BG)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(ISLAND_RADIUS))
-        .shadow(Shadow::NONE)
-        .inner_margin(Margin::ZERO);
+    let modal_frame = crate::shell::modal_shell_frame();
 
     let mut close_requested = false;
     let mut submit_requested = false;
@@ -1037,7 +1032,7 @@ pub fn draw_publish_modal(
             ctx,
             Id::new("review_publish_modal"),
         ))
-        .backdrop_color(Color32::from_black_alpha(140))
+        .backdrop_color(crate::shell::MODAL_BACKDROP)
         .frame(modal_frame)
         .show(ctx, |ui| {
             ui.set_width(modal_w);
@@ -1045,30 +1040,20 @@ pub fn draw_publish_modal(
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.set_width(modal_w);
 
-                // 1. Header row (44 pt) on the obsidian-silk shell (Settings modal anatomy).
-                let (hdr_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(modal_w, PUBLISH_HEADER_H), Sense::hover());
-                // The header (minus the close button) drags the dialog.
-                let mut drag_rect = hdr_rect;
-                drag_rect.max.x -= 44.0;
-                crate::shell::popup_drag_handle(ui, Id::new("review_publish_modal"), drag_rect);
-                let cy = hdr_rect.center().y;
-                let title_font = FontId::proportional(15.0);
-                let title_w = ui.fonts(|f| {
-                    f.layout_no_wrap(heading.to_string(), title_font.clone(), t.ink)
-                        .size()
-                        .x
-                });
-                for dx in [0.0, 0.4] {
-                    ui.painter().text(
-                        Pos2::new(hdr_rect.left() + 18.0 + dx, cy),
-                        Align2::LEFT_CENTER,
-                        heading,
-                        title_font.clone(),
-                        t.ink,
-                    );
+                // 1. The shared 44 pt dialog header, with the revision badge after the title.
+                let hdr = crate::shell::modal_header(
+                    ui,
+                    t,
+                    Id::new("review_publish_modal"),
+                    heading,
+                    modal_w,
+                    true,
+                    true,
+                );
+                if hdr.close_clicked {
+                    close_requested = true;
                 }
-
+                let cy = hdr.rect.center().y;
                 if view.revision > 0 {
                     let rev_label = format!("rev {}", view.revision);
                     let rev_font = FontId::monospace(11.0);
@@ -1078,8 +1063,8 @@ pub fn draw_publish_modal(
                             .x
                     });
                     let badge_w = rev_text_w + 12.0;
-                    let badge_left = hdr_rect.left() + 18.0 + title_w + 10.0;
-                    if badge_left + badge_w + 42.0 < hdr_rect.right() {
+                    let badge_left = hdr.title_right + 10.0;
+                    if badge_left + badge_w + 42.0 < hdr.rect.right() {
                         let badge_rect = Rect::from_min_size(
                             Pos2::new(badge_left, cy - 10.0),
                             Vec2::new(badge_w, 20.0),
@@ -1094,28 +1079,6 @@ pub fn draw_publish_modal(
                             t.muted,
                         );
                     }
-                }
-
-                let close_rect = Rect::from_center_size(
-                    Pos2::new(hdr_rect.right() - 22.0, cy),
-                    Vec2::splat(28.0),
-                );
-                let close_resp = ui
-                    .interact(
-                        close_rect,
-                        Id::new("review_publish_modal_close"),
-                        Sense::click(),
-                    )
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Close (Esc)");
-                if close_resp.hovered() {
-                    ui.painter()
-                        .rect_filled(close_rect, CornerRadius::same(6), CONTROL_HOVER_BG);
-                }
-                let x_col = if close_resp.hovered() { t.ink } else { t.muted };
-                icons::paint_clear_x_icon(ui.painter(), close_rect.center(), 4.5, x_col);
-                if close_resp.clicked() {
-                    close_requested = true;
                 }
 
                 // 2. Recessed `#09090C` matte content island inset by 8 pt bezel on left/right/bottom.
@@ -1448,7 +1411,9 @@ fn short_text(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::{ACCENT_FOCUS, CONTROL_BORDER, CONTROL_BORDER_HOVER};
+    use crate::shell::{
+        ACCENT, ACCENT_FOCUS, CONTROL_BORDER, CONTROL_BORDER_HOVER, MODAL_HEADER_H, SHELL_BG,
+    };
 
     #[test]
     fn shortcuts_never_fire_outside_review_pane_or_while_typing() {
@@ -1765,8 +1730,8 @@ mod tests {
             "inner island should sit inside exact {SHELL_GUTTER_X}pt bezels (shell={shell_rect:?}, island={island_rect:?})"
         );
         assert!(
-            (island_rect.top() - shell_rect.top() - PUBLISH_HEADER_H).abs() <= 1.0,
-            "inner island should begin directly below the {PUBLISH_HEADER_H}pt header"
+            (island_rect.top() - shell_rect.top() - MODAL_HEADER_H).abs() <= 1.0,
+            "inner island should begin directly below the {MODAL_HEADER_H}pt header"
         );
 
         // Verify all form input boxes share exact left/right alignment inside the island.

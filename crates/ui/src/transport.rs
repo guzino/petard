@@ -2823,7 +2823,7 @@ fn draw_activity_history(ctx: &egui::Context, t: &Tokens, bar: &mut BottomBarSta
         .pivot(egui::Align2::RIGHT_BOTTOM)
         .fixed_pos(pos)
         .show(ctx, |ui| {
-            popover_frame(t).show(ui, |ui| {
+            crate::shell::popover_frame(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(320.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(RichText::new("Recent activity").size(11.0).color(t.muted));
@@ -2944,7 +2944,7 @@ fn draw_open_overlay(
                 .pivot(egui::Align2::LEFT_BOTTOM)
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
-                    popover_frame(t).show(ui, |ui| {
+                    crate::shell::popover_frame(Margin::same(12)).show(ui, |ui| {
                         ui.set_min_width(292.0);
                         ui.set_max_width(320.0);
                         for mode in StepMode::ALL {
@@ -2980,7 +2980,7 @@ fn draw_open_overlay(
                 .pivot(egui::Align2::LEFT_BOTTOM)
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
-                    popover_frame(t).show(ui, |ui| {
+                    crate::shell::popover_frame(Margin::same(12)).show(ui, |ui| {
                         ui.set_max_width(360.0);
                         ui.label(
                             RichText::new("Reset session")
@@ -3010,8 +3010,9 @@ fn draw_open_overlay(
                             );
                         }
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
+                        // Wraps to a second row when a long snapshot name does not fit.
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                             let reset_btn = popover_btn(ui, t, "Reset Session", ButtonVariant::Primary);
                             if just_opened {
                                 reset_btn.request_focus();
@@ -3028,8 +3029,9 @@ fn draw_open_overlay(
                             }
 
                             if let Some(snap) = &bar_ctx.latest_snapshot {
-                                let label = format!("Restore \"{}\"", snap.display_name);
-                                let restore_btn = popover_btn(ui, t, &label, ButtonVariant::Secondary);
+                                let label = format!("Restore \"{}\"", clip_label(&snap.display_name, 28));
+                                let restore_btn = popover_btn(ui, t, &label, ButtonVariant::Secondary)
+                                    .on_hover_text(format!("Restore \"{}\"", snap.display_name));
                                 if restore_btn.clicked() {
                                     bar.close_overlay();
                                     dispatch_reset_and_restore_async(
@@ -3067,7 +3069,7 @@ fn draw_open_overlay(
                 .pivot(egui::Align2::LEFT_BOTTOM)
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
-                    popover_frame(t).show(ui, |ui| {
+                    crate::shell::popover_frame(Margin::same(12)).show(ui, |ui| {
                         ui.set_max_width(370.0);
                         ui.label(
                             RichText::new(if active_turn {
@@ -3184,12 +3186,14 @@ fn draw_open_overlay(
     }
 }
 
-fn popover_frame(_t: &Tokens) -> Frame {
-    Frame::NONE
-        .fill(Color32::from_rgb(0x13, 0x17, 0x22))
-        .stroke(Stroke::new(1.0_f32, COLOR_CONTROL_BORDER_HOVER))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(12))
+/// `text` cut to `max` characters with an ellipsis.
+fn clip_label(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// Popover action button: the shared kit button (chat control language).
@@ -3729,6 +3733,79 @@ mod tests {
             };
             let eff = trigger_play(&ctx, &mut bar, &store, &run, &dirty);
             assert_eq!(eff, TransportUiEffect::FocusComposer);
+        }
+    }
+
+    #[test]
+    fn reset_popover_keeps_every_button_whole_with_a_long_snapshot_name() {
+        use crate::widgets::overlay_test as ot;
+        let t = Tokens::default();
+        let bar_ctx = BottomBarContext {
+            latest_snapshot: Some(LatestSnapshotInfo {
+                id: "snap-1".into(),
+                display_name: "UI tester baseline (bottom bar 5 popovers and more)".into(),
+            }),
+            ..Default::default()
+        };
+        let dirty = Arc::new(AtomicBool::new(false));
+        let ctx = ot::context();
+        crate::theme::apply(&ctx, &t);
+        let view = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view,
+            last_notice: None,
+        }));
+        let mut bar = BottomBarState::default();
+        bar.toggle_overlay(OpenOverlay::ResetPopover);
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(ot::input(1280.0, 800.0), |ctx| {
+                let _ = show_bottom_bar(ctx, &t, &mut bar, &store, &dirty, &bar_ctx);
+            }));
+        }
+        let out = out.unwrap();
+        let texts = ot::texts(&out);
+        for want in ["Reset Session", "Cancel"] {
+            assert!(texts.iter().any(|s| s == want), "{want}: {texts:?}");
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|s| s.starts_with("Restore \"UI tester baseline") && s.ends_with("…\"")),
+            "{texts:?}"
+        );
+        ot::assert_fits(&out, 1280.0, "Reset popover");
+    }
+
+    #[test]
+    fn stop_popover_renders_borderless_at_every_width() {
+        use crate::widgets::overlay_test as ot;
+        let t = Tokens::default();
+        let bar_ctx = BottomBarContext::default();
+        let dirty = Arc::new(AtomicBool::new(false));
+        for width in ot::TIERS {
+            let ctx = ot::context();
+            crate::theme::apply(&ctx, &t);
+            let view = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
+            let store = Arc::new(Mutex::new(RunControlStore {
+                view,
+                last_notice: None,
+            }));
+            let mut bar = BottomBarState::default();
+            bar.toggle_overlay(OpenOverlay::StopPopover);
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(ctx.run(ot::input(width, 800.0), |ctx| {
+                    let _ = show_bottom_bar(ctx, &t, &mut bar, &store, &dirty, &bar_ctx);
+                }));
+            }
+            let out = out.unwrap();
+            assert_eq!(bar.open_overlay, Some(OpenOverlay::StopPopover));
+            ot::assert_fits(&out, width, "Stop popover");
+            assert!(
+                ot::assert_borderless(&out, "Stop popover") >= 1,
+                "popover at {width}"
+            );
         }
     }
 

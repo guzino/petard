@@ -232,7 +232,7 @@ fn draw_drawer_overlay(
         .show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(scrim_rect.size(), Sense::click());
             ui.painter()
-                .rect_filled(r, 0.0, Color32::from_black_alpha(110));
+                .rect_filled(r, 0.0, crate::shell::MODAL_BACKDROP);
             if resp.clicked() {
                 state.collapse();
             }

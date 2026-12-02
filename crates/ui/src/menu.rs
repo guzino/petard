@@ -10,8 +10,8 @@
 use crate::icons;
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Margin, Modifiers, Order, Pos2,
-    Rect, Response, Sense, Stroke, Ui, Vec2, WidgetInfo, WidgetType,
+    self, Align2, Color32, CornerRadius, FontId, Id, Key, Margin, Modifiers, Order, Pos2, Rect,
+    Response, Sense, Stroke, Ui, Vec2, WidgetInfo, WidgetType,
 };
 use egui_material_icons::icons::{
     ICON_ADD, ICON_EXIT_TO_APP, ICON_FOLDER_OPEN, ICON_HISTORY, ICON_LOGOUT, ICON_PUSH_PIN,
@@ -378,7 +378,7 @@ pub fn show(
         .order(Order::Foreground)
         .fixed_pos(trigger.left_bottom() + Vec2::new(0.0, 4.0))
         .show(ctx, |ui| {
-            menu_frame(t).show(ui, |ui| {
+            crate::shell::popover_frame(Margin::same(4)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (i, row) in rows.iter().enumerate() {
                     if row.separator_before {
@@ -439,7 +439,7 @@ fn show_submenu(
         .order(Order::Foreground)
         .fixed_pos(anchor.right_top() + Vec2::new(8.0, -4.0))
         .show(ctx, |ui| {
-            menu_frame(t).show(ui, |ui| {
+            crate::shell::popover_frame(Margin::same(4)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let n = entries.len();
                 for i in 0..=n {
@@ -475,14 +475,6 @@ fn show_submenu(
         })
         .response
         .rect
-}
-
-fn menu_frame(t: &Tokens) -> Frame {
-    Frame::NONE
-        .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, t.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(4))
 }
 
 fn separator(ui: &mut Ui, t: &Tokens) {
