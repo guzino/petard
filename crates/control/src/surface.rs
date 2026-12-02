@@ -87,6 +87,8 @@ pub(crate) async fn serve_listener(
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_STANDARD_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// `POST /api/chat` carries base64 attachments (issue #173); the host enforces the real limits.
+const MAX_CHAT_BODY_BYTES: usize = 12 * 1024 * 1024;
 const MAX_UPLOAD_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 async fn read_http_head(stream: &mut TcpStream) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
@@ -190,11 +192,16 @@ async fn handle_conn(
     }
 
     let eff_len = content_len.unwrap_or(0);
-    if eff_len > MAX_STANDARD_BODY_BYTES {
+    let max_body = if method == "POST" && path == "/api/chat" {
+        MAX_CHAT_BODY_BYTES
+    } else {
+        MAX_STANDARD_BODY_BYTES
+    };
+    if eff_len > max_body {
         let body = json!({
             "ok": false,
             "error": "payload_too_large",
-            "max_bytes": MAX_STANDARD_BODY_BYTES,
+            "max_bytes": max_body,
         })
         .to_string();
         return write_http(

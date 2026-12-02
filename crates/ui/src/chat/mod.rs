@@ -9,6 +9,7 @@
 //! actions.
 
 pub mod artifacts;
+pub mod attach;
 pub mod chips;
 pub mod client;
 pub mod composer;
@@ -110,6 +111,8 @@ pub struct ChatViewState {
     pub pending_context_window: Option<u32>,
     /// Last `transport::stop_dispatch_seq` folded into the queue.
     seen_stop_seq: u64,
+    /// Attach dialogs (workspace picker, disk dialog result, sent-attachment preview).
+    pub attach: attach::AttachUi,
 }
 
 impl ChatViewState {
@@ -192,10 +195,24 @@ pub fn draw_agents_page(
         ));
     }
     if chat.rejected_draft.is_some() || chat.steer_notice.is_some() {
-        let (rejected, steer_notice) = slot
+        let (rejected, steer_notice, rejected_attachments) = slot
             .lock()
-            .map(|mut g| (g.rejected_draft.take(), g.steer_notice.take()))
+            .map(|mut g| {
+                (
+                    g.rejected_draft.take(),
+                    g.steer_notice.take(),
+                    g.rejected_attachments.take(),
+                )
+            })
             .unwrap_or_default();
+        // A refused send gives its attachments back to the composer.
+        for att in rejected_attachments.unwrap_or_default() {
+            let _ = view
+                .composer
+                .chips
+                .push_attachment(chips::ContextChip::from_attachment(att));
+        }
+        let rejected = rejected.filter(|t| t != client::ATTACHMENT_ONLY_MESSAGE);
         if let Some(text) = rejected {
             if !view.queue.on_rejected(&text) && draft.trim().is_empty() {
                 *draft = text;
@@ -581,6 +598,25 @@ pub fn draw_agents_page(
             stream::StreamAction::OpenDiff(path) => {
                 actions.push(ChatAction::OpenDiff(path));
             }
+            stream::StreamAction::OpenAttachment(meta) => {
+                // A workspace text file opens in the file viewer; anything else (images,
+                // uploaded files) opens the attachment preview.
+                match meta.path.clone().filter(|_| !meta.is_image()) {
+                    Some(path) => {
+                        view.active_popup = Some(popups::ChatPopup::open_file(
+                            view.stream.workspace_root.as_deref(),
+                            path.clone(),
+                            None,
+                        ));
+                    }
+                    None if meta.id.is_empty() => {
+                        view.post(ActivityKind::Info, "Still sending; try again in a moment");
+                    }
+                    None => {
+                        view.attach.preview = Some(attach::AttachmentPreview::open(ui.ctx(), meta));
+                    }
+                }
+            }
             stream::StreamAction::OpenImagePopup { title, path } => {
                 view.active_popup = Some(popups::ChatPopup::ImagePreview {
                     title,
@@ -701,6 +737,7 @@ pub fn draw_agents_page(
             None => {}
         }
 
+        let ws_root = view.stream.workspace_root.clone();
         let cm = composer::ComposerModel {
             busy,
             ready,
@@ -710,6 +747,7 @@ pub fn draw_agents_page(
             stop_enabled: page.stop_enabled,
             tier,
             mentions: &page.mentions,
+            workspace_root: ws_root.as_deref(),
         };
         let mut out = composer::ComposerOutput::default();
         centered(ui, &mut |ui| {
@@ -724,6 +762,11 @@ pub fn draw_agents_page(
                 col_w,
             );
         });
+
+        if let Some(req) = out.attach {
+            run_attach_request(ui.ctx(), view, req);
+        }
+        drive_attach_ui(ui.ctx(), t, view);
 
         if out.stop {
             actions.push(ChatAction::Stop);
@@ -946,11 +989,18 @@ fn submit(
         }
     }
     let text = non_sel.format_for_prompt(draft);
-    if text.is_empty() && selection.is_none() {
+    let attachments = view.composer.chips.outgoing();
+    if text.is_empty() && selection.is_none() && attachments.is_empty() {
         return;
     }
     let reply_to = view.composer.reply_to.clone();
-    match resolve_intent(intent, busy) {
+    let intent = resolve_intent(intent, busy);
+    if !attachments.is_empty() && intent != ComposerIntent::Send {
+        // Queue and steer carry text only; files wait in the composer for the next send.
+        view.notice = Some("Attachments go with the next message, once this turn finishes.".into());
+        return;
+    }
+    match intent {
         ComposerIntent::Send => {
             if ready && !busy {
                 draft.clear();
@@ -958,7 +1008,13 @@ fn submit(
                 view.composer.reply_to = None;
                 view.notice = None;
                 view.stream.request_jump();
-                client::send_message_with_meta(Arc::clone(slot), text, reply_to, selection);
+                client::send_message_with_meta(
+                    Arc::clone(slot),
+                    text,
+                    reply_to,
+                    selection,
+                    attachments,
+                );
             }
         }
         busy_intent => match view.queue.offer(busy_intent, &text, turn_id) {
@@ -980,6 +1036,72 @@ fn submit(
             }
             queue::QueueOutcome::Declined { reason } => view.notice = Some(reason.into()),
         },
+    }
+}
+
+/// Runs an Attach menu action: open the workspace picker or the native dialog, or turn
+/// the clipboard picture into a chip.
+fn run_attach_request(ctx: &egui::Context, view: &mut ChatViewState, req: attach::AttachRequest) {
+    match req {
+        attach::AttachRequest::WorkspaceFile => {
+            view.attach.picker = Some(attach::WorkspacePicker::new(ctx));
+        }
+        attach::AttachRequest::DiskFile => {
+            attach::spawn_disk_dialog(ctx, std::sync::Arc::clone(&view.attach.disk_pick));
+        }
+        attach::AttachRequest::PasteImage => {
+            view.composer.pasted_images += 1;
+            let n = view.composer.pasted_images;
+            match attach::paste_image_chip(n)
+                .and_then(|chip| view.composer.chips.push_attachment(chip))
+            {
+                Ok(()) => {}
+                // A Ctrl+V with neither text nor a picture is not worth a warning.
+                Err(e) if e.contains("no image") => view.composer.pasted_images -= 1,
+                Err(e) => attach::warn(ctx, format!("Not attached: {e}")),
+            }
+        }
+    }
+}
+
+/// Per-frame attach work: files chosen in the native dialog, the workspace picker, and the
+/// preview of a sent attachment.
+fn drive_attach_ui(ctx: &egui::Context, t: &Tokens, view: &mut ChatViewState) {
+    let picked = view
+        .attach
+        .disk_pick
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .unwrap_or_default();
+    for path in picked {
+        let root = view.stream.workspace_root.clone();
+        match chips::ContextChip::from_dropped_path(&path, root.as_deref())
+            .and_then(|c| view.composer.chips.push_attachment(c))
+        {
+            Ok(()) => {}
+            Err(e) => attach::warn(ctx, format!("Not attached: {e}")),
+        }
+    }
+    if let Some(picker) = view.attach.picker.as_mut() {
+        match attach::show_workspace_picker(ctx, t, picker) {
+            attach::PickerOutcome::Open => {}
+            attach::PickerOutcome::Close => view.attach.picker = None,
+            attach::PickerOutcome::Picked(path) => {
+                let chip = chips::ContextChip::from_attachment(
+                    client::OutgoingAttachment::WorkspaceFile { path },
+                );
+                if let Err(e) = view.composer.chips.push_attachment(chip) {
+                    attach::warn(ctx, format!("Not attached: {e}"));
+                }
+                view.attach.picker = None;
+            }
+        }
+    }
+    if let Some(preview) = view.attach.preview.as_mut() {
+        if !attach::show_preview(ctx, t, preview) {
+            view.attach.preview = None;
+        }
     }
 }
 

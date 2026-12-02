@@ -61,6 +61,16 @@ fn resolve_under_project(project_root: &Path, rel: &str) -> Result<(PathBuf, Pat
     Ok((full, clean))
 }
 
+/// An existing regular file under `project_root` (same jail as reads and writes).
+pub fn resolve_existing_file(project_root: &Path, rel: &str) -> Result<PathBuf> {
+    let (full, _) = resolve_under_project(project_root, rel)?;
+    let meta = fs::metadata(&full).map_err(|_| anyhow!("not found"))?;
+    if !meta.is_file() {
+        bail!("not a regular file");
+    }
+    Ok(full)
+}
+
 /// Path used for the workspace jail. Existing paths are canonical. Missing
 /// paths canonicalize the nearest existing ancestor and rejoin the suffix.
 fn jail_check_path(full: &Path) -> PathBuf {

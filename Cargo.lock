@@ -2844,9 +2844,11 @@ dependencies = [
 name = "petard-ui"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "eframe",
  "egui",
  "egui_material_icons",
+ "image",
  "pulldown-cmark",
  "raw-window-handle",
  "resvg",

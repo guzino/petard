@@ -357,6 +357,37 @@ async fn model_round(
     out
 }
 
+/// Images to send with each user message (vision models only): the newest
+/// `MAX_IMAGES_PER_REQUEST` across the thread, keyed by chat message id.
+fn thread_images(
+    root: Option<&std::path::Path>,
+    history: &[ChatMessage],
+    vision: bool,
+) -> std::collections::HashMap<u64, Vec<provider::ImagePart>> {
+    let mut out = std::collections::HashMap::new();
+    let Some(root) = root.filter(|_| vision) else {
+        return out;
+    };
+    let mut budget = crate::attachments::MAX_IMAGES_PER_REQUEST;
+    for msg in history.iter().rev().filter(|m| m.role == "user") {
+        if budget == 0 {
+            break;
+        }
+        let mut parts: Vec<provider::ImagePart> = msg
+            .attachments
+            .iter()
+            .filter(|a| a.is_image())
+            .filter_map(|a| crate::attachments::image_part(root, a))
+            .collect();
+        parts.truncate(budget);
+        budget -= parts.len();
+        if !parts.is_empty() {
+            out.insert(msg.id, parts);
+        }
+    }
+    out
+}
+
 /// Assistant chat text the host wrote itself (turn placeholders and tool-count fallbacks).
 /// Replaying it would show the model past "answers" that never came from a model.
 /// A real `Turn failed` line is kept only when the turn status is `error`.
@@ -375,10 +406,18 @@ fn is_host_synthesized_reply(text: &str) -> bool {
 /// Prior chat turns for the next model request: tool calls and tool results, not only
 /// the assistant's final sentence. Host tool-count lines are omitted. `Turn failed`
 /// is included only when that turn's status is `error`.
-fn replay_prior_turns(messages: &mut Vec<ChatMsg>, prior: &[ChatMessage]) {
+fn replay_prior_turns(
+    messages: &mut Vec<ChatMsg>,
+    prior: &[ChatMessage],
+    images: &std::collections::HashMap<u64, Vec<provider::ImagePart>>,
+) {
     for msg in prior {
         if msg.role == "user" {
-            messages.push(ChatMsg::user(msg.model_text().to_string()));
+            let imgs = images.get(&msg.id).cloned().unwrap_or_default();
+            messages.push(ChatMsg::user_with_images(
+                msg.model_text().to_string(),
+                imgs,
+            ));
             continue;
         }
         if msg.role != "assistant" {
@@ -424,6 +463,7 @@ fn replay_prior_turns(messages: &mut Vec<ChatMsg>, prior: &[ChatMessage]) {
                 tool_calls: Some(Value::Array(calls)),
                 tool_call_id: None,
                 name: None,
+                images: Vec::new(),
             });
             for (i, step) in steps.iter().enumerate() {
                 let id = if step.id.is_empty() {
@@ -615,48 +655,92 @@ fn is_fix_cue(word: &str) -> bool {
     )
 }
 
-/// The reply still asks to use tools. A finished sentence that only mentions "the fix" does not.
+/// The reply still asks to use tools. A finished sentence that only mentions "the fix" does not,
+/// and neither does a description that happens to use an intent verb ("text reading ORCHID").
 fn closer_asks_for_tools(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let words = closer_words(trimmed);
-    if words.is_empty() {
+    let total = closer_words(trimmed).len();
+    if total == 0 {
         return false;
     }
-    // For longer replies, only inspect the trailing paragraph/window so an
-    // earlier narrative in a final summary does not trigger a continuation,
-    // while a longer plan that ends with "Next, I'll patch ..." still resumes.
-    let tail_words: Vec<String> = if words.len() > 80 {
-        let last_para = trimmed
+    // For longer replies, only inspect the trailing paragraph (or its last sentences) so an
+    // earlier narrative in a final summary does not trigger a continuation, while a longer
+    // plan that ends with "Next, I'll patch ..." still resumes.
+    let tail = if total > 80 {
+        trimmed
             .rsplit("\n\n")
             .find(|p| !p.trim().is_empty())
-            .unwrap_or(trimmed);
-        let para_words = closer_words(last_para);
-        if para_words.len() <= 80 {
-            para_words
-        } else {
-            words[words.len() - 60..].to_vec()
-        }
+            .unwrap_or(trimmed)
     } else {
-        words
+        trimmed
     };
-    if tail_words.iter().any(|w| is_in_progress_intent_word(w)) {
-        return true;
+    let mut sentences: Vec<Vec<String>> = closer_sentences(tail);
+    if total > 80 {
+        let mut kept = 0;
+        let mut cut = sentences.len();
+        while cut > 0 && kept < 60 {
+            cut -= 1;
+            kept += sentences[cut].len();
+        }
+        sentences.drain(..cut);
     }
-    let has_action = tail_words.iter().any(|w| is_action_intent_word(w));
-    if !has_action {
-        return false;
-    }
-    if tail_words.len() <= 4 {
-        if let Some(fix_at) = tail_words.iter().position(|w| w == "fix") {
-            if fix_at == 0 || (fix_at == 1 && is_fix_cue(&tail_words[0])) {
+    let tail_len: usize = sentences.iter().map(Vec::len).sum();
+    if tail_len <= 4 {
+        let words: Vec<&String> = sentences.iter().flatten().collect();
+        if let Some(fix_at) = words.iter().position(|w| *w == "fix") {
+            if fix_at == 0 || (fix_at == 1 && is_fix_cue(words[0])) {
                 return true;
             }
         }
     }
-    tail_words.iter().any(|w| is_fix_cue(w))
+    sentences.iter().any(|s| sentence_asks_for_tools(s))
+}
+
+/// Sentences of `text` as lowercase words.
+fn closer_sentences(text: &str) -> Vec<Vec<String>> {
+    text.split(['.', '!', '?', ';', ':', '\n'])
+        .map(closer_words)
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Words that put an in-progress verb in the speaker's own voice ("I'm reading", "now
+/// checking", "still fixing").
+fn is_progress_subject(word: &str) -> bool {
+    is_fix_cue(word)
+        || matches!(
+            word,
+            "i" | "m"
+                | "am"
+                | "we"
+                | "re"
+                | "are"
+                | "now"
+                | "still"
+                | "currently"
+                | "be"
+                | "start"
+                | "starting"
+                | "begin"
+                | "keep"
+                | "then"
+                | "first"
+        )
+}
+
+fn sentence_asks_for_tools(words: &[String]) -> bool {
+    let progress = words.iter().enumerate().any(|(i, w)| {
+        is_in_progress_intent_word(w)
+            && (i == 0
+                || words[i.saturating_sub(2)..i]
+                    .iter()
+                    .any(|p| is_progress_subject(p)))
+    });
+    progress
+        || (words.iter().any(|w| is_action_intent_word(w)) && words.iter().any(|w| is_fix_cue(w)))
 }
 
 fn value_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -1364,8 +1448,23 @@ async fn model_turn_inner(
     messages.push(ChatMsg::system(sys));
     // Drop the in-progress assistant placeholder. `user_text` is appended below.
     let prior = history.len().saturating_sub(1);
-    replay_prior_turns(&mut messages, &history[..prior]);
-    messages.push(ChatMsg::user(user_text.to_string()));
+    let mut images = thread_images(
+        workspace_path.as_deref().map(std::path::Path::new),
+        &history,
+        cfg.supports_vision(),
+    );
+    // The current message's images ride on `user_text` below, not on its history copy.
+    let current_images = history
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .and_then(|m| images.remove(&m.id))
+        .unwrap_or_default();
+    replay_prior_turns(&mut messages, &history[..prior], &images);
+    messages.push(ChatMsg::user_with_images(
+        user_text.to_string(),
+        current_images,
+    ));
 
     let mut stats = TurnStats {
         context_pack_chars: pack_chars,
@@ -4656,6 +4755,8 @@ mod tests {
             "I will fix this",
             "Let me verify the build",
             "Still fixing the crash",
+            "I'm reading the attached file now.",
+            "The image is blurry. Checking the original next.",
         ] {
             assert!(closer_asks_for_tools(text), "{text}");
             assert_eq!(
@@ -4674,6 +4775,9 @@ mod tests {
             "Compiles; stopping.",
             "scripted provider: script complete",
             "Regression test and fix are both in.",
+            "A solid red background, bold yellow text reading ORCHID 7731 on the left, and a green circle.",
+            "The banner shows a man looking at the sea; the caption says opening night.",
+            "The file covers building and running the app.",
         ] {
             assert!(!closer_asks_for_tools(text), "{text}");
             assert_eq!(
@@ -4789,6 +4893,7 @@ mod tests {
                 }])),
                 tool_call_id: None,
                 name: None,
+                images: Vec::new(),
             },
             reasoning: Some("Checking why composer shifted.".into()),
             usage: None,

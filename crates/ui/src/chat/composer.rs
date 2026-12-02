@@ -9,7 +9,7 @@
 //! Alt) and leaves `Ctrl+Enter` alone, so plain and Ctrl/Cmd `Enter` are taken out of the
 //! input queue before the editor runs, and `Shift+Enter` is left for it.
 
-use super::chips::{ChipKind, ChipShelf, ContextChip};
+use super::chips::{ChipShelf, ContextChip};
 use super::client::ChatReplyQuote;
 use super::layout::{self, ComposerMetrics, Tier};
 use super::palette;
@@ -110,6 +110,14 @@ pub struct ComposerState {
     pub caret_rect: Option<Rect>,
     /// The next model or effort pick applies to one turn, then the session model stays.
     pub this_turn_only: bool,
+    /// Attach menu (Workspace file / File from disk / Paste image) is open.
+    pub attach_menu_open: bool,
+    /// Pasted images so far (names `pasted-image-N.png`).
+    pub pasted_images: usize,
+    /// `ui.input().time` of the last text paste (a Ctrl+V that pasted text is not an image).
+    pub last_text_paste: f64,
+    /// The draft field had keyboard focus last frame.
+    pub draft_focused: bool,
 }
 
 impl Default for ComposerState {
@@ -125,6 +133,10 @@ impl Default for ComposerState {
             reply_to: None,
             caret_rect: None,
             this_turn_only: false,
+            attach_menu_open: false,
+            pasted_images: 0,
+            last_text_paste: f64::NEG_INFINITY,
+            draft_focused: false,
         }
     }
 }
@@ -269,11 +281,18 @@ pub struct ComposerModel<'a> {
     pub tier: Tier,
     /// `@` candidates from the live UI snapshots.
     pub mentions: &'a [Mention],
+    /// Local folder of the project, when it lives on this machine (drops inside it attach
+    /// by project path).
+    pub workspace_root: Option<&'a std::path::Path>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ComposerOutput {
     pub intent: Option<ComposerIntent>,
+    /// An Attach menu action (the page runs it: picker, dialog, clipboard).
+    pub attach: Option<super::attach::AttachRequest>,
+    /// The paperclip button (left of the model pill), when shown.
+    pub attach_rect: Option<Rect>,
     /// Automated chat message sent immediately (e.g. `Pull & Clean`, `⚡ Rebuild`).
     pub quick_send: Option<String>,
     /// A `/` command picked from the popover (its token is already removed from the draft).
@@ -507,15 +526,40 @@ pub fn show(
     }
     let dropped_files = ui.input(|i| i.raw.dropped_files.clone());
     for file in dropped_files {
-        if let Some(path) = file.path.as_deref() {
-            state.chips.push(ContextChip::from_dropped_path(path));
-        } else if !file.name.is_empty() {
-            state.chips.push(ContextChip::new(
-                ChipKind::File,
-                file.name.clone(),
-                file.name,
-            ));
+        let chip = if let Some(path) = file.path.as_deref() {
+            ContextChip::from_dropped_path(path, m.workspace_root)
+        } else if let Some(bytes) = file.bytes.as_ref() {
+            ContextChip::from_file_bytes(&file.name, bytes.to_vec())
+        } else {
+            Err(format!("{} could not be read", file.name))
+        };
+        match chip.and_then(|c| state.chips.push_attachment(c)) {
+            Ok(()) => {}
+            Err(e) => super::attach::warn(ui.ctx(), format!("Not attached: {e}")),
         }
+    }
+    // Ctrl+V with a picture on the clipboard: egui only reports text pastes, so an image
+    // paste shows up as the V key release with no text paste just before it.
+    let (now, pasted_text, v_released) = ui.input(|i| {
+        let pasted = i.events.iter().any(|e| matches!(e, Event::Paste(_)));
+        let released = i.events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Key {
+                    key: egui::Key::V,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } if modifiers.command
+            )
+        });
+        (i.time, pasted, released)
+    });
+    if pasted_text {
+        state.last_text_paste = now;
+    }
+    if v_released && state.draft_focused && now - state.last_text_paste > 0.6 {
+        out.attach = Some(super::attach::AttachRequest::PasteImage);
     }
     let ime_block = ui.input(|i| ime_blocks_enter(&mut state.ime_composing, &i.events));
     if focused && !ime_block {
@@ -701,6 +745,7 @@ pub fn show(
         .inner;
     state.rows = edit_out.galley.rows.len().max(1);
     let has_focus = edit_out.response.has_focus();
+    state.draft_focused = has_focus;
     if has_focus {
         let caret = edit_out
             .state
@@ -853,8 +898,51 @@ fn toolbar_ui(
     let right_left = bar.right() - right_w;
     let left_clip = Rect::from_min_max(bar.min, Pos2::new(right_left - GAP, bar.max.y));
 
-    // Left cluster: Model selector -> Context Window selector -> Fast | Effort controls.
+    // Left cluster: Attach -> Model selector -> Context Window selector -> Fast | Effort.
+    // A compact composer drops the paperclip while a turn runs (drop and paste still work).
     let mut x = bar.left();
+    if !(compact && m.busy) {
+        let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(PILL_H, PILL_H));
+        let resp = square_button(ui, r.intersect(left_clip), "agents_attach_btn", m.ready)
+            .on_hover_text("Attach files or images (drop or paste them here too)");
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, m.ready, "Attach"));
+        let hovered = (resp.hovered() || state.attach_menu_open) && m.ready;
+        let p = ui.painter().with_clip_rect(left_clip);
+        if hovered {
+            p.rect_filled(r, palette::R_CTRL, palette::SURFACE_3);
+        }
+        let ink = if !m.ready {
+            palette::TEXT_MUTED.gamma_multiply(0.6)
+        } else if hovered {
+            palette::TEXT_HEADING
+        } else {
+            palette::TEXT_SECONDARY
+        };
+        icons::paint_paperclip_icon(&p, r.center(), ink);
+        if resp.clicked() && m.ready {
+            state.attach_menu_open = !state.attach_menu_open;
+            state.model_menu_open = false;
+            state.context_menu_open = false;
+            state.effort_menu_open = false;
+        }
+        if state.attach_menu_open {
+            match attach_menu(ui, r) {
+                Some(req) => {
+                    out.attach = Some(req);
+                    state.attach_menu_open = false;
+                }
+                None if ui.input(|i| i.pointer.any_click())
+                    && !resp.clicked()
+                    && !menu_hovered(ui, attach_menu_id()) =>
+                {
+                    state.attach_menu_open = false;
+                }
+                None => {}
+            }
+        }
+        out.attach_rect = Some(r);
+        x = r.right() + GAP;
+    }
     let model_enabled = m.controls.live();
     let effort_text = m.controls.effort_pill_label();
     let effort_w = text_w(ui, effort_text, 11.5) + 22.0;
@@ -1327,6 +1415,99 @@ fn effort_menu_id() -> egui::Id {
     egui::Id::new("agents_effort_menu")
 }
 
+fn attach_menu_id() -> egui::Id {
+    egui::Id::new("agents_attach_menu")
+}
+
+/// Attach menu above the paperclip: Workspace file, File from disk, Paste image (greyed out
+/// when the clipboard has no picture).
+fn attach_menu(ui: &Ui, anchor: Rect) -> Option<super::attach::AttachRequest> {
+    use super::attach::AttachRequest as A;
+    let can_paste = ui.ctx().memory_mut(|mem| {
+        // Probing the clipboard is cheap but not free: once per opening.
+        let id = attach_menu_id().with("can_paste");
+        *mem.data
+            .get_temp_mut_or_insert_with(id, super::attach::clipboard_has_image)
+    });
+    let rows: [(A, &str, &str, bool); 3] = [
+        (A::WorkspaceFile, "Workspace file...", "", true),
+        (A::DiskFile, "File from disk...", "", cfg!(windows)),
+        (A::PasteImage, "Paste image", "Ctrl+V", can_paste),
+    ];
+    let mut picked = None;
+    egui::Area::new(attach_menu_id())
+        .order(egui::Order::Foreground)
+        .pivot(Align2::LEFT_BOTTOM)
+        .fixed_pos(anchor.left_top() - Vec2::new(0.0, 4.0))
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            let row_h = 28.0_f32;
+            let w = 196.0_f32;
+            let size = Vec2::new(w + 8.0, row_h * rows.len() as f32 + 8.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            palette::paint_soft_shadow(ui.painter(), rect, palette::R_CARD);
+            ui.painter()
+                .rect_filled(rect, palette::R_CARD, palette::SURFACE_2);
+            for (i, (req, label, hint, enabled)) in rows.iter().enumerate() {
+                let r = Rect::from_min_size(
+                    rect.min + Vec2::new(4.0, 4.0 + row_h * i as f32),
+                    Vec2::new(w, row_h),
+                );
+                let sense = if *enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                };
+                let resp = ui.interact(r, ui.id().with(("attach_row", i)), sense);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, *enabled, *label)
+                });
+                let p = ui.painter();
+                if *enabled && resp.hovered() {
+                    p.rect_filled(r, palette::R_CTRL, palette::SURFACE_3);
+                }
+                let ink = if !*enabled {
+                    palette::TEXT_MUTED
+                } else if resp.hovered() {
+                    palette::TEXT_HEADING
+                } else {
+                    palette::TEXT_PRIMARY
+                };
+                let ic = Pos2::new(r.left() + 13.0, r.center().y);
+                match req {
+                    A::WorkspaceFile => icons::paint_folder_icon(p, ic, ink),
+                    A::DiskFile => icons::paint_file_icon(p, ic, ink),
+                    A::PasteImage => super::chips::paint_image_glyph(p, ic, ink),
+                }
+                p.text(
+                    Pos2::new(r.left() + 28.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    *label,
+                    FontId::proportional(12.0),
+                    ink,
+                );
+                if !hint.is_empty() {
+                    p.text(
+                        Pos2::new(r.right() - 8.0, r.center().y),
+                        Align2::RIGHT_CENTER,
+                        *hint,
+                        FontId::monospace(10.5),
+                        palette::TEXT_MUTED,
+                    );
+                }
+                if *enabled && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    picked = Some(*req);
+                }
+            }
+        });
+    if picked.is_some() {
+        ui.ctx().memory_mut(|mem| {
+            mem.data.remove::<bool>(attach_menu_id().with("can_paste"));
+        });
+    }
+    picked
+}
+
 fn menu_hovered(ui: &Ui, id: egui::Id) -> bool {
     let rect = ui.ctx().memory(|m| m.area_rect(id));
     let pointer = ui.input(|i| i.pointer.interact_pos());
@@ -1627,6 +1808,7 @@ mod tests {
 
     fn model(busy: bool, tier: Tier) -> ComposerModel<'static> {
         ComposerModel {
+            workspace_root: None,
             busy,
             ready: true,
             model_label: "grok-4-0709-very-long-model-name".into(),
@@ -1889,15 +2071,20 @@ mod tests {
         h.frame(&m, vec![Event::Paste(big_paste)], false);
         assert!(h.draft.is_empty(), "large paste should not flood draft");
         assert_eq!(h.state.chips.len(), 1);
-        assert_eq!(h.state.chips.chips[0].kind, ChipKind::File);
+        assert_eq!(
+            h.state.chips.chips[0].kind,
+            crate::chat::chips::ChipKind::File
+        );
         assert_eq!(h.state.chips.chips[0].label, "snippet (16 lines)");
 
-        // Dropped file attaches a File chip.
+        // A dropped file is read and attached as a File chip.
         let t = Tokens::default();
+        let dropped = std::env::temp_dir().join(format!("sample-{}.elf", std::process::id()));
+        std::fs::write(&dropped, b"ELF").unwrap();
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 400.0))),
             dropped_files: vec![egui::DroppedFile {
-                path: Some(std::path::PathBuf::from("/tmp/sample.elf")),
+                path: Some(dropped.clone()),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1919,7 +2106,51 @@ mod tests {
             });
         });
         assert_eq!(h.state.chips.len(), 2);
-        assert_eq!(h.state.chips.chips[1].label, "sample.elf");
+        assert_eq!(
+            h.state.chips.chips[1].label,
+            dropped.file_name().unwrap().to_str().unwrap()
+        );
+        assert!(
+            h.state.chips.chips[1].attachment.is_some(),
+            "sent as an attachment"
+        );
+        let _ = std::fs::remove_file(&dropped);
+    }
+
+    #[test]
+    fn paperclip_sits_left_of_the_model_pill_and_opens_the_attach_menu() {
+        let mut h = Harness::new(900.0);
+        let m = model(false, Tier::Wide);
+        let out = h.frame(&m, vec![], false);
+        let clip = out.attach_rect.expect("paperclip shown");
+        assert!(
+            clip.right() <= out.left_rects[0].left(),
+            "left of the model pill"
+        );
+        let click = |pressed| Event::PointerButton {
+            pos: clip.center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(
+            &m,
+            vec![Event::PointerMoved(clip.center()), click(true)],
+            false,
+        );
+        h.frame(
+            &m,
+            vec![Event::PointerMoved(clip.center()), click(false)],
+            false,
+        );
+        assert!(h.state.attach_menu_open);
+
+        let mut h = Harness::new(336.0);
+        let out = h.frame(&model(true, Tier::Compact), vec![], false);
+        assert!(
+            out.attach_rect.is_none(),
+            "compact + busy has no room for it"
+        );
     }
 
     #[test]

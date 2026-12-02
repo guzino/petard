@@ -4127,3 +4127,116 @@ async fn tool_calls_past_the_budget_start_another_burst() {
     drop(st);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Issue #173: a chat message with a workspace file and an image reaches the scripted
+/// (vision) model as text plus an image content part, the user message keeps attachment
+/// metadata only, the bytes can be fetched back, and bad attachments are a clean 400.
+#[tokio::test]
+async fn chat_attachments_reach_the_model_persist_as_metadata_and_reject_cleanly() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let steps = vec![provider::ScriptStep {
+        text: Some("I see the screenshot.".into()),
+        ..Default::default()
+    }];
+    let model_cfg = ModelConfig::scripted(steps);
+    let log = Arc::clone(&model_cfg.script_log);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg);
+    st.surface_url = surface_url;
+    let project = c0_chat_project("attach");
+    let root = std::path::PathBuf::from(&project.workspace_path);
+    std::fs::write(root.join("bugsum.c"), "int sum(int *p) { return *p; }\n").unwrap();
+    st.project = Some(project);
+    let state = Arc::new(Mutex::new(st));
+
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
+        0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89,
+    ];
+    let png_b64 = crate::attachments::base64_encode(png);
+
+    // Rejected: nothing recorded, clear message.
+    let (code, body) = handle_chat_post(
+        &state,
+        &json!({
+            "message": "look",
+            "attachments": [{ "kind": "image", "label": "x.txt", "data": crate::attachments::base64_encode(b"text") }]
+        }),
+    )
+    .await;
+    assert_eq!(code, 400, "{body}");
+    assert_eq!(body["error"], "attachment_rejected");
+    assert!(body["message"]
+        .as_str()
+        .unwrap()
+        .contains("PNG, JPEG, WebP or GIF"));
+    assert!(
+        state.lock().await.chat.is_empty(),
+        "a rejected send records nothing"
+    );
+
+    let (code, body) = handle_chat_post(
+        &state,
+        &json!({
+            "message": "why does this crash?",
+            "attachments": [
+                { "kind": "workspace_file", "path": "bugsum.c" },
+                { "kind": "image", "label": "crash.png", "media_type": "image/png", "data": png_b64 },
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.lock().await.turn.is_some() {
+        assert!(Instant::now() < deadline, "turn never finished");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The model saw the file text and the image as a content part.
+    let rounds = log.lock().unwrap().clone();
+    let last_user = rounds[0]
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .expect("user message")
+        .clone();
+    let text = last_user.content.clone().unwrap_or_default();
+    assert!(text.contains("why does this crash?"));
+    assert!(
+        text.contains("int sum(int *p)"),
+        "workspace file inlined: {text}"
+    );
+    assert_eq!(last_user.images.len(), 1);
+    assert_eq!(last_user.images[0].media_type, "image/png");
+    let wire = provider::wire_messages(std::slice::from_ref(&last_user));
+    assert_eq!(wire[0]["content"][1]["type"], "image_url");
+    assert!(wire[0]["content"][1]["image_url"]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+    let images_sent: usize = rounds[0].iter().map(|m| m.images.len()).sum();
+    assert_eq!(images_sent, 1, "the image is sent once per request");
+
+    // Metadata only on the message; the bytes come back from /chat/attachment.
+    let (img_id, user_json) = {
+        let st = state.lock().await;
+        let user = st.chat.iter().find(|m| m.role == "user").unwrap();
+        assert_eq!(user.text, "why does this crash?");
+        assert_eq!(user.attachments.len(), 2);
+        let img = user.attachments.iter().find(|a| a.is_image()).unwrap();
+        assert!(img
+            .staged
+            .as_deref()
+            .unwrap()
+            .starts_with(".petard/attachments/"));
+        (img.id.clone(), serde_json::to_string(user).unwrap())
+    };
+    assert!(!user_json.contains(&png_b64), "no image bytes in chat.json");
+    let (code, got) = handle_chat_attachment(&state, &format!("id={img_id}")).await;
+    assert_eq!(code, 200, "{got}");
+    assert_eq!(got["data"], png_b64);
+    let (code, _) = handle_chat_attachment(&state, "id=att-unknown").await;
+    assert_eq!(code, 404);
+}

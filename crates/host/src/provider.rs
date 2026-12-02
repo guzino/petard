@@ -828,6 +828,23 @@ impl ModelConfig {
     }
 
     /// Whether this config targets Gemini's OpenAI-compatible chat completions endpoint.
+    /// Whether the configured model takes images. `PETARD_MODEL_VISION=1|0` overrides the
+    /// guess from the model id; the stub never does, the scripted test provider always does.
+    pub fn supports_vision(&self) -> bool {
+        if let Ok(v) = std::env::var("PETARD_MODEL_VISION") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => return true,
+                "0" | "false" | "off" | "no" => return false,
+                _ => {}
+            }
+        }
+        match self.kind {
+            ProviderKind::Stub => false,
+            ProviderKind::Scripted => true,
+            ProviderKind::OpenaiCompatible => model_has_vision(&self.model),
+        }
+    }
+
     pub fn uses_gemini_thinking_config(&self) -> bool {
         self.label == "gemini"
             || self
@@ -928,6 +945,19 @@ impl ModelConfig {
     }
 }
 
+/// An image sent to a vision model with a user message (issue #173).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePart {
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+impl ImagePart {
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data_base64)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMsg {
     pub role: String,
@@ -939,6 +969,10 @@ pub struct ChatMsg {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Images for a user message. Not part of the plain serde form: [`wire_messages`] turns
+    /// a message with images into OpenAI content parts.
+    #[serde(skip)]
+    pub images: Vec<ImagePart>,
 }
 
 impl ChatMsg {
@@ -949,6 +983,7 @@ impl ChatMsg {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
         }
     }
 
@@ -959,6 +994,7 @@ impl ChatMsg {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
         }
     }
 
@@ -969,7 +1005,15 @@ impl ChatMsg {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
         }
+    }
+
+    /// A user message with images attached (sent as content parts to vision models).
+    pub fn user_with_images(text: impl Into<String>, images: Vec<ImagePart>) -> Self {
+        let mut m = Self::user(text);
+        m.images = images;
+        m
     }
 
     pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
@@ -979,6 +1023,7 @@ impl ChatMsg {
             tool_calls: None,
             tool_call_id: Some(call_id.into()),
             name: None,
+            images: Vec::new(),
         }
     }
 }
@@ -1148,6 +1193,7 @@ pub fn parse_completion_response(parsed: &Value) -> Result<CompletionOutcome> {
             tool_calls,
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
         },
         finish_reason,
         reasoning,
@@ -1157,6 +1203,41 @@ pub fn parse_completion_response(parsed: &Value) -> Result<CompletionOutcome> {
 
 /// Chat completions request body. `tools` and `tool_choice` are left out when there are
 /// no tools: OpenAI-compatible APIs reject `tool_choice` without `tools`.
+/// Known image-capable model families (OpenAI, Anthropic via OpenRouter, Gemini, Grok 4,
+/// open VL models). Unknown models are treated as text-only.
+pub fn model_has_vision(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    [
+        "gpt-4o", "gpt-4.1", "gpt-4.5", "gpt-5", "o3", "o4", "claude", "gemini", "grok-4",
+        "vision", "-vl", "llava", "pixtral", "llama-4",
+    ]
+    .iter()
+    .any(|k| m.contains(k))
+}
+
+/// Messages as sent to an OpenAI-compatible endpoint. A message with images becomes
+/// `content: [{ "type": "text", ... }, { "type": "image_url", "image_url": { "url": "data:..." } }]`;
+/// every other message keeps its plain form.
+pub fn wire_messages(messages: &[ChatMsg]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut v = serde_json::to_value(m).unwrap_or_else(|_| json!({ "role": m.role }));
+            if !m.images.is_empty() {
+                let mut parts = vec![json!({
+                    "type": "text",
+                    "text": m.content.clone().unwrap_or_default(),
+                })];
+                parts.extend(m.images.iter().map(
+                    |img| json!({ "type": "image_url", "image_url": { "url": img.data_url() } }),
+                ));
+                v["content"] = Value::Array(parts);
+            }
+            v
+        })
+        .collect()
+}
+
 pub fn completion_request_body(
     model: &str,
     messages: &[ChatMsg],
@@ -1165,7 +1246,7 @@ pub fn completion_request_body(
 ) -> Value {
     let mut body = json!({
         "model": model,
-        "messages": messages,
+        "messages": wire_messages(messages),
     });
     if let Some(effort) = reasoning_effort.filter(|s| !s.is_empty()) {
         body["reasoning_effort"] = json!(effort);
@@ -1254,6 +1335,7 @@ pub async fn chat_completions(
                         tool_calls: Some(Value::Array(calls)),
                         tool_call_id: None,
                         name: None,
+                        images: Vec::new(),
                     },
                     finish_reason: "tool_calls".into(),
                     reasoning: step.thinking.filter(|s| !s.trim().is_empty()),
@@ -2636,6 +2718,7 @@ mod tests {
             }])),
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
         };
         let calls = super::extract_tool_calls(&msg);
         assert_eq!(calls.len(), 1);

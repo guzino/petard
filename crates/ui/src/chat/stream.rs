@@ -87,7 +87,11 @@ impl LiveTurnFloor {
         let since = *self.slack_since.get_or_insert(now);
         if now - since >= LIVE_FLOOR_HOLD_S {
             let slack = (self.h - natural) * (-dt / LIVE_FLOOR_EASE_S).exp();
-            self.h = if slack < 0.5 { natural } else { natural + slack };
+            self.h = if slack < 0.5 {
+                natural
+            } else {
+                natural + slack
+            };
         }
         true
     }
@@ -106,6 +110,8 @@ pub enum StreamDeepLink {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamAction {
     ReplyTo(ChatReplyQuote),
+    /// A file or image sent with a user message was clicked.
+    OpenAttachment(super::client::ChatAttachmentMeta),
     OpenDiff(Option<String>),
     OpenImagePopup {
         title: String,
@@ -1134,6 +1140,93 @@ fn message(
 ///
 /// A minimized window reports a column of 0 or a few points. The 48 pt floor must
 /// not sit above that ceiling: `f32::clamp` panics when `min > max`.
+/// One sent attachment under a user bubble: image or file glyph, name, size.
+/// One sent-attachment chip. `id` is stable per message and chip, so a press that began on
+/// another widget (the composer's Send button, a shelf chip that just went away) can never
+/// complete as a click here once this chip appears under the pointer.
+fn attachment_chip(
+    ui: &mut Ui,
+    id: egui::Id,
+    a: &super::client::ChatAttachmentMeta,
+) -> egui::Response {
+    let label = clip(&a.label, 28);
+    let size = if a.bytes > 0 {
+        super::chips::human_bytes(a.bytes as usize)
+    } else {
+        String::new()
+    };
+    let font = FontId::monospace(11.0);
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let size_w = if size.is_empty() {
+        0.0
+    } else {
+        ui.fonts(|f| {
+            f.layout_no_wrap(size.clone(), FontId::monospace(10.0), Color32::WHITE)
+                .size()
+                .x
+        }) + 6.0
+    };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(text_w + size_w + 32.0, 22.0), Sense::hover());
+    let resp = ui.interact(rect, id, Sense::click());
+    let hovered = resp.hovered();
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(
+            rect,
+            CornerRadius::same(6),
+            if hovered {
+                palette::SURFACE_3
+            } else {
+                palette::SURFACE_2
+            },
+        );
+        let ic = egui::pos2(rect.left() + 12.0, rect.center().y);
+        let ink = palette::TEAL_TEXT;
+        if a.is_image() {
+            super::chips::paint_image_glyph(p, ic, ink);
+        } else {
+            crate::icons::paint_file_icon(p, ic, ink);
+        }
+        p.text(
+            egui::pos2(rect.left() + 23.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &label,
+            font,
+            if hovered {
+                palette::TEXT_HEADING
+            } else {
+                palette::TEXT_SECONDARY
+            },
+        );
+        if !size.is_empty() {
+            p.text(
+                egui::pos2(rect.right() - 8.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                size,
+                FontId::monospace(10.0),
+                palette::TEXT_MUTED,
+            );
+        }
+    }
+    let tip = match a.path.as_deref() {
+        Some(path) => format!("{path} (workspace file) · click to open"),
+        None => format!("{} · {} · click to preview", a.label, a.media_type),
+    };
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("Attachment {}", a.label),
+        )
+    });
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+}
+
 fn user_bubble_span(col_w: f32) -> (f32, f32) {
     let col_w = if col_w.is_finite() {
         col_w.max(0.0)
@@ -1320,6 +1413,26 @@ fn user_message(
                         }
                     });
             });
+        }
+
+        // 2b. Attachments sent with this message: right-aligned chips that open a preview.
+        if !msg.attachments.is_empty() {
+            ui.allocate_ui_with_layout(
+                Vec2::new(col_w, 24.0),
+                egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                    for (i, a) in msg.attachments.iter().enumerate().rev() {
+                        let id = egui::Id::new(("chat_sent_attachment", key, i));
+                        // Pointer clicks only: the Enter that sent the message must not open it.
+                        if attachment_chip(ui, id, a).clicked_by(egui::PointerButton::Primary) {
+                            state
+                                .pending_actions
+                                .push(StreamAction::OpenAttachment(a.clone()));
+                        }
+                    }
+                },
+            );
         }
 
         // 3. Asymmetric `SURFACE_2` (`12 12 4 12`) user bubble (`TEXT_HEADING`, `14pt`).
@@ -3989,13 +4102,7 @@ mod tests {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE)
                         .show(ctx, |ui| {
-                            paint_bottom_scroll_scrim(
-                                ui.painter(),
-                                viewport,
-                                column,
-                                false,
-                                below,
-                            );
+                            paint_bottom_scroll_scrim(ui.painter(), viewport, column, false, below);
                         });
                 },
             );
@@ -4076,7 +4183,14 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         panel_left = ui.max_rect().left();
-                        show(ui, &t, "s", &msgs, StreamGeom { col_w, side_pad }, &mut state);
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            &msgs,
+                            StreamGeom { col_w, side_pad },
+                            &mut state,
+                        );
                     });
                 },
             ));
@@ -4116,7 +4230,10 @@ mod tests {
             }
             _ => false,
         });
-        assert!(group_row, "tool group row should end exactly at the column edge");
+        assert!(
+            group_row,
+            "tool group row should end exactly at the column edge"
+        );
     }
 
     #[test]
@@ -4158,9 +4275,20 @@ mod tests {
                     v.pos.x
                 );
             }
-            let min_x = m.vertices.iter().map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
-            let max_x = m.vertices.iter().map(|v| v.pos.x).fold(f32::NEG_INFINITY, f32::max);
-            assert!(min_x <= column.min && max_x >= column.max, "scrim must cover the column");
+            let min_x = m
+                .vertices
+                .iter()
+                .map(|v| v.pos.x)
+                .fold(f32::INFINITY, f32::min);
+            let max_x = m
+                .vertices
+                .iter()
+                .map(|v| v.pos.x)
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                min_x <= column.min && max_x >= column.max,
+                "scrim must cover the column"
+            );
         }
     }
 }

@@ -41,6 +41,9 @@ pub enum ChatPopup {
         error: Option<String>,
         sel_start: Option<usize>,
         sel_end: Option<usize>,
+        /// Until the first frame is drawn: start at line 1 (or the target line) instead of
+        /// where the previous viewer was scrolled.
+        fresh: bool,
     },
 }
 
@@ -75,6 +78,7 @@ impl ChatPopup {
             error,
             sel_start,
             sel_end,
+            fresh: true,
         }
     }
 }
@@ -195,6 +199,7 @@ pub fn show_popup(
                             error,
                             sel_start,
                             sel_end,
+                            fresh,
                         } => show_file_body(
                             ui,
                             path,
@@ -203,6 +208,7 @@ pub fn show_popup(
                             error.as_deref(),
                             sel_start,
                             sel_end,
+                            fresh,
                             &mut out,
                         ),
                     }
@@ -464,6 +470,7 @@ fn show_file_body(
     error: Option<&str>,
     sel_start: &mut Option<usize>,
     sel_end: &mut Option<usize>,
+    fresh: &mut bool,
     out: &mut PopupOutput,
 ) {
     ui.horizontal(|ui| {
@@ -597,80 +604,84 @@ fn show_file_body(
                 ),
             )
             .intersect(ui.clip_rect());
-            ScrollArea::both()
+            let first_frame = std::mem::take(fresh);
+            let mut area = ScrollArea::both()
                 .max_height(view_h)
                 .min_scrolled_height(view_h)
-                .auto_shrink([false, false])
-                .show_viewport(ui, |ui, viewport| {
-                    ui.set_clip_rect(code_clip);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let row_w = ui.available_width().max(content_w);
-                    for (idx, line) in lines.iter().enumerate() {
-                        let ln = idx + 1;
-                        let selected = lo > 0 && ln >= lo && ln <= hi;
-                        let is_target = target_line == Some(ln);
-                        let (r, resp) =
-                            ui.allocate_exact_size(Vec2::new(row_w, 17.0), Sense::click());
-                        if resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        if resp.clicked() {
-                            if shift_held && sel_start.is_some() {
-                                *sel_end = Some(ln);
-                            } else {
-                                *sel_start = Some(ln);
-                                *sel_end = Some(ln);
-                            }
-                        }
-                        if is_target {
-                            ui.scroll_to_rect(r, Some(Align::Center));
-                        }
-                        if !ui.is_rect_visible(r) {
-                            continue;
-                        }
-                        let bg = if selected {
-                            palette::VIOLET_TINT
-                        } else if is_target {
-                            Color32::from_rgba_unmultiplied(0x5E, 0xEA, 0xD4, 22)
-                        } else if resp.hovered() {
-                            palette::SURFACE_1
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        if bg != Color32::TRANSPARENT {
-                            ui.painter().rect_filled(r, CornerRadius::same(3), bg);
-                        }
-                        ui.painter().text(
-                            Pos2::new(r.left() + FILE_GUTTER_W, r.center().y),
-                            Align2::LEFT_CENTER,
-                            line,
-                            code_font.clone(),
-                            palette::CODE_TEXT,
-                        );
-                        // Pinned gutter: opaque strip at the visible left edge, then the number.
-                        let gutter_left = r.left() + viewport.min.x;
-                        let gutter = Rect::from_min_max(
-                            Pos2::new(gutter_left, r.top()),
-                            Pos2::new(gutter_left + FILE_GUTTER_W - 6.0, r.bottom()),
-                        );
-                        ui.painter()
-                            .rect_filled(gutter, CornerRadius::ZERO, palette::INSET_BG);
-                        if bg != Color32::TRANSPARENT {
-                            ui.painter().rect_filled(gutter, CornerRadius::same(3), bg);
-                        }
-                        ui.painter().text(
-                            Pos2::new(gutter_left + 34.0, r.center().y),
-                            Align2::RIGHT_CENTER,
-                            format!("{ln}"),
-                            FontId::monospace(10.5),
-                            if selected {
-                                palette::VIOLET_TEXT
-                            } else {
-                                palette::TEXT_MUTED
-                            },
-                        );
+                .auto_shrink([false, false]);
+            if first_frame {
+                // The scroll state outlives the popup; a newly opened file starts at the top.
+                area = area.scroll_offset(Vec2::ZERO);
+            }
+            area.show_viewport(ui, |ui, viewport| {
+                ui.set_clip_rect(code_clip);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let row_w = ui.available_width().max(content_w);
+                for (idx, line) in lines.iter().enumerate() {
+                    let ln = idx + 1;
+                    let selected = lo > 0 && ln >= lo && ln <= hi;
+                    let is_target = target_line == Some(ln);
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, 17.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                });
+                    if resp.clicked() {
+                        if shift_held && sel_start.is_some() {
+                            *sel_end = Some(ln);
+                        } else {
+                            *sel_start = Some(ln);
+                            *sel_end = Some(ln);
+                        }
+                    }
+                    if is_target && first_frame {
+                        ui.scroll_to_rect(r, Some(Align::Center));
+                    }
+                    if !ui.is_rect_visible(r) {
+                        continue;
+                    }
+                    let bg = if selected {
+                        palette::VIOLET_TINT
+                    } else if is_target {
+                        Color32::from_rgba_unmultiplied(0x5E, 0xEA, 0xD4, 22)
+                    } else if resp.hovered() {
+                        palette::SURFACE_1
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(r, CornerRadius::same(3), bg);
+                    }
+                    ui.painter().text(
+                        Pos2::new(r.left() + FILE_GUTTER_W, r.center().y),
+                        Align2::LEFT_CENTER,
+                        line,
+                        code_font.clone(),
+                        palette::CODE_TEXT,
+                    );
+                    // Pinned gutter: opaque strip at the visible left edge, then the number.
+                    let gutter_left = r.left() + viewport.min.x;
+                    let gutter = Rect::from_min_max(
+                        Pos2::new(gutter_left, r.top()),
+                        Pos2::new(gutter_left + FILE_GUTTER_W - 6.0, r.bottom()),
+                    );
+                    ui.painter()
+                        .rect_filled(gutter, CornerRadius::ZERO, palette::INSET_BG);
+                    if bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(gutter, CornerRadius::same(3), bg);
+                    }
+                    ui.painter().text(
+                        Pos2::new(gutter_left + 34.0, r.center().y),
+                        Align2::RIGHT_CENTER,
+                        format!("{ln}"),
+                        FontId::monospace(10.5),
+                        if selected {
+                            palette::VIOLET_TEXT
+                        } else {
+                            palette::TEXT_MUTED
+                        },
+                    );
+                }
+            });
         });
 }
 
@@ -949,6 +960,7 @@ mod tests {
             error: None,
             sel_start: None,
             sel_end: None,
+            fresh: true,
         };
         let ctx = egui::Context::default();
         let mut cache = ArtifactImageCache::default();
@@ -1011,6 +1023,183 @@ mod tests {
                 |c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == "    indented")
             ),
             "tabs expand to spaces"
+        );
+    }
+
+    #[test]
+    fn a_newly_opened_file_starts_at_line_one() {
+        let text: String = (1..=200)
+            .map(|n| {
+                format!(
+                    "row{n}
+"
+                )
+            })
+            .collect();
+        let open = || ChatPopup::open_file(None, "README.md".into(), None);
+        let viewer = |text: &str| {
+            let mut p = open();
+            if let ChatPopup::FileViewer { content, error, .. } = &mut p {
+                *content = Some(text.to_string());
+                *error = None;
+            }
+            p
+        };
+        let ctx = egui::Context::default();
+        let frame = |ctx: &egui::Context, popup: &mut ChatPopup, n: u32, wheel: bool| {
+            let mut events = Vec::new();
+            if wheel {
+                events.push(egui::Event::PointerMoved(Pos2::new(740.0, 350.0)));
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -4000.0),
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut cache = ArtifactImageCache::default();
+            ctx.run(
+                egui::RawInput {
+                    time: Some(n as f64 * 0.05),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 705.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = show_popup(ctx, popup, None, &mut cache);
+                },
+            )
+        };
+        let paints = |out: &egui::FullOutput, want: &str| {
+            out.shapes
+                .iter()
+                .any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == want))
+        };
+        let mut first = viewer(&text);
+        let mut last = None;
+        for n in 0..40 {
+            last = Some(frame(&ctx, &mut first, n, n > 2 && n < 20));
+        }
+        assert!(
+            !paints(last.as_ref().unwrap(), "row1"),
+            "first viewer scrolled away"
+        );
+
+        let mut second = viewer(&text);
+        let mut out = None;
+        for n in 40..45 {
+            out = Some(frame(&ctx, &mut second, n, false));
+        }
+        assert!(
+            paints(out.as_ref().unwrap(), "row1"),
+            "reopened viewer starts at the top"
+        );
+    }
+
+    #[test]
+    fn file_viewer_close_button_closes_it() {
+        for ppp in [1.0_f32, 1.25, 1.5] {
+            file_viewer_close_at_scale(ppp);
+        }
+    }
+
+    fn file_viewer_close_at_scale(ppp: f32) {
+        let text = include_str!("../../../../README.md").to_string();
+        let mut popup = ChatPopup::open_file(None, "README.md".into(), None);
+        if let ChatPopup::FileViewer { content, error, .. } = &mut popup {
+            *content = Some(text);
+            *error = None;
+        }
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(ppp);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1152.0));
+        let run = |popup: &mut ChatPopup, n: u32, events: Vec<egui::Event>| {
+            let mut cache = ArtifactImageCache::default();
+            let mut out = PopupOutput::default();
+            let full = ctx.run(
+                egui::RawInput {
+                    time: Some(n as f64 * 0.05),
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| out = show_popup(ctx, popup, None, &mut cache),
+            );
+            (full, out)
+        };
+        let mut last = None;
+        for n in 0..10 {
+            last = Some(run(&mut popup, n, Vec::new()).0);
+        }
+        let find_pill = |full: &egui::FullOutput| {
+            full.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == palette::SURFACE_2
+                            && r.rect.height() < 30.0
+                            && r.rect.width() < 40.0 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| {
+                    a.top()
+                        .total_cmp(&b.top())
+                        .then(b.right().total_cmp(&a.right()))
+                })
+        };
+        let mut seen = Vec::new();
+        for n in 100..106 {
+            let full = run(&mut popup, n, Vec::new()).0;
+            seen.push(find_pill(&full).map(|r| r.min));
+        }
+        assert!(
+            seen.windows(2).all(|w| w[0] == w[1]),
+            "close pill moves between frames (ppp {ppp}): {seen:?}"
+        );
+        // The close pill: the right-most small SURFACE_2 rect in the header row.
+        let pill = last
+            .unwrap()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == palette::SURFACE_2
+                        && r.rect.height() < 30.0
+                        && r.rect.width() < 40.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| {
+                a.top()
+                    .total_cmp(&b.top())
+                    .then(b.right().total_cmp(&a.right()))
+            })
+            .expect("close pill painted");
+        let at = pill.center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut closed = false;
+        // Hover long enough for the "Close (Esc)" tooltip to show, as a person would.
+        let mut hover = vec![vec![egui::Event::PointerMoved(at)]];
+        hover.extend((0..30).map(|_| Vec::new()));
+        for (n, events) in hover
+            .into_iter()
+            .chain([vec![press(true)], vec![press(false)], vec![]])
+            .enumerate()
+        {
+            closed |= run(&mut popup, 10 + n as u32, events).1.close;
+        }
+        assert!(
+            closed,
+            "clicking x at {at:?} closes the file viewer (ppp {ppp})"
         );
     }
 }
