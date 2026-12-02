@@ -238,12 +238,16 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
 
 - Results of actions go to the **activity feed** (`crate::activity::post`), shown in the bottom
   bar's right corner for ~6 s (fading over the last second) with a history list (last 12, with
-  ages). File entries reopen the file.
-- Post only what the user cannot already see: copies, exports, attachments, opened files,
-  queued messages, rebuilds, run notices, pauses, warnings. Do not post visible navigation
+  ages). File entries reopen the file; entries with a link (a pull request) open it in the
+  browser.
+- Post only what the user cannot already see: copies, attachments, opened files, queued
+  messages, rebuilds, run notices, pauses, warnings, review and git results (approved, rejected,
+  committed, pull request opened, revision deleted, constraints, snapshots, a new revision
+  proposed for review) and Facts results. Do not post visible navigation
   (opening Settings, switching tabs, starting a new chat).
 - Kinds: `Done` (green check), `File` (teal page), `Warn` (yellow `!` ring), `Info` (violet dot).
-- No floating toasts inside content islands.
+- No floating toasts or result lines inside content islands: panes keep only state that
+  needs action there (the stale-approval banner, inline forms).
 
 ---
 

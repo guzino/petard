@@ -77,10 +77,13 @@ pub fn show_review_panel(
     feed_slot: &Arc<Mutex<ReviewFeedState>>,
 ) -> Vec<ReviewAction> {
     state.drain_context_results();
-    state.drain_action_results(feed_slot);
+    state.drain_action_results(ctx, feed_slot);
 
     let projection = feed_slot.lock().ok().and_then(|g| g.projection.clone());
     state.sync_projection_pulse(projection.as_ref());
+    if let Some(entry) = state.announce_proposal(projection.as_ref()) {
+        crate::activity::post(ctx, entry);
+    }
 
     // Scoped keyboard shortcuts run before CentralPanel so `Esc` consumed inside Review never
     // leaks to IR Graph, and shortcuts only fire when Review is hovered/focused.

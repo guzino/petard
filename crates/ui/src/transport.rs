@@ -2756,25 +2756,50 @@ fn draw_activity_slot(
                 font,
                 text_col,
             );
-            let tip = match (&latest.detail, &latest.file) {
-                (Some(d), Some(_)) => format!("{d}\nClick to open again"),
-                (Some(d), None) => d.clone(),
-                (None, _) => latest.text.clone(),
-            };
+            let tip = activity_tooltip(latest);
             if resp
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(tip)
                 .clicked()
+                && !open_activity(&ctx, latest)
             {
-                match &latest.file {
-                    Some(target) => activity::request_reopen(&ctx, target.clone()),
-                    None => bar.activity_open = true,
-                }
+                bar.activity_open = true;
             }
         }
     }
 
     (slot, inspect_write_clicked)
+}
+
+/// Hover text for an activity entry: its detail (or text) plus what a click does.
+fn activity_tooltip(entry: &Activity) -> String {
+    let body = entry.detail.clone().unwrap_or_else(|| entry.text.clone());
+    if entry.file.is_some() {
+        format!(
+            "{body}
+Click to open again"
+        )
+    } else if entry.link.is_some() {
+        format!(
+            "{body}
+Click to open in the browser"
+        )
+    } else {
+        body
+    }
+}
+
+/// Reopens the entry's file or opens its link; `false` when it has neither.
+fn open_activity(ctx: &egui::Context, entry: &Activity) -> bool {
+    if let Some(target) = &entry.file {
+        activity::request_reopen(ctx, target.clone());
+        true
+    } else if let Some(url) = &entry.link {
+        ctx.open_url(egui::OpenUrl::new_tab(url));
+        true
+    } else {
+        false
+    }
 }
 
 /// Upward list of recent activity above the history button. File entries reopen the file.
@@ -2806,13 +2831,13 @@ fn draw_activity_history(ctx: &egui::Context, t: &Tokens, bar: &mut BottomBarSta
                 for entry in &recent {
                     let (r, resp) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), 24.0),
-                        if entry.file.is_some() {
+                        if entry.opens() {
                             Sense::click()
                         } else {
                             Sense::hover()
                         },
                     );
-                    let clickable = entry.file.is_some();
+                    let clickable = entry.opens();
                     if clickable && resp.hovered() {
                         ui.painter().rect_filled(
                             r,
@@ -2854,21 +2879,14 @@ fn draw_activity_history(ctx: &egui::Context, t: &Tokens, bar: &mut BottomBarSta
                         },
                     );
                     let mut resp = resp;
-                    if let Some(d) = &entry.detail {
-                        resp = resp.on_hover_text(if clickable {
-                            format!("{d}\nClick to open again")
-                        } else {
-                            d.clone()
-                        });
+                    if entry.detail.is_some() || clickable {
+                        resp = resp.on_hover_text(activity_tooltip(entry));
                     }
                     if clickable {
                         resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                     }
-                    if resp.clicked() {
-                        if let Some(target) = &entry.file {
-                            activity::request_reopen(ctx, target.clone());
-                            bar.activity_open = false;
-                        }
+                    if resp.clicked() && open_activity(ctx, entry) {
+                        bar.activity_open = false;
                     }
                 }
             });
