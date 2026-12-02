@@ -746,7 +746,11 @@ fn draw_header(
         let badge_color = status_color(t, status);
 
         if let Some(view) = projection.filter(|v| !v.history.is_empty()) {
-            icons::status_dot(ui, badge_color);
+            if status == ProjectionStatus::Approved {
+                approved_check(ui, t, view.revision);
+            } else {
+                icons::status_dot(ui, badge_color);
+            }
             let entries = revision_selector_entries(view, &badge_text);
             let options: Vec<DropdownOption<'_>> = entries
                 .iter()
@@ -992,6 +996,22 @@ fn draw_delete_last_popup(
     state.confirm_delete_last = !(modal.inner || modal.close);
 }
 
+/// Green check in front of the revision selector while the shown revision is approved; the
+/// tooltip says what that means and where it goes next.
+fn approved_check(ui: &mut Ui, t: &Tokens, revision: u32) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        icons::paint_check_icon(ui.painter(), rect.center(), t.ok);
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Revision approved")
+    });
+    resp.on_hover_text(format!(
+        "Revision {revision} approved
+Frozen for review; ready for Commit or Commit and Create PR."
+    ));
+}
+
 /// Width of the header revision selector.
 const REV_SELECTOR_W: f32 = 126.0;
 
@@ -1169,6 +1189,45 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    fn review_labels(projection: ProjectionViewDto) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let mut state = ReviewViewState::default();
+        let feed_slot = Arc::new(Mutex::new(ReviewFeedState {
+            projection: Some(projection),
+            ..Default::default()
+        }));
+        let mut out = None;
+        for _ in 0..3 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = show_review_panel(ctx, &t, 180.0, false, &mut state, &feed_slot);
+                    egui::CentralPanel::default().show(ctx, |_| {});
+                },
+            ));
+        }
+        crate::chat::palette::accessible_labels(&out.unwrap())
+    }
+
+    #[test]
+    fn approved_revision_shows_a_check_in_front_of_the_revision_selector() {
+        let mut approved = sample_active_projection();
+        approved.status = ProjectionStatus::Approved;
+        approved.history[0].status = ProjectionStatus::Approved;
+        let labels = review_labels(approved);
+        assert!(
+            labels.iter().any(|l| l == "Revision approved"),
+            "{labels:?}"
+        );
+        let labels = review_labels(sample_active_projection());
+        assert!(!labels.iter().any(|l| l == "Revision approved"));
     }
 
     fn collect_review_islands_and_lines(
