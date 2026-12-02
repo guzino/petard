@@ -12,6 +12,7 @@ mod bus;
 mod chat;
 mod cli;
 mod close_guard;
+mod dock;
 mod endpoints;
 mod entry;
 mod facts;
@@ -2181,7 +2182,7 @@ impl PetardApp {
         let collapsed = review::should_collapse_nav(
             self.nav_collapsed,
             ctx.screen_rect().width(),
-            self.review_view.mode,
+            self.review_view.dock.mode,
         );
         let nav_width = if collapsed {
             NAV_WIDTH_COLLAPSED
@@ -2273,14 +2274,16 @@ impl PetardApp {
         }
 
         if ws.nav == NavId::Memory {
-            let review_drawer_open =
-                review::layout::is_drawer_mode(ctx.screen_rect().width(), self.review_view.mode);
+            let review_drawer_open = review::layout::is_drawer_mode(
+                ctx.screen_rect().width(),
+                self.review_view.dock.mode,
+            );
             memory::handle_memory_shortcuts_gated(
                 ctx,
                 &mut ws.memory_view,
                 memory::ShortcutGates {
                     review_drawer_open,
-                    review_pane_hovered: self.review_view.pane_hovered,
+                    review_pane_hovered: self.review_view.dock.pane_hovered,
                 },
             );
         }
@@ -2291,7 +2294,8 @@ impl PetardApp {
         let mut facts_actions: Vec<facts::FactsAction> = Vec::new();
 
         let screen_w = ctx.screen_rect().width();
-        let review_drawer_mode = review::layout::is_drawer_mode(screen_w, self.review_view.mode);
+        let review_drawer_mode =
+            review::layout::is_drawer_mode(screen_w, self.review_view.dock.mode);
         let right_margin = if review_drawer_mode {
             shell::outer_right_bezel(screen_w) as i8
         } else {
@@ -2474,7 +2478,7 @@ impl PetardApp {
                                         ws.nav = NavId::Console;
                                     }
                                     chat::stream::StreamDeepLink::ReviewRev(_rev) => {
-                                        if self.review_view.mode == ReviewMode::Collapsed {
+                                        if self.review_view.dock.mode == ReviewMode::Collapsed {
                                             self.review_view.reopen_from_collapsed();
                                         }
                                     }
@@ -2589,7 +2593,7 @@ impl PetardApp {
                 }
                 chat::ChatAction::InspectGate => inspect_pending_write(ws, &self.run_store),
                 chat::ChatAction::OpenDiff(_path) => {
-                    if self.review_view.mode == ReviewMode::Collapsed {
+                    if self.review_view.dock.mode == ReviewMode::Collapsed {
                         self.review_view.reopen_from_collapsed();
                     }
                 }
@@ -2634,7 +2638,7 @@ impl PetardApp {
                         .open_to(SettingsCategory::Connection, &cur);
                 }
                 MemoryAction::FocusReview => {
-                    if self.review_view.mode == ReviewMode::Collapsed {
+                    if self.review_view.dock.mode == ReviewMode::Collapsed {
                         self.review_view.reopen_from_collapsed();
                     }
                 }
@@ -2863,7 +2867,7 @@ impl eframe::App for PetardApp {
         let collapsed = review::should_collapse_nav(
             self.nav_collapsed,
             ctx.screen_rect().width(),
-            self.review_view.mode,
+            self.review_view.dock.mode,
         );
         if self.state.is_workspace() && !shortcuts::is_modal_open(ctx) {
             handle_sidebar_shortcut(ctx, collapsed, &mut self.nav_collapsed);
@@ -2876,7 +2880,7 @@ impl eframe::App for PetardApp {
             &snap,
             &ir_feed,
             &bus,
-            self.review_view.mode,
+            self.review_view.dock.mode,
             self.review_view.unseen_proposed_pulse,
             collapsed,
         );
@@ -3120,7 +3124,7 @@ fn handle_review_toggle_shortcut(ctx: &egui::Context) -> bool {
 }
 
 fn toggle_review_pane(review_view: &mut ReviewViewState) {
-    if review_view.mode == ReviewMode::Collapsed {
+    if review_view.dock.mode == ReviewMode::Collapsed {
         review_view.reopen_from_collapsed();
     } else {
         review_view.collapse();
@@ -4472,11 +4476,11 @@ mod tests {
     #[test]
     fn review_toggle_collapses_and_reopens_and_ctrl_alt_b_fires() {
         let mut rv = ReviewViewState::default();
-        assert_ne!(rv.mode, ReviewMode::Collapsed);
+        assert_ne!(rv.dock.mode, ReviewMode::Collapsed);
         toggle_review_pane(&mut rv);
-        assert_eq!(rv.mode, ReviewMode::Collapsed);
+        assert_eq!(rv.dock.mode, ReviewMode::Collapsed);
         toggle_review_pane(&mut rv);
-        assert_ne!(rv.mode, ReviewMode::Collapsed);
+        assert_ne!(rv.dock.mode, ReviewMode::Collapsed);
 
         let ctx = egui::Context::default();
         let mods = egui::Modifiers::COMMAND | egui::Modifiers::ALT;

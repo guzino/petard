@@ -107,7 +107,7 @@ pub fn handle_review_shortcuts(
         return;
     }
     let has_inline_form = state.has_inline_form();
-    let pane_active = state.pane_hovered || has_inline_form;
+    let pane_active = state.dock.pane_hovered || has_inline_form;
     let wants_kb = ctx.wants_keyboard_input();
 
     let mut snap = ShortcutInput {
@@ -171,10 +171,10 @@ pub fn apply_shortcut_command(
             if state.has_inline_form() {
                 state.close_inline_forms();
             } else {
-                match state.mode {
+                match state.dock.mode {
                     ReviewMode::Expanded => {
-                        state.mode = ReviewMode::Docked;
-                        state.last_open_mode = ReviewMode::Docked;
+                        state.dock.mode = ReviewMode::Docked;
+                        state.dock.last_open_mode = ReviewMode::Docked;
                     }
                     ReviewMode::Docked => state.collapse(),
                     ReviewMode::Collapsed => {}
@@ -1508,20 +1508,23 @@ mod tests {
         );
 
         let mut state = ReviewViewState {
-            mode: ReviewMode::Expanded,
+            dock: crate::dock::DockLayout {
+                mode: ReviewMode::Expanded,
+                ..Default::default()
+            },
             reject_open: true,
             ..Default::default()
         };
         // Step 1: Esc closes inline form first.
         apply_shortcut_command(&mut state, &[], ReviewShortcut::StepDownMode);
         assert!(!state.reject_open);
-        assert_eq!(state.mode, ReviewMode::Expanded);
+        assert_eq!(state.dock.mode, ReviewMode::Expanded);
         // Step 2: Esc steps Expanded -> Docked.
         apply_shortcut_command(&mut state, &[], ReviewShortcut::StepDownMode);
-        assert_eq!(state.mode, ReviewMode::Docked);
+        assert_eq!(state.dock.mode, ReviewMode::Docked);
         // Step 3: Esc steps Docked -> Collapsed.
         apply_shortcut_command(&mut state, &[], ReviewShortcut::StepDownMode);
-        assert_eq!(state.mode, ReviewMode::Collapsed);
+        assert_eq!(state.dock.mode, ReviewMode::Collapsed);
     }
 
     #[test]

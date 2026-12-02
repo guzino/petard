@@ -206,6 +206,15 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
   with a fading violet comet (1.25 s per revolution); the status line in `TEXT_SECONDARY` with a
   soft `TEXT_HEADING` shimmer sweep; muted monospace elapsed timer. No glow, color cycling,
   particles or lightning. Reduced motion parks the comet at 12 o'clock and turns the shimmer off.
+- **Side dock (right):** one resizable panel (`crate::dock`) hosting tool tabs; Human Review is
+  the first tab, a terminal and others follow. Collapsed, it is a 40 pt rail: an expand
+  chevron, then one vector icon per tab with that tab's badges under it (Review: status dot with
+  an unseen-proposal pulse, `+A` / `-D`, test dot, constraint count); clicking a tab icon opens
+  the dock on that tab. Open, a tab strip (icon + title per tab, active tab raised with the
+  control border, status dot) sits above the tab body, with Expand and Collapse on the right.
+  Tabs never draw their own expand/collapse or title chrome. `Ctrl+Alt+B` toggles the dock; the
+  mode, width and active tab persist. A new tab adds a `DockTab` variant, its icon, its body and
+  its rail badges.
 - **Popups (file viewer, thinking trace):** `SURFACE_1` card, `INSET_BG` body. Scrollable code
   uses solid (non-floating) scroll bars and an exact clip so text never paints under bars or
   outside the well; long lines scroll horizontally with a pinned line-number gutter.

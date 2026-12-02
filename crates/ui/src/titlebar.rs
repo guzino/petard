@@ -282,7 +282,7 @@ pub fn repo_slug(source: &str) -> Option<String> {
 
 /// Entry breadcrumb text.
 pub const ENTRY_CRUMB: &str = "Start";
-pub const ENTRY_REVIEW_TOOLTIP: &str = "Open a project to use the Review pane";
+pub const ENTRY_REVIEW_TOOLTIP: &str = "Open a project to use the side panel";
 
 #[derive(Debug, Clone)]
 pub struct TitlebarModel {
@@ -929,7 +929,7 @@ pub fn show(
         t,
         right_toggle_rect,
         "tb_panel_right",
-        "Toggle review pane (Ctrl+Alt+B)",
+        "Toggle side panel (Ctrl+Alt+B)",
         false,
         focused,
         |p, c, col| {
@@ -2106,10 +2106,7 @@ mod tests {
 
     #[test]
     fn t4_panel_right_disabled_on_entry_has_tooltip() {
-        assert_eq!(
-            ENTRY_REVIEW_TOOLTIP,
-            "Open a project to use the Review pane"
-        );
+        assert_eq!(ENTRY_REVIEW_TOOLTIP, "Open a project to use the side panel");
         let entry = demo_model().on_entry();
         assert!(!entry.review_open && !entry.review_unseen_pulse);
         assert_eq!(EXIT_MENU_LABEL, "Exit    Alt+F4");

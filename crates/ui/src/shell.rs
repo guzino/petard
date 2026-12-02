@@ -682,7 +682,10 @@ mod tests {
             let ctx = egui::Context::default();
             let mut cache = ShellBackdropCache::default();
             let mut review_state = ReviewViewState {
-                mode,
+                dock: crate::dock::DockLayout {
+                    mode,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let mut center_island_rect = Rect::NOTHING;

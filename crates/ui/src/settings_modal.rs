@@ -2066,9 +2066,9 @@ fn draw_layout_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Setti
     setting_row(
         ui,
         t,
-        "Remember Review pane mode and width",
+        "Remember side panel mode, width and tab",
         SourceTag::Local,
-        "Persists Review pane docked/expanded mode and width across relaunches.",
+        "Persists the side panel's docked/expanded mode, width and active tab across relaunches.",
         |ui| {
             if shell::themed_toggle(
                 ui,

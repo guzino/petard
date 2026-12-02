@@ -24,46 +24,18 @@ use feed::{
     ConstraintKind, DiffLineDto, ProjectionStatus, ProjectionViewDto, ReviewMutationOutcome,
     StaleApproveErrorDto,
 };
-use layout::{ExpandedGapState, FoldKey, DOCKED_DEFAULT_WIDTH, DOCKED_MAX_WIDTH, DOCKED_MIN_WIDTH};
+use layout::{ExpandedGapState, FoldKey, DOCKED_MAX_WIDTH, DOCKED_MIN_WIDTH};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-const STORAGE_KEY_MODE: &str = "petard.review.mode";
-const STORAGE_KEY_DOCKED_WIDTH: &str = "petard.review.docked_width";
+const STORAGE_KEY_MODE: &str = "petard.review.dock.mode";
+const STORAGE_KEY_DOCKED_WIDTH: &str = "petard.review.dock.docked_width";
 const STORAGE_KEY_LAYOUT_PREF: &str = "petard.review.layout_pref";
+const STORAGE_KEY_DOCK_TAB: &str = "petard.dock.tab";
 
-/// Right-hand Human Review viewport mode (Focus ~92% intentionally omitted in v1 so live agent
-/// control always remains visible).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ReviewMode {
-    /// 40 px vertical edge status strip; pulses on new proposed revision without forcing open.
-    Collapsed,
-    /// 390 px default (draggable 320..=620 px) alongside IR Graph / Agents / Console.
-    #[default]
-    Docked,
-    /// 68% default (draggable up to leaving >= 360 px center column); 220 px Change Story + diff.
-    Expanded,
-}
-
-impl ReviewMode {
-    fn as_storage_str(self) -> &'static str {
-        match self {
-            Self::Collapsed => "collapsed",
-            Self::Docked => "docked",
-            Self::Expanded => "expanded",
-        }
-    }
-
-    fn from_storage_str(s: &str) -> Option<Self> {
-        match s.trim() {
-            "collapsed" => Some(Self::Collapsed),
-            "docked" => Some(Self::Docked),
-            "expanded" => Some(Self::Expanded),
-            _ => None,
-        }
-    }
-}
+/// The Review tab lives in the side dock; its viewport mode is the dock's.
+pub use crate::dock::DockMode as ReviewMode;
 
 /// Diff presentation preference inside the Human Review pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -176,10 +148,9 @@ type PendingGapResult = (FoldKey, Result<Vec<DiffLineDto>, String>);
 /// Interactive UI state for the Human Review pane.
 #[derive(Debug)]
 pub struct ReviewViewState {
-    pub mode: ReviewMode,
-    pub last_open_mode: ReviewMode,
-    pub docked_width: f32,
-    pub expanded_width: Option<f32>,
+    /// Side dock layout (mode, widths, splitter, active tab). Owned here until a second dock
+    /// tab needs it at the app level.
+    pub dock: crate::dock::DockLayout,
     pub layout_pref: DiffLayoutPref,
     pub resolved_split: bool,
     pub tab: ReviewTab,
@@ -196,10 +167,8 @@ pub struct ReviewViewState {
     pub expanded_rev: u64,
     pub pending_gap_results: Arc<Mutex<Vec<PendingGapResult>>>,
     pub cache: DiffRenderCache,
-    pub dragging_splitter: bool,
     pub last_seen_proposed_rev: u32,
     pub unseen_proposed_pulse: bool,
-    pub pane_hovered: bool,
     // Inline steer forms (mutually exclusive).
     pub reject_open: bool,
     pub reject_note: String,
@@ -247,10 +216,7 @@ pub struct ReviewViewState {
 impl Default for ReviewViewState {
     fn default() -> Self {
         Self {
-            mode: ReviewMode::Docked,
-            last_open_mode: ReviewMode::Docked,
-            docked_width: DOCKED_DEFAULT_WIDTH,
-            expanded_width: None,
+            dock: crate::dock::DockLayout::default(),
             layout_pref: DiffLayoutPref::Auto,
             resolved_split: false,
             tab: ReviewTab::Source,
@@ -266,10 +232,8 @@ impl Default for ReviewViewState {
             expanded_rev: 0,
             pending_gap_results: Arc::new(Mutex::new(Vec::new())),
             cache: DiffRenderCache::default(),
-            dragging_splitter: false,
             last_seen_proposed_rev: 0,
             unseen_proposed_pulse: false,
-            pane_hovered: false,
             reject_open: false,
             reject_note: String::new(),
             reject_attach_hunk: false,
@@ -311,16 +275,22 @@ impl ReviewViewState {
             .get_string(STORAGE_KEY_MODE)
             .and_then(|s| ReviewMode::from_storage_str(&s))
         {
-            self.mode = m;
+            self.dock.mode = m;
             if m != ReviewMode::Collapsed {
-                self.last_open_mode = m;
+                self.dock.last_open_mode = m;
             }
+        }
+        if let Some(tab) = storage
+            .get_string(STORAGE_KEY_DOCK_TAB)
+            .and_then(|s| crate::dock::DockTab::from_storage_str(&s))
+        {
+            self.dock.active = tab;
         }
         if let Some(w) = storage
             .get_string(STORAGE_KEY_DOCKED_WIDTH)
             .and_then(|s| s.parse::<f32>().ok())
         {
-            self.docked_width = w.clamp(DOCKED_MIN_WIDTH, DOCKED_MAX_WIDTH);
+            self.dock.docked_width = w.clamp(DOCKED_MIN_WIDTH, DOCKED_MAX_WIDTH);
         }
         if let Some(pref) = storage
             .get_string(STORAGE_KEY_LAYOUT_PREF)
@@ -331,10 +301,14 @@ impl ReviewViewState {
     }
 
     pub fn save_to_storage(&self, storage: &mut dyn eframe::Storage) {
-        storage.set_string(STORAGE_KEY_MODE, self.mode.as_storage_str().into());
+        storage.set_string(STORAGE_KEY_MODE, self.dock.mode.as_storage_str().into());
+        storage.set_string(
+            STORAGE_KEY_DOCK_TAB,
+            self.dock.active.as_storage_str().into(),
+        );
         storage.set_string(
             STORAGE_KEY_DOCKED_WIDTH,
-            format!("{:.1}", self.docked_width),
+            format!("{:.1}", self.dock.docked_width),
         );
         storage.set_string(
             STORAGE_KEY_LAYOUT_PREF,
@@ -350,10 +324,11 @@ impl ReviewViewState {
     /// diff cache, in-flight results) and keeps the pane layout the user chose.
     pub fn reset_project_state(&mut self, code_font_size: f32) {
         *self = Self {
-            mode: self.mode,
-            last_open_mode: self.last_open_mode,
-            docked_width: self.docked_width,
-            expanded_width: self.expanded_width,
+            dock: crate::dock::DockLayout {
+                dragging_splitter: false,
+                pane_hovered: false,
+                ..self.dock.clone()
+            },
             layout_pref: self.layout_pref,
             ..Self::default()
         };
@@ -450,24 +425,17 @@ impl ReviewViewState {
     }
 
     pub fn collapse(&mut self) {
-        if self.mode != ReviewMode::Collapsed {
-            self.last_open_mode = self.mode;
-            self.mode = ReviewMode::Collapsed;
-        }
+        self.dock.collapse();
     }
 
     pub fn reopen_from_collapsed(&mut self) {
-        let target = match self.last_open_mode {
-            ReviewMode::Collapsed => ReviewMode::Docked,
-            other => other,
-        };
-        self.mode = target;
+        self.dock.reopen();
         self.unseen_proposed_pulse = false;
     }
 
     /// Opens the pane on the Source tab and highlights the evidence chip for `op_id`.
     pub fn focus_evidence(&mut self, revision: u32, op_id: Option<String>) {
-        if self.mode == ReviewMode::Collapsed {
+        if self.dock.mode == ReviewMode::Collapsed {
             self.reopen_from_collapsed();
         }
         self.tab = ReviewTab::Source;
@@ -476,16 +444,9 @@ impl ReviewViewState {
     }
 
     pub fn toggle_docked_expanded(&mut self) {
-        match self.mode {
-            ReviewMode::Expanded => {
-                self.mode = ReviewMode::Docked;
-                self.last_open_mode = ReviewMode::Docked;
-            }
-            ReviewMode::Docked | ReviewMode::Collapsed => {
-                self.mode = ReviewMode::Expanded;
-                self.last_open_mode = ReviewMode::Expanded;
-                self.unseen_proposed_pulse = false;
-            }
+        self.dock.toggle_docked_expanded();
+        if self.dock.mode == ReviewMode::Expanded {
+            self.unseen_proposed_pulse = false;
         }
     }
 
@@ -503,13 +464,15 @@ impl ReviewViewState {
             }
         }
         if v.status == ProjectionStatus::Proposed && v.revision > self.last_seen_proposed_rev {
-            if self.mode == ReviewMode::Collapsed {
+            if self.dock.mode == ReviewMode::Collapsed {
                 self.unseen_proposed_pulse = true;
             } else {
                 self.last_seen_proposed_rev = v.revision;
                 self.unseen_proposed_pulse = false;
             }
-        } else if self.mode != ReviewMode::Collapsed && v.revision >= self.last_seen_proposed_rev {
+        } else if self.dock.mode != ReviewMode::Collapsed
+            && v.revision >= self.last_seen_proposed_rev
+        {
             self.last_seen_proposed_rev = v.revision;
             self.unseen_proposed_pulse = false;
         }
@@ -755,10 +718,13 @@ mod tests {
     #[test]
     fn reset_project_state_keeps_layout_and_drops_project_state() {
         let mut s = ReviewViewState {
-            mode: ReviewMode::Expanded,
-            last_open_mode: ReviewMode::Expanded,
-            docked_width: 512.0,
-            expanded_width: Some(900.0),
+            dock: crate::dock::DockLayout {
+                mode: ReviewMode::Expanded,
+                last_open_mode: ReviewMode::Expanded,
+                docked_width: 512.0,
+                expanded_width: Some(900.0),
+                ..Default::default()
+            },
             layout_pref: DiffLayoutPref::Split,
             tab: ReviewTab::Ir,
             reject_open: true,
@@ -770,10 +736,10 @@ mod tests {
         };
         s.reviewed_hunks.insert("h1".into());
         s.reset_project_state(14.0);
-        assert_eq!(s.mode, ReviewMode::Expanded);
-        assert_eq!(s.last_open_mode, ReviewMode::Expanded);
-        assert_eq!(s.docked_width, 512.0);
-        assert_eq!(s.expanded_width, Some(900.0));
+        assert_eq!(s.dock.mode, ReviewMode::Expanded);
+        assert_eq!(s.dock.last_open_mode, ReviewMode::Expanded);
+        assert_eq!(s.dock.docked_width, 512.0);
+        assert_eq!(s.dock.expanded_width, Some(900.0));
         assert_eq!(s.layout_pref, DiffLayoutPref::Split);
         assert_eq!(s.tab, ReviewTab::Source);
         assert!(!s.reject_open && s.reject_note.is_empty());
@@ -785,12 +751,15 @@ mod tests {
     #[test]
     fn cited_in_rev_link_reopens_review_on_source_with_the_evidence_focused() {
         let mut s = ReviewViewState {
-            mode: ReviewMode::Collapsed,
+            dock: crate::dock::DockLayout {
+                mode: ReviewMode::Collapsed,
+                ..Default::default()
+            },
             tab: ReviewTab::Ir,
             ..Default::default()
         };
         s.focus_evidence(3, Some("op-0002".into()));
-        assert_ne!(s.mode, ReviewMode::Collapsed);
+        assert_ne!(s.dock.mode, ReviewMode::Collapsed);
         assert_eq!(s.tab, ReviewTab::Source);
         assert_eq!(s.focused_evidence, Some((3, "op-0002".to_string())));
         assert!(s.scroll_to_evidence);
@@ -803,8 +772,11 @@ mod tests {
     fn mode_and_width_persist_through_eframe_storage() {
         let mut storage = MemStorage::default();
         let s1 = ReviewViewState {
-            mode: ReviewMode::Expanded,
-            docked_width: 472.5,
+            dock: crate::dock::DockLayout {
+                mode: ReviewMode::Expanded,
+                docked_width: 472.5,
+                ..Default::default()
+            },
             layout_pref: DiffLayoutPref::Split,
             ..Default::default()
         };
@@ -812,9 +784,9 @@ mod tests {
 
         let mut s2 = ReviewViewState::default();
         s2.load_from_storage(&storage);
-        assert_eq!(s2.mode, ReviewMode::Expanded);
-        assert_eq!(s2.last_open_mode, ReviewMode::Expanded);
-        assert!((s2.docked_width - 472.5).abs() < 0.2);
+        assert_eq!(s2.dock.mode, ReviewMode::Expanded);
+        assert_eq!(s2.dock.last_open_mode, ReviewMode::Expanded);
+        assert!((s2.dock.docked_width - 472.5).abs() < 0.2);
         assert_eq!(s2.layout_pref, DiffLayoutPref::Split);
     }
 
@@ -824,18 +796,18 @@ mod tests {
             serde_json::from_str(REV3_JSON).expect("parse projection-rev3.json");
         let mut state = ReviewViewState::default();
         state.collapse();
-        assert_eq!(state.mode, ReviewMode::Collapsed);
+        assert_eq!(state.dock.mode, ReviewMode::Collapsed);
 
         state.sync_projection_pulse(Some(&view));
         assert_eq!(
-            state.mode,
+            state.dock.mode,
             ReviewMode::Collapsed,
             "new proposed revision must never force-open collapsed review"
         );
         assert!(state.unseen_proposed_pulse);
 
         state.reopen_from_collapsed();
-        assert_eq!(state.mode, ReviewMode::Docked);
+        assert_eq!(state.dock.mode, ReviewMode::Docked);
         assert!(!state.unseen_proposed_pulse);
     }
 
@@ -894,12 +866,12 @@ mod tests {
         // PR #62 check #27: changing IR Graph selection must never touch ReviewViewState.
         let mut ir = crate::ir_graph::IrViewState::default();
         let review = ReviewViewState::default();
-        let mode_before = review.mode;
+        let mode_before = review.dock.mode;
         let active_before = review.active_unit_id.clone();
         let rev_before = review.last_seen_proposed_rev;
 
         ir.selected = Some("bp:0x7bcf0012".into());
-        assert_eq!(review.mode, mode_before);
+        assert_eq!(review.dock.mode, mode_before);
         assert_eq!(review.active_unit_id, active_before);
         assert_eq!(review.last_seen_proposed_rev, rev_before);
     }
