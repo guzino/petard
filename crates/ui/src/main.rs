@@ -20,9 +20,9 @@ mod github;
 mod github_session;
 mod icons;
 mod ir_graph;
+mod markdown_doc;
 mod memory;
 mod menu;
-mod markdown_doc;
 mod motion;
 mod nav_history;
 mod readiness;
@@ -574,20 +574,19 @@ impl PetardApp {
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -72.0))
             .show(ctx, |ui| {
-                shell::popover_frame(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            // An amber dot marks the notice; the frame itself has no border.
-                            let (dot, _) =
-                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                            ui.painter()
-                                .circle_filled(dot.center(), 3.5, t.amber.gamma_multiply(0.85));
-                            ui.label(RichText::new(msg.as_str()).color(t.ink).size(12.0));
-                            if let Some(label) = offer.label() {
-                                clicked = shell::themed_ghost_button(ui, t, label, true).clicked();
-                            }
-                        });
+                shell::popover_frame(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        // An amber dot marks the notice; the frame itself has no border.
+                        let (dot, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot.center(), 3.5, t.amber.gamma_multiply(0.85));
+                        ui.label(RichText::new(msg.as_str()).color(t.ink).size(12.0));
+                        if let Some(label) = offer.label() {
+                            clicked = shell::themed_ghost_button(ui, t, label, true).clicked();
+                        }
                     });
+                });
             })
             .response;
         let dismissed = offer == ToastOffer::None
@@ -2571,9 +2570,6 @@ impl PetardApp {
                 }
                 chat::ChatAction::SetFast(on) => {
                     dispatch_model_patch(ctx.clone(), serde_json::json!({ "fast": on }));
-                }
-                chat::ChatAction::SummarizeContext => {
-                    self.toast = Some(("Summarize is not available yet.".into(), Instant::now()));
                 }
                 chat::ChatAction::OpenMemory => ws.nav = NavId::Memory,
                 chat::ChatAction::ApproveGate => {

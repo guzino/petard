@@ -145,6 +145,24 @@ pub struct TokenUsage {
     pub completion_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
+    /// Prompt tokens the provider served from its prompt cache; absent when not reported.
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
+}
+
+/// What a chat summary replaced and how it was made (`status: "summary"` messages).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct CompactionInfo {
+    #[serde(default)]
+    pub replaced_messages: usize,
+    #[serde(default)]
+    pub kept_tail_turns: usize,
+    /// `warm` (primary model reading its prompt cache) or `cold` (fast model).
+    #[serde(default)]
+    pub cache: String,
+    /// Workspace-relative archive of the replaced messages.
+    #[serde(default)]
+    pub archive: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
@@ -359,6 +377,9 @@ pub struct ChatMessage {
     /// Files and images sent with this user message.
     #[serde(default, deserialize_with = "lenient_vec")]
     pub attachments: Vec<ChatAttachmentMeta>,
+    /// Set on a chat summary (`role: "system"`, `status: "summary"`).
+    #[serde(default)]
+    pub compaction: Option<CompactionInfo>,
 }
 
 impl Default for ChatMessage {
@@ -395,7 +416,13 @@ impl ChatMessage {
             reply_to: None,
             selection: None,
             attachments: Vec::new(),
+            compaction: None,
         }
+    }
+
+    /// A chat summary standing in for the older conversation.
+    pub fn is_summary(&self) -> bool {
+        self.status.as_deref() == Some("summary")
     }
 
     /// True for the in-flight assistant line a turn rewrites when it finishes.
@@ -461,6 +488,10 @@ pub struct ChatState {
     pub rejected_attachments: Option<Vec<OutgoingAttachment>>,
     /// One-line outcome of a steer the composer should show (taken once).
     pub steer_notice: Option<String>,
+    /// The host is summarizing the chat (`POST /chat/summarize`); sending waits for it.
+    pub compacting: bool,
+    /// Why the last summarize failed, as the host reports it.
+    pub compaction_error: Option<String>,
 }
 
 impl ChatState {
@@ -511,6 +542,7 @@ impl ChatState {
             "starting" | "running" | "pausing" | "paused" | "stopping"
         ) || self.busy
             || self.sending
+            || self.compacting
     }
 }
 
@@ -530,6 +562,11 @@ struct StatusBody {
     project: Option<ChatProject>,
     #[serde(default, deserialize_with = "lenient_vec")]
     chat: Vec<ChatMessage>,
+    /// A chat summarize is running on the host.
+    #[serde(default)]
+    compacting: bool,
+    #[serde(default)]
+    compaction_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -586,6 +623,8 @@ pub fn apply_status_json(state: &mut ChatState, value: Value) {
                 state.on_reconnect();
             }
             state.reachable = true;
+            state.compacting = body.compacting;
+            state.compaction_error = body.compaction_error;
             if !state.sending && !state.busy {
                 state.host_status = body.status;
                 state.session_id = body.session_id;
@@ -753,6 +792,43 @@ impl NewChat {
 
 /// Header `Init Chat` / `New` and `/new`: clears the thread of the open project, or creates a
 /// `sandbox` chat project when none is open.
+/// Asks the host to summarize the chat, keeping the last `keep_tail_turns` turns verbatim.
+/// The host answers 202 and works in the background; `compacting` stays set until a status
+/// poll reports it done, and the chat refresh brings the summary.
+pub fn summarize_chat(slot: Arc<Mutex<ChatState>>, keep_tail_turns: usize) {
+    if let Ok(mut g) = slot.lock() {
+        g.compacting = true;
+        g.compaction_error = None;
+        g.action_error = None;
+    }
+    std::thread::Builder::new()
+        .name("petard-chat-summarize".into())
+        .spawn(move || {
+            let body = serde_json::json!({ "keep_tail_turns": keep_tail_turns });
+            let result = post_once("/api/chat/summarize", "/chat/summarize", Some(body));
+            if let Ok(mut g) = slot.lock() {
+                match result {
+                    Ok((202 | 200, _)) => {}
+                    Ok((_, value)) => {
+                        g.compacting = false;
+                        g.compaction_error = Some(
+                            value["message"]
+                                .as_str()
+                                .or_else(|| value["error"].as_str())
+                                .unwrap_or("Summarize was refused")
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => {
+                        g.compacting = false;
+                        g.compaction_error = Some(format!("Summarize failed: {e}"));
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
 pub fn start_new_chat(slot: Arc<Mutex<ChatState>>) {
     let plan = match slot.lock() {
         Ok(g) => NewChat::for_state(&g),
@@ -1494,6 +1570,7 @@ pub fn export_markdown(messages: &[ChatMessage]) -> String {
     let mut out = String::from("# Petard chat\n");
     for m in messages.iter().filter(|m| !m.is_placeholder()) {
         let who = match m.role.as_str() {
+            _ if m.is_summary() => "Summary of the earlier conversation",
             "user" => "You",
             "assistant" => "Petard",
             "system" => "System",

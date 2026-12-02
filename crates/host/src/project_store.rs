@@ -152,7 +152,8 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     let raw = serde_json::to_string_pretty(value)?;
     fs::write(&tmp, format!("{raw}\n")).with_context(|| format!("write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
+    fs::rename(&tmp, path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
 }
 
 pub fn save_project_meta(project_dir: &Path, meta: &ProjectMeta) -> Result<()> {
@@ -169,10 +170,19 @@ pub fn save_project_chat(project_dir: &Path, chat: &[ChatMessage]) -> Result<()>
     if !project_dir.is_dir() {
         return Ok(());
     }
-    let slice = if chat.len() > MAX_PERSISTED_CHAT {
-        &chat[chat.len() - MAX_PERSISTED_CHAT..]
-    } else {
-        chat
+    if chat.len() <= MAX_PERSISTED_CHAT {
+        return write_json_atomic(&chat_path(project_dir), &chat);
+    }
+    // Keep the newest messages, and the chat summary in front of them: it stands in for
+    // everything older, so dropping it would lose that context on reopen.
+    let tail = &chat[chat.len() - (MAX_PERSISTED_CHAT - 1)..];
+    let summary = chat[..chat.len() - tail.len()]
+        .iter()
+        .rev()
+        .find(|m| m.is_summary());
+    let slice: Vec<&ChatMessage> = match summary {
+        Some(s) => std::iter::once(s).chain(tail.iter()).collect(),
+        None => chat[chat.len() - MAX_PERSISTED_CHAT..].iter().collect(),
     };
     write_json_atomic(&chat_path(project_dir), &slice)
 }

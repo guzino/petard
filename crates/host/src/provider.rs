@@ -102,6 +102,11 @@ pub struct TokenUsage {
     /// `completion_tokens`; absent when the provider does not report them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u32>,
+    /// Prompt tokens served from the provider's prompt cache
+    /// (`prompt_tokens_details.cached_tokens`; Gemini `cached_content_token_count`). Absent
+    /// when the provider does not report it, which is not the same as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u32>,
 }
 
 impl TokenUsage {
@@ -115,6 +120,10 @@ impl TokenUsage {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
         };
+        self.cached_tokens = match (self.cached_tokens, other.cached_tokens) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
+        };
     }
 
     /// Reads an OpenAI-compatible `usage` object, including the nested
@@ -125,6 +134,13 @@ impl TokenUsage {
             out.reasoning_tokens = usage
                 .pointer("/completion_tokens_details/reasoning_tokens")
                 .or_else(|| usage.get("thoughts_token_count"))
+                .and_then(Value::as_u64)
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        }
+        if out.cached_tokens.is_none() {
+            out.cached_tokens = usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .or_else(|| usage.get("cached_content_token_count"))
                 .and_then(Value::as_u64)
                 .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         }
@@ -1287,6 +1303,26 @@ pub async fn chat_completions(
     messages: &[ChatMsg],
     tools: &[Value],
 ) -> Result<CompletionOutcome> {
+    chat_completions_with_choice(cfg, messages, tools, None).await
+}
+
+/// A text-only answer that still sends `tools` (with `tool_choice: "none"`). The tool list is
+/// part of the cached prompt prefix, so keeping it lets a one-shot call (chat summarize)
+/// reuse the cache the conversation's last turn built.
+pub async fn chat_completions_text_only(
+    cfg: &ModelConfig,
+    messages: &[ChatMsg],
+    tools: &[Value],
+) -> Result<CompletionOutcome> {
+    chat_completions_with_choice(cfg, messages, tools, Some("none")).await
+}
+
+async fn chat_completions_with_choice(
+    cfg: &ModelConfig,
+    messages: &[ChatMsg],
+    tools: &[Value],
+    tool_choice: Option<&str>,
+) -> Result<CompletionOutcome> {
     if cfg.kind == ProviderKind::Scripted {
         if let Ok(mut log) = cfg.script_log.lock() {
             log.push(messages.to_vec());
@@ -1369,7 +1405,10 @@ pub async fn chat_completions(
             )
         })?;
     let url = chat_completions_url(&cfg.base_url);
-    let body = completion_request_body_for_config(cfg, messages, tools);
+    let mut body = completion_request_body_for_config(cfg, messages, tools);
+    if let Some(choice) = tool_choice.filter(|_| !tools.is_empty()) {
+        body["tool_choice"] = json!(choice);
+    }
 
     post_chat_completion(
         &url,
@@ -3548,6 +3587,7 @@ mod tests {
                 completion_tokens: 45,
                 total_tokens: 165,
                 reasoning_tokens: None,
+                cached_tokens: None,
             })
         );
 

@@ -310,7 +310,7 @@ pub struct ComposerOutput {
     pub set_pin: Option<bool>,
     /// Use the configured fast model for the session, or return to the session model.
     pub set_fast: Option<bool>,
-    /// Context meter click at 90% or more. Summarize itself is not implemented.
+    /// Context meter click: open the Summarize dialog.
     pub summarize: bool,
     pub open_diff: bool,
     pub open_console: bool,
@@ -1273,7 +1273,8 @@ fn toolbar_ui(
         let w = 20.0 + label_w;
         let r = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(w, 20.0));
         let tip = format!(
-            "Context about {} of {} tokens ({}%). Pack about {} tokens.",
+            "Context about {} of {} tokens ({}%). Pack about {} tokens.
+Click to summarize older messages.",
             m.controls.context_used,
             active_ctx_window,
             context_pct,
@@ -1281,6 +1282,7 @@ fn toolbar_ui(
         );
         let resp = ui
             .interact(r, ui.id().with("agents_context_ring"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(tip);
         let p = ui.painter();
         icons::paint_context_ring(
@@ -1299,7 +1301,7 @@ fn toolbar_ui(
                 palette::TEXT_MUTED,
             );
         }
-        if resp.clicked() && context_ratio >= 0.90 {
+        if resp.clicked() {
             out.summarize = true;
         }
         out.right_rects.push(r);

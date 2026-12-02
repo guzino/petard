@@ -2251,6 +2251,7 @@ async fn c0_chat_steer_delivers_user_steer_and_records_thinking_steps_usage_and_
                 completion_tokens: 20,
                 total_tokens: 120,
                 reasoning_tokens: None,
+                cached_tokens: None,
             }),
             tool_calls: vec![provider::ScriptToolCall {
                 id: Some("call-steer-wm".into()),
@@ -2267,6 +2268,7 @@ async fn c0_chat_steer_delivers_user_steer_and_records_thinking_steps_usage_and_
                 completion_tokens: 30,
                 total_tokens: 180,
                 reasoning_tokens: None,
+                cached_tokens: None,
             }),
             ..Default::default()
         },
@@ -2379,6 +2381,7 @@ async fn c0_chat_steer_delivers_user_steer_and_records_thinking_steps_usage_and_
             completion_tokens: 50,
             total_tokens: 300,
             reasoning_tokens: None,
+            cached_tokens: None,
         })
     );
 }
@@ -3429,7 +3432,7 @@ async fn facts_section_facts_read_scoped_attach_and_change_nudge_in_a_scripted_t
     assert_eq!(log.len(), 3, "{log:?}");
     let text = |m: &provider::ChatMsg| m.content.clone().unwrap_or_default();
 
-    let sys = text(&log[0][0]);
+    let sys = turn_prompt(&log[0]);
     let playbook_at = sys.find("You are the petard host agent").unwrap();
     let facts_at = sys
         .find("--- Project guidelines (Facts) ---")
@@ -3562,7 +3565,7 @@ async fn facts_detached_tool_is_hidden_refused_and_noted_in_a_scripted_turn() {
         assert!(round.iter().any(|t| t == "run_binary"));
     }
     let log = model_cfg.script_log_snapshot();
-    let sys = log[0][0].content.clone().unwrap_or_default();
+    let sys = turn_prompt(&log[0]);
     assert!(sys.contains("Detached tools this turn: exec_build - do not call them."));
     assert!(log[1].iter().any(|m| m.role == "tool"
         && m.content
@@ -3749,7 +3752,7 @@ async fn turn_prompt_includes_indexed_agents_and_skips_secrets() {
 
     let log = model_cfg.script_log_snapshot();
     assert!(!log.is_empty(), "scripted turn never called the model");
-    let sys = log[0][0].content.clone().unwrap_or_default();
+    let sys = turn_prompt(&log[0]);
     let playbook_at = sys.find("You are the petard host agent").expect("playbook");
     let facts_at = sys
         .find("--- Project guidelines (Facts) ---")
@@ -4239,4 +4242,207 @@ async fn chat_attachments_reach_the_model_persist_as_metadata_and_reject_cleanly
     assert_eq!(got["data"], png_b64);
     let (code, _) = handle_chat_attachment(&state, "id=att-unknown").await;
     assert_eq!(code, 404);
+}
+
+/// The system message plus the per-turn host context message of one model request, in order.
+fn turn_prompt(messages: &[provider::ChatMsg]) -> String {
+    messages
+        .iter()
+        .filter(|m| {
+            m.role == "system"
+                || m.content
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with(crate::turn::TURN_CONTEXT_HEADER))
+        })
+        .filter_map(|m| m.content.clone())
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        )
+}
+
+async fn wait_turn_idle(state: &Arc<Mutex<HostState>>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        {
+            let st = state.lock().await;
+            if st.turn.is_none() && !st.compacting {
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "turn or summary never finished");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_turn_sends_its_message_once_after_a_stable_system_prefix() {
+    let (control, _mcp) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let model_cfg = ModelConfig::scripted(vec![
+        provider::ScriptStep {
+            text: Some("first answer".into()),
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("second answer".into()),
+            ..Default::default()
+        },
+    ]);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.project = Some(c0_chat_project("stable-prefix"));
+    let state = Arc::new(Mutex::new(st));
+    for msg in ["UNIQUE_FIRST_QUESTION", "UNIQUE_SECOND_QUESTION"] {
+        let (code, body) = handle_chat_post(&state, &json!({ "message": msg })).await;
+        assert_eq!(code, 200, "{body}");
+        wait_turn_idle(&state).await;
+    }
+    let log = model_cfg.script_log_snapshot();
+    assert_eq!(log.len(), 2, "{log:?}");
+    let text = |m: &provider::ChatMsg| m.content.clone().unwrap_or_default();
+    let second = &log[1];
+    let count = |needle: &str| {
+        second
+            .iter()
+            .filter(|m| m.role == "user" && text(m).contains(needle))
+            .count()
+    };
+    assert_eq!(
+        count("UNIQUE_SECOND_QUESTION"),
+        1,
+        "the new message is sent once"
+    );
+    assert_eq!(
+        count("UNIQUE_FIRST_QUESTION"),
+        1,
+        "the earlier one is replayed once"
+    );
+    // Message 0 is byte-identical across turns: the cached prefix.
+    assert_eq!(text(&log[0][0]), text(&second[0]));
+    assert!(!text(&second[0]).contains(crate::turn::TURN_CONTEXT_HEADER));
+    // The per-turn host context sits right before the newest user message.
+    let n = second.len();
+    assert!(text(&second[n - 2]).starts_with(crate::turn::TURN_CONTEXT_HEADER));
+    assert!(text(&second[n - 1]).contains("UNIQUE_SECOND_QUESTION"));
+    // The replayed history follows message 0 in order.
+    assert!(text(&second[1]).contains("UNIQUE_FIRST_QUESTION"));
+    assert!(text(&second[2]).contains("first answer"));
+}
+
+#[tokio::test]
+async fn summarize_replaces_older_turns_reusing_the_cached_prefix() {
+    let (control, _mcp) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let mut steps: Vec<provider::ScriptStep> = (1..=3)
+        .map(|i| provider::ScriptStep {
+            text: Some(format!("answer {i}")),
+            ..Default::default()
+        })
+        .collect();
+    steps.push(provider::ScriptStep {
+        text: Some("## Goal\nSHORT_SUMMARY_MARKER".into()),
+        ..Default::default()
+    });
+    steps.push(provider::ScriptStep {
+        text: Some("after summary".into()),
+        ..Default::default()
+    });
+    let model_cfg = ModelConfig::scripted(steps);
+    let project = c0_chat_project("summarize");
+    let root = std::path::PathBuf::from(&project.workspace_path);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.project = Some(project);
+    let state = Arc::new(Mutex::new(st));
+
+    // Nothing to compact yet.
+    let (code, body) = crate::compact::handle_summarize(&state, &json!({})).await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["error"], "nothing_to_compact");
+
+    for q in ["TURN_ONE_Q", "TURN_TWO_Q", "TURN_THREE_Q"] {
+        let (code, body) = handle_chat_post(&state, &json!({ "message": q })).await;
+        assert_eq!(code, 200, "{body}");
+        wait_turn_idle(&state).await;
+    }
+    let before = state.lock().await.chat.len();
+    assert_eq!(before, 6);
+
+    let (code, body) = crate::compact::handle_summarize(&state, &json!({})).await;
+    assert_eq!(code, 202, "{body}");
+    assert_eq!(
+        body["cache"], "warm",
+        "the last turn was just now on this model"
+    );
+    assert_eq!(
+        body["replacing"], 2,
+        "turn one goes; the last two turns stay"
+    );
+    // A turn cannot start while summarizing.
+    let (code, _) = handle_chat_post(&state, &json!({ "message": "too soon" })).await;
+    assert_eq!(code, 409);
+    wait_turn_idle(&state).await;
+
+    let log = model_cfg.script_log_snapshot();
+    assert_eq!(log.len(), 4);
+    let text = |m: &provider::ChatMsg| m.content.clone().unwrap_or_default();
+    let summary_req = &log[3];
+    assert_eq!(
+        text(&summary_req[0]),
+        text(&log[2][0]),
+        "same system message as the last turn"
+    );
+    assert!(text(summary_req.last().unwrap()).contains("The host is compacting this conversation"));
+    // The whole conversation is replayed, in the same order the turns replay it.
+    for (i, want) in [
+        "TURN_ONE_Q",
+        "answer 1",
+        "TURN_TWO_Q",
+        "answer 2",
+        "TURN_THREE_Q",
+        "answer 3",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            text(&summary_req[i + 1]).contains(want),
+            "{i}: {summary_req:?}"
+        );
+    }
+
+    {
+        let st = state.lock().await;
+        assert!(st.compaction_error.is_none(), "{:?}", st.compaction_error);
+        let chat = &st.chat;
+        assert_eq!(chat.len(), 5, "summary + two kept turns");
+        assert!(chat[0].is_summary());
+        assert!(chat[0].text.contains("SHORT_SUMMARY_MARKER"));
+        let info = chat[0].compaction.as_ref().expect("compaction info");
+        assert_eq!(info.replaced_messages, 2);
+        assert_eq!(info.kept_tail_turns, 2);
+        assert_eq!(info.cache, "warm");
+        let archive = root.join(info.archive.as_deref().expect("archived"));
+        let archived: Vec<ChatMessage> =
+            serde_json::from_str(&std::fs::read_to_string(archive).unwrap()).unwrap();
+        assert_eq!(archived.len(), 2);
+        assert_eq!(archived[0].text, "TURN_ONE_Q");
+        assert_eq!(chat[1].text, "TURN_TWO_Q");
+        // Persisted with the summary first.
+        let saved = crate::project_store::load_project_chat(&root);
+        assert!(saved[0].is_summary());
+    }
+
+    // The next turn replays the summary first, then the kept turns.
+    let (code, body) = handle_chat_post(&state, &json!({ "message": "TURN_FOUR_Q" })).await;
+    assert_eq!(code, 200, "{body}");
+    wait_turn_idle(&state).await;
+    let log = model_cfg.script_log_snapshot();
+    let next = &log[4];
+    assert!(text(&next[1]).starts_with(crate::compact::SUMMARY_HEADER));
+    assert!(text(&next[1]).contains("SHORT_SUMMARY_MARKER"));
+    assert!(text(&next[2]).contains("TURN_TWO_Q"));
+    assert!(!next.iter().any(|m| text(m).contains("TURN_ONE_Q")));
 }
