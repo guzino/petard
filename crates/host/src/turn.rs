@@ -1607,7 +1607,10 @@ async fn model_turn_inner(
                 inspect.live = true;
                 inspect.inspect_done = false;
             }
-        } else if matches!(name, "get_regs" | "maps" | "read_memory" | "runtime_info") {
+        } else if matches!(
+            name,
+            "get_regs" | "maps" | "read_memory" | "runtime_info" | "backtrace"
+        ) {
             if result.get("skipped").and_then(|x| x.as_bool()) != Some(true) {
                 inspect.inspect_done = true;
             }
@@ -1862,7 +1865,10 @@ async fn model_turn_inner(
                     }
                     // Prefer hot-path chain after live proof before generic close-loop.
                     if !hot_path_fired {
-                        if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
+                        if let Some(nudge) = provider::hot_path_after_live_proof(
+                            &turn_tools,
+                            last_build_args.is_some() || last_run_binary_path.is_some(),
+                        ) {
                             tracing::info!("host hot-path nudge (idle)");
                             hot_path_fired = true;
                             stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
@@ -2212,7 +2218,10 @@ async fn model_turn_inner(
 
                 // Mid-turn hot-path: live proof done -- ask for promote only; host closes the rest.
                 if !hot_path_fired && !closed {
-                    if let Some(nudge) = provider::hot_path_after_live_proof(&turn_tools) {
+                    if let Some(nudge) = provider::hot_path_after_live_proof(
+                        &turn_tools,
+                        last_build_args.is_some() || last_run_binary_path.is_some(),
+                    ) {
                         tracing::info!("host mid-turn hot-path nudge");
                         hot_path_fired = true;
                         stats.hot_path_nudges = stats.hot_path_nudges.saturating_add(1);
@@ -2297,8 +2306,11 @@ async fn model_turn_inner(
             && !cancel.load(Ordering::SeqCst)
         {
             let nudge = if !hot_path_fired {
-                provider::hot_path_after_live_proof(&turn_tools)
-                    .or_else(|| provider::close_loop_gap(&turn_tools, run_binary_ok_after_write))
+                provider::hot_path_after_live_proof(
+                    &turn_tools,
+                    last_build_args.is_some() || last_run_binary_path.is_some(),
+                )
+                .or_else(|| provider::close_loop_gap(&turn_tools, run_binary_ok_after_write))
             } else {
                 provider::close_loop_gap(&turn_tools, run_binary_ok_after_write)
             };
