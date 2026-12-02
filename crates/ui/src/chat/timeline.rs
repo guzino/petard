@@ -1478,7 +1478,16 @@ fn render_tool_group(
         .iter()
         .filter(|s| s.status.as_deref() == Some("error"))
         .count();
-    let open = expanded_groups.contains(&group_key) || any_active;
+    // Only the user opens the group: auto-expanding every step while a batch runs grew the
+    // live turn by hundreds of points and snapped it shut when the batch finished. The header
+    // carries the live state instead (amber count + the running tool's name).
+    let open = expanded_groups.contains(&group_key);
+    let running_name = msg
+        .tool_steps
+        .iter()
+        .rev()
+        .find(|s| matches!(step_display_status(msg, s), "running" | "gated"))
+        .map(|s| s.name.clone());
     let total_ms: u64 = msg.tool_steps.iter().filter_map(|s| s.duration_ms).sum();
     let n = msg.tool_steps.len();
     let count_label = if n == 1 {
@@ -1545,6 +1554,21 @@ fn render_tool_group(
                     count_col,
                 );
                 x += cw + 8.0;
+
+                if let Some(name) = running_name.as_deref().filter(|n| !n.is_empty()) {
+                    let max_w = (hdr_rect.right() - SUMMARY_PAD_X - 64.0 - x).max(0.0);
+                    let ng = p.layout(
+                        name.to_string(),
+                        FontId::monospace(11.0),
+                        palette::TEXT_MUTED,
+                        f32::INFINITY,
+                    );
+                    if ng.size().x <= max_w {
+                        let nw = ng.size().x;
+                        p.galley(Pos2::new(x, cy - ng.size().y * 0.5), ng, palette::TEXT_MUTED);
+                        x += nw + 8.0;
+                    }
+                }
 
                 if err_count > 0 {
                     let err_txt = if err_count == 1 {

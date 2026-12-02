@@ -197,7 +197,9 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
 - **Streaming stability:** content that streams or reveals must never make the transcript jump.
   The live (latest) round renders in a fixed `LIVE_ROUND_BODY_H` window pinned to its newest
   lines with a top fade; finished rounds become collapsed rows, so each round adds one row. The
-  live assistant turn is laid out grow-only (never shorter than it has been) until it settles.
+  tool-call group never auto-expands while steps run; its header carries the live state (amber
+  count + running tool name). The live assistant turn holds its height for a moment when its
+  content gets shorter, then eases the slack out, so it never jumps and never leaves blank space.
   Indicators that appear while revealing (typing bar) reserve their space even when hidden.
 - **Working state** (`chat::working::paint_working_pill`): 32 pt flat `SURFACE_1` capsule with the
   control border; the real Petard mark (from `assets/petard-logo.svg`) inside a thin orbit ring

@@ -46,6 +46,52 @@ const BOTTOM_PAD: f32 = 26.0;
 const USER_MAX_FRAC: f32 = 0.76;
 const PILL_H: f32 = 28.0;
 const COPY_FLASH: Duration = Duration::from_millis(1400);
+/// How long the live turn keeps its height after its content gets shorter (a round collapsing
+/// just before the next one opens) before the slack starts to ease out.
+const LIVE_FLOOR_HOLD_S: f64 = 0.5;
+/// Time constant of the ease that releases lasting slack below the live turn.
+const LIVE_FLOOR_EASE_S: f32 = 0.12;
+
+/// Grow-only-for-a-moment height floor of the live assistant turn, keyed by position.
+#[derive(Debug, Clone, PartialEq)]
+struct LiveTurnFloor {
+    key: String,
+    h: f32,
+    /// When the content first fell below `h` (None while the content fills the floor).
+    slack_since: Option<f64>,
+    last_t: f64,
+}
+
+impl LiveTurnFloor {
+    fn new(key: String, h: f32, now: f64) -> Self {
+        Self {
+            key,
+            h,
+            slack_since: None,
+            last_t: now,
+        }
+    }
+
+    /// Fold in this frame's natural content height. Growth is taken at once; a dip is held for
+    /// [`LIVE_FLOOR_HOLD_S`] and then eased out, so a momentary tall frame (a finished round
+    /// drawn in full before it collapses) cannot leave blank space under the turn for the rest
+    /// of the stream. Returns true while slack is still being held or released.
+    fn update(&mut self, natural: f32, now: f64) -> bool {
+        let dt = (now - self.last_t).clamp(0.0, 0.1) as f32;
+        self.last_t = now;
+        if natural >= self.h - 0.5 {
+            self.h = natural;
+            self.slack_since = None;
+            return false;
+        }
+        let since = *self.slack_since.get_or_insert(now);
+        if now - since >= LIVE_FLOOR_HOLD_S {
+            let slack = (self.h - natural) * (-dt / LIVE_FLOOR_EASE_S).exp();
+            self.h = if slack < 0.5 { natural } else { natural + slack };
+        }
+        true
+    }
+}
 
 /// Deep link clicked inside markdown prose, a tool-call timeline row, or a gate audit pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,10 +133,10 @@ pub enum GateDecisionTone {
 pub struct StreamState {
     /// True while the view follows new output.
     pub pin_to_bottom: bool,
-    /// Tallest height seen for the live assistant turn while it streams or reveals. The turn is
-    /// never laid out shorter than this, so partial markdown or round hand-offs cannot make the
-    /// transcript jump upward. Cleared once the turn is settled.
-    live_turn_floor: Option<(String, f32)>,
+    /// Height floor for the live assistant turn while it streams or reveals, so partial markdown
+    /// or round hand-offs cannot make the transcript jump. Brief dips are held; lasting slack
+    /// eases out (see [`LiveTurnFloor::update`]). Cleared once the turn is settled.
+    live_turn_floor: Option<LiveTurnFloor>,
     /// Scroll to the end on the next frame (pill click or a fresh send).
     pub jump_requested: bool,
     /// Message count when the user scrolled away, to tell "new output" from plain history.
@@ -799,14 +845,13 @@ pub fn show(
                                 let floor = state
                                     .live_turn_floor
                                     .as_ref()
-                                    .filter(|(k, _)| live && *k == live_key)
-                                    .map_or(0.0, |(_, h)| *h);
+                                    .filter(|f| live && f.key == live_key)
+                                    .map_or(0.0, |f| f.h);
                                 // Measure the content itself (not the cursor, which includes
                                 // the trailing item spacing and would ratchet the floor up
                                 // every frame).
                                 let natural_h = ui
                                     .vertical(|ui| {
-                                        ui.set_min_height(floor);
                                         let top = ui.cursor().top();
                                         message(
                                             ui,
@@ -818,17 +863,34 @@ pub fn show(
                                             messages,
                                             state,
                                         );
-                                        ui.min_rect().bottom() - top
+                                        // Measure before applying the floor, which would
+                                        // otherwise echo back and never let slack go.
+                                        let content_bottom = ui.min_rect().bottom();
+                                        if floor > content_bottom - top {
+                                            let left = ui.min_rect().left();
+                                            ui.expand_to_include_rect(Rect::from_min_max(
+                                                Pos2::new(left, top),
+                                                Pos2::new(left, top + floor),
+                                            ));
+                                        }
+                                        content_bottom - top
                                     })
                                     .inner;
                                 let turn_bot = ui.cursor().top();
                                 if live {
-                                    let h = natural_h.max(floor);
-                                    state.live_turn_floor = Some((live_key, h));
+                                    let now_t = ui.input(|inp| inp.time);
+                                    let mut f = match state.live_turn_floor.take() {
+                                        Some(f) if f.key == live_key => f,
+                                        _ => LiveTurnFloor::new(live_key, 0.0, now_t),
+                                    };
+                                    if f.update(natural_h, now_t) {
+                                        ui.ctx().request_repaint();
+                                    }
+                                    state.live_turn_floor = Some(f);
                                 } else if state
                                     .live_turn_floor
                                     .as_ref()
-                                    .is_some_and(|(k, _)| *k == live_key)
+                                    .is_some_and(|f| f.key == live_key)
                                 {
                                     state.live_turn_floor = None;
                                 }
@@ -2760,6 +2822,96 @@ mod tests {
         assert!(
             revealing_h + 0.5 >= live_h,
             "transcript shrank while the turn was still revealing: {live_h} -> {revealing_h}"
+        );
+    }
+
+    #[test]
+    fn live_turn_floor_holds_a_brief_dip_then_eases_the_slack_out() {
+        let mut f = LiveTurnFloor::new("turn:1".into(), 0.0, 0.0);
+        assert!(!f.update(600.0, 0.0));
+        // Content drops (a tall group collapses): the height is held at first...
+        let mut t = 0.0;
+        while t < LIVE_FLOOR_HOLD_S - 0.05 {
+            t += 0.016;
+            assert!(f.update(200.0, t));
+            assert_eq!(f.h, 600.0, "a brief dip must be held at t={t}");
+        }
+        // ...then released smoothly (no single-frame snap) down to the content.
+        let mut prev = f.h;
+        let mut max_step = 0.0_f32;
+        for _ in 0..120 {
+            t += 0.016;
+            f.update(200.0, t);
+            max_step = max_step.max(prev - f.h);
+            prev = f.h;
+        }
+        assert_eq!(f.h, 200.0, "lasting slack must be released");
+        assert!(max_step < 100.0, "release must ease, not snap: {max_step}");
+        // Growth is taken at once and resets the hold.
+        assert!(!f.update(700.0, t + 0.016));
+        assert_eq!(f.h, 700.0);
+        assert_eq!(f.slack_since, None);
+    }
+
+    fn running_turn_with_steps(status: &str) -> [ChatMessage; 2] {
+        let user = ChatMessage::local("user", "read the files");
+        let mut running = ChatMessage::local("assistant", "Running model...");
+        running.status = Some("running".into());
+        running.tool_steps = (0..14)
+            .map(|n| ChatToolStep {
+                name: format!("workspace_read_{n}"),
+                status: Some(status.into()),
+                ..Default::default()
+            })
+            .collect();
+        [user, running]
+    }
+
+    #[test]
+    fn running_tool_batch_does_not_expand_the_live_turn() {
+        // Auto-opening the group while a batch ran grew the turn by a row per step and snapped
+        // it shut when the batch finished.
+        let running_h = content_height(
+            &running_turn_with_steps("running"),
+            &mut StreamState::default(),
+            1.0,
+        );
+        let done_h = content_height(
+            &running_turn_with_steps("ok"),
+            &mut StreamState::default(),
+            1.0,
+        );
+        assert!(
+            (running_h - done_h).abs() < 1.0,
+            "a running batch changed the turn height: {running_h} vs {done_h}"
+        );
+    }
+
+    #[test]
+    fn live_turn_does_not_keep_blank_space_after_it_gets_shorter() {
+        let msgs = running_turn_with_steps("ok");
+        let mut state = StreamState::default();
+        // The user opens the tool group mid-stream, then closes it again.
+        state.expanded_groups.insert("tools:idx:1".into());
+        let tall_h = content_height(&msgs, &mut state, 1.0);
+        state.expanded_groups.clear();
+        let held_h = content_height(&msgs, &mut state, 1.05);
+        assert!(
+            held_h + 0.5 >= tall_h,
+            "a momentary dip must be held: {tall_h} -> {held_h}"
+        );
+        let mut settled_h = held_h;
+        for step in 0..150 {
+            settled_h = content_height(&msgs, &mut state, 1.1 + step as f64 * 0.016);
+        }
+        let natural_h = content_height(&msgs, &mut StreamState::default(), 10.0);
+        assert!(
+            tall_h - natural_h > 100.0,
+            "fixture must actually shrink: {tall_h} -> {natural_h}"
+        );
+        assert!(
+            (settled_h - natural_h).abs() < 2.0,
+            "blank space stayed under the live turn: settled {settled_h}, content {natural_h}"
         );
     }
 
