@@ -229,8 +229,11 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
   at 13 pt, violet underlined links, `INSET_BG` code wells with chat syntax colors and a
   horizontal scroll, `SURFACE_1` tables, violet quote bar, vector bullets and task boxes.
   Text stays selectable. Links to other Facts items open in place; web links open the browser.
-- **Facts groups:** Guidelines, Rules, Commands, Docs, Tools. Docs (`README.md`, other root
-  Markdown, `docs/**`, `doc/**`) are linked automatically and offered to the agent on request.
+- **Facts groups:** Guidelines, Rules, Commands, Agents, Docs, Tools. Docs (`README.md`, other
+  root Markdown, `docs/**`, `doc/**`) are linked automatically and offered to the agent on
+  request. Agents are the worker roles the Coordinator can spawn (`facts::agents`, derived from
+  `multiagent`'s live policy): row pill `lease` / `writes` / `read`; detail shows the system
+  prompt guidance, the allowed tools (chips open the tool) and runtime limits.
 - **Popups (file viewer, thinking trace):** `SURFACE_1` card, `INSET_BG` body. Scrollable code
   uses solid (non-floating) scroll bars and an exact clip so text never paints under bars or
   outside the well; long lines scroll horizontally with a pinned line-number gutter.

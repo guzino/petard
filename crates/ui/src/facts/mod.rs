@@ -1,7 +1,8 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Facts tab: central workspace view for Guidelines, Rules, Commands (including Skills), Docs,
+//! Facts tab: central workspace view for Guidelines, Rules, Commands (including Skills), Agents,
+//! Docs,
 //! and Tools (Attached vs Available), built on borderless recessed `#09090C` islands.
 
 pub mod api;
@@ -36,6 +37,7 @@ pub enum FactsSelection {
     Detected(String),
     Tool(String),
     McpServer(String),
+    Agent(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -751,6 +753,7 @@ fn reconcile_selection(state: &mut FactsViewState) {
         Some(FactsSelection::Detected(p)) => state.index.detected.iter().any(|d| &d.rel_path == p),
         Some(FactsSelection::Tool(id)) => state.index.tools.iter().any(|t| &t.id == id),
         Some(FactsSelection::McpServer(id)) => state.index.mcp_servers.iter().any(|m| &m.id == id),
+        Some(FactsSelection::Agent(id)) => state.index.agents.iter().any(|a| &a.id == id),
         None => false,
     };
     if !valid {
@@ -962,10 +965,11 @@ fn draw_header_island(
     actions: &mut Vec<FactsAction>,
 ) {
     let counts = format!(
-        "{} Guidelines  {} Rules  {} Commands  {} Docs  {}/{} Tools",
+        "{} Guidelines  {} Rules  {} Commands  {} Agents  {} Docs  {}/{} Tools",
         state.index.guideline_count(),
         state.index.rule_count(),
         state.index.command_count(),
+        state.index.agents.len(),
         state.index.doc_count(),
         state.index.attached_tool_count(),
         state.index.total_tools_and_mcp_count()
@@ -1022,6 +1026,7 @@ fn draw_header_island(
             (FactsKindFilter::Group(FactsGroup::Guidelines), "Guidelines"),
             (FactsKindFilter::Group(FactsGroup::Rules), "Rules"),
             (FactsKindFilter::Group(FactsGroup::Commands), "Commands"),
+            (FactsKindFilter::Group(FactsGroup::Agents), "Agents"),
             (FactsKindFilter::Group(FactsGroup::Docs), "Docs"),
             (FactsKindFilter::Group(FactsGroup::Tools), "Tools"),
         ] {
@@ -2114,6 +2119,80 @@ mod tests {
             }
             assert!(lines.is_empty(), "expected zero 1 px divider lines");
         }
+    }
+
+    #[test]
+    fn spawnable_agents_list_and_open_with_prompt_tools_and_runtime() {
+        let index: FactsIndexDto = serde_json::from_value(serde_json::json!({
+            "project_id": "p1",
+            "items": [],
+            "tools": [{
+                "id": "tool:builtin:workspace_read",
+                "name": "workspace_read",
+                "provider": "builtin",
+                "attached": true
+            }],
+            "agents": [{
+                "id": "agent:researcher",
+                "role": "researcher",
+                "title": "Researcher",
+                "summary": "Read-only code, IR, Facts, web and GitHub exploration",
+                "guidance": "You are a **read-only** Researcher worker.",
+                "aliases": ["explorer"],
+                "tools": ["workspace_read"],
+                "default_max_rounds": 8,
+                "max_rounds_cap": 20,
+                "default_model_tier": "fast",
+                "debugger_lease": "none",
+                "writes_workspace": false,
+                "concurrency": "Parallel, up to 4 workers per turn",
+                "enabled": true
+            }]
+        }))
+        .expect("index with agents parses");
+        assert_eq!(index.agents.len(), 1);
+        assert!(
+            index.agents[0].matches_query("explor") || index.agents[0].matches_query("research")
+        );
+        assert!(!index.agents[0].holds_debugger_lease());
+
+        let mut state = FactsViewState {
+            index,
+            ..Default::default()
+        };
+        state.selected = Some(FactsSelection::Agent("agent:researcher".into()));
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = draw_facts_panel_live(ui, &t, &mut state, None);
+                    });
+                },
+            );
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        for want in ["AGENTS", "Researcher", "SYSTEM PROMPT", "workspace_read"] {
+            assert!(texts.iter().any(|s| s.contains(want)), "{want}: {texts:?}");
+        }
+        assert_eq!(
+            state.selected,
+            Some(FactsSelection::Agent("agent:researcher".into())),
+            "an agent selection stays valid"
+        );
     }
 
     fn painted_rects(

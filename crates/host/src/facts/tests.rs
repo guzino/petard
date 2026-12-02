@@ -558,6 +558,13 @@ async fn get_rescan_since_epoch_and_item_fetch() {
     let epoch = body["scan_epoch"].as_u64().unwrap();
     assert!(epoch > 0);
     assert!(body["items"].as_array().unwrap().len() >= 8);
+    let roles: Vec<&str> = body["agents"]
+        .as_array()
+        .expect("agents listed")
+        .iter()
+        .filter_map(|a| a["role"].as_str())
+        .collect();
+    assert_eq!(roles, ["debugger", "researcher", "editor", "verifier"]);
     assert!(!body["detected"].as_array().unwrap().is_empty());
     let tool_ids: Vec<&str> = body["tools"]
         .as_array()

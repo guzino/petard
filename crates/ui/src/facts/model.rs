@@ -69,15 +69,17 @@ pub enum FactsGroup {
     Guidelines,
     Rules,
     Commands,
+    Agents,
     Docs,
     Tools,
 }
 
 impl FactsGroup {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Guidelines,
         Self::Rules,
         Self::Commands,
+        Self::Agents,
         Self::Docs,
         Self::Tools,
     ];
@@ -87,6 +89,7 @@ impl FactsGroup {
             Self::Guidelines => "GUIDELINES",
             Self::Rules => "RULES",
             Self::Commands => "COMMANDS",
+            Self::Agents => "AGENTS",
             Self::Docs => "DOCS",
             Self::Tools => "TOOLS",
         }
@@ -688,10 +691,49 @@ pub struct FactsIndexDto {
     pub detected: Vec<DetectedFileDto>,
     #[serde(default)]
     pub tools: Vec<ToolEntryDto>,
+    /// Worker roles the Coordinator can spawn (served per response by the host).
+    #[serde(default)]
+    pub agents: Vec<AgentEntryDto>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerEntryDto>,
     #[serde(default, deserialize_with = "deserialize_diagnostics")]
     pub warnings: Vec<DiagnosticDto>,
+}
+
+/// A worker role the Coordinator can spawn with `spawn_agent` (`GET /api/facts` `agents`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentEntryDto {
+    pub id: String,
+    pub role: String,
+    pub title: String,
+    pub summary: String,
+    /// The role paragraph of the worker's system prompt.
+    pub guidance: String,
+    pub aliases: Vec<String>,
+    pub tools: Vec<String>,
+    pub default_max_rounds: u32,
+    pub max_rounds_cap: u32,
+    pub default_model_tier: String,
+    /// `exclusive` or `none`.
+    pub debugger_lease: String,
+    pub writes_workspace: bool,
+    pub concurrency: String,
+    pub enabled: bool,
+}
+
+impl AgentEntryDto {
+    pub fn holds_debugger_lease(&self) -> bool {
+        self.debugger_lease == "exclusive"
+    }
+
+    pub fn matches_query(&self, query_lower: &str) -> bool {
+        query_lower.is_empty()
+            || self.title.to_ascii_lowercase().contains(query_lower)
+            || self.role.contains(query_lower)
+            || self.summary.to_ascii_lowercase().contains(query_lower)
+            || self.tools.iter().any(|t| t.contains(query_lower))
+    }
 }
 
 impl FactsIndexDto {

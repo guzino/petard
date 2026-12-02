@@ -2761,7 +2761,7 @@ async fn execute_orchestration_tool(
             let use_fast = match args.get("model_tier").and_then(Value::as_str) {
                 Some("fast") => true,
                 Some("primary") => false,
-                _ => matches!(role, AgentRole::Researcher | AgentRole::Verifier),
+                _ => role.defaults_to_fast_model(),
             };
             let worker_cfg = if use_fast && cfg.uses_distinct_fast_model() {
                 cfg.with_mechanical_model()

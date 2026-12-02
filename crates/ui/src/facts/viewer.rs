@@ -10,8 +10,8 @@ use crate::facts::editor::{
     draw_new_fact_strip, ConflictState, DeleteConfirmState, FactDraft,
 };
 use crate::facts::model::{
-    CompiledFactsDto, DetectedFileDto, FactItemDto, FactKind, FactsIndexDto, McpServerEntryDto,
-    ToolEntryDto, ToolHealth,
+    AgentEntryDto, CompiledFactsDto, DetectedFileDto, FactItemDto, FactKind, FactsIndexDto,
+    McpServerEntryDto, ToolEntryDto, ToolHealth,
 };
 use crate::facts::tools::{badge_pill, draw_mcp_server_detail, draw_tool_detail, safety_colors};
 use crate::facts::{FactsAction, FactsSelection, FactsViewState};
@@ -184,9 +184,176 @@ pub fn draw_center_detail(
                         draw_empty_selection(ui, t);
                     }
                 }
+                Some(FactsSelection::Agent(id)) => {
+                    if let Some(agent) = index.agents.iter().find(|a| a.id == id) {
+                        if let Some(tool) = draw_agent_detail(ui, t, &index, agent) {
+                            state.selected = Some(FactsSelection::Tool(tool));
+                        }
+                        if inline_inspector {
+                            ui.add_space(10.0);
+                            draw_inline_inspector_card(ui, t, |ui| {
+                                draw_agent_inspector(ui, t, agent);
+                            });
+                        }
+                    } else {
+                        draw_empty_selection(ui, t);
+                    }
+                }
                 None => draw_empty_selection(ui, t),
             }
         });
+}
+
+/// Center view of a spawnable worker role: what it is for, its system-prompt guidance, and
+/// the tools it may call. Returns the id of a tool chip the user clicked.
+fn draw_agent_detail(
+    ui: &mut Ui,
+    t: &Tokens,
+    index: &FactsIndexDto,
+    agent: &AgentEntryDto,
+) -> Option<String> {
+    let mut open_tool = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        ui.label(RichText::new(&agent.title).strong().size(15.0).color(t.ink));
+        badge_pill(ui, t.bg_elevated, t.muted, &format!("role: {}", agent.role));
+        if agent.holds_debugger_lease() {
+            badge_pill(
+                ui,
+                t.purple.gamma_multiply(0.18),
+                t.purple,
+                "Debugger lease",
+            );
+        }
+        if agent.writes_workspace {
+            badge_pill(
+                ui,
+                t.amber.gamma_multiply(0.18),
+                t.amber,
+                "Writes workspace",
+            );
+        }
+        if !agent.enabled {
+            badge_pill(ui, t.bg_elevated, t.muted, "Delegation off");
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(RichText::new(&agent.summary).size(12.5).color(t.muted));
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(
+            "Spawned by the Coordinator with spawn_agent. Workers never spawn agents or call project.",
+        )
+        .size(11.5)
+        .color(t.muted.gamma_multiply(0.85)),
+    );
+
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new("SYSTEM PROMPT")
+            .strong()
+            .size(10.5)
+            .color(t.muted),
+    );
+    ui.add_space(2.0);
+    egui::Frame::NONE
+        .fill(t.bg_chrome)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let _ = crate::markdown_doc::render(ui, t, &agent.id, &agent.guidance);
+        });
+
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new(format!("TOOLS ({})", agent.tools.len()))
+            .strong()
+            .size(10.5)
+            .color(t.muted),
+    );
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        for name in &agent.tools {
+            let target = index.tools.iter().find(|x| &x.name == name);
+            let resp = egui::Frame::NONE
+                .fill(t.bg_elevated)
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(name).monospace().size(11.0).color(t.ink))
+                })
+                .response;
+            if let Some(tool) = target {
+                let resp = resp
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Open this tool");
+                if resp.clicked() {
+                    open_tool = Some(tool.id.clone());
+                }
+            }
+        }
+        if agent.tools.is_empty() {
+            ui.label(RichText::new("No tools attached").size(11.5).color(t.muted));
+        }
+    });
+    open_tool
+}
+
+fn draw_agent_inspector(ui: &mut Ui, t: &Tokens, agent: &AgentEntryDto) {
+    inspector_heading(ui, t, "RUNTIME");
+    inspector_kv(ui, t, "Role", &agent.role, true);
+    if !agent.aliases.is_empty() {
+        inspector_kv(ui, t, "Also accepts", &agent.aliases.join(", "), true);
+    }
+    inspector_kv(
+        ui,
+        t,
+        "Rounds",
+        &format!(
+            "{} by default, up to {}",
+            agent.default_max_rounds, agent.max_rounds_cap
+        ),
+        false,
+    );
+    inspector_kv(ui, t, "Model tier", &agent.default_model_tier, true);
+    inspector_kv(ui, t, "Concurrency", &agent.concurrency, false);
+    inspector_heading(ui, t, "SAFETY");
+    inspector_kv(
+        ui,
+        t,
+        "Debugger lease",
+        if agent.holds_debugger_lease() {
+            "Exclusive while it runs"
+        } else {
+            "Never"
+        },
+        false,
+    );
+    inspector_kv(
+        ui,
+        t,
+        "Workspace",
+        if agent.writes_workspace {
+            "Single writer"
+        } else {
+            "Read only"
+        },
+        false,
+    );
+    inspector_kv(
+        ui,
+        t,
+        "Delegation",
+        if agent.enabled {
+            "On"
+        } else {
+            "Off (PETARD_MULTIAGENT)"
+        },
+        false,
+    );
 }
 
 /// Renders the standalone Right Provenance / Inspector Island in Wide mode.
@@ -226,6 +393,13 @@ pub fn draw_right_inspector(
                 Some(FactsSelection::McpServer(id)) => {
                     if let Some(mcp) = state.index.mcp_servers.iter().find(|m| &m.id == id) {
                         draw_mcp_inspector(ui, t, mcp);
+                    } else {
+                        draw_empty_inspector(ui, t);
+                    }
+                }
+                Some(FactsSelection::Agent(id)) => {
+                    if let Some(agent) = state.index.agents.iter().find(|a| &a.id == id) {
+                        draw_agent_inspector(ui, t, agent);
                     } else {
                         draw_empty_inspector(ui, t);
                     }
