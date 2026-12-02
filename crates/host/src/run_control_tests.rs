@@ -1077,6 +1077,34 @@ async fn fast_forward_holds_at_post_project() {
     );
 }
 
+// A live proof (`write_memory`) followed by rounds that give the host nothing to run
+// itself (the agent builds with `terminal`, not `exec_build`) used to hit the post-proof
+// round cap on every burst without calling the model: the turn spun forever, appending a
+// continue nudge each time, until the host ran out of memory.
+#[tokio::test]
+async fn post_proof_cap_without_a_host_local_step_lets_the_model_finish() {
+    // The rig's budget is 8 rounds: the cap lands in the second burst, past the budget,
+    // where the close-loop nudge rounds no longer run.
+    let mut steps: Vec<Value> = (0..6).map(|_| tools(&["get_regs"])).collect();
+    steps.push(tools(&["write_memory"]));
+    steps.extend((0..4).map(|_| tools(&["read_memory"])));
+    steps.push(text_reply("fixed and tested"));
+    let r = rig(script(steps), false, false).await;
+    r.start("prove then fix").await;
+    let run = r.finished().await;
+    // Every scripted reply was requested (the model kept driving after the cap), and the
+    // turn stayed well inside the 64-round hard cap.
+    let requests = r.model.requests.load(Ordering::SeqCst);
+    assert!(
+        (12..=20).contains(&requests),
+        "{requests} requests; run: {run}"
+    );
+    assert_eq!(run["rounds"]["host_local"], 0);
+    let executed = r.executed();
+    assert_eq!(executed.len(), 11, "{executed:?}");
+    assert_eq!(executed[6], "write_memory");
+}
+
 // Check 17: the round meter tracks model rounds live and matches what finish_turn records.
 #[tokio::test]
 async fn round_meter_matches_model_rounds() {
