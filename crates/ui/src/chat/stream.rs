@@ -16,7 +16,7 @@ use super::artifacts::{self, ArtifactImageCache};
 use super::client::{
     is_ready_banner, ChatMessage, ChatReplyQuote, ChatToolStep, GateResolution, ThinkingSegment,
 };
-use super::flame;
+use super::working;
 use super::layout;
 use super::palette;
 use super::popups::{self, ActiveTextSelection, SelectionPopoverState};
@@ -1551,7 +1551,7 @@ fn assistant_message(
                 None
             };
             let text = live.unwrap_or_else(|| placeholder_fallback(&msg.text).to_string());
-            flame::paint_live_flame_pill(ui, &text, elapsed_secs, crate::motion::reduce_motion());
+            working::paint_working_pill(ui, &text, elapsed_secs, crate::motion::reduce_motion());
         } else if msg.is_steer_segment() {
             ui.add(
                 Label::new(
@@ -2020,7 +2020,7 @@ pub fn humanize_tool_step(step: &ChatToolStep) -> String {
 }
 
 /// What the active turn is doing right now, rendered inside the live flame capsule pill
-/// (elapsed duration is rendered separately by `flame::paint_live_flame_pill` as secondary
+/// (elapsed duration is rendered separately by `working::paint_working_pill` as secondary
 /// metadata on the right). Returns `None` once the run is no longer in a turn.
 pub fn live_status_line(
     run: &LiveRun,

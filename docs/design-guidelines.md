@@ -193,6 +193,11 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
 - **Chat island:** borderless, symmetric `R_ISLAND` corners, content clipped to the island,
   top fade scrim inset from the rounded corners.
 - **Collapsible rows:** thought rounds and the tool-call group share `SUMMARY_ROW_H`.
+- **Working state** (`chat::working::paint_working_pill`): 32 pt flat `SURFACE_1` capsule with the
+  control border; the real Petard mark (from `assets/petard-logo.svg`) inside a thin orbit ring
+  with a fading violet comet (1.25 s per revolution); the status line in `TEXT_SECONDARY` with a
+  soft `TEXT_HEADING` shimmer sweep; muted monospace elapsed timer. No glow, color cycling,
+  particles or lightning. Reduced motion parks the comet at 12 o'clock and turns the shimmer off.
 - **Popups (file viewer, thinking trace):** `SURFACE_1` card, `INSET_BG` body. Scrollable code
   uses solid (non-floating) scroll bars and an exact clip so text never paints under bars or
   outside the well; long lines scroll horizontally with a pinned line-number gutter.
