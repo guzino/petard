@@ -18,7 +18,11 @@ use eframe::egui::{
 };
 
 /// Height of the tab strip above an open dock tab.
-pub const TAB_STRIP_H: f32 = 30.0;
+/// The tab strip shares the chat header row's geometry so the two read as one line when the
+/// dock is open: same row height, same 27 pt controls, same gap to the island below.
+pub const TAB_STRIP_H: f32 = crate::chat::layout::HEADER_H;
+/// Gap between the tab strip and the tab body (the chat header's gap to its well).
+pub const TAB_STRIP_GAP: f32 = crate::chat::layout::TOP_BAR_GAP;
 
 /// Side dock viewport mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -317,12 +321,12 @@ pub fn draw_tab_strip(
                     .x;
                 let has_dot = dot(tab).is_some();
                 let w = 10.0 + 16.0 + 6.0 + text_w + if has_dot { 12.0 } else { 0.0 } + 10.0;
-                let (rect, resp) = ui
-                    .allocate_exact_size(Vec2::new(w, shell::CONTROL_HEIGHT - 1.0), Sense::click());
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(w, shell::CONTROL_HEIGHT), Sense::click());
                 let hovered = resp.hovered();
                 if ui.is_rect_visible(rect) {
                     let p = ui.painter();
-                    let r = CornerRadius::same(shell::CONTROL_RADIUS - 1);
+                    let r = CornerRadius::same(shell::CONTROL_RADIUS);
                     if active {
                         p.rect_filled(rect, r, shell::CONTROL_BG);
                         p.rect_stroke(
@@ -551,6 +555,58 @@ mod tests {
             &mut |ui| draw_rail(ui, &t, &layout, &quiet),
         );
         assert_eq!(action, Some(DockAction::Open(DockTab::Review)));
+    }
+
+    #[test]
+    fn tab_strip_shares_the_chat_header_row_geometry() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let layout = DockLayout::default();
+        let mut strip = Rect::NOTHING;
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let top = ui.cursor().top();
+                            let _ = draw_tab_strip(ui, &t, &layout, &|_| None);
+                            strip = Rect::from_min_max(
+                                Pos2::new(0.0, top),
+                                Pos2::new(400.0, ui.cursor().top() - ui.spacing().item_spacing.y),
+                            );
+                        });
+                },
+            ));
+        }
+        assert!(
+            (strip.height() - crate::chat::layout::HEADER_H).abs() < 0.5,
+            "strip is one chat header row: {strip:?}"
+        );
+        // The active tab is a 27 pt control centered on the row, like New Chat / Export.
+        let tab = out
+            .unwrap()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                Shape::Rect(r) if r.fill == shell::CONTROL_BG => Some(r.rect),
+                _ => None,
+            })
+            .next()
+            .expect("active tab background");
+        assert!(
+            (tab.height() - shell::CONTROL_HEIGHT).abs() < 0.5,
+            "{tab:?}"
+        );
+        assert!(
+            (tab.center().y - strip.center().y).abs() < 0.5,
+            "{tab:?} in {strip:?}"
+        );
     }
 
     #[test]

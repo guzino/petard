@@ -164,6 +164,8 @@ pub fn show_review_panel(
                 ui.allocate_ui_with_layout(avail, Layout::top_down(Align::Min), |ui| {
                     ui.set_min_size(avail);
                     ui.set_max_width(avail.x);
+                    // Exact gaps: the strip and its gap mirror the chat header row.
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     draw_dock_tab_strip(ui, t, state, projection.as_ref());
                     draw_open_review_body(
                         ui,
@@ -378,7 +380,7 @@ fn draw_dock_tab_strip(
     if let Some(a) = action {
         apply_dock_action(state, a);
     }
-    ui.add_space(crate::shell::SHELL_GUTTER_Y);
+    ui.add_space(crate::dock::TAB_STRIP_GAP);
 }
 
 /// Applies a dock rail / strip action; opening the Review tab also clears its unseen pulse.
