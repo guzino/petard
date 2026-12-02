@@ -471,6 +471,77 @@ pub fn paint_top_scroll_scrim(
     }
 }
 
+/// Mirror of [`paint_top_scroll_scrim`] for the bottom edge, just above the composer: fades
+/// `WELL_BG` from opaque at the bottom to clear over `TOP_FADE_H`, with a soft upward shadow,
+/// whenever there is more transcript below (`below_px > 0.5`). Nothing is painted when the view
+/// sits at the newest message.
+pub fn paint_bottom_scroll_scrim(
+    painter: &egui::Painter,
+    viewport_rect: Rect,
+    show_rail: bool,
+    below_px: f32,
+) {
+    use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
+
+    if below_px <= 0.5 || viewport_rect.width() <= 4.0 || viewport_rect.height() < 16.0 {
+        return;
+    }
+    let left = viewport_rect.left();
+    let right = if show_rail {
+        viewport_rect.right()
+    } else {
+        (viewport_rect.right() - SCROLLBAR_CLEARANCE).max(left)
+    };
+    if right <= left + 2.0 {
+        return;
+    }
+    let scrim_t = (below_px / 14.0).clamp(0.0, 1.0);
+    let shadow_t = (below_px / 24.0).clamp(0.0, 1.0);
+    let fade_h = TOP_FADE_H.min(viewport_rect.height());
+    let bottom = viewport_rect.bottom();
+
+    let band =
+        |painter: &egui::Painter, h: f32, bands: usize, rgb: Color32, peak: f32, pow: f32| {
+            let mut mesh = Mesh::default();
+            for i in 0..=bands {
+                let frac = i as f32 / bands as f32;
+                let y = bottom - h * frac;
+                let a = (peak * (1.0 - frac).powf(pow)).round().clamp(0.0, 255.0) as u8;
+                let col = Color32::from_rgba_unmultiplied(rgb.r(), rgb.g(), rgb.b(), a);
+                mesh.vertices.push(Vertex {
+                    pos: Pos2::new(left, y),
+                    uv: WHITE_UV,
+                    color: col,
+                });
+                mesh.vertices.push(Vertex {
+                    pos: Pos2::new(right, y),
+                    uv: WHITE_UV,
+                    color: col,
+                });
+            }
+            for i in 0..bands as u32 {
+                let row = i * 2;
+                mesh.indices
+                    .extend_from_slice(&[row, row + 1, row + 2, row + 1, row + 3, row + 2]);
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        };
+    // 1. `WELL_BG` fade (opaque at the bottom edge, clear at the top of the band).
+    band(painter, fade_h, 8, palette::WELL_BG, 255.0 * scrim_t, 1.85);
+    // 2. Soft upward elevation shadow right at the edge.
+    let shadow_peak = 68.0 * shadow_t;
+    if shadow_peak >= 1.0 {
+        band(
+            painter,
+            TOP_SHADOW_H.min(fade_h),
+            4,
+            Color32::BLACK,
+            shadow_peak,
+            2.0,
+        );
+    }
+}
+
 pub fn show(
     ui: &mut Ui,
     t: &Tokens,
@@ -857,6 +928,8 @@ pub fn show(
     // Smooth top-edge gradient fade scrim + subtle elevation shadow dissolving scrolled messages
     // cleanly under the top border of the rounded workspace island (pointer-event transparent).
     paint_top_scroll_scrim(ui.painter(), scroll_rect, show_rail, out.state.offset.y);
+    let below_px = (out.content_size.y - out.inner_rect.height() - out.state.offset.y).max(0.0);
+    paint_bottom_scroll_scrim(ui.painter(), scroll_rect, show_rail, below_px);
 
     // Semantic Turn Rail on the right side of the `#08090D` chat well.
     if show_rail {
@@ -3655,5 +3728,56 @@ mod tests {
             .map(|v| v.pos.x)
             .fold(f32::NEG_INFINITY, f32::max);
         assert!((rail_max_x - viewport.right()).abs() < 0.1);
+    }
+
+    #[test]
+    fn bottom_scroll_scrim_fades_above_the_composer_only_when_more_is_below() {
+        let viewport = Rect::from_min_size(Pos2::new(10.0, 40.0), Vec2::new(600.0, 400.0));
+        let render = |below: f32| -> Vec<egui::epaint::Mesh> {
+            let ctx = egui::Context::default();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            paint_bottom_scroll_scrim(ui.painter(), viewport, false, below);
+                        });
+                },
+            );
+            out.shapes
+                .into_iter()
+                .filter_map(|c| match c.shape {
+                    egui::Shape::Mesh(m) => Some((*m).clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert!(
+            render(0.0).is_empty(),
+            "no bottom scrim while the view sits at the newest message"
+        );
+
+        let scrolled = render(120.0);
+        assert_eq!(scrolled.len(), 2, "fade + soft shadow when more is below");
+        let fade = &scrolled[0];
+        let ys: Vec<f32> = fade.vertices.iter().map(|v| v.pos.y).collect();
+        let max_y = ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let min_y = ys.iter().cloned().fold(f32::INFINITY, f32::min);
+        assert!((max_y - viewport.bottom()).abs() < 0.1);
+        assert!((min_y - (viewport.bottom() - TOP_FADE_H)).abs() < 0.1);
+        // Opaque WELL_BG at the bottom edge, clear at the top of the band.
+        assert_eq!(fade.vertices.first().unwrap().color, palette::WELL_BG);
+        assert_eq!(fade.vertices.last().unwrap().color.a(), 0);
+        let max_x = fade
+            .vertices
+            .iter()
+            .map(|v| v.pos.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_x <= viewport.right() - SCROLLBAR_CLEARANCE + 0.1);
     }
 }

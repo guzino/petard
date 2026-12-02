@@ -190,8 +190,9 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
 - **Agent tabs:** one recessed segmented track (`INSET_BG`), raised violet-tinted active segment
   that glides between tabs (snaps under reduced motion), status glyph per tab, `+` docked in
   the track, close icon (`GlyphIcon::Close`) on hover.
-- **Chat island:** borderless, symmetric `R_ISLAND` corners, content clipped to the island,
-  top fade scrim inset from the rounded corners.
+- **Chat island:** borderless, symmetric `R_ISLAND` corners, content clipped to the island.
+  Matching fade scrims at both scroll edges: top (inset from the rounded corners) once scrolled
+  down, bottom (just above the composer) whenever more transcript is below.
 - **Collapsible rows:** thought rounds and the tool-call group share `SUMMARY_ROW_H`.
 - **Streaming stability:** content that streams or reveals must never make the transcript jump.
   The live (latest) round renders in a fixed `LIVE_ROUND_BODY_H` window pinned to its newest
