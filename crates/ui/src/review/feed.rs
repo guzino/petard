@@ -499,6 +499,12 @@ pub fn spawn_review_poller(slot: Arc<Mutex<ReviewFeedState>>, dirty: Arc<AtomicB
                         }
                         FetchOutcome::Error(err) => {
                             if let Ok(mut g) = slot.lock() {
+                                // A pinned revision that is gone (deleted here before the
+                                // selection moved, or by another client) falls back to the
+                                // latest instead of sticking on HTTP 404.
+                                if err == "HTTP 404" && retarget_missing_revision(&mut g, query) {
+                                    continue;
+                                }
                                 g.reachable = false;
                                 g.last_error = Some(err);
                                 g.fetched_at = Instant::now();
@@ -1071,6 +1077,25 @@ pub fn selection_after_deleted_revision(
     }
 }
 
+/// `GET /api/review` answered 404 for `asked`: the pinned revision (or base) no longer exists.
+/// Unless the selection already moved on, drop the pin so the next poll shows the latest.
+/// Returns false when there was nothing pinned, so a real 404 still surfaces.
+pub fn retarget_missing_revision(feed: &mut ReviewFeedState, asked: ReviewQuery) -> bool {
+    if asked.rev.is_none() && asked.base.is_none() {
+        return false;
+    }
+    if feed.query == asked {
+        feed.query.rev = None;
+        feed.query.base = None;
+        if feed.query.scope == DiffScope::SinceRev {
+            feed.query.scope = DiffScope::Cumulative;
+        }
+    }
+    feed.etag_seen.clear();
+    feed.query_dirty = true;
+    true
+}
+
 /// Point the feed at the revision that should be on screen after a delete,
 /// and drop a projection that still describes the deleted revision.
 pub fn apply_deleted_revision(feed: &mut ReviewFeedState, deleted: u32, latest: u32) {
@@ -1476,6 +1501,46 @@ mod tests {
         assert_eq!(selection_after_deleted_revision(Some(5), 5, 0), None);
         assert_eq!(selection_after_deleted_revision(None, 5, 4), Some(4));
         assert_eq!(selection_after_deleted_revision(None, 1, 0), None);
+    }
+
+    #[test]
+    fn a_404_for_a_deleted_revision_falls_back_to_the_latest() {
+        let pinned = ReviewQuery {
+            scope: DiffScope::SinceRev,
+            rev: Some(5),
+            base: Some(3),
+        };
+        let mut feed = ReviewFeedState {
+            query: pinned,
+            etag_seen: "5:proposed:abc".into(),
+            ..ReviewFeedState::default()
+        };
+        assert!(retarget_missing_revision(&mut feed, pinned));
+        assert_eq!(feed.query.rev, None);
+        assert_eq!(feed.query.base, None);
+        assert_eq!(feed.query.scope, DiffScope::Cumulative);
+        assert!(feed.query_dirty);
+        assert!(feed.etag_seen.is_empty());
+
+        // The in-app delete already moved the selection: keep it, just poll again.
+        let mut moved = ReviewFeedState {
+            query: ReviewQuery {
+                rev: Some(4),
+                ..ReviewQuery::default()
+            },
+            ..ReviewFeedState::default()
+        };
+        assert!(retarget_missing_revision(&mut moved, pinned));
+        assert_eq!(moved.query.rev, Some(4));
+        assert!(moved.query_dirty);
+
+        // Nothing pinned: a 404 is a real error.
+        let mut latest = ReviewFeedState::default();
+        assert!(!retarget_missing_revision(
+            &mut latest,
+            ReviewQuery::default()
+        ));
+        assert!(!latest.query_dirty);
     }
 
     #[test]
