@@ -135,7 +135,11 @@ pub fn draw_center_detail(
                                 draw_item_editor(ui, t, item, draft, ctx.item_saving, actions);
                             }
                         } else {
-                            draw_item_readonly_body(ui, t, item, ctx.item_body_loading);
+                            if let Some(link) =
+                                draw_item_readonly_body(ui, t, item, ctx.item_body_loading)
+                            {
+                                follow_doc_link(ui.ctx(), state, &index, item, &link);
+                            }
                         }
                         if inline_inspector {
                             ui.add_space(10.0);
@@ -318,7 +322,77 @@ fn draw_item_header(
     );
 }
 
-fn draw_item_readonly_body(ui: &mut Ui, t: &Tokens, item: &FactItemDto, body_loading: bool) {
+/// Markdown files render as documents in the preview; other files (`.cursorrules`, ...)
+/// keep their raw text.
+pub fn is_markdown_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".mdc") || lower.ends_with(".markdown")
+}
+
+/// Resolves `link` (as written in `from`'s Markdown) to a repo-relative path, or `None` for
+/// web links, anchors and paths that leave the repo.
+pub fn resolve_doc_link(from: &str, link: &str) -> Option<String> {
+    let link = link.split('#').next().unwrap_or("");
+    if link.is_empty() || link.contains("://") || link.starts_with("mailto:") {
+        return None;
+    }
+    // `/x.md` is repo-root relative; anything else is relative to the linking file.
+    let mut parts: Vec<&str> = if link.starts_with('/') {
+        Vec::new()
+    } else {
+        let mut p: Vec<&str> = from.split('/').collect();
+        p.pop();
+        p
+    };
+    for seg in link.trim_start_matches('/').split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// A link clicked in a preview: another Facts item opens in place, web links open in the
+/// browser, anything else is ignored.
+fn follow_doc_link(
+    ctx: &egui::Context,
+    state: &mut FactsViewState,
+    index: &FactsIndexDto,
+    from: &FactItemDto,
+    link: &str,
+) {
+    if link.starts_with("http://") || link.starts_with("https://") || link.starts_with("mailto:") {
+        ctx.open_url(egui::OpenUrl::new_tab(link));
+        return;
+    }
+    let Some(rel) = resolve_doc_link(&from.rel_path, link) else {
+        return;
+    };
+    if let Some(target) = index.items.iter().find(|i| i.rel_path == rel) {
+        state.selected = Some(FactsSelection::Item(target.id.clone()));
+    } else {
+        crate::activity::post(
+            ctx,
+            crate::activity::Activity::new(
+                crate::activity::ActivityKind::Warn,
+                format!("{rel} is not in Facts"),
+            ),
+        );
+    }
+}
+
+/// Read-only body. Returns a link the reader clicked in a Markdown preview.
+fn draw_item_readonly_body(
+    ui: &mut Ui,
+    t: &Tokens,
+    item: &FactItemDto,
+    body_loading: bool,
+) -> Option<String> {
+    let mut clicked = None;
     // Structured metadata inset for Rules (tonal #0E1117, zero border).
     if let Some(rm) = &item.rule_meta {
         ui.add_space(4.0);
@@ -412,12 +486,17 @@ fn draw_item_readonly_body(ui: &mut Ui, t: &Tokens, item: &FactItemDto, body_loa
                 } else {
                     &item.body
                 };
-                ui.add(
-                    egui::Label::new(RichText::new(body).monospace().size(12.0).color(t.ink))
-                        .wrap(),
-                );
+                if is_markdown_path(&item.rel_path) && !item.body.is_empty() {
+                    clicked = crate::markdown_doc::render(ui, t, &item.id, body).clicked_link;
+                } else {
+                    ui.add(
+                        egui::Label::new(RichText::new(body).monospace().size(12.0).color(t.ink))
+                            .wrap(),
+                    );
+                }
             }
         });
+    clicked
 }
 
 fn draw_detected_detail(
@@ -689,4 +768,36 @@ fn draw_empty_inspector(ui: &mut Ui, t: &Tokens) {
             .size(11.5)
             .color(t.muted),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_paths_and_relative_doc_links_resolve() {
+        assert!(is_markdown_path("docs/Design.MD"));
+        assert!(is_markdown_path(".cursor/rules/a.mdc"));
+        assert!(!is_markdown_path(".cursorrules"));
+
+        assert_eq!(
+            resolve_doc_link("docs/use-cases.md", "design-guidelines.md").as_deref(),
+            Some("docs/design-guidelines.md")
+        );
+        assert_eq!(
+            resolve_doc_link("AGENTS.md", "docs/use-cases.md#heading").as_deref(),
+            Some("docs/use-cases.md")
+        );
+        assert_eq!(
+            resolve_doc_link("docs/api/routes.md", "../../README.md").as_deref(),
+            Some("README.md")
+        );
+        assert_eq!(
+            resolve_doc_link("docs/a.md", "/CONTRIBUTING.md").as_deref(),
+            Some("CONTRIBUTING.md")
+        );
+        assert_eq!(resolve_doc_link("README.md", "../outside.md"), None);
+        assert_eq!(resolve_doc_link("README.md", "https://x.dev"), None);
+        assert_eq!(resolve_doc_link("README.md", "#top"), None);
+    }
 }

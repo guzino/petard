@@ -223,6 +223,14 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
   Tabs never draw their own expand/collapse or title chrome. `Ctrl+Alt+B` toggles the dock; the
   mode, width and active tab persist. A new tab adds a `DockTab` variant, its icon, its body and
   its attention rule.
+- **Document Markdown** (`crate::markdown_doc`, the Facts preview of `.md` / `.mdc` files):
+  CommonMark plus GitHub tables, task lists, strikethrough and footnotes, front matter
+  hidden. Chat palette: `TEXT_HEADING` headings (21 / 17.5 / 15 / 13.5 pt), `TEXT_PRIMARY` body
+  at 13 pt, violet underlined links, `INSET_BG` code wells with chat syntax colors and a
+  horizontal scroll, `SURFACE_1` tables, violet quote bar, vector bullets and task boxes.
+  Text stays selectable. Links to other Facts items open in place; web links open the browser.
+- **Facts groups:** Guidelines, Rules, Commands, Docs, Tools. Docs (`README.md`, other root
+  Markdown, `docs/**`, `doc/**`) are linked automatically and offered to the agent on request.
 - **Popups (file viewer, thinking trace):** `SURFACE_1` card, `INSET_BG` body. Scrollable code
   uses solid (non-floating) scroll bars and an exact clip so text never paints under bars or
   outside the well; long lines scroll horizontally with a pinned line-number gutter.

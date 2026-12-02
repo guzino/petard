@@ -36,6 +36,9 @@ pub enum FactKind {
     Rule,
     Command,
     Skill,
+    /// Project documentation (README, root Markdown, `docs/`), linked automatically and
+    /// offered to the agent on request.
+    Doc,
 }
 
 impl FactKind {
@@ -44,6 +47,7 @@ impl FactKind {
             Self::Guideline => FactsGroup::Guidelines,
             Self::Rule => FactsGroup::Rules,
             Self::Command | Self::Skill => FactsGroup::Commands,
+            Self::Doc => FactsGroup::Docs,
         }
     }
 
@@ -53,6 +57,7 @@ impl FactKind {
             Self::Rule => "Rule",
             Self::Command => "Command",
             Self::Skill => "Skill",
+            Self::Doc => "Doc",
         }
     }
 }
@@ -64,17 +69,25 @@ pub enum FactsGroup {
     Guidelines,
     Rules,
     Commands,
+    Docs,
     Tools,
 }
 
 impl FactsGroup {
-    pub const ALL: [Self; 4] = [Self::Guidelines, Self::Rules, Self::Commands, Self::Tools];
+    pub const ALL: [Self; 5] = [
+        Self::Guidelines,
+        Self::Rules,
+        Self::Commands,
+        Self::Docs,
+        Self::Tools,
+    ];
 
     pub fn heading(self) -> &'static str {
         match self {
             Self::Guidelines => "GUIDELINES",
             Self::Rules => "RULES",
             Self::Commands => "COMMANDS",
+            Self::Docs => "DOCS",
             Self::Tools => "TOOLS",
         }
     }
@@ -94,6 +107,7 @@ pub enum FactOrigin {
     Cline,
     Gemini,
     Vscode,
+    Docs,
     #[serde(other)]
     External,
 }
@@ -111,6 +125,7 @@ impl FactOrigin {
             Self::Cline => "Cline",
             Self::Gemini => "GEMINI",
             Self::Vscode => "VS Code",
+            Self::Docs => "Docs",
             Self::External => "External",
         }
     }
@@ -345,7 +360,7 @@ impl FactItemDto {
                     format!("/{}", self.slug)
                 }
             }
-            FactKind::Guideline | FactKind::Rule => {
+            FactKind::Guideline | FactKind::Rule | FactKind::Doc => {
                 if self.title.is_empty() {
                     self.rel_path.clone()
                 } else {
@@ -684,6 +699,13 @@ impl FactsIndexDto {
         self.items
             .iter()
             .filter(|i| i.kind == FactKind::Guideline)
+            .count()
+    }
+
+    pub fn doc_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.kind == FactKind::Doc)
             .count()
     }
 

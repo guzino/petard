@@ -719,6 +719,7 @@ fn golden_section() -> String {
         "\nAvailable on request (load one with facts_read and its id when relevant):\n",
         "- rule:cursor:.cursor/rules/ask.mdc: ask.mdc (.cursor/rules/ask.mdc) - Release process\n",
         "- skill:cursor:.cursor/skills/wiki/SKILL.md: wiki (.cursor/skills/wiki/SKILL.md) - Update the wiki\n",
+        "- doc:docs:README.md: README.md (README.md) - readme\n",
         "\nPath-scoped rules and nested AGENTS.md files attach automatically when your tools touch matching paths.\n",
     ]
     .concat()
@@ -746,7 +747,8 @@ fn compiled_section_is_golden_and_follows_the_precedence_tiers() {
         c.on_request,
         [
             "rule:cursor:.cursor/rules/ask.mdc",
-            "skill:cursor:.cursor/skills/wiki/SKILL.md"
+            "skill:cursor:.cursor/skills/wiki/SKILL.md",
+            "doc:docs:README.md"
         ]
     );
     assert!(
@@ -1953,5 +1955,58 @@ async fn tools_catalog_patch_persists_detaches_and_refuses_locked_tools() {
         overrides_on_disk(&root)["tools"]["evaluate"]["note"],
         "keep"
     );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn docs_are_linked_automatically_offered_on_request_and_capped_on_their_own() {
+    let root = std::env::temp_dir().join(format!("petard-facts-docs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    write(&root, "AGENTS.md", "# Agents\n\nRules.\n");
+    write(
+        &root,
+        "README.md",
+        "# Petard\n\nAn agent-native debugger.\n",
+    );
+    write(&root, "CONTRIBUTING.md", "# Contributing\n\nOpen a PR.\n");
+    write(&root, "docs/design.md", "# Design\n\nFlat dark neon.\n");
+    write(&root, "docs/api/routes.md", "# Routes\n\nJSON only.\n");
+    write(&root, "src/notes.md", "not a doc: outside docs/");
+    write(&root, ".hidden.md", "dotfiles are not docs");
+    let idx = build(&root, "local");
+    let doc = |rel: &str| idx.items.iter().find(|i| i.rel_path == rel);
+    for rel in [
+        "README.md",
+        "CONTRIBUTING.md",
+        "docs/design.md",
+        "docs/api/routes.md",
+    ] {
+        let i = doc(rel).unwrap_or_else(|| panic!("{rel} indexed"));
+        assert_eq!(i.kind, FactKind::Doc, "{rel}");
+        assert_eq!(i.origin, Origin::Docs, "{rel}");
+        assert_eq!(i.link_mode, LinkMode::Linked, "{rel} links without a click");
+        assert_eq!(i.apply_mode, ApplyMode::AgentRequested, "{rel}");
+    }
+    assert_eq!(doc("README.md").unwrap().title, "Petard");
+    assert!(doc("src/notes.md").is_none());
+    assert!(doc(".hidden.md").is_none());
+    assert_eq!(doc("AGENTS.md").unwrap().kind, FactKind::Guideline);
+
+    // Docs are listed for the agent, never injected in full.
+    let c = compile::compile(&idx.items, 100_000);
+    let readme_id = &doc("README.md").unwrap().id;
+    assert!(c.on_request.contains(readme_id));
+    assert!(!c.included.contains(readme_id));
+
+    // A large docs tree is capped without crowding out guidelines.
+    for n in 0..(detect::MAX_DOCS + 10) {
+        write(&root, &format!("docs/bulk/p{n:03}.md"), "# Page\n");
+    }
+    write(&root, "zz/AGENTS.md", "# Nested\n");
+    let idx = build(&root, "local");
+    let docs = idx.items.iter().filter(|i| i.kind == FactKind::Doc).count();
+    assert_eq!(docs, detect::MAX_DOCS);
+    assert!(idx.items.iter().any(|i| i.rel_path == "zz/AGENTS.md"));
     let _ = fs::remove_dir_all(&root);
 }

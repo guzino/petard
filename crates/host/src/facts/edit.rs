@@ -598,6 +598,7 @@ pub fn create_path(target: &str, kind: FactKind, slug: &str) -> Result<String, F
         ("petard", Rule) => format!(".petard/rules/{slug}.md"),
         ("petard", Command) => format!(".petard/commands/{slug}.md"),
         ("petard", Skill) => format!(".petard/skills/{slug}/SKILL.md"),
+        ("petard", Doc) => format!(".petard/docs/{slug}.md"),
         ("cursor_rule", Rule) => format!(".cursor/rules/{slug}.mdc"),
         ("cursor_command", Command) => format!(".cursor/commands/{slug}.md"),
         ("cursor_skill", Skill) => format!(".cursor/skills/{slug}/SKILL.md"),
@@ -632,6 +633,7 @@ pub fn parse_kind(s: &str) -> Option<FactKind> {
         "rule" => FactKind::Rule,
         "command" => FactKind::Command,
         "skill" => FactKind::Skill,
+        "doc" => FactKind::Doc,
         _ => return None,
     })
 }
@@ -706,12 +708,12 @@ pub fn create_plan(req: &Value) -> Result<CreatePlan, Vec<FieldWarning>> {
 
     let mut edits: Vec<Edit> = Vec::new();
     match kind {
-        FactKind::Guideline => {
+        FactKind::Guideline | FactKind::Doc => {
             if desc.is_some() {
                 w.push(warn(
                     "description",
                     "not_editable",
-                    "guidelines have no description",
+                    format!("{}s have no description", kind.as_str()),
                 ));
             }
         }
@@ -779,7 +781,7 @@ pub fn create_plan(req: &Value) -> Result<CreatePlan, Vec<FieldWarning>> {
         return Err(w);
     }
     let mut body = body;
-    if kind == FactKind::Guideline {
+    if matches!(kind, FactKind::Guideline | FactKind::Doc) {
         if let Some(t) = title.filter(|_| !body.trim_start().starts_with("# ")) {
             body = if body.trim().is_empty() {
                 format!("# {t}\n")
@@ -808,6 +810,7 @@ pub fn copy_plan(item: &FactItem, raw: &str) -> (String, String, Option<String>)
         FactKind::Rule => format!(".petard/rules/{slug}.md"),
         FactKind::Command => format!(".petard/commands/{slug}.md"),
         FactKind::Skill => format!(".petard/skills/{slug}/SKILL.md"),
+        FactKind::Doc => format!(".petard/docs/{slug}.md"),
     };
     let mut note = None;
     let text = match (item.kind, &item.rule_meta) {

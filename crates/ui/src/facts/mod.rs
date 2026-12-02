@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Facts tab: central workspace view for Guidelines, Rules, Commands (including Skills),
+//! Facts tab: central workspace view for Guidelines, Rules, Commands (including Skills), Docs,
 //! and Tools (Attached vs Available), built on borderless recessed `#09090C` islands.
 
 pub mod api;
@@ -962,10 +962,11 @@ fn draw_header_island(
     actions: &mut Vec<FactsAction>,
 ) {
     let counts = format!(
-        "{} Guidelines  {} Rules  {} Commands  {}/{} Tools",
+        "{} Guidelines  {} Rules  {} Commands  {} Docs  {}/{} Tools",
         state.index.guideline_count(),
         state.index.rule_count(),
         state.index.command_count(),
+        state.index.doc_count(),
         state.index.attached_tool_count(),
         state.index.total_tools_and_mcp_count()
     );
@@ -1021,6 +1022,7 @@ fn draw_header_island(
             (FactsKindFilter::Group(FactsGroup::Guidelines), "Guidelines"),
             (FactsKindFilter::Group(FactsGroup::Rules), "Rules"),
             (FactsKindFilter::Group(FactsGroup::Commands), "Commands"),
+            (FactsKindFilter::Group(FactsGroup::Docs), "Docs"),
             (FactsKindFilter::Group(FactsGroup::Tools), "Tools"),
         ] {
             let active = state.kind_filter == choice;
