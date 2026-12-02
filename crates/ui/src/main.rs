@@ -2702,8 +2702,14 @@ impl PetardApp {
                     self.settings_modal
                         .open_to(SettingsCategory::Connection, &cur);
                 }
-                facts::FactsAction::ShowToast(msg, _) => {
-                    self.toast = Some((msg, Instant::now()));
+                facts::FactsAction::ShowToast(msg, is_err) => {
+                    // Workspace results go to the bottom-bar activity feed, not a toast.
+                    let kind = if is_err {
+                        activity::ActivityKind::Warn
+                    } else {
+                        activity::ActivityKind::Done
+                    };
+                    activity::post(ctx, activity::Activity::new(kind, msg));
                 }
                 _ => {}
             }

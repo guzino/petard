@@ -18,6 +18,7 @@ pub use feed::{spawn_review_poller, ReviewFeedState};
 pub use layout::should_collapse_nav;
 pub use pane::show_review_panel;
 
+use crate::activity::{Activity, ActivityKind};
 use diff_view::DiffRenderCache;
 use eframe::egui;
 use feed::{
@@ -168,6 +169,8 @@ pub struct ReviewViewState {
     pub pending_gap_results: Arc<Mutex<Vec<PendingGapResult>>>,
     pub cache: DiffRenderCache,
     pub last_seen_proposed_rev: u32,
+    /// Newest proposed revision already announced in the activity feed.
+    pub announced_proposed_rev: u32,
     pub unseen_proposed_pulse: bool,
     // Inline steer forms (mutually exclusive).
     pub reject_open: bool,
@@ -202,7 +205,6 @@ pub struct ReviewViewState {
     // Mutation status & 409 stale banner.
     pub stale_approve_error: Option<StaleApproveErrorDto>,
     pub action_in_flight: bool,
-    pub action_feedback: Option<(bool, String)>,
     pub pending_action_results: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
     /// Measured natural height of the accountability + upper steer chrome from the last frame
     /// (replaces hardcoded height guesses so the sticky Steer action row never clips).
@@ -233,6 +235,7 @@ impl Default for ReviewViewState {
             pending_gap_results: Arc::new(Mutex::new(Vec::new())),
             cache: DiffRenderCache::default(),
             last_seen_proposed_rev: 0,
+            announced_proposed_rev: 0,
             unseen_proposed_pulse: false,
             reject_open: false,
             reject_note: String::new(),
@@ -260,7 +263,6 @@ impl Default for ReviewViewState {
             last_published_branch: None,
             stale_approve_error: None,
             action_in_flight: false,
-            action_feedback: None,
             pending_action_results: Arc::new(Mutex::new(Vec::new())),
             measured_upper_bottom_h: 96.0,
             focused_evidence: None,
@@ -478,6 +480,27 @@ impl ReviewViewState {
         }
     }
 
+    /// Activity entry for a revision newly proposed for review (once per revision).
+    pub fn announce_proposal(&mut self, view: Option<&ProjectionViewDto>) -> Option<Activity> {
+        let v = view?;
+        if v.status != ProjectionStatus::Proposed || v.revision <= self.announced_proposed_rev {
+            return None;
+        }
+        self.announced_proposed_rev = v.revision;
+        let files = v.files.len();
+        let noun = if files == 1 { "file" } else { "files" };
+        Some(
+            Activity::new(
+                ActivityKind::Info,
+                format!("Rev {} proposed for review", v.revision),
+            )
+            .with_detail(format!(
+                "+{} -{} across {files} {noun}",
+                v.stats.additions, v.stats.deletions
+            )),
+        )
+    }
+
     pub fn drain_context_results(&mut self) {
         let items: Vec<PendingGapResult> = self
             .pending_gap_results
@@ -503,53 +526,81 @@ impl ReviewViewState {
         self.expanded_rev = self.expanded_rev.wrapping_add(1);
     }
 
+    /// Applies an action result to the pane and returns the activity entry that reports it
+    /// in the bottom bar (results never print inside the pane).
     pub fn apply_mutation_outcome(
         &mut self,
         outcome: ReviewMutationOutcome,
         feed: Option<&mut feed::ReviewFeedState>,
-    ) {
+    ) -> Activity {
         self.action_in_flight = false;
         match outcome {
             ReviewMutationOutcome::ToastOk(msg) => {
                 self.stale_approve_error = None;
-                self.action_feedback = Some((false, msg));
+                Activity::new(ActivityKind::Done, msg)
             }
-            ReviewMutationOutcome::Published { message, branch } => {
+            ReviewMutationOutcome::Published {
+                message,
+                branch,
+                link,
+            } => {
                 self.stale_approve_error = None;
                 if !branch.trim().is_empty() {
                     self.last_published_branch = Some(branch);
                 }
-                self.action_feedback = Some((false, message));
+                let entry = Activity::new(ActivityKind::Done, message);
+                match link {
+                    Some(url) => entry.with_detail(url.clone()).with_link(url),
+                    None => entry,
+                }
             }
             ReviewMutationOutcome::DeletedLast { deleted, latest } => {
                 self.stale_approve_error = None;
-                self.action_feedback = Some((false, "Deleted the latest revision".into()));
                 if let Some(feed) = feed {
                     feed::apply_deleted_revision(feed, deleted, latest);
                 }
+                let now = if latest == 0 {
+                    "No revisions remain".to_string()
+                } else {
+                    format!("Rev {latest} is now the latest")
+                };
+                Activity::new(ActivityKind::Done, format!("Deleted rev {deleted}")).with_detail(now)
             }
-            ReviewMutationOutcome::ToastErr(msg) => {
-                self.action_feedback = Some((true, msg));
-            }
+            ReviewMutationOutcome::ToastErr(msg) => Activity::new(ActivityKind::Warn, msg),
             ReviewMutationOutcome::StaleApprove(err) => {
+                let files = err.changed_files.join(", ");
                 self.stale_approve_error = Some(err);
-                self.action_feedback = Some((
-                    true,
-                    "Approval blocked (409): working tree diverged from proposed revision".into(),
-                ));
+                let entry = Activity::new(
+                    ActivityKind::Warn,
+                    "Approval blocked: the working tree changed since the proposal",
+                );
+                if files.is_empty() {
+                    entry
+                } else {
+                    entry.with_detail(format!("Changed: {files}"))
+                }
             }
         }
     }
 
-    pub fn drain_action_results(&mut self, feed: &Arc<Mutex<feed::ReviewFeedState>>) {
+    /// Applies finished review actions and posts each result to the activity feed.
+    pub fn drain_action_results(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        feed: &Arc<Mutex<feed::ReviewFeedState>>,
+    ) {
         let items: Vec<ReviewMutationOutcome> = self
             .pending_action_results
             .lock()
             .map(|mut g| g.drain(..).collect())
             .unwrap_or_default();
+        if items.is_empty() {
+            return;
+        }
         let mut slot = feed.lock().ok();
         for outcome in items {
-            self.apply_mutation_outcome(outcome, slot.as_deref_mut());
+            let entry = self.apply_mutation_outcome(outcome, slot.as_deref_mut());
+            crate::activity::post(ctx, entry);
         }
     }
 
@@ -829,6 +880,70 @@ mod tests {
                 .any(|u| u.id == guard_hunk_id && state.reviewed_hunks.contains(&u.id)),
             "reviewed checkmark must survive across cumulative -> delta re-diff"
         );
+    }
+
+    #[test]
+    fn action_results_become_activity_entries_and_prs_carry_their_link() {
+        let mut state = ReviewViewState {
+            action_in_flight: true,
+            ..Default::default()
+        };
+        let approved = state.apply_mutation_outcome(
+            ReviewMutationOutcome::ToastOk("Approved rev 3".into()),
+            None,
+        );
+        assert!(!state.action_in_flight);
+        assert_eq!(approved.kind, ActivityKind::Done);
+        assert_eq!(approved.text, "Approved rev 3");
+
+        let pr = state.apply_mutation_outcome(
+            ReviewMutationOutcome::Published {
+                message: "Opened pull request #12 from petard/fix".into(),
+                branch: "petard/fix".into(),
+                link: Some("https://github.com/o/r/pull/12".into()),
+            },
+            None,
+        );
+        assert_eq!(pr.kind, ActivityKind::Done);
+        assert_eq!(pr.link.as_deref(), Some("https://github.com/o/r/pull/12"));
+        assert!(pr.opens());
+        assert_eq!(state.last_published_branch.as_deref(), Some("petard/fix"));
+
+        let deleted = state.apply_mutation_outcome(
+            ReviewMutationOutcome::DeletedLast {
+                deleted: 5,
+                latest: 4,
+            },
+            None,
+        );
+        assert_eq!(deleted.kind, ActivityKind::Done);
+        assert_eq!(deleted.text, "Deleted rev 5");
+        assert_eq!(deleted.detail.as_deref(), Some("Rev 4 is now the latest"));
+
+        let failed = state.apply_mutation_outcome(
+            ReviewMutationOutcome::ToastErr("Commit failed".into()),
+            None,
+        );
+        assert_eq!(failed.kind, ActivityKind::Warn);
+    }
+
+    #[test]
+    fn a_proposed_revision_is_announced_once() {
+        let mut state = ReviewViewState::default();
+        let view = ProjectionViewDto {
+            revision: 4,
+            status: ProjectionStatus::Proposed,
+            ..Default::default()
+        };
+        let entry = state.announce_proposal(Some(&view)).expect("announced");
+        assert_eq!(entry.text, "Rev 4 proposed for review");
+        assert!(state.announce_proposal(Some(&view)).is_none());
+        let approved = ProjectionViewDto {
+            revision: 4,
+            status: ProjectionStatus::Approved,
+            ..Default::default()
+        };
+        assert!(state.announce_proposal(Some(&approved)).is_none());
     }
 
     #[test]

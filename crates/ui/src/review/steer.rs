@@ -232,8 +232,7 @@ pub fn draw_steer_upper_chrome(
     let has_upper = !active_constraints.is_empty()
         || view.working_tree_dirty
         || state.stale_approve_error.is_some()
-        || has_inline_steer_form
-        || state.action_feedback.is_some();
+        || has_inline_steer_form;
 
     if !has_upper {
         return;
@@ -278,20 +277,6 @@ pub fn draw_steer_upper_chrome(
     } else if state.snapshot_open {
         draw_snapshot_form(ui, t, state, actions);
         ui.add_space(4.0);
-    }
-
-    // 4. Transient action feedback toast (if any).
-    if let Some((is_err, msg)) = state.action_feedback.clone() {
-        ui.horizontal(|ui| {
-            let color = if is_err { t.danger } else { t.ok };
-            ui.label(RichText::new(msg).size(11.0).color(color));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if close_icon_button(ui, t, "Dismiss").clicked() {
-                    state.action_feedback = None;
-                }
-            });
-        });
-        ui.add_space(3.0);
     }
 }
 

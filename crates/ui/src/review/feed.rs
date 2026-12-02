@@ -626,6 +626,8 @@ pub enum ReviewMutationOutcome {
     Published {
         message: String,
         branch: String,
+        /// The pull request URL when one was opened or updated.
+        link: Option<String>,
     },
     ToastErr(String),
     StaleApprove(StaleApproveErrorDto),
@@ -804,6 +806,7 @@ fn commit_outcome(
                 ReviewMutationOutcome::Published {
                     message: format!("{verb} {branch} ({sha})"),
                     branch: branch.to_string(),
+                    link: None,
                 }
             }
         }
@@ -863,8 +866,9 @@ fn create_pr_outcome(
                     "Opened pull request"
                 };
                 ReviewMutationOutcome::Published {
-                    message: format!("{verb} #{number}: {link}"),
+                    message: format!("{verb} #{number} from {branch}"),
                     branch: branch.to_string(),
+                    link: Some(link.to_string()),
                 }
             }
         }

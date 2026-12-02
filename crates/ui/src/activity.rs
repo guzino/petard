@@ -19,7 +19,7 @@ pub const FRESH_SECS: f64 = 6.0;
 pub enum ActivityKind {
     /// Neutral confirmation (queued, rebuilding).
     Info,
-    /// Something landed (copied, attached, exported).
+    /// Something landed (copied, attached, approved, committed, PR opened).
     Done,
     /// The action could not run or needs attention.
     Warn,
@@ -40,6 +40,8 @@ pub struct Activity {
     /// Longer detail for the tooltip (full path, error body).
     pub detail: Option<String>,
     pub file: Option<FileTarget>,
+    /// A web link the entry opens on click (a pull request).
+    pub link: Option<String>,
     /// `ctx.input().time` when posted.
     pub at: f64,
 }
@@ -51,8 +53,24 @@ impl Activity {
             text: text.into(),
             detail: None,
             file: None,
+            link: None,
             at: 0.0,
         }
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn with_link(mut self, url: impl Into<String>) -> Self {
+        self.link = Some(url.into());
+        self
+    }
+
+    /// Clicking the entry does something (reopens a file or opens a link).
+    pub fn opens(&self) -> bool {
+        self.file.is_some() || self.link.is_some()
     }
 
     /// `Opened ir.rs` with the full `path:line` as detail and a reopen target.
@@ -74,6 +92,7 @@ impl Activity {
                 path: path.to_string(),
                 line,
             }),
+            link: None,
             at: 0.0,
         }
     }
