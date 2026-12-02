@@ -8,10 +8,11 @@
 
 pub mod flows;
 pub mod layout;
+pub mod loading;
 pub mod recents;
 pub mod sheet;
 
-use crate::app_state::Banner;
+use crate::app_state::{Banner, OpenProgress};
 use crate::readiness::{Readiness, ReadinessState};
 use crate::shell::{self, TextInputOptions};
 use crate::theme::Tokens;
@@ -76,7 +77,8 @@ pub const ACTIONS: [ActionSpec; 4] = [
 pub struct EntryModel<'a> {
     pub readiness: &'a Readiness,
     pub banner: Option<&'a Banner>,
-    pub opening: bool,
+    pub opening: Option<&'a OpenProgress>,
+    pub open_error: Option<&'a loading::OpenFailure>,
     pub requested_open: Option<&'a str>,
     pub recents: &'a Recents,
     pub now_unix: u64,
@@ -86,6 +88,10 @@ pub struct EntryModel<'a> {
 }
 
 impl EntryModel<'_> {
+    fn is_opening(&self) -> bool {
+        self.opening.is_some()
+    }
+
     fn reachable(&self) -> bool {
         matches!(
             self.readiness.state,
@@ -94,11 +100,11 @@ impl EntryModel<'_> {
     }
 
     fn can_act(&self) -> bool {
-        self.reachable() && !self.opening
+        self.reachable() && !self.is_opening()
     }
 
     fn busy_reason(&self) -> &'static str {
-        if self.opening {
+        if self.is_opening() {
             "Waiting for the sandbox to open the project"
         } else {
             "Sandbox offline"
@@ -125,6 +131,8 @@ pub enum EntryAction {
     ConnectSsh,
     ConnectGithub,
     OpenRecent(String),
+    RetryOpen,
+    DismissOpenError,
     SetPinned(String, bool),
     Remove(String),
     Copy(String),
@@ -247,6 +255,9 @@ pub fn show(
         let mut right = child_at(ui, l.right);
         recents_column(&mut right, t, m, st, l.tier, true, &mut out);
     }
+    if let Some(progress) = m.opening {
+        loading::show_loading_island_overlay(ui, t, l.island, progress);
+    }
     out
 }
 
@@ -260,6 +271,22 @@ fn actions_column(
     ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
     let w = ui.available_width();
 
+    if let Some(err) = m.open_error.filter(|_| !m.is_opening()) {
+        match loading::show_error_banner(
+            ui,
+            t,
+            &err.heading(),
+            &err.message,
+            err.can_retry(),
+            m.can_act(),
+        ) {
+            loading::ErrorBannerAction::Retry => out.push(EntryAction::RetryOpen),
+            loading::ErrorBannerAction::Dismiss => out.push(EntryAction::DismissOpenError),
+            loading::ErrorBannerAction::None => {}
+        }
+        ui.add_space(8.0);
+    }
+
     if let Some(Banner::HostHasProject(p)) = m.banner {
         ui.add(
             egui::Label::new(
@@ -272,7 +299,7 @@ fn actions_column(
             )
             .wrap(),
         );
-        if shell::themed_secondary_button(ui, t, "Open it", true).clicked() {
+        if shell::themed_secondary_button(ui, t, "Open it", m.can_act()).clicked() {
             out.push(EntryAction::OpenActive);
         }
         ui.add_space(8.0);
@@ -302,7 +329,7 @@ fn actions_column(
         FontId::proportional(18.0),
         color,
     );
-    let label = if m.opening {
+    let label = if m.is_opening() {
         "Opening project..."
     } else {
         "New Project"
@@ -340,13 +367,13 @@ fn actions_column(
     ui.add_space(14.0);
     section_label(ui, t, "OPEN");
     ui.add_space(2.0);
+    let actions_enabled = !m.is_opening();
     let clicked = if tier == EntryTier::Compact {
-        compact_action_grid(ui, t, w)
+        compact_action_grid(ui, t, w, actions_enabled, m.busy_reason())
     } else {
-        ACTIONS
-            .iter()
-            .enumerate()
-            .find_map(|(i, a)| action_row(ui, t, a, w).then_some(i))
+        ACTIONS.iter().enumerate().find_map(|(i, a)| {
+            action_row(ui, t, a, w, actions_enabled, m.busy_reason()).then_some(i)
+        })
     };
     out.extend(clicked.and_then(action_for));
 }
@@ -363,16 +390,30 @@ pub fn action_for(index: usize) -> Option<EntryAction> {
 }
 
 /// Returns `true` when the row is clicked.
-fn action_row(ui: &mut Ui, t: &Tokens, a: &ActionSpec, w: f32) -> bool {
+fn action_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    a: &ActionSpec,
+    w: f32,
+    enabled: bool,
+    busy_reason: &str,
+) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ACTION_ROW_H), Sense::click());
-    let resp = resp
-        .on_hover_text(a.description)
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = if enabled {
+        resp.on_hover_text(a.description)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp.on_hover_text(busy_reason)
+    };
     let p = ui.painter();
-    if resp.hovered() {
+    if enabled && resp.hovered() {
         p.rect_filled(rect, CornerRadius::same(ROW_RADIUS), HOVER_FILL);
     }
-    let (icon_color, title_color) = (t.cyan, t.ink);
+    let (icon_color, title_color) = if enabled {
+        (t.cyan, t.ink)
+    } else {
+        (t.cyan.gamma_multiply(0.45), t.muted)
+    };
     p.text(
         Pos2::new(rect.min.x + 12.0, rect.center().y),
         Align2::CENTER_CENTER,
@@ -416,11 +457,17 @@ fn action_row(ui: &mut Ui, t: &Tokens, a: &ActionSpec, w: f32) -> bool {
         desc_font,
         t.muted,
     );
-    resp.clicked()
+    enabled && resp.clicked()
 }
 
 /// Returns the index of a clicked cell.
-fn compact_action_grid(ui: &mut Ui, t: &Tokens, w: f32) -> Option<usize> {
+fn compact_action_grid(
+    ui: &mut Ui,
+    t: &Tokens,
+    w: f32,
+    enabled: bool,
+    busy_reason: &str,
+) -> Option<usize> {
     let gap = 8.0;
     let cell_w = ((w - gap) * 0.5).max(0.0);
     let mut clicked = None;
@@ -431,16 +478,19 @@ fn compact_action_grid(ui: &mut Ui, t: &Tokens, w: f32) -> Option<usize> {
                 Pos2::new(row.min.x + i as f32 * (cell_w + gap), row.min.y),
                 Vec2::new(cell_w, COMPACT_CELL_H),
             );
-            let resp = ui
-                .interact(
-                    cell,
-                    ui.id().with(("entry_action_cell", a.title)),
-                    Sense::click(),
-                )
-                .on_hover_text(a.description)
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let resp = ui.interact(
+                cell,
+                ui.id().with(("entry_action_cell", a.title)),
+                Sense::click(),
+            );
+            let resp = if enabled {
+                resp.on_hover_text(a.description)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                resp.on_hover_text(busy_reason)
+            };
             let p = ui.painter();
-            if resp.hovered() {
+            if enabled && resp.hovered() {
                 p.rect_filled(cell, CornerRadius::same(ROW_RADIUS), HOVER_FILL);
             }
             p.text(
@@ -448,7 +498,11 @@ fn compact_action_grid(ui: &mut Ui, t: &Tokens, w: f32) -> Option<usize> {
                 Align2::CENTER_CENTER,
                 a.icon,
                 FontId::proportional(16.0),
-                t.cyan,
+                if enabled {
+                    t.cyan
+                } else {
+                    t.cyan.gamma_multiply(0.45)
+                },
             );
             let title_right = cell.max.x - 6.0;
             let x = cell.min.x + GUTTER;
@@ -459,9 +513,9 @@ fn compact_action_grid(ui: &mut Ui, t: &Tokens, w: f32) -> Option<usize> {
                 Align2::LEFT_CENTER,
                 title,
                 font,
-                t.ink,
+                if enabled { t.ink } else { t.muted },
             );
-            if resp.clicked() {
+            if enabled && resp.clicked() {
                 clicked = Some(row_i * 2 + i);
             }
         }
@@ -574,7 +628,13 @@ fn empty_state(ui: &mut Ui, t: &Tokens, m: &EntryModel<'_>, out: &mut Vec<EntryA
     ui.add(egui::Label::new(RichText::new(EMPTY_BODY).size(12.0).color(t.muted)).wrap());
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        if shell::themed_secondary_button(ui, t, "Open Project...", true).clicked() {
+        let open_btn = shell::themed_secondary_button(ui, t, "Open Project...", !m.is_opening());
+        let open_btn = if m.is_opening() {
+            open_btn.on_hover_text(m.busy_reason())
+        } else {
+            open_btn
+        };
+        if open_btn.clicked() {
             out.push(EntryAction::OpenProject);
         }
         let resp = shell::themed_primary_button(ui, t, "New Project", m.can_act());
@@ -703,9 +763,15 @@ fn recent_row(
         subtitle,
         recents::abs_time(r.last_opened_unix),
     );
-    let resp = resp.on_hover_text(tip);
-    resp.context_menu(|ui| row_menu(ui, t, r, can_open, out));
-    let hovered = ui.rect_contains_pointer(rect);
+    let resp = if m.is_opening() {
+        resp.on_hover_text(m.busy_reason())
+    } else {
+        resp.on_hover_text(tip)
+    };
+    if !m.is_opening() {
+        resp.context_menu(|ui| row_menu(ui, t, r, can_open, out));
+    }
+    let hovered = !m.is_opening() && ui.rect_contains_pointer(rect);
 
     let p = ui.painter().clone();
     if expanded {
@@ -1057,7 +1123,8 @@ mod tests {
         EntryModel {
             readiness: r,
             banner: None,
-            opening: false,
+            opening: None,
+            open_error: None,
             requested_open: None,
             recents,
             now_unix: NOW,
@@ -1521,5 +1588,131 @@ mod tests {
             .texts
             .iter()
             .any(|(s, _)| s == "No recent projects match \"zzz\"."));
+    }
+
+    #[test]
+    fn opening_state_renders_loading_island_with_project_name_and_phase() {
+        use crate::app_state::{OpenPhase, OpenProgress};
+        let r = ready();
+        let recents = sample_recents(4);
+        let progress = OpenProgress::new(
+            OpenPhase::RequestingOpen,
+            Some("p-0".into()),
+            Some("project-0".into()),
+        );
+        let mut m = model(&r, &recents);
+        m.opening = Some(&progress);
+        for (w, h) in [(1280.0, 800.0), (900.0, 700.0), (760.0, 680.0)] {
+            let f = render(w, h, &m);
+            assert!(
+                f.texts.iter().any(|(s, _)| s == "Opening project-0"),
+                "{w}x{h}: {:?}",
+                f.texts
+            );
+            assert!(
+                f.texts.iter().any(|(s, _)| s == "Connecting to sandbox"),
+                "{w}x{h}: {:?}",
+                f.texts
+            );
+            assert!(
+                f.rects.iter().any(|r| r.fill == shell::ACCENT),
+                "{w}x{h}: accent progress meter missing"
+            );
+            for rect in &f.shapes {
+                assert!(
+                    rect.min.x >= -0.5 && rect.max.x <= w + 0.5,
+                    "{w}x{h}: shape past edge {rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opening_state_blocks_duplicate_clicks_on_entry_rows() {
+        use crate::app_state::{OpenPhase, OpenProgress};
+        let r = ready();
+        let recents = sample_recents(3);
+        let progress = OpenProgress::new(
+            OpenPhase::RequestingOpen,
+            Some("p-0".into()),
+            Some("project-0".into()),
+        );
+        let mut m = model(&r, &recents);
+        m.opening = Some(&progress);
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let layout = layout::compute(screen);
+        let mut st = EntryUiState::default();
+        let click_pos = Pos2::new(layout.left.min.x + 60.0, layout.left.min.y + 20.0);
+        let mut actions = Vec::new();
+        for events in [
+            vec![],
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            actions.extend(show(ui, &t, &m, &mut st));
+                        });
+                },
+            );
+        }
+        assert!(
+            actions.is_empty(),
+            "loading state must block duplicate Entry actions: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn open_error_renders_inline_banner_with_retry_and_dismiss() {
+        let r = ready();
+        let recents = sample_recents(2);
+        let err = loading::OpenFailure {
+            message: "Could not reach the sandbox".into(),
+            project_id: Some("p-0".into()),
+            project_name: Some("project-0".into()),
+            recent_id: Some("r-0".into()),
+            gone: false,
+        };
+        let mut m = model(&r, &recents);
+        m.open_error = Some(&err);
+        let f = render(1280.0, 800.0, &m);
+        for want in [
+            "Could not open project-0",
+            "Could not reach the sandbox",
+            "Retry",
+            "Dismiss",
+        ] {
+            assert!(
+                f.texts.iter().any(|(s, _)| s == want),
+                "{want}: {:?}",
+                f.texts
+            );
+        }
     }
 }

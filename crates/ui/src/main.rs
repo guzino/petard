@@ -308,6 +308,16 @@ struct PetardApp {
     entry_ui: entry::EntryUiState,
     /// `POST /api/project/open` result with the project id it was for.
     open_result: OpenSlot,
+    /// Off-thread workspace construction + recents persistence result.
+    enter_result: EnterSlot,
+    /// Monotonic counter matching in-flight `petard-workspace-enter` jobs.
+    enter_seq: u64,
+    /// Wakes `petard-status-ping` immediately after open/create succeeds.
+    status_wake: Arc<AtomicBool>,
+    /// Preserved context for an Entry-initiated open so failures offer inline Retry.
+    pending_open_origin: Option<OpenOrigin>,
+    /// Inline open failure banner shown on Entry after a failed Entry-initiated open.
+    entry_open_error: Option<entry::loading::OpenFailure>,
     /// Missing-check worker output: ids of entries whose project is gone.
     missing_result: Arc<Mutex<Option<std::collections::HashSet<String>>>>,
     missing_checked_at: Option<Instant>,
@@ -347,8 +357,26 @@ struct PetardApp {
 }
 
 type OpenSlot = Arc<Mutex<Option<(String, Result<(), chat::client::OpenError>)>>>;
+type EnterSlot = Arc<Mutex<Option<EnterWorkspaceResult>>>;
 type PickSlot = Arc<Mutex<Option<Option<PathBuf>>>>;
 type RepoListSlot = Arc<Mutex<Option<Result<Vec<github::GithubRepo>, String>>>>;
+
+struct EnterWorkspaceResult {
+    seq: u64,
+    workspace: WorkspaceUi,
+    from_flow: bool,
+    save_error: Option<String>,
+    /// Recents entry for the project. Its saved chat draft is taken only when this result is
+    /// applied, so a superseded enter never loses it.
+    recent_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct OpenOrigin {
+    project_id: Option<String>,
+    project_name: Option<String>,
+    recent_id: Option<String>,
+}
 
 enum SshJob {
     Test(ssh_tunnel::SshProfile),
@@ -386,6 +414,7 @@ impl PetardApp {
         let run_store = Arc::new(Mutex::new(RunControlStore::default()));
         let index_status = Arc::new(Mutex::new(None));
         let host_up = Arc::new(Mutex::new(false));
+        let status_wake = Arc::new(AtomicBool::new(false));
         spawn_status_poller(
             Arc::clone(&status),
             Arc::clone(&chat),
@@ -393,6 +422,7 @@ impl PetardApp {
             Arc::clone(&run_store),
             Arc::clone(&index_status),
             settings.shared(),
+            Arc::clone(&status_wake),
             Some(cc.egui_ctx.clone()),
         );
         bus::spawn_bus_poller(
@@ -449,6 +479,11 @@ impl PetardApp {
             recents,
             entry_ui: entry::EntryUiState::default(),
             open_result: Arc::new(Mutex::new(None)),
+            enter_result: Arc::new(Mutex::new(None)),
+            enter_seq: 0,
+            status_wake,
+            pending_open_origin: None,
+            entry_open_error: None,
             missing_result: Arc::new(Mutex::new(None)),
             missing_checked_at: None,
             undo_toast: None,
@@ -644,6 +679,7 @@ impl PetardApp {
         facts: &GuardFacts,
         now: Instant,
     ) {
+        let was_opening = self.state.open_progress().cloned();
         let marker = chat::client::project_create_marker();
         let self_initiated = marker.is_some_and(|(seq, at)| {
             seq != self.seen_project_creates && at.elapsed() < app_state::OPEN_TIMEOUT
@@ -669,6 +705,7 @@ impl PetardApp {
                 if let Some(f) = self.flow.as_mut() {
                     f.job_mut().apply(entry::sheet::JobEvent::Accepted);
                 }
+                effects.extend(self.state.handle(Event::CreateAccepted, now, facts));
             }
             Some(Err(e)) => effects.extend(self.state.handle(Event::OpenFailed(e), now, facts)),
             None => {}
@@ -677,20 +714,70 @@ impl PetardApp {
         if let Some(result) = stop {
             effects.extend(self.state.handle(Event::StopFinished(result), now, facts));
         }
+        let mut open_failure_gone = false;
         let opened = self.open_result.lock().ok().and_then(|mut g| g.take());
-        if let Some((project_id, Err(e))) = opened {
-            if e.gone {
-                let surface = self.surface_key();
-                let id = self
-                    .recents
-                    .find_host(&project_id, &surface)
-                    .map(|r| r.id.clone());
-                if let Some(id) = id {
-                    self.recents.mark_missing(&id);
-                    self.entry_ui.expanded = Some(id);
+        match opened {
+            Some((project_id, Ok(()))) => {
+                if let Some(entry::flows::Flow::Open(f)) = self.flow.as_mut() {
+                    f.job.apply(entry::sheet::JobEvent::Accepted);
                 }
+                effects.extend(
+                    self.state
+                        .handle(Event::OpenAccepted(project_id), now, facts),
+                );
             }
-            effects.extend(self.state.handle(Event::OpenFailed(e.message), now, facts));
+            Some((project_id, Err(e))) => {
+                open_failure_gone = e.gone;
+                if e.gone {
+                    let surface = self.surface_key();
+                    let id = self
+                        .recents
+                        .find_host(&project_id, &surface)
+                        .map(|r| r.id.clone());
+                    if let Some(id) = id {
+                        self.recents.mark_missing(&id);
+                        self.entry_ui.expanded = Some(id);
+                    }
+                }
+                effects.extend(self.state.handle(Event::OpenFailed(e.message), now, facts));
+            }
+            None => {}
+        }
+        let entered = self.enter_result.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = entered {
+            if res.seq == self.enter_seq {
+                let project = res.workspace.project.clone();
+                let prefs = self.settings.get();
+                let mut ws = res.workspace;
+                // Take the saved chat draft only now that this workspace is the one entered.
+                if let Some(draft) = res.recent_id.and_then(|id| self.recents.take_draft(&id)) {
+                    if prefs.projects.keep_drafts_in_recents && ws.chat_draft.is_empty() {
+                        ws.chat_draft = draft;
+                    }
+                    self.save_recents();
+                }
+                self.workspace = Some(ws);
+                self.flow_entered |= res.from_flow;
+                self.pending_open_origin = None;
+                self.entry_open_error = None;
+                if let Ok(mut g) = self.chat.lock() {
+                    g.on_reconnect();
+                }
+                self.chat_dirty
+                    .store(true, std::sync::atomic::Ordering::Release);
+                self.review_view
+                    .reset_project_state(prefs.display.code_font_size);
+                if let Some((seq, _)) = chat::client::project_create_marker() {
+                    self.seen_project_creates = seq;
+                }
+                if let Some(err) = res.save_error {
+                    self.toast = Some((format!("Could not save recent projects: {err}"), now));
+                }
+                effects.extend(
+                    self.state
+                        .handle(Event::WorkspaceReady(project), now, facts),
+                );
+            }
         }
         let closed = self.close_result.lock().ok().and_then(|mut g| g.take());
         if let Some(result) = closed {
@@ -708,80 +795,98 @@ impl PetardApp {
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        self.route_flow_failure(&mut effects);
+        self.route_open_failure(&mut effects, was_opening.as_ref(), open_failure_gone);
         self.apply_effects(ctx, effects, now);
     }
 
-    /// While the sheet waits on its request, a failure toast becomes the sheet's inline error.
-    fn route_flow_failure(&mut self, effects: &mut Vec<Effect>) {
-        let Some(flow) = self.flow.as_mut() else {
-            return;
-        };
-        if !flow.tracks_project_request()
-            || !flow.job().busy()
-            || self.flow_entered
-            || self.state.project_action_pending()
-            || effects
-                .iter()
-                .any(|e| matches!(e, Effect::EnterWorkspace(_)))
-        {
-            return;
-        }
+    /// Routes an open/create failure or timeout to the active flow sheet (inline error + Retry)
+    /// or to Entry's inline recovery banner (preserving which project/recent failed).
+    fn route_open_failure(
+        &mut self,
+        effects: &mut Vec<Effect>,
+        was_opening: Option<&app_state::OpenProgress>,
+        gone: bool,
+    ) {
+        let entered_now = effects
+            .iter()
+            .any(|e| matches!(e, Effect::EnterWorkspace(_)));
         let Some(msg) = effects.iter().find_map(|e| match e {
             Effect::Toast(m) => Some(m.clone()),
             _ => None,
         }) else {
             return;
         };
-        effects.retain(|e| !matches!(e, Effect::Toast(_)));
-        let job = flow.job_mut();
-        let cancelled =
-            msg == entry::flows::local::CANCELLED || msg == entry::flows::clone::CANCELLED;
-        if job.phase == entry::sheet::JobPhase::Cancelling && cancelled {
-            job.apply(entry::sheet::JobEvent::Cancelled);
-        } else {
-            job.apply(entry::sheet::JobEvent::Fail(msg));
+        if let Some(flow) = self.flow.as_mut() {
+            if flow.tracks_project_request()
+                && flow.job().busy()
+                && !self.flow_entered
+                && !self.state.project_action_pending()
+                && !entered_now
+            {
+                effects.retain(|e| !matches!(e, Effect::Toast(_)));
+                let cancelled =
+                    msg == entry::flows::local::CANCELLED || msg == entry::flows::clone::CANCELLED;
+                if let entry::flows::Flow::Open(open_flow) = flow {
+                    if open_flow.job.phase == entry::sheet::JobPhase::Cancelling && cancelled {
+                        open_flow.clear_opening();
+                        open_flow.job.apply(entry::sheet::JobEvent::Cancelled);
+                    } else {
+                        open_flow.on_open_failed(msg, gone);
+                    }
+                } else {
+                    let job = flow.job_mut();
+                    if job.phase == entry::sheet::JobPhase::Cancelling && cancelled {
+                        job.apply(entry::sheet::JobEvent::Cancelled);
+                    } else {
+                        job.apply(entry::sheet::JobEvent::Fail(msg));
+                    }
+                }
+                self.pending_local_path = None;
+                self.pending_clone_auth = None;
+                self.pending_open_origin = None;
+                return;
+            }
         }
-        self.pending_local_path = None;
-        self.pending_clone_auth = None;
+
+        // No flow sheet owns this failure: if an Entry-initiated open just failed or timed out,
+        // surface an inline themed error banner on Entry with Retry instead of a toast-only notice.
+        if was_opening.is_some()
+            && !self.state.is_opening()
+            && !self.state.is_workspace()
+            && !entered_now
+        {
+            effects.retain(|e| !matches!(e, Effect::Toast(_)));
+            let origin = self.pending_open_origin.take();
+            let project_id = origin
+                .as_ref()
+                .and_then(|o| o.project_id.clone())
+                .or_else(|| was_opening.and_then(|p| p.project_id.clone()));
+            let project_name = origin
+                .as_ref()
+                .and_then(|o| o.project_name.clone())
+                .or_else(|| was_opening.and_then(|p| p.project_name.clone()));
+            let recent_id = origin.and_then(|o| o.recent_id);
+            self.entry_open_error = Some(entry::loading::OpenFailure {
+                message: msg,
+                project_id,
+                project_name,
+                recent_id,
+                gone,
+            });
+        }
     }
 
     fn apply_effects(&mut self, ctx: &egui::Context, effects: Vec<Effect>, now: Instant) {
         for effect in effects {
             match effect {
                 Effect::EnterWorkspace(project) => {
-                    let prefs = self.settings.get();
-                    let nav = resolve_start_nav(
-                        std::env::var("PETARD_UI_NAV").ok().as_deref(),
-                        prefs.layout.start_page,
-                    );
-                    let from_flow = self
-                        .flow
-                        .as_ref()
-                        .is_some_and(|f| f.tracks_project_request() && f.job().busy());
-                    self.flow_entered |= from_flow;
-                    let local_path = self.pending_local_path.take().filter(|_| from_flow);
-                    let recent_id = self.record_recent(&project, local_path);
-                    let mut ws = WorkspaceUi::production(ctx, project, nav, &prefs);
-                    if let Some(draft) = recent_id.and_then(|id| self.recents.take_draft(&id)) {
-                        if prefs.projects.keep_drafts_in_recents && ws.chat_draft.is_empty() {
-                            ws.chat_draft = draft;
-                        }
-                        self.save_recents();
-                    }
-                    self.workspace = Some(ws);
-                    if let Ok(mut g) = self.chat.lock() {
-                        g.on_reconnect();
-                    }
-                    self.chat_dirty
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    self.review_view
-                        .reset_project_state(prefs.display.code_font_size);
-                    if let Some((seq, _)) = chat::client::project_create_marker() {
-                        self.seen_project_creates = seq;
-                    }
+                    self.spawn_enter_workspace(ctx, project);
                 }
                 Effect::LeaveWorkspace => {
+                    self.enter_seq = self.enter_seq.wrapping_add(1);
+                    if let Ok(mut g) = self.enter_result.lock() {
+                        *g = None;
+                    }
                     if let Some(ws) = self.workspace.take() {
                         let surface = self.surface_key();
                         let id = self
@@ -813,6 +918,55 @@ impl PetardApp {
                     self.toast = Some((message, now));
                 }
             }
+        }
+    }
+
+    /// Runs workspace construction and recents persistence on a named worker thread so entering
+    /// a workspace never blocks the egui frame loop.
+    fn spawn_enter_workspace(&mut self, ctx: &egui::Context, project: ProjectRef) {
+        let prefs = self.settings.get();
+        let nav = resolve_start_nav(
+            std::env::var("PETARD_UI_NAV").ok().as_deref(),
+            prefs.layout.start_page,
+        );
+        let from_flow = self
+            .flow
+            .as_ref()
+            .is_some_and(|f| f.tracks_project_request() && f.job().busy());
+        let local_path = self.pending_local_path.take().filter(|_| from_flow);
+        let recent_id = self.upsert_recent_in_memory(&project, local_path);
+        let recents_snapshot = self.recents.save_snapshot();
+        self.enter_seq = self.enter_seq.wrapping_add(1);
+        let seq = self.enter_seq;
+        let slot = Arc::clone(&self.enter_result);
+        if let Ok(mut g) = slot.lock() {
+            *g = None;
+        }
+        let ctx_worker = ctx.clone();
+        let spawned = spawn_enter_workspace_worker(
+            ctx_worker,
+            project.clone(),
+            nav,
+            prefs.clone(),
+            recents_snapshot,
+            seq,
+            from_flow,
+            recent_id.clone(),
+            Arc::clone(&slot),
+        );
+        if spawned.is_err() {
+            let ws = WorkspaceUi::production(ctx, project, nav, &prefs);
+            let save_error = self.recents.save().err().map(|e| e.to_string());
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(EnterWorkspaceResult {
+                    seq,
+                    workspace: ws,
+                    from_flow,
+                    save_error,
+                    recent_id,
+                });
+            }
+            ctx.request_repaint();
         }
     }
 
@@ -876,8 +1030,8 @@ impl PetardApp {
         }
     }
 
-    /// Upserts the entered project into Recent Projects; returns its entry id.
-    fn record_recent(
+    /// Upserts the entered project into Recent Projects in memory without blocking on disk I/O.
+    fn upsert_recent_in_memory(
         &mut self,
         project: &ProjectRef,
         local_path: Option<String>,
@@ -909,9 +1063,7 @@ impl PetardApp {
         {
             entry.locator = entry::recents::Locator::Local { path };
         }
-        let id = self.recents.upsert(entry);
-        self.save_recents();
-        Some(id)
+        Some(self.recents.upsert(entry))
     }
 
     /// Recents key for the sandbox in use: the SSH destination while tunnelled (stable across
@@ -930,6 +1082,7 @@ impl PetardApp {
         let cancel = Arc::clone(&self.create_cancel);
         let review_dirty = Arc::clone(&self.review_dirty);
         let chat_dirty = Arc::clone(&self.chat_dirty);
+        let status_wake = Arc::clone(&self.status_wake);
         let progress = Arc::clone(&self.clone_progress);
         let auth = self
             .pending_clone_auth
@@ -948,6 +1101,7 @@ impl PetardApp {
                 if res.is_ok() {
                     review_dirty.store(true, Ordering::Release);
                     chat_dirty.store(true, Ordering::Release);
+                    status_wake.store(true, Ordering::Release);
                 }
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(res);
@@ -1263,10 +1417,11 @@ impl PetardApp {
             return;
         };
         let accepts = match &self.flow {
-            Some(entry::flows::Flow::Open(f)) => !f.job.busy(),
+            Some(entry::flows::Flow::Open(f)) => !f.job.busy() && !self.state.is_opening(),
             Some(_) => false,
             None => {
                 !self.state.is_workspace()
+                    && !self.state.is_opening()
                     && !self.settings_modal.open
                     && !self.state.modal_overlay()
             }
@@ -1300,6 +1455,7 @@ impl PetardApp {
             now_unix: entry::recents::now_unix(),
             hovering_files,
             job_progress: progress.as_ref(),
+            open_progress: self.state.open_progress(),
             in_workspace: self.state.is_workspace(),
         };
         let actions = flow.show(ctx, &self.tokens, &env);
@@ -1436,9 +1592,19 @@ impl PetardApp {
                 if already_open {
                     self.flow = None;
                 } else {
+                    let name = match self.flow.as_ref() {
+                        Some(entry::flows::Flow::Open(f)) => f.sandbox_display_name(&id),
+                        _ => None,
+                    };
                     self.pending_local_path = None;
+                    self.pending_open_origin = None;
+                    self.entry_open_error = None;
                     self.flow_entered = false;
-                    self.dispatch(ctx, Event::OpenProject(id), facts);
+                    let ev = match name {
+                        Some(name) if !name.is_empty() => Event::OpenProjectWithName { id, name },
+                        _ => Event::OpenProject(id),
+                    };
+                    self.dispatch(ctx, ev, facts);
                 }
             }
             A::Browse => self.spawn_picker(ctx, None),
@@ -1541,9 +1707,24 @@ impl PetardApp {
             .iter()
             .filter(|r| r.host_project_id.is_some() && r.surface_url == surface)
             .max_by_key(|r| r.last_opened_unix)
-            .and_then(|r| r.host_project_id.clone());
-        if let Some(hid) = last {
-            self.dispatch(ctx, Event::OpenProject(hid), facts);
+            .cloned();
+        if let Some(r) = last {
+            if let Some(hid) = r.host_project_id {
+                self.entry_open_error = None;
+                self.pending_open_origin = Some(OpenOrigin {
+                    project_id: Some(hid.clone()),
+                    project_name: Some(r.name.clone()),
+                    recent_id: Some(r.id),
+                });
+                self.dispatch(
+                    ctx,
+                    Event::OpenProjectWithName {
+                        id: hid,
+                        name: r.name,
+                    },
+                    facts,
+                );
+            }
         }
     }
 
@@ -1596,21 +1777,17 @@ impl PetardApp {
         let slot = Arc::clone(&self.open_result);
         let review_dirty = Arc::clone(&self.review_dirty);
         let chat_dirty = Arc::clone(&self.chat_dirty);
+        let status_wake = Arc::clone(&self.status_wake);
         let ctx = ctx.clone();
-        std::thread::Builder::new()
-            .name("petard-project-open".into())
-            .spawn(move || {
-                let res = chat::client::open_project_blocking(&project_id);
-                if res.is_ok() {
-                    review_dirty.store(true, std::sync::atomic::Ordering::Release);
-                    chat_dirty.store(true, std::sync::atomic::Ordering::Release);
-                }
-                if let Ok(mut g) = slot.lock() {
-                    *g = Some((project_id, res));
-                }
-                ctx.request_repaint();
-            })
-            .ok();
+        spawn_open_request_worker(
+            ctx,
+            project_id,
+            slot,
+            review_dirty,
+            chat_dirty,
+            status_wake,
+            chat::client::open_project_blocking,
+        );
     }
 
     /// Re-runs the missing check while Entry is showing, at most every `MISSING_CHECK_EVERY`.
@@ -1659,7 +1836,20 @@ impl PetardApp {
         }
         match r.host_project_id.clone() {
             Some(hid) if !self.recents.is_missing(id) => {
-                self.dispatch(ctx, Event::OpenProject(hid), facts)
+                self.entry_open_error = None;
+                self.pending_open_origin = Some(OpenOrigin {
+                    project_id: Some(hid.clone()),
+                    project_name: Some(r.name.clone()),
+                    recent_id: Some(id.to_string()),
+                });
+                self.dispatch(
+                    ctx,
+                    Event::OpenProjectWithName {
+                        id: hid,
+                        name: r.name,
+                    },
+                    facts,
+                )
             }
             Some(_) => {
                 self.entry_ui.expanded = Some(id.to_string());
@@ -1797,7 +1987,8 @@ impl PetardApp {
         let model = entry::EntryModel {
             readiness: &readiness,
             banner: banner.as_ref(),
-            opening: matches!(self.state.overlay, Overlay::Opening { .. }),
+            opening: self.state.open_progress(),
+            open_error: self.entry_open_error.as_ref(),
             requested_open: requested_open.as_deref(),
             recents: &self.recents,
             now_unix: entry::recents::now_unix(),
@@ -1824,7 +2015,16 @@ impl PetardApp {
     ) {
         use entry::EntryAction as A;
         match action {
-            A::OpenActive => self.dispatch(ctx, Event::OpenActive, facts),
+            A::OpenActive => {
+                self.entry_open_error = None;
+                let active = self.state.host.project.clone();
+                self.pending_open_origin = active.map(|p| OpenOrigin {
+                    project_id: Some(p.id),
+                    project_name: Some(p.name),
+                    recent_id: None,
+                });
+                self.dispatch(ctx, Event::OpenActive, facts);
+            }
             A::NewProject => self.open_new_project_sheet(),
             A::OpenProject => self.open_project_sheet(ctx, None),
             A::CloneRepo => {
@@ -1836,6 +2036,31 @@ impl PetardApp {
             A::ConnectGithub => self.open_github_sheet(ctx),
             A::LocateBrowse(id) => self.spawn_picker(ctx, Some(id)),
             A::OpenRecent(id) => self.open_recent(ctx, &id, facts),
+            A::RetryOpen => {
+                if let Some(err) = self.entry_open_error.take() {
+                    if let Some(recent_id) = err.recent_id {
+                        self.open_recent(ctx, &recent_id, facts);
+                    } else if let Some(project_id) = err.project_id {
+                        let name = err.project_name.clone();
+                        self.pending_open_origin = Some(OpenOrigin {
+                            project_id: Some(project_id.clone()),
+                            project_name: name.clone(),
+                            recent_id: None,
+                        });
+                        let ev = match name {
+                            Some(n) if !n.is_empty() => Event::OpenProjectWithName {
+                                id: project_id,
+                                name: n,
+                            },
+                            _ => Event::OpenProject(project_id),
+                        };
+                        self.dispatch(ctx, ev, facts);
+                    }
+                }
+            }
+            A::DismissOpenError => {
+                self.entry_open_error = None;
+            }
             A::SetPinned(id, pinned) => match self.recents.set_pinned(&id, pinned) {
                 Ok(()) => self.save_recents(),
                 Err(e) => self.toast = Some((e, Instant::now())),
@@ -2527,8 +2752,14 @@ impl eframe::App for PetardApp {
         self.poll_tunnel(ctx);
         self.maybe_reopen_last(ctx, &facts);
         if let Some(f) = self.flow.as_mut().filter(|f| f.tracks_project_request()) {
+            let was_busy = f.job().busy();
             f.job_mut()
                 .sync(self.state.project_action_pending(), self.flow_entered);
+            if was_busy && !f.job().busy() {
+                if let entry::flows::Flow::Open(open_flow) = f {
+                    open_flow.clear_opening();
+                }
+            }
             if f.job().phase == entry::sheet::JobPhase::Succeeded {
                 self.flow = None;
                 self.flow_entered = false;
@@ -2556,7 +2787,9 @@ impl eframe::App for PetardApp {
         let t = &tokens;
 
         if !self.state.modal_overlay() && !self.app_menu.open {
-            let busy = self.flow.as_ref().is_some_and(|f| !f.on_escape());
+            let busy = self.flow.as_ref().is_some_and(|f| {
+                !f.on_escape() || (f.tracks_project_request() && self.state.is_opening())
+            });
             match entry::sheet::escape_target(self.flow.is_some(), busy, self.settings_modal.open) {
                 entry::sheet::EscTarget::Sheet => {
                     if entry::sheet::take_escape(ctx) {
@@ -2566,7 +2799,19 @@ impl eframe::App for PetardApp {
                 entry::sheet::EscTarget::Hold => {
                     entry::sheet::take_escape(ctx);
                 }
-                entry::sheet::EscTarget::Settings | entry::sheet::EscTarget::Page => {}
+                entry::sheet::EscTarget::Page => {
+                    if self.state.is_opening() {
+                        // Do not abandon an in-flight sandbox open on plain Esc.
+                        entry::sheet::take_escape(ctx);
+                    } else if !self.state.is_workspace()
+                        && self.entry_open_error.is_some()
+                        && !ctx.wants_keyboard_input()
+                        && entry::sheet::take_escape(ctx)
+                    {
+                        self.entry_open_error = None;
+                    }
+                }
+                entry::sheet::EscTarget::Settings => {}
             }
         }
 
@@ -2584,8 +2829,10 @@ impl eframe::App for PetardApp {
                 ModalShortcutAction::None => {}
             }
         }
-        let app_blocked =
-            self.settings_modal.open || self.state.modal_overlay() || self.flow.is_some();
+        let app_blocked = self.settings_modal.open
+            || self.state.modal_overlay()
+            || self.state.is_opening()
+            || self.flow.is_some();
         let facts_active = !app_blocked
             && self
                 .workspace
@@ -2782,7 +3029,19 @@ impl eframe::App for PetardApp {
         }
 
         if let Some(id) = self.show_toast(ctx) {
-            self.dispatch(ctx, Event::OpenProject(id), &facts);
+            let surface = self.surface_key();
+            let recent = self.recents.find_host(&id, &surface).cloned();
+            self.entry_open_error = None;
+            self.pending_open_origin = Some(OpenOrigin {
+                project_id: Some(id.clone()),
+                project_name: recent.as_ref().map(|r| r.name.clone()),
+                recent_id: recent.as_ref().map(|r| r.id.clone()),
+            });
+            let ev = match recent.map(|r| r.name).filter(|n| !n.is_empty()) {
+                Some(name) => Event::OpenProjectWithName { id, name },
+                None => Event::OpenProject(id),
+            };
+            self.dispatch(ctx, ev, &facts);
         }
         shell::paint_window_rim(ctx, &self.tokens);
         window_frame::show_resize_handles(ctx);
@@ -3560,6 +3819,102 @@ fn extract_live_target_labels(ir_feed: &IrFeedState) -> Vec<String> {
         .collect()
 }
 
+/// Spawns `petard-project-open` off the UI thread, updates dirty/wake flags on success,
+/// writes the result into `slot`, and requests a repaint.
+fn spawn_open_request_worker<F>(
+    ctx: egui::Context,
+    project_id: String,
+    slot: OpenSlot,
+    review_dirty: Arc<AtomicBool>,
+    chat_dirty: Arc<AtomicBool>,
+    status_wake: Arc<AtomicBool>,
+    open_fn: F,
+) where
+    F: FnOnce(&str) -> Result<(), chat::client::OpenError> + Send + 'static,
+{
+    let worker_ctx = ctx.clone();
+    let worker_id = project_id.clone();
+    let worker_slot = Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
+        .name("petard-project-open".into())
+        .spawn(move || {
+            let res = open_fn(&worker_id);
+            if res.is_ok() {
+                review_dirty.store(true, std::sync::atomic::Ordering::Release);
+                chat_dirty.store(true, std::sync::atomic::Ordering::Release);
+                status_wake.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Ok(mut g) = worker_slot.lock() {
+                *g = Some((worker_id, res));
+            }
+            worker_ctx.request_repaint();
+        });
+    if spawned.is_err() {
+        if let Ok(mut g) = slot.lock() {
+            *g = Some((
+                project_id,
+                Err(chat::client::OpenError {
+                    message: "Could not start the project open worker.".into(),
+                    gone: false,
+                }),
+            ));
+        }
+        ctx.request_repaint();
+    }
+}
+
+/// Spawns `petard-workspace-enter` off the UI thread to persist recents and build `WorkspaceUi`.
+#[allow(clippy::too_many_arguments)]
+fn spawn_enter_workspace_worker(
+    ctx: egui::Context,
+    project: ProjectRef,
+    nav: NavId,
+    prefs: UiSettings,
+    recents_snapshot: Option<entry::recents::RecentsSnapshot>,
+    seq: u64,
+    from_flow: bool,
+    recent_id: Option<String>,
+    slot: EnterSlot,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("petard-workspace-enter".into())
+        .spawn(move || {
+            // A newer snapshot written meanwhile (pin, remove, ...) wins; this one is skipped.
+            let save_error = recents_snapshot
+                .and_then(|snap| snap.write().err())
+                .map(|e| e.to_string());
+            let ws = WorkspaceUi::production(&ctx, project, nav, &prefs);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(EnterWorkspaceResult {
+                    seq,
+                    workspace: ws,
+                    from_flow,
+                    save_error,
+                    recent_id,
+                });
+            }
+            ctx.request_repaint();
+        })
+}
+
+/// Sleeps up to `pause`, waking early when `status_wake` is flagged or endpoints change.
+fn sleep_poller_or_wake(pause: Duration, seen_gen: u64, status_wake: &AtomicBool) -> bool {
+    let deadline = Instant::now() + pause;
+    loop {
+        if status_wake.swap(false, std::sync::atomic::Ordering::AcqRel)
+            || endpoints::should_reconnect(seen_gen, endpoints::generation())
+        {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_status_poller(
     slot: Arc<Mutex<StatusSnapshot>>,
     chat: Arc<Mutex<ChatState>>,
@@ -3567,6 +3922,7 @@ fn spawn_status_poller(
     run_store: Arc<Mutex<RunControlStore>>,
     index_status: Arc<Mutex<Option<transport::IndexStatus>>>,
     settings: Arc<Mutex<UiSettings>>,
+    status_wake: Arc<AtomicBool>,
     egui_ctx: Option<egui::Context>,
 ) {
     std::thread::Builder::new()
@@ -3631,7 +3987,7 @@ fn spawn_status_poller(
                 } else {
                     Duration::from_secs(2)
                 };
-                endpoints::sleep_unless_changed(pause, generation);
+                sleep_poller_or_wake(pause, generation, &status_wake);
             }
         })
         .ok();
@@ -4390,5 +4746,126 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spawn_open_request_worker_never_blocks_ui_thread_and_wakes_status_poller() {
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        let slot: OpenSlot = Arc::new(Mutex::new(None));
+        let review_dirty = Arc::new(AtomicBool::new(false));
+        let chat_dirty = Arc::new(AtomicBool::new(false));
+        let status_wake = Arc::new(AtomicBool::new(false));
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let t0 = Instant::now();
+        spawn_open_request_worker(
+            ctx.clone(),
+            "p-slow".into(),
+            Arc::clone(&slot),
+            Arc::clone(&review_dirty),
+            Arc::clone(&chat_dirty),
+            Arc::clone(&status_wake),
+            move |_id| {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                Ok(())
+            },
+        );
+        // Must return immediately while the worker is still blocked on the simulated HTTP call.
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "spawn_open_request_worker blocked caller for {:?}",
+            t0.elapsed()
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker started");
+        assert!(slot.lock().unwrap().is_none(), "still inflight");
+
+        // UI frames can still run smoothly while the open worker is in flight.
+        let frame_out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("responsive");
+            });
+        });
+        assert!(!frame_out.shapes.is_empty());
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while slot.lock().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let result = slot.lock().unwrap().take().expect("worker result");
+        assert_eq!(result.0, "p-slow");
+        assert!(result.1.is_ok());
+        assert!(review_dirty.load(std::sync::atomic::Ordering::Acquire));
+        assert!(chat_dirty.load(std::sync::atomic::Ordering::Acquire));
+        assert!(status_wake.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn spawn_enter_workspace_worker_persists_recents_and_builds_workspace_off_thread() {
+        let base = std::env::temp_dir().join(format!("petard_enter_ws_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let recents_path = base.join("recents.json");
+        let body = "{\"version\":1,\"recent_projects\":[]}\n".to_string();
+
+        let ctx = egui::Context::default();
+        let slot: EnterSlot = Arc::new(Mutex::new(None));
+        let project = ProjectRef {
+            id: "p-enter".into(),
+            name: "enter-demo".into(),
+        };
+        let handle = spawn_enter_workspace_worker(
+            ctx,
+            project.clone(),
+            NavId::Agents,
+            UiSettings::default(),
+            Some(entry::recents::RecentsSnapshot {
+                path: recents_path.clone(),
+                body: body.clone(),
+                generation: u64::MAX - 1,
+            }),
+            7,
+            true,
+            Some("r-enter".into()),
+            Arc::clone(&slot),
+        )
+        .expect("spawn enter worker");
+        handle.join().expect("enter worker finished");
+
+        let res = slot.lock().unwrap().take().expect("enter result");
+        assert_eq!(res.seq, 7);
+        assert!(res.from_flow);
+        assert!(res.save_error.is_none());
+        assert_eq!(res.workspace.project, project);
+        // The draft is applied on the UI thread when the result is accepted, not in the worker.
+        assert!(res.workspace.chat_draft.is_empty());
+        assert_eq!(res.recent_id.as_deref(), Some("r-enter"));
+        assert_eq!(std::fs::read_to_string(&recents_path).unwrap(), body);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sleep_poller_or_wake_returns_promptly_when_woken() {
+        let wake = Arc::new(AtomicBool::new(false));
+        let wake_t = Arc::clone(&wake);
+        let gen = endpoints::generation();
+        let t0 = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            wake_t.store(true, std::sync::atomic::Ordering::Release);
+        });
+        assert!(sleep_poller_or_wake(Duration::from_secs(2), gen, &wake));
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "poller wake took {:?}",
+            t0.elapsed()
+        );
     }
 }

@@ -5,10 +5,11 @@
 //! or a project already in the sandbox.
 
 use super::local::{self, LocalClass};
-use super::{status_line, FlowAction, FlowEnv, TOOLCHAINS};
-use crate::app_state::ProjectSpec;
+use super::{FlowAction, FlowEnv, TOOLCHAINS};
+use crate::app_state::{OpenPhase, OpenProgress, ProjectSpec};
+use crate::entry::loading::{self, ErrorBannerAction};
 use crate::entry::recents::{rel_time, ProjectList, SandboxProject};
-use crate::entry::sheet::{self, Job, JobEvent};
+use crate::entry::sheet::{self, Job, JobEvent, JobPhase};
 use crate::entry::{fit_text, Elide, HOVER_FILL};
 use crate::shell::{self, TextInputOptions};
 use crate::theme::Tokens;
@@ -33,6 +34,14 @@ pub struct SandboxListState {
     pub list: Option<ProjectList>,
 }
 
+/// Preserved context for a failed sandbox open so the sheet can offer inline Retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedSandboxOpen {
+    pub id: String,
+    pub name: String,
+    pub gone: bool,
+}
+
 pub struct OpenProjectFlow {
     pub tab: OpenTab,
     pub job: Job,
@@ -47,6 +56,8 @@ pub struct OpenProjectFlow {
     pub sandbox: SandboxListState,
     /// Sandbox project this flow asked to open.
     pub opening_id: Option<String>,
+    /// Last sandbox row whose open failed, kept for inline error + Retry.
+    pub failed_sandbox: Option<FailedSandboxOpen>,
 }
 
 const AUTO: &str = "auto";
@@ -65,6 +76,64 @@ impl OpenProjectFlow {
             picking: false,
             sandbox: SandboxListState::default(),
             opening_id: None,
+            failed_sandbox: None,
+        }
+    }
+
+    pub fn sandbox_display_name(&self, id: &str) -> Option<String> {
+        self.sandbox
+            .list
+            .as_ref()?
+            .projects
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.display_name().to_string())
+    }
+
+    /// Clears in-flight sandbox open state atomically and records inline error/Retry context.
+    pub fn on_open_failed(&mut self, error: String, gone: bool) {
+        if let Some(id) = self.opening_id.take() {
+            let mut name = id.clone();
+            if let Some(list) = self.sandbox.list.as_mut() {
+                if let Some(p) = list.projects.iter_mut().find(|p| p.id == id) {
+                    name = p.display_name().to_string();
+                    if gone {
+                        p.exists_on_disk = false;
+                    }
+                }
+            }
+            self.failed_sandbox = Some(FailedSandboxOpen { id, name, gone });
+        }
+        self.job.apply(JobEvent::Fail(error));
+    }
+
+    /// Clears `opening_id` when a pending request vanishes without a result (e.g. guard cancel).
+    pub fn clear_opening(&mut self) {
+        self.opening_id = None;
+    }
+
+    fn active_progress(&self, env: &FlowEnv<'_>) -> Option<OpenProgress> {
+        if let Some(progress) = env.open_progress {
+            return Some(progress.clone());
+        }
+        if !self.job.busy() {
+            return None;
+        }
+        let phase = match self.job.phase {
+            JobPhase::Running => OpenPhase::WaitingForHost,
+            _ => OpenPhase::RequestingOpen,
+        };
+        match self.tab {
+            OpenTab::Sandbox => {
+                let id = self.opening_id.clone();
+                let name = id.as_deref().and_then(|id| self.sandbox_display_name(id));
+                Some(OpenProgress::new(phase, id, name))
+            }
+            OpenTab::Local => Some(OpenProgress::new(
+                phase,
+                None,
+                (!self.name.trim().is_empty()).then(|| self.name.trim().to_string()),
+            )),
         }
     }
 
@@ -160,13 +229,14 @@ impl OpenProjectFlow {
         if !self.job.apply(JobEvent::Submit) {
             return None;
         }
+        self.failed_sandbox = None;
         self.opening_id = Some(id.to_string());
         Some(FlowAction::OpenSandbox(id.to_string()))
     }
 
     pub fn show(&mut self, ui: &mut Ui, t: &Tokens, env: &FlowEnv<'_>) -> Vec<FlowAction> {
         let mut out = Vec::new();
-        let busy = self.job.busy();
+        let busy = self.job.busy() || env.open_progress.is_some();
         let before = self.tab;
         sheet::segmented(
             ui,
@@ -176,6 +246,7 @@ impl OpenProjectFlow {
             !busy,
         );
         if self.tab != before {
+            self.failed_sandbox = None;
             if self.job.error().is_some() {
                 self.job.apply(JobEvent::Edit);
             }
@@ -199,7 +270,7 @@ impl OpenProjectFlow {
         env: &FlowEnv<'_>,
         out: &mut Vec<FlowAction>,
     ) {
-        let busy = self.job.busy();
+        let busy = self.job.busy() || env.open_progress.is_some();
         ui.spacing_mut().item_spacing.y = 6.0;
         sheet::field_label(ui, t, "FOLDER");
         let browse_w = if local::PICKER_AVAILABLE { 84.0 } else { 0.0 };
@@ -246,7 +317,7 @@ impl OpenProjectFlow {
 
         if self.job.phase == sheet::JobPhase::Validating {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(12.0).color(shell::ACCENT));
+                loading::paint_accent_spinner(ui, 12.0, crate::motion::reduce_motion());
                 ui.label(
                     RichText::new("Checking the folder...")
                         .size(12.0)
@@ -298,13 +369,41 @@ impl OpenProjectFlow {
             options.extend_from_slice(TOOLCHAINS);
             sheet::segmented(ui, t, &mut self.toolchain, &options, !busy);
         }
-        let busy_text = match self.class {
-            Some(LocalClass::Import { .. }) if self.job.phase == sheet::JobPhase::Submitting => {
-                "Packing and uploading the folder..."
+        if let Some(progress) = self.active_progress(env) {
+            let detail = match self.class {
+                Some(LocalClass::Import { .. })
+                    if self.job.phase == sheet::JobPhase::Submitting =>
+                {
+                    Some("Packing and uploading the folder...")
+                }
+                _ => None,
+            };
+            ui.add_space(4.0);
+            loading::show_loading_card(ui, t, &progress, detail);
+        } else if let Some(err) = self.job.error().map(str::to_string) {
+            if self.class.is_some() {
+                ui.add_space(4.0);
+                let title = if self.name.trim().is_empty() {
+                    "Could not open project".to_string()
+                } else {
+                    format!("Could not open {}", self.name.trim())
+                };
+                match loading::show_error_banner(ui, t, &title, &err, true, env.can_submit && !busy)
+                {
+                    ErrorBannerAction::Retry => {
+                        if let Some(spec) = self.submit_local() {
+                            out.push(FlowAction::Submit(spec));
+                        }
+                    }
+                    ErrorBannerAction::Dismiss => {
+                        self.job.apply(JobEvent::Edit);
+                    }
+                    ErrorBannerAction::None => {}
+                }
+            } else {
+                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(t.danger)).wrap());
             }
-            _ => "Waiting for the sandbox to open the project...",
-        };
-        status_line(ui, t, &self.job, busy_text);
+        }
         if !env.can_submit && !busy && primary.is_some() {
             ui.label(RichText::new(env.blocked_reason).size(12.0).color(t.amber));
         }
@@ -343,7 +442,7 @@ impl OpenProjectFlow {
         env: &FlowEnv<'_>,
         out: &mut Vec<FlowAction>,
     ) {
-        let busy = self.job.busy();
+        let busy = self.job.busy() || env.open_progress.is_some();
         ui.horizontal(|ui| {
             sheet::field_label(ui, t, "PROJECTS IN THE SANDBOX");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -396,13 +495,42 @@ impl OpenProjectFlow {
                 out.push(a);
             }
         }
-        let opening = self
-            .opening_id
-            .as_ref()
-            .and_then(|id| rows.iter().find(|p| &p.id == id))
-            .map(|p| format!("Opening {}...", p.display_name()))
-            .unwrap_or_else(|| "Opening the project...".into());
-        status_line(ui, t, &self.job, &opening);
+        if let Some(progress) = self.active_progress(env) {
+            ui.add_space(6.0);
+            loading::show_loading_card(ui, t, &progress, None);
+        } else if let Some(err) = self.job.error().map(str::to_string) {
+            ui.add_space(6.0);
+            let title = match &self.failed_sandbox {
+                Some(f) if !f.name.is_empty() => format!("Could not open {}", f.name),
+                _ => "Could not open project".into(),
+            };
+            let retry_id = self
+                .failed_sandbox
+                .as_ref()
+                .filter(|f| !f.gone)
+                .map(|f| f.id.clone());
+            match loading::show_error_banner(
+                ui,
+                t,
+                &title,
+                &err,
+                retry_id.is_some(),
+                env.can_submit && !busy,
+            ) {
+                ErrorBannerAction::Retry => {
+                    if let Some(id) = retry_id {
+                        if let Some(a) = self.open_sandbox(&id) {
+                            out.push(a);
+                        }
+                    }
+                }
+                ErrorBannerAction::Dismiss => {
+                    self.failed_sandbox = None;
+                    self.job.apply(JobEvent::Edit);
+                }
+                ErrorBannerAction::None => {}
+            }
+        }
         if !env.can_submit && !busy && !rows.is_empty() {
             ui.label(RichText::new(env.blocked_reason).size(12.0).color(t.amber));
         }
@@ -682,5 +810,122 @@ mod tests {
         assert!(!f.on_escape(), "Esc does not abandon a running request");
         f.job_mut().apply(JobEvent::Fail("x".into()));
         assert!(f.on_escape());
+    }
+
+    #[test]
+    fn sandbox_tab_renders_loading_card_while_opening_and_recovers_on_failure() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut f = OpenProjectFlow::new(OpenTab::Sandbox);
+        f.sandbox.list = Some(list());
+        assert_eq!(
+            f.open_sandbox("p-b"),
+            Some(FlowAction::OpenSandbox("p-b".into()))
+        );
+        let progress = OpenProgress::new(
+            OpenPhase::WaitingForHost,
+            Some("p-b".into()),
+            Some("beta".into()),
+        );
+        let env = FlowEnv {
+            open_progress: Some(&progress),
+            ..FlowEnv::test()
+        };
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(900.0, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut flow = super::super::Flow::Open(std::mem::replace(
+                        &mut f,
+                        OpenProjectFlow::new(OpenTab::Sandbox),
+                    ));
+                    flow.show(ctx, &t, &env);
+                    if let super::super::Flow::Open(back) = flow {
+                        f = back;
+                    }
+                },
+            );
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(texts.iter().any(|s| s == "Opening beta"), "{texts:?}");
+        assert!(texts.iter().any(|s| s == "Opening project"), "{texts:?}");
+
+        // Failure clears opening_id atomically and displays inline error + Retry.
+        f.on_open_failed("Could not reach the sandbox".into(), false);
+        assert!(f.opening_id.is_none());
+        assert_eq!(
+            f.failed_sandbox.as_ref().map(|x| x.id.as_str()),
+            Some("p-b")
+        );
+        let idle_env = FlowEnv::test();
+        for _ in 0..2 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(900.0, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut flow = super::super::Flow::Open(std::mem::replace(
+                        &mut f,
+                        OpenProjectFlow::new(OpenTab::Sandbox),
+                    ));
+                    flow.show(ctx, &t, &idle_env);
+                    if let super::super::Flow::Open(back) = flow {
+                        f = back;
+                    }
+                },
+            );
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        for want in [
+            "Could not open beta",
+            "Could not reach the sandbox",
+            "Retry",
+            "Dismiss",
+        ] {
+            assert!(texts.iter().any(|s| s == want), "{want}: {texts:?}");
+        }
+
+        // Gone failure marks the sandbox row missing without losing the sheet.
+        assert_eq!(
+            f.open_sandbox("p-b"),
+            Some(FlowAction::OpenSandbox("p-b".into()))
+        );
+        f.on_open_failed("That project is no longer in the sandbox.".into(), true);
+        assert!(f.opening_id.is_none());
+        let beta = f
+            .sandbox
+            .list
+            .as_ref()
+            .unwrap()
+            .projects
+            .iter()
+            .find(|p| p.id == "p-b")
+            .unwrap();
+        assert!(!beta.exists_on_disk);
     }
 }

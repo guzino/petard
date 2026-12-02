@@ -11,7 +11,7 @@ pub mod new_project;
 pub mod open_project;
 pub mod ssh;
 
-use crate::app_state::ProjectSpec;
+use crate::app_state::{OpenProgress, ProjectSpec};
 use crate::entry::sheet::{self, Job};
 use crate::ssh_tunnel::SshProfile;
 use crate::theme::Tokens;
@@ -82,6 +82,8 @@ pub struct FlowEnv<'a> {
     pub hovering_files: bool,
     /// Latest state of the running clone job, if any.
     pub job_progress: Option<&'a JobProgress>,
+    /// Active open/create/enter progress when `Overlay::Opening` is running.
+    pub open_progress: Option<&'a OpenProgress>,
     /// A project is open, so the sandbox must not change underneath it.
     pub in_workspace: bool,
 }
@@ -96,6 +98,7 @@ impl FlowEnv<'static> {
             now_unix: 0,
             hovering_files: false,
             job_progress: None,
+            open_progress: None,
             in_workspace: false,
         }
     }
@@ -152,7 +155,8 @@ impl Flow {
     }
 
     pub fn show(&mut self, ctx: &egui::Context, t: &Tokens, env: &FlowEnv<'_>) -> Vec<FlowAction> {
-        let busy = self.job().busy();
+        let busy =
+            self.job().busy() || (self.tracks_project_request() && env.open_progress.is_some());
         let title = self.title();
         let out = sheet::show(ctx, t, title, title, busy, |ui| match self {
             Self::New(f) => f.show(ui, t, env),
@@ -173,7 +177,7 @@ impl Flow {
 pub(crate) fn status_line(ui: &mut egui::Ui, t: &Tokens, job: &Job, busy_text: &str) {
     if job.busy() {
         ui.horizontal(|ui| {
-            ui.add(egui::Spinner::new().size(12.0).color(crate::shell::ACCENT));
+            crate::entry::loading::paint_accent_spinner(ui, 12.0, crate::motion::reduce_motion());
             ui.label(egui::RichText::new(busy_text).size(12.0).color(t.muted));
         });
     } else if let Some(e) = job.error() {
