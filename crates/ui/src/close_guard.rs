@@ -12,8 +12,7 @@ use crate::settings::StopBehavior;
 use crate::theme::Tokens;
 use crate::transport::{HostRunView, RunState, StopTargetOption};
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, Frame, Id, Margin, Modal, RichText, Sense, Shadow,
-    Stroke, Vec2,
+    self, Color32, CornerRadius, Frame, Id, Margin, Modal, RichText, Sense, Shadow, Stroke, Vec2,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,11 +368,16 @@ pub fn show_dialog(
                         ui.label(RichText::new(verb).size(12.0).color(t.muted));
                         for opt in opts {
                             let label = choice_label(kind, f, opt);
-                            let r = ui.add_enabled(
-                                !busy,
-                                egui::RadioButton::new(session.choice == opt, label),
-                            );
-                            if r.clicked() {
+                            let r = ui.add_enabled_ui(!busy, |ui| {
+                                crate::shell::themed_selectable(
+                                    ui,
+                                    t,
+                                    session.choice == opt,
+                                    &label,
+                                    true,
+                                )
+                            });
+                            if r.inner.clicked() {
                                 action = Some(DialogAction::Choose(opt));
                             }
                         }
@@ -400,21 +404,11 @@ pub fn show_dialog(
                             (_, GuardKind::Exit) => "Exit".to_string(),
                             (_, GuardKind::CloseProject) => "Close project".to_string(),
                         };
-                        let p = ui
-                            .add_enabled(
-                                !busy,
-                                egui::Button::new(RichText::new(primary).color(t.ink))
-                                    .fill(t.purple_deep)
-                                    .min_size(Vec2::new(112.0, 28.0)),
-                            )
-                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let p = crate::shell::themed_primary_button(ui, t, &primary, !busy);
                         if p.clicked() {
                             action = Some(DialogAction::Confirm);
                         }
-                        let cancel = ui.add(
-                            egui::Button::new(RichText::new("Cancel").color(t.ink))
-                                .min_size(Vec2::new(88.0, 28.0)),
-                        );
+                        let cancel = crate::shell::themed_secondary_button(ui, t, "Cancel", true);
                         if session.focus_cancel {
                             cancel.request_focus();
                         }
@@ -427,10 +421,7 @@ pub fn show_dialog(
                             } else {
                                 "Close anyway"
                             };
-                            if ui
-                                .add(egui::Button::new(RichText::new(anyway).color(t.danger)))
-                                .clicked()
-                            {
+                            if crate::shell::themed_danger_button(ui, t, anyway, true).clicked() {
                                 action = Some(DialogAction::ForceProceed);
                             }
                         }

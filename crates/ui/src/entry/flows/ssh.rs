@@ -7,6 +7,7 @@
 
 use super::{status_line, FlowAction, FlowEnv};
 use crate::entry::sheet::{self, Job, JobEvent, JobPhase};
+use crate::shell::{self, TextInputOptions};
 use crate::ssh_tunnel::{self, HostKeyStatus, SshProfile, SshTunnel};
 use crate::theme::Tokens;
 use eframe::egui::{self, FontId, RichText, Ui};
@@ -403,20 +404,17 @@ impl SshFlow {
                 .color(t.cyan),
             );
             ui.horizontal(|ui| {
-                if ui
-                    .button(RichText::new("Open a project").color(t.purple))
-                    .clicked()
-                {
+                if shell::themed_secondary_button(ui, t, "Open a project", true).clicked() {
                     out.push(FlowAction::OpenSandboxList);
                 }
-                if ui
-                    .add_enabled(
-                        !env.in_workspace,
-                        egui::Button::new(RichText::new("Disconnect").color(t.muted)),
-                    )
-                    .on_disabled_hover_text("Close the current project first.")
-                    .clicked()
-                {
+                let disconnect =
+                    shell::themed_secondary_button(ui, t, "Disconnect", !env.in_workspace);
+                let disconnect = if env.in_workspace {
+                    disconnect.on_hover_text("Close the current project first.")
+                } else {
+                    disconnect
+                };
+                if disconnect.clicked() {
                     out.push(FlowAction::SshDisconnect);
                 }
             });
@@ -430,20 +428,10 @@ impl SshFlow {
                 let selected = self.selected.as_deref() == Some(p.id.as_str());
                 let text = format!("{}   {}@{}:{}", p.label, p.user, p.host, p.port);
                 if ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new(RichText::new(text).size(12.5).color(if selected {
-                            t.ink
-                        } else {
-                            t.muted
-                        }))
-                        .fill(if selected {
-                            crate::entry::SELECTED_FILL
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        })
-                        .stroke(egui::Stroke::NONE),
-                    )
+                    .add_enabled_ui(!busy, |ui| {
+                        shell::themed_selectable(ui, t, selected, &text, true)
+                    })
+                    .inner
                     .clicked()
                 {
                     pick = Some(p.id.clone());
@@ -453,21 +441,11 @@ impl SshFlow {
                 self.select(&id);
             }
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!busy, egui::Button::new("New profile").frame(false))
-                    .clicked()
-                {
+                if shell::themed_ghost_button(ui, t, "New profile", !busy).clicked() {
                     self.new_profile();
                 }
                 if let Some(id) = self.selected.clone() {
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(RichText::new("Remove profile").color(t.danger))
-                                .frame(false),
-                        )
-                        .clicked()
-                    {
+                    if shell::themed_ghost_button(ui, t, "Remove profile", !busy).clicked() {
                         self.profiles.retain(|p| p.id != id);
                         self.new_profile();
                         out.push(FlowAction::SshRemoveProfile(id));
@@ -480,14 +458,16 @@ impl SshFlow {
         let mut edited = false;
         let mut field = |ui: &mut Ui, label: &str, value: &mut String, hint: &str| {
             sheet::field_label(ui, t, label);
-            edited |= ui
-                .add_enabled(
-                    !busy,
-                    egui::TextEdit::singleline(value)
-                        .hint_text(hint)
-                        .desired_width(f32::INFINITY),
-                )
-                .changed();
+            let w = ui.available_width();
+            edited |= sheet::text_field(
+                ui,
+                t,
+                ("ssh_field", label),
+                value,
+                TextInputOptions::new(hint, w),
+                !busy,
+            )
+            .changed();
         };
         field(
             ui,
@@ -506,20 +486,18 @@ impl SshFlow {
             } else {
                 0.0
             };
-            edited |= ui
-                .add_enabled(
-                    !busy,
-                    egui::TextEdit::singleline(&mut self.form.key_path)
-                        .hint_text("Uses ssh-agent and ~/.ssh/config when empty")
-                        .desired_width((ui.available_width() - browse_w).max(80.0)),
-                )
-                .changed();
+            let key_w = (ui.available_width() - browse_w).max(80.0);
+            edited |= sheet::text_field(
+                ui,
+                t,
+                "ssh_key_path",
+                &mut self.form.key_path,
+                TextInputOptions::new("Uses ssh-agent and ~/.ssh/config when empty", key_w),
+                !busy,
+            )
+            .changed();
             if super::local::PICKER_AVAILABLE
-                && ui
-                    .add_enabled(
-                        !busy && !self.picking_key,
-                        egui::Button::new(RichText::new("Browse...").color(t.cyan)).frame(false),
-                    )
+                && shell::themed_secondary_button(ui, t, "Browse...", !busy && !self.picking_key)
                     .clicked()
             {
                 out.push(FlowAction::PickKeyFile);
@@ -550,13 +528,7 @@ impl SshFlow {
             ui.label(RichText::new(reason).size(12.0).color(t.amber));
         }
         ui.add_space(4.0);
-        if ui
-            .add_enabled(
-                !busy,
-                egui::Button::new(RichText::new("Test connection").color(t.cyan)),
-            )
-            .clicked()
-        {
+        if shell::themed_secondary_button(ui, t, "Test connection", !busy).clicked() {
             out.extend(self.test());
         }
         let can_connect = blocked.is_none() && !busy && self.form.to_profile().is_ok();
@@ -577,7 +549,7 @@ impl SshFlow {
         match probe {
             SshProbe::Running(text) => {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(12.0).color(t.purple));
+                    ui.add(egui::Spinner::new().size(12.0).color(shell::ACCENT));
                     ui.label(RichText::new(text).size(12.0).color(t.muted));
                 });
             }
@@ -601,13 +573,11 @@ impl SshFlow {
                         .color(t.ink),
                 );
                 ui.horizontal(|ui| {
-                    if ui
-                        .button(RichText::new("Trust and continue").color(t.amber))
-                        .clicked()
-                    {
+                    // Both choices share one emphasis so the UI does not nudge toward trusting.
+                    if shell::themed_secondary_button(ui, t, "Trust and continue", true).clicked() {
                         out.extend(self.trust());
                     }
-                    if ui.button("Do not trust").clicked() {
+                    if shell::themed_secondary_button(ui, t, "Do not trust", true).clicked() {
                         self.probe = None;
                         if self.job.phase == JobPhase::Submitting {
                             self.job = Job::default();

@@ -12,7 +12,10 @@ use super::feed::{
 };
 use super::layout::{log_size_fraction, MemoryLayoutReport, RailText, RegionActivity};
 use super::ledger::OpFilter;
+use super::paint_list_row;
 use super::{MemoryAction, MemorySelection, MemoryViewState, RegionFilter};
+use crate::chat::palette;
+use crate::shell::{self, SegmentOption};
 use crate::theme::Tokens;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, Layout, Pos2, Rect, RichText, ScrollArea,
@@ -94,10 +97,7 @@ fn section_header(
     report.record("rail", col_rect, rect);
     let hovered = resp.hovered();
     if ui.is_rect_visible(rect) {
-        if hovered {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(4), t.bg_elevated);
-        }
+        paint_list_row(ui, rect, false, hovered);
         let fg = if hovered { t.ink } else { t.muted };
         let dir = if *open {
             crate::icons::ChevronDir::Down
@@ -154,43 +154,22 @@ fn draw_regions_section(
         return;
     }
 
-    // Filter chips in explicit LTR order.
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-        for &(flt, label) in RegionFilter::ALL {
-            let active = state.region_filter == flt;
-            let accent = if flt == RegionFilter::Rwx {
-                t.danger
-            } else {
-                t.cyan
-            };
-            let btn = egui::Button::new(RichText::new(label).size(10.0).color(if active {
-                accent
-            } else {
-                t.muted
-            }))
-            .fill(if active {
-                accent.gamma_multiply(0.14)
-            } else {
-                t.bg_elevated
-            })
-            .stroke(Stroke::new(
-                1.0_f32,
-                if active {
-                    accent.gamma_multiply(0.6)
-                } else {
-                    t.border.gamma_multiply(0.5)
-                },
-            ))
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(0.0, 18.0));
-            let resp = ui.add(btn).on_hover_cursor(CursorIcon::PointingHand);
-            report.record("rail", col_rect, resp.rect);
-            if resp.clicked() {
-                state.region_filter = flt;
-            }
-        }
-    });
+    // Filter segments in explicit LTR order (the kit control wraps onto extra rows when narrow).
+    let options: Vec<SegmentOption<'_, RegionFilter>> = RegionFilter::ALL
+        .iter()
+        .map(|&(flt, label)| SegmentOption::new(flt, label))
+        .collect();
+    let seg = shell::themed_segmented_control(
+        ui,
+        t,
+        "memory_region_filter",
+        &mut state.region_filter,
+        &options,
+    );
+    // Per-segment rects: a wrapped (two-row) track is intended, each segment stays one line.
+    for r in seg.segment_rects {
+        report.record("rail", col_rect, r);
+    }
 
     let live_maps = model.live.as_ref().is_some_and(|l| l.maps_loaded);
     if !model.regions.is_empty() && model.maps_total > model.regions.len() {
@@ -251,10 +230,7 @@ fn draw_regions_section(
             report.record("rail", col_rect, row_rect);
             let hovered = row_resp.hovered();
             if ui.is_rect_visible(row_rect) {
-                if hovered {
-                    ui.painter()
-                        .rect_filled(row_rect, CornerRadius::same(4), t.bg_elevated);
-                }
+                paint_list_row(ui, row_rect, false, hovered);
 
                 // Per-row full-height activity bar on the left edge (color = activity).
                 let activity = RegionActivity::from_group(group);
@@ -398,18 +374,7 @@ fn draw_region_segment_row(
     report.record("rail", col_rect, rect);
     let hovered = resp.hovered();
     if ui.is_rect_visible(rect) {
-        if selected {
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(4),
-                t.purple.gamma_multiply(0.18),
-                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.65)),
-                StrokeKind::Inside,
-            );
-        } else if hovered {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(4), t.bg_elevated);
-        }
+        paint_list_row(ui, rect, selected, hovered);
 
         let cy = rect.center().y - 0.75;
 
@@ -522,37 +487,16 @@ fn draw_activity_section(
         return;
     }
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-        for (flt, label) in OpFilter::ALL {
-            let active = state.op_filter == flt;
-            let btn = egui::Button::new(RichText::new(label).size(10.0).color(if active {
-                t.cyan
-            } else {
-                t.muted
-            }))
-            .fill(if active {
-                t.cyan.gamma_multiply(0.14)
-            } else {
-                t.bg_elevated
-            })
-            .stroke(Stroke::new(
-                1.0_f32,
-                if active {
-                    t.cyan.gamma_multiply(0.6)
-                } else {
-                    t.border.gamma_multiply(0.5)
-                },
-            ))
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(0.0, 18.0));
-            let resp = ui.add(btn).on_hover_cursor(CursorIcon::PointingHand);
-            report.record("rail", col_rect, resp.rect);
-            if resp.clicked() {
-                state.op_filter = flt;
-            }
-        }
-    });
+    let options: Vec<SegmentOption<'_, OpFilter>> = OpFilter::ALL
+        .iter()
+        .map(|&(flt, label)| SegmentOption::new(flt, label))
+        .collect();
+    let seg =
+        shell::themed_segmented_control(ui, t, "memory_op_filter", &mut state.op_filter, &options);
+    // Per-segment rects: a wrapped (two-row) track is intended, each segment stays one line.
+    for r in seg.segment_rects {
+        report.record("rail", col_rect, r);
+    }
 
     let filtered = filtered_ops(model, state);
     if filtered.is_empty() {
@@ -640,18 +584,7 @@ fn draw_op_row(
     });
 
     if ui.is_rect_visible(rect) {
-        if selected {
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(4),
-                accent.gamma_multiply(0.16),
-                Stroke::new(1.0_f32, accent.gamma_multiply(0.65)),
-                StrokeKind::Inside,
-            );
-        } else if hovered {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(4), t.bg_elevated);
-        }
+        paint_list_row(ui, rect, selected, hovered);
 
         // Fixed-width tag badge on left (never wraps).
         let tag_w = if op.kind == MemoryOpKind::Gate {
@@ -696,11 +629,23 @@ fn draw_op_row(
             t.ink,
         );
         if let Some((_, txt, r)) = rev_rect.as_ref() {
+            let badge_hovered = ui.rect_contains_pointer(*r);
             ui.painter().rect(
                 *r,
-                CornerRadius::same(3),
-                t.purple.gamma_multiply(0.16),
-                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.6)),
+                palette::R_CHIP,
+                if badge_hovered {
+                    palette::VIOLET_TINT_HI
+                } else {
+                    palette::VIOLET_TINT
+                },
+                Stroke::new(
+                    1.0_f32,
+                    if badge_hovered {
+                        shell::ACCENT_FOCUS
+                    } else {
+                        shell::ACCENT.gamma_multiply(0.6)
+                    },
+                ),
                 StrokeKind::Inside,
             );
             ui.painter().text(
@@ -708,7 +653,7 @@ fn draw_op_row(
                 egui::Align2::CENTER_CENTER,
                 txt,
                 egui::FontId::monospace(9.5),
-                t.purple,
+                palette::VIOLET_TEXT,
             );
         }
     }
@@ -790,12 +735,14 @@ fn draw_guards_section(
         .collect();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-        let add = egui::Button::new(RichText::new("+ Guard (M)").size(10.0).color(t.purple))
-            .fill(t.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, t.purple.gamma_multiply(0.55)))
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(0.0, 18.0));
-        let resp = ui.add(add).on_hover_cursor(CursorIcon::PointingHand);
+        let resp = shell::themed_button_with_icon(
+            ui,
+            t,
+            Some(shell::KitIcon::Plus),
+            "Guard (M)",
+            shell::ButtonVariant::Secondary,
+            true,
+        );
         report.record("rail", col_rect, resp.rect);
         if resp
             .on_hover_text("Guard the selection, the cursor word, or the region")
@@ -804,12 +751,7 @@ fn draw_guards_section(
             state.guard_requested = true;
         }
         if !memory_guards.is_empty() {
-            let clear = egui::Button::new(RichText::new("Clear").size(10.0).color(t.muted))
-                .fill(t.bg_elevated)
-                .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.5)))
-                .corner_radius(CornerRadius::same(4))
-                .min_size(Vec2::new(0.0, 18.0));
-            let resp = ui.add(clear).on_hover_cursor(CursorIcon::PointingHand);
+            let resp = shell::themed_danger_button(ui, t, "Clear", true);
             report.record("rail", col_rect, resp.rect);
             if resp
                 .on_hover_text("Retire every memory guard (DELETE /api/constraints/:id)")
@@ -831,7 +773,7 @@ fn draw_guards_section(
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing.x = 4.0;
             let lbl_w = if dismissible {
-                (width - 20.0).max(24.0)
+                (width - 28.0).max(24.0)
             } else {
                 width
             };
@@ -841,14 +783,9 @@ fn draw_guards_section(
             );
             report.record("rail", col_rect, r.rect);
             if dismissible {
-                let x = ui
-                    .add(
-                        egui::Button::new(RichText::new("x").monospace().size(9.5).color(t.muted))
-                            .frame(false)
-                            .min_size(Vec2::new(14.0, 14.0)),
-                    )
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Dismiss");
+                let x = shell::themed_icon_button(ui, t, "Dismiss", true, |p, c, color| {
+                    crate::icons::paint_clear_x_icon(p, c, 3.0, color)
+                });
                 report.record("rail", col_rect, x.rect);
                 if x.clicked() {
                     state.dismiss_guard_status = true;
@@ -875,9 +812,9 @@ fn draw_guards_section(
         let past = guard_is_past_target(g, current);
         let ink = if past { t.muted } else { t.ink };
         let accent = if past {
-            t.purple.gamma_multiply(0.45)
+            palette::VIOLET_TEXT.gamma_multiply(0.45)
         } else {
-            t.purple
+            palette::VIOLET_TEXT
         };
         let selected = matches!(&state.selection, MemorySelection::Guard(id) if id == &g.id);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
@@ -889,18 +826,7 @@ fn draw_guards_section(
         });
         report.record("rail", col_rect, rect);
         if ui.is_rect_visible(rect) {
-            if selected {
-                ui.painter().rect(
-                    rect,
-                    CornerRadius::same(4),
-                    t.purple.gamma_multiply(0.18),
-                    Stroke::new(1.0_f32, t.purple.gamma_multiply(0.65)),
-                    StrokeKind::Inside,
-                );
-            } else if resp.hovered() {
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(4), t.bg_elevated);
-            }
+            paint_list_row(ui, rect, selected, resp.hovered());
             let badge_rect = Rect::from_min_size(
                 Pos2::new(rect.left() + 3.0, rect.center().y - 7.5),
                 Vec2::new(18.0, 15.0),
@@ -943,12 +869,19 @@ fn draw_guards_section(
                 ink,
             );
             if let Some(r) = x_rect {
-                ui.painter().text(
+                let x_hovered = ui.rect_contains_pointer(r);
+                if x_hovered {
+                    ui.painter().rect_filled(
+                        r,
+                        CornerRadius::same(shell::CONTROL_RADIUS - 3),
+                        shell::CONTROL_HOVER_BG,
+                    );
+                }
+                crate::icons::paint_clear_x_icon(
+                    ui.painter(),
                     r.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "x",
-                    egui::FontId::monospace(10.5),
-                    t.muted,
+                    3.0,
+                    if x_hovered { t.ink } else { t.muted },
                 );
             }
         }

@@ -13,6 +13,7 @@ pub mod sheet;
 
 use crate::app_state::Banner;
 use crate::readiness::{Readiness, ReadinessState};
+use crate::shell::{self, TextInputOptions};
 use crate::theme::Tokens;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Pos2, Rect, RichText, Sense,
@@ -25,8 +26,12 @@ use egui_material_icons::icons::{
 use layout::EntryTier;
 use recents::{MissingAction, RecentProject, Recents};
 
-pub const HOVER_FILL: Color32 = Color32::from_rgb(0x14, 0x18, 0x22);
-pub const SELECTED_FILL: Color32 = Color32::from_rgb(0x23, 0x1E, 0x4A);
+/// Row hover fill: the kit's selectable-row hover (`CONTROL_BG`, chat `SURFACE_2`).
+pub const HOVER_FILL: Color32 = shell::CONTROL_BG;
+/// Row selected fill: the kit's selected pill (`CONTROL_SELECTED_BG`).
+pub const SELECTED_FILL: Color32 = shell::CONTROL_SELECTED_BG;
+/// Corner radius for hover/selected rows, matching `themed_selectable`.
+pub const ROW_RADIUS: u8 = shell::CONTROL_RADIUS - 1;
 pub const EMPTY_TITLE: &str = "No recent projects yet.";
 pub const EMPTY_BODY: &str =
     "Open a folder, clone a repository, or start a New Project. Projects you open appear here.";
@@ -267,10 +272,7 @@ fn actions_column(
             )
             .wrap(),
         );
-        if ui
-            .add(egui::Button::new(RichText::new("Open it").color(t.cyan)).frame(false))
-            .clicked()
-        {
+        if shell::themed_secondary_button(ui, t, "Open it", true).clicked() {
             out.push(EntryAction::OpenActive);
         }
         ui.add_space(8.0);
@@ -285,12 +287,12 @@ fn actions_column(
     };
     if enabled && resp.hovered() {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), HOVER_FILL);
+            .rect_filled(rect, CornerRadius::same(ROW_RADIUS), HOVER_FILL);
     }
     let color = if enabled {
-        t.purple
+        shell::ACCENT
     } else {
-        t.purple.gamma_multiply(0.45)
+        shell::ACCENT.gamma_multiply(0.45)
     };
     let p = ui.painter();
     p.text(
@@ -368,7 +370,7 @@ fn action_row(ui: &mut Ui, t: &Tokens, a: &ActionSpec, w: f32) -> bool {
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(4), HOVER_FILL);
+        p.rect_filled(rect, CornerRadius::same(ROW_RADIUS), HOVER_FILL);
     }
     let (icon_color, title_color) = (t.cyan, t.ink);
     p.text(
@@ -439,7 +441,7 @@ fn compact_action_grid(ui: &mut Ui, t: &Tokens, w: f32) -> Option<usize> {
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             let p = ui.painter();
             if resp.hovered() {
-                p.rect_filled(cell, CornerRadius::same(4), HOVER_FILL);
+                p.rect_filled(cell, CornerRadius::same(ROW_RADIUS), HOVER_FILL);
             }
             p.text(
                 Pos2::new(cell.min.x + 12.0, cell.center().y),
@@ -572,18 +574,15 @@ fn empty_state(ui: &mut Ui, t: &Tokens, m: &EntryModel<'_>, out: &mut Vec<EntryA
     ui.add(egui::Label::new(RichText::new(EMPTY_BODY).size(12.0).color(t.muted)).wrap());
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        if ui
-            .add(egui::Button::new(RichText::new("Open Project...").color(t.cyan)).frame(false))
-            .clicked()
-        {
+        if shell::themed_secondary_button(ui, t, "Open Project...", true).clicked() {
             out.push(EntryAction::OpenProject);
         }
-        let resp = ui
-            .add_enabled(
-                m.can_act(),
-                egui::Button::new(RichText::new("New Project").color(t.purple)).frame(false),
-            )
-            .on_disabled_hover_text(m.busy_reason());
+        let resp = shell::themed_primary_button(ui, t, "New Project", m.can_act());
+        let resp = if m.can_act() {
+            resp
+        } else {
+            resp.on_hover_text(m.busy_reason())
+        };
         if resp.clicked() {
             out.push(EntryAction::NewProject);
         }
@@ -595,7 +594,7 @@ fn badge_color(t: &Tokens, source: recents::RecentSource) -> Color32 {
         recents::RecentSource::Local | recents::RecentSource::Sandbox => t.muted,
         recents::RecentSource::Git => t.cyan,
         recents::RecentSource::Ssh => t.amber,
-        recents::RecentSource::Github => t.purple,
+        recents::RecentSource::Github => shell::ACCENT,
     }
 }
 
@@ -616,16 +615,28 @@ fn copy_text(r: &RecentProject) -> String {
     }
 }
 
-fn row_menu(ui: &mut Ui, r: &RecentProject, can_open: bool, out: &mut Vec<EntryAction>) {
-    if ui
-        .add_enabled(can_open, egui::Button::new("Open"))
-        .clicked()
-    {
+/// One full-width kit menu row (`themed_selectable`, never shown as selected).
+fn menu_item(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) -> bool {
+    ui.add_enabled_ui(enabled, |ui| {
+        shell::themed_selectable(ui, t, false, label, true)
+    })
+    .inner
+    .clicked()
+}
+
+fn row_menu(
+    ui: &mut Ui,
+    t: &Tokens,
+    r: &RecentProject,
+    can_open: bool,
+    out: &mut Vec<EntryAction>,
+) {
+    if menu_item(ui, t, "Open", can_open) {
         out.push(EntryAction::OpenRecent(r.id.clone()));
         ui.close_menu();
     }
     let pin = if r.pinned { "Unpin" } else { "Pin" };
-    if ui.button(pin).clicked() {
+    if menu_item(ui, t, pin, true) {
         out.push(EntryAction::SetPinned(r.id.clone(), !r.pinned));
         ui.close_menu();
     }
@@ -634,21 +645,39 @@ fn row_menu(ui: &mut Ui, r: &RecentProject, can_open: bool, out: &mut Vec<EntryA
         recents::Locator::Sandbox { .. } => "Copy project id",
         _ => "Copy URL",
     };
-    if ui.button(copy).clicked() {
+    if menu_item(ui, t, copy, true) {
         out.push(EntryAction::Copy(copy_text(r)));
         ui.close_menu();
     }
     if let recents::Locator::Local { path } = &r.locator {
-        if ui.button("Show in Explorer").clicked() {
+        if menu_item(ui, t, "Show in Explorer", true) {
             out.push(EntryAction::ShowInExplorer(path.clone()));
             ui.close_menu();
         }
     }
     ui.separator();
-    if ui.button("Remove from list").clicked() {
+    if menu_item(ui, t, "Remove from list", true) {
         out.push(EntryAction::Remove(r.id.clone()));
         ui.close_menu();
     }
+}
+
+/// Kit icon button placed at `rect` over an already-allocated row, without moving the cursor.
+fn row_icon_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    rect: Rect,
+    id_salt: impl std::hash::Hash,
+    tooltip: &str,
+    paint_icon: impl FnOnce(&egui::Painter, Pos2, Color32),
+) -> egui::Response {
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .id_salt(id_salt)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    shell::themed_icon_button(&mut child, t, tooltip, true, paint_icon)
 }
 
 fn recent_row(
@@ -675,14 +704,14 @@ fn recent_row(
         recents::abs_time(r.last_opened_unix),
     );
     let resp = resp.on_hover_text(tip);
-    resp.context_menu(|ui| row_menu(ui, r, can_open, out));
+    resp.context_menu(|ui| row_menu(ui, t, r, can_open, out));
     let hovered = ui.rect_contains_pointer(rect);
 
     let p = ui.painter().clone();
     if expanded {
-        p.rect_filled(rect, CornerRadius::same(4), SELECTED_FILL);
+        p.rect_filled(rect, CornerRadius::same(ROW_RADIUS), SELECTED_FILL);
     } else if hovered {
-        p.rect_filled(rect, CornerRadius::same(4), HOVER_FILL);
+        p.rect_filled(rect, CornerRadius::same(ROW_RADIUS), HOVER_FILL);
     }
     let gutter_c = Pos2::new(rect.min.x + 14.0, rect.center().y);
     if missing {
@@ -699,7 +728,7 @@ fn recent_row(
             Align2::CENTER_CENTER,
             ICON_PUSH_PIN,
             FontId::proportional(14.0),
-            t.purple,
+            shell::ACCENT,
         );
     }
 
@@ -708,33 +737,39 @@ fn recent_row(
     let line2_y = rect.min.y + row_h * 0.72;
     let mut right = rect.max.x - 8.0;
     if hovered {
-        let more =
-            Rect::from_center_size(Pos2::new(right - 12.0, rect.center().y), Vec2::splat(24.0));
+        let more = Rect::from_center_size(
+            Pos2::new(right - 12.0, rect.center().y),
+            Vec2::new(24.0, 22.0),
+        );
         let pin = more.translate(Vec2::new(-28.0, 0.0));
-        let pin_resp = ui
-            .interact(pin, ui.id().with(("recent_pin", &r.id)), Sense::click())
-            .on_hover_text(if r.pinned { "Unpin" } else { "Pin" });
-        let more_resp = ui
-            .interact(more, ui.id().with(("recent_more", &r.id)), Sense::click())
-            .on_hover_text("More");
-        p.text(
-            pin.center(),
-            Align2::CENTER_CENTER,
-            ICON_PUSH_PIN,
-            FontId::proportional(15.0),
-            if r.pinned || pin_resp.hovered() {
-                t.purple
-            } else {
-                t.muted
+        let pinned = r.pinned;
+        let pin_resp = row_icon_button(
+            ui,
+            t,
+            pin,
+            ("recent_pin", &r.id),
+            if pinned { "Unpin" } else { "Pin" },
+            |p, c, ink| {
+                let color = if pinned { shell::ACCENT } else { ink };
+                p.text(
+                    c,
+                    Align2::CENTER_CENTER,
+                    ICON_PUSH_PIN,
+                    FontId::proportional(15.0),
+                    color,
+                );
             },
         );
-        p.text(
-            more.center(),
-            Align2::CENTER_CENTER,
-            ICON_MORE_HORIZ,
-            FontId::proportional(16.0),
-            if more_resp.hovered() { t.ink } else { t.muted },
-        );
+        let more_resp =
+            row_icon_button(ui, t, more, ("recent_more", &r.id), "More", |p, c, ink| {
+                p.text(
+                    c,
+                    Align2::CENTER_CENTER,
+                    ICON_MORE_HORIZ,
+                    FontId::proportional(16.0),
+                    ink,
+                );
+            });
         if pin_resp.clicked() {
             out.push(EntryAction::SetPinned(r.id.clone(), !r.pinned));
         }
@@ -749,7 +784,7 @@ fn recent_row(
             egui::PopupCloseBehavior::CloseOnClick,
             |ui| {
                 ui.set_min_width(160.0);
-                row_menu(ui, r, can_open, out);
+                row_menu(ui, t, r, can_open, out);
             },
         );
         right = pin.min.x - 6.0;
@@ -861,15 +896,18 @@ fn missing_panel(
                 .color(t.danger),
         );
         for a in recents::missing_actions(r) {
-            let (label, color) = match a {
-                MissingAction::Locate => ("Locate...", t.cyan),
-                MissingAction::Remove => ("Remove from list", t.ink),
-                MissingAction::Cancel => ("Cancel", t.muted),
+            let clicked = match a {
+                MissingAction::Locate => {
+                    shell::themed_secondary_button(ui, t, "Locate...", true).clicked()
+                }
+                MissingAction::Remove => {
+                    shell::themed_ghost_button(ui, t, "Remove from list", true).clicked()
+                }
+                MissingAction::Cancel => {
+                    shell::themed_ghost_button(ui, t, "Cancel", true).clicked()
+                }
             };
-            if ui
-                .add(egui::Button::new(RichText::new(label).size(12.0).color(color)).frame(false))
-                .clicked()
-            {
+            if clicked {
                 match a {
                     MissingAction::Locate if flows::local::PICKER_AVAILABLE => {
                         out.push(EntryAction::LocateBrowse(r.id.clone()));
@@ -891,18 +929,22 @@ fn missing_panel(
         ui.horizontal(|ui| {
             ui.add_space(GUTTER);
             let w = (ui.available_width() - 120.0).max(80.0);
-            let resp = ui.add_sized(
-                [w, 24.0],
-                egui::TextEdit::singleline(&mut st.locate_text).hint_text("Folder path"),
-            );
+            let resp = shell::themed_text_input(
+                ui,
+                t,
+                ("entry_locate", &r.id),
+                &mut st.locate_text,
+                TextInputOptions::new("Folder path", w),
+            )
+            .text_response;
             let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let use_it = ui
-                .add_enabled(
-                    !st.locate_text.trim().is_empty(),
-                    egui::Button::new(RichText::new("Use folder").size(12.0).color(t.cyan))
-                        .frame(false),
-                )
-                .clicked();
+            let use_it = shell::themed_primary_button(
+                ui,
+                t,
+                "Use folder",
+                !st.locate_text.trim().is_empty(),
+            )
+            .clicked();
             if (submit || use_it) && !st.locate_text.trim().is_empty() {
                 out.push(EntryAction::Locate {
                     id: r.id.clone(),
@@ -961,6 +1003,7 @@ mod tests {
     struct Frame {
         texts: Vec<(String, Rect)>,
         shapes: Vec<Rect>,
+        rects: Vec<egui::epaint::RectShape>,
     }
 
     fn render_with(w: f32, h: f32, zoom: f32, m: &EntryModel<'_>, st: &mut EntryUiState) -> Frame {
@@ -998,7 +1041,12 @@ mod tests {
             }
             shapes.push(r);
         }
-        Frame { texts, shapes }
+        let rects = sheet::rect_shapes(&out.shapes);
+        Frame {
+            texts,
+            shapes,
+            rects,
+        }
     }
 
     fn render(w: f32, h: f32, m: &EntryModel<'_>) -> Frame {
@@ -1128,6 +1176,78 @@ mod tests {
         assert!(
             !f.texts.iter().any(|(s, _)| s == "Search"),
             "no search with an empty list"
+        );
+        // The hero row and the action list paint the same labels; the kit buttons are the ones
+        // sitting on a CONTROL_HEIGHT fill.
+        let on_fill = |label: &str, fill: Color32| {
+            f.texts.iter().filter(|(s, _)| s == label).any(|(_, t)| {
+                f.rects.iter().any(|r| {
+                    r.fill == fill
+                        && r.rect.contains(t.center())
+                        && (r.rect.height() - shell::CONTROL_HEIGHT).abs() < 0.5
+                })
+            })
+        };
+        assert!(
+            on_fill("New Project", shell::ACCENT),
+            "New Project is the violet kit primary"
+        );
+        assert!(
+            on_fill("Open Project...", shell::CONTROL_BG),
+            "Open Project... is a kit secondary button"
+        );
+        assert!(sheet::has_kit_frame(
+            &f.rects,
+            shell::CONTROL_BG,
+            shell::CONTROL_HEIGHT
+        ));
+    }
+
+    #[test]
+    fn missing_row_locate_uses_kit_input_and_primary() {
+        let r = ready();
+        let mut recents = Recents::default();
+        let id = recents.upsert(RecentProject {
+            id: String::new(),
+            name: "gone".into(),
+            locator: Locator::Local {
+                path: "C:\\nowhere\\gone".into(),
+            },
+            surface_url: String::new(),
+            host_project_id: None,
+            toolchain: String::new(),
+            last_opened_unix: NOW - 7200,
+            pinned: false,
+            draft: None,
+        });
+        recents.mark_missing(&id);
+        let m = model(&r, &recents);
+        let mut st = EntryUiState {
+            expanded: Some(id),
+            locating: true,
+            locate_text: "C:\\moved\\gone".into(),
+            ..Default::default()
+        };
+        let f = render_with(1280.0, 800.0, 1.0, &m, &mut st);
+        assert!(
+            sheet::has_kit_frame(&f.rects, shell::INPUT_BG, shell::CONTROL_HEIGHT),
+            "locate field is a kit input"
+        );
+        let use_folder = f
+            .texts
+            .iter()
+            .find(|(s, _)| s == "Use folder")
+            .map(|(_, r)| r.center())
+            .expect("Use folder button");
+        assert!(f
+            .rects
+            .iter()
+            .any(|r| r.fill == shell::ACCENT && r.rect.contains(use_folder)));
+        assert!(
+            f.rects
+                .iter()
+                .any(|r| r.fill == shell::CONTROL_SELECTED_BG && r.rect.height() > 30.0),
+            "the expanded row uses the kit selected fill"
         );
     }
 

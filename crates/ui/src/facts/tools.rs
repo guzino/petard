@@ -3,10 +3,14 @@
 
 //! Tools detail view and borderless JSON Schema parameter table for the Facts tab.
 
+use crate::chat::palette::{VIOLET_TEXT, VIOLET_TINT_HI};
 use crate::facts::model::{McpServerEntryDto, ToolEntryDto, ToolHealth, ToolSafetyClass};
 use crate::facts::{FactsAction, ToolAttachFilter};
+use crate::shell::{
+    themed_ghost_button, themed_secondary_button, themed_segmented_control, SegmentOption,
+};
 use crate::theme::Tokens;
-use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke, Ui, Vec2};
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Ui, Vec2};
 use serde_json::Value;
 
 /// Parsed parameter row from a JSON Schema `properties` object.
@@ -68,39 +72,16 @@ pub fn draw_tools_subfilter(
     filter: &mut ToolAttachFilter,
 ) {
     let avail_count = total_count.saturating_sub(attached_count);
+    let attached_label = format!("Attached ({attached_count})");
+    let available_label = format!("Available ({avail_count})");
+    let all_label = format!("All ({total_count})");
+    let options = [
+        SegmentOption::new(ToolAttachFilter::Attached, &attached_label),
+        SegmentOption::new(ToolAttachFilter::Available, &available_label),
+        SegmentOption::new(ToolAttachFilter::All, &all_label),
+    ];
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-        for (choice, label) in [
-            (
-                ToolAttachFilter::Attached,
-                format!("Attached ({attached_count})"),
-            ),
-            (
-                ToolAttachFilter::Available,
-                format!("Available ({avail_count})"),
-            ),
-            (ToolAttachFilter::All, format!("All ({total_count})")),
-        ] {
-            let active = *filter == choice;
-            let fill = if active {
-                t.purple.gamma_multiply(0.24)
-            } else {
-                t.bg_elevated
-            };
-            let fg = if active { t.ink } else { t.muted };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(label).size(11.0).color(fg))
-                        .fill(fill)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(0.0, 22.0)),
-                )
-                .clicked()
-            {
-                *filter = choice;
-            }
-        }
+        themed_segmented_control(ui, t, "facts_tools_subfilter", filter, &options);
     });
 }
 
@@ -134,10 +115,10 @@ pub fn draw_tool_detail(
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (btn_label, fill, fg) = if tool.attached {
-                ("Attached", t.ok.gamma_multiply(0.18), t.ok)
+            let btn_label = if tool.attached {
+                "Attached"
             } else {
-                ("Available", t.bg_elevated, t.muted)
+                "Available"
             };
             let tip = if let Some(reason) = tool.lock_reason.as_deref() {
                 reason.to_string()
@@ -148,17 +129,8 @@ pub fn draw_tool_detail(
             } else {
                 "Click to attach this tool for the current project".to_string()
             };
-            let btn = ui
-                .add_enabled(
-                    tool.toggleable,
-                    egui::Button::new(RichText::new(btn_label).size(11.0).strong().color(fg))
-                        .fill(fill)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(72.0, 24.0)),
-                )
-                .on_hover_text(&tip)
-                .on_disabled_hover_text(&tip);
+            let btn =
+                themed_secondary_button(ui, t, btn_label, tool.toggleable).on_hover_text(&tip);
             if btn.clicked() {
                 actions.push(FactsAction::ToggleToolAttach {
                     id: tool.id.clone(),
@@ -192,17 +164,7 @@ pub fn draw_tool_detail(
                             .size(11.5)
                             .color(t.amber),
                     );
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Connection Settings")
-                                    .size(11.0)
-                                    .color(t.cyan),
-                            )
-                            .frame(false),
-                        )
-                        .clicked()
-                    {
+                    if themed_ghost_button(ui, t, "Connection Settings", true).clicked() {
                         actions.push(FactsAction::OpenConnectionSettings);
                     }
                 });
@@ -250,7 +212,7 @@ pub fn draw_tool_detail(
                                 .color(t.cyan),
                         );
                         if param.required {
-                            badge_pill(ui, t.purple.gamma_multiply(0.22), t.ink, "required");
+                            badge_pill(ui, VIOLET_TINT_HI, VIOLET_TEXT, "required");
                         }
                         if !param.description.is_empty() {
                             ui.label(RichText::new(&param.description).size(11.5).color(t.muted));
@@ -261,15 +223,7 @@ pub fn draw_tool_detail(
     }
 
     ui.add_space(10.0);
-    let raw_label = if *raw_schema_open {
-        "v Raw JSON Schema"
-    } else {
-        "> Raw JSON Schema"
-    };
-    if ui
-        .add(egui::Button::new(RichText::new(raw_label).size(11.0).color(t.muted)).frame(false))
-        .clicked()
-    {
+    if crate::shell::themed_disclosure(ui, t, "Raw JSON Schema", *raw_schema_open).clicked() {
         *raw_schema_open = !*raw_schema_open;
     }
     if *raw_schema_open {
@@ -387,7 +341,7 @@ pub fn safety_colors(t: &Tokens, class: ToolSafetyClass) -> (Color32, Color32) {
         ToolSafetyClass::MutateSource | ToolSafetyClass::Exec => {
             (t.amber.gamma_multiply(0.18), t.amber)
         }
-        ToolSafetyClass::Network => (t.purple.gamma_multiply(0.20), t.purple),
+        ToolSafetyClass::Network => (VIOLET_TINT_HI, VIOLET_TEXT),
     }
 }
 

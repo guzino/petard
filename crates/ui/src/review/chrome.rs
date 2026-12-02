@@ -4,11 +4,22 @@
 //! Provenance header, derived evidence-backed VerificationBadge, clickable IR & Console
 //! evidence deep links, and the Tests & Snapshots accountability strip.
 
+use crate::chat::palette::VIOLET_TEXT;
 use crate::icons;
 use crate::review::feed::{EvidenceFlow, ProjectionViewDto, TestResultItemDto, VerificationBadge};
-use crate::review::{ReviewAction, ReviewViewState};
+use crate::review::{themed_menu_button, ReviewAction, ReviewViewState};
+use crate::shell::{
+    paint_control_border, themed_ghost_button, themed_secondary_button, themed_selectable,
+    CONTROL_BG, CONTROL_HOVER_BG, CONTROL_RADIUS,
+};
 use crate::theme::Tokens;
-use eframe::egui::{self, Align, CornerRadius, CursorIcon, Layout, RichText, Stroke, Ui, Vec2};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Response, RichText,
+    Sense, Stroke, Ui, Vec2,
+};
+
+/// Height of the compact evidence deep-link chips (same as `themed_icon_button`).
+pub const EVIDENCE_CHIP_H: f32 = 22.0;
 
 /// Returns `true` when a test ran on an older tree hash (or is explicitly marked stale).
 pub fn is_test_stale(test: &TestResultItemDto, view: &ProjectionViewDto) -> bool {
@@ -201,13 +212,16 @@ fn draw_verification_pill(
         }
     };
 
-    let resp = ui.add(
-        egui::Button::new(RichText::new(label).size(10.5).strong().color(fg))
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(68.0, 20.0)),
-    );
+    let resp = egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.set_min_width(52.0);
+            ui.label(RichText::new(label).size(10.5).strong().color(fg));
+        })
+        .response;
     let mut tip = basis.to_string();
     if let Some(mc) = model_confidence.filter(|s| !s.trim().is_empty()) {
         if !tip.is_empty() {
@@ -245,35 +259,13 @@ pub fn draw_accountability_strip(
                     ui.label(RichText::new("Evidence:").size(10.5).color(t.muted));
 
                     for chip in &view.provenance.ir_node_ids {
-                        let (fill, border, fg) = match chip.flow {
-                            EvidenceFlow::Logic => (
-                                t.purple.gamma_multiply(0.16),
-                                t.purple.gamma_multiply(0.60),
-                                t.ink,
-                            ),
-                            EvidenceFlow::Memory => (
-                                t.cyan.gamma_multiply(0.14),
-                                t.cyan.gamma_multiply(0.60),
-                                t.cyan,
-                            ),
+                        let fg = match chip.flow {
+                            EvidenceFlow::Logic => VIOLET_TEXT,
+                            EvidenceFlow::Memory => t.cyan,
                         };
-                        let resp = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(&chip.label).monospace().size(10.5).color(fg),
-                                )
-                                .fill(fill)
-                                .stroke(Stroke::new(1.0_f32, border))
-                                .corner_radius(CornerRadius::same(4))
-                                .min_size(Vec2::new(24.0, 19.0)),
-                            )
-                            .on_hover_text(format!(
-                                "{} ({})\nClick to reveal in IR Graph",
-                                chip.kind, chip.id
-                            ));
-                        if resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
+                        let resp = evidence_chip(ui, &chip.label, fg, false).on_hover_text(
+                            format!("{} ({})\nClick to reveal in IR Graph", chip.kind, chip.id),
+                        );
                         if resp.clicked() {
                             actions.push(ReviewAction::JumpToIrNode(chip.id.clone()));
                         }
@@ -294,33 +286,9 @@ pub fn draw_accountability_strip(
                         } else {
                             format!("{}\nClick to jump to op in Console", op.summary)
                         };
-                        let resp = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(label).monospace().size(10.5).color(t.cyan),
-                                )
-                                .fill(if focused {
-                                    t.cyan.gamma_multiply(0.22)
-                                } else {
-                                    t.bg_elevated
-                                })
-                                .stroke(Stroke::new(
-                                    if focused { 1.5_f32 } else { 1.0_f32 },
-                                    if focused {
-                                        t.cyan
-                                    } else {
-                                        t.cyan.gamma_multiply(0.55)
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(4))
-                                .min_size(Vec2::new(24.0, 19.0)),
-                            )
-                            .on_hover_text(hover);
+                        let resp = evidence_chip(ui, &label, t.cyan, focused).on_hover_text(hover);
                         if focused && std::mem::take(&mut state.scroll_to_evidence) {
                             resp.scroll_to_me(Some(egui::Align::Center));
-                        }
-                        if resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
                         if resp.clicked() {
                             if is_mem_op {
@@ -338,7 +306,9 @@ pub fn draw_accountability_strip(
                         }
                         if is_mem_op {
                             resp.context_menu(|ui| {
-                                if ui.button("Show in Console").clicked() {
+                                if themed_selectable(ui, t, false, "Show in Console", true)
+                                    .clicked()
+                                {
                                     actions.push(ReviewAction::JumpToConsoleOp {
                                         op_id: op.op_id.clone(),
                                         tool: op.tool.clone(),
@@ -483,14 +453,7 @@ fn draw_tests_detail_list(
                             if test.detail.is_some() {
                                 let expanded = state.expanded_test_ids.contains(&test.id) || failed;
                                 let toggle = if expanded { "hide" } else { "detail" };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(toggle).size(10.0).color(t.cyan),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .clicked()
+                                if themed_ghost_button(ui, t, toggle, true).clicked()
                                     && !state.expanded_test_ids.remove(&test.id)
                                 {
                                     state.expanded_test_ids.insert(test.id.clone());
@@ -532,14 +495,16 @@ fn draw_snapshots_controls(
             .color(t.muted),
     );
 
-    let add_snap = ui.add(
-        egui::Button::new(RichText::new("+ Snap").size(10.5).color(t.ink))
-            .fill(t.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, t.border))
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(48.0, 19.0)),
-    );
-    if add_snap.clicked() {
+    if crate::shell::themed_button_with_icon(
+        ui,
+        t,
+        Some(crate::shell::KitIcon::Plus),
+        "Snap",
+        crate::shell::ButtonVariant::Secondary,
+        true,
+    )
+    .clicked()
+    {
         state.open_snapshot_form(view.revision);
     }
 
@@ -550,36 +515,44 @@ fn draw_snapshots_controls(
         } else {
             "No snapshots available to restore"
         };
-        ui.add_enabled(
-            false,
-            egui::Button::new(RichText::new("Restore").size(10.5).color(t.muted))
-                .fill(t.bg_elevated)
-                .stroke(Stroke::new(1.0_f32, t.border.gamma_multiply(0.6)))
-                .corner_radius(CornerRadius::same(4))
-                .min_size(Vec2::new(88.0, 22.0)),
-        )
-        .on_disabled_hover_text(tip);
+        themed_secondary_button(ui, t, "Restore", false).on_hover_text(tip);
     } else {
-        ui.allocate_ui_with_layout(
-            Vec2::new(88.0, 22.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.menu_button(RichText::new("Restore").size(10.5).color(t.ink), |ui| {
-                    for snap in &view.snapshots {
-                        let item = if snap.note.is_empty() {
-                            format!("{} (IR v{})", snap.id, snap.ir_version)
-                        } else {
-                            format!("{} - {}", snap.id, truncate_chars(&snap.note, 36))
-                        };
-                        if ui.button(item).clicked() {
-                            state.request_restore_confirm(snap.id.clone());
-                            ui.close_menu();
-                        }
-                    }
-                });
-            },
-        );
+        themed_menu_button(ui, t, "review_snapshot_restore", "Restore", true, |ui| {
+            for snap in &view.snapshots {
+                let item = if snap.note.is_empty() {
+                    format!("{} (IR v{})", snap.id, snap.ir_version)
+                } else {
+                    format!("{} - {}", snap.id, truncate_chars(&snap.note, 36))
+                };
+                if themed_selectable(ui, t, false, &item, true).clicked() {
+                    state.request_restore_confirm(snap.id.clone());
+                }
+            }
+        });
     }
+}
+
+/// Compact evidence deep-link chip in the control language: control fill, 1 pt control border
+/// (violet when `focused`), monospace label tinted by evidence flow.
+fn evidence_chip(ui: &mut Ui, label: &str, fg: Color32, focused: bool) -> Response {
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_string(), FontId::monospace(10.5), fg));
+    let size = Vec2::new((galley.size().x + 16.0).max(24.0), EVIDENCE_CHIP_H);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let fill = if hovered {
+            CONTROL_HOVER_BG
+        } else {
+            CONTROL_BG
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(CONTROL_RADIUS), fill);
+        paint_control_border(ui, rect, hovered, focused || resp.has_focus());
+        let text_pos = rect.center() - galley.size() * 0.5;
+        ui.painter().galley(text_pos, galley, fg);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Pure guard: snapshot restore is blocked while a live debuggee target is attached or when no

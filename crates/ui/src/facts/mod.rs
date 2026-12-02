@@ -13,12 +13,14 @@ pub mod model;
 pub mod tools;
 pub mod viewer;
 
-use crate::shell::{island_frame, themed_search_input, SHELL_GUTTER_X, SHELL_GUTTER_Y};
+use crate::shell::{
+    island_frame, themed_dropdown, themed_primary_button, themed_search_input,
+    themed_secondary_button, themed_selectable, DropdownOption, SHELL_GUTTER_X, SHELL_GUTTER_Y,
+};
 use crate::theme::Tokens;
 use editor::{DeleteConfirmState, FactDraft, NewFactDraft};
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Key, Layout, Margin, Rect, RichText, Sense, Stroke, Ui,
-    UiBuilder, Vec2,
+    self, Align, CornerRadius, Key, Layout, Margin, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
 };
 use layout::{compute_layout, FactsTier};
 use live::{FactsLiveFeed, FactsLoadState};
@@ -782,6 +784,31 @@ fn reconcile_selection(state: &mut FactsViewState) {
     }
 }
 
+/// `themed_dropdown` over a fixed enum set, keyed by each variant's display label.
+pub(crate) fn labeled_dropdown<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    t: &Tokens,
+    id_salt: impl std::hash::Hash,
+    current: &mut T,
+    all: &[T],
+    label: fn(T) -> &'static str,
+    width: f32,
+) -> bool {
+    let options: Vec<DropdownOption<'static>> = all
+        .iter()
+        .map(|&v| DropdownOption::new(label(v), label(v)))
+        .collect();
+    let mut selected = label(*current).to_string();
+    let changed = themed_dropdown(ui, t, id_salt, &mut selected, &options, width).changed;
+    match all.iter().find(|&&v| label(v) == selected) {
+        Some(&picked) if changed => {
+            *current = picked;
+            true
+        }
+        _ => false,
+    }
+}
+
 fn draw_live_status_island(
     ui: &mut Ui,
     t: &Tokens,
@@ -807,21 +834,7 @@ fn draw_live_status_island(
     }
     if show_retry {
         ui.add_space(10.0);
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Retry Rescan")
-                        .size(11.5)
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(t.purple_deep)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(108.0, 26.0)),
-            )
-            .clicked()
-        {
+        if themed_primary_button(ui, t, "Retry Rescan", true).clicked() {
             actions.push(FactsAction::Rescan);
         }
     }
@@ -844,21 +857,7 @@ fn draw_empty_repo_island(ui: &mut Ui, t: &Tokens, actions: &mut Vec<FactsAction
         .color(t.muted),
     );
     ui.add_space(10.0);
-    if ui
-        .add(
-            egui::Button::new(
-                RichText::new("Rescan Repository")
-                    .size(11.5)
-                    .strong()
-                    .color(Color32::WHITE),
-            )
-            .fill(t.purple_deep)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(5))
-            .min_size(Vec2::new(136.0, 26.0)),
-        )
-        .clicked()
-    {
+    if themed_primary_button(ui, t, "Rescan Repository", true).clicked() {
         actions.push(FactsAction::Rescan);
     }
 }
@@ -875,24 +874,7 @@ fn draw_header_actions(
         let detected_n = state.index.unignored_detected_count();
         if detected_n > 0 {
             let active = state.state_filter == FactsStateFilter::Unimported;
-            let fill = if active {
-                t.amber.gamma_multiply(0.28)
-            } else {
-                t.amber.gamma_multiply(0.16)
-            };
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(format!("Detected ({detected_n})"))
-                            .size(11.0)
-                            .strong()
-                            .color(t.amber),
-                    )
-                    .fill(fill)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(5))
-                    .min_size(Vec2::new(0.0, 24.0)),
-                )
+            if themed_selectable(ui, t, active, &format!("Detected ({detected_n})"), false)
                 .on_hover_text("Filter to unimported IDE files detected in this repository")
                 .clicked()
             {
@@ -917,28 +899,7 @@ fn draw_header_actions(
                 "Compiled".to_string()
             };
             let active = state.compiled_preview_open;
-            let fill = if active {
-                t.purple.gamma_multiply(0.24)
-            } else if demoted_n > 0 {
-                t.amber.gamma_multiply(0.16)
-            } else {
-                t.bg_elevated
-            };
-            let fg = if demoted_n > 0 && !active {
-                t.amber
-            } else if active {
-                t.ink
-            } else {
-                t.muted
-            };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(label).size(11.0).color(fg))
-                        .fill(fill)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(0.0, 24.0)),
-                )
+            if themed_selectable(ui, t, active, &label, false)
                 .on_hover_text("Inspect the compiled prompt section and budget usage")
                 .clicked()
             {
@@ -951,21 +912,16 @@ fn draw_header_actions(
         };
 
     let draw_new = |ui: &mut Ui, state: &mut FactsViewState| {
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new("+ New")
-                        .size(11.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(t.purple_deep)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(0.0, 24.0)),
-            )
-            .on_hover_text("Create a new guideline, rule, or command (Ctrl+N)")
-            .clicked()
+        if crate::shell::themed_button_with_icon(
+            ui,
+            t,
+            Some(crate::shell::KitIcon::Plus),
+            "New",
+            crate::shell::ButtonVariant::Primary,
+            true,
+        )
+        .on_hover_text("Create a new guideline, rule, or command (Ctrl+N)")
+        .clicked()
         {
             state.open_new_item_strip();
         }
@@ -977,15 +933,7 @@ fn draw_header_actions(
         } else {
             "Rescan"
         };
-        if ui
-            .add_enabled(
-                !rescan_inflight,
-                egui::Button::new(RichText::new(label).size(11.0).color(t.muted))
-                    .fill(t.bg_elevated)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(5))
-                    .min_size(Vec2::new(0.0, 24.0)),
-            )
+        if themed_secondary_button(ui, t, label, !rescan_inflight)
             .on_hover_text("Rescan repository guidelines, rules, commands, and MCP configs")
             .clicked()
         {
@@ -1060,21 +1008,7 @@ fn draw_header_island(
                         .size(11.5)
                         .color(t.amber),
                     );
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Trust Repo")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(t.purple_deep)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(0.0, 22.0)),
-                        )
-                        .clicked()
-                    {
+                    if themed_primary_button(ui, t, "Trust Repo", true).clicked() {
                         actions.push(FactsAction::TrustRepo);
                     }
                 });
@@ -1090,53 +1024,31 @@ fn draw_header_island(
             (FactsKindFilter::Group(FactsGroup::Tools), "Tools"),
         ] {
             let active = state.kind_filter == choice;
-            let fill = if active {
-                t.purple.gamma_multiply(0.24)
-            } else {
-                t.bg_elevated
-            };
-            let fg = if active { t.ink } else { t.muted };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(label).size(11.0).color(fg))
-                        .fill(fill)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(0.0, 24.0)),
-                )
-                .clicked()
-            {
+            if themed_selectable(ui, t, active, label, false).clicked() {
                 state.kind_filter = choice;
             }
         }
     };
 
     let draw_dropdowns = |ui: &mut Ui, state: &mut FactsViewState| {
-        egui::ComboBox::from_id_salt("facts_source_filter")
-            .selected_text(
-                RichText::new(state.source_filter.label())
-                    .size(11.0)
-                    .color(t.muted),
-            )
-            .width(108.0)
-            .show_ui(ui, |ui| {
-                for src in FactsSourceFilter::ALL {
-                    ui.selectable_value(&mut state.source_filter, src, src.label());
-                }
-            });
-
-        egui::ComboBox::from_id_salt("facts_state_filter")
-            .selected_text(
-                RichText::new(state.state_filter.label())
-                    .size(11.0)
-                    .color(t.muted),
-            )
-            .width(100.0)
-            .show_ui(ui, |ui| {
-                for st in FactsStateFilter::ALL {
-                    ui.selectable_value(&mut state.state_filter, st, st.label());
-                }
-            });
+        labeled_dropdown(
+            ui,
+            t,
+            "facts_source_filter",
+            &mut state.source_filter,
+            &FactsSourceFilter::ALL,
+            FactsSourceFilter::label,
+            108.0,
+        );
+        labeled_dropdown(
+            ui,
+            t,
+            "facts_state_filter",
+            &mut state.state_filter,
+            &FactsStateFilter::ALL,
+            FactsStateFilter::label,
+            100.0,
+        );
     };
 
     let draw_search = |ui: &mut Ui, query: &mut String, width: f32| {
@@ -1148,7 +1060,7 @@ fn draw_header_island(
     };
 
     // Row 2: Themed search field + kind chips + source/state filters.
-    // Split onto two rows below 760 pt so ComboBoxes never overshoot the island width.
+    // Split onto two rows below 760 pt so the dropdowns never overshoot the island width.
     if ui.available_width() >= 760.0 {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
@@ -1189,7 +1101,7 @@ mod tests {
     use crate::facts::model::{FactKind, FactsIndexReply, FactsWsEvent};
     use crate::facts::tools::extract_schema_params;
     use crate::shell::ISLAND_RADIUS;
-    use eframe::egui::{Pos2, Shape};
+    use eframe::egui::{Color32, Pos2, Shape, Stroke};
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
 
@@ -2200,5 +2112,172 @@ mod tests {
             }
             assert!(lines.is_empty(), "expected zero 1 px divider lines");
         }
+    }
+
+    fn painted_rects(
+        w: f32,
+        mut draw: impl FnMut(&mut Ui, &Tokens),
+    ) -> Vec<egui::epaint::RectShape> {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 900.0));
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| draw(ui, &t));
+                },
+            ));
+        }
+        out.unwrap()
+            .shapes
+            .into_iter()
+            .filter_map(|cs| match cs.shape {
+                Shape::Rect(rs) => Some(rs),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_no_legacy_control_fills(rects: &[egui::epaint::RectShape], t: &Tokens) {
+        let legacy = [
+            t.purple_deep,
+            t.purple.gamma_multiply(0.24),
+            Color32::from_rgb(0x11, 0x15, 0x1E),
+        ];
+        for rs in rects {
+            assert!(
+                !legacy.contains(&rs.fill),
+                "legacy control fill {:?} at {:?}",
+                rs.fill,
+                rs.rect
+            );
+        }
+    }
+
+    fn is_control_frame(rs: &egui::epaint::RectShape) -> bool {
+        rs.corner_radius == CornerRadius::same(crate::shell::CONTROL_RADIUS)
+            && (rs.rect.height() - crate::shell::CONTROL_HEIGHT).abs() < 0.01
+    }
+
+    #[test]
+    fn new_fact_strip_and_item_editor_use_chat_control_kit() {
+        use crate::shell::{ACCENT, CONTROL_BG, CONTROL_BORDER, INPUT_BG};
+        let t = Tokens::default();
+        let mut draft = NewFactDraft {
+            kind: FactKind::Rule,
+            slug: "rust-safety".into(),
+            ..Default::default()
+        };
+        let rects = painted_rects(900.0, |ui, t| {
+            let mut actions = Vec::new();
+            editor::draw_new_fact_strip(ui, t, &mut draft, false, &mut actions);
+        });
+        assert_no_legacy_control_fills(&rects, &t);
+        assert!(
+            rects
+                .iter()
+                .any(|rs| rs.fill == INPUT_BG && is_control_frame(rs)),
+            "single-line inputs sit on INPUT_BG at CONTROL_HEIGHT"
+        );
+        assert!(
+            rects
+                .iter()
+                .any(|rs| rs.fill == INPUT_BG && rs.rect.height() > crate::shell::CONTROL_HEIGHT),
+            "Markdown body uses the themed text area"
+        );
+        assert!(
+            rects
+                .iter()
+                .any(|rs| rs.fill == CONTROL_BG && is_control_frame(rs)),
+            "kind selector / apply-mode dropdown use CONTROL_BG"
+        );
+        assert!(
+            rects
+                .iter()
+                .any(|rs| rs.fill == ACCENT && is_control_frame(rs)),
+            "Create is the single violet primary action"
+        );
+        assert!(
+            rects.iter().any(|rs| rs.stroke.color == CONTROL_BORDER
+                && rs.stroke.width == 1.0
+                && rs.corner_radius == CornerRadius::same(crate::shell::CONTROL_RADIUS)),
+            "controls carry the 1 pt chat border"
+        );
+
+        let state = FactsViewState::default();
+        let item = state
+            .index
+            .items
+            .iter()
+            .find(|i| i.kind == FactKind::Rule)
+            .expect("rule item")
+            .clone();
+        let mut item_draft = FactDraft::from_item(&item);
+        item_draft.body.push_str("\nedited");
+        let rects = painted_rects(900.0, |ui, t| {
+            let mut actions = Vec::new();
+            editor::draw_item_editor(ui, t, &item, &mut item_draft, false, &mut actions);
+        });
+        assert_no_legacy_control_fills(&rects, &t);
+        assert!(rects
+            .iter()
+            .any(|rs| rs.fill == ACCENT && is_control_frame(rs)));
+        assert!(rects
+            .iter()
+            .any(|rs| rs.fill == INPUT_BG && is_control_frame(rs)));
+    }
+
+    #[test]
+    fn header_and_index_list_use_chat_control_kit() {
+        use crate::shell::{ACCENT, CONTROL_BG, CONTROL_SELECTED_BG};
+        let t = Tokens::default();
+        let mut state = FactsViewState::default();
+        let rects = painted_rects(1000.0, |ui, t| {
+            let mut actions = Vec::new();
+            draw_header_island(ui, t, &mut state, false, &mut actions);
+        });
+        assert_no_legacy_control_fills(&rects, &t);
+        assert!(
+            rects
+                .iter()
+                .any(|rs| rs.fill == ACCENT && is_control_frame(rs)),
+            "New (plus icon) renders as the violet primary button"
+        );
+        assert!(
+            rects
+                .iter()
+                .filter(|rs| rs.fill == CONTROL_BG && is_control_frame(rs))
+                .count()
+                >= 3,
+            "Rescan and both filter dropdowns render as CONTROL_BG controls"
+        );
+        let selected_chip = rects
+            .iter()
+            .filter(|rs| rs.fill == CONTROL_SELECTED_BG)
+            .count();
+        assert!(
+            selected_chip >= 1,
+            "active kind chip uses CONTROL_SELECTED_BG"
+        );
+
+        let selected_id = state.index.items[0].id.clone();
+        state.selected = Some(FactsSelection::Item(selected_id));
+        let rects = painted_rects(320.0, |ui, t| {
+            list::draw_index_list(ui, t, &mut state);
+        });
+        assert_no_legacy_control_fills(&rects, &t);
+        assert!(
+            rects
+                .iter()
+                .any(|rs| rs.fill == CONTROL_SELECTED_BG && (rs.rect.height() - 36.0).abs() < 0.01),
+            "selected index row uses CONTROL_SELECTED_BG"
+        );
     }
 }

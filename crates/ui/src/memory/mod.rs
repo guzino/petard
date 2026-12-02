@@ -21,12 +21,16 @@ pub mod live;
 pub mod rail;
 mod view;
 
+use crate::chat::palette;
 use crate::icons;
+use crate::shell::{
+    self, ButtonVariant, DropdownOption, SegmentOption, TextInputOptions, CONTROL_HEIGHT,
+};
 use crate::shortcuts;
 use crate::theme::Tokens;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Pos2, Rect, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
+    ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use feed::{
     extract_hex_addr, format_addr_compact, format_bytes, MemoryLifecycle, MemoryModel,
@@ -37,7 +41,8 @@ use live::LiveFeed;
 use std::collections::HashSet;
 pub use view::DrawerTab;
 
-/// Egui id of the go-to input, focused by `Ctrl+G`.
+/// Id salt of the go-to input, focused by `Ctrl+G`. The kit input scopes it to its parent
+/// `Ui`; the resolved id is kept in [`MemoryViewState::goto_edit_id`].
 pub const GOTO_INPUT_ID: &str = "memory_goto_input";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -187,6 +192,8 @@ pub struct MemoryViewState {
     pub op_filter: ledger::OpFilter,
     /// A jump moved the cursor; the Go-to text follows it unless the field is being typed in.
     pub goto_sync: bool,
+    /// Resolved egui id of the Go-to text field (set each frame the bar is drawn).
+    pub goto_edit_id: Option<egui::Id>,
     /// Hex window of the last frame, reused while live maps are momentarily absent.
     pub last_window: Option<(u64, u64, Option<MemoryRegionItem>)>,
 }
@@ -228,12 +235,19 @@ impl Default for MemoryViewState {
             dismiss_guard_status: false,
             op_filter: ledger::OpFilter::All,
             goto_sync: false,
+            goto_edit_id: None,
             last_window: None,
         }
     }
 }
 
 impl MemoryViewState {
+    /// Whether the Go-to field holds keyboard focus.
+    pub fn goto_has_focus(&self, ctx: &egui::Context) -> bool {
+        self.goto_edit_id
+            .is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
+    }
+
     /// Moves the hex cursor to `addr`, recording Back history (a jump to the current address
     /// records nothing, so pointer loops stay bounded).
     pub fn jump_to(&mut self, addr: u64) {
@@ -966,30 +980,40 @@ fn draw_target_picker(
     if live.targets.len() < 2 {
         return;
     }
-    let label = |tg: &api::TargetDto| format!("pid {} {} ({})", tg.pid, tg.program, tg.state);
-    let current = live
+    let labels: Vec<(String, String)> = live
+        .targets
+        .iter()
+        .map(|tg| {
+            (
+                tg.target_id.clone(),
+                format!("pid {} {} ({})", tg.pid, tg.program, tg.state),
+            )
+        })
+        .collect();
+    let options: Vec<DropdownOption<'_>> = labels
+        .iter()
+        .map(|(id, label)| DropdownOption::new(id, label))
+        .collect();
+    // An unknown value renders as itself, which doubles as the placeholder.
+    let mut selected = live
         .target
         .as_ref()
-        .map(label)
-        .unwrap_or_else(|| "Select target".into());
+        .map_or_else(|| "Select target".to_string(), |c| c.target_id.clone());
     ui.horizontal(|ui| {
         ui.set_max_width(avail_w);
-        egui::ComboBox::from_id_salt("memory_target_picker")
-            .width((avail_w - 16.0).clamp(140.0, 320.0))
-            .selected_text(RichText::new(current).monospace().size(11.0).color(t.ink))
-            .show_ui(ui, |ui| {
-                for tg in &live.targets {
-                    let sel = live
-                        .target
-                        .as_ref()
-                        .is_some_and(|c| c.target_id == tg.target_id);
-                    if ui.selectable_label(sel, label(tg)).clicked() {
-                        state.chosen_target = Some(tg.target_id.clone());
-                        state.hex = hex::HexState::default();
-                        state.nav = anchors::NavHistory::default();
-                    }
-                }
-            });
+        let picked = shell::themed_dropdown(
+            ui,
+            t,
+            "memory_target_picker",
+            &mut selected,
+            &options,
+            (avail_w - 16.0).clamp(140.0, 320.0),
+        );
+        if picked.changed {
+            state.chosen_target = Some(selected.clone());
+            state.hex = hex::HexState::default();
+            state.nav = anchors::NavHistory::default();
+        }
     });
 }
 
@@ -1007,7 +1031,7 @@ fn draw_header_strip(
 
     // Reserve fixed LTR control cluster width on the right so the title/badge never wrap.
     let controls_w = if layout.tier == MemoryTier::Compact {
-        132.0
+        140.0
     } else {
         178.0
     };
@@ -1018,7 +1042,7 @@ fn draw_header_strip(
         ui.spacing_mut().item_spacing.x = 6.0;
 
         ui.allocate_ui_with_layout(
-            Vec2::new(left_w, 24.0),
+            Vec2::new(left_w, CONTROL_HEIGHT),
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.set_max_width(left_w);
@@ -1049,44 +1073,16 @@ fn draw_header_strip(
 
         // Explicit LTR control cluster on right.
         ui.allocate_ui_with_layout(
-            Vec2::new(controls_w, 24.0),
+            Vec2::new(controls_w, CONTROL_HEIGHT),
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for (mode, label) in [
-                    (MemoryViewMode::Hex, "Hex"),
-                    (MemoryViewMode::Regions, "Regions"),
-                ] {
-                    let active = state.mode == mode;
-                    let btn = egui::Button::new(RichText::new(label).size(11.0).color(if active {
-                        t.ink
-                    } else {
-                        t.muted
-                    }))
-                    .fill(if active {
-                        t.purple.gamma_multiply(0.22)
-                    } else {
-                        t.bg_elevated
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if active {
-                            t.purple.gamma_multiply(0.7)
-                        } else {
-                            t.border.gamma_multiply(0.55)
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(4))
-                    .min_size(Vec2::new(0.0, 22.0));
-                    if ui
-                        .add(btn)
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Cycle view mode (T)")
-                        .clicked()
-                    {
-                        state.mode = mode;
-                    }
-                }
+                let modes = [
+                    SegmentOption::new(MemoryViewMode::Hex, "Hex").tooltip("Cycle view mode (T)"),
+                    SegmentOption::new(MemoryViewMode::Regions, "Regions")
+                        .tooltip("Cycle view mode (T)"),
+                ];
+                shell::themed_segmented_control(ui, t, "memory_view_mode", &mut state.mode, &modes);
 
                 if layout.tier != MemoryTier::Compact {
                     let rail_btn = small_toggle_btn(ui, t, "[", state.rail_open)
@@ -1156,44 +1152,28 @@ fn draw_lifecycle_banner(
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    let (label, color) = match (sent, *post) {
-                        (true, false) => ("Approve sent", t.muted),
-                        (false, false) => ("Approve (F10)", t.ink),
-                        (true, true) => ("Continue sent", t.muted),
-                        (false, true) => ("Continue (F10)", t.ink),
+                    let label = match (sent, *post) {
+                        (true, false) => "Approve sent",
+                        (false, false) => "Approve (F10)",
+                        (true, true) => "Continue sent",
+                        (false, true) => "Continue (F10)",
                     };
                     let hover = if *post {
                         "The write already ran; continue to the next step"
                     } else {
                         "Run this one write and pause again (once per pause)"
                     };
-                    let approve = egui::Button::new(RichText::new(label).size(10.5).color(color))
-                        .fill(t.amber.gamma_multiply(0.18))
-                        .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.8)))
-                        .corner_radius(CornerRadius::same(4));
-                    if ui
-                        .add_enabled(!sent, approve)
+                    if shell::themed_primary_button(ui, t, label, !sent)
                         .on_hover_text(hover)
                         .clicked()
                     {
                         actions.push(MemoryAction::ApproveGate);
                     }
-                    let stop = egui::Button::new(
-                        RichText::new("Stop (Shift+F5)").size(10.5).color(t.danger),
-                    )
-                    .fill(t.bg_elevated)
-                    .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.6)))
-                    .corner_radius(CornerRadius::same(4));
-                    if ui.add(stop).clicked() {
+                    if shell::themed_danger_button(ui, t, "Stop (Shift+F5)", true).clicked() {
                         actions.push(MemoryAction::StopRun);
                     }
                     if let Some(a) = *addr {
-                        let btn =
-                            egui::Button::new(RichText::new("Inspect").size(10.5).color(t.ink))
-                                .fill(t.bg_elevated)
-                                .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.5)))
-                                .corner_radius(CornerRadius::same(4));
-                        if ui.add(btn).clicked() {
+                        if shell::themed_secondary_button(ui, t, "Inspect", true).clicked() {
                             state.selection = MemorySelection::PendingGate;
                             let len = preview.as_ref().map_or(1, |p| p.len as u64);
                             state.select_span(a, len);
@@ -1205,7 +1185,7 @@ fn draw_lifecycle_banner(
         MemoryLifecycle::Running { pid, program } => {
             let epoch = lf.version.as_ref().map(|v| v.epoch);
             banner_strip(ui, avail_w, t.amber, |ui| {
-                let btns_w = if lf.feed.is_some() { 170.0 } else { 70.0 };
+                let btns_w = if lf.feed.is_some() { 176.0 } else { 92.0 };
                 let text_w = (avail_w - 18.0 - 16.0 - btns_w).max(60.0);
                 let msg = match epoch {
                     Some(e) if state.peek_live => {
@@ -1223,12 +1203,7 @@ fn draw_lifecycle_banner(
                     egui::Label::new(RichText::new(&msg).size(11.5).color(t.amber)).truncate(),
                 )
                 .on_hover_text(&msg);
-                let pause = egui::Button::new(RichText::new("Pause (F6)").size(10.5).color(t.ink))
-                    .fill(t.bg_elevated)
-                    .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.7)))
-                    .corner_radius(CornerRadius::same(4));
-                if ui
-                    .add(pause)
+                if shell::themed_primary_button(ui, t, "Pause (F6)", true)
                     .on_hover_text("Interrupt the target for a consistent epoch")
                     .clicked()
                 {
@@ -1240,12 +1215,7 @@ fn draw_lifecycle_banner(
                     } else {
                         "Peek live"
                     };
-                    let peek = egui::Button::new(RichText::new(label).size(10.5).color(t.amber))
-                        .fill(t.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.45)))
-                        .corner_radius(CornerRadius::same(4));
-                    if ui
-                        .add(peek)
+                    if shell::themed_secondary_button(ui, t, label, true)
                         .on_hover_text("One torn read of the visible bytes without pausing")
                         .clicked()
                     {
@@ -1279,16 +1249,8 @@ fn draw_lifecycle_banner(
                 )
                 .on_hover_text(&msg);
                 if writes > 0 {
-                    let btn = egui::Button::new(
-                        RichText::new(format!("{writes} diff(s)"))
-                            .size(10.5)
-                            .color(t.amber),
-                    )
-                    .fill(t.bg_elevated)
-                    .stroke(Stroke::new(1.0_f32, t.amber.gamma_multiply(0.45)))
-                    .corner_radius(CornerRadius::same(4));
-                    if ui
-                        .add(btn)
+                    let label = format!("{writes} diff(s)");
+                    if shell::themed_secondary_button(ui, t, &label, true)
                         .on_hover_text("List agent writes with their before -> after bytes")
                         .clicked()
                     {
@@ -1311,12 +1273,7 @@ fn draw_lifecycle_banner(
                     )
                     .truncate(),
                 );
-                let btn =
-                    egui::Button::new(RichText::new("Connection settings").size(10.5).color(t.ink))
-                        .fill(t.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.6)))
-                        .corner_radius(CornerRadius::same(4));
-                if ui.add(btn).clicked() {
+                if shell::themed_secondary_button(ui, t, "Connection settings", true).clicked() {
                     actions.push(MemoryAction::OpenConnectionSettings);
                 }
             });
@@ -1330,9 +1287,10 @@ fn draw_lifecycle_banner(
                 egui::Label::new(RichText::new(&notice).monospace().size(11.0).color(t.cyan))
                     .truncate(),
             );
-            let clear =
-                egui::Button::new(RichText::new("x").size(10.5).color(t.muted)).frame(false);
-            if ui.add(clear).on_hover_text("Dismiss (Esc)").clicked() {
+            let clear = shell::themed_icon_button(ui, t, "Dismiss (Esc)", true, |p, c, color| {
+                icons::paint_clear_x_icon(p, c, 3.2, color)
+            });
+            if clear.clicked() {
                 state.deep_link_banner = None;
             }
         });
@@ -1364,6 +1322,26 @@ pub fn post_mortem_text(model: &MemoryModel, pid: &str, program: &str, op_count:
 }
 
 /// Multi-line banner (Mutation Gate) in the same flat accent style as [`banner_strip`].
+/// Fill for a selectable list row in the chat language (same as `themed_selectable`), or
+/// `None` when the row is at rest.
+pub(crate) fn list_row_fill(selected: bool, hovered: bool) -> Option<Color32> {
+    if selected {
+        Some(shell::CONTROL_SELECTED_BG)
+    } else if hovered {
+        Some(shell::CONTROL_BG)
+    } else {
+        None
+    }
+}
+
+/// Paints a selectable list row background (regions, ops, guards).
+pub(crate) fn paint_list_row(ui: &Ui, rect: Rect, selected: bool, hovered: bool) {
+    if let Some(fill) = list_row_fill(selected, hovered) {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(shell::CONTROL_RADIUS - 1), fill);
+    }
+}
+
 fn banner_block(ui: &mut Ui, avail_w: f32, accent: Color32, content: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(accent.gamma_multiply(0.10))
@@ -1432,37 +1410,84 @@ fn draw_compact_selector(
 
     ui.horizontal(|ui| {
         ui.set_width(avail_w);
-        egui::ComboBox::from_id_salt("memory_compact_selector")
-            .width((avail_w - 16.0).max(140.0))
-            .selected_text(
-                RichText::new(selected_label)
-                    .monospace()
-                    .size(11.0)
-                    .color(t.ink),
-            )
-            .show_ui(ui, |ui| {
-                ui.label(RichText::new("REGIONS").size(10.0).color(t.muted));
-                for r in &model.regions {
-                    let lbl = format!("{} {} ({})", r.group, r.perms, format_bytes(r.size));
-                    let sel =
-                        matches!(&state.selection, MemorySelection::Region(id) if id == &r.id);
-                    if ui.selectable_label(sel, lbl).clicked() {
-                        state.select_region(r);
-                    }
-                }
-                if !model.ops.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new("AGENT OPS").size(10.0).color(t.muted));
-                    for op in model.ops.iter().take(12) {
-                        let lbl = format!("[{}] {}", op.kind.short_tag(), op.summary);
-                        let sel =
-                            matches!(&state.selection, MemorySelection::Op(k) if k == &op.key);
-                        if ui.selectable_label(sel, lbl).clicked() {
-                            state.select_op(op);
+        let w = (avail_w - 16.0).max(140.0);
+        let popup_id = ui.make_persistent_id("memory_compact_selector");
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, CONTROL_HEIGHT), Sense::click());
+        if resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+        }
+        let open = ui.memory(|m| m.is_popup_open(popup_id));
+        if ui.is_rect_visible(rect) {
+            let hovered = resp.hovered();
+            let fill = if hovered && !open {
+                shell::CONTROL_HOVER_BG
+            } else {
+                shell::CONTROL_BG
+            };
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(shell::CONTROL_RADIUS), fill);
+            shell::paint_control_border(ui, rect, hovered, open || resp.has_focus());
+            let text_clip = Rect::from_min_max(
+                rect.min + Vec2::new(10.0, 0.0),
+                Pos2::new(rect.right() - 24.0, rect.bottom()),
+            );
+            ui.painter().with_clip_rect(text_clip).text(
+                Pos2::new(text_clip.left(), rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                &selected_label,
+                egui::FontId::monospace(11.0),
+                t.ink,
+            );
+            icons::paint_chevron(
+                ui.painter(),
+                Pos2::new(rect.right() - 13.0, rect.center().y),
+                if open {
+                    icons::ChevronDir::Up
+                } else {
+                    icons::ChevronDir::Down
+                },
+                7.0,
+                if open || hovered { t.ink } else { t.muted },
+            );
+        }
+        let resp = resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(&selected_label);
+        egui::popup_below_widget(
+            ui,
+            popup_id,
+            &resp,
+            egui::PopupCloseBehavior::CloseOnClick,
+            |ui| {
+                ui.set_min_width(w - 12.0);
+                ScrollArea::vertical()
+                    .id_salt("memory_compact_selector_list")
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(RichText::new("REGIONS").size(10.0).color(t.muted));
+                        for r in &model.regions {
+                            let lbl =
+                                format!("{} {} ({})", r.group, r.perms, format_bytes(r.size));
+                            let sel = matches!(&state.selection, MemorySelection::Region(id) if id == &r.id);
+                            if shell::themed_selectable(ui, t, sel, &lbl, true).clicked() {
+                                state.select_region(r);
+                            }
                         }
-                    }
-                }
-            });
+                        if !model.ops.is_empty() {
+                            ui.separator();
+                            ui.label(RichText::new("AGENT OPS").size(10.0).color(t.muted));
+                            for op in model.ops.iter().take(12) {
+                                let lbl = format!("[{}] {}", op.kind.short_tag(), op.summary);
+                                let sel = matches!(&state.selection, MemorySelection::Op(k) if k == &op.key);
+                                if shell::themed_selectable(ui, t, sel, &lbl, true).clicked() {
+                                    state.select_op(op);
+                                }
+                            }
+                        }
+                    });
+            },
+        );
     });
 }
 
@@ -1585,18 +1610,7 @@ fn draw_regions_table(
                         ui.allocate_exact_size(Vec2::new(row_w, 22.0), Sense::click());
                     report.record("canvas", col_rect, rect);
                     if ui.is_rect_visible(rect) {
-                        if selected {
-                            ui.painter().rect(
-                                rect,
-                                CornerRadius::same(4),
-                                t.purple.gamma_multiply(0.18),
-                                Stroke::new(1.0_f32, t.purple.gamma_multiply(0.65)),
-                                StrokeKind::Inside,
-                            );
-                        } else if resp.hovered() {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(4), t.bg_elevated);
-                        }
+                        paint_list_row(ui, rect, selected, resp.hovered());
 
                         // Fixed columns: address (106 px) | perms (38 px) | size (58 px) | path (remaining, clipped).
                         let mut x = rect.left() + 4.0;
@@ -1829,14 +1843,35 @@ fn draw_drawer_content(
                 line(ui, report, &counts, t.muted, false);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    if drawer_action_btn(ui, t, "Show in IR", t.purple, col_rect, report) {
+                    if drawer_action_btn(
+                        ui,
+                        t,
+                        "Show in IR",
+                        ButtonVariant::Secondary,
+                        col_rect,
+                        report,
+                    ) {
                         actions.push(MemoryAction::RevealIrNode(r.id.clone()));
                     }
-                    if drawer_action_btn(ui, t, "Guard region", t.purple, col_rect, report) {
+                    if drawer_action_btn(
+                        ui,
+                        t,
+                        "Guard region",
+                        ButtonVariant::Primary,
+                        col_rect,
+                        report,
+                    ) {
                         state.hex.cursor = None;
                         state.guard_requested = true;
                     }
-                    if drawer_action_btn(ui, t, "Ask Agent", t.cyan, col_rect, report) {
+                    if drawer_action_btn(
+                        ui,
+                        t,
+                        "Ask Agent",
+                        ButtonVariant::Secondary,
+                        col_rect,
+                        report,
+                    ) {
                         let ctx = links::AskContext::for_range(model, r.start, r.size, Vec::new());
                         actions.push(MemoryAction::AskAgent(ctx.prompt()));
                     }
@@ -1878,12 +1913,26 @@ fn draw_drawer_content(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                     if let Some(ir_id) = links::ir_node_for_op(model, op) {
-                        if drawer_action_btn(ui, t, "Show in IR", t.purple, col_rect, report) {
+                        if drawer_action_btn(
+                            ui,
+                            t,
+                            "Show in IR",
+                            ButtonVariant::Secondary,
+                            col_rect,
+                            report,
+                        ) {
                             actions.push(MemoryAction::RevealIrNode(ir_id));
                         }
                     }
                     if let Some(op_id) = op.op_id.as_ref() {
-                        if drawer_action_btn(ui, t, "Show in Console", t.cyan, col_rect, report) {
+                        if drawer_action_btn(
+                            ui,
+                            t,
+                            "Show in Console",
+                            ButtonVariant::Secondary,
+                            col_rect,
+                            report,
+                        ) {
                             actions.push(MemoryAction::ShowInConsole {
                                 op_id: op_id.clone(),
                                 tool: op.tool.clone(),
@@ -1892,14 +1941,28 @@ fn draw_drawer_content(
                     }
                     if let Some(rev) = op.cited_in_rev {
                         let label = format!("Cited in Rev #{rev}");
-                        if drawer_action_btn(ui, t, &label, t.purple, col_rect, report) {
+                        if drawer_action_btn(
+                            ui,
+                            t,
+                            &label,
+                            ButtonVariant::Secondary,
+                            col_rect,
+                            report,
+                        ) {
                             actions.push(MemoryAction::OpenReviewRev {
                                 revision: rev,
                                 op_id: op.op_id.clone(),
                             });
                         }
                     }
-                    if drawer_action_btn(ui, t, "Ask Agent", t.cyan, col_rect, report) {
+                    if drawer_action_btn(
+                        ui,
+                        t,
+                        "Ask Agent",
+                        ButtonVariant::Secondary,
+                        col_rect,
+                        report,
+                    ) {
                         let (addr, len) = (op.addr.unwrap_or(0), op.len.unwrap_or(1));
                         let bytes = lf.bytes(addr, len.min(32) as usize);
                         let ctx = links::AskContext::for_range(model, addr, len, bytes).with_op(op);
@@ -1914,7 +1977,7 @@ fn draw_drawer_content(
                     ui,
                     report,
                     &format!("{} ({}, {})", g.key, g.kind, g.author),
-                    t.purple,
+                    palette::VIOLET_TEXT,
                     true,
                 );
                 line(ui, report, &g.text, t.ink, false);
@@ -1931,14 +1994,28 @@ fn draw_drawer_content(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                     if let Some(m) = g.memory.as_ref() {
-                        if drawer_action_btn(ui, t, "Jump", t.cyan, col_rect, report) {
+                        if drawer_action_btn(
+                            ui,
+                            t,
+                            "Jump",
+                            ButtonVariant::Secondary,
+                            col_rect,
+                            report,
+                        ) {
                             state.select_span(m.addr, m.len.min(1 << 20));
                         }
                     }
-                    if drawer_action_btn(ui, t, "Remove", t.danger, col_rect, report) {
+                    if drawer_action_btn(ui, t, "Remove", ButtonVariant::Danger, col_rect, report) {
                         state.guard_removals.push(g.id.clone());
                     }
-                    if drawer_action_btn(ui, t, "Manage in Review", t.purple, col_rect, report) {
+                    if drawer_action_btn(
+                        ui,
+                        t,
+                        "Manage in Review",
+                        ButtonVariant::Secondary,
+                        col_rect,
+                        report,
+                    ) {
                         actions.push(MemoryAction::FocusReview);
                     }
                 });
@@ -1970,10 +2047,10 @@ fn draw_drawer_content(
                     } else {
                         "Approve (F10)"
                     };
-                    if drawer_action_btn(ui, t, approve, t.amber, col_rect, report) {
+                    if drawer_action_btn(ui, t, approve, ButtonVariant::Primary, col_rect, report) {
                         actions.push(MemoryAction::ApproveGate);
                     }
-                    if drawer_action_btn(ui, t, "Stop", t.danger, col_rect, report) {
+                    if drawer_action_btn(ui, t, "Stop", ButtonVariant::Danger, col_rect, report) {
                         actions.push(MemoryAction::StopRun);
                     }
                 });
@@ -2049,43 +2126,46 @@ fn drawer_action_btn(
     ui: &mut Ui,
     t: &Tokens,
     label: &str,
-    accent: Color32,
+    variant: ButtonVariant,
     col_rect: Rect,
     report: &mut MemoryLayoutReport,
 ) -> bool {
-    let btn = egui::Button::new(RichText::new(label).size(10.5).color(t.ink))
-        .fill(t.bg_elevated)
-        .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.6)))
-        .corner_radius(CornerRadius::same(4))
-        .min_size(Vec2::new(0.0, 20.0));
-    let resp = ui.add(btn).on_hover_cursor(CursorIcon::PointingHand);
+    let resp = shell::themed_button(ui, t, label, variant, true);
     report.record("drawer", col_rect, resp.rect);
     resp.clicked()
 }
 
+/// Width of the `[` / `]` panel toggles in the header cluster.
+const TOGGLE_BTN_W: f32 = 24.0;
+
+/// Fill and glyph colour of a `[` / `]` panel toggle: selected-pill violet when the panel is
+/// open, the kit control fill otherwise.
+fn toggle_btn_colors(t: &Tokens, active: bool, hovered: bool) -> (Color32, Color32) {
+    match (active, hovered) {
+        (true, _) => (shell::CONTROL_SELECTED_BG, palette::VIOLET_TEXT),
+        (false, true) => (shell::CONTROL_HOVER_BG, t.ink),
+        (false, false) => (shell::CONTROL_BG, t.muted),
+    }
+}
+
 fn small_toggle_btn(ui: &mut Ui, t: &Tokens, label: &str, active: bool) -> egui::Response {
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .monospace()
-            .size(11.0)
-            .color(if active { t.cyan } else { t.muted }),
-    )
-    .fill(if active {
-        t.cyan.gamma_multiply(0.14)
-    } else {
-        t.bg_elevated
-    })
-    .stroke(Stroke::new(
-        1.0_f32,
-        if active {
-            t.cyan.gamma_multiply(0.55)
-        } else {
-            t.border.gamma_multiply(0.55)
-        },
-    ))
-    .corner_radius(CornerRadius::same(4))
-    .min_size(Vec2::new(22.0, 22.0));
-    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(TOGGLE_BTN_W, CONTROL_HEIGHT), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let (fill, ink) = toggle_btn_colors(t, active, hovered);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(shell::CONTROL_RADIUS), fill);
+        shell::paint_control_border(ui, rect, hovered, resp.has_focus());
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::monospace(11.0),
+            ink,
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn lifecycle_colors(t: &Tokens, lc: &MemoryLifecycle) -> (Color32, Color32) {
@@ -2844,10 +2924,7 @@ mod tests {
             vec![],
             Default::default(),
         );
-        assert!(
-            ctx.memory(|m| m.has_focus(Id::new(GOTO_INPUT_ID))),
-            "Ctrl+G focuses go-to"
-        );
+        assert!(state.goto_has_focus(&ctx), "Ctrl+G focuses go-to");
 
         state.goto_input = "0x401010".into();
         panel_frame(
@@ -2860,10 +2937,7 @@ mod tests {
             Default::default(),
         );
         assert_eq!(state.hex.cursor, Some(0x401010));
-        assert!(
-            !ctx.memory(|m| m.has_focus(Id::new(GOTO_INPUT_ID))),
-            "Enter drops TextEdit focus"
-        );
+        assert!(!state.goto_has_focus(&ctx), "Enter drops TextEdit focus");
         assert!(
             ctx.memory(|m| m.has_focus(Id::new("memory_hex_viewer"))),
             "focus returns to hex"
@@ -3175,7 +3249,7 @@ mod tests {
             model_frame(&ctx, size, &model, &feed, &mut state, vec![ctrl_g]);
             model_frame(&ctx, size, &model, &feed, &mut state, vec![]);
             assert!(
-                ctx.memory(|mem| mem.has_focus(Id::new(GOTO_INPUT_ID))),
+                state.goto_has_focus(&ctx),
                 "{path}: Ctrl+G fires without Esc"
             );
             // While Go-to is typed into, letters stay text.
@@ -3586,11 +3660,81 @@ mod tests {
         let ctrl_g = key(Key::G, egui::Modifiers::COMMAND);
         model_frame(&ctx, size, &model, &feed, &mut state, vec![ctrl_g]);
         model_frame(&ctx, size, &model, &feed, &mut state, vec![]);
-        assert!(ctx.memory(|m| m.has_focus(Id::new(GOTO_INPUT_ID))));
+        assert!(state.goto_has_focus(&ctx));
         state.goto_input = "0x40".into();
         state.jump_to(0x401000);
         model_frame(&ctx, size, &model, &feed, &mut state, vec![]);
         assert_eq!(state.goto_input, "0x40", "typing is never overwritten");
+    }
+
+    #[test]
+    fn memory_controls_use_the_chat_control_language() {
+        let t = Tokens::default();
+        // List rows (regions, ops, guards) fill like `themed_selectable`, never the old purple.
+        assert_eq!(list_row_fill(true, false), Some(shell::CONTROL_SELECTED_BG));
+        assert_eq!(list_row_fill(true, true), Some(shell::CONTROL_SELECTED_BG));
+        assert_eq!(list_row_fill(false, true), Some(shell::CONTROL_BG));
+        assert_eq!(list_row_fill(false, false), None);
+        for (sel, hov) in [(true, false), (false, true)] {
+            let fill = list_row_fill(sel, hov);
+            assert_ne!(fill, Some(t.purple.gamma_multiply(0.18)));
+            assert_ne!(fill, Some(t.bg_elevated));
+        }
+        // `[` / `]` panel toggles: selected-pill violet when open, kit control fills otherwise.
+        assert_eq!(
+            toggle_btn_colors(&t, true, false),
+            (shell::CONTROL_SELECTED_BG, palette::VIOLET_TEXT)
+        );
+        assert_eq!(toggle_btn_colors(&t, false, false).0, shell::CONTROL_BG);
+        assert_eq!(
+            toggle_btn_colors(&t, false, true).0,
+            shell::CONTROL_HOVER_BG
+        );
+
+        // Go-to row: kit icon buttons, then a CONTROL_HEIGHT kit input and "Go" button.
+        let (feed, _) = stopped_feed();
+        let ctx = egui::Context::default();
+        let mut state = MemoryViewState::default();
+        let mut report = MemoryLayoutReport::default();
+        for _ in 0..2 {
+            report = panel_frame(
+                &ctx,
+                1152.0,
+                &feed,
+                &mut state,
+                12.0,
+                vec![],
+                Default::default(),
+            );
+        }
+        let goto = &report
+            .ltr_rows
+            .iter()
+            .find(|(row, _)| *row == "goto")
+            .expect("goto row")
+            .1;
+        assert!(goto.len() >= 4, "{goto:?}");
+        for nav in &goto[..2] {
+            assert_eq!(
+                nav.size(),
+                Vec2::new(24.0, 22.0),
+                "kit icon button: {nav:?}"
+            );
+        }
+        for ctl in &goto[2..4] {
+            assert!(
+                (ctl.height() - CONTROL_HEIGHT).abs() < 0.5,
+                "go-to input / Go land on CONTROL_HEIGHT: {ctl:?}"
+            );
+        }
+        // Anchor pills sit between "Go" and the trailing Pins menu.
+        for anchor in &goto[4..goto.len() - 1] {
+            assert!(
+                (anchor.height() - CONTROL_HEIGHT).abs() < 0.5,
+                "anchor pills land on CONTROL_HEIGHT: {anchor:?}"
+            );
+        }
+        assert!(state.goto_edit_id.is_some(), "go-to id resolved");
     }
 
     #[test]
@@ -4095,11 +4239,20 @@ mod tests {
 
         state.guard_requested = false;
         let mut text = String::new();
-        let te = Id::new("memory_test_text_edit");
+        let t = Tokens::default();
+        let field = |ui: &mut Ui, text: &mut String| {
+            shell::themed_text_input(
+                ui,
+                &t,
+                "memory_test_text_edit",
+                text,
+                TextInputOptions::new("", 160.0),
+            )
+            .text_response
+        };
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut text).id(te))
-                    .request_focus();
+                field(ui, &mut text).request_focus();
             });
         });
         let _ = ctx.run(
@@ -4110,12 +4263,12 @@ mod tests {
             |ctx| {
                 shortcuts::set_modal_open(ctx, false);
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut text).id(te));
+                    field(ui, &mut text);
                 });
                 handle_memory_shortcuts_gated(ctx, &mut state, ShortcutGates::default());
             },
         );
-        assert!(!state.guard_requested, "TextEdit focus suppresses M");
+        assert!(!state.guard_requested, "text field focus suppresses M");
     }
 
     #[test]

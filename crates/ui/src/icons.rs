@@ -176,55 +176,6 @@ pub fn disclosure_button(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Framed square/compact icon button painting a centered vector chevron (e.g. Back/Forward).
-#[allow(clippy::too_many_arguments)]
-pub fn chevron_icon_button(
-    ui: &mut Ui,
-    dir: ChevronDir,
-    enabled: bool,
-    min_size: Vec2,
-    fill: Color32,
-    stroke_color: Color32,
-    icon_color: Color32,
-    disabled_color: Color32,
-) -> Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(min_size, sense);
-    if ui.is_rect_visible(rect) {
-        let hovered = enabled && resp.hovered();
-        let bg = if hovered {
-            fill.gamma_multiply(1.18)
-        } else {
-            fill
-        };
-        let border = if !enabled {
-            stroke_color.gamma_multiply(0.55)
-        } else if hovered {
-            icon_color.gamma_multiply(0.45)
-        } else {
-            stroke_color
-        };
-        let fg = if enabled { icon_color } else { disabled_color };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(4),
-            bg,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
-        paint_chevron(ui.painter(), rect.center(), dir, 7.5, fg);
-    }
-    if enabled {
-        resp.on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        resp
-    }
-}
-
 /// Paints cohesive ~21-22 px hollow geometric stroke icons matching `menu-design.png`.
 pub fn paint_nav_icon(p: &Painter, c: Pos2, id: NavId, color: Color32) {
     let stroke = Stroke::new(1.65_f32, color);

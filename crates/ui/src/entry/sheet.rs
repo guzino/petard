@@ -4,13 +4,15 @@
 //! Shared flow sheet: one centered flat panel for New Project, Open Project and the later
 //! Clone / SSH / GitHub flows, plus the `Job` state machine every flow runs through.
 
+use crate::chat::palette::{paint_glyph_icon, GlyphIcon};
+use crate::shell::{self, SegmentOption, TextInputOptions};
 use crate::shortcuts;
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Id, Key, Layout, Modifiers, RichText, Sense,
-    Stroke, Ui, Vec2,
+    self, Align, Align2, Color32, CornerRadius, Id, Key, Layout, Modifiers, Response, RichText,
+    Sense, Stroke, Ui, Vec2,
 };
-use egui_material_icons::icons::ICON_CLOSE;
+use std::hash::Hash;
 
 pub const SHEET_W: f32 = 560.0;
 /// Space kept between the sheet and the window edges.
@@ -181,15 +183,13 @@ pub fn show<R>(
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(title).size(16.0).strong().color(t.ink));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let close = ui
-                                .add_enabled(
-                                    !busy,
-                                    egui::Button::new(
-                                        RichText::new(ICON_CLOSE).size(16.0).color(t.muted),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text("Close (Esc)");
+                            let close = shell::themed_icon_button(
+                                ui,
+                                t,
+                                "Close (Esc)",
+                                !busy,
+                                |p, c, ink| paint_glyph_icon(p, c, GlyphIcon::Close, ink),
+                            );
                             dismiss = close.clicked();
                         });
                     });
@@ -210,7 +210,8 @@ pub fn show<R>(
     SheetOutput { inner, dismiss }
 }
 
-/// Flat full-width row of mutually exclusive choices (tabs, toolchains).
+/// Kit segmented control for mutually exclusive choices (tabs, toolchains); locked while
+/// `enabled` is false. Returns `true` when the choice changed.
 pub fn segmented<T: PartialEq + Copy>(
     ui: &mut Ui,
     t: &Tokens,
@@ -218,40 +219,46 @@ pub fn segmented<T: PartialEq + Copy>(
     options: &[(T, &str)],
     enabled: bool,
 ) -> bool {
-    let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (opt, label) in options {
-            let selected = *value == *opt;
-            let text =
-                RichText::new(*label)
-                    .size(12.0)
-                    .color(if selected { t.ink } else { t.muted });
-            let resp = ui.add_enabled(
-                enabled,
-                egui::Button::new(text)
-                    .fill(if selected {
-                        crate::entry::SELECTED_FILL
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(4)),
-            );
-            if resp.clicked() && !selected {
-                *value = *opt;
-                changed = true;
-            }
-        }
-    });
-    changed
+    let segments: Vec<SegmentOption<'_, T>> = options
+        .iter()
+        .map(|(v, label)| SegmentOption::new(*v, label))
+        .collect();
+    let salt: Vec<&str> = options.iter().map(|(_, l)| *l).collect();
+    ui.add_enabled_ui(enabled, |ui| {
+        shell::themed_segmented_control(ui, t, ("entry_segmented", salt), value, &segments).changed
+    })
+    .inner
+}
+
+/// Kit single-line field, locked while `enabled` is false. Returns the inner `TextEdit`
+/// response (`changed`, `lost_focus`, `request_focus`).
+pub fn text_field(
+    ui: &mut Ui,
+    t: &Tokens,
+    id_salt: impl Hash,
+    value: &mut String,
+    opts: TextInputOptions<'_>,
+    enabled: bool,
+) -> Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        shell::themed_text_input(ui, t, id_salt, value, opts).text_response
+    })
+    .inner
+}
+
+/// Trims `value` to at most `max` characters (the kit input has no `char_limit`).
+pub fn clamp_chars(value: &mut String, max: usize) {
+    if let Some((idx, _)) = value.char_indices().nth(max) {
+        value.truncate(idx);
+    }
 }
 
 pub fn field_label(ui: &mut Ui, t: &Tokens, text: &str) {
     ui.label(RichText::new(text).size(11.0).strong().color(t.muted));
 }
 
-/// Primary (purple) and secondary text buttons, right-aligned; returns `(primary, secondary)`.
+/// Kit primary and secondary buttons, right-aligned; returns `(primary, secondary)`. An empty
+/// `primary` label draws only the secondary button.
 pub fn footer_buttons(
     ui: &mut Ui,
     t: &Tokens,
@@ -264,28 +271,147 @@ pub fn footer_buttons(
     ui.add_space(12.0);
     // A bare right-to-left layout in the vertical body claims all remaining height and stretches
     // the sheet; keep the buttons in one row.
-    let row = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
+    let row = Vec2::new(ui.available_width(), shell::CONTROL_HEIGHT);
     ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-        out.0 = ui
-            .add_enabled(
-                primary_enabled,
-                egui::Button::new(RichText::new(primary).size(13.0).color(t.purple)).frame(false),
-            )
-            .clicked();
-        out.1 = ui
-            .add_enabled(
-                secondary_enabled,
-                egui::Button::new(RichText::new(secondary).size(13.0).color(t.muted)).frame(false),
-            )
-            .clicked();
+        if !primary.is_empty() {
+            out.0 = shell::themed_primary_button(ui, t, primary, primary_enabled).clicked();
+        }
+        out.1 = shell::themed_secondary_button(ui, t, secondary, secondary_enabled).clicked();
     });
     out
+}
+
+/// Every filled or stroked rect in a frame's output, flattened (test helper).
+#[cfg(test)]
+pub(crate) fn rect_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::epaint::RectShape> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+        match shape {
+            egui::Shape::Rect(r) => out.push(r.clone()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for c in shapes {
+        walk(&c.shape, &mut out);
+    }
+    out
+}
+
+/// A kit control frame at `rect`: `fill` at rest plus the 1 pt `CONTROL_BORDER` (test helper).
+#[cfg(test)]
+pub(crate) fn has_kit_frame(rects: &[egui::epaint::RectShape], fill: Color32, height: f32) -> bool {
+    rects.iter().any(|f| {
+        f.fill == fill
+            && (f.rect.height() - height).abs() < 0.5
+            && rects.iter().any(|b| {
+                b.rect == f.rect
+                    && b.stroke.color == shell::CONTROL_BORDER
+                    && (b.stroke.width - 1.0).abs() < 0.01
+            })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use eframe::egui::{Pos2, Rect};
+
+    fn footer_frame(primary: &str) -> Vec<egui::epaint::RectShape> {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        footer_buttons(ui, &t, primary, true, "Cancel", true);
+                    });
+                },
+            ));
+        }
+        rect_shapes(&out.unwrap().shapes)
+    }
+
+    #[test]
+    fn footer_uses_kit_primary_and_secondary_buttons() {
+        let rects = footer_frame("Create");
+        assert!(
+            rects.iter().any(|r| r.fill == shell::ACCENT
+                && (r.rect.height() - shell::CONTROL_HEIGHT).abs() < 0.5),
+            "primary is a violet kit button: {rects:?}"
+        );
+        assert!(
+            has_kit_frame(&rects, shell::CONTROL_BG, shell::CONTROL_HEIGHT),
+            "secondary is a SURFACE_2 kit button with the 1 pt border: {rects:?}"
+        );
+        assert!(
+            !rects.iter().any(|r| r.fill == Tokens::default().purple),
+            "no legacy purple fill"
+        );
+
+        let only_cancel = footer_frame("");
+        assert!(
+            !only_cancel.iter().any(|r| r.fill == shell::ACCENT),
+            "an empty primary label draws no primary button"
+        );
+        assert!(has_kit_frame(
+            &only_cancel,
+            shell::CONTROL_BG,
+            shell::CONTROL_HEIGHT
+        ));
+    }
+
+    #[test]
+    fn segmented_and_text_field_use_the_kit_frame() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut value = 0_u8;
+        let mut text = String::from("fixture");
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    segmented(ui, &t, &mut value, &[(0, "One"), (1, "Two")], true);
+                    let w = ui.available_width();
+                    text_field(
+                        ui,
+                        &t,
+                        "field",
+                        &mut text,
+                        TextInputOptions::new("", w),
+                        true,
+                    );
+                });
+            }));
+        }
+        let rects = rect_shapes(&out.unwrap().shapes);
+        assert!(
+            has_kit_frame(&rects, shell::CONTROL_BG, shell::CONTROL_HEIGHT),
+            "segmented container: {rects:?}"
+        );
+        assert!(
+            has_kit_frame(&rects, shell::INPUT_BG, shell::CONTROL_HEIGHT),
+            "text field on INPUT_BG: {rects:?}"
+        );
+    }
+
+    #[test]
+    fn clamp_chars_trims_on_a_char_boundary() {
+        let mut s = String::from("abcdef");
+        clamp_chars(&mut s, 4);
+        assert_eq!(s, "abcd");
+        let mut u = String::from("\u{e9}\u{e9}\u{e9}");
+        clamp_chars(&mut u, 2);
+        assert_eq!(u, "\u{e9}\u{e9}");
+        let mut short = String::from("ab");
+        clamp_chars(&mut short, 4);
+        assert_eq!(short, "ab");
+    }
 
     #[test]
     fn job_runs_editing_validating_submitting_running_succeeded() {
@@ -509,13 +635,13 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let resp = ui.add_sized(Vec2::new(120.0, 32.0), egui::Button::new("BG"));
+                        let resp = shell::themed_secondary_button(ui, &t, "Background", true);
                         if resp.clicked() {
                             *bg_clicked = true;
                         }
                     });
                     show(ctx, &t, "Open Project", "Open Project", false, |ui| {
-                        let resp = ui.button("Open Folder");
+                        let resp = shell::themed_primary_button(ui, &t, "Open Folder", true);
                         *sheet_btn_rect = resp.rect;
                         if resp.clicked() {
                             *sheet_btn_clicked = true;

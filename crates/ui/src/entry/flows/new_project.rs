@@ -6,6 +6,7 @@
 use super::{status_line, FlowAction, FlowEnv, TOOLCHAINS};
 use crate::app_state::ProjectSpec;
 use crate::entry::sheet::{self, Job, JobEvent};
+use crate::shell::TextInputOptions;
 use crate::theme::Tokens;
 use eframe::egui::{self, Key, Ui};
 
@@ -74,17 +75,21 @@ impl NewProjectFlow {
         let busy = self.job.busy();
         ui.spacing_mut().item_spacing.y = 6.0;
         sheet::field_label(ui, t, "NAME");
-        let resp = ui.add_enabled(
+        let w = ui.available_width();
+        let resp = sheet::text_field(
+            ui,
+            t,
+            "new_project_name",
+            &mut self.name,
+            TextInputOptions::new("", w),
             !busy,
-            egui::TextEdit::singleline(&mut self.name)
-                .char_limit(NAME_MAX)
-                .desired_width(f32::INFINITY),
         );
         if self.focus_name {
             resp.request_focus();
             self.focus_name = false;
         }
         if resp.changed() {
+            sheet::clamp_chars(&mut self.name, NAME_MAX);
             self.job.apply(JobEvent::Edit);
         }
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
