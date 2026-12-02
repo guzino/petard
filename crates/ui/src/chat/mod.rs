@@ -113,6 +113,8 @@ pub struct ChatViewState {
     seen_stop_seq: u64,
     /// Attach dialogs (workspace picker, disk dialog result, sent-attachment preview).
     pub attach: attach::AttachUi,
+    /// Scroll and expansion state of each spawned agent's chat tab, by agent id.
+    worker_streams: std::collections::HashMap<String, stream::StreamState>,
 }
 
 impl ChatViewState {
@@ -342,25 +344,9 @@ pub fn draw_agents_page(
         holds_debugger_lease: primary_holds_dbg,
         closable: false,
     }];
-    if let Some(run) = page.run {
-        for agent in &run.agents {
-            let status = match agent.status.as_str() {
-                "running" | "waiting_gate" => header::AgentTabStatus::Running,
-                "completed" => header::AgentTabStatus::Ok,
-                "failed" => header::AgentTabStatus::Err,
-                _ => header::AgentTabStatus::Idle,
-            };
-            tabs.push(header::AgentTabItem {
-                id: agent.agent_id.clone(),
-                title: agent.agent_id.clone(),
-                role: agent.role.clone(),
-                status,
-                active: view.active_tab_id == agent.agent_id,
-                holds_debugger_lease: agent.holds_debugger_lease,
-                closable: false,
-            });
-        }
-    }
+    let live_agents: &[crate::transport::AgentRunSummary] =
+        page.run.map(|r| r.agents.as_slice()).unwrap_or(&[]);
+    tabs.extend(worker_tabs(live_agents, &chat.workers, &view.active_tab_id));
     for extra in &view.extra_tabs {
         tabs.push(header::AgentTabItem {
             id: extra.id.clone(),
@@ -462,14 +448,36 @@ pub fn draw_agents_page(
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 ui.set_min_size(stream_rect.size());
-                // Delegated worker tab view: surface worker status + filtered stream.
+                // A spawned agent's tab: its own chat (task, every tool call, its report).
+                let worker_chat = chat
+                    .workers
+                    .get(&view.active_tab_id)
+                    .filter(|m| !m.is_empty());
                 let selected_worker = page.run.and_then(|r| {
                     r.agents
                         .iter()
                         .find(|a| a.agent_id == view.active_tab_id)
                         .cloned()
                 });
-                if let Some(worker) = selected_worker {
+                if let Some(messages) = worker_chat {
+                    let id = view.active_tab_id.clone();
+                    let mut ws = view.worker_streams.remove(&id).unwrap_or_default();
+                    ws.workspace_root = view.stream.workspace_root.clone();
+                    ws.active_model_label = view.stream.active_model_label.clone();
+                    ws.turn_continuing = messages
+                        .last()
+                        .is_some_and(|m| m.status.as_deref() == Some("running"));
+                    stream::show(
+                        ui,
+                        t,
+                        &format!("{}:{id}", chat.session_id),
+                        messages,
+                        stream::StreamGeom { col_w, side_pad },
+                        &mut ws,
+                    );
+                    view.stream.absorb_pending(&mut ws);
+                    view.worker_streams.insert(id, ws);
+                } else if let Some(worker) = selected_worker {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         ui.add_space(side_pad);
@@ -594,6 +602,9 @@ pub fn draw_agents_page(
             stream::StreamAction::ReplyTo(quote) => {
                 view.composer.reply_to = Some(quote);
                 request_focus = true;
+            }
+            stream::StreamAction::OpenAgentTab(agent_id) => {
+                view.active_tab_id = agent_id;
             }
             stream::StreamAction::OpenDiff(path) => {
                 actions.push(ChatAction::OpenDiff(path));
@@ -1115,9 +1126,99 @@ pub fn resolve_intent(intent: ComposerIntent, busy: bool) -> ComposerIntent {
     }
 }
 
+/// Tabs for spawned agents: every agent the run reports now (live status), then every agent
+/// that has a chat from earlier in this conversation, so a finished agent keeps its tab.
+fn worker_tabs(
+    live: &[crate::transport::AgentRunSummary],
+    chats: &std::collections::BTreeMap<String, Vec<client::ChatMessage>>,
+    active: &str,
+) -> Vec<header::AgentTabItem> {
+    let mut tabs: Vec<header::AgentTabItem> = live
+        .iter()
+        .map(|agent| header::AgentTabItem {
+            id: agent.agent_id.clone(),
+            title: agent.agent_id.clone(),
+            role: agent.role.clone(),
+            status: match agent.status.as_str() {
+                "running" | "waiting_gate" => header::AgentTabStatus::Running,
+                "completed" => header::AgentTabStatus::Ok,
+                "failed" => header::AgentTabStatus::Err,
+                _ => header::AgentTabStatus::Idle,
+            },
+            active: active == agent.agent_id,
+            holds_debugger_lease: agent.holds_debugger_lease,
+            closable: false,
+        })
+        .collect();
+    for (id, messages) in chats {
+        if messages.is_empty() || tabs.iter().any(|t| &t.id == id) {
+            continue;
+        }
+        let last = messages.iter().rev().find(|m| m.role == "assistant");
+        tabs.push(header::AgentTabItem {
+            id: id.clone(),
+            title: id.clone(),
+            // `researcher-1` -> `researcher`.
+            role: id
+                .rsplit_once('-')
+                .map(|(r, _)| r)
+                .unwrap_or(id)
+                .to_string(),
+            status: match last.and_then(|m| m.status.as_deref()) {
+                Some("running") => header::AgentTabStatus::Running,
+                Some("final") => header::AgentTabStatus::Ok,
+                Some("error") => header::AgentTabStatus::Err,
+                _ => header::AgentTabStatus::Idle,
+            },
+            active: active == id,
+            holds_debugger_lease: false,
+            closable: false,
+        });
+    }
+    tabs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawned_agents_keep_a_tab_after_they_finish() {
+        let live = vec![crate::transport::AgentRunSummary {
+            agent_id: "editor-1".into(),
+            role: "editor".into(),
+            status: "running".into(),
+            ..Default::default()
+        }];
+        let msg = |role: &str, status: &str| client::ChatMessage {
+            role: role.into(),
+            status: Some(status.into()),
+            ..client::ChatMessage::default()
+        };
+        let mut chats = std::collections::BTreeMap::new();
+        chats.insert(
+            "editor-1".to_string(),
+            vec![msg("user", "final"), msg("assistant", "running")],
+        );
+        chats.insert(
+            "researcher-1".to_string(),
+            vec![msg("user", "final"), msg("assistant", "final")],
+        );
+        chats.insert("verifier-1".to_string(), Vec::new());
+
+        let tabs = worker_tabs(&live, &chats, "researcher-1");
+        let ids: Vec<&str> = tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["editor-1", "researcher-1"],
+            "one tab per agent with a chat"
+        );
+        assert_eq!(tabs[0].status, header::AgentTabStatus::Running);
+        assert_eq!(tabs[1].status, header::AgentTabStatus::Ok);
+        assert_eq!(tabs[1].role, "researcher");
+        assert!(tabs[1].active);
+        assert!(!tabs[0].active);
+    }
     use crate::transport::RunSnapshot;
 
     #[test]

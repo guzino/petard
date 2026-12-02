@@ -181,7 +181,17 @@ fn agent_state(body: &Value, bus: &EventBus) -> HostReply {
         Some(Value::Object(gate)) => bus.emit_run_gate(gate),
         Some(_) => return HostReply::bad("gate must be an object"),
     }
-    bus.emit_agent_state(run.clone());
+    // The host sends the worker list and debugger lease next to `run`; fold them in so `/ws`
+    // clients (and the replayed snapshot) see live agent tabs, not an empty list.
+    let mut run = run.clone();
+    for key in ["agents", "debugger_lease"] {
+        if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
+            if run.get(key).is_none_or(Value::is_null) {
+                run[key] = v.clone();
+            }
+        }
+    }
+    bus.emit_agent_state(run);
     HostReply {
         status: 204,
         body: None,
@@ -589,6 +599,35 @@ mod tests {
             .collect();
         assert!(types.contains(&"targets_changed".to_string()), "{types:?}");
         assert!(!types.contains(&"target_interrupted".to_string()));
+    }
+
+    #[tokio::test]
+    async fn agent_state_carries_the_worker_list_and_lease() {
+        let r = routes(None);
+        let state = app();
+        let bus = state.lock().await.events.clone();
+        let mut rx = bus.subscribe();
+        let body = json!({
+            "run": { "epoch": "e1", "seq": 1, "state": "running" },
+            "agents": [{ "agent_id": "researcher-1", "role": "researcher", "status": "running" }],
+            "debugger_lease": { "holder_agent_id": "primary", "lease_epoch": 2 },
+        });
+        let reply = r
+            .handle(
+                "/events/agent_state",
+                None,
+                body.to_string().as_bytes(),
+                &bus,
+                &state,
+            )
+            .await;
+        assert_eq!(reply.status, 204);
+        let event: Value = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|l| serde_json::from_str::<Value>(&l).unwrap())
+            .find(|e| e["type"] == "agent_state")
+            .expect("agent_state relayed");
+        assert_eq!(event["run"]["agents"][0]["agent_id"], "researcher-1");
+        assert_eq!(event["run"]["debugger_lease"]["holder_agent_id"], "primary");
     }
 
     #[tokio::test]

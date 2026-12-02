@@ -134,7 +134,19 @@ Model turns prepend `provider::system_prompt` (identity as agent-native debugger
 
 #### `GET /chat`
 
-Returns `chat` + `project` + provider fields.
+Returns `chat` + `project` + provider fields, plus `workers`: each agent the Coordinator
+spawned (`spawn_agent`) has its own transcript, keyed by agent id.
+
+```json
+{ "rev": 42, "chat": [ … ], "workers": { "researcher-1": [
+  { "role": "user", "text": "<task>", "agent_id": "researcher-1" },
+  { "role": "assistant", "status": "running|final|error|stopped", "agent_id": "researcher-1",
+    "tool_steps": [ … ], "round_explanations": [ … ], "text": "<report when done>" } ] } }
+```
+
+Worker ids restart each turn, so a later `researcher-1` continues the same transcript. Worker
+changes bump `rev` like the primary chat; `workers` is cleared with the chat (clear, project
+switch) and kept in memory only (at most 120 messages per agent).
 
 #### `GET /workspace/list?path=.`
 

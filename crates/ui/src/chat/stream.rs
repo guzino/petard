@@ -112,6 +112,8 @@ pub enum StreamAction {
     ReplyTo(ChatReplyQuote),
     /// A file or image sent with a user message was clicked.
     OpenAttachment(super::client::ChatAttachmentMeta),
+    /// Switch the Agents page to a spawned agent's own chat tab.
+    OpenAgentTab(String),
     OpenDiff(Option<String>),
     OpenImagePopup {
         title: String,
@@ -352,6 +354,13 @@ impl StreamState {
 
     pub fn push_deep_link(&mut self, link: StreamDeepLink) {
         self.pending_links.push(link);
+    }
+
+    /// Moves `other`'s queued actions and links here, so a secondary stream (a spawned
+    /// agent's chat) is handled by the same drain as the primary one.
+    pub fn absorb_pending(&mut self, other: &mut StreamState) {
+        self.pending_actions.append(&mut other.pending_actions);
+        self.pending_links.append(&mut other.pending_links);
     }
 
     pub fn take_pending_actions(&mut self) -> Vec<StreamAction> {
@@ -1838,6 +1847,7 @@ fn assistant_message(
                 key,
                 live_delegations,
                 &mut state.expanded_delegations,
+                &mut state.pending_actions,
             );
         }
 
@@ -2412,10 +2422,11 @@ pub fn assistant_footer_meta(msg: &ChatMessage) -> Option<String> {
 /// Collapsible Flat Obsidian-Neon Agent Run Cards for delegated worker agents.
 fn render_delegations(
     ui: &mut Ui,
-    _t: &Tokens,
+    t: &Tokens,
     msg_key: &str,
     delegations: &[crate::transport::AgentRunSummary],
     expanded: &mut HashSet<String>,
+    actions: &mut Vec<StreamAction>,
 ) {
     for d in delegations {
         let card_key = format!("deleg:{msg_key}:{}", d.agent_id);
@@ -2555,6 +2566,13 @@ fn render_delegations(
                             .color(palette::TEXT_MUTED),
                         );
                     }
+                }
+                ui.add_space(4.0);
+                if crate::widgets::themed_ghost_button(ui, t, "Open chat", true)
+                    .on_hover_text(format!("Show {}'s own chat", d.agent_id))
+                    .clicked()
+                {
+                    actions.push(StreamAction::OpenAgentTab(d.agent_id.clone()));
                 }
             });
     }
