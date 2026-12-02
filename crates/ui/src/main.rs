@@ -433,6 +433,9 @@ impl PetardApp {
         let index_status = Arc::new(Mutex::new(None));
         let host_up = Arc::new(Mutex::new(false));
         let status_wake = Arc::new(AtomicBool::new(false));
+        // Keys typed in Settings live in this window's memory only; the status poller
+        // shares them to re-send the saved provider's key when the host restarts.
+        let provider_keys = Arc::new(Mutex::new(settings::PopupKeys::default()));
         spawn_status_poller(
             Arc::clone(&status),
             Arc::clone(&chat),
@@ -440,6 +443,7 @@ impl PetardApp {
             Arc::clone(&run_store),
             Arc::clone(&index_status),
             settings.shared(),
+            Arc::clone(&provider_keys),
             Arc::clone(&status_wake),
             Some(cc.egui_ctx.clone()),
         );
@@ -486,7 +490,7 @@ impl PetardApp {
             review_view,
             run_store,
             index_status,
-            settings_modal: SettingsModalState::default(),
+            settings_modal: SettingsModalState::with_provider_keys(provider_keys),
             last_poll: None,
             state: AppState::new(intent, Instant::now()),
             workspace: None,
@@ -3964,6 +3968,7 @@ fn spawn_status_poller(
     run_store: Arc<Mutex<RunControlStore>>,
     index_status: Arc<Mutex<Option<transport::IndexStatus>>>,
     settings: Arc<Mutex<UiSettings>>,
+    provider_keys: Arc<Mutex<settings::PopupKeys>>,
     status_wake: Arc<AtomicBool>,
     egui_ctx: Option<egui::Context>,
 ) {
@@ -4000,7 +4005,7 @@ fn spawn_status_poller(
                         &run_store,
                         &mut fix_loop_policy_attempt,
                     );
-                    sync_saved_model(value, &settings, &mut model_session);
+                    sync_saved_model(value, &settings, &provider_keys, &mut model_session);
                 }
                 if let Ok(mut g) = slot.lock() {
                     *g = next;
@@ -4095,9 +4100,30 @@ fn sync_default_mode(
 /// Re-posts saved model prefs once per host session. Skipped until the user has Applied,
 /// except a chat-rounds change, which is posted on its own. A fresh install leaves the
 /// env config alone. The body has no API key.
+/// Send the key held in this window for `provider`, if any. A failure is only logged:
+/// the composer then shows the provider as not ready, never another provider's key.
+fn resend_held_key(provider: &str, provider_keys: &Arc<Mutex<settings::PopupKeys>>) {
+    let Some(key) = provider_keys.lock().ok().and_then(|k| k.key(provider)) else {
+        return;
+    };
+    match transport::post_model_key(key) {
+        Ok((code, _)) if (200..300).contains(&code) => {
+            if let Ok(mut k) = provider_keys.lock() {
+                k.note_posted(provider);
+            }
+        }
+        Ok((code, _)) => eprintln!("[petard-ui] provider key not re-sent: HTTP {code}"),
+        Err(e) => eprintln!("[petard-ui] provider key not re-sent: {e}"),
+    }
+}
+
+/// On a new host session (first connect, or the host restarted): re-apply the saved
+/// provider and model, then re-send the key this window holds for that provider. A
+/// restarted host starts from `.env`, which may name another provider.
 fn sync_saved_model(
     status: &serde_json::Value,
     settings: &Arc<Mutex<UiSettings>>,
+    provider_keys: &Arc<Mutex<settings::PopupKeys>>,
     last_session: &mut Option<String>,
 ) {
     let session = status
@@ -4135,6 +4161,9 @@ fn sync_saved_model(
     match transport::post_model(&body) {
         Ok((code, _)) if (200..300).contains(&code) => {
             *last_session = Some(session);
+            if prefs.applied {
+                resend_held_key(&prefs.provider, provider_keys);
+            }
         }
         Ok((code, val)) => {
             let err = val

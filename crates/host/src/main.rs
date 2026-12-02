@@ -1494,9 +1494,21 @@ pub(crate) async fn control_debug(
     }
 }
 
+/// `host-<boot>-<n>`: unique across host restarts, so the desktop app sees a restarted
+/// host as a new session and re-applies the provider and key it holds. A plain counter
+/// restarted at `host-1` after every container rebuild, the app thought nothing had
+/// changed, and the host silently stayed on the `.env` provider.
 fn new_session_id() -> String {
     static N: AtomicU64 = AtomicU64::new(1);
-    format!("host-{}", N.fetch_add(1, Ordering::Relaxed))
+    static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let boot = BOOT.get_or_init(|| {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        format!("{ms:x}")
+    });
+    format!("host-{boot}-{}", N.fetch_add(1, Ordering::Relaxed))
 }
 
 fn parse_ephemeral_auth(body: &Value) -> Option<mount::CloneAuth> {
