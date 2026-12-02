@@ -187,6 +187,11 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
   copies the workspace path) and repository indicator (git-branch icon, `owner/repo · branch`,
   click copies the remote). Repo hides first, then the name truncates; the centered wordmark
   and the drag gap are never crowded.
+- **Back / Forward (title bar, after the sidebar toggle):** two chevron tool buttons over page
+  history (`crate::nav_history`): every page change is recorded, whatever caused it. Also
+  `Alt+Left` / `Alt+Right` (not while typing, never AltGr) and the mouse side buttons. A page
+  with its own history (Memory addresses) takes the step first via `nav_history::mark_handled`.
+  The buttons grey out when there is nowhere to go.
 - **Agent tabs:** one recessed segmented track (`INSET_BG`), raised violet-tinted active segment
   that glides between tabs (snaps under reduced motion), status glyph per tab, `+` docked in
   the track, close icon (`GlyphIcon::Close`) on hover.

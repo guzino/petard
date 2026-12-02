@@ -21,6 +21,8 @@ use eframe::egui::{self, Frame, RichText, Stroke};
 pub struct WorkspaceUi {
     pub project: ProjectRef,
     pub nav: NavId,
+    /// Back / forward over pages (`crate::nav_history`).
+    pub nav_history: crate::nav_history::NavHistory<NavId>,
     pub ir_view: IrViewState,
     pub memory_view: MemoryViewState,
     pub memory_live: memory::live::LiveFeed,
@@ -49,6 +51,7 @@ impl WorkspaceUi {
         let mut ws = Self {
             project,
             nav,
+            nav_history: Default::default(),
             ir_view: IrViewState::default(),
             memory_view: MemoryViewState::default(),
             memory_live,

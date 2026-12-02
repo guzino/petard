@@ -61,6 +61,9 @@ pub enum ConnectionState {
 pub enum TitlebarAction {
     ToggleAppMenu,
     ToggleSidebar,
+    /// Editor page history (`crate::nav_history`).
+    NavBack,
+    NavForward,
     ToggleReview,
     OpenSettings,
     OpenConnectionSettings,
@@ -319,6 +322,9 @@ pub struct TitlebarModel {
     pub connection_tooltip: String,
 
     pub nav_expanded: bool,
+    /// Page history has somewhere to go (Workspace only).
+    pub nav_can_back: bool,
+    pub nav_can_forward: bool,
     pub review_open: bool,
     pub review_unseen_pulse: bool,
 }
@@ -565,6 +571,8 @@ impl TitlebarModel {
             connection_label_compact,
             connection_tooltip,
             nav_expanded: !nav_collapsed,
+            nav_can_back: false,
+            nav_can_forward: false,
             review_open,
             review_unseen_pulse,
         }
@@ -665,11 +673,15 @@ fn approx_text_w(text: &str, font_size: f32) -> f32 {
     text.chars().count() as f32 * font_size * 0.56
 }
 
+/// Gap between the Back and Forward buttons (they read as one pair).
+const NAV_BTN_GAP: f32 = 2.0;
+
 /// Width of the icon cluster on the left: app icon, menu, optional sidebar toggle.
 fn left_cluster_w(entry: bool) -> f32 {
     let mut w = MENU_PAD + LOGO_SLOT + ITEM_GAP + TOOL_BTN;
     if !entry {
-        w += ITEM_GAP + TOOL_BTN;
+        // Sidebar toggle, then Back and Forward.
+        w += ITEM_GAP + TOOL_BTN + ITEM_GAP + TOOL_BTN + NAV_BTN_GAP + TOOL_BTN;
     }
     w
 }
@@ -853,7 +865,26 @@ pub fn show(
         {
             actions.push(TitlebarAction::ToggleSidebar);
         }
-        x = left_toggle_rect.right();
+        x = left_toggle_rect.right() + ITEM_GAP;
+        for (step, enabled, gap) in [
+            (crate::nav_history::NavStep::Back, model.nav_can_back, 0.0),
+            (
+                crate::nav_history::NavStep::Forward,
+                model.nav_can_forward,
+                NAV_BTN_GAP,
+            ),
+        ] {
+            x += gap;
+            let rect =
+                Rect::from_center_size(Pos2::new(x + TOOL_BTN * 0.5, cy), Vec2::splat(TOOL_BTN));
+            if nav_step_button(ui, t, rect, step, enabled, focused) {
+                actions.push(match step {
+                    crate::nav_history::NavStep::Back => TitlebarAction::NavBack,
+                    crate::nav_history::NavStep::Forward => TitlebarAction::NavForward,
+                });
+            }
+            x = rect.right();
+        }
     }
     let left_end_x = if layout.project_max_w > 0.0 {
         paint_identity_cluster(
@@ -1270,6 +1301,45 @@ fn tool_icon_button(
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tooltip)
+}
+
+/// Back / Forward chevron button; greyed out and inert when history has nowhere to go.
+fn nav_step_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    rect: Rect,
+    step: crate::nav_history::NavStep,
+    enabled: bool,
+    focused: bool,
+) -> bool {
+    let dir = match step {
+        crate::nav_history::NavStep::Back => icons::ChevronDir::Left,
+        crate::nav_history::NavStep::Forward => icons::ChevronDir::Right,
+    };
+    let tip = crate::nav_history::tooltip(step);
+    let salt = match step {
+        crate::nav_history::NavStep::Back => "tb_nav_back",
+        crate::nav_history::NavStep::Forward => "tb_nav_forward",
+    };
+    if enabled {
+        return tool_icon_button(ui, t, rect, salt, tip, false, focused, |p, c, col| {
+            icons::paint_chevron(p, c, dir, 11.0, col)
+        })
+        .clicked();
+    }
+    let resp = ui.interact(rect, ui.id().with(salt), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        icons::paint_chevron(
+            ui.painter(),
+            rect.center(),
+            dir,
+            11.0,
+            t.muted.gamma_multiply(0.35),
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, false, tip));
+    resp.on_hover_text(tip);
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2159,6 +2229,59 @@ mod tests {
             hit_sidebar |= acts.contains(&TitlebarAction::ToggleSidebar);
         }
         assert!(!hit_sidebar, "no sidebar toggle on Entry");
+    }
+
+    #[test]
+    fn back_and_forward_follow_the_sidebar_toggle_and_only_fire_when_enabled() {
+        let snap = sample_status(Some("on"), Some("on"), "demo");
+        let ir = ir_with_backend("docker");
+        let bus = BusState::default();
+        let mut model =
+            TitlebarModel::from_state(&snap, &ir, &bus, ReviewMode::Docked, false, false);
+        model.nav_can_back = true;
+        model.nav_can_forward = false;
+        let ctx = egui::Context::default();
+        let logo = dummy_logo(&ctx);
+        let _ = run_titlebar_frame(&ctx, &logo, &model, vec![], false, 0.0);
+        let mut back_x = None;
+        let mut forward_hit = false;
+        for x in (60..260).step_by(3) {
+            let (acts, _) = gesture(
+                &ctx,
+                &logo,
+                &model,
+                Pos2::new(x as f32, 20.0),
+                None,
+                1.0 + x as f64,
+            );
+            if acts.contains(&TitlebarAction::NavBack) && back_x.is_none() {
+                back_x = Some(x);
+            }
+            forward_hit |= acts.contains(&TitlebarAction::NavForward);
+        }
+        assert!(back_x.is_some(), "Back fires while history has a page");
+        assert!(!forward_hit, "Forward is inert with no forward history");
+
+        model.nav_can_forward = true;
+        let mut forward_x = None;
+        for x in (60..260).step_by(3) {
+            let (acts, _) = gesture(
+                &ctx,
+                &logo,
+                &model,
+                Pos2::new(x as f32, 20.0),
+                None,
+                500.0 + x as f64,
+            );
+            if acts.contains(&TitlebarAction::NavForward) {
+                forward_x = Some(x);
+                break;
+            }
+        }
+        assert!(
+            forward_x.unwrap() > back_x.unwrap(),
+            "Forward sits right of Back"
+        );
     }
 
     #[test]
