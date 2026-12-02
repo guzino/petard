@@ -366,6 +366,9 @@ struct EnterWorkspaceResult {
     workspace: WorkspaceUi,
     from_flow: bool,
     save_error: Option<String>,
+    /// Recents entry for the project. Its saved chat draft is taken only when this result is
+    /// applied, so a superseded enter never loses it.
+    recent_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -745,7 +748,15 @@ impl PetardApp {
             if res.seq == self.enter_seq {
                 let project = res.workspace.project.clone();
                 let prefs = self.settings.get();
-                self.workspace = Some(res.workspace);
+                let mut ws = res.workspace;
+                // Take the saved chat draft only now that this workspace is the one entered.
+                if let Some(draft) = res.recent_id.and_then(|id| self.recents.take_draft(&id)) {
+                    if prefs.projects.keep_drafts_in_recents && ws.chat_draft.is_empty() {
+                        ws.chat_draft = draft;
+                    }
+                    self.save_recents();
+                }
+                self.workspace = Some(ws);
                 self.flow_entered |= res.from_flow;
                 self.pending_open_origin = None;
                 self.entry_open_error = None;
@@ -924,9 +935,6 @@ impl PetardApp {
             .is_some_and(|f| f.tracks_project_request() && f.job().busy());
         let local_path = self.pending_local_path.take().filter(|_| from_flow);
         let recent_id = self.upsert_recent_in_memory(&project, local_path);
-        let draft = recent_id
-            .and_then(|id| self.recents.take_draft(&id))
-            .filter(|_| prefs.projects.keep_drafts_in_recents);
         let recents_snapshot = self.recents.save_snapshot();
         self.enter_seq = self.enter_seq.wrapping_add(1);
         let seq = self.enter_seq;
@@ -940,19 +948,14 @@ impl PetardApp {
             project.clone(),
             nav,
             prefs.clone(),
-            draft.clone(),
             recents_snapshot,
             seq,
             from_flow,
+            recent_id.clone(),
             Arc::clone(&slot),
         );
         if spawned.is_err() {
-            let mut ws = WorkspaceUi::production(ctx, project, nav, &prefs);
-            if let Some(d) = draft {
-                if ws.chat_draft.is_empty() {
-                    ws.chat_draft = d;
-                }
-            }
+            let ws = WorkspaceUi::production(ctx, project, nav, &prefs);
             let save_error = self.recents.save().err().map(|e| e.to_string());
             if let Ok(mut g) = slot.lock() {
                 *g = Some(EnterWorkspaceResult {
@@ -960,6 +963,7 @@ impl PetardApp {
                     workspace: ws,
                     from_flow,
                     save_error,
+                    recent_id,
                 });
             }
             ctx.request_repaint();
@@ -3866,32 +3870,27 @@ fn spawn_enter_workspace_worker(
     project: ProjectRef,
     nav: NavId,
     prefs: UiSettings,
-    draft: Option<String>,
-    recents_snapshot: Option<(PathBuf, String)>,
+    recents_snapshot: Option<entry::recents::RecentsSnapshot>,
     seq: u64,
     from_flow: bool,
+    recent_id: Option<String>,
     slot: EnterSlot,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("petard-workspace-enter".into())
         .spawn(move || {
+            // A newer snapshot written meanwhile (pin, remove, ...) wins; this one is skipped.
             let save_error = recents_snapshot
-                .and_then(|(path, body)| {
-                    entry::recents::Recents::write_snapshot(&path, &body).err()
-                })
+                .and_then(|snap| snap.write().err())
                 .map(|e| e.to_string());
-            let mut ws = WorkspaceUi::production(&ctx, project, nav, &prefs);
-            if let Some(d) = draft {
-                if ws.chat_draft.is_empty() {
-                    ws.chat_draft = d;
-                }
-            }
+            let ws = WorkspaceUi::production(&ctx, project, nav, &prefs);
             if let Ok(mut g) = slot.lock() {
                 *g = Some(EnterWorkspaceResult {
                     seq,
                     workspace: ws,
                     from_flow,
                     save_error,
+                    recent_id,
                 });
             }
             ctx.request_repaint();
@@ -4826,10 +4825,14 @@ mod tests {
             project.clone(),
             NavId::Agents,
             UiSettings::default(),
-            Some("saved draft".into()),
-            Some((recents_path.clone(), body.clone())),
+            Some(entry::recents::RecentsSnapshot {
+                path: recents_path.clone(),
+                body: body.clone(),
+                generation: u64::MAX - 1,
+            }),
             7,
             true,
+            Some("r-enter".into()),
             Arc::clone(&slot),
         )
         .expect("spawn enter worker");
@@ -4840,7 +4843,9 @@ mod tests {
         assert!(res.from_flow);
         assert!(res.save_error.is_none());
         assert_eq!(res.workspace.project, project);
-        assert_eq!(res.workspace.chat_draft, "saved draft");
+        // The draft is applied on the UI thread when the result is accepted, not in the worker.
+        assert!(res.workspace.chat_draft.is_empty());
+        assert_eq!(res.recent_id.as_deref(), Some("r-enter"));
         assert_eq!(std::fs::read_to_string(&recents_path).unwrap(), body);
 
         let _ = std::fs::remove_dir_all(&base);

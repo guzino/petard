@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub const BOOT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Longest wait for a requested project to show up in host status.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Limit for the local "Preparing workspace" step once the host already has the project.
+pub const ENTER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest wait for a guard Stop before offering "anyway".
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -400,7 +402,14 @@ impl AppState {
             Event::CreateAccepted => self.on_create_accepted(now),
             Event::WorkspaceReady(project) => self.on_workspace_ready(project),
             Event::OpenFailed(err) => {
-                if matches!(self.overlay, Overlay::Opening { .. }) {
+                // Once the host reports the project, a late open error is stale: keep preparing.
+                let entering = matches!(
+                    &self.overlay,
+                    Overlay::Opening { progress, .. } if progress.phase == OpenPhase::EnteringWorkspace
+                );
+                if entering {
+                    Vec::new()
+                } else if matches!(self.overlay, Overlay::Opening { .. }) {
                     self.overlay = Overlay::None;
                     vec![Effect::Toast(err)]
                 } else {
@@ -486,6 +495,23 @@ impl AppState {
             }
         }
         match &mut self.overlay {
+            // The host already has the project: only the local workspace build is pending, so
+            // the sandbox timeout and its message do not apply. A late `WorkspaceReady` for the
+            // host's project still enters it (see `on_workspace_ready`).
+            Overlay::Opening {
+                since, progress, ..
+            } if progress.phase == OpenPhase::EnteringWorkspace => {
+                if now.duration_since(*since) < ENTER_TIMEOUT {
+                    return Vec::new();
+                }
+                self.overlay = Overlay::None;
+                if matches!(self.screen, Screen::Booting { .. }) {
+                    self.screen = Screen::Entry;
+                }
+                vec![Effect::Toast(
+                    "Preparing the workspace took too long. Try opening the project again.".into(),
+                )]
+            }
             Overlay::Opening { since, .. } if now.duration_since(*since) >= OPEN_TIMEOUT => {
                 self.overlay = Overlay::None;
                 if matches!(self.screen, Screen::Booting { .. }) {
@@ -602,7 +628,16 @@ impl AppState {
                 ..
             } if *t == project.id
         );
-        if !expected {
+        // After the enter timeout gave up, a late result for the project the host still has
+        // active enters it rather than leaving the user on Entry.
+        let late = self.overlay == Overlay::None
+            && self
+                .host
+                .project
+                .as_ref()
+                .is_some_and(|p| p.id == project.id)
+            && !matches!(&self.screen, Screen::Workspace { project: cur } if cur.id == project.id);
+        if !expected && !late {
             return Vec::new();
         }
         self.overlay = Overlay::None;
@@ -1504,5 +1539,56 @@ mod tests {
         assert_eq!(p.display_name(), Some("sandbox"));
         assert!(s.handle(Event::CreateAccepted, t0, &idle()).is_empty());
         assert_eq!(s.open_progress().unwrap().phase, OpenPhase::WaitingForHost);
+    }
+
+    #[test]
+    fn preparing_workspace_outlives_the_sandbox_timeout_and_late_ready_still_enters() {
+        let (mut s, t0, _) = booted(LaunchIntent::default(), host(None));
+        s.handle(Event::OpenProject("p7".into()), t0, &idle());
+        let fx = poll(&mut s, host(Some("p7")), t0);
+        assert_eq!(fx, vec![Effect::EnterWorkspace(proj("p7"))]);
+        // Past the 30 s sandbox timeout: still preparing, no misleading toast.
+        assert!(s
+            .handle(
+                Event::Tick,
+                t0 + OPEN_TIMEOUT + Duration::from_secs(1),
+                &idle()
+            )
+            .is_empty());
+        assert!(s.is_opening());
+        // A stale open error cannot abandon the preparation either.
+        assert!(s
+            .handle(Event::OpenFailed("late".into()), t0, &idle())
+            .is_empty());
+        assert!(s.is_opening());
+        // Past the enter limit: give up with an accurate message.
+        let fx = s.handle(
+            Event::Tick,
+            t0 + ENTER_TIMEOUT + Duration::from_secs(1),
+            &idle(),
+        );
+        assert_eq!(fx.len(), 1);
+        assert!(matches!(&fx[0], Effect::Toast(m) if m.starts_with("Preparing the workspace")));
+        assert!(!s.is_opening());
+        // The worker finishes late: the host still has p7, so it enters.
+        assert!(s
+            .handle(Event::WorkspaceReady(proj("p7")), t0, &idle())
+            .is_empty());
+        assert!(s.is_workspace());
+    }
+
+    #[test]
+    fn late_ready_for_a_project_the_host_no_longer_has_is_ignored() {
+        let (mut s, t0, _) = booted(LaunchIntent::default(), host(Some("p1")));
+        let _ = s.handle(
+            Event::Tick,
+            t0 + ENTER_TIMEOUT + Duration::from_secs(1),
+            &idle(),
+        );
+        poll(&mut s, host(Some("p2")), t0);
+        assert!(s
+            .handle(Event::WorkspaceReady(proj("p1")), t0, &idle())
+            .is_empty());
+        assert!(!s.is_workspace());
     }
 }

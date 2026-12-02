@@ -150,6 +150,44 @@ enum Undo {
     Cleared(Vec<RecentProject>),
 }
 
+/// Monotonic source for [`RecentsSnapshot::generation`].
+static SNAPSHOT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Serialized recents ready to be written, possibly from a worker thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentsSnapshot {
+    pub path: PathBuf,
+    pub body: String,
+    /// Taken-at order; older snapshots are skipped if a newer one was already written.
+    pub generation: u64,
+}
+
+impl RecentsSnapshot {
+    /// Atomically writes this snapshot unless a newer snapshot for the same path was already
+    /// written (returns `Ok(false)` then). Safe to call from worker threads.
+    pub fn write(&self) -> std::io::Result<bool> {
+        static WRITTEN: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, u64>>> =
+            std::sync::Mutex::new(None);
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let last = written.get_or_insert_with(Default::default);
+        if last.get(&self.path).is_some_and(|g| *g > self.generation) {
+            return Ok(false);
+        }
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut tmp_name = self.path.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(".tmp");
+        let tmp = self.path.with_file_name(tmp_name);
+        std::fs::write(&tmp, &self.body)?;
+        std::fs::rename(&tmp, &self.path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
+        last.insert(self.path.clone(), self.generation);
+        Ok(true)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Recents {
     items: Vec<RecentProject>,
@@ -201,32 +239,24 @@ impl Recents {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let Some((path, json)) = self.save_snapshot() else {
+        let Some(snapshot) = self.save_snapshot() else {
             return Ok(());
         };
-        Self::write_snapshot(&path, &json)
+        snapshot.write().map(|_| ())
     }
 
-    /// Captures the target path and serialized JSON in memory so disk I/O can run off the UI thread.
-    pub fn save_snapshot(&self) -> Option<(PathBuf, String)> {
-        self.path
-            .as_ref()
-            .map(|p| (p.clone(), format!("{}\n", self.to_json())))
-    }
-
-    /// Atomically writes a recents JSON snapshot to disk; safe to call from worker threads.
-    pub fn write_snapshot(path: &Path, body: &str) -> std::io::Result<()> {
-        static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-        tmp_name.push(".tmp");
-        let tmp = path.with_file_name(tmp_name);
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
+    /// Captures the target path and serialized JSON in memory so disk I/O can run off the UI
+    /// thread. Each snapshot gets a generation when taken, so a write that lands late can never
+    /// replace a newer one already on disk.
+    pub fn save_snapshot(&self) -> Option<RecentsSnapshot> {
+        self.path.as_ref().map(|p| RecentsSnapshot {
+            path: p.clone(),
+            body: format!(
+                "{}
+",
+                self.to_json()
+            ),
+            generation: SNAPSHOT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
         })
     }
 
@@ -1157,5 +1187,55 @@ mod tests {
             subtitle(r.get(&rid).unwrap(), None),
             "alice@dev.example.com:22 /work/p-remote"
         );
+    }
+
+    #[test]
+    fn an_older_snapshot_never_overwrites_a_newer_one_on_disk() {
+        let base = std::env::temp_dir().join(format!("petard_recents_gen_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let path = base.join("recents.json");
+        let snap = |body: &str, generation: u64| RecentsSnapshot {
+            path: path.clone(),
+            body: body.into(),
+            generation,
+        };
+        // Taken first (e.g. by the workspace-enter worker), written last.
+        let older = snap(
+            "old
+", 10,
+        );
+        let newer = snap(
+            "new
+", 11,
+        );
+        assert!(newer.write().unwrap());
+        assert!(!older.write().unwrap(), "stale snapshot must be skipped");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "new
+"
+        );
+        assert!(snap(
+            "newest
+", 12
+        )
+        .write()
+        .unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "newest
+"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn snapshots_are_numbered_in_the_order_they_are_taken() {
+        let base = std::env::temp_dir().join(format!("petard_recents_ord_{}", std::process::id()));
+        let (r, _) = Recents::load(Some(base.join("recents.json")));
+        let a = r.save_snapshot().unwrap();
+        let b = r.save_snapshot().unwrap();
+        assert!(b.generation > a.generation);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

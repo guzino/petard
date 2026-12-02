@@ -70,7 +70,7 @@ pub fn paint_accent_spinner(ui: &mut Ui, size: f32, reduce_motion: bool) {
     painter.circle_stroke(
         center,
         radius,
-        Stroke::new(1.8, shell::CONTROL_BORDER.gamma_multiply(0.75)),
+        Stroke::new(1.8_f32, shell::CONTROL_BORDER.gamma_multiply(0.75)),
     );
 
     let start = if reduce_motion {
@@ -90,7 +90,7 @@ pub fn paint_accent_spinner(ui: &mut Ui, size: f32, reduce_motion: bool) {
             )
         })
         .collect();
-    painter.add(Shape::line(pts, Stroke::new(1.8, shell::ACCENT)));
+    painter.add(Shape::line(pts, Stroke::new(1.8_f32, shell::ACCENT)));
 }
 
 fn phase_index(phase: OpenPhase) -> usize {
@@ -224,7 +224,7 @@ pub fn show_error_banner(
     Frame::NONE
         .fill(shell::INPUT_BG)
         .corner_radius(CornerRadius::same(shell::ISLAND_RADIUS))
-        .stroke(Stroke::new(1.0, t.danger.gamma_multiply(0.45)))
+        .stroke(Stroke::new(1.0_f32, t.danger.gamma_multiply(0.45)))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             let content_w = ui.available_width().max(120.0);
