@@ -1009,7 +1009,8 @@ impl ReviewStore {
             status,
             etag: current_etag,
             updated_at_unix_ms,
-            ir_version: ir.version,
+            // A stored revision reports the IR version it was projected at, not the live one.
+            ir_version: record.map(|r| r.ir_version).unwrap_or(ir.version),
             tree_hash,
             working_tree_dirty,
             changed_since_proposed,
@@ -2982,7 +2983,21 @@ mod tests {
         project("graph-2", "patch-2");
         store.propose(&ir, &[], &args("second")).unwrap();
 
+        let mut ir = ir;
+        ir.version += 7;
         store.delete_last_revision().unwrap();
+        // The UI pins the new latest after a delete.
+        let pinned = ViewQuery {
+            rev: Some(1),
+            ..ViewQuery::default()
+        };
+        let view = store.view(&ir, vec![], pinned).unwrap();
+        assert_eq!(view.revision, 1);
+        assert_eq!(
+            view.ir_version,
+            IrGraph::new().version,
+            "rev 1's own IR version"
+        );
         assert_eq!(fs::read_to_string(&ir_json).unwrap(), "graph-1");
         assert_eq!(fs::read_to_string(&ir_patch).unwrap(), "patch-1");
 
