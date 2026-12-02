@@ -23,6 +23,7 @@ mod ir_graph;
 mod memory;
 mod menu;
 mod motion;
+mod nav_history;
 mod readiness;
 mod review;
 mod settings;
@@ -298,6 +299,8 @@ struct PetardApp {
     state: AppState,
     /// Present exactly while `state.screen` is `Workspace`.
     workspace: Option<WorkspaceUi>,
+    /// Back / forward clicked in the titlebar, applied to the workspace this frame.
+    nav_request: Option<nav_history::NavStep>,
     /// Last `chat::client::project_create_marker` count folded into a project switch.
     seen_project_creates: u64,
     /// Close guard Stop result, written by its worker thread.
@@ -473,6 +476,7 @@ impl PetardApp {
             last_poll: None,
             state: AppState::new(intent, Instant::now()),
             workspace: None,
+            nav_request: None,
             seen_project_creates: 0,
             stop_result: Arc::new(Mutex::new(None)),
             close_result: Arc::new(Mutex::new(None)),
@@ -2896,6 +2900,10 @@ impl eframe::App for PetardApp {
             tb_model = tb_model.on_entry();
         }
         tb_model.menu_open = self.app_menu.open;
+        if let Some(ws) = self.workspace.as_ref() {
+            tb_model.nav_can_back = ws.nav_history.can_go_back();
+            tb_model.nav_can_forward = ws.nav_history.can_go_forward();
+        }
         let mut tb_actions = Vec::new();
         let mut bar_rect = egui::Rect::NOTHING;
         egui::TopBottomPanel::top("top_bar")
@@ -2916,6 +2924,10 @@ impl eframe::App for PetardApp {
                 }
                 TitlebarAction::ToggleSidebar => {
                     self.nav_collapsed = Some(!collapsed);
+                }
+                TitlebarAction::NavBack => self.nav_request = Some(nav_history::NavStep::Back),
+                TitlebarAction::NavForward => {
+                    self.nav_request = Some(nav_history::NavStep::Forward)
                 }
                 TitlebarAction::ToggleReview => {
                     toggle_review_pane(&mut self.review_view);
@@ -2970,7 +2982,23 @@ impl eframe::App for PetardApp {
         }
 
         if let Some(mut ws) = self.workspace.take() {
+            // Back / forward: the titlebar buttons always step pages; the mouse side buttons
+            // and Alt+arrows step pages unless the page (Memory's address history) took them.
+            let button_step = self.nav_request.take();
+            let input_step = if shortcuts::is_modal_open(ctx) {
+                None
+            } else {
+                nav_history::requested_step(ctx)
+            };
+            let _ = nav_history::take_handled(ctx);
             self.update_workspace(ctx, &mut ws, &snap, &bus, &chat, &ir_feed, &facts);
+            let page_took_step = nav_history::take_handled(ctx);
+            let step = button_step.or(input_step.filter(|_| !page_took_step));
+            if let Some(target) = step.and_then(|s| ws.nav_history.step(s, ws.nav)) {
+                ws.nav = target;
+                ctx.request_repaint();
+            }
+            ws.nav_history.observe(ws.nav);
             let still_current = self.workspace.is_none()
                 && self
                     .state

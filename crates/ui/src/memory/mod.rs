@@ -588,11 +588,13 @@ pub fn handle_memory_shortcuts_gated(
     if focus_goto {
         state.focus_goto = true;
     }
-    if back {
-        state.history_back();
+    // Address history first; when it has nothing left the editor's page history takes the
+    // step (see `nav_history`).
+    if back && state.history_back() {
+        crate::nav_history::mark_handled(ctx);
     }
-    if forward {
-        state.history_forward();
+    if forward && state.history_forward() {
+        crate::nav_history::mark_handled(ctx);
     }
     if cycle_width {
         state.row_width_pref = state.row_width_pref.next();
