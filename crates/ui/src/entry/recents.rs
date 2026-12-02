@@ -201,16 +201,30 @@ impl Recents {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let Some(path) = &self.path else {
+        let Some((path, json)) = self.save_snapshot() else {
             return Ok(());
         };
+        Self::write_snapshot(&path, &json)
+    }
+
+    /// Captures the target path and serialized JSON in memory so disk I/O can run off the UI thread.
+    pub fn save_snapshot(&self) -> Option<(PathBuf, String)> {
+        self.path
+            .as_ref()
+            .map(|p| (p.clone(), format!("{}\n", self.to_json())))
+    }
+
+    /// Atomically writes a recents JSON snapshot to disk; safe to call from worker threads.
+    pub fn write_snapshot(path: &Path, body: &str) -> std::io::Result<()> {
+        static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
         tmp_name.push(".tmp");
         let tmp = path.with_file_name(tmp_name);
-        std::fs::write(&tmp, format!("{}\n", self.to_json()))?;
+        std::fs::write(&tmp, body)?;
         std::fs::rename(&tmp, path).inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })

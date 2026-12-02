@@ -661,7 +661,8 @@ mod tests {
                     let model = EntryModel {
                         readiness: &readiness,
                         banner: None,
-                        opening: false,
+                        opening: None,
+                        open_error: None,
                         requested_open: None,
                         recents: &recents,
                         now_unix: 0,

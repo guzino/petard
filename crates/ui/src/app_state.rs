@@ -75,16 +75,76 @@ pub struct GuardSession {
     pub focus_cancel: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenPhase {
+    /// HTTP open/create request is in flight on a worker thread.
+    RequestingOpen,
+    /// Host accepted the request; waiting for host status poll to report the active project.
+    WaitingForHost,
+    /// Host has the project active; preparing local workspace UI and persisting recents off-thread.
+    EnteringWorkspace,
+}
+
+impl OpenPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RequestingOpen => "Connecting to sandbox",
+            Self::WaitingForHost => "Opening project",
+            Self::EnteringWorkspace => "Preparing workspace",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenProgress {
+    pub phase: OpenPhase,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+}
+
+impl OpenProgress {
+    pub fn new(phase: OpenPhase, project_id: Option<String>, project_name: Option<String>) -> Self {
+        Self {
+            phase,
+            project_id: project_id.filter(|s| !s.is_empty()),
+            project_name: project_name.filter(|s| !s.is_empty()),
+        }
+    }
+
+    pub fn entering(project: &ProjectRef) -> Self {
+        Self::new(
+            OpenPhase::EnteringWorkspace,
+            Some(project.id.clone()),
+            Some(project.display_name().to_string()),
+        )
+    }
+
+    pub fn display_name(&self) -> Option<&str> {
+        self.project_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(self.project_id.as_deref().filter(|s| !s.is_empty()))
+    }
+
+    pub fn phase_label(&self) -> &'static str {
+        self.phase.label()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Overlay {
     None,
-    /// Waiting for a requested project to appear; `previous` is the host project id at request.
-    /// With a `target` only that project ends the wait (Open Recent); without one any new
-    /// project does (New Project).
+    /// Waiting for a requested project to appear and finish entering workspace; `previous` is
+    /// the host project id at request. With a `target` only that project ends the wait (Open
+    /// Recent); without one any new project does (New Project).
+    ///
+    /// Esc policy: while `Opening` is active, plain Esc does not cancel an in-flight open or
+    /// workspace handoff because the sandbox request cannot be safely rolled back mid-flight.
     Opening {
         since: Instant,
         previous: Option<String>,
         target: Option<String>,
+        progress: OpenProgress,
     },
     Closing(GuardSession),
     Exiting(GuardSession),
@@ -131,6 +191,15 @@ pub enum ProjectSpec {
 }
 
 impl ProjectSpec {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Chat { name, .. }
+            | Self::Local { name, .. }
+            | Self::Import { name, .. }
+            | Self::Clone { name, .. } => name,
+        }
+    }
+
     #[cfg(test)]
     pub fn sandbox() -> Self {
         Self::Chat {
@@ -155,6 +224,17 @@ pub enum Event {
     /// Open a sandbox project by id (Recent Projects, `Open Recent`). From Workspace the current
     /// project is closed through the guard first.
     OpenProject(String),
+    /// Same as `OpenProject`, carrying a known display name for immediate loading feedback.
+    OpenProjectWithName {
+        id: String,
+        name: String,
+    },
+    /// `POST /api/project/open` succeeded on the worker; waiting for host status to confirm.
+    OpenAccepted(String),
+    /// `POST /api/project` or upload succeeded on the worker; waiting for host status to confirm.
+    CreateAccepted,
+    /// Deferred/off-thread workspace construction finished; switch screen to `Workspace`.
+    WorkspaceReady(ProjectRef),
     OpenFailed(String),
     BackToStart,
     /// Titlebar menu and `Ctrl+Shift+W`.
@@ -212,7 +292,7 @@ pub struct AppState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AfterClose {
     NewProject(ProjectSpec),
-    Open(String),
+    Open { id: String, name: Option<String> },
 }
 
 impl AppState {
@@ -240,6 +320,17 @@ impl AppState {
 
     pub fn is_workspace(&self) -> bool {
         matches!(self.screen, Screen::Workspace { .. })
+    }
+
+    pub fn is_opening(&self) -> bool {
+        matches!(self.overlay, Overlay::Opening { .. })
+    }
+
+    pub fn open_progress(&self) -> Option<&OpenProgress> {
+        match &self.overlay {
+            Overlay::Opening { progress, .. } => Some(progress),
+            _ => None,
+        }
     }
 
     pub fn workspace_project(&self) -> Option<&ProjectRef> {
@@ -297,11 +388,17 @@ impl AppState {
             Event::Poll {
                 host,
                 self_initiated,
-            } => self.on_poll(host, self_initiated),
+            } => self.on_poll(host, self_initiated, now),
             Event::Tick => self.on_tick(now),
-            Event::OpenActive => self.on_open_active(),
+            Event::OpenActive => self.on_open_active(now),
             Event::NewProject(spec) => self.on_new_project(spec, now, facts),
-            Event::OpenProject(id) => self.on_open_project(id, now, facts),
+            Event::OpenProject(id) => self.on_open_project(id, None, now, facts),
+            Event::OpenProjectWithName { id, name } => {
+                self.on_open_project(id, Some(name), now, facts)
+            }
+            Event::OpenAccepted(id) => self.on_open_accepted(&id, now),
+            Event::CreateAccepted => self.on_create_accepted(now),
+            Event::WorkspaceReady(project) => self.on_workspace_ready(project),
             Event::OpenFailed(err) => {
                 if matches!(self.overlay, Overlay::Opening { .. }) {
                     self.overlay = Overlay::None;
@@ -350,7 +447,7 @@ impl AppState {
         }
     }
 
-    fn on_poll(&mut self, host: HostView, self_initiated: bool) -> Vec<Effect> {
+    fn on_poll(&mut self, host: HostView, self_initiated: bool, now: Instant) -> Vec<Effect> {
         self.host = host;
         if self.host.polled
             && self.host.project.as_ref().map(|p| p.id.as_str()) != self.closed_id.as_deref()
@@ -358,8 +455,10 @@ impl AppState {
             self.closed_id = None;
         }
         match &self.screen {
-            Screen::Booting { .. } if self.host.polled => self.route_boot(),
-            Screen::Booting { .. } | Screen::Entry => self.check_opening(),
+            Screen::Booting { .. } if self.host.polled && self.overlay == Overlay::None => {
+                self.route_boot(now)
+            }
+            Screen::Booting { .. } | Screen::Entry => self.check_opening(now),
             Screen::Workspace { project } => {
                 let switched = self
                     .host
@@ -369,7 +468,7 @@ impl AppState {
                     .cloned();
                 match switched {
                     Some(p) if self_initiated && self.overlay == Overlay::None => {
-                        self.enter_workspace(p)
+                        self.begin_enter_workspace(p, now)
                     }
                     _ => Vec::new(),
                 }
@@ -379,14 +478,19 @@ impl AppState {
 
     fn on_tick(&mut self, now: Instant) -> Vec<Effect> {
         if let Screen::Booting { since } = self.screen {
-            if now.duration_since(since) >= BOOT_TIMEOUT {
-                self.screen = Screen::Entry;
+            if self.overlay == Overlay::None {
+                if now.duration_since(since) >= BOOT_TIMEOUT {
+                    self.screen = Screen::Entry;
+                }
+                return Vec::new();
             }
-            return Vec::new();
         }
         match &mut self.overlay {
             Overlay::Opening { since, .. } if now.duration_since(*since) >= OPEN_TIMEOUT => {
                 self.overlay = Overlay::None;
+                if matches!(self.screen, Screen::Booting { .. }) {
+                    self.screen = Screen::Entry;
+                }
                 vec![Effect::Toast(
                     "No project appeared in the sandbox within 30 s.".into(),
                 )]
@@ -406,7 +510,7 @@ impl AppState {
     }
 
     /// First poll (or timeout) decides the opening screen; later polls never auto-route.
-    fn route_boot(&mut self) -> Vec<Effect> {
+    fn route_boot(&mut self, now: Instant) -> Vec<Effect> {
         let active = self.host.project.clone();
         if self.intent.force_entry || self.intent.open.is_some() {
             self.screen = Screen::Entry;
@@ -414,7 +518,7 @@ impl AppState {
         }
         if let Some(wanted) = self.intent.project.clone() {
             return match active {
-                Some(p) if p.id == wanted => self.enter_workspace(p),
+                Some(p) if p.id == wanted => self.begin_enter_workspace(p, now),
                 _ => {
                     self.screen = Screen::Entry;
                     vec![Effect::Toast(format!(
@@ -424,7 +528,7 @@ impl AppState {
             };
         }
         match active {
-            Some(p) => self.enter_workspace(p),
+            Some(p) => self.begin_enter_workspace(p, now),
             None => {
                 self.screen = Screen::Entry;
                 Vec::new()
@@ -432,13 +536,19 @@ impl AppState {
         }
     }
 
-    fn check_opening(&mut self) -> Vec<Effect> {
+    fn check_opening(&mut self, now: Instant) -> Vec<Effect> {
         let Overlay::Opening {
-            previous, target, ..
+            previous,
+            target,
+            progress,
+            ..
         } = &self.overlay
         else {
             return Vec::new();
         };
+        if progress.phase == OpenPhase::EnteringWorkspace {
+            return Vec::new();
+        }
         match self.host.project.clone() {
             Some(p)
                 if match target {
@@ -446,14 +556,61 @@ impl AppState {
                     None => previous.as_deref() != Some(p.id.as_str()),
                 } =>
             {
-                self.overlay = Overlay::None;
-                self.enter_workspace(p)
+                self.begin_enter_workspace(p, now)
             }
             _ => Vec::new(),
         }
     }
 
-    fn on_open_active(&mut self) -> Vec<Effect> {
+    fn on_open_accepted(&mut self, id: &str, now: Instant) -> Vec<Effect> {
+        if let Overlay::Opening {
+            target, progress, ..
+        } = &mut self.overlay
+        {
+            if target.as_deref() == Some(id) && progress.phase == OpenPhase::RequestingOpen {
+                progress.phase = OpenPhase::WaitingForHost;
+                return self.check_opening(now);
+            }
+        }
+        Vec::new()
+    }
+
+    fn on_create_accepted(&mut self, now: Instant) -> Vec<Effect> {
+        if let Overlay::Opening {
+            target: None,
+            progress,
+            ..
+        } = &mut self.overlay
+        {
+            if progress.phase == OpenPhase::RequestingOpen {
+                progress.phase = OpenPhase::WaitingForHost;
+                return self.check_opening(now);
+            }
+        }
+        Vec::new()
+    }
+
+    fn on_workspace_ready(&mut self, project: ProjectRef) -> Vec<Effect> {
+        let expected = matches!(
+            &self.overlay,
+            Overlay::Opening {
+                target: Some(t),
+                progress: OpenProgress {
+                    phase: OpenPhase::EnteringWorkspace,
+                    ..
+                },
+                ..
+            } if *t == project.id
+        );
+        if !expected {
+            return Vec::new();
+        }
+        self.overlay = Overlay::None;
+        self.screen = Screen::Workspace { project };
+        Vec::new()
+    }
+
+    fn on_open_active(&mut self, now: Instant) -> Vec<Effect> {
         let Some(p) = self.host.project.clone() else {
             return Vec::new();
         };
@@ -461,8 +618,10 @@ impl AppState {
             return Vec::new();
         }
         match &self.screen {
-            Screen::Entry => self.enter_workspace(p),
-            Screen::Workspace { project } if project.id != p.id => self.enter_workspace(p),
+            Screen::Entry => self.begin_enter_workspace(p, now),
+            Screen::Workspace { project } if project.id != p.id => {
+                self.begin_enter_workspace(p, now)
+            }
             _ => Vec::new(),
         }
     }
@@ -498,10 +657,12 @@ impl AppState {
     }
 
     fn start_new_project(&mut self, spec: ProjectSpec, now: Instant) -> Vec<Effect> {
+        let name = Some(spec.name().to_string());
         self.overlay = Overlay::Opening {
             since: now,
             previous: self.host.project.as_ref().map(|p| p.id.clone()),
             target: None,
+            progress: OpenProgress::new(OpenPhase::RequestingOpen, None, name),
         };
         vec![Effect::CreateProject(spec)]
     }
@@ -514,7 +675,13 @@ impl AppState {
             || self.after_close.is_some()
     }
 
-    fn on_open_project(&mut self, id: String, now: Instant, facts: &GuardFacts) -> Vec<Effect> {
+    fn on_open_project(
+        &mut self,
+        id: String,
+        name: Option<String>,
+        now: Instant,
+        facts: &GuardFacts,
+    ) -> Vec<Effect> {
         if self.overlay != Overlay::None || id.is_empty() {
             return Vec::new();
         }
@@ -522,21 +689,21 @@ impl AppState {
             Screen::Booting { .. } => Vec::new(),
             Screen::Workspace { project } if project.id == id => Vec::new(),
             Screen::Workspace { .. } => {
-                self.after_close = Some(AfterClose::Open(id));
+                self.after_close = Some(AfterClose::Open { id, name });
                 self.on_close_project(facts)
             }
             Screen::Entry if self.close_inflight.is_some() => {
-                self.after_close = Some(AfterClose::Open(id));
+                self.after_close = Some(AfterClose::Open { id, name });
                 Vec::new()
             }
-            Screen::Entry => self.start_open(id, now),
+            Screen::Entry => self.start_open(id, name, now),
         }
     }
 
-    fn start_open(&mut self, id: String, now: Instant) -> Vec<Effect> {
+    fn start_open(&mut self, id: String, name: Option<String>, now: Instant) -> Vec<Effect> {
         let active = self.host.project.clone();
         if let Some(p) = active.filter(|p| p.id == id && self.closed_id.as_deref() != Some(&id)) {
-            return self.enter_workspace(p);
+            return self.begin_enter_workspace(p, now);
         }
         if self.closed_id.as_deref() == Some(&id) {
             self.closed_id = None;
@@ -545,13 +712,17 @@ impl AppState {
             since: now,
             previous: self.host.project.as_ref().map(|p| p.id.clone()),
             target: Some(id.clone()),
+            progress: OpenProgress::new(OpenPhase::RequestingOpen, Some(id.clone()), name),
         };
         vec![Effect::OpenProject(id)]
     }
 
-    fn enter_workspace(&mut self, project: ProjectRef) -> Vec<Effect> {
-        self.screen = Screen::Workspace {
-            project: project.clone(),
+    fn begin_enter_workspace(&mut self, project: ProjectRef, now: Instant) -> Vec<Effect> {
+        self.overlay = Overlay::Opening {
+            since: now,
+            previous: self.host.project.as_ref().map(|p| p.id.clone()),
+            target: Some(project.id.clone()),
+            progress: OpenProgress::entering(&project),
         };
         vec![Effect::EnterWorkspace(project)]
     }
@@ -665,7 +836,7 @@ impl AppState {
             (Ok(()), Some(AfterClose::NewProject(spec))) if free => {
                 self.start_new_project(spec, now)
             }
-            (Ok(()), Some(AfterClose::Open(id))) if free => self.start_open(id, now),
+            (Ok(()), Some(AfterClose::Open { id, name })) if free => self.start_open(id, name, now),
             (Ok(()), _) => vec![Effect::ClosedToast {
                 message: format!("Closed {}.", project.display_name()),
                 project_id: project.id,
@@ -748,9 +919,21 @@ mod tests {
         (s, t0, fx)
     }
 
+    fn finish_enter(s: &mut AppState, fx: &[Effect], now: Instant) {
+        if let Some(Effect::EnterWorkspace(p)) = fx
+            .iter()
+            .find(|e| matches!(e, Effect::EnterWorkspace(_)))
+            .cloned()
+        {
+            assert!(s.handle(Event::WorkspaceReady(p), now, &idle()).is_empty());
+        }
+    }
+
     fn in_workspace() -> (AppState, Instant) {
-        let (s, t0, _) = booted(LaunchIntent::default(), host(Some("p1")));
+        let (mut s, t0, fx) = booted(LaunchIntent::default(), host(Some("p1")));
+        finish_enter(&mut s, &fx, t0 + Duration::from_millis(250));
         assert!(s.is_workspace());
+        assert_eq!(s.overlay, Overlay::None);
         (s, t0)
     }
 
@@ -764,14 +947,20 @@ mod tests {
 
     #[test]
     fn s2_first_poll_with_active_project_routes_to_workspace() {
-        let (s, _, fx) = booted(LaunchIntent::default(), host(Some("p1")));
+        let (mut s, t0, fx) = booted(LaunchIntent::default(), host(Some("p1")));
+        assert_eq!(fx, vec![Effect::EnterWorkspace(proj("p1"))]);
+        assert_eq!(
+            s.open_progress(),
+            Some(&OpenProgress::entering(&proj("p1")))
+        );
+        finish_enter(&mut s, &fx, t0 + Duration::from_millis(250));
         assert_eq!(
             s.screen,
             Screen::Workspace {
                 project: proj("p1")
             }
         );
-        assert_eq!(fx, vec![Effect::EnterWorkspace(proj("p1"))]);
+        assert_eq!(s.overlay, Overlay::None);
     }
 
     #[test]
@@ -813,7 +1002,10 @@ mod tests {
             project: Some(id.into()),
             ..LaunchIntent::default()
         };
-        assert!(booted(want("p1"), host(Some("p1"))).0.is_workspace());
+        let (mut s, t0, fx) = booted(want("p1"), host(Some("p1")));
+        assert_eq!(fx, vec![Effect::EnterWorkspace(proj("p1"))]);
+        finish_enter(&mut s, &fx, t0 + Duration::from_millis(250));
+        assert!(s.is_workspace());
         let (s, _, fx) = booted(want("p9"), host(Some("p1")));
         assert_eq!(s.screen, Screen::Entry);
         assert_eq!(
@@ -1091,11 +1283,13 @@ mod tests {
         assert!(poll(&mut s, offline(), t0).is_empty());
         assert_eq!(s.banner(), None, "offline is the titlebar's job");
         poll(&mut s, host(Some("p2")), t0);
+        let fx = s.handle(Event::OpenActive, t0, &idle());
         assert_eq!(
-            s.handle(Event::OpenActive, t0, &idle()),
+            fx,
             vec![Effect::EnterWorkspace(proj("p2"))],
             "Follow rebuilds the workspace for the new project"
         );
+        finish_enter(&mut s, &fx, t0);
         assert_eq!(
             s.handle(Event::BackToStart, t0, &idle()),
             vec![Effect::LeaveWorkspace]
@@ -1115,6 +1309,7 @@ mod tests {
             &idle(),
         );
         assert_eq!(fx, vec![Effect::EnterWorkspace(proj("p2"))]);
+        finish_enter(&mut s, &fx, t0);
         assert_eq!(s.banner(), None);
     }
 
@@ -1228,5 +1423,86 @@ mod tests {
         };
         let fx = s.handle(Event::OpenProject(project_id.clone()), t0, &idle());
         assert_eq!(fx, vec![Effect::OpenProject("p1".into())]);
+    }
+
+    #[test]
+    fn open_progress_advances_through_request_wait_enter_and_ready() {
+        let (mut s, t0, _) = booted(LaunchIntent::default(), host(None));
+        let fx = s.handle(
+            Event::OpenProjectWithName {
+                id: "p7".into(),
+                name: "kernel-lab".into(),
+            },
+            t0,
+            &idle(),
+        );
+        assert_eq!(fx, vec![Effect::OpenProject("p7".into())]);
+        let p = s.open_progress().expect("opening progress");
+        assert_eq!(p.phase, OpenPhase::RequestingOpen);
+        assert_eq!(p.phase_label(), "Connecting to sandbox");
+        assert_eq!(p.display_name(), Some("kernel-lab"));
+
+        // Duplicate open requests are ignored while opening.
+        assert!(s
+            .handle(Event::OpenProject("p8".into()), t0, &idle())
+            .is_empty());
+        assert!(s.handle(Event::OpenActive, t0, &idle()).is_empty());
+
+        // Worker HTTP Ok advances to WaitingForHost.
+        assert!(s
+            .handle(Event::OpenAccepted("p7".into()), t0, &idle())
+            .is_empty());
+        let p = s.open_progress().expect("waiting progress");
+        assert_eq!(p.phase, OpenPhase::WaitingForHost);
+        assert_eq!(p.phase_label(), "Opening project");
+        assert_eq!(p.display_name(), Some("kernel-lab"));
+
+        // Host poll matching target advances to EnteringWorkspace and emits EnterWorkspace once.
+        let fx = poll(&mut s, host(Some("p7")), t0);
+        assert_eq!(fx, vec![Effect::EnterWorkspace(proj("p7"))]);
+        let p = s.open_progress().expect("entering progress");
+        assert_eq!(p.phase, OpenPhase::EnteringWorkspace);
+        assert_eq!(p.phase_label(), "Preparing workspace");
+        assert_eq!(p.display_name(), Some("p7-name"));
+
+        // A second poll while EnteringWorkspace must not emit a duplicate EnterWorkspace.
+        assert!(poll(&mut s, host(Some("p7")), t0).is_empty());
+
+        // WorkspaceReady finishes the transition and clears Overlay::Opening.
+        assert!(s
+            .handle(Event::WorkspaceReady(proj("p7")), t0, &idle())
+            .is_empty());
+        assert_eq!(s.overlay, Overlay::None);
+        assert_eq!(
+            s.screen,
+            Screen::Workspace {
+                project: proj("p7")
+            }
+        );
+    }
+
+    #[test]
+    fn open_active_and_create_accepted_populate_open_progress() {
+        let entry = LaunchIntent {
+            force_entry: true,
+            ..LaunchIntent::default()
+        };
+        let (mut s, t0, _) = booted(entry, host(Some("p1")));
+        let fx = s.handle(Event::OpenActive, t0, &idle());
+        assert_eq!(fx, vec![Effect::EnterWorkspace(proj("p1"))]);
+        let p = s.open_progress().expect("entering progress on Open it");
+        assert_eq!(p.phase, OpenPhase::EnteringWorkspace);
+        assert_eq!(p.display_name(), Some("p1-name"));
+        finish_enter(&mut s, &fx, t0);
+        assert!(s.is_workspace());
+
+        let (mut s, t0, _) = booted(LaunchIntent::default(), host(None));
+        let fx = s.handle(Event::NewProject(ProjectSpec::sandbox()), t0, &idle());
+        assert_eq!(fx, vec![Effect::CreateProject(ProjectSpec::sandbox())]);
+        let p = s.open_progress().expect("creating progress");
+        assert_eq!(p.phase, OpenPhase::RequestingOpen);
+        assert_eq!(p.display_name(), Some("sandbox"));
+        assert!(s.handle(Event::CreateAccepted, t0, &idle()).is_empty());
+        assert_eq!(s.open_progress().unwrap().phase, OpenPhase::WaitingForHost);
     }
 }
