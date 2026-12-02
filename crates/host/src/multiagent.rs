@@ -878,9 +878,15 @@ pub(crate) fn spawn_worker_task(
     constraints_prompt: String,
 ) -> JoinHandle<WorkerReport> {
     tokio::spawn(async move {
+        let started_ms = now_ms();
+        let chat_msg = {
+            let mut st = state.lock().await;
+            crate::worker_chat::begin(&mut st, &agent_id, role.as_str(), &task, &model_cfg.model)
+        };
         let report = run_worker_turn(
             &control,
             &state,
+            chat_msg,
             &parent_cancel,
             &worker_cancel,
             &model_cfg,
@@ -922,6 +928,16 @@ pub(crate) fn spawn_worker_task(
                 let _ = reg.release_debugger_to(&agent_id, Some(&coord));
             }
             drop(reg);
+            crate::worker_chat::finish(
+                &mut st,
+                &agent_id,
+                chat_msg,
+                &report.status,
+                &report.summary,
+                report.error.as_deref(),
+                report.rounds_used,
+                started_ms,
+            );
             crate::publish_run(&mut st, None);
             (had_lease, coord, st.run.turn_id.clone())
         };
@@ -968,6 +984,8 @@ where
 async fn run_worker_turn(
     control: &str,
     state: &Arc<Mutex<HostState>>,
+    // The worker's own chat message (`worker_chat`) its rounds and tool calls go to.
+    chat_msg: u64,
     parent_cancel: &Arc<AtomicBool>,
     worker_cancel: &Arc<AtomicBool>,
     model_cfg: &ModelConfig,
@@ -1042,6 +1060,7 @@ async fn run_worker_turn(
         let worker_tools =
             filter_tools_for_role(all_openai_tools, role, cur_lease, can_write, false);
 
+        let round_started = std::time::Instant::now();
         let outcome = match cancellable_worker(
             parent_cancel,
             worker_cancel,
@@ -1077,6 +1096,18 @@ async fn run_worker_turn(
         };
 
         let tool_calls = provider::extract_tool_calls(&outcome.message);
+        {
+            let mut st = state.lock().await;
+            crate::worker_chat::round(
+                &mut st,
+                agent_id,
+                chat_msg,
+                rounds_used,
+                &outcome,
+                !tool_calls.is_empty(),
+                round_started.elapsed().as_millis() as u64,
+            );
+        }
         if tool_calls.is_empty() {
             let final_summary = outcome
                 .message
@@ -1108,11 +1139,26 @@ async fn run_worker_turn(
                     evidence_node_ids,
                 };
             }
+            let step_id = if call_id.is_empty() {
+                format!("wcall_{rounds_used}_{name}")
+            } else {
+                call_id.clone()
+            };
+            let step_started = std::time::Instant::now();
             {
                 let mut st = state.lock().await;
                 if let Ok(mut reg) = st.multiagent.lock() {
                     reg.update_worker_progress(agent_id, rounds_used, Some(name.clone()));
                 }
+                crate::worker_chat::step_start(
+                    &mut st,
+                    agent_id,
+                    chat_msg,
+                    rounds_used,
+                    &step_id,
+                    &name,
+                    &args,
+                );
                 crate::publish_run(&mut st, None);
             }
 
@@ -1215,6 +1261,17 @@ async fn run_worker_turn(
                 if !evidence_node_ids.iter().any(|x| x == node_id) {
                     evidence_node_ids.push(node_id.to_string());
                 }
+            }
+            {
+                let mut st = state.lock().await;
+                crate::worker_chat::step_end(
+                    &mut st,
+                    agent_id,
+                    chat_msg,
+                    &step_id,
+                    &result,
+                    step_started.elapsed().as_millis() as u64,
+                );
             }
             let content = provider::truncate_tool_content(&result, 6000);
             let id = if call_id.is_empty() {

@@ -194,7 +194,10 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
   The buttons grey out when there is nowhere to go.
 - **Agent tabs:** one recessed segmented track (`INSET_BG`), raised violet-tinted active segment
   that glides between tabs (snaps under reduced motion), status glyph per tab, `+` docked in
-  the track, close icon (`GlyphIcon::Close`) on hover.
+  the track, close icon (`GlyphIcon::Close`) on hover. Each agent the Coordinator spawns gets
+  its own tab, which shows that agent's chat (its task, every tool call, its report) in the
+  normal stream; the tab stays after the agent finishes. The agent cards in the Coordinator's
+  reply have an **Open chat** ghost button that switches to that tab.
 - **Chat island:** borderless, symmetric `R_ISLAND` corners, content clipped to the island.
   Matching fade scrims at both scroll edges: top (inset from the rounded corners) once scrolled
   down, bottom (just above the composer) whenever more transcript is below.

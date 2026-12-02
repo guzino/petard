@@ -22,6 +22,7 @@ mod terminal;
 mod toolchain;
 mod turn;
 mod web_fetch;
+mod worker_chat;
 mod workspace_fs;
 
 use anyhow::{anyhow, Context, Result};
@@ -372,6 +373,9 @@ struct HostState {
     workspace: PathBuf,
     project: Option<Project>,
     chat: Vec<ChatMessage>,
+    /// Each spawned worker's own transcript, keyed by agent id (`researcher-1`). See
+    /// `worker_chat`. Cleared with the primary chat.
+    worker_chats: std::collections::BTreeMap<String, Vec<ChatMessage>>,
     /// Monotonic id generator for `ChatMessage::id`.
     chat_seq: u64,
     /// Monotonic revision bumped on every mutation to `chat`; drives `GET /chat?since_rev=`.
@@ -517,6 +521,7 @@ impl HostState {
             workspace,
             project: None,
             chat: Vec::new(),
+            worker_chats: Default::default(),
             chat_seq: 0,
             chat_rev: 0,
             project_rev: 0,
@@ -966,8 +971,22 @@ impl HostState {
         status: Option<&str>,
         turn_id: Option<String>,
     ) -> u64 {
+        let msg = self.new_chat_message(role, text, status, turn_id);
+        let id = msg.id;
+        self.chat.push(msg);
+        id
+    }
+
+    /// A fresh primary-agent message with the next id; the caller decides where it goes.
+    pub(crate) fn new_chat_message(
+        &mut self,
+        role: &str,
+        text: String,
+        status: Option<&str>,
+        turn_id: Option<String>,
+    ) -> ChatMessage {
         let id = self.next_chat_id();
-        self.chat.push(ChatMessage {
+        ChatMessage {
             id,
             role: role.to_string(),
             text,
@@ -989,8 +1008,7 @@ impl HostState {
             reply_to: None,
             selection: None,
             attachments: Vec::new(),
-        });
-        id
+        }
     }
 
     pub(crate) fn chat_msg_mut(&mut self, id: u64) -> Option<&mut ChatMessage> {
@@ -2137,6 +2155,7 @@ async fn handle_chat_clear(state: &Arc<Mutex<HostState>>) -> (u16, Value) {
         );
     }
     st.chat.clear();
+    st.worker_chats.clear();
     st.clear_chat_overrides();
     st.bump_chat_rev();
     st.persist_active_chat();
@@ -2977,6 +2996,7 @@ async fn activate_created_project(state: &Arc<Mutex<HostState>>, project: Projec
     }
     st.persist_active_chat();
     st.chat.clear();
+    st.worker_chats.clear();
     st.bump_chat_rev();
     st.bump_project_rev();
     let ok = project.mount_status == "ready" || project.mount_status == "sandbox_ready";
@@ -3825,6 +3845,7 @@ async fn handle_project_open(state: &Arc<Mutex<HostState>>, body_json: &Value) -
     }
     st.persist_active_chat();
     st.chat = restored_chat;
+    st.worker_chats.clear();
     let max_id = st.chat.iter().map(|m| m.id).max().unwrap_or(0);
     if max_id > st.chat_seq {
         st.chat_seq = max_id;
@@ -3935,6 +3956,7 @@ async fn handle_project_close(state: &Arc<Mutex<HostState>>, body_json: &Value) 
             None
         };
         st.chat.clear();
+        st.worker_chats.clear();
         st.context_index.reset_idle();
         st.review_session = None;
         st.last_review = None;
@@ -4187,6 +4209,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                         st.chat_rev,
                         st.session_id.clone(),
                         st.chat.clone(),
+                        st.worker_chats.clone(),
                         st.project.clone(),
                         st.model.label().to_string(),
                         st.model.ready(),
@@ -4204,7 +4227,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                         "agent_id": DEFAULT_AGENT_ID,
                     }),
                 ),
-                Ok((rev, session_id, chat, project, provider, provider_ready)) => (
+                Ok((rev, session_id, chat, workers, project, provider, provider_ready)) => (
                     200,
                     json!({
                         "ok": true,
@@ -4213,6 +4236,8 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                         "session_id": session_id,
                         "agent_id": DEFAULT_AGENT_ID,
                         "chat": chat,
+                        // Spawned agents' own chats, keyed by agent id.
+                        "workers": workers,
                         "project": project,
                         "provider": provider,
                         "provider_ready": provider_ready,

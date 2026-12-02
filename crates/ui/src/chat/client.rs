@@ -445,6 +445,8 @@ pub struct ChatState {
     pub provider_ready: bool,
     pub project: Option<ChatProject>,
     pub messages: Vec<ChatMessage>,
+    /// Each spawned agent's own chat, keyed by agent id (`researcher-1`); shown in its tab.
+    pub workers: std::collections::BTreeMap<String, Vec<ChatMessage>>,
     /// Transcript revision from hosts that report one; enables `?since_rev=` polling.
     pub rev: Option<u64>,
     pub last_error: Option<String>,
@@ -534,6 +536,9 @@ struct StatusBody {
 struct ChatGetBody {
     #[serde(default, deserialize_with = "lenient_vec")]
     chat: Vec<ChatMessage>,
+    /// Absent on hosts that predate per-agent chats.
+    #[serde(default)]
+    workers: std::collections::BTreeMap<String, Vec<ChatMessage>>,
     #[serde(default)]
     project: Option<ChatProject>,
     #[serde(default)]
@@ -623,6 +628,7 @@ fn apply_chat_get(state: &mut ChatState, value: Value) -> Result<(), String> {
         return Ok(());
     }
     state.messages = body.chat;
+    state.workers = body.workers;
     state.project = body.project;
     if !body.provider.is_empty() {
         state.provider = body.provider;
@@ -1548,6 +1554,33 @@ mod tests {
             toolchain: "none".into(),
         };
         assert_eq!(clone_request_body(&chat, None), Value::Null);
+    }
+
+    #[test]
+    fn spawned_agents_chats_arrive_by_agent_id() {
+        let mut st = ChatState::default();
+        let body = json!({
+            "ok": true,
+            "rev": 7,
+            "chat": [{ "role": "user", "text": "fan out" }],
+            "workers": {
+                "researcher-1": [
+                    { "id": 3, "role": "user", "text": "Find the parser", "agent_id": "researcher-1" },
+                    { "id": 4, "role": "assistant", "text": "", "status": "running",
+                      "agent_id": "researcher-1",
+                      "tool_steps": [{ "id": "c1", "round": 1, "name": "workspace_read", "status": "ok" }] }
+                ]
+            }
+        });
+        apply_chat_get(&mut st, body).unwrap();
+        let chat = &st.workers["researcher-1"];
+        assert_eq!(chat.len(), 2);
+        assert_eq!(chat[1].agent_id, "researcher-1");
+        assert_eq!(chat[1].tool_steps.len(), 1);
+
+        // Older hosts send no `workers`.
+        apply_chat_get(&mut st, json!({ "ok": true, "rev": 8, "chat": [] })).unwrap();
+        assert!(st.workers.is_empty());
     }
 
     #[test]
