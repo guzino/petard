@@ -25,6 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const TOUCH_DEBOUNCE: Duration = Duration::from_millis(400);
 const LIVE_CACHE_TTL: Duration = Duration::from_millis(1000);
+/// Upper bound for the scan-cost-scaled live cache TTL (see `live_cache_ttl`).
+const LIVE_CACHE_TTL_MAX: Duration = Duration::from_secs(15);
 const MAX_CONTEXT_LINES: u32 = 2000;
 const MAX_EVIDENCE_OPS: usize = 8;
 const IGNORED_DIRS: [&str; 9] = [
@@ -383,7 +385,16 @@ struct LiveTree {
     manifest: Manifest,
     tree_hash: String,
     scanned_at: Instant,
+    /// Wall time of the scan that built `manifest`; stretches the cache TTL on slow mounts.
+    scan_cost: Duration,
     changed_at_ms: u64,
+}
+
+/// A live scan stays fresh for 4x its own cost (min 1 s, max 15 s). The scan runs under
+/// the control-wide state lock, so on a slow bind mount (a large repo over 9p can take
+/// tens of seconds) a fixed 1 s TTL made every request rescan and starved all other routes.
+fn live_cache_ttl(scan_cost: Duration) -> Duration {
+    (scan_cost * 4).clamp(LIVE_CACHE_TTL, LIVE_CACHE_TTL_MAX)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -679,7 +690,7 @@ impl ReviewStore {
         let fresh = self
             .live
             .as_ref()
-            .is_some_and(|l| l.scanned_at.elapsed() < LIVE_CACHE_TTL);
+            .is_some_and(|l| l.scanned_at.elapsed() < live_cache_ttl(l.scan_cost));
         if !force && !self.dirty && fresh {
             return Ok(());
         }
@@ -693,7 +704,12 @@ impl ReviewStore {
         let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
-        let manifest = scan_tree(&session.state.root)?;
+        let started = Instant::now();
+        let manifest = match git_live_manifest(session) {
+            Some(manifest) => manifest,
+            None => scan_tree(&session.state.root)?,
+        };
+        let scan_cost = started.elapsed();
         let hash = tree_hash(&manifest);
         let changed_at_ms = match &self.live {
             Some(prev) if prev.tree_hash == hash => prev.changed_at_ms,
@@ -719,6 +735,7 @@ impl ReviewStore {
             manifest,
             tree_hash: hash,
             scanned_at: Instant::now(),
+            scan_cost,
             changed_at_ms,
         });
         self.dirty = false;
@@ -1885,27 +1902,125 @@ fn scan_dir(dir: &Path, prefix: &str, out: &mut Manifest) -> std::io::Result<()>
             }
             continue;
         }
-        if !meta.is_file() {
-            continue;
+        if let Some(file) = manifest_entry(&entry.path(), &name, &meta)? {
+            out.insert(rel, file);
         }
-        let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-        if IGNORED_EXTS.contains(&ext) {
-            continue;
-        }
-        let bytes = fs::read(entry.path())?;
-        if bytes.starts_with(b"\x7fELF") {
-            continue;
-        }
-        out.insert(
-            rel,
-            FileEntry {
-                hash: diff_engine::fnv_hex16(&bytes),
-                size: bytes.len() as u64,
-                exec: is_exec(&meta),
-            },
-        );
     }
     Ok(())
+}
+
+/// Manifest entry for one non-directory path, or `None` when the scan skips it
+/// (symlink or special file, ignored extension, ELF binary).
+fn manifest_entry(
+    path: &Path,
+    name: &str,
+    meta: &fs::Metadata,
+) -> std::io::Result<Option<FileEntry>> {
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    if IGNORED_EXTS.contains(&ext) {
+        return Ok(None);
+    }
+    let bytes = fs::read(path)?;
+    if bytes.starts_with(b"\x7fELF") {
+        return Ok(None);
+    }
+    Ok(Some(FileEntry {
+        hash: diff_engine::fnv_hex16(&bytes),
+        size: bytes.len() as u64,
+        exec: is_exec(meta),
+    }))
+}
+
+/// Same rules as `scan_tree` for one repo-relative path; `None` when it is skipped or gone.
+fn scan_path(root: &Path, rel: &str) -> std::io::Result<Option<FileEntry>> {
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    let Some(name) = parts.pop() else {
+        return Ok(None);
+    };
+    if name.is_empty()
+        || rel.starts_with('/')
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == ".." || IGNORED_DIRS.contains(p))
+    {
+        return Ok(None);
+    }
+    let path = root.join(rel);
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    manifest_entry(&path, name, &meta)
+}
+
+/// Live manifest from the git baseline plus `git status`, reading only changed files.
+///
+/// Used when the baseline came from `git archive` of the current HEAD. Unchanged tracked
+/// files keep their baseline entry; modified and untracked-but-not-ignored files are read;
+/// deleted ones are dropped. Untracked files matched by `.gitignore` or `.git/info/exclude`
+/// (build outputs, local notes) stay out of the review diff, as they stay out of a commit.
+/// `None` means "fall back to a full `scan_tree`".
+fn git_live_manifest(session: &Session) -> Option<Manifest> {
+    if session.state.baseline_source != "git" {
+        return None;
+    }
+    let root = &session.state.root;
+    let head = read_git_head(root)?;
+    if session.state.git_head.as_deref() != Some(head.as_str()) {
+        return None;
+    }
+    let changed = git_changed_paths(root)?;
+    let mut out = session.baseline.clone();
+    for rel in changed {
+        match scan_path(root, &rel) {
+            Ok(Some(entry)) => {
+                out.insert(rel, entry);
+            }
+            Ok(None) => {
+                out.remove(&rel);
+            }
+            Err(e) => {
+                tracing::warn!("git live scan: {rel}: {e}; falling back to a full scan");
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Paths that differ from HEAD (staged, unstaged, untracked and not ignored).
+fn git_changed_paths(root: &Path) -> Option<Vec<String>> {
+    let out = Command::new("git")
+        .args(["-c", "safe.directory=*", "-c", "core.quotepath=off"])
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut paths = Vec::new();
+    for record in out.stdout.split(|b| *b == 0) {
+        if record.len() < 4 {
+            continue;
+        }
+        let path = String::from_utf8(record[3..].to_vec()).ok()?;
+        paths.push(path);
+    }
+    Some(paths)
 }
 
 #[cfg(unix)]
@@ -3156,6 +3271,64 @@ mod tests {
         fs::write(env.root.join("bugsum"), b"\x7fELF\x02\x01\x01rest").unwrap();
         let m = scan_tree(&env.root).unwrap();
         assert_eq!(m.keys().collect::<Vec<_>>(), vec!["src/a.c"]);
+    }
+
+    #[test]
+    fn live_scan_reads_git_changes_and_skips_ignored_files() {
+        if !test_support::git_available() {
+            return;
+        }
+        let env = Env::new("review-git-live");
+        env.write(".gitignore", "out/\n*.log\n");
+        env.write("src/a.c", "int a;\n");
+        env.write("src/b.c", "int b;\n");
+        git(&env.root, None, &["init"]).unwrap();
+        git(&env.root, None, &["add", "."]).unwrap();
+        git(&env.root, None, &["commit", "-m", "init"]).unwrap();
+        let head = git(&env.root, None, &["rev-parse", "HEAD"]).unwrap();
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(&head), &ir)
+            .unwrap();
+        assert_eq!(store.session.as_ref().unwrap().state.baseline_source, "git");
+
+        env.write("src/a.c", "int a = 1;\n");
+        fs::remove_file(env.root.join("src/b.c")).unwrap();
+        env.write("src/new file.c", "int n;\n");
+        env.write("out/gen.h", "generated");
+        env.write("run.log", "log");
+        env.write("notes/local.md", "local");
+        fs::write(env.root.join(".git/info/exclude"), "notes/\n").unwrap();
+
+        let session = store.session.as_ref().unwrap();
+        let live = git_live_manifest(session).expect("git fast path");
+        assert_eq!(
+            live.keys().collect::<Vec<_>>(),
+            vec![".gitignore", "src/a.c", "src/new file.c"]
+        );
+        let full = scan_tree(&env.root).unwrap();
+        for (path, entry) in &live {
+            assert_eq!(full.get(path), Some(entry), "{path}");
+        }
+
+        store.refresh_live(true).unwrap();
+        assert_eq!(store.live.as_ref().unwrap().manifest, live);
+
+        // HEAD moved under a frozen revision: no fast path, full scan instead.
+        let mut moved = store.session.take().unwrap();
+        moved.state.git_head = Some("0".repeat(40));
+        assert!(git_live_manifest(&moved).is_none());
+    }
+
+    #[test]
+    fn live_cache_ttl_scales_with_scan_cost() {
+        assert_eq!(live_cache_ttl(Duration::from_millis(10)), LIVE_CACHE_TTL);
+        assert_eq!(
+            live_cache_ttl(Duration::from_secs(2)),
+            Duration::from_secs(8)
+        );
+        assert_eq!(live_cache_ttl(Duration::from_secs(20)), LIVE_CACHE_TTL_MAX);
     }
 
     #[test]
