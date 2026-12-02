@@ -78,7 +78,7 @@ pub fn show_review_panel(
     feed_slot: &Arc<Mutex<ReviewFeedState>>,
 ) -> Vec<ReviewAction> {
     state.drain_context_results();
-    state.drain_action_results(ctx, feed_slot);
+    state.drain_action_results(feed_slot);
 
     let projection = feed_slot.lock().ok().and_then(|g| g.projection.clone());
     state.sync_projection_pulse(projection.as_ref());
@@ -507,10 +507,7 @@ fn draw_open_review_body(
     let avail_h = ui.available_height();
     let usable_h = (avail_h - gutter_y - bottom_margin.sum().y).max(0.0);
     let bottom_inner_w = (body_w - bottom_margin.sum().x).max(1.0);
-    let approved = matches!(
-        view.status,
-        ProjectionStatus::Approved | ProjectionStatus::Exported
-    );
+    let approved = matches!(view.status, ProjectionStatus::Approved);
     let show_github = crate::review::steer::offers_github_publish(state.github_backed, view.status);
     let action_need = steer_action_row_height(bottom_inner_w, approved, show_github);
     let (body_outer_h, upper_cap_h, action_h) =
@@ -1094,7 +1091,6 @@ fn status_label(status: ProjectionStatus) -> &'static str {
         ProjectionStatus::Proposed => "PROPOSED",
         ProjectionStatus::Approved => "APPROVED",
         ProjectionStatus::NeedsRevision => "NEEDS REV",
-        ProjectionStatus::Exported => "EXPORTED",
     }
 }
 
@@ -1103,7 +1099,7 @@ fn status_color(t: &Tokens, status: ProjectionStatus) -> Color32 {
         ProjectionStatus::Idle => t.muted,
         ProjectionStatus::Evolving => t.cyan,
         ProjectionStatus::Proposed => t.purple,
-        ProjectionStatus::Approved | ProjectionStatus::Exported => t.ok,
+        ProjectionStatus::Approved => t.ok,
         ProjectionStatus::NeedsRevision => t.danger,
     }
 }

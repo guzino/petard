@@ -2233,18 +2233,11 @@ impl PetardApp {
             &self.review_feed,
         );
         if !review_actions.is_empty() {
-            let (tree_hash, scope) = self
+            let tree_hash = self
                 .review_feed
                 .lock()
-                .map(|g| {
-                    (
-                        g.projection
-                            .as_ref()
-                            .map(|p| p.tree_hash.clone())
-                            .unwrap_or_default(),
-                        g.query.scope,
-                    )
-                })
+                .ok()
+                .and_then(|g| g.projection.as_ref().map(|p| p.tree_hash.clone()))
                 .unwrap_or_default();
             for act in review_actions {
                 match act {
@@ -2272,7 +2265,6 @@ impl PetardApp {
                         self.review_view.dispatch_http_action(
                             other,
                             tree_hash.clone(),
-                            scope,
                             &self.review_dirty,
                         );
                     }

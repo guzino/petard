@@ -1240,29 +1240,5 @@ mod tests {
         assert_eq!(persisted[0].op_id, "op-0001");
         assert_eq!(persisted[0].before_b64.as_deref(), Some("AQAAAA=="));
         assert_eq!(persisted[0].after_b64.as_deref(), Some("KgAAAA=="));
-
-        // Approve and export: default export excludes raw bytes (Decision C5).
-        let _view = store
-            .view(&ir, Vec::new(), crate::review::ViewQuery::default())
-            .unwrap();
-        store.approve(1, None).unwrap();
-        let exported = store.export(1, "patch", &[]).unwrap();
-        assert_eq!(exported["include_memory_bytes"], false);
-        let ev = &exported["memory_evidence"][0];
-        assert_eq!(ev["op_id"], "op-0001");
-        assert!(
-            ev.get("before_b64").is_none(),
-            "default export must exclude raw bytes"
-        );
-        assert!(
-            ev.get("after_b64").is_none(),
-            "default export must exclude raw bytes"
-        );
-        assert!(ev["digests"]["after_sha256"].is_string());
-
-        // Explicit opt-in includes bytes.
-        let exported_with = store.export_with_options(1, "patch", &[], true).unwrap();
-        assert_eq!(exported_with["include_memory_bytes"], true);
-        assert_eq!(exported_with["memory_evidence"][0]["after_b64"], "KgAAAA==");
     }
 }

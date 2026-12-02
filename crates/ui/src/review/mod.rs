@@ -21,8 +21,8 @@ pub use pane::show_review_panel;
 use diff_view::DiffRenderCache;
 use eframe::egui;
 use feed::{
-    ConstraintKind, DiffLineDto, DiffScope, ProjectionStatus, ProjectionViewDto,
-    ReviewMutationOutcome, StaleApproveErrorDto,
+    ConstraintKind, DiffLineDto, ProjectionStatus, ProjectionViewDto, ReviewMutationOutcome,
+    StaleApproveErrorDto,
 };
 use layout::{ExpandedGapState, FoldKey, DOCKED_DEFAULT_WIDTH, DOCKED_MAX_WIDTH, DOCKED_MIN_WIDTH};
 use std::collections::{HashMap, HashSet};
@@ -102,13 +102,6 @@ pub enum ReviewTab {
     Ir,
 }
 
-/// Export mode requested after approving a revision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExportMode {
-    Patch,
-    Branch,
-}
-
 /// Payload for creating a human-authored constraint from the Review steer bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewConstraintRequest {
@@ -152,13 +145,6 @@ pub enum ReviewAction {
         note: String,
     },
     RestoreSnapshot(String),
-    CopyPatch {
-        revision: u32,
-    },
-    Export {
-        revision: u32,
-        mode: ExportMode,
-    },
     /// Human confirm of Commit. Publishes through the branch ref and does not open a pull request.
     Commit {
         project_id: String,
@@ -556,7 +542,6 @@ impl ReviewViewState {
 
     pub fn apply_mutation_outcome(
         &mut self,
-        ctx: Option<&egui::Context>,
         outcome: ReviewMutationOutcome,
         feed: Option<&mut feed::ReviewFeedState>,
     ) {
@@ -590,24 +575,10 @@ impl ReviewViewState {
                     "Approval blocked (409): working tree diverged from proposed revision".into(),
                 ));
             }
-            ReviewMutationOutcome::PatchReady { revision, patch } => {
-                let line_count = patch.lines().count();
-                if let Some(c) = ctx {
-                    c.copy_text(patch);
-                }
-                self.action_feedback = Some((
-                    false,
-                    format!("Copied patch for rev {revision} ({line_count} lines)"),
-                ));
-            }
         }
     }
 
-    pub fn drain_action_results(
-        &mut self,
-        ctx: &egui::Context,
-        feed: &Arc<Mutex<feed::ReviewFeedState>>,
-    ) {
+    pub fn drain_action_results(&mut self, feed: &Arc<Mutex<feed::ReviewFeedState>>) {
         let items: Vec<ReviewMutationOutcome> = self
             .pending_action_results
             .lock()
@@ -615,7 +586,7 @@ impl ReviewViewState {
             .unwrap_or_default();
         let mut slot = feed.lock().ok();
         for outcome in items {
-            self.apply_mutation_outcome(Some(ctx), outcome, slot.as_deref_mut());
+            self.apply_mutation_outcome(outcome, slot.as_deref_mut());
         }
     }
 
@@ -625,7 +596,6 @@ impl ReviewViewState {
         &mut self,
         action: ReviewAction,
         tree_hash: String,
-        scope: DiffScope,
         dirty: &Arc<AtomicBool>,
     ) {
         let inbox = Arc::clone(&self.pending_action_results);
@@ -667,18 +637,6 @@ impl ReviewViewState {
             ReviewAction::RestoreSnapshot(id) => {
                 self.action_in_flight = true;
                 feed::post_restore_snapshot_async(id, Arc::clone(dirty), inbox);
-            }
-            ReviewAction::CopyPatch { revision } => {
-                self.action_in_flight = true;
-                feed::fetch_patch_async(revision, scope, inbox);
-            }
-            ReviewAction::Export { revision, mode } => {
-                self.action_in_flight = true;
-                let mode_str = match mode {
-                    ExportMode::Patch => "patch",
-                    ExportMode::Branch => "branch",
-                };
-                feed::post_export_async(revision, mode_str, Arc::clone(dirty), inbox);
             }
             ReviewAction::Commit {
                 project_id,
@@ -908,7 +866,6 @@ mod tests {
             ..Default::default()
         };
         state.apply_mutation_outcome(
-            None,
             ReviewMutationOutcome::StaleApprove(StaleApproveErrorDto {
                 reason: "stale".into(),
                 current_rev: 3,

@@ -13,8 +13,7 @@ use crate::review::feed::{
 };
 use crate::review::layout::ChangeUnit;
 use crate::review::{
-    themed_menu_button, DiffLayoutPref, ExportMode, NewConstraintRequest, ReviewAction, ReviewMode,
-    ReviewViewState,
+    DiffLayoutPref, NewConstraintRequest, ReviewAction, ReviewMode, ReviewViewState,
 };
 use crate::shell::{
     self, SegmentOption, TextInputOptions, ACCENT, CONTROL_BG, CONTROL_HEIGHT, CONTROL_HOVER_BG,
@@ -304,13 +303,12 @@ pub const STEER_REJECT_W: f32 = 84.0;
 pub const STEER_CONSTRAINT_W: f32 = 108.0;
 pub const STEER_FORCE_W: f32 = 128.0;
 pub const STEER_APPROVE_W: f32 = 156.0;
-pub const STEER_EXPORT_W: f32 = 96.0;
 pub const STEER_COMMIT_W: f32 = 84.0;
 pub const STEER_PR_W: f32 = 200.0;
-pub const STEER_APPROVED_W: f32 = 180.0;
 
-/// GitHub Commit and Commit and Create PR are drawn only while the host will
-/// accept them. An exported revision is refused with 409, so it is not offered.
+/// GitHub Commit and Commit and Create PR are drawn only while the host will accept them
+/// (an approved revision on a GitHub-backed project). Git actions are the only way an
+/// approved revision leaves the review store.
 pub fn offers_github_publish(github_backed: bool, status: ProjectionStatus) -> bool {
     github_backed && status == ProjectionStatus::Approved
 }
@@ -322,8 +320,6 @@ const FORM_BUTTON_GAP: f32 = 8.0;
 pub fn steer_action_row_count(inner_w: f32, approved: bool, show_github: bool) -> u32 {
     let mut widths = vec![STEER_REJECT_W, STEER_CONSTRAINT_W];
     if approved {
-        widths.push(STEER_APPROVED_W);
-        widths.push(STEER_EXPORT_W);
         if show_github {
             widths.push(STEER_COMMIT_W);
             widths.push(STEER_PR_W);
@@ -360,7 +356,7 @@ pub fn steer_action_row_height(inner_w: f32, approved: bool, show_github: bool) 
 }
 
 /// Renders the sticky bottom Steer action row (`Reject`, `+ Constraint`,
-/// `Force approve`, `Approve rev N`, or `Approved` + `Export` + `Commit` +
+/// `Force approve`, `Approve rev N`, or (once approved) `Commit` +
 /// `Commit and Create PR`). Labels stay whole. A narrow pane wraps onto another
 /// line instead of overlapping.
 pub fn draw_steer_action_row(
@@ -373,10 +369,7 @@ pub fn draw_steer_action_row(
     ui.add_space(STEER_ROW_TOP);
 
     let busy = state.action_in_flight;
-    let is_approved = matches!(
-        view.status,
-        ProjectionStatus::Approved | ProjectionStatus::Exported
-    );
+    let is_approved = view.status == ProjectionStatus::Approved;
     let show_github = offers_github_publish(state.github_backed, view.status);
     let width = ui.available_width();
     if steer_action_row_count(width, is_approved, show_github) <= 1 {
@@ -434,7 +427,7 @@ fn draw_constraint_button(ui: &mut Ui, t: &Tokens, state: &mut ReviewViewState, 
     }
 }
 
-/// Right-to-left: Approve (or Export) is the rightmost control, Force approve sits on its left.
+/// Right-to-left: Approve (or the git actions) is the rightmost control, Force approve sits on its left.
 fn draw_decision_cluster(
     ui: &mut Ui,
     t: &Tokens,
@@ -447,14 +440,13 @@ fn draw_decision_cluster(
     if is_approved {
         draw_pr_button(ui, t, view, state, busy);
         draw_commit_button(ui, t, view, state, busy);
-        draw_export_menu_and_badge(ui, t, view.revision, busy, actions);
     } else {
         draw_approve_button(ui, t, view, state, actions, busy);
         draw_force_button(ui, t, view, state, actions, busy);
     }
 }
 
-/// Reading order for a wrapped row: Force approve, then Approve. Export follows the Approved label.
+/// Reading order for a wrapped row: Force approve, then Approve; once approved, the git actions.
 fn draw_decision_cluster_reading_order(
     ui: &mut Ui,
     t: &Tokens,
@@ -465,15 +457,6 @@ fn draw_decision_cluster_reading_order(
     is_approved: bool,
 ) {
     if is_approved {
-        ui.allocate_ui(Vec2::new(STEER_APPROVED_W, STEER_BUTTON_H), |ui| {
-            ui.label(
-                RichText::new(format!("Approved {} rev {}", icons::APPROVE, view.revision))
-                    .size(11.5)
-                    .strong()
-                    .color(t.ok),
-            );
-        });
-        draw_export_button(ui, t, view.revision, busy, actions);
         draw_commit_button(ui, t, view, state, busy);
         draw_pr_button(ui, t, view, state, busy);
     } else {
@@ -1424,52 +1407,6 @@ fn draw_publish_footer(
     );
 }
 
-fn draw_export_menu_and_badge(
-    ui: &mut Ui,
-    t: &Tokens,
-    revision: u32,
-    busy: bool,
-    actions: &mut Vec<ReviewAction>,
-) {
-    draw_export_button(ui, t, revision, busy, actions);
-    ui.allocate_ui(Vec2::new(STEER_APPROVED_W, STEER_BUTTON_H), |ui| {
-        ui.label(
-            RichText::new(format!("Approved {} rev {revision}", icons::APPROVE))
-                .size(11.5)
-                .strong()
-                .color(t.ok),
-        );
-    });
-}
-
-fn draw_export_button(
-    ui: &mut Ui,
-    t: &Tokens,
-    revision: u32,
-    busy: bool,
-    actions: &mut Vec<ReviewAction>,
-) {
-    themed_menu_button(ui, t, "review_export_menu", "Export", !busy, |ui| {
-        if shell::themed_selectable(ui, t, false, "Copy Patch (git apply)", true).clicked() {
-            actions.push(ReviewAction::CopyPatch { revision });
-        }
-        let download = "Download Patch (/review/ACCEPTED.rev-N.patch)";
-        if shell::themed_selectable(ui, t, false, download, true).clicked() {
-            actions.push(ReviewAction::Export {
-                revision,
-                mode: ExportMode::Patch,
-            });
-        }
-        let branch = format!("Commit to Local Branch (petard/rev-{revision})");
-        if shell::themed_selectable(ui, t, false, &branch, true).clicked() {
-            actions.push(ReviewAction::Export {
-                revision,
-                mode: ExportMode::Branch,
-            });
-        }
-    });
-}
-
 /// Low-emphasis close / dismiss icon action (chat ghost icon button with the chat close glyph).
 fn close_icon_button(ui: &mut Ui, t: &Tokens, tooltip: &str) -> egui::Response {
     shell::themed_icon_button(ui, t, tooltip, true, |p, c, ink| {
@@ -1699,15 +1636,18 @@ mod tests {
     }
 
     #[test]
-    fn exported_revision_is_not_offered_a_github_commit() {
+    fn git_actions_are_offered_only_for_an_approved_github_revision() {
         assert!(offers_github_publish(true, ProjectionStatus::Approved));
-        assert!(!offers_github_publish(true, ProjectionStatus::Exported));
         assert!(!offers_github_publish(true, ProjectionStatus::Proposed));
+        assert!(!offers_github_publish(
+            true,
+            ProjectionStatus::NeedsRevision
+        ));
         assert!(!offers_github_publish(false, ProjectionStatus::Approved));
-        let approved = steer_action_row_count(2000.0, true, true);
-        let exported = steer_action_row_count(2000.0, true, false);
-        assert_eq!(approved, 1);
-        assert_eq!(exported, 1);
+        let with_git = steer_action_row_count(2000.0, true, true);
+        let without_git = steer_action_row_count(2000.0, true, false);
+        assert_eq!(with_git, 1);
+        assert_eq!(without_git, 1);
         assert!(
             steer_action_row_height(360.0, true, true)
                 >= steer_action_row_height(360.0, true, false)
@@ -2046,7 +1986,7 @@ mod tests {
     fn publish_modal_auto_closes_when_revision_is_no_longer_approved() {
         let ctx = egui::Context::default();
         let t = Tokens::default();
-        let mut view = view_at(2, ProjectionStatus::Exported);
+        let mut view = view_at(2, ProjectionStatus::NeedsRevision);
         view.project_id = "p-test".into();
         let mut state = ReviewViewState {
             github_backed: true,

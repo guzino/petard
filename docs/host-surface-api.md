@@ -54,14 +54,13 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | GET | `/api/review/patch` | — | Clean `text/plain` `git apply`-compatible patch (`a/<path>`, `b/<path>`) |
 | POST | `/api/review/approve` | — | Human-only approve (`409 Conflict` if stale); forwards to host `/review/feedback` |
 | POST | `/api/review/reject` | — | Human-only reject with note (+ optional constraint); forwards to host `/review/feedback` |
-| POST | `/api/review/export` | — | Human-only export from frozen approved revision (`patch` or local `branch`) |
 | POST | `/api/review/session` | — | Host-only: register active project root & capture per-project baseline |
 | POST | `/api/review/touch` | — | Host-only: notify `workspace_write` for 400 ms debounced live diff |
 | GET/POST | `/api/constraints` | — | List active constraints (+ `hash`) / add human-authored `contract` or `intent` |
 | DELETE | `/api/constraints/:id` | — | Human-only: retire constraint (`active: false` in IR, audit trail kept) |
 | GET/POST | `/api/snapshots` | — | List or create IR + workspace snapshot |
 | POST | `/api/snapshots/:id/restore` | — | Human-only: restore snapshot (`409` if live target attached) |
-| GET | `/review/*` | — | Review files: `ir.json`, `DIFF.ir.patch` (written by `project`), `ACCEPTED*.patch` (export) |
+| GET | `/review/*` | — | Review files: `ir.json`, `DIFF.ir.patch` (written by `project`) |
 | WS | `/ws` | — | Live op, target, and review events |
 
 Any `/api/host/<rest>` is forwarded to host `/<rest>` (including query string).
@@ -248,12 +247,12 @@ When `needs_full` is true, clients should refetch `GET /api/ir`.
 
 ## Projected Diffs & Human Review API (R2)
 
-`petard-control` (`:7410`) owns `Projection` state, per-project baselines (`/review/projects/<project_id>/baseline/`), immutable revisions (`/review/projects/<project_id>/revs/rev-<N>/`), constraints, snapshots, and export from frozen revision trees. `petard-host` (`:7420`) owns project session/touch notifications, constraint prompt injection, test outcome recording, and turning human review decisions into agent feedback.
+`petard-control` (`:7410`) owns `Projection` state, per-project baselines (`/review/projects/<project_id>/baseline/`), immutable revisions (`/review/projects/<project_id>/revs/rev-<N>/`), constraints, snapshots, and the frozen-tree read (`GET .../export-files`) that the host's git actions commit from. `petard-host` (`:7420`) owns project session/touch notifications, constraint prompt injection, test outcome recording, and turning human review decisions into agent feedback.
 
 MCP `project` freezes the active session's working tree as the next `proposed` revision and writes two IR files: `/review/ir.json` (canonical graph) and `/review/DIFF.ir.patch` (unified diff against the previous `ir.json`). Its result lists `files`, IR counts, and the proposed revision under `review`.
 
 **Human-only accountability invariants:**
-- `POST /api/review/approve`, `POST /api/review/reject`, `POST /api/review/export`, `DELETE /api/constraints/:id`, and `POST /api/snapshots/:id/restore` are **HTTP-only** and are never exposed as MCP tools to the agent.
+- `POST /api/review/approve`, `POST /api/review/reject`, `DELETE /api/constraints/:id`, and `POST /api/snapshots/:id/restore` are **HTTP-only** and are never exposed as MCP tools to the agent.
 - Optional `project` MCP args (`summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) cannot advance status past `proposed`.
 - HTTP `POST /api/constraints` records `author = "human"`; MCP `apply_constraint` stays `author = "agent"`.
 - All routes remain loopback-only (`127.0.0.1:7410` / `127.0.0.1:7420`).
@@ -272,7 +271,7 @@ Returns `ProjectionView` (checked-in fixtures: `fixtures/review/projection-rev3.
 {
   "project_id": "proj-bugsum",
   "revision": 3,
-  "status": "idle|evolving|proposed|approved|needs_revision|exported",
+  "status": "idle|evolving|proposed|approved|needs_revision",
   "etag": "3:proposed:a94f1c2e7b08",
   "updated_at_unix_ms": 1764245000000,
   "ir_version": 28,
@@ -399,9 +398,9 @@ On success, marks `approved`, broadcasts `review_decided`, and forwards to host 
 
 Body: `{ "revision": 3, "reason": "Add NULL guard before dereference", "hunk_ids": ["…"], "constraint": { "kind": "contract|intent", "text": "…" } }`. Records the rejection note in projection `history` (not as a persistent constraint unless `constraint` is provided), broadcasts `review_decided`, and forwards to host `POST /review/feedback`.
 
-### `POST /api/review/export` (surface only, human-only)
+### Leaving the review store: git actions only
 
-Body: `{ "revision": 3, "mode": "patch|branch" }`. Requires an `approved` revision and always reads from its frozen tree. Writes `/review/ACCEPTED.rev-<N>.patch` for all project kinds; when `mode == "branch"` on a GitHub project, also commits a local branch `petard/rev-<N>` in the project's git workspace with provenance and active constraints in the commit message (no auto-push in v1).
+There is no export route. An approved revision leaves Petard only through the host's human-only git actions: Commit (`POST /projects/:id/github/commit`) and Commit and Create PR (`POST /projects/:id/github/pr`). Both read the frozen approved tree through `GET /review/revisions/:n/export-files` and refuse any revision that is not `approved` with a matching tree hash. Projection state saved earlier with `"status": "exported"` reads back as `approved`.
 
 ### `POST /api/review/session` and `POST /api/review/touch` (surface, host-only)
 
@@ -427,12 +426,11 @@ Body: `{ "revision": 3, "mode": "patch|branch" }`. Requires an `approved` revisi
 
 ### As built in control (Wave 1)
 
-- Errors are JSON `{ "reason": "...", "error": "..." }`. `409` reasons: `stale` (approve/reject; body as above), `not_proposed` (revision already decided), `not_approved` (export before approve), `no_session` (touch/approve/reject/export/patch/context before `POST /api/review/session`), `live_target_attached` (snapshot restore). `400` covers bad input and `not_git_project` (`mode: "branch"` without a git project); `404` covers unknown revisions, files, constraints, and snapshots.
+- Errors are JSON `{ "reason": "...", "error": "..." }`. `409` reasons: `stale` (approve/reject; body as above), `not_proposed` (revision already decided), `not_approved` (export-files for a revision that is not approved), `no_session` (touch/approve/reject/patch/context before `POST /api/review/session`), `live_target_attached` (snapshot restore). `400` covers bad input; `404` covers unknown revisions, files, constraints, and snapshots.
 - Without a session, `GET /api/review` returns an empty `idle` view. The first MCP `project` call without a session registers the whole workspace as project `workspace`.
 - Baseline and live scans also skip `node_modules`, `__pycache__`, `.venv`, `*.a`, `*.obj`, `*.pyc`, `*.d`, ELF executables (in-place C build outputs), and symlinks.
 - `history[]` entries carry an optional `note` (approve note or reject reason); `snapshots[]` entries carry an optional `revision` (latest review revision when taken).
 - Approve and reject reply `{ "ok", "revision", "status", "feedback", "host_feedback" }`, where `feedback` is the body sent to host `POST /review/feedback` and `host_feedback` is `{ "delivered": bool, "status": <http code> }` or `{ "delivered": false, "error": "..." }`. The decision is recorded before forwarding (2 s timeout), so a missing endpoint (`404`) or an unreachable host is reported, never an error. Approve with `create_snapshot: true` adds `snapshot`. Reject with `constraint` validates it first, applies it as a `human` constraint after the rejection is recorded, and sets `feedback.constraint_id`.
-- Export replies `{ "ok", "revision", "mode", "patch_path", "patch_href", "patch_bytes", "skipped_binary", "include_memory_bytes", "memory_evidence" }`, plus `branch`, `commit`, and `base` for `mode: "branch"`. Binary files are listed in `skipped_binary` and noted at the top of the patch rather than encoded. Raw memory ledger bytes (`bytes_b64`, `before_b64`, `after_b64`) are excluded from `memory_evidence` by default (`include_memory_bytes: false`); only metadata and SHA-256 digests are exported unless the caller explicitly sets `include_memory_bytes: true`.
 - `POST /api/snapshots/:id/restore` restores the IR and mirrors the snapshot's copy of the active project root back onto disk (`workspace.files_written`, `workspace.paths_removed`; dotfiles, `.git`, and `target` are left alone). MCP `restore_snapshot` stays IR-only.
 - MCP `record_test` accepts optional `source` and is stamped with the latest `rev` and the live `tree_hash`. `DELETE /api/constraints/:id` keeps the node with `active: false`; re-applying the same key reactivates it.
 

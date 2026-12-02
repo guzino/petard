@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Human Review projection: per-project baselines, live working tree, stored revisions,
-//! the stale-approval guard, and export from frozen revision trees.
+//! and the stale-approval guard. Approved revisions leave only through the git actions
+//! (commit / pull request), which read the frozen tree via `export_files`.
 //! The newest `revs/rev-<N>` directory can be deleted. Earlier revisions stay.
 //!
 //! Layout under `/review/projects/<project_id>/`:
 //! `state.json`, `baseline/` + `baseline.json`, `revs/rev-<N>/{rev.json, tree/, DIFF.patch}`.
-//! Approve / reject / export are driven only by the HTTP surface, never by MCP tools.
+//! Approve / reject are driven only by the HTTP surface, never by MCP tools.
 
 use crate::diff_engine::{self, DiffFile, DiffLine, DiffStats, PatchPiece};
 use crate::ir::{IrGraph, MemoryConstraintSpec, NodeKind};
@@ -60,9 +61,11 @@ pub enum ProjectionStatus {
     Idle,
     Evolving,
     Proposed,
+    /// `"exported"` is accepted from projection state saved before export was removed
+    /// (git actions are now the only way out); it reads back as approved.
+    #[serde(alias = "exported")]
     Approved,
     NeedsRevision,
-    Exported,
 }
 
 impl ProjectionStatus {
@@ -73,7 +76,6 @@ impl ProjectionStatus {
             ProjectionStatus::Proposed => "proposed",
             ProjectionStatus::Approved => "approved",
             ProjectionStatus::NeedsRevision => "needs_revision",
-            ProjectionStatus::Exported => "exported",
         }
     }
 
@@ -393,7 +395,6 @@ enum TreeRef {
 
 pub struct ReviewStore {
     workspace: PathBuf,
-    review: PathBuf,
     projects: PathBuf,
     session: Option<Session>,
     live: Option<LiveTree>,
@@ -406,11 +407,9 @@ impl ReviewStore {
     /// against `petard-host` (which boots with `project: None`). Existing per-project
     /// sessions are loaded explicitly when `POST /api/review/session` is called.
     pub fn new(workspace: impl Into<PathBuf>, review: impl Into<PathBuf>) -> Self {
-        let review = review.into();
-        let projects = review.join("projects");
+        let projects = review.into().join("projects");
         Self {
             workspace: workspace.into(),
-            review,
             projects,
             session: None,
             live: None,
@@ -1368,108 +1367,6 @@ impl ReviewStore {
         }))
     }
 
-    /// `POST /api/review/export`: patch (all kinds) or local `petard/rev-<N>` branch (git
-    /// projects), always rendered from the frozen revision tree.
-    /// Raw memory ledger bytes are excluded by default (Decision C5).
-    pub fn export(
-        &mut self,
-        revision: u32,
-        mode: &str,
-        constraints: &[ConstraintItem],
-    ) -> ReviewResult<Value> {
-        self.export_with_options(revision, mode, constraints, false)
-    }
-
-    pub fn export_with_options(
-        &mut self,
-        revision: u32,
-        mode: &str,
-        constraints: &[ConstraintItem],
-        include_memory_bytes: bool,
-    ) -> ReviewResult<Value> {
-        self.require_session()?;
-        if mode != "patch" && mode != "branch" {
-            return Err(ReviewError::bad_request("mode must be patch or branch"));
-        }
-        let session = self.session.as_mut().expect("session");
-        let Some(rec) = session.revs.get(&revision) else {
-            return Err(ReviewError::not_found(
-                "no_revision",
-                format!("revision {revision} not found"),
-            ));
-        };
-        let current = history_status(&session.state.history, revision);
-        if !matches!(
-            current,
-            ProjectionStatus::Approved | ProjectionStatus::Exported
-        ) {
-            return Err(ReviewError::conflict(json!({
-                "reason": "not_approved",
-                "revision": revision,
-                "status": current.as_str(),
-            })));
-        }
-        let (patch, skipped) = patch_trees(
-            session,
-            TreeRef::Baseline,
-            TreeRef::Rev(revision),
-            &rec.manifest,
-        );
-        let name = format!("ACCEPTED.rev-{revision}.patch");
-        fs::create_dir_all(&self.review)?;
-        let patch_path = self.review.join(&name);
-        fs::write(&patch_path, &patch)?;
-        let memory_evidence: Vec<Value> = rec
-            .memory_ops
-            .iter()
-            .map(|op| op.to_value(include_memory_bytes))
-            .collect();
-        let mut out = json!({
-            "ok": true,
-            "revision": revision,
-            "mode": mode,
-            "patch_path": patch_path.display().to_string(),
-            "patch_href": format!("/review/{name}"),
-            "patch_bytes": patch.len(),
-            "skipped_binary": skipped,
-            "include_memory_bytes": include_memory_bytes,
-            "memory_evidence": memory_evidence,
-        });
-        if mode == "branch" {
-            let Some(base) = session.state.git_head.clone() else {
-                return Err(ReviewError::new(
-                    400,
-                    "not_git_project",
-                    "branch export needs a git project (git_head)",
-                ));
-            };
-            if !session.state.root.join(".git").exists() {
-                return Err(ReviewError::new(
-                    400,
-                    "not_git_project",
-                    "project root has no .git",
-                ));
-            }
-            let (branch, commit) = commit_branch(session, rec, &base, constraints)?;
-            out["branch"] = json!(branch);
-            out["commit"] = json!(commit);
-            out["base"] = json!(base);
-        }
-        set_history(
-            &mut session.state.history,
-            revision,
-            ProjectionStatus::Exported,
-            None,
-        );
-        if revision == session.state.latest_rev
-            && session.state.status == ProjectionStatus::Approved
-        {
-            session.state.status = ProjectionStatus::Exported;
-        }
-        write_json(&session.dir.join("state.json"), &session.state)?;
-        Ok(out)
-    }
-
     /// Read persisted memory ops for a frozen revision from disk (`memory_ops.json` / `rev.json`),
     /// surviving 10k ring rollover and target exit (Decision C5).
     #[allow(dead_code)]
@@ -1498,7 +1395,7 @@ impl ReviewStore {
         let Some(rec) = session.revs.get(&n) else {
             return Err(ReviewError::not_found(
                 "no_revision",
-                "no frozen revision to export yet",
+                "no frozen revision yet",
             ));
         };
         let base = match scope {
@@ -1812,6 +1709,7 @@ fn patch_trees(
     (out, skipped)
 }
 
+#[cfg(test)]
 fn git_raw(root: &Path, index: Option<&Path>, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.arg("-c")
@@ -1837,135 +1735,10 @@ fn git_raw(root: &Path, index: Option<&Path>, args: &[&str]) -> anyhow::Result<V
     Ok(out.stdout)
 }
 
+#[cfg(test)]
 fn git(root: &Path, index: Option<&Path>, args: &[&str]) -> anyhow::Result<String> {
     let stdout = git_raw(root, index, args)?;
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
-}
-
-/// Exact git tree modes (`100644`, `100755`, ...) for every blob in `rev`.
-fn git_tree_modes(root: &Path, rev: &str) -> anyhow::Result<BTreeMap<String, String>> {
-    let raw = git_raw(root, None, &["ls-tree", "-r", "-z", rev])?;
-    let mut modes = BTreeMap::new();
-    for entry in raw.split(|b| *b == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        let s = String::from_utf8_lossy(entry);
-        if let Some((meta, path)) = s.split_once('\t') {
-            if let Some(mode) = meta.split_whitespace().next() {
-                modes.insert(path.to_string(), mode.to_string());
-            }
-        }
-    }
-    Ok(modes)
-}
-
-/// Choose the git file mode for an exported blob without blindly inheriting synthetic `0755`
-/// modes from Docker Desktop / 9p bind mounts:
-/// - Existing baseline files keep their exact baseline git tree mode (`100755` or `100644`).
-/// - Newly added files default to `100644` unless they carry both an executable bit and a `#!`
-///   shebang.
-fn resolve_export_mode(base_mode: Option<&str>, entry: &FileEntry, bytes: &[u8]) -> &'static str {
-    match base_mode {
-        Some("100755") => "100755",
-        Some(_) => "100644",
-        None => {
-            if entry.exec && bytes.starts_with(b"#!") {
-                "100755"
-            } else {
-                "100644"
-            }
-        }
-    }
-}
-
-/// Commit the frozen tree onto `base` as `petard/rev-<N>` via a private index, leaving the
-/// project's HEAD, index, and working tree untouched.
-fn commit_branch(
-    session: &Session,
-    rec: &RevisionRecord,
-    base: &str,
-    constraints: &[ConstraintItem],
-) -> ReviewResult<(String, String)> {
-    let root = &session.state.root;
-    let dir = rev_dir(&session.dir, rec.rev);
-    let index = dir.join("export.index");
-    let _ = fs::remove_file(&index);
-    git(root, Some(&index), &["read-tree", base])?;
-    let base_modes = git_tree_modes(root, base)?;
-    for path in changed_paths(&session.baseline, &rec.manifest) {
-        match rec.manifest.get(&path) {
-            Some(entry) => {
-                // Skip files whose bytes match the baseline and already exist in `base`:
-                // `git read-tree` keeps their exact baseline blob and mode untouched even when
-                // a bind mount reports synthetic `0755` permissions.
-                let content_same = session
-                    .baseline
-                    .get(&path)
-                    .is_some_and(|b| b.hash == entry.hash && b.size == entry.size);
-                if content_same && base_modes.contains_key(&path) {
-                    continue;
-                }
-                let frozen = dir.join("tree").join(&path);
-                let file = if frozen.is_file() {
-                    frozen
-                } else {
-                    session.dir.join("baseline").join(&path)
-                };
-                let bytes = fs::read(&file)?;
-                let file_s = file.to_string_lossy().to_string();
-                let blob = git(
-                    root,
-                    Some(&index),
-                    &["hash-object", "-w", "--no-filters", &file_s],
-                )?;
-                let mode =
-                    resolve_export_mode(base_modes.get(&path).map(String::as_str), entry, &bytes);
-                let info = format!("{mode},{blob},{path}");
-                git(
-                    root,
-                    Some(&index),
-                    &["update-index", "--add", "--cacheinfo", &info],
-                )?;
-            }
-            None => {
-                git(
-                    root,
-                    Some(&index),
-                    &["update-index", "--force-remove", "--", &path],
-                )?;
-            }
-        }
-    }
-    let tree = git(root, Some(&index), &["write-tree"])?;
-    let mut message = format!("petard: accept rev {}\n\n{}\n", rec.rev, rec.summary);
-    if !rec.rationale.is_empty() {
-        message.push_str(&format!("\n{}\n", rec.rationale));
-    }
-    message.push_str(&format!(
-        "\nPetard-Revision: {}\nPetard-Tree: {}\n",
-        rec.rev, rec.tree_hash
-    ));
-    for c in constraints.iter().filter(|c| c.active) {
-        let kind = match c.kind {
-            ConstraintKind::Contract => "contract",
-            ConstraintKind::Intent => "intent",
-        };
-        message.push_str(&format!("Petard-Constraint: [{kind}] {}\n", c.text));
-    }
-    let commit = git(
-        root,
-        Some(&index),
-        &["commit-tree", &tree, "-p", base, "-m", &message],
-    )?;
-    let branch = format!("petard/rev-{}", rec.rev);
-    git(
-        root,
-        None,
-        &["update-ref", &format!("refs/heads/{branch}"), &commit],
-    )?;
-    let _ = fs::remove_file(&index);
-    Ok((branch, commit))
 }
 
 fn capture_baseline(
@@ -2838,7 +2611,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{git_scratch, scratch};
+    use super::test_support::scratch;
     use super::*;
     use crate::ir::{ConstraintSource, TestStamp};
 
@@ -3473,160 +3246,6 @@ mod tests {
     }
 
     #[test]
-    fn export_patch_applies_to_baseline_from_frozen_tree() {
-        let Some(base) = git_scratch("review-export-patch") else {
-            return;
-        };
-        let env = Env {
-            workspace: base.join("workspace"),
-            review: base.join("review"),
-            root: base.join("workspace/projects/p1"),
-        };
-        env.write("src/a.c", &c_source("<="));
-        env.write("README.md", "old readme\n");
-        env.write("assets/blob.bin", "\0\x01");
-        let ir = IrGraph::new();
-        let mut store = env.store();
-        store.register_session("p1", &env.root, None, &ir).unwrap();
-        env.write("src/a.c", &c_source("<"));
-        env.write("tests/t.c", "int t(void) { return 0; }\n");
-        fs::remove_file(env.root.join("README.md")).unwrap();
-        env.write("assets/blob.bin", "\0\x02");
-        store.propose(&ir, &[], &args("fix")).unwrap();
-        assert_eq!(
-            reason(&store.export(1, "patch", &[]).unwrap_err()),
-            "not_approved"
-        );
-        store.approve(1, None).unwrap();
-        let frozen_a = fs::read_to_string(env.root.join("src/a.c")).unwrap();
-        env.write("src/a.c", "later edit\n");
-
-        let out = store.export(1, "patch", &[]).unwrap();
-        assert_eq!(out["skipped_binary"], json!(["assets/blob.bin"]));
-        assert_eq!(out["patch_href"], "/review/ACCEPTED.rev-1.patch");
-        assert!(store.export(1, "zip", &[]).is_err());
-        assert_eq!(
-            store.export(1, "branch", &[]).unwrap_err().body["reason"],
-            "not_git_project"
-        );
-
-        let check = scratch("review-export-apply");
-        for rel in ["src/a.c", "README.md"] {
-            copy_rel(&env.review.join("projects/p1/baseline"), &check, rel).unwrap();
-        }
-        let patch_path = env.review.join("ACCEPTED.rev-1.patch");
-        for git_args in [vec!["apply", "--check"], vec!["apply"]] {
-            let out = Command::new("git")
-                .args(&git_args)
-                .arg(&patch_path)
-                .current_dir(&check)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        assert_eq!(fs::read_to_string(check.join("src/a.c")).unwrap(), frozen_a);
-        assert!(check.join("tests/t.c").is_file() && !check.join("README.md").exists());
-        let http_patch = store.patch(DiffScope::Cumulative, Some(1)).unwrap();
-        assert_eq!(http_patch, fs::read_to_string(&patch_path).unwrap());
-        let view = store
-            .view(
-                &ir,
-                vec![],
-                ViewQuery {
-                    rev: Some(1),
-                    ..ViewQuery::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(view.status, ProjectionStatus::Exported);
-    }
-
-    fn run_git(dir: &Path, args: &[&str]) -> String {
-        git(dir, None, args).unwrap()
-    }
-
-    #[test]
-    fn export_branch_commits_frozen_tree_without_touching_head() {
-        let Some(base) = git_scratch("review-export-branch") else {
-            return;
-        };
-        let env = Env {
-            workspace: base.join("workspace"),
-            review: base.join("review"),
-            root: base.join("workspace/projects/gh"),
-        };
-        env.write("src/a.c", &c_source("<="));
-        env.write("old.txt", "remove me\n");
-        run_git(&env.root, &["init", "-q"]);
-        run_git(&env.root, &["add", "-A"]);
-        run_git(&env.root, &["commit", "-q", "-m", "init"]);
-        let head = run_git(&env.root, &["rev-parse", "HEAD"]);
-        let mut ir = IrGraph::new();
-        ir.apply_constraint(
-            "api",
-            "contract",
-            "Keep sum_array signature",
-            None,
-            None,
-            ConstraintSource::Human,
-            Some("gh"),
-        )
-        .unwrap();
-        let mut store = env.store();
-        let reg = store
-            .register_session("gh", &env.root, Some(&head), &ir)
-            .unwrap();
-        assert_eq!(reg["baseline_source"], "git");
-
-        env.write("src/a.c", &c_source("<"));
-        env.write("src/new.c", "int n;\n");
-        fs::remove_file(env.root.join("old.txt")).unwrap();
-        store.propose(&ir, &[], &args("fix bound")).unwrap();
-        store.approve(1, None).unwrap();
-        let frozen = fs::read_to_string(env.root.join("src/a.c")).unwrap();
-        env.write("src/a.c", "post-approval scribble\n");
-
-        let out = store
-            .export(
-                1,
-                "branch",
-                &constraint_items(&ir, store.active_project_id()),
-            )
-            .unwrap();
-        assert_eq!(out["branch"], "petard/rev-1");
-        let commit = out["commit"].as_str().unwrap();
-        assert_eq!(run_git(&env.root, &["rev-parse", "petard/rev-1"]), commit);
-        assert_eq!(run_git(&env.root, &["rev-parse", "petard/rev-1^"]), head);
-        assert_eq!(
-            format!(
-                "{}\n",
-                run_git(&env.root, &["show", "petard/rev-1:src/a.c"])
-            ),
-            frozen
-        );
-        let tree = run_git(&env.root, &["ls-tree", "-r", "--name-only", "petard/rev-1"]);
-        assert_eq!(
-            tree.lines().collect::<Vec<_>>(),
-            vec!["src/a.c", "src/new.c"]
-        );
-        let msg = run_git(&env.root, &["log", "-1", "--format=%B", "petard/rev-1"]);
-        assert!(
-            msg.contains("Petard-Revision: 1")
-                && msg.contains("[contract] Keep sum_array signature")
-        );
-        assert_eq!(run_git(&env.root, &["rev-parse", "HEAD"]), head);
-        let status = run_git(&env.root, &["status", "--porcelain"]);
-        assert!(
-            status.contains("src/a.c") && status.contains("old.txt"),
-            "{status}"
-        );
-    }
-
-    #[test]
     fn tests_are_stamped_and_drive_verification() {
         let env = Env::new("review-tests");
         env.write("src/a.c", &c_source("<="));
@@ -3764,94 +3383,6 @@ mod tests {
             "keep-sum-array-pure".len() + 7
         );
         assert!(constraint_key_for("!!!").starts_with("h-"));
-    }
-
-    #[test]
-    fn export_branch_preserves_baseline_modes_and_ignores_spurious_exec() {
-        let Some(base) = git_scratch("review-export-modes") else {
-            return;
-        };
-        let env = Env {
-            workspace: base.join("workspace"),
-            review: base.join("review"),
-            root: base.join("workspace/projects/modes"),
-        };
-        env.write("src/unchanged.c", "int keep = 1;\n");
-        env.write("src/a.c", &c_source("<="));
-        env.write("scripts/keep.sh", "#!/bin/sh\necho keep\n");
-        env.write("scripts/run.sh", "#!/bin/sh\necho v1\n");
-        run_git(&env.root, &["init", "-q"]);
-        run_git(&env.root, &["add", "-A"]);
-        // Explicitly mark scripts executable in git index so the baseline has both 100644 and 100755.
-        run_git(
-            &env.root,
-            &[
-                "update-index",
-                "--chmod=+x",
-                "scripts/keep.sh",
-                "scripts/run.sh",
-            ],
-        );
-        run_git(&env.root, &["commit", "-q", "-m", "init"]);
-        let head = run_git(&env.root, &["rev-parse", "HEAD"]);
-
-        let ir = IrGraph::new();
-        let mut store = env.store();
-        store
-            .register_session("modes", &env.root, Some(&head), &ir)
-            .unwrap();
-
-        env.write("src/a.c", &c_source("<"));
-        env.write("scripts/run.sh", "#!/bin/sh\necho v2\n");
-        env.write("src/new.c", "int added = 2;\n");
-        env.write("scripts/new.sh", "#!/bin/sh\necho new\n");
-        store.propose(&ir, &[], &args("mode test")).unwrap();
-
-        // Simulate a Docker Desktop 9p bind mount where every file reports mode 0755 (exec = true),
-        // including unchanged files and newly added C source files, while baseline had exec = false.
-        {
-            let session = store.session.as_mut().unwrap();
-            for entry in session.baseline.values_mut() {
-                entry.exec = false;
-            }
-            let rec = session.revs.get_mut(&1).unwrap();
-            for entry in rec.manifest.values_mut() {
-                entry.exec = true;
-            }
-        }
-        // Approve directly on the frozen rev (skip live tree hash re-scan after synthetic mutation).
-        {
-            let session = store.session.as_mut().unwrap();
-            set_history(
-                &mut session.state.history,
-                1,
-                ProjectionStatus::Approved,
-                None,
-            );
-            session.state.status = ProjectionStatus::Approved;
-        }
-
-        let out = store.export(1, "branch", &[]).unwrap();
-        assert_eq!(out["branch"], "petard/rev-1");
-        let modes = git_tree_modes(&env.root, "petard/rev-1").unwrap();
-        assert_eq!(
-            modes.get("src/unchanged.c").map(String::as_str),
-            Some("100644")
-        );
-        assert_eq!(modes.get("src/a.c").map(String::as_str), Some("100644"));
-        assert_eq!(modes.get("src/new.c").map(String::as_str), Some("100644"));
-        assert_eq!(
-            modes.get("scripts/keep.sh").map(String::as_str),
-            Some("100755")
-        );
-        assert_eq!(
-            modes.get("scripts/run.sh").map(String::as_str),
-            Some("100755")
-        );
-        assert_eq!(
-            modes.get("scripts/new.sh").map(String::as_str),
-            Some("100755")
-        );
     }
 
     #[test]
@@ -4208,7 +3739,9 @@ mod tests {
 
         // Edit a file under a nested `review/` source directory.
         env.write("crates/ui/src/review/feed.rs", "pub fn a() -> i32 { 2 }\n");
-        store.propose(&ir, &[], &args("edit nested review")).unwrap();
+        store
+            .propose(&ir, &[], &args("edit nested review"))
+            .unwrap();
         store.approve(1, None).unwrap();
         let hash = store.test_stamp().1.unwrap();
 
@@ -4222,5 +3755,12 @@ mod tests {
             .filter_map(|f| f["path"].as_str())
             .collect();
         assert_eq!(paths, vec!["crates/ui/src/review/feed.rs"]);
+    }
+
+    #[test]
+    fn legacy_exported_status_reads_back_as_approved() {
+        let s: ProjectionStatus = serde_json::from_str("\"exported\"").unwrap();
+        assert_eq!(s, ProjectionStatus::Approved);
+        assert_eq!(serde_json::to_string(&s).unwrap(), "\"approved\"");
     }
 }

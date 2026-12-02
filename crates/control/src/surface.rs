@@ -625,20 +625,6 @@ struct RejectReq {
 }
 
 #[derive(Deserialize)]
-struct ExportReq {
-    revision: u32,
-    #[serde(default = "default_export_mode")]
-    mode: String,
-    /// Excluded by default (Decision C5); opt in explicitly to embed raw ledger bytes.
-    #[serde(default)]
-    include_memory_bytes: bool,
-}
-
-fn default_export_mode() -> String {
-    "patch".into()
-}
-
-#[derive(Deserialize)]
 struct ConstraintReq {
     key: Option<String>,
     kind: Option<String>,
@@ -706,7 +692,7 @@ fn constraints_body(app: &AppState, project_override: Option<&str>) -> Value {
     json!({ "hash": review::constraints_hash(&items), "constraints": items })
 }
 
-/// Singular `/api/review*`, `/api/constraints*`, `/api/snapshots*`. Approve, reject, export,
+/// Singular `/api/review*`, `/api/constraints*`, `/api/snapshots*`. Approve, reject,
 /// constraint retirement, and workspace restore exist only here, never as MCP tools.
 async fn review_api(
     method: &str,
@@ -727,7 +713,6 @@ async fn review_api(
         ("POST", "/api/review/force-approve") => post_force_approve(body, state).await,
         ("POST", "/api/review/revisions/last") => post_delete_last_revision(state).await,
         ("POST", "/api/review/reject") => post_reject(body, state).await,
-        ("POST", "/api/review/export") => post_export(body, state).await,
         ("GET", "/api/constraints") => {
             let project_override = params.get("project_id").cloned();
             with_app(state, move |app| {
@@ -989,25 +974,6 @@ async fn post_reject(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
         "feedback": feedback,
         "host_feedback": host_feedback,
     })))
-}
-
-async fn post_export(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
-    let req: ExportReq = parse_body(body)?;
-    with_app(state, move |app| {
-        let constraints = review::constraint_items(&app.session.ir, app.review.active_project_id());
-        let out = app
-            .review
-            .export_with_options(
-                req.revision,
-                &req.mode,
-                &constraints,
-                req.include_memory_bytes,
-            )
-            .map_err(Reply::error)?;
-        app.emit_projection();
-        Ok(Reply::ok(out))
-    })
-    .await?
 }
 
 async fn post_constraint(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
@@ -2242,18 +2208,6 @@ mod tests {
             status, 400,
             "invalid constraint must not record the rejection: {body}"
         );
-        let (status, body) = call(
-            &state,
-            "POST",
-            "/api/review/export",
-            json!({ "revision": 1 }),
-        )
-        .await;
-        assert_eq!(
-            (status, body["reason"].as_str()),
-            (409, Some("not_approved"))
-        );
-
         std::fs::write(root.join("src/a.c"), "int a = 2;\n").unwrap();
         let (status, body) = call(
             &state,
@@ -2324,7 +2278,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn constraints_api_and_export_trailers_are_scoped_per_project() {
+    async fn constraints_api_is_scoped_per_project() {
         let base = review::test_support::scratch("surface-project-scope");
         let workspace = base.join("workspace");
         let root_a = workspace.join("projects/a");

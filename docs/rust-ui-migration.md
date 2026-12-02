@@ -10,7 +10,7 @@ The human surface is the **Petard** native desktop app (`crates/ui`, binary `pet
 | R1 (partial) | Debugger Console log lines from `ws://127.0.0.1:7410/ws` (+ HTTP `/events/recent` seed); timestamped `[Agent]`/`[IR]`/`[Mem]`/`[OK]` monospace lines + Live badge |
 | Agents chat | Left-nav **Agents** → host chat pane (Attach / New chat project / messages + Send) via `:7410` `/api/host/status|start`, `/api/project`, `/api/chat` |
 | R1 (rest) | Ops timeline scrub + stop/step wiring |
-| **R2** | Projected Diffs & Human Review: cumulative/delta source diffs, IR tab (`DIFF.ir.patch`), evidence, tests, constraints, snapshots; Approve / Reject / Export over `/api/review*` |
+| **R2** | Projected Diffs & Human Review: cumulative/delta source diffs, IR tab (`DIFF.ir.patch`), evidence, tests, constraints, snapshots; Approve / Reject over `/api/review*`, Commit / Create PR as the only way out |
 | **R3** | Semantic IR Graph panel from live `GET /api/ir` (+ delta; `/review/ir.json` fallback) |
 | R4 | Memory / facts panes |
 
