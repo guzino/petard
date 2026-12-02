@@ -578,6 +578,10 @@ impl ChipShelf {
                                 palette::GlyphIcon::Target,
                                 palette::VIOLET_TEXT,
                             );
+                        } else if chip.kind == ChipKind::File && chip.attachment.is_some() {
+                            let (ic_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                            crate::icons::paint_file_icon(ui.painter(), ic_r.center(), accent);
                         } else if chip.kind == ChipKind::Image {
                             let (ic_r, _) =
                                 ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());

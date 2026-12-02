@@ -156,8 +156,9 @@ pub fn show_workspace_picker(
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
                 .id_salt("chat_attach_list")
+                .min_scrolled_height(300.0)
                 .max_height(300.0)
-                .auto_shrink([false, true])
+                .auto_shrink([false, false])
                 .show(ui, |ui| match &listing {
                     None => {
                         ui.label(RichText::new("Loading...").size(12.0).color(t.muted));
