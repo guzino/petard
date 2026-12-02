@@ -542,6 +542,17 @@ impl ModelConfig {
             }
             Some(_) => return Err("max_rounds must be a positive integer".into()),
         };
+        if label != self.label {
+            // A key belongs to one provider. Switching takes the new provider's own key
+            // from the environment, or none (the desktop app re-sends the key it holds);
+            // keeping the old one made the new provider look ready with a foreign key.
+            self.api_key = env_api_key(&label);
+            self.key_source = if self.api_key.is_some() {
+                KeySource::Env
+            } else {
+                KeySource::None
+            };
+        }
         self.kind = kind;
         self.label = label;
         self.scripted_opt_in = scripted_opt_in;
@@ -628,41 +639,44 @@ fn nonempty_env(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// `PETARD_MODEL_API_KEY` wins. Otherwise the key named for that provider wins, so an
-/// xAI key already in the environment is not sent to Gemini. Any remaining key is the
-/// fallback when the provider-specific variable is unset.
+/// The environment key for `provider` (see [`api_key_for`]).
 fn env_api_key(provider_raw: &str) -> Option<String> {
-    if let Some(key) = nonempty_env("PETARD_MODEL_API_KEY") {
-        return Some(key);
+    api_key_for(provider_raw, nonempty_env)
+}
+
+/// The key for `provider` from the environment, never another provider's key.
+///
+/// `PETARD_MODEL_API_KEY` belongs to the provider named by `PETARD_MODEL_PROVIDER`;
+/// otherwise only the provider's own variables count. Borrowing, say, `XAI_API_KEY`
+/// for Gemini sent one vendor's secret to another and made a missing key look ready.
+fn api_key_for(provider_raw: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let raw = normalize_provider(provider_raw);
+    let env_provider = lookup("PETARD_MODEL_PROVIDER").map(|p| normalize_provider(&p));
+    if env_provider.as_deref() == Some(raw.as_str()) {
+        if let Some(key) = lookup("PETARD_MODEL_API_KEY") {
+            return Some(key);
+        }
     }
-    let raw = provider_raw.trim().to_ascii_lowercase();
-    let preferred: &[&str] = match raw.as_str() {
-        "gemini" | "google" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-        "xai" | "grok" => &["XAI_API_KEY"],
-        "openai" | "openai_compatible" | "openai-compatible" => &["OPENAI_API_KEY"],
-        "openrouter" | "or" => &["OPENROUTER_API_KEY"],
+    let own: &[&str] = match raw.as_str() {
+        "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        "xai" => &["XAI_API_KEY"],
+        "openai" => &["OPENAI_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
         _ => &[],
     };
-    for name in preferred {
-        if let Some(key) = nonempty_env(name) {
-            return Some(key);
-        }
+    own.iter().find_map(|name| lookup(name))
+}
+
+/// Canonical provider label for key lookup (`grok` -> `xai`, `google` -> `gemini`, ...).
+fn normalize_provider(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gemini" | "google" => "gemini",
+        "xai" | "grok" => "xai",
+        "openai" | "openai_compatible" | "openai-compatible" => "openai",
+        "openrouter" | "or" => "openrouter",
+        other => return other.to_string(),
     }
-    for name in [
-        "OPENAI_API_KEY",
-        "XAI_API_KEY",
-        "OPENROUTER_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-    ] {
-        if preferred.contains(&name) {
-            continue;
-        }
-        if let Some(key) = nonempty_env(name) {
-            return Some(key);
-        }
-    }
-    None
+    .to_string()
 }
 
 fn resolve_reasoning_effort(label: &str, raw: Option<&str>) -> String {
@@ -1401,7 +1415,7 @@ async fn chat_completions_with_choice(
         .as_deref()
         .ok_or_else(|| {
             anyhow!(
-                "PETARD_MODEL_API_KEY (or OPENAI_API_KEY / XAI_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY) is required"
+                "no API key for this provider: set it in Settings, or the provider's own variable (OPENAI_API_KEY / XAI_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY, or PETARD_MODEL_API_KEY for PETARD_MODEL_PROVIDER)"
             )
         })?;
     let url = chat_completions_url(&cfg.base_url);
@@ -2426,6 +2440,64 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{api_key_for, KeySource};
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name: &str| map.get(name).cloned()
+    }
+
+    #[test]
+    fn env_keys_never_cross_providers() {
+        let env = env_of(&[
+            ("PETARD_MODEL_PROVIDER", "xai"),
+            ("PETARD_MODEL_API_KEY", "generic-xai"),
+            ("XAI_API_KEY", "xai-key"),
+        ]);
+        assert_eq!(api_key_for("xai", &env).as_deref(), Some("generic-xai"));
+        assert_eq!(api_key_for("grok", &env).as_deref(), Some("generic-xai"));
+        // Gemini has no key of its own: it must not borrow xAI's.
+        assert_eq!(api_key_for("gemini", &env), None);
+        let env = env_of(&[("XAI_API_KEY", "xai-key"), ("GOOGLE_API_KEY", "g-key")]);
+        assert_eq!(api_key_for("gemini", &env).as_deref(), Some("g-key"));
+        assert_eq!(api_key_for("openai", &env), None);
+    }
+
+    #[test]
+    fn switching_provider_drops_the_previous_providers_key() {
+        let mut cfg = ModelConfig::from_inputs(ModelInputs {
+            provider: "xai",
+            api_key: Some("xai-secret"),
+            base_url: None,
+            model: None,
+            fast_model: None,
+            reasoning_effort: None,
+            max_rounds: None,
+            scripted_opt_in: false,
+        });
+        assert!(cfg.ready());
+        cfg.api_key = Some("typed-xai".into());
+        cfg.key_source = KeySource::Settings;
+        cfg.apply_public(&json!({ "provider": "gemini" })).unwrap();
+        assert_eq!(cfg.label, "gemini");
+        // No GEMINI_API_KEY in the test environment: not ready, no foreign key.
+        if std::env::var_os("GEMINI_API_KEY").is_none()
+            && std::env::var_os("GOOGLE_API_KEY").is_none()
+        {
+            assert!(cfg.api_key.is_none());
+            assert!(!cfg.ready());
+            assert_eq!(cfg.public_json()["key_source"], "none");
+        }
+        // Re-applying the same provider keeps a key typed in Settings.
+        cfg.api_key = Some("typed-gemini".into());
+        cfg.key_source = KeySource::Settings;
+        cfg.apply_public(&json!({ "provider": "gemini", "model": "gemini-4-neon" }))
+            .unwrap();
+        assert_eq!(cfg.api_key.as_deref(), Some("typed-gemini"));
+    }
     use super::{apply_key_body, ModelConfig, ModelInputs};
     use super::{
         build_context_pack, close_loop_gap, completion_request_body, constraint_change_nudge,
@@ -2495,9 +2567,10 @@ mod tests {
         assert!(!err.contains(SENTINEL));
         assert_eq!(cfg.key_source, super::KeySource::Env);
 
+        // Switching provider drops the xAI key: a key belongs to one provider.
         cfg.apply_public(&json!({"provider": "stub"})).unwrap();
         assert!(!cfg.ready());
-        assert_eq!(cfg.public_json()["key_configured"], true);
+        assert_eq!(cfg.public_json()["key_configured"], false);
 
         cfg.apply_public(&json!({
             "provider": "openai",
@@ -2509,7 +2582,8 @@ mod tests {
         assert_eq!(cfg.model, "gpt-4o-mini");
         assert_eq!(cfg.reasoning_effort, "");
         assert_eq!(cfg.base_url, "https://example.test/v1");
-        assert!(cfg.ready());
+        // Ready only with OpenAI's own key, never with the xAI one.
+        assert_eq!(cfg.ready(), std::env::var_os("OPENAI_API_KEY").is_some());
         assert!(cfg.reasoning_effort_for_request().as_deref().is_none());
     }
 
