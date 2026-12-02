@@ -13,7 +13,6 @@ pub mod chips;
 pub mod client;
 pub mod composer;
 pub mod diag;
-pub mod flame;
 pub mod gate_card;
 pub mod header;
 pub mod layout;
@@ -26,6 +25,7 @@ pub mod stream;
 pub mod timeline;
 pub mod turn_rail;
 pub mod welcome;
+pub mod working;
 
 pub use client::{apply_status_json, mark_unreachable, refresh_chat, ChatState};
 
@@ -525,7 +525,7 @@ pub fn draw_agents_page(
                                         .as_deref()
                                         .map(stream::humanize_tool_name)
                                         .unwrap_or_else(|| "Working...".into());
-                                    flame::paint_live_flame_pill(
+                                    working::paint_working_pill(
                                         ui,
                                         &status_txt,
                                         None,

@@ -46,8 +46,6 @@ pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x5C, 0x63, 0x7A);
 pub const CODE_TEXT: Color32 = Color32::from_rgb(0xCB, 0xD5, 0xE1);
 /// Subtle circular bullet dot in editorial prose lists (`#737B92`).
 pub const BULLET_DOT: Color32 = Color32::from_rgb(0x73, 0x7B, 0x92);
-/// Crisp off-white text color inside the live burning flame pill (`#ECEFF6`).
-pub const LIVE_TEXT: Color32 = Color32::from_rgb(0xEC, 0xEF, 0xF6);
 pub const DOT_IDLE: Color32 = Color32::from_rgb(0x46, 0x4C, 0x61);
 pub const DOT_SEP: Color32 = Color32::from_rgb(0x2D, 0x32, 0x47);
 
