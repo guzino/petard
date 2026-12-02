@@ -419,6 +419,22 @@ const SCROLLBAR_CLEARANCE: f32 = 14.0;
 /// Left inset keeping the opaque top of the scrim off the island's rounded top-left corner
 /// (the right edge already clears the top-right corner via the rail or `SCROLLBAR_CLEARANCE`).
 const SCRIM_CORNER_INSET: f32 = palette::R_ISLAND.nw as f32;
+/// How far the scroll scrims reach past the text column on each side (the turn-flash outset), so
+/// they cover the transcript blocks without painting a band across the empty gutters.
+const SCRIM_COLUMN_MARGIN: f32 = 8.0;
+
+/// Horizontal span of a scroll scrim: the text `column` plus [`SCRIM_COLUMN_MARGIN`], kept off the
+/// island's rounded corner and clear of the scrollbar. `None` when too narrow to paint.
+fn scrim_x_span(viewport_rect: Rect, column: egui::Rangef, show_rail: bool) -> Option<(f32, f32)> {
+    let left = (viewport_rect.left() + SCRIM_CORNER_INSET).max(column.min - SCRIM_COLUMN_MARGIN);
+    let right = if show_rail {
+        viewport_rect.right()
+    } else {
+        viewport_rect.right() - SCROLLBAR_CLEARANCE
+    }
+    .min(column.max + SCRIM_COLUMN_MARGIN);
+    (right > left + 2.0).then_some((left, right))
+}
 
 /// Paints a pointer-event-transparent vertical gradient fade scrim (`WELL_BG` 100% -> 0%) and
 /// subtle top elevation shadow across the top `TOP_FADE_H` px of the chat scroll viewport when
@@ -426,6 +442,7 @@ const SCRIM_CORNER_INSET: f32 = palette::R_ISLAND.nw as f32;
 pub fn paint_top_scroll_scrim(
     painter: &egui::Painter,
     viewport_rect: Rect,
+    column: egui::Rangef,
     show_rail: bool,
     scroll_offset_y: f32,
 ) {
@@ -434,15 +451,9 @@ pub fn paint_top_scroll_scrim(
     if scroll_offset_y <= 0.5 || viewport_rect.width() <= 4.0 || viewport_rect.height() < 16.0 {
         return;
     }
-    let left = viewport_rect.left() + SCRIM_CORNER_INSET;
-    let scrim_right = if show_rail {
-        viewport_rect.right()
-    } else {
-        (viewport_rect.right() - SCROLLBAR_CLEARANCE).max(left)
-    };
-    if scrim_right <= left + 2.0 {
+    let Some((left, scrim_right)) = scrim_x_span(viewport_rect, column, show_rail) else {
         return;
-    }
+    };
 
     let scrim_t = (scroll_offset_y / 14.0).clamp(0.0, 1.0);
     let shadow_t = (scroll_offset_y / 24.0).clamp(0.0, 1.0);
@@ -524,6 +535,7 @@ pub fn paint_top_scroll_scrim(
 pub fn paint_bottom_scroll_scrim(
     painter: &egui::Painter,
     viewport_rect: Rect,
+    column: egui::Rangef,
     show_rail: bool,
     below_px: f32,
 ) {
@@ -532,15 +544,9 @@ pub fn paint_bottom_scroll_scrim(
     if below_px <= 0.5 || viewport_rect.width() <= 4.0 || viewport_rect.height() < 16.0 {
         return;
     }
-    let left = viewport_rect.left();
-    let right = if show_rail {
-        viewport_rect.right()
-    } else {
-        (viewport_rect.right() - SCROLLBAR_CLEARANCE).max(left)
-    };
-    if right <= left + 2.0 {
+    let Some((left, right)) = scrim_x_span(viewport_rect, column, show_rail) else {
         return;
-    }
+    };
     let scrim_t = (below_px / 14.0).clamp(0.0, 1.0);
     let shadow_t = (below_px / 24.0).clamp(0.0, 1.0);
     let fade_h = TOP_FADE_H.min(viewport_rect.height());
@@ -586,6 +592,35 @@ pub fn paint_bottom_scroll_scrim(
             2.0,
         );
     }
+}
+
+/// Lays one transcript turn out in a child exactly `width` wide and reserves `width` x
+/// `max(content, min_h)` in `ui`. Reserving the fixed width (rather than the child's `min_rect`)
+/// keeps an over-wide widget inside (a long unbreakable token) from widening the transcript
+/// column: egui grows a parent's `max_rect` to fit any overflow, and every later block that sizes
+/// itself from `available_width()` would then run past the composer. Overflow is clipped just
+/// outside the column. Returns the content height.
+fn column_block(ui: &mut Ui, width: f32, min_h: f32, add: impl FnOnce(&mut Ui)) -> f32 {
+    let origin = ui.cursor().min;
+    let avail_h = ui.available_rect_before_wrap().height().max(0.0);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_size(origin, Vec2::new(width, avail_h)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    let clip = ui.clip_rect();
+    let clip_l = (origin.x - SCRIM_COLUMN_MARGIN).max(clip.left());
+    let clip_r = (origin.x + width + SCRIM_COLUMN_MARGIN).min(clip.right());
+    if clip_r > clip_l {
+        child.set_clip_rect(Rect::from_x_y_ranges(clip_l..=clip_r, clip.y_range()));
+    }
+    add(&mut child);
+    let content_h = (child.min_rect().bottom() - origin.y).max(0.0);
+    ui.advance_cursor_after_rect(Rect::from_min_size(
+        origin,
+        Vec2::new(width, content_h.max(min_h)),
+    ));
+    content_h
 }
 
 pub fn show(
@@ -850,32 +885,20 @@ pub fn show(
                                 // Measure the content itself (not the cursor, which includes
                                 // the trailing item spacing and would ratchet the floor up
                                 // every frame).
-                                let natural_h = ui
-                                    .vertical(|ui| {
-                                        let top = ui.cursor().top();
-                                        message(
-                                            ui,
-                                            t,
-                                            i,
-                                            msg,
-                                            inner_col_w,
-                                            is_active_assistant,
-                                            messages,
-                                            state,
-                                        );
-                                        // Measure before applying the floor, which would
-                                        // otherwise echo back and never let slack go.
-                                        let content_bottom = ui.min_rect().bottom();
-                                        if floor > content_bottom - top {
-                                            let left = ui.min_rect().left();
-                                            ui.expand_to_include_rect(Rect::from_min_max(
-                                                Pos2::new(left, top),
-                                                Pos2::new(left, top + floor),
-                                            ));
-                                        }
-                                        content_bottom - top
-                                    })
-                                    .inner;
+                                // Measured before the floor is applied, which would otherwise
+                                // echo back and never let slack go.
+                                let natural_h = column_block(ui, inner_col_w, floor, |ui| {
+                                    message(
+                                        ui,
+                                        t,
+                                        i,
+                                        msg,
+                                        inner_col_w,
+                                        is_active_assistant,
+                                        messages,
+                                        state,
+                                    );
+                                });
                                 let turn_bot = ui.cursor().top();
                                 if live {
                                     let now_t = ui.input(|inp| inp.time);
@@ -996,9 +1019,19 @@ pub fn show(
 
     // Smooth top-edge gradient fade scrim + subtle elevation shadow dissolving scrolled messages
     // cleanly under the top border of the rounded workspace island (pointer-event transparent).
-    paint_top_scroll_scrim(ui.painter(), scroll_rect, show_rail, out.state.offset.y);
+    let column_x = egui::Rangef::new(
+        scroll_rect.left() + inner_side_pad,
+        scroll_rect.left() + inner_side_pad + inner_col_w,
+    );
+    paint_top_scroll_scrim(
+        ui.painter(),
+        scroll_rect,
+        column_x,
+        show_rail,
+        out.state.offset.y,
+    );
     let below_px = (out.content_size.y - out.inner_rect.height() - out.state.offset.y).max(0.0);
-    paint_bottom_scroll_scrim(ui.painter(), scroll_rect, show_rail, below_px);
+    paint_bottom_scroll_scrim(ui.painter(), scroll_rect, column_x, show_rail, below_px);
 
     // Semantic Turn Rail on the right side of the `#08090D` chat well.
     if show_rail {
@@ -3861,7 +3894,13 @@ mod tests {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE)
                         .show(ctx, |ui| {
-                            paint_top_scroll_scrim(ui.painter(), viewport, show_rail, offset_y);
+                            paint_top_scroll_scrim(
+                                ui.painter(),
+                                viewport,
+                                viewport.x_range(),
+                                show_rail,
+                                offset_y,
+                            );
                         });
                 },
             );
@@ -3938,6 +3977,7 @@ mod tests {
     #[test]
     fn bottom_scroll_scrim_fades_above_the_composer_only_when_more_is_below() {
         let viewport = Rect::from_min_size(Pos2::new(10.0, 40.0), Vec2::new(600.0, 400.0));
+        let column = viewport.x_range();
         let render = |below: f32| -> Vec<egui::epaint::Mesh> {
             let ctx = egui::Context::default();
             let out = ctx.run(
@@ -3949,7 +3989,13 @@ mod tests {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE)
                         .show(ctx, |ui| {
-                            paint_bottom_scroll_scrim(ui.painter(), viewport, false, below);
+                            paint_bottom_scroll_scrim(
+                                ui.painter(),
+                                viewport,
+                                column,
+                                false,
+                                below,
+                            );
                         });
                 },
             );
@@ -3984,5 +4030,137 @@ mod tests {
             .map(|v| v.pos.x)
             .fold(f32::NEG_INFINITY, f32::max);
         assert!(max_x <= viewport.right() - SCROLLBAR_CLEARANCE + 0.1);
+    }
+
+    #[test]
+    fn transcript_blocks_stay_within_the_column_even_with_a_long_link() {
+        // At a wide window a long markdown link was laid out as one non-wrapping label; egui
+        // grew the column to fit it and every later block (tool group, round rows) ran ~80 pt
+        // past the composer's right edge.
+        let user = ChatMessage::local("user", "summarize the risks");
+        let mut done = ChatMessage::local(
+            "assistant",
+            &format!(
+                "Risk: [{}](https://example.com/very/long) and the rest of the sentence.",
+                "at the exact end of the prefix and counts lines for code fences ".repeat(3)
+            ),
+        );
+        done.status = Some("final".into());
+        done.tool_steps = vec![
+            ChatToolStep {
+                name: "workspace_read".into(),
+                status: Some("ok".into()),
+                ..Default::default()
+            },
+            ChatToolStep {
+                name: "workspace_grep".into(),
+                status: Some("error".into()),
+                ..Default::default()
+            },
+        ];
+        let msgs = [user, done];
+        let (col_w, side_pad) = (840.0, 300.0);
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut state = StreamState::default();
+        let mut panel_left = 0.0;
+        let mut out = None;
+        for _ in 0..3 {
+            // Show the whole answer, not the first words of its reveal.
+            state.reveal.finish_key("idx:1");
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        panel_left = ui.max_rect().left();
+                        show(ui, &t, "s", &msgs, StreamGeom { col_w, side_pad }, &mut state);
+                    });
+                },
+            ));
+        }
+        let out = out.unwrap();
+        let col_l = panel_left + side_pad;
+        let col_r = col_l + col_w;
+        let mut checked = 0;
+        for c in &out.shapes {
+            let rect = match &c.shape {
+                egui::Shape::Rect(r) => r.rect,
+                egui::Shape::Text(ts) => ts.visual_bounding_rect(),
+                _ => continue,
+            };
+            // Only transcript content (starts inside the column); the rail sits to the right.
+            if rect.left() < col_l - 4.0 || rect.left() > col_r || !rect.is_positive() {
+                continue;
+            }
+            let visible = rect.intersect(c.clip_rect);
+            if !visible.is_positive() {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                visible.right() <= col_r + SCRIM_COLUMN_MARGIN + 0.5,
+                "block at x {:.0}..{:.0} runs past the column (..{col_r:.0})",
+                visible.left(),
+                visible.right()
+            );
+        }
+        assert!(checked > 10, "expected transcript shapes, got {checked}");
+        let painted = format!("{:?}", out.shapes);
+        assert!(painted.contains("sentence."), "answer must be fully shown");
+        let group_row = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Rect(r) => {
+                r.fill == palette::SURFACE_1 && (r.rect.right() - col_r).abs() < 0.5
+            }
+            _ => false,
+        });
+        assert!(group_row, "tool group row should end exactly at the column edge");
+    }
+
+    #[test]
+    fn scroll_scrims_stay_within_the_text_column() {
+        // Wide window: an 840 pt column centred in a 1500 pt viewport leaves empty gutters
+        // that must not get a dark band.
+        let viewport = Rect::from_min_size(Pos2::new(0.0, 40.0), Vec2::new(1500.0, 600.0));
+        let column = egui::Rangef::new(330.0, 1170.0);
+        let ctx = egui::Context::default();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 800.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        paint_top_scroll_scrim(ui.painter(), viewport, column, true, 80.0);
+                        paint_bottom_scroll_scrim(ui.painter(), viewport, column, true, 80.0);
+                    });
+            },
+        );
+        let meshes: Vec<_> = out
+            .shapes
+            .into_iter()
+            .filter_map(|c| match c.shape {
+                egui::Shape::Mesh(m) => Some((*m).clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(meshes.len(), 4, "top and bottom fade + shadow");
+        for m in &meshes {
+            for v in &m.vertices {
+                assert!(
+                    v.pos.x >= column.min - SCRIM_COLUMN_MARGIN - 0.1
+                        && v.pos.x <= column.max + SCRIM_COLUMN_MARGIN + 0.1,
+                    "scrim painted into the gutter at x={}",
+                    v.pos.x
+                );
+            }
+            let min_x = m.vertices.iter().map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
+            let max_x = m.vertices.iter().map(|v| v.pos.x).fold(f32::NEG_INFINITY, f32::max);
+            assert!(min_x <= column.min && max_x >= column.max, "scrim must cover the column");
+        }
     }
 }
