@@ -403,6 +403,14 @@ pub struct ReviewStore {
 }
 
 impl ReviewStore {
+    /// `review/`: holds `projects/` plus the canonical `ir.json` and `DIFF.ir.patch`.
+    fn review_root(&self) -> PathBuf {
+        self.projects
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.projects.clone())
+    }
+
     /// Starts with no active review session so cold container boots never split-brain
     /// against `petard-host` (which boots with `project: None`). Existing per-project
     /// sessions are loaded explicitly when `POST /api/review/session` is called.
@@ -787,6 +795,7 @@ impl ReviewStore {
         } else {
             self.refuse_ungrounded_proposal(ir, args)?;
         }
+        let review_root = self.review_root();
         let live = self.live.as_ref().expect("refreshed");
         let session = self.session.as_mut().expect("session");
         let latest = session.state.latest_rev;
@@ -796,6 +805,7 @@ impl ReviewStore {
             {
                 apply_propose_args(rec, args);
                 write_json(&rev_dir(&session.dir, latest).join("rev.json"), rec)?;
+                snapshot_ir_artifacts(&review_root, &rev_dir(&session.dir, latest))?;
                 let rec = rec.clone();
                 if let Some(h) = session.state.history.iter_mut().find(|h| h.rev == latest) {
                     h.summary = rec.summary.clone();
@@ -874,6 +884,7 @@ impl ReviewStore {
             write_json(&dir.join("memory_ops.json"), &rec.memory_ops)?;
         }
         write_json(&dir.join("rev.json"), &rec)?;
+        snapshot_ir_artifacts(&review_root, &dir)?;
         session.state.latest_rev = n;
         session.state.status = ProjectionStatus::Proposed;
         session.state.history.push(RevisionBrief {
@@ -1301,15 +1312,25 @@ impl ReviewStore {
         if dir.exists() {
             fs::remove_dir_all(&dir)?;
         }
+        let review_root = self.review_root();
         let session = self.session.as_mut().expect("session");
         session.revs.remove(&n);
-        session.state.history.retain(|h| h.rev != n);
         let remaining = stored_revision_numbers(&session.dir)?;
-        session
-            .revs
-            .retain(|k, _| remaining.binary_search(k).is_ok());
-        session.state.latest_rev = remaining.last().copied().unwrap_or(0);
+        // History, the loaded records and `latest_rev` all follow what is still on disk.
+        let stored = |k: &u32| remaining.binary_search(k).is_ok();
+        session.state.history.retain(|h| stored(&h.rev));
+        session.revs.retain(|k, _| stored(k));
+        let latest = remaining.last().copied().unwrap_or(0);
+        session.state.latest_rev = latest;
+        // The deleted revision's status must not carry over: start from the new latest's own
+        // history entry. `refresh_live` keeps it when the tree still matches, else `evolving`.
+        session.state.status = if latest == 0 {
+            ProjectionStatus::Idle
+        } else {
+            history_status(&session.state.history, latest)
+        };
         write_json(&session.dir.join("state.json"), &session.state)?;
+        restore_ir_artifacts(&review_root, &session.dir, latest)?;
         self.dirty = true;
         self.refresh_live(true)?;
         Ok(json!({
@@ -1550,6 +1571,44 @@ fn set_history(
 
 fn etag(rev: u32, status: ProjectionStatus, tree_hash: &str) -> String {
     format!("{rev}:{}:{tree_hash}", status.as_str())
+}
+
+/// The canonical IR artifacts MCP `project` writes at the top of `review/`.
+const IR_ARTIFACTS: [&str; 2] = ["ir.json", "DIFF.ir.patch"];
+
+/// Keep a copy of the current IR artifacts with the revision they were projected for.
+fn snapshot_ir_artifacts(review_root: &Path, rev_dir: &Path) -> ReviewResult<()> {
+    for name in IR_ARTIFACTS {
+        let src = review_root.join(name);
+        if src.is_file() {
+            fs::copy(&src, rev_dir.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+/// After a delete, the top-level IR artifacts describe the revision that is now latest:
+/// its snapshot when it has one, otherwise nothing (never the deleted revision's graph).
+fn restore_ir_artifacts(review_root: &Path, session_dir: &Path, latest: u32) -> ReviewResult<()> {
+    let snapshot = (latest > 0).then(|| rev_dir(session_dir, latest));
+    for name in IR_ARTIFACTS {
+        let dst = review_root.join(name);
+        match snapshot
+            .as_ref()
+            .map(|d| d.join(name))
+            .filter(|p| p.is_file())
+        {
+            Some(src) => {
+                fs::copy(&src, &dst)?;
+            }
+            None => {
+                if dst.is_file() {
+                    fs::remove_file(&dst)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn rev_dir(session_dir: &Path, n: u32) -> PathBuf {
@@ -2844,6 +2903,92 @@ mod tests {
         assert_eq!(view.status, ProjectionStatus::Approved);
         assert!(view.working_tree_dirty);
         assert_eq!(reason(&store.approve(1, None).unwrap_err()), "not_proposed");
+    }
+
+    #[test]
+    fn delete_last_revision_restores_the_new_latest_status() {
+        let env = Env::new("review-delete-status");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        store.propose(&ir, &[], &args("first")).unwrap();
+        store.approve(1, None).unwrap();
+        // Same tree: approved revisions are not reused, so rev 2 shares rev 1's tree hash.
+        store.propose(&ir, &[], &args("second")).unwrap();
+        assert_eq!(store.status(), ProjectionStatus::Proposed);
+
+        let ok = store.delete_last_revision().unwrap();
+        assert_eq!(ok["latest_rev"], 1);
+        assert_eq!(ok["status"], "approved", "rev 1 keeps its own status");
+        assert_eq!(store.status(), ProjectionStatus::Approved);
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(view.history.len(), 1);
+        assert_eq!(view.history[0].status, ProjectionStatus::Approved);
+
+        // Nothing left: idle again, not the deleted revision's status.
+        store.delete_last_revision().unwrap();
+        assert_ne!(store.status(), ProjectionStatus::Approved);
+        assert_ne!(store.status(), ProjectionStatus::Proposed);
+    }
+
+    #[test]
+    fn delete_last_revision_drops_history_for_revisions_no_longer_on_disk() {
+        let env = Env::new("review-delete-orphans");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        for (i, op) in ["<", "!=", ">"].iter().enumerate() {
+            env.write("src/a.c", &c_source(op));
+            store
+                .propose(&ir, &[], &args(&format!("rev {}", i + 1)))
+                .unwrap();
+        }
+        // Rev 2 disappears behind this process's back.
+        fs::remove_dir_all(env.review.join("projects/p1/revs/rev-2")).unwrap();
+
+        store.delete_last_revision().unwrap();
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        let revs: Vec<u32> = view.history.iter().map(|h| h.rev).collect();
+        assert_eq!(revs, [1]);
+        let state: Value = serde_json::from_str(
+            &fs::read_to_string(env.review.join("projects/p1/state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state["history"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_last_revision_rolls_ir_artifacts_back_to_the_new_latest() {
+        let env = Env::new("review-delete-ir");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        let ir_json = env.review.join("ir.json");
+        let ir_patch = env.review.join("DIFF.ir.patch");
+        // Stand-ins for what MCP `project` writes before each proposal.
+        let project = |graph: &str, patch: &str| {
+            fs::write(&ir_json, graph).unwrap();
+            fs::write(&ir_patch, patch).unwrap();
+        };
+
+        env.write("src/a.c", &c_source("<"));
+        project("graph-1", "patch-1");
+        store.propose(&ir, &[], &args("first")).unwrap();
+        env.write("src/a.c", &c_source("!="));
+        project("graph-2", "patch-2");
+        store.propose(&ir, &[], &args("second")).unwrap();
+
+        store.delete_last_revision().unwrap();
+        assert_eq!(fs::read_to_string(&ir_json).unwrap(), "graph-1");
+        assert_eq!(fs::read_to_string(&ir_patch).unwrap(), "patch-1");
+
+        store.delete_last_revision().unwrap();
+        assert!(!ir_json.exists(), "no revision left, no IR graph");
+        assert!(!ir_patch.exists());
     }
 
     #[test]
