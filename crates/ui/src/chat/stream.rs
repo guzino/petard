@@ -801,22 +801,29 @@ pub fn show(
                                     .as_ref()
                                     .filter(|(k, _)| live && *k == live_key)
                                     .map_or(0.0, |(_, h)| *h);
-                                ui.vertical(|ui| {
-                                    ui.set_min_height(floor);
-                                    message(
-                                        ui,
-                                        t,
-                                        i,
-                                        msg,
-                                        inner_col_w,
-                                        is_active_assistant,
-                                        messages,
-                                        state,
-                                    );
-                                });
+                                // Measure the content itself (not the cursor, which includes
+                                // the trailing item spacing and would ratchet the floor up
+                                // every frame).
+                                let natural_h = ui
+                                    .vertical(|ui| {
+                                        ui.set_min_height(floor);
+                                        let top = ui.cursor().top();
+                                        message(
+                                            ui,
+                                            t,
+                                            i,
+                                            msg,
+                                            inner_col_w,
+                                            is_active_assistant,
+                                            messages,
+                                            state,
+                                        );
+                                        ui.min_rect().bottom() - top
+                                    })
+                                    .inner;
                                 let turn_bot = ui.cursor().top();
                                 if live {
-                                    let h = (turn_bot - turn_top).max(floor);
+                                    let h = natural_h.max(floor);
                                     state.live_turn_floor = Some((live_key, h));
                                 } else if state
                                     .live_turn_floor
@@ -2682,6 +2689,52 @@ mod tests {
             );
         }
         state.last_content_h
+    }
+
+    #[test]
+    fn live_turn_height_is_steady_across_frames_when_nothing_changes() {
+        let user = ChatMessage::local("user", "run the tests");
+        let mut running = ChatMessage::local("assistant", "Running model...");
+        running.status = Some("running".into());
+        let msgs = [user, running];
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut state = StreamState::default();
+        let mut heights = Vec::new();
+        for frame in 0..60 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(frame as f64 * 0.016),
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(900.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            &msgs,
+                            StreamGeom {
+                                col_w: 760.0,
+                                side_pad: 50.0,
+                            },
+                            &mut state,
+                        );
+                    });
+                },
+            );
+            heights.push(state.last_content_h);
+        }
+        let settled = heights[5];
+        let last = *heights.last().unwrap();
+        assert!(
+            (last - settled).abs() < 0.5,
+            "a live turn must not keep growing frame after frame: {settled} -> {last}"
+        );
     }
 
     #[test]
