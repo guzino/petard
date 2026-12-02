@@ -6,8 +6,8 @@
 
 use crate::chat::palette::{VIOLET_TEXT, VIOLET_TINT_HI};
 use crate::facts::model::{
-    DetectedFileDto, FactItemDto, FactKind, FactsGroup, FactsIndexDto, McpServerEntryDto,
-    ToolEntryDto, ToolHealth,
+    AgentEntryDto, DetectedFileDto, FactItemDto, FactKind, FactsGroup, FactsIndexDto,
+    McpServerEntryDto, ToolEntryDto, ToolHealth,
 };
 use crate::facts::{
     FactsKindFilter, FactsSelection, FactsSourceFilter, FactsStateFilter, FactsViewState,
@@ -206,6 +206,45 @@ pub fn draw_index_list(ui: &mut Ui, t: &Tokens, state: &mut FactsViewState) -> b
                             );
                             if draw_mcp_row(ui, t, mcp, selected) {
                                 state.selected = Some(FactsSelection::McpServer(mcp.id.clone()));
+                                picked = true;
+                            }
+                        }
+                    } else {
+                        state.collapsed_groups.insert(group);
+                    }
+                    ui.add_space(6.0);
+                    continue;
+                }
+
+                if group == FactsGroup::Agents {
+                    // Built-in worker roles: only the text query narrows them.
+                    let agents: Vec<&AgentEntryDto> = index
+                        .agents
+                        .iter()
+                        .filter(|a| a.matches_query(&query_lower))
+                        .collect();
+                    if agents.is_empty() && kind_filter == FactsKindFilter::All {
+                        continue;
+                    }
+                    any_shown = any_shown || !agents.is_empty();
+                    let collapsed = state.collapsed_groups.contains(&group);
+                    let open = draw_group_header(
+                        ui,
+                        t,
+                        group.heading(),
+                        agents.len(),
+                        t.muted,
+                        !collapsed,
+                    );
+                    if open {
+                        state.collapsed_groups.remove(&group);
+                        for agent in agents {
+                            let selected = matches!(
+                                &state.selected,
+                                Some(FactsSelection::Agent(id)) if id == &agent.id
+                            );
+                            if draw_agent_row(ui, t, agent, selected) {
+                                state.selected = Some(FactsSelection::Agent(agent.id.clone()));
                                 picked = true;
                             }
                         }
@@ -447,6 +486,51 @@ fn draw_tool_row(ui: &mut Ui, t: &Tokens, tool: &ToolEntryDto, selected: bool) -
             Pos2::new(label_x, rect.center().y + 7.5),
             Align2::LEFT_CENTER,
             elide_end(&tool.provider_label, max_label_w, 5.8),
+            FontId::proportional(10.5),
+            t.muted.gamma_multiply(0.85),
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// One spawnable worker role: role icon dot, title, one-line summary, `lease` / `writes` pill.
+fn draw_agent_row(ui: &mut Ui, t: &Tokens, agent: &AgentEntryDto, selected: bool) -> bool {
+    let width = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
+    if ui.is_rect_visible(rect) {
+        paint_row_bg(ui, rect, selected, resp.hovered());
+        let p = ui.painter();
+        let dot = if !agent.enabled {
+            t.muted.gamma_multiply(0.7)
+        } else if agent.holds_debugger_lease() {
+            t.purple
+        } else if agent.writes_workspace {
+            t.amber
+        } else {
+            t.cyan
+        };
+        p.circle_filled(Pos2::new(rect.left() + 12.0, rect.center().y), 3.2, dot);
+        let pill = if agent.holds_debugger_lease() {
+            "lease"
+        } else if agent.writes_workspace {
+            "writes"
+        } else {
+            "read"
+        };
+        let badge_w = paint_trailing_pill(p, t, rect, pill, agent.enabled);
+        let label_x = rect.left() + 23.0;
+        let max_label_w = (rect.right() - badge_w - 12.0 - label_x).max(40.0);
+        p.text(
+            Pos2::new(label_x, rect.center().y - 6.0),
+            Align2::LEFT_CENTER,
+            elide_end(&agent.title, max_label_w, 6.8),
+            FontId::proportional(12.0),
+            if agent.enabled { t.ink } else { t.muted },
+        );
+        p.text(
+            Pos2::new(label_x, rect.center().y + 7.5),
+            Align2::LEFT_CENTER,
+            elide_end(&agent.summary, max_label_w, 5.8),
             FontId::proportional(10.5),
             t.muted.gamma_multiply(0.85),
         );

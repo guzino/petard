@@ -76,7 +76,50 @@ impl AgentRole {
     pub fn can_hold_debugger_lease(self) -> bool {
         matches!(self, AgentRole::Coordinator | AgentRole::Debugger)
     }
+
+    /// Workers default to the fast model tier when one is configured.
+    pub fn defaults_to_fast_model(self) -> bool {
+        matches!(self, AgentRole::Researcher | AgentRole::Verifier)
+    }
+
+    /// Other names `spawn_agent` accepts for this role.
+    pub fn aliases(self) -> &'static [&'static str] {
+        match self {
+            AgentRole::Coordinator => &["primary"],
+            AgentRole::Researcher => &["explorer"],
+            AgentRole::Editor => &["coder"],
+            AgentRole::Verifier => &["tester"],
+            AgentRole::Debugger => &[],
+        }
+    }
+
+    /// The role paragraph of a worker's system prompt.
+    pub fn guidance(self) -> &'static str {
+        match self {
+            AgentRole::Debugger => {
+                "You are Petard's exclusive Debugger specialist. You hold the Single-Debugger Lease                  for this task. Inspect live process state, prove hypotheses in memory with                  `write_memory`, record concise `record_trace` / `apply_constraint` evidence, and                  return exact addresses, register/memory findings, and evidence node IDs to the                  Coordinator. Do NOT edit source files or call `project`."
+            }
+            AgentRole::Researcher => {
+                "You are a read-only Researcher worker. Explore files, IR snapshots, memory guards,                  Facts, or web/GitHub docs and return a concise, factual report with exact file paths                  and line numbers. You have no debugger or write tools."
+            }
+            AgentRole::Editor => {
+                "You are a focused Editor worker with the single-writer workspace lease. Apply minimal,                  clean source edits with `workspace_patch` / `workspace_write`, run `exec_build` /                  `exec_test` to verify, and report every touched file and test outcome to the                  Coordinator. Do NOT call `project`."
+            }
+            AgentRole::Verifier => {
+                "You are a read-only Verifier worker. Run builds, unit tests, or binaries (`exec_build`,                  `exec_test`, `run_binary`) and report exact pass/fail summaries and any first failure                  to the Coordinator. Do NOT edit source files or call `project`."
+            }
+            AgentRole::Coordinator => "You are the Coordinator.",
+        }
+    }
 }
+
+/// Roles the Coordinator can spawn with `spawn_agent`, in the order Facts lists them.
+pub const WORKER_ROLES: [AgentRole; 4] = [
+    AgentRole::Debugger,
+    AgentRole::Researcher,
+    AgentRole::Editor,
+    AgentRole::Verifier,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -722,32 +765,7 @@ pub fn worker_system_prompt(
     workspace_hint: &str,
     constraints_prompt: &str,
 ) -> String {
-    let role_guidance = match role {
-        AgentRole::Debugger => {
-            "You are Petard's exclusive Debugger specialist. You hold the Single-Debugger Lease \
-             for this task. Inspect live process state, prove hypotheses in memory with \
-             `write_memory`, record concise `record_trace` / `apply_constraint` evidence, and \
-             return exact addresses, register/memory findings, and evidence node IDs to the \
-             Coordinator. Do NOT edit source files or call `project`."
-        }
-        AgentRole::Researcher => {
-            "You are a read-only Researcher worker. Explore files, IR snapshots, memory guards, \
-             Facts, or web/GitHub docs and return a concise, factual report with exact file paths \
-             and line numbers. You have no debugger or write tools."
-        }
-        AgentRole::Editor => {
-            "You are a focused Editor worker with the single-writer workspace lease. Apply minimal, \
-             clean source edits with `workspace_patch` / `workspace_write`, run `exec_build` / \
-             `exec_test` to verify, and report every touched file and test outcome to the \
-             Coordinator. Do NOT call `project`."
-        }
-        AgentRole::Verifier => {
-            "You are a read-only Verifier worker. Run builds, unit tests, or binaries (`exec_build`, \
-             `exec_test`, `run_binary`) and report exact pass/fail summaries and any first failure \
-             to the Coordinator. Do NOT edit source files or call `project`."
-        }
-        AgentRole::Coordinator => "You are the Coordinator.",
-    };
+    let role_guidance = role.guidance();
     let mut prompt = format!(
         "You are Petard worker `{agent_id}` (role: `{}`).\n{role_guidance}\n\
          Debugger lease held: {holds_debugger_lease}.\n\

@@ -26,10 +26,11 @@ const APPLY_MODES: [ApplyMode; 4] = [
     ApplyMode::Manual,
 ];
 
-const NEW_FACT_KINDS: [SegmentOption<'static, FactKind>; 3] = [
+const NEW_FACT_KINDS: [SegmentOption<'static, FactKind>; 4] = [
     SegmentOption::new(FactKind::Guideline, "Guideline"),
     SegmentOption::new(FactKind::Rule, "Rule"),
     SegmentOption::new(FactKind::Command, "Command"),
+    SegmentOption::new(FactKind::Doc, "Doc"),
 ];
 
 /// Per-item dirty draft held in `FactsViewState::drafts`.
@@ -166,7 +167,7 @@ impl FactDraft {
                     }),
                 );
             }
-            FactKind::Guideline => {}
+            FactKind::Guideline | FactKind::Doc => {}
         }
         Value::Object(obj)
     }

@@ -36,6 +36,9 @@ pub enum FactKind {
     Rule,
     Command,
     Skill,
+    /// Project documentation (README, root Markdown, `docs/`), linked automatically and
+    /// offered to the agent on request.
+    Doc,
 }
 
 impl FactKind {
@@ -44,6 +47,7 @@ impl FactKind {
             Self::Guideline => FactsGroup::Guidelines,
             Self::Rule => FactsGroup::Rules,
             Self::Command | Self::Skill => FactsGroup::Commands,
+            Self::Doc => FactsGroup::Docs,
         }
     }
 
@@ -53,6 +57,7 @@ impl FactKind {
             Self::Rule => "Rule",
             Self::Command => "Command",
             Self::Skill => "Skill",
+            Self::Doc => "Doc",
         }
     }
 }
@@ -64,17 +69,28 @@ pub enum FactsGroup {
     Guidelines,
     Rules,
     Commands,
+    Agents,
+    Docs,
     Tools,
 }
 
 impl FactsGroup {
-    pub const ALL: [Self; 4] = [Self::Guidelines, Self::Rules, Self::Commands, Self::Tools];
+    pub const ALL: [Self; 6] = [
+        Self::Guidelines,
+        Self::Rules,
+        Self::Commands,
+        Self::Agents,
+        Self::Docs,
+        Self::Tools,
+    ];
 
     pub fn heading(self) -> &'static str {
         match self {
             Self::Guidelines => "GUIDELINES",
             Self::Rules => "RULES",
             Self::Commands => "COMMANDS",
+            Self::Agents => "AGENTS",
+            Self::Docs => "DOCS",
             Self::Tools => "TOOLS",
         }
     }
@@ -94,6 +110,7 @@ pub enum FactOrigin {
     Cline,
     Gemini,
     Vscode,
+    Docs,
     #[serde(other)]
     External,
 }
@@ -111,6 +128,7 @@ impl FactOrigin {
             Self::Cline => "Cline",
             Self::Gemini => "GEMINI",
             Self::Vscode => "VS Code",
+            Self::Docs => "Docs",
             Self::External => "External",
         }
     }
@@ -345,7 +363,7 @@ impl FactItemDto {
                     format!("/{}", self.slug)
                 }
             }
-            FactKind::Guideline | FactKind::Rule => {
+            FactKind::Guideline | FactKind::Rule | FactKind::Doc => {
                 if self.title.is_empty() {
                     self.rel_path.clone()
                 } else {
@@ -673,10 +691,49 @@ pub struct FactsIndexDto {
     pub detected: Vec<DetectedFileDto>,
     #[serde(default)]
     pub tools: Vec<ToolEntryDto>,
+    /// Worker roles the Coordinator can spawn (served per response by the host).
+    #[serde(default)]
+    pub agents: Vec<AgentEntryDto>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerEntryDto>,
     #[serde(default, deserialize_with = "deserialize_diagnostics")]
     pub warnings: Vec<DiagnosticDto>,
+}
+
+/// A worker role the Coordinator can spawn with `spawn_agent` (`GET /api/facts` `agents`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentEntryDto {
+    pub id: String,
+    pub role: String,
+    pub title: String,
+    pub summary: String,
+    /// The role paragraph of the worker's system prompt.
+    pub guidance: String,
+    pub aliases: Vec<String>,
+    pub tools: Vec<String>,
+    pub default_max_rounds: u32,
+    pub max_rounds_cap: u32,
+    pub default_model_tier: String,
+    /// `exclusive` or `none`.
+    pub debugger_lease: String,
+    pub writes_workspace: bool,
+    pub concurrency: String,
+    pub enabled: bool,
+}
+
+impl AgentEntryDto {
+    pub fn holds_debugger_lease(&self) -> bool {
+        self.debugger_lease == "exclusive"
+    }
+
+    pub fn matches_query(&self, query_lower: &str) -> bool {
+        query_lower.is_empty()
+            || self.title.to_ascii_lowercase().contains(query_lower)
+            || self.role.contains(query_lower)
+            || self.summary.to_ascii_lowercase().contains(query_lower)
+            || self.tools.iter().any(|t| t.contains(query_lower))
+    }
 }
 
 impl FactsIndexDto {
@@ -684,6 +741,13 @@ impl FactsIndexDto {
         self.items
             .iter()
             .filter(|i| i.kind == FactKind::Guideline)
+            .count()
+    }
+
+    pub fn doc_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.kind == FactKind::Doc)
             .count()
     }
 

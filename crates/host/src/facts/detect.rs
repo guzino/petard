@@ -24,11 +24,15 @@ pub const SKIP_DIRS: [&str; 12] = [
     "vendor",
     ".next",
 ];
-pub const PETARD_FACT_DIRS: [&str; 4] = ["guidelines", "rules", "commands", "skills"];
+pub const PETARD_FACT_DIRS: [&str; 5] = ["guidelines", "rules", "commands", "skills", "docs"];
 pub const MAX_DEPTH: usize = 8;
 pub const MAX_RULES_DEPTH: usize = 4;
 pub const MAX_VISITED: usize = 5_000;
 pub const MAX_INDEXED: usize = 400;
+/// Docs are capped on their own so a large `docs/` tree never crowds out rules.
+pub const MAX_DOCS: usize = 150;
+/// Top-level documentation folders whose Markdown is indexed as Docs.
+pub const DOC_DIRS: [&str; 2] = ["docs", "doc"];
 
 /// What a matched path is and how it behaves before any override.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +57,7 @@ pub enum Candidate {
 fn spec(kind: FactKind, origin: Origin, tier: Tier, auto_link: bool, precedence: i32) -> Spec {
     let apply = match kind {
         FactKind::Command => ApplyMode::OnInvoke,
-        FactKind::Skill => ApplyMode::AgentRequested,
+        FactKind::Skill | FactKind::Doc => ApplyMode::AgentRequested,
         FactKind::Guideline | FactKind::Rule => ApplyMode::Always,
     };
     Spec {
@@ -78,6 +82,7 @@ pub mod prec {
     pub const RULE: i32 = 70;
     pub const LEGACY: i32 = 80;
     pub const COMMAND: i32 = 90;
+    pub const DOC: i32 = 95;
 }
 
 /// Classifies a repo-relative POSIX path (exact case). `None` = not a Facts file.
@@ -163,6 +168,7 @@ pub fn classify(rel: &str) -> Option<Candidate> {
     }
     if segs.len() == 3 && segs[0] == ".petard" && is_md {
         let s = match segs[1] {
+            "docs" => spec(Doc, O::Petard, P1, true, prec::DOC),
             "guidelines" => spec(Guideline, O::Petard, P1, true, prec::PETARD_GUIDELINE),
             "rules" => spec(Rule, O::Petard, P1, true, prec::RULE),
             "commands" => spec(Command, O::Petard, P1, true, prec::COMMAND),
@@ -172,6 +178,20 @@ pub fn classify(rel: &str) -> Option<Candidate> {
     }
     if segs.len() == 4 && segs[0] == ".petard" && segs[1] == "skills" && name == "SKILL.md" {
         return fact(spec(Skill, O::Petard, P1, true, prec::COMMAND));
+    }
+    // Docs: any other root-level Markdown (README, CONTRIBUTING, ...) and Markdown under
+    // `docs/` or `doc/`. Linked automatically; offered to the agent on request. Agent file
+    // names in the wrong place or case stay unclassified (they get a case warning instead).
+    let agent_file_name = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]
+        .iter()
+        .any(|w| name.eq_ignore_ascii_case(w));
+    if is_md && !name.starts_with('.') && !agent_file_name {
+        let in_doc_dir = DOC_DIRS
+            .iter()
+            .any(|d| under(&[*d]) && below(&[*d]) <= MAX_RULES_DEPTH);
+        if segs.len() == 1 || in_doc_dir {
+            return fact(spec(Doc, O::Docs, P1, true, prec::DOC));
+        }
     }
     None
 }
@@ -234,6 +254,8 @@ pub fn walk(root: &Path) -> WalkOut {
     let mut out = WalkOut::default();
     let mut visited = 0usize;
     let mut truncated = false;
+    let mut docs = 0usize;
+    let mut docs_truncated = false;
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
     while let Some((dir, prefix, depth)) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
@@ -298,7 +320,14 @@ pub fn walk(root: &Path) -> WalkOut {
                 }
                 continue;
             };
-            if out.facts.len() + out.mcp.len() >= MAX_INDEXED {
+            let is_doc = matches!(&cand, Candidate::Fact(s) if s.kind == FactKind::Doc);
+            if is_doc {
+                if docs >= MAX_DOCS {
+                    docs_truncated = true;
+                    continue;
+                }
+                docs += 1;
+            } else if out.facts.len() + out.mcp.len() - docs >= MAX_INDEXED {
                 truncated = true;
                 break;
             }
@@ -324,6 +353,13 @@ pub fn walk(root: &Path) -> WalkOut {
         }
         // Reverse so the stack pops in name order.
         stack.extend(subdirs.into_iter().rev());
+    }
+    if docs_truncated {
+        out.warnings.push(Diagnostic::info(
+            "docs_truncated",
+            format!("more than {MAX_DOCS} docs; the rest are not listed"),
+            None,
+        ));
     }
     if truncated {
         out.warnings.push(Diagnostic::warn(
@@ -506,10 +542,32 @@ mod tests {
     }
 
     #[test]
+    fn docs_are_root_markdown_and_markdown_under_docs_dirs() {
+        for rel in [
+            "README.md",
+            "CONTRIBUTING.md",
+            "docs/design-guidelines.md",
+            "doc/api/routes.md",
+            ".petard/docs/notes.md",
+        ] {
+            assert_eq!(fact(rel).map(|s| s.kind), Some(FactKind::Doc), "{rel}");
+        }
+        for rel in [
+            "src/README.md",
+            "docs/a/b/c/d/e/deep.md",
+            ".hidden.md",
+            "docs/agents.md",
+            "docs/GEMINI.md",
+        ] {
+            assert_ne!(fact(rel).map(|s| s.kind), Some(FactKind::Doc), "{rel}");
+        }
+    }
+
+    #[test]
     fn matrix_rejects_near_misses_and_reserved_petard_files() {
         for rel in [
             "agents.md",
-            "README.md",
+            "src/README.md",
             ".cursor/rules/a/b/c/d/e.mdc",
             ".cursor/rules/notes.txt",
             ".cursor/commands/sub/x.md",

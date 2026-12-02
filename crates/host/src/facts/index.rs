@@ -445,7 +445,7 @@ fn metadata(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     match spec.kind {
-        FactKind::Guideline => (spec.apply, None, None),
+        FactKind::Guideline | FactKind::Doc => (spec.apply, None, None),
         FactKind::Rule => {
             let globs = fm
                 .map(|f| {

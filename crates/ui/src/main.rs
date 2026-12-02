@@ -22,6 +22,7 @@ mod icons;
 mod ir_graph;
 mod memory;
 mod menu;
+mod markdown_doc;
 mod motion;
 mod nav_history;
 mod readiness;

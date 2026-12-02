@@ -13,6 +13,7 @@
 //! compiled section at start, `facts_read`, scoped attachments, a change nudge and the
 //! detached-tool filter through the `turn_*` / `*_tool*` helpers.
 
+pub mod agents;
 pub mod commands;
 pub mod compile;
 pub mod detect;
@@ -169,6 +170,8 @@ async fn list_reply(state: &Arc<Mutex<HostState>>, idx: &FactsIndex) -> Reply {
     if let Some(obj) = v.as_object_mut() {
         obj.insert("ok".into(), json!(true));
         obj.insert("unchanged".into(), json!(false));
+        let agents = agents::catalog(&tools, crate::multiagent::multiagent_enabled());
+        obj.insert("agents".into(), json!(agents));
         obj.insert("tools".into(), json!(tools));
     }
     (200, v)

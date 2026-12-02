@@ -1224,7 +1224,7 @@ fn classify_word(lang: SyntaxLang, word: &str) -> SyntaxRole {
     }
 }
 
-fn role_color(role: SyntaxRole, _t: &Tokens) -> Color32 {
+pub(crate) fn role_color(role: SyntaxRole, _t: &Tokens) -> Color32 {
     match role {
         SyntaxRole::Plain => palette::CODE_TEXT,
         SyntaxRole::Keyword => palette::VIOLET_TEXT,

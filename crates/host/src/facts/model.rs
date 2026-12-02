@@ -12,6 +12,9 @@ pub enum FactKind {
     Rule,
     Command,
     Skill,
+    /// Project documentation (`README.md`, root `*.md`, `docs/**`): shown and offered to the
+    /// agent on request, never injected in full.
+    Doc,
 }
 
 impl FactKind {
@@ -21,6 +24,7 @@ impl FactKind {
             Self::Rule => "rule",
             Self::Command => "command",
             Self::Skill => "skill",
+            Self::Doc => "doc",
         }
     }
 }
@@ -38,6 +42,8 @@ pub enum Origin {
     Gemini,
     Vscode,
     Petard,
+    /// Repository documentation outside any agent tool's convention.
+    Docs,
 }
 
 impl Origin {
@@ -53,6 +59,7 @@ impl Origin {
             Self::Gemini => "gemini",
             Self::Vscode => "vscode",
             Self::Petard => "petard",
+            Self::Docs => "docs",
         }
     }
 }

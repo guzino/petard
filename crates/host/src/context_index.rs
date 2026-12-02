@@ -435,8 +435,13 @@ fn consider(rel: &str, full: &Path, len: u64, mtime_ns: u128) -> Option<Entry> {
     })
 }
 
+/// Agent guidance files. Docs are Facts too, but they are reference material served on
+/// request, not guidance.
 fn is_guidance(rel: &str) -> bool {
-    matches!(detect::classify(rel), Some(Candidate::Fact(_)))
+    matches!(
+        detect::classify(rel),
+        Some(Candidate::Fact(s)) if s.kind != crate::facts::model::FactKind::Doc
+    )
 }
 
 fn is_secret(rel: &str) -> bool {
