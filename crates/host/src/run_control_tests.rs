@@ -56,8 +56,19 @@ fn tool_reply(calls: &[(&str, Value)]) -> Value {
 }
 
 fn tools(names: &[&str]) -> Value {
-    let calls: Vec<(&str, Value)> = names.iter().map(|n| (*n, json!({}))).collect();
+    let calls: Vec<(&str, Value)> = names
+        .iter()
+        .map(|n| match *n {
+            // A live model must state a resolution with `project` (cause + ground truth).
+            "project" => (*n, project_args()),
+            _ => (*n, json!({})),
+        })
+        .collect();
     tool_reply(&calls)
+}
+
+fn project_args() -> Value {
+    json!({ "resolution": { "cause": "test cause", "ground_truth": "test ground truth" } })
 }
 
 fn text_reply(text: &str) -> Value {
@@ -782,7 +793,7 @@ async fn mutation_gate_holds_every_intrusive_call() {
             ("set_breakpoint", json!({ "addr": 2 })),
             ("exec_build", json!({})),
             ("launch", json!({ "binary": "/bin/x" })),
-            ("project", json!({})),
+            ("project", project_args()),
             (
                 "workspace_write",
                 json!({ "path": "a.c", "content": "int x;" }),

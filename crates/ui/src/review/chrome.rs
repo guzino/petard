@@ -140,6 +140,15 @@ pub fn draw_provenance_header(
         });
     });
 
+    if let Some(res) = view
+        .provenance
+        .resolution
+        .as_ref()
+        .filter(|r| !r.cause.trim().is_empty())
+    {
+        draw_resolution(ui, t, res, state);
+    }
+
     if !view.provenance.rationale.is_empty() {
         let preview = if state.rationale_open {
             "Rationale".to_string()
@@ -179,6 +188,82 @@ pub fn draw_provenance_header(
                 });
         }
     }
+}
+
+/// The agent's resolution, first under the summary: cause and ground truth always
+/// shown, the measurements and rejected hypotheses behind a disclosure.
+fn draw_resolution(
+    ui: &mut Ui,
+    t: &Tokens,
+    res: &super::feed::ResolutionDto,
+    state: &mut ReviewViewState,
+) {
+    let row = |ui: &mut Ui, label: &str, text: &str| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new(label).size(10.5).strong().color(t.muted));
+            ui.label(RichText::new(text.trim()).size(11.5).color(t.ink));
+        });
+    };
+    row(ui, "Cause", &res.cause);
+    if !res.ground_truth.trim().is_empty() {
+        row(ui, "Ground truth", &res.ground_truth);
+    }
+    let measured = res.before_after.len();
+    let ruled = res.ruled_out.len();
+    if measured + ruled == 0 && res.notes.trim().is_empty() {
+        return;
+    }
+    let preview = format!(
+        "Evidence: {} before/after, {} ruled out{}",
+        measured,
+        ruled,
+        if res.notes.trim().is_empty() {
+            ""
+        } else {
+            ", notes"
+        }
+    );
+    if icons::disclosure_button(
+        ui,
+        state.resolution_open,
+        RichText::new(preview).size(11.0).color(t.muted),
+        t.muted,
+        t.ink,
+    )
+    .clicked()
+    {
+        state.resolution_open = !state.resolution_open;
+    }
+    if !state.resolution_open {
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("review_resolution_scroll")
+        .max_height(160.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let list = |ui: &mut Ui, title: &str, items: &[String]| {
+                if items.is_empty() {
+                    return;
+                }
+                ui.label(RichText::new(title).size(10.5).strong().color(t.muted));
+                for item in items {
+                    ui.label(
+                        RichText::new(format!("- {}", item.trim()))
+                            .monospace()
+                            .size(10.5)
+                            .color(t.ink),
+                    );
+                }
+            };
+            list(ui, "Before / after", &res.before_after);
+            list(ui, "Ruled out", &res.ruled_out);
+            if !res.notes.trim().is_empty() {
+                ui.label(RichText::new("Notes").size(10.5).strong().color(t.muted));
+                ui.label(RichText::new(res.notes.trim()).size(11.0).color(t.muted));
+            }
+        });
 }
 
 fn draw_verification_pill(

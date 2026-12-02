@@ -138,6 +138,48 @@ pub struct OpChip {
     pub summary: String,
 }
 
+/// The agent's conclusion for a revision, shown first in Review: what the cause is, how
+/// the correct behaviour was established independently of the code under test, the
+/// measurements before and after the fix, and the hypotheses that were tested and
+/// rejected. Lets a reviewer check the claim instead of redoing the investigation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resolution {
+    #[serde(default)]
+    pub cause: String,
+    #[serde(default)]
+    pub ground_truth: String,
+    #[serde(default, deserialize_with = "string_or_list")]
+    pub before_after: Vec<String>,
+    #[serde(default, deserialize_with = "string_or_list")]
+    pub ruled_out: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+impl Resolution {
+    /// Cause and ground truth are the minimum a reviewer needs.
+    pub fn is_complete(&self) -> bool {
+        !self.cause.trim().is_empty() && !self.ground_truth.trim().is_empty()
+    }
+}
+
+/// Accept `"a"` or `["a", "b"]` for list fields models often send as one string.
+fn string_or_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+        Null(()),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) if s.trim().is_empty() => Vec::new(),
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v.into_iter().filter(|s| !s.trim().is_empty()).collect(),
+        OneOrMany::Null(()) => Vec::new(),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionProvenance {
     pub summary: String,
@@ -147,6 +189,8 @@ pub struct ProjectionProvenance {
     pub model_confidence: Option<String>,
     pub ir_node_ids: Vec<EvidenceChip>,
     pub evidence_ops: Vec<OpChip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<Resolution>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -242,6 +286,8 @@ pub struct ProposeArgs {
     pub evidence_node_ids: Vec<String>,
     #[serde(default)]
     pub evidence_op_ids: Vec<String>,
+    #[serde(default)]
+    pub resolution: Option<Resolution>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -367,6 +413,8 @@ struct RevisionRecord {
     evidence_ops: Vec<OpChip>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     memory_ops: Vec<MemOpRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolution: Option<Resolution>,
     ir_version: u32,
     #[serde(default)]
     ir_nodes: BTreeMap<String, u64>,
@@ -892,6 +940,7 @@ impl ReviewStore {
             evidence_node_ids: Vec::new(),
             evidence_ops,
             memory_ops: persisted_mem_ops,
+            resolution: None,
             ir_version: ir.version,
             ir_nodes: ir_node_map(ir),
             stats,
@@ -1688,6 +1737,13 @@ fn apply_propose_args(rec: &mut RevisionRecord, args: &ProposeArgs) {
     }
     if !args.evidence_node_ids.is_empty() {
         rec.evidence_node_ids = args.evidence_node_ids.clone();
+    }
+    if let Some(r) = args
+        .resolution
+        .as_ref()
+        .filter(|r| *r != &Resolution::default())
+    {
+        rec.resolution = Some(r.clone());
     }
 }
 
@@ -2555,6 +2611,7 @@ fn build_provenance(
             model_confidence: None,
             ir_node_ids: Vec::new(),
             evidence_ops: Vec::new(),
+            resolution: None,
         };
     };
     let chips = rec
@@ -2592,6 +2649,7 @@ fn build_provenance(
         model_confidence,
         ir_node_ids: chips,
         evidence_ops: rec.evidence_ops.clone(),
+        resolution: rec.resolution.clone(),
     }
 }
 
@@ -2738,6 +2796,7 @@ fn empty_view(ir: &IrGraph, snapshots: Vec<SnapshotMeta>, scope: DiffScope) -> P
             model_confidence: None,
             ir_node_ids: Vec::new(),
             evidence_ops: Vec::new(),
+            resolution: None,
         },
         files: Vec::new(),
         ir_diff_summary: IrDiffSummary {
@@ -3196,6 +3255,44 @@ mod tests {
         );
         assert_eq!(fs::read(env.root.join("src/a.c")).unwrap(), workspace);
         assert!(store.view(&ir, vec![], ViewQuery::default()).is_ok());
+    }
+
+    #[test]
+    fn resolution_is_stored_with_the_revision_and_shown_in_review() {
+        let env = Env::new("review-resolution");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let args: ProposeArgs = serde_json::from_value(json!({
+            "summary": "fix bound",
+            "evidence_node_ids": ["evidence:cited"],
+            "resolution": {
+                "cause": "off-by-one in the loop bound",
+                "ground_truth": "5 elements, sum 10",
+                "before_after": "sum 15 -> 10",
+                "ruled_out": ["input parsing", ""]
+            }
+        }))
+        .unwrap();
+        store.propose(&ir, &[], &args).unwrap();
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        let res = view.provenance.resolution.expect("resolution in view");
+        assert_eq!(res.cause, "off-by-one in the loop bound");
+        assert_eq!(res.before_after, vec!["sum 15 -> 10".to_string()]);
+        assert_eq!(res.ruled_out, vec!["input parsing".to_string()]);
+        assert!(res.is_complete());
+        // Survives a restart (rev.json on disk).
+        let mut reopened = env.store();
+        reopened
+            .register_session("p1", &env.root, None, &ir)
+            .unwrap();
+        let view = reopened.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(
+            view.provenance.resolution.map(|r| r.ground_truth),
+            Some("5 elements, sum 10".to_string())
+        );
     }
 
     #[test]

@@ -402,11 +402,12 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "hit_summary",
-            "description": "Hits recorded by action=log breakpoints/watchpoints, grouped by breakpoint and source line (watchpoints: the writing instruction's line) with per-thread counts, watched-value changes and the latest hits.",
+            "description": "Hits recorded by action=log breakpoints/watchpoints, grouped by breakpoint and source line (watchpoints: the writing instruction's line) with per-thread counts and watched-value changes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "breakpoint_id": { "type": "integer", "description": "Only this breakpoint" },
+                    "recent": { "type": "boolean", "default": false, "description": "Also list the last 10 individual hits" },
                     "clear": { "type": "boolean", "default": false, "description": "Reset the log after reading" }
                 }
             }
@@ -510,7 +511,19 @@ pub fn tool_schemas() -> Value {
                     "rationale": { "type": "string", "description": "Why this change fixes the problem" },
                     "confidence": { "type": "string", "enum": ["low", "medium", "high"] },
                     "confidence_note": { "type": "string" },
-                    "evidence_node_ids": { "type": "array", "items": { "type": "string" }, "description": "IR node ids that back the change" }
+                    "evidence_node_ids": { "type": "array", "items": { "type": "string" }, "description": "IR node ids that back the change" },
+                    "resolution": {
+                        "type": "object",
+                        "description": "Conclusion shown first in Review, so a reviewer can check it without redoing the investigation.",
+                        "properties": {
+                            "cause": { "type": "string", "description": "Root cause, naming the variable that actually drives the symptom (and any stated cause that was only correlated)" },
+                            "ground_truth": { "type": "string", "description": "The correct value or behaviour and how it was established independently of the code under test" },
+                            "before_after": { "type": "array", "items": { "type": "string" }, "description": "Measurements before and after the fix, one row each (e.g. a sweep's results)" },
+                            "ruled_out": { "type": "array", "items": { "type": "string" }, "description": "Hypotheses tested and rejected, with the evidence" },
+                            "notes": { "type": "string", "description": "Caveats, expected values that differ from ground truth and why, open questions" }
+                        },
+                        "required": ["cause", "ground_truth"]
+                    }
                 }
             }
         },
@@ -964,7 +977,8 @@ pub(crate) async fn call_tool_with_meta(
             "hit_summary" => {
                 let bp = args.get("breakpoint_id").and_then(|v| v.as_u64());
                 let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
-                app.session.hit_summary(bp, clear)
+                let recent = args.get("recent").and_then(|v| v.as_bool()).unwrap_or(false);
+                app.session.hit_summary(bp, clear, recent)
             }
             "type_layout" => {
                 let name = args

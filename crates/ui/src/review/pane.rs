@@ -1233,6 +1233,31 @@ mod tests {
         assert!(!labels.iter().any(|l| l == "Revision approved"));
     }
 
+    #[test]
+    fn resolution_shows_cause_and_ground_truth_first() {
+        use crate::review::feed::ResolutionDto;
+        let mut view = sample_active_projection();
+        view.provenance.resolution = Some(ResolutionDto {
+            cause: "count follows the caller's chunk size".into(),
+            ground_truth: "11 corrupt blocks from the input diff".into(),
+            before_after: vec!["chunk 4096: 101 -> 11".into()],
+            ruled_out: vec!["threads: no effect at fixed chunk".into()],
+            notes: String::new(),
+        });
+        let (_, shapes) = render_review_shapes(1400.0, 460.0, view);
+        for want in [
+            "Cause",
+            "count follows the caller's chunk size",
+            "Ground truth",
+            "11 corrupt blocks from the input diff",
+            "Evidence: 1 before/after, 1 ruled out",
+        ] {
+            assert!(find_text(&shapes, want).is_some(), "missing `{want}`");
+        }
+        let (_, plain) = render_review_shapes(1400.0, 460.0, sample_active_projection());
+        assert!(find_text(&plain, "Cause").is_none());
+    }
+
     fn collect_review_islands_and_lines(
         mode: ReviewMode,
         projection: Option<ProjectionViewDto>,

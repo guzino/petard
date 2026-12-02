@@ -1191,6 +1191,7 @@ impl DebugSession {
         &mut self,
         breakpoint_id: Option<u64>,
         clear: bool,
+        with_recent: bool,
     ) -> Result<serde_json::Value> {
         let resolver = self.resolver().ok();
         let labels = self.hit_log.labels.clone();
@@ -1236,7 +1237,7 @@ impl DebugSession {
             .iter()
             .filter(|r| r["breakpoint_id"].as_u64().is_some_and(keep))
             .rev()
-            .take(20)
+            .take(if with_recent { 10 } else { 0 })
             .map(|r| {
                 let mut r = r.clone();
                 if let Some(pc) = r["pc"].as_u64() {

@@ -221,7 +221,7 @@
       "name": "set_breakpoint"
     },
     {
-      "description": "Hits recorded by action=log breakpoints/watchpoints, grouped by breakpoint and source line (watchpoints: the writing instruction's line) with per-thread counts, watched-value changes and the latest hits.",
+      "description": "Hits recorded by action=log breakpoints/watchpoints, grouped by breakpoint and source line (watchpoints: the writing instruction's line) with per-thread counts and watched-value changes.",
       "inputSchema": {
         "properties": {
           "breakpoint_id": {
@@ -231,6 +231,11 @@
           "clear": {
             "default": false,
             "description": "Reset the log after reading",
+            "type": "boolean"
+          },
+          "recent": {
+            "default": false,
+            "description": "Also list the last 10 individual hits",
             "type": "boolean"
           }
         },
@@ -408,6 +413,42 @@
           "rationale": {
             "description": "Why this change fixes the problem",
             "type": "string"
+          },
+          "resolution": {
+            "description": "Conclusion shown first in Review, so a reviewer can check it without redoing the investigation.",
+            "properties": {
+              "before_after": {
+                "description": "Measurements before and after the fix, one row each (e.g. a sweep's results)",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "cause": {
+                "description": "Root cause, naming the variable that actually drives the symptom (and any stated cause that was only correlated)",
+                "type": "string"
+              },
+              "ground_truth": {
+                "description": "The correct value or behaviour and how it was established independently of the code under test",
+                "type": "string"
+              },
+              "notes": {
+                "description": "Caveats, expected values that differ from ground truth and why, open questions",
+                "type": "string"
+              },
+              "ruled_out": {
+                "description": "Hypotheses tested and rejected, with the evidence",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "cause",
+              "ground_truth"
+            ],
+            "type": "object"
           },
           "summary": {
             "description": "One-line summary of the change",
