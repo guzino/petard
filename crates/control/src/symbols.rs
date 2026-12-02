@@ -1,0 +1,677 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Symbols, DWARF line tables and `.eh_frame` unwind rules for live targets.
+//!
+//! Every ELF file mapped into the target (the program, its shared libraries) is parsed
+//! once and cached by path, size and mtime. A [`Resolver`] pairs those files with the
+//! load bias read from `/proc/<pid>/maps`, so callers can turn `symbol`, `symbol+0x10`,
+//! `file.c:123` or a hex/decimal string into a runtime address, and turn a runtime
+//! address back into `symbol+0xoff (file.c:123)`. The same files give the call-frame
+//! rules used by the `backtrace` tool.
+
+use crate::memory::MemRegion;
+use anyhow::{anyhow, bail, Context, Result};
+use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, SymbolKind};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+const PAGE: u64 = 0x1000;
+/// Files bigger than this are not parsed (symbols only matter for code we can load).
+const MAX_ELF_BYTES: u64 = 512 * 1024 * 1024;
+
+/// One function or data symbol, at its link-time (unbiased) address.
+#[derive(Debug, Clone)]
+struct Sym {
+    addr: u64,
+    size: u64,
+    name: String,
+    func: bool,
+}
+
+/// One DWARF line-table row: link-time address, interned file, line.
+#[derive(Debug, Clone, Copy)]
+struct LineRow {
+    addr: u64,
+    file: u32,
+    line: u32,
+    is_stmt: bool,
+    end_sequence: bool,
+}
+
+/// Parsed, position-independent view of one ELF file.
+pub struct ElfInfo {
+    path: String,
+    /// (file offset, vaddr) of each PT_LOAD segment, page-aligned down.
+    segments: Vec<(u64, u64)>,
+    syms: Vec<Sym>,
+    by_name: HashMap<String, usize>,
+    files: Vec<String>,
+    lines: Vec<LineRow>,
+    little_endian: bool,
+    eh_frame: Option<(Vec<u8>, u64)>,
+    text_addr: u64,
+}
+
+impl ElfInfo {
+    fn parse(path: &str, data: &[u8]) -> Result<Self> {
+        let file = object::File::parse(data).context("parse ELF")?;
+        if file.format() != object::BinaryFormat::Elf {
+            bail!("{path} is not an ELF file");
+        }
+        let segments = file
+            .segments()
+            .map(|s| (s.file_range().0 & !(PAGE - 1), s.address() & !(PAGE - 1)))
+            .collect();
+        let mut syms = Vec::new();
+        for sym in file.symbols().chain(file.dynamic_symbols()) {
+            let func = match sym.kind() {
+                SymbolKind::Text => true,
+                SymbolKind::Data => false,
+                _ => continue,
+            };
+            if sym.address() == 0 || sym.is_undefined() {
+                continue;
+            }
+            let Ok(raw) = sym.name() else { continue };
+            if raw.is_empty() {
+                continue;
+            }
+            let name = format!("{:#}", rustc_demangle::demangle(raw));
+            syms.push(Sym {
+                addr: sym.address(),
+                size: sym.size(),
+                name,
+                func,
+            });
+        }
+        syms.sort_by(|a, b| a.addr.cmp(&b.addr).then(b.size.cmp(&a.size)));
+        syms.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
+        let mut by_name = HashMap::new();
+        for (i, s) in syms.iter().enumerate() {
+            // Prefer the sized definition when a name appears more than once.
+            let keep = by_name
+                .get(&s.name)
+                .is_none_or(|&j: &usize| syms[j].size == 0 && s.size > 0);
+            if keep {
+                by_name.insert(s.name.clone(), i);
+            }
+        }
+        let little_endian = file.is_little_endian();
+        let (files, lines) = read_line_table(&file, little_endian).unwrap_or_else(|e| {
+            tracing::debug!("{path}: no DWARF line table: {e:#}");
+            (Vec::new(), Vec::new())
+        });
+        let eh_frame = file
+            .section_by_name(".eh_frame")
+            .and_then(|s| Some((s.data().ok()?.to_vec(), s.address())));
+        let text_addr = file
+            .section_by_name(".text")
+            .map(|s| s.address())
+            .unwrap_or(0);
+        Ok(Self {
+            path: path.to_string(),
+            segments,
+            syms,
+            by_name,
+            files,
+            lines,
+            little_endian,
+            eh_frame,
+            text_addr,
+        })
+    }
+
+    /// Symbol covering a link-time address: `(name, offset)`.
+    fn symbol_at(&self, addr: u64) -> Option<(&Sym, u64)> {
+        let idx = self.syms.partition_point(|s| s.addr <= addr);
+        // Walk back over symbols that start at or before `addr` (nested/aliased).
+        for s in self.syms[..idx].iter().rev().take(8) {
+            let off = addr - s.addr;
+            if (s.size > 0 && off < s.size) || (s.size == 0 && off == 0) {
+                return Some((s, off));
+            }
+        }
+        None
+    }
+
+    /// `(file, line)` for a link-time address from the DWARF line table.
+    fn line_at(&self, addr: u64) -> Option<(&str, u32)> {
+        let idx = self.lines.partition_point(|r| r.addr <= addr);
+        let row = self.lines.get(idx.checked_sub(1)?)?;
+        if row.end_sequence || row.line == 0 {
+            return None;
+        }
+        Some((self.files.get(row.file as usize)?.as_str(), row.line))
+    }
+
+    /// Lowest statement address for `file:line`, matching the file by path suffix.
+    fn addr_for_line(&self, file: &str, line: u32) -> Option<u64> {
+        let wanted = file.trim_start_matches("./");
+        let matches_file = |f: &str| f == wanted || f.ends_with(&format!("/{wanted}"));
+        let file_ids: Vec<u32> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| matches_file(f))
+            .map(|(i, _)| i as u32)
+            .collect();
+        if file_ids.is_empty() {
+            return None;
+        }
+        let pick = |stmt_only: bool| {
+            self.lines
+                .iter()
+                .filter(|r| {
+                    !r.end_sequence
+                        && r.line == line
+                        && (!stmt_only || r.is_stmt)
+                        && file_ids.contains(&r.file)
+                })
+                .map(|r| r.addr)
+                .min()
+        };
+        pick(true).or_else(|| pick(false))
+    }
+
+    /// Bias for a mapping of this file that starts at `start` with file offset `offset`.
+    fn bias_for(&self, start: u64, offset: u64) -> Option<u64> {
+        let (_, vaddr) = self.segments.iter().find(|(off, _)| *off == offset)?;
+        Some(start.wrapping_sub(*vaddr))
+    }
+}
+
+fn read_line_table(
+    file: &object::File<'_>,
+    little_endian: bool,
+) -> Result<(Vec<String>, Vec<LineRow>)> {
+    use gimli::{EndianSlice, RunTimeEndian};
+    let endian = if little_endian {
+        RunTimeEndian::Little
+    } else {
+        RunTimeEndian::Big
+    };
+    let load = |id: gimli::SectionId| -> std::result::Result<EndianSlice<'_, RunTimeEndian>, gimli::Error> {
+        let data = file
+            .section_by_name(id.name())
+            .and_then(|s| s.data().ok())
+            .unwrap_or(&[]);
+        Ok(EndianSlice::new(data, endian))
+    };
+    let dwarf = gimli::Dwarf::load(load)?;
+    let mut files: Vec<String> = Vec::new();
+    let mut interned: HashMap<String, u32> = HashMap::new();
+    let mut rows_out = Vec::new();
+    let mut units = dwarf.units();
+    while let Some(header) = units.next()? {
+        let unit = dwarf.unit(header)?;
+        let Some(program) = unit.line_program.clone() else {
+            continue;
+        };
+        let comp_dir = unit
+            .comp_dir
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut file_cache: HashMap<u64, u32> = HashMap::new();
+        let mut rows = program.rows();
+        while let Some((header, row)) = rows.next_row()? {
+            let file_id = match file_cache.get(&row.file_index()) {
+                Some(id) => *id,
+                None => {
+                    let Some(entry) = row.file(header) else {
+                        continue;
+                    };
+                    let name = dwarf
+                        .attr_string(&unit, entry.path_name())?
+                        .to_string_lossy()
+                        .into_owned();
+                    let dir = match entry.directory(header) {
+                        Some(d) => dwarf.attr_string(&unit, d)?.to_string_lossy().into_owned(),
+                        None => String::new(),
+                    };
+                    let path = join_dwarf_path(&comp_dir, &dir, &name);
+                    let next = files.len() as u32;
+                    let id = *interned.entry(path.clone()).or_insert_with(|| {
+                        files.push(path);
+                        next
+                    });
+                    file_cache.insert(row.file_index(), id);
+                    id
+                }
+            };
+            rows_out.push(LineRow {
+                addr: row.address(),
+                file: file_id,
+                line: row.line().map(|l| l.get() as u32).unwrap_or(0),
+                is_stmt: row.is_stmt(),
+                end_sequence: row.end_sequence(),
+            });
+        }
+    }
+    rows_out.sort_by_key(|r| (r.addr, !r.end_sequence));
+    Ok((files, rows_out))
+}
+
+fn join_dwarf_path(comp_dir: &str, dir: &str, name: &str) -> String {
+    if name.starts_with('/') {
+        return name.to_string();
+    }
+    let base = if dir.starts_with('/') || comp_dir.is_empty() {
+        dir.to_string()
+    } else if dir.is_empty() {
+        comp_dir.to_string()
+    } else {
+        format!("{comp_dir}/{dir}")
+    };
+    if base.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}/{}", base.trim_end_matches('/'), name)
+    }
+}
+
+/// File length and mtime: a cached parse is reused while both match.
+type Stamp = (u64, Option<SystemTime>);
+
+/// Parsed ELF files keyed by path, reused across stops and relaunches.
+#[derive(Default)]
+pub struct SymbolCache {
+    files: HashMap<String, (Stamp, Option<Arc<ElfInfo>>)>,
+}
+
+impl SymbolCache {
+    fn load(&mut self, path: &str) -> Option<Arc<ElfInfo>> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_ELF_BYTES {
+            return None;
+        }
+        let stamp: Stamp = (meta.len(), meta.modified().ok());
+        if let Some((seen, info)) = self.files.get(path) {
+            if *seen == stamp {
+                return info.clone();
+            }
+        }
+        let info = fs::read(path)
+            .ok()
+            .and_then(|data| match ElfInfo::parse(path, &data) {
+                Ok(info) => Some(Arc::new(info)),
+                Err(e) => {
+                    tracing::debug!("symbols: {path}: {e:#}");
+                    None
+                }
+            });
+        self.files.insert(path.to_string(), (stamp, info.clone()));
+        info
+    }
+
+    /// Resolver for one process from its current memory regions.
+    pub fn resolver(&mut self, regions: &[MemRegion], main_binary: Option<&str>) -> Resolver {
+        let main = main_binary.and_then(|b| fs::canonicalize(b).ok());
+        let mut modules: Vec<Module> = Vec::new();
+        for r in regions {
+            if !r.path.starts_with('/') {
+                continue;
+            }
+            if let Some(m) = modules.iter_mut().find(|m| m.info.path == r.path) {
+                m.start = m.start.min(r.start);
+                m.end = m.end.max(r.end);
+                if m.bias.is_none() {
+                    m.bias = m.info.bias_for(r.start, r.offset);
+                }
+                continue;
+            }
+            let Some(info) = self.load(&r.path) else {
+                continue;
+            };
+            let is_main = main.as_deref().is_some_and(|p| Path::new(&r.path) == p);
+            modules.push(Module {
+                bias: info.bias_for(r.start, r.offset),
+                info,
+                start: r.start,
+                end: r.end,
+                is_main,
+            });
+        }
+        // Main program first so bare names resolve there before libc.
+        modules.sort_by_key(|m| !m.is_main);
+        Resolver { modules }
+    }
+}
+
+struct Module {
+    info: Arc<ElfInfo>,
+    bias: Option<u64>,
+    start: u64,
+    end: u64,
+    is_main: bool,
+}
+
+impl Module {
+    fn bias(&self) -> u64 {
+        self.bias.unwrap_or(0)
+    }
+}
+
+/// A runtime address described for people and models.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    pub addr: u64,
+    pub symbol: Option<String>,
+    pub offset: u64,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    pub module: String,
+}
+
+impl Location {
+    /// `array_extend_impl+0x55 (py/objarray.c:130)`, or the module and offset.
+    pub fn label(&self) -> String {
+        let mut s = match &self.symbol {
+            Some(sym) if self.offset == 0 => sym.clone(),
+            Some(sym) => format!("{sym}+0x{:x}", self.offset),
+            None => format!("{}+0x{:x}", basename(&self.module), self.offset),
+        };
+        if let (Some(file), Some(line)) = (&self.file, self.line) {
+            s.push_str(&format!(" ({}:{line})", short_path(file)));
+        }
+        s
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "addr": self.addr,
+            "addr_hex": format!("0x{:x}", self.addr),
+            "label": self.label(),
+            "symbol": self.symbol,
+            "offset": self.offset,
+            "file": self.file,
+            "line": self.line,
+            "module": self.module,
+        })
+    }
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Last three path components: enough to tell `py/objarray.c` apart.
+fn short_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let keep = parts.len().saturating_sub(3);
+    parts[keep..].join("/")
+}
+
+/// `.eh_frame` rule for one pc: CFA = `cfa_reg` + `cfa_offset`, return address and
+/// saved rbp at CFA-relative offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRule {
+    pub cfa_reg: CfaReg,
+    pub cfa_offset: i64,
+    pub ra_offset: Option<i64>,
+    pub rbp_offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CfaReg {
+    Rsp,
+    Rbp,
+}
+
+pub struct Resolver {
+    modules: Vec<Module>,
+}
+
+impl Resolver {
+    fn module_at(&self, addr: u64) -> Option<&Module> {
+        self.modules
+            .iter()
+            .find(|m| addr >= m.start && addr < m.end)
+    }
+
+    /// Runtime address → symbol, offset and source line.
+    pub fn locate(&self, addr: u64) -> Option<Location> {
+        let m = self.module_at(addr)?;
+        let rel = addr.wrapping_sub(m.bias());
+        let (symbol, offset) = match m.info.symbol_at(rel) {
+            Some((s, off)) => (Some(s.name.clone()), off),
+            None => (None, addr - m.start),
+        };
+        let (file, line) = match m.info.line_at(rel) {
+            Some((f, l)) => (Some(f.to_string()), Some(l)),
+            None => (None, None),
+        };
+        Some(Location {
+            addr,
+            symbol,
+            offset,
+            file,
+            line,
+            module: m.info.path.clone(),
+        })
+    }
+
+    /// Label for `addr`, or `None` outside every mapped file.
+    pub fn label(&self, addr: u64) -> Option<String> {
+        self.locate(addr).map(|l| l.label())
+    }
+
+    /// Address expression → runtime address.
+    ///
+    /// Accepts a JSON integer, or a string: decimal, `0x` hex, `symbol`, `symbol+off`,
+    /// `symbol-off`, `module!symbol`, or `file:line`.
+    pub fn resolve(&self, v: &Value) -> Result<u64> {
+        if let Some(n) = v.as_u64() {
+            return Ok(n);
+        }
+        let s = v
+            .as_str()
+            .ok_or_else(|| anyhow!("address must be an integer or a string"))?;
+        self.resolve_str(s)
+    }
+
+    pub fn resolve_str(&self, raw: &str) -> Result<u64> {
+        let s = raw.trim();
+        if s.is_empty() {
+            bail!("empty address");
+        }
+        if let Some(n) = parse_number(s) {
+            return Ok(n);
+        }
+        if let Some((file, line)) = split_file_line(s) {
+            for m in &self.modules {
+                if let Some(rel) = m.info.addr_for_line(file, line) {
+                    return Ok(rel.wrapping_add(m.bias()));
+                }
+            }
+            bail!("no code for {file}:{line} in the DWARF line tables of the loaded modules (built with -g?)");
+        }
+        let (base, delta) = split_offset(s)?;
+        let (module_filter, name) = match base.split_once('!') {
+            Some((m, n)) => (Some(m), n),
+            None => (None, base),
+        };
+        for m in &self.modules {
+            if module_filter.is_some_and(|f| basename(&m.info.path) != f) {
+                continue;
+            }
+            if let Some(&i) = m.info.by_name.get(name) {
+                let addr = m.info.syms[i].addr.wrapping_add(m.bias());
+                return Ok(addr.wrapping_add_signed(delta));
+            }
+        }
+        bail!("unknown symbol `{name}`; use lookup_symbol to search, or pass an address")
+    }
+
+    /// Symbols whose name contains `needle`, main program first (at most `limit`).
+    pub fn search(&self, needle: &str, limit: usize) -> Vec<Value> {
+        let mut out = Vec::new();
+        for m in &self.modules {
+            for s in &m.info.syms {
+                if out.len() >= limit {
+                    return out;
+                }
+                if s.name.contains(needle) {
+                    let addr = s.addr.wrapping_add(m.bias());
+                    out.push(json!({
+                        "name": s.name,
+                        "addr": addr,
+                        "addr_hex": format!("0x{addr:x}"),
+                        "size": s.size,
+                        "kind": if s.func { "function" } else { "data" },
+                        "module": basename(&m.info.path),
+                    }));
+                }
+            }
+        }
+        out
+    }
+
+    /// Call-frame rule for `pc` from the owning module's `.eh_frame`.
+    pub fn frame_rule(&self, pc: u64) -> Option<FrameRule> {
+        use gimli::{EndianSlice, RunTimeEndian, UnwindSection};
+        let m = self.module_at(pc)?;
+        let (data, eh_addr) = m.info.eh_frame.as_ref()?;
+        let endian = if m.info.little_endian {
+            RunTimeEndian::Little
+        } else {
+            RunTimeEndian::Big
+        };
+        let eh = gimli::EhFrame::new(data, endian);
+        let bases = gimli::BaseAddresses::default()
+            .set_eh_frame(*eh_addr)
+            .set_text(m.info.text_addr);
+        let mut ctx = Box::new(gimli::UnwindContext::<usize>::new());
+        let rel = pc.wrapping_sub(m.bias());
+        let row = eh
+            .unwind_info_for_address(
+                &bases,
+                &mut ctx,
+                rel,
+                gimli::EhFrame::<EndianSlice<'_, RunTimeEndian>>::cie_from_offset,
+            )
+            .ok()?;
+        let (cfa_reg, cfa_offset) = match row.cfa() {
+            gimli::CfaRule::RegisterAndOffset { register, offset } => {
+                let reg = if *register == gimli::X86_64::RSP {
+                    CfaReg::Rsp
+                } else if *register == gimli::X86_64::RBP {
+                    CfaReg::Rbp
+                } else {
+                    return None;
+                };
+                (reg, *offset)
+            }
+            _ => return None,
+        };
+        let offset_of = |reg: gimli::Register| match row.register(reg) {
+            Some(gimli::RegisterRule::Offset(n)) => Some(n),
+            _ => None,
+        };
+        Some(FrameRule {
+            cfa_reg,
+            cfa_offset,
+            ra_offset: offset_of(gimli::X86_64::RA),
+            rbp_offset: offset_of(gimli::X86_64::RBP),
+        })
+    }
+
+    /// Number of modules with symbols (for diagnostics).
+    pub fn module_count(&self) -> usize {
+        self.modules.len()
+    }
+}
+
+fn parse_number(s: &str) -> Option<u64> {
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return u64::from_str_radix(&h.replace('_', ""), 16).ok();
+    }
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        return s.parse().ok();
+    }
+    None
+}
+
+/// `py/objarray.c:130` → `("py/objarray.c", 130)`. Symbols never contain `:` in C;
+/// Rust paths use `::`, which is rejected here.
+fn split_file_line(s: &str) -> Option<(&str, u32)> {
+    let (file, line) = s.rsplit_once(':')?;
+    if file.is_empty() || file.ends_with(':') || !file.contains('.') {
+        return None;
+    }
+    Some((file, line.trim().parse().ok()?))
+}
+
+/// `name+0x10` / `name-8` / `name` → `(name, signed delta)`.
+fn split_offset(s: &str) -> Result<(&str, i64)> {
+    // A Rust path or C++ name can hold `-` in generics; only split on the last +/-.
+    let Some(pos) = s.rfind(['+', '-']) else {
+        return Ok((s, 0));
+    };
+    if pos == 0 {
+        bail!("address `{s}` has no symbol before the offset");
+    }
+    let (name, rest) = s.split_at(pos);
+    let sign = if rest.starts_with('-') { -1 } else { 1 };
+    let n = parse_number(rest[1..].trim())
+        .ok_or_else(|| anyhow!("bad offset `{}` in `{s}`", &rest[1..]))?;
+    Ok((
+        name.trim(),
+        sign * i64::try_from(n).context("offset too large")?,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_strings_parse() {
+        assert_eq!(parse_number("0x10"), Some(16));
+        assert_eq!(parse_number("4096"), Some(4096));
+        assert_eq!(parse_number("main"), None);
+        assert_eq!(
+            split_file_line("py/objarray.c:130"),
+            Some(("py/objarray.c", 130))
+        );
+        assert_eq!(split_file_line("std::mem::swap"), None);
+        assert_eq!(split_file_line("main"), None);
+        assert_eq!(split_offset("leaf+0x10").unwrap(), ("leaf", 16));
+        assert_eq!(split_offset("leaf-8").unwrap(), ("leaf", -8));
+        assert_eq!(split_offset("leaf").unwrap(), ("leaf", 0));
+        assert!(split_offset("+4").is_err());
+    }
+
+    #[test]
+    fn labels_shorten_paths_and_hide_zero_offsets() {
+        let loc = Location {
+            addr: 0x1000,
+            symbol: Some("array_extend_impl".into()),
+            offset: 0x55,
+            file: Some("/workspace/projects/p/py/objarray.c".into()),
+            line: Some(130),
+            module: "/x/micropython".into(),
+        };
+        assert_eq!(loc.label(), "array_extend_impl+0x55 (p/py/objarray.c:130)");
+        let at_start = Location {
+            offset: 0,
+            file: None,
+            line: None,
+            ..loc
+        };
+        assert_eq!(at_start.label(), "array_extend_impl");
+        assert_eq!(
+            join_dwarf_path("/src", "py", "objarray.c"),
+            "/src/py/objarray.c"
+        );
+        assert_eq!(
+            join_dwarf_path("/src", "/usr/include", "stdio.h"),
+            "/usr/include/stdio.h"
+        );
+        assert_eq!(join_dwarf_path("/src", "", "/abs/x.c"), "/abs/x.c");
+    }
+}

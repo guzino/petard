@@ -500,6 +500,9 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "evaluate"
             | "runtime_info"
             | "restore_snapshot"
+            | "backtrace"
+            | "lookup_symbol"
+            | "read_output"
     )
 }
 

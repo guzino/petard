@@ -1,0 +1,214 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Symbol-aware debugger tools against a small PIE C fixture: launch in the project
+//! root with captured output, symbol and file:line addresses, backtrace, and a data
+//! watchpoint. Needs gcc and ptrace (run inside the Docker test container).
+
+use crate::mcp::{call_tool, AppState};
+use crate::review::test_support::scratch;
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+const FIXTURE: &str = r#"#include <stdio.h>
+int counter;
+__attribute__((noinline)) void leaf(int *p) {
+    *p += 1;
+}
+__attribute__((noinline)) void middle(int *p) {
+    leaf(p);
+}
+int main(void) {
+    int x = 41;
+    middle(&x);
+    counter = x;
+    printf("counter=%d\n", counter);
+    fprintf(stderr, "done\n");
+    return 3;
+}
+"#;
+/// Line of `*p += 1;` in `FIXTURE`.
+const LEAF_LINE: u32 = 4;
+
+fn build_fixture(root: &Path) {
+    std::fs::write(root.join("fixture.c"), FIXTURE).unwrap();
+    // Default Debian gcc output is PIE, which is what the PIE-base math must handle.
+    let status = std::process::Command::new("gcc")
+        .args([
+            "-O0",
+            "-g",
+            "-fno-omit-frame-pointer",
+            "-o",
+            "fixture",
+            "fixture.c",
+        ])
+        .current_dir(root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success(), "fixture build failed");
+}
+
+async fn tool(state: &Arc<Mutex<AppState>>, name: &str, args: Value) -> Value {
+    call_tool(name, args.clone(), state)
+        .await
+        .unwrap_or_else(|e| panic!("{name} {args}: {e:#}"))
+}
+
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn symbols_backtrace_watchpoint_and_output_on_a_pie_target() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-tools");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+
+    // #300: a relative binary resolves against the project root, which is the cwd.
+    let launched = tool(&state, "launch", json!({ "binary": "fixture" })).await;
+    assert_eq!(text(&launched["cwd"]), root.display().to_string());
+    assert!(text(&launched["binary"]).ends_with("/p1/fixture"));
+
+    // #297: names, file:line and symbol+off resolve with the PIE base applied.
+    let leaf = tool(&state, "lookup_symbol", json!({ "query": "leaf" })).await;
+    let leaf_addr = leaf["addr"].as_u64().unwrap();
+    assert!(leaf_addr > 0x5000_0000_0000, "PIE runtime address: {leaf}");
+    assert_eq!(text(&leaf["location"]["symbol"]), "leaf");
+    let plus = tool(&state, "lookup_symbol", json!({ "query": "leaf+0x4" })).await;
+    assert_eq!(plus["addr"].as_u64(), Some(leaf_addr + 4));
+    let search = tool(&state, "lookup_symbol", json!({ "query": "midd" })).await;
+    assert_eq!(text(&search["matches"][0]["name"]), "middle");
+
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": format!("fixture.c:{LEAF_LINE}") }),
+    )
+    .await;
+    let label = text(&bp["location"]);
+    assert!(label.starts_with("leaf+"), "{bp}");
+    assert!(label.ends_with(&format!("fixture.c:{LEAF_LINE})")), "{bp}");
+
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert!(
+        text(&stop["stop_reason"]["location"]).starts_with("leaf+"),
+        "{stop}"
+    );
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert!(text(&regs["pc_location"]).starts_with("leaf+"), "{regs}");
+
+    // #298: leaf <- middle <- main, symbolized.
+    let bt = tool(&state, "backtrace", json!({})).await;
+    let symbols: Vec<&str> = bt["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["symbol"].as_str())
+        .collect();
+    assert!(
+        symbols.starts_with(&["leaf", "middle", "main"]),
+        "{symbols:?} / {bt}"
+    );
+    assert_eq!(bt["frames"][1]["line"], 7, "{bt}");
+
+    // #299: a write watchpoint on a global reports old/new bytes and the writer.
+    let id = bp["id"].as_u64().unwrap();
+    tool(&state, "remove_breakpoint", json!({ "id": id })).await;
+    let watch = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "counter", "kind": "watch_write", "len": 4 }),
+    )
+    .await;
+    assert_eq!(watch["kind"], "watch_write");
+    assert_eq!(watch["current_hex"], "00000000");
+    let hit = tool(&state, "continue", json!({})).await;
+    let reason = &hit["stop_reason"];
+    assert_eq!(reason["kind"], "watchpoint", "{hit}");
+    assert_eq!(reason["watch"]["old_hex"], "00000000", "{hit}");
+    assert_eq!(reason["watch"]["new_hex"], "2a000000", "{hit}");
+    assert_eq!(reason["watch"]["changed"], true);
+    assert!(
+        text(&reason["watch"]["pc_after_location"]).starts_with("main+"),
+        "{hit}"
+    );
+    assert!(
+        text(&reason["watch"]["addr_location"]).starts_with("counter"),
+        "{hit}"
+    );
+    let bad = call_tool(
+        "set_breakpoint",
+        json!({ "addr": "counter+1", "kind": "watch_write", "len": 4 }),
+        &state,
+    )
+    .await;
+    assert!(bad.unwrap_err().to_string().contains("aligned"));
+
+    // #300: stdout and stderr are captured and reported on exit.
+    let exit = tool(&state, "continue", json!({})).await;
+    let reason = &exit["stop_reason"];
+    assert_eq!(reason["kind"], "exited", "{exit}");
+    assert_eq!(reason["exit_code"], 3);
+    assert_eq!(reason["output"]["stdout"]["text"], "counter=42\n", "{exit}");
+    assert_eq!(reason["output"]["stderr"]["text"], "done\n", "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "counter=42\n");
+    assert_eq!(out["live"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_cwd_is_relative_to_the_project_root() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-cwd");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "/bin/sh", "args": ["-c", "pwd; echo oops >&2"], "cwd": "sub" }),
+    )
+    .await;
+    assert_eq!(
+        text(&launched["cwd"]),
+        root.join("sub").display().to_string()
+    );
+    let exit = tool(&state, "continue", json!({})).await;
+    let out = &exit["stop_reason"]["output"];
+    assert_eq!(
+        text(&out["stdout"]["text"]).trim_end(),
+        root.join("sub").display().to_string()
+    );
+    assert_eq!(out["stderr"]["text"], "oops\n");
+    let missing = call_tool("launch", json!({ "binary": "nope" }), &state).await;
+    assert!(missing
+        .unwrap_err()
+        .to_string()
+        .contains("relative paths resolve against"));
+}

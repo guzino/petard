@@ -1720,8 +1720,11 @@ pub fn system_prompt(
          Capabilities:\n\
          - Build/run/test: exec_build, run_binary, exec_test (cargo test/fmt/clippy/check); \
          launch/attach/reset a target\n\
-         - Control: set_breakpoint, continue, step/step_over, stop\n\
-         - State: get_regs/set_regs, read_memory/write_memory, maps, evaluate\n\
+         - Control: set_breakpoint (an address, symbol, symbol+off or file:line; \
+         kind=watch_write/watch_rw for data watchpoints), continue, step/step_over, stop\n\
+         - State: get_regs/set_regs, read_memory/write_memory, maps, evaluate, \
+         backtrace, lookup_symbol (symbol <-> address, PIE base applied), read_output \
+         (the launched target's stdout/stderr)\n\
          - Workspace: workspace_list/read/write (paths relative to project root)\n\
          - Web: web_fetch (read public HTTP/HTTPS URLs)\n\
          - GitHub: github_read (read public or private GitHub issues, PRs, comments, and repo metadata)\n\
@@ -1733,7 +1736,7 @@ pub fn system_prompt(
          when acceptance depends on runtime state.\n\
          2) When useful, prove a fix live (write_memory or instruction patch).\n\
          3) Verify (continue/relaunch; golden stdout/exit when available).\n\
-         4) Promote with workspace_write (and exec_build/relaunch if needed). \
+         4) Promote with workspace_patch or workspace_write (and build/relaunch if needed). \
          A live patch alone is not a finished fix.\n\
          5) Call project before your final reply so the human has a revision to review.\n\
          \n\
@@ -1742,9 +1745,10 @@ pub fn system_prompt(
          trap (for example int3 with a bad constant), call write_memory and verify under \
          the debugger BEFORE any workspace_write of the durable fix. Do not promote-first.\n\
          - Hot path after live proof: once write_memory proves golden under the debugger, \
-         in ONE assistant turn call workspace_write (promote) — host will rebuild, verify, \
-         and project without further diagnose turns. Prefer that single promote over \
-         chaining exec_build/run_binary/project yourself.\n\
+         in ONE assistant turn promote with workspace_patch or workspace_write. When the \
+         target was built with exec_build/run_binary, the host rebuilds, verifies and \
+         projects; for projects you build with terminal (make, a test runner), build, \
+         run the tests, record_test and project yourself.\n\
          - Skip redundant inspect: if attach/pid/stop state and the last inspect payload \
          are already fresh in this turn's context, do not re-launch or re-inspect unless \
          golden fails or you mutated live state.\n\
@@ -1933,6 +1937,9 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "maps"
             | "evaluate"
             | "runtime_info"
+            | "backtrace"
+            | "lookup_symbol"
+            | "read_output"
     )
 }
 
@@ -1950,6 +1957,9 @@ pub fn is_parallel_safe_tool(name: &str) -> bool {
             | "read_memory"
             | "breakpoint_limits"
             | "runtime_info"
+            | "backtrace"
+            | "lookup_symbol"
+            | "read_output"
             | "snapshot_ir"
             | "list_processes"
             | "list_threads"
@@ -1966,20 +1976,30 @@ pub fn is_inspect_tool(name: &str) -> bool {
     )
 }
 
-/// After live write_memory, push promote in one continue; host closes verify/project.
-pub fn hot_path_after_live_proof(tools: &[String]) -> Option<&'static str> {
+/// After live write_memory, push the promote in one continue.
+///
+/// `host_can_verify` is true when the host knows how to rebuild and rerun the target
+/// itself (an earlier `exec_build` / `run_binary` this turn); then the model only has to
+/// promote. Otherwise (a make or cargo project built with `terminal`, a test runner) the
+/// model must build, test and project on its own, so the nudge says that instead.
+pub fn hot_path_after_live_proof(tools: &[String], host_can_verify: bool) -> Option<&'static str> {
     let has_wm = tools.iter().any(|t| t == "write_memory");
     let has_ww = tools.iter().any(|t| is_workspace_write_tool(t));
     let has_project = tools.iter().any(|t| t == "project");
-    if has_wm && (!has_ww || !has_project) {
-        Some(
-            "Host hot-path: live write_memory proof landed. In THIS response call \
-             workspace_write only (promote; drop temporary traps like int3). Host will \
-             rebuild, verify golden, and project. Do not diagnose further. Do not stop.",
-        )
-    } else {
-        None
+    if !has_wm || (has_ww && has_project) {
+        return None;
     }
+    Some(if host_can_verify {
+        "Host hot-path: live write_memory proof landed. In THIS response promote the fix \
+         to source with workspace_patch or workspace_write (drop temporary traps like \
+         int3). Host will rebuild, verify golden, and project. Do not diagnose further. \
+         Do not stop."
+    } else {
+        "Host hot-path: live write_memory proof landed. Promote the fix to source now \
+         (workspace_patch or workspace_write, every file it needs; drop temporary traps \
+         like int3). Then rebuild and run the project's own tests with terminal, \
+         record_test the results, and call project. Do not stop."
+    })
 }
 
 /// Host nudge after the model answered a fresh turn with no text and no tool calls twice.
@@ -2025,9 +2045,9 @@ pub fn close_loop_gap(
     if has_wm && (!has_ww || !has_project) {
         return Some(
             "Host check: write_memory was used this turn without a durable promote. \
-             Call workspace_write with the source fix (including removing temporary \
-             debug traps), verify with run_binary until it passes, then call project. \
-             Do not stop.",
+             Promote the source fix with workspace_patch or workspace_write (including \
+             removing temporary debug traps), verify it with run_binary or the project's \
+             own build and tests, then call project. Do not stop.",
         );
     }
     // Promote-before-live-proof when no write_memory was later followed by a promote.
@@ -3038,10 +3058,20 @@ mod tests {
     #[test]
     fn hot_path_after_write_memory_before_promote() {
         let tools = vec!["launch".into(), "write_memory".into(), "continue".into()];
-        let n = hot_path_after_live_proof(&tools).expect("hot path");
-        assert!(n.contains("workspace_write"));
-        assert!(n.contains("promote") || n.contains("project"));
+        let n = hot_path_after_live_proof(&tools, true).expect("hot path");
+        assert!(n.contains("workspace_patch or workspace_write"));
         assert!(n.contains("Host will"));
+    }
+
+    #[test]
+    fn hot_path_without_a_host_build_asks_the_model_to_build_and_test() {
+        let tools = vec!["launch".into(), "write_memory".into(), "terminal".into()];
+        let n = hot_path_after_live_proof(&tools, false).expect("hot path");
+        assert!(n.contains("workspace_patch or workspace_write"));
+        assert!(n.contains("own tests"));
+        assert!(n.contains("record_test"));
+        assert!(!n.contains("Host will"), "{n}");
+        assert!(!n.contains("Do not diagnose"), "{n}");
     }
 
     #[test]
@@ -3051,7 +3081,8 @@ mod tests {
             "workspace_write".into(),
             "project".into(),
         ];
-        assert!(hot_path_after_live_proof(&tools).is_none());
+        assert!(hot_path_after_live_proof(&tools, true).is_none());
+        assert!(hot_path_after_live_proof(&tools, false).is_none());
     }
 
     #[test]

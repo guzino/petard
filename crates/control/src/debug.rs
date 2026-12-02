@@ -5,6 +5,8 @@
 
 use crate::ir::IrGraph;
 use crate::memory::{self, MemoryView};
+use crate::symbols::{CfaReg, Resolver, SymbolCache};
+use crate::target_output::OutputCapture;
 use anyhow::{anyhow, bail, Context, Result};
 use nix::errno::Errno;
 use nix::sys::ptrace;
@@ -20,6 +22,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapEntry {
@@ -29,12 +32,21 @@ pub struct MapEntry {
     pub path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StopReason {
     pub kind: String,
     pub signal: Option<String>,
     pub exit_code: Option<i32>,
     pub breakpoint_id: Option<u64>,
+    /// `symbol+0xoff (file:line)` of the stop pc, when symbols are available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Data watchpoint hit: address, length, old and new bytes, writing instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<Value>,
+    /// Target stdout/stderr printed since the previous stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Value>,
 }
 
 /// x86_64 debug-register hardware breakpoint capacity (DR0..DR3).
@@ -44,6 +56,33 @@ pub const HW_BREAKPOINT_SLOTS: usize = 4;
 enum BreakpointKind {
     Software,
     Hardware,
+    /// Data watchpoint in a DR slot: stops after a write (or read/write) of `len` bytes.
+    Watch {
+        rw: WatchRw,
+        len: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchRw {
+    Write,
+    ReadWrite,
+}
+
+impl BreakpointKind {
+    fn name(self) -> &'static str {
+        match self {
+            BreakpointKind::Software => "software",
+            BreakpointKind::Hardware => "hardware",
+            BreakpointKind::Watch {
+                rw: WatchRw::Write, ..
+            } => "watch_write",
+            BreakpointKind::Watch {
+                rw: WatchRw::ReadWrite,
+                ..
+            } => "watch_rw",
+        }
+    }
 }
 
 struct Breakpoint {
@@ -56,6 +95,8 @@ struct Breakpoint {
     kind: BreakpointKind,
     enabled: bool,
     hit_count: u64,
+    /// Watchpoints: bytes at the watched address when last seen (set or last hit).
+    last_bytes: Option<Vec<u8>>,
 }
 
 struct TargetSlot {
@@ -68,6 +109,8 @@ struct TargetSlot {
     next_bp_id: u64,
     /// Soft-BP id whose original byte is restored and RIP sits on the site.
     pending_rearm: Option<u64>,
+    /// stdout/stderr of a launched target (attach has none).
+    output: Option<Arc<OutputCapture>>,
 }
 
 /// Human interrupt for a target that is inside `PTRACE_CONT`.
@@ -190,6 +233,9 @@ pub struct DebugSession {
     gate: Arc<InterruptGate>,
     memory: Arc<MemoryView>,
     pub ir: IrGraph,
+    symbols: SymbolCache,
+    /// Output of the most recent launched target, kept after it exits for `read_output`.
+    last_output: Option<(i32, Arc<OutputCapture>)>,
 }
 
 impl DebugSession {
@@ -200,6 +246,8 @@ impl DebugSession {
             gate: Arc::new(InterruptGate::default()),
             memory: Arc::new(MemoryView::default()),
             ir: IrGraph::new(),
+            symbols: SymbolCache::default(),
+            last_output: None,
         }
     }
 
@@ -319,37 +367,54 @@ impl DebugSession {
         Ok(())
     }
 
+    /// Launch `binary` under ptrace in `cwd` (the project root when the caller has one).
+    /// A relative `binary` resolves against `cwd`; stdout/stderr are captured.
     pub fn launch(
         &mut self,
         binary: &str,
         args: &[String],
         env: &HashMap<String, String>,
+        cwd: Option<&Path>,
     ) -> Result<serde_json::Value> {
         // Phase 3: allow multiple live targets; new launch becomes active.
         self.sweep_dead_targets();
-        let bin_path = Path::new(binary);
-        if !bin_path.exists() {
-            bail!("binary not found: {binary}");
+        let resolved = match cwd {
+            Some(dir) if Path::new(binary).is_relative() => dir.join(binary),
+            _ => Path::new(binary).to_path_buf(),
+        };
+        if !resolved.exists() {
+            bail!(
+                "binary not found: {}{}",
+                resolved.display(),
+                cwd.map(|d| format!(" (relative paths resolve against {})", d.display()))
+                    .unwrap_or_default()
+            );
         }
+        let binary = resolved.to_string_lossy().into_owned();
 
         // Use Command::pre_exec (runs in the child after fork) so we never
         // call fork() directly from the multithreaded tokio runtime.
-        let mut cmd = Command::new(binary);
+        let mut cmd = Command::new(&binary);
         cmd.args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
         unsafe {
             cmd.pre_exec(|| {
                 ptrace::traceme().map_err(|e| std::io::Error::other(e))?;
                 Ok(())
             });
         }
-        let child_proc = cmd.spawn().context("spawn target under ptrace")?;
+        let mut child_proc = cmd.spawn().context("spawn target under ptrace")?;
         let child = Pid::from_raw(child_proc.id() as i32);
+        let output = OutputCapture::spawn(child_proc.stdout.take(), child_proc.stderr.take());
         // Drop Child without waiting; we own the process via ptrace.
         std::mem::forget(child_proc);
+        let binary = binary.as_str();
 
         let status = wait_for_stop(child).map_err(|e| {
             self.forget_pid(child.as_raw(), "launch_wait_failed");
@@ -384,8 +449,10 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
+                output: Some(Arc::clone(&output)),
             },
         );
+        self.last_output = Some((raw, output));
         self.active_pid = Some(raw);
         self.mem_launched(raw, "launch");
         let process_id = self.sync_ir_process("stopped");
@@ -394,6 +461,8 @@ impl DebugSession {
         let _ = self.refresh_threads_ir(&process_id);
         Ok(serde_json::json!({
             "pid": raw,
+            "binary": binary,
+            "cwd": cwd.map(|d| d.display().to_string()),
             "maps": maps,
             "active_pid": raw,
             "target_count": self.targets.len(),
@@ -440,6 +509,7 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
+                output: None,
             },
         );
         self.active_pid = Some(pid);
@@ -538,6 +608,7 @@ impl DebugSession {
             return Err(self.escalate_gone(anyhow!("PTRACE_CONT: {e}")));
         }
         let reason = self.wait_stop_reason(cont_resume)?;
+        let reason = self.annotate_stop(reason, pid.as_raw());
         Ok(serde_json::json!({ "stop_reason": reason }))
     }
 
@@ -559,10 +630,12 @@ impl DebugSession {
                 signal: Some("SIGTRAP".into()),
                 exit_code: None,
                 breakpoint_id: None,
+                ..Default::default()
             };
             if self.active_pid.is_some() {
                 self.sync_ir_process("stopped");
             }
+            let reason = self.annotate_stop(reason, pid.as_raw());
             return Ok(serde_json::json!({ "stop_reason": reason }));
         }
         self.apply_breakpoints_except_rip(pid)
@@ -570,6 +643,7 @@ impl DebugSession {
         ptrace::step(pid, None)
             .map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
         let reason = self.wait_stop_reason(step_resume)?;
+        let reason = self.annotate_stop(reason, pid.as_raw());
         Ok(serde_json::json!({ "stop_reason": reason }))
     }
 
@@ -704,7 +778,11 @@ impl DebugSession {
     pub fn get_regs(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
         let regs = get_user_regs(pid).map_err(|e| self.escalate_gone(e))?;
-        Ok(serde_json::json!({ "regs": regs }))
+        let pc_location = regs
+            .get("rip")
+            .and_then(Value::as_u64)
+            .and_then(|rip| self.resolver().ok()?.label(rip));
+        Ok(serde_json::json!({ "regs": regs, "pc_location": pc_location }))
     }
 
     pub fn set_regs(&mut self, regs: &serde_json::Value) -> Result<serde_json::Value> {
@@ -713,6 +791,291 @@ impl DebugSession {
         let now = get_user_regs(pid).ok().map(|r| (pid.as_raw(), r));
         self.memory.wrote(pid.as_raw(), now);
         Ok(serde_json::json!({ "ok": true }))
+    }
+
+    /// Like [`Self::set_breakpoint_kind`], with the watch length and the resolved
+    /// `symbol+off (file:line)` of `addr` in the result.
+    pub fn set_breakpoint(
+        &mut self,
+        addr: u64,
+        kind: &str,
+        len: Option<u8>,
+    ) -> Result<serde_json::Value> {
+        let mut out = match kind.trim().to_ascii_lowercase().as_str() {
+            k @ ("watch" | "watch_write" | "watch_rw" | "watch_readwrite") => {
+                let rw = if k.starts_with("watch_r") {
+                    WatchRw::ReadWrite
+                } else {
+                    WatchRw::Write
+                };
+                self.set_watchpoint(addr, rw, len.unwrap_or(8))?
+            }
+            _ => self.set_breakpoint_kind(addr, kind)?,
+        };
+        if let Some(label) = self.resolver().ok().and_then(|r| r.label(addr)) {
+            out["location"] = serde_json::json!(label);
+        }
+        out["addr_hex"] = serde_json::json!(format!("0x{addr:x}"));
+        Ok(out)
+    }
+
+    fn free_hw_slot(&self) -> Result<usize> {
+        let slot = self.active_slot()?;
+        slot.hw_slots.iter().position(|s| s.is_none()).ok_or_else(|| {
+            anyhow!(
+                "hardware slot limit reached ({HW_BREAKPOINT_SLOTS} DR slots on x86_64, shared by hardware breakpoints and watchpoints); remove one first"
+            )
+        })
+    }
+
+    /// Data watchpoint in a free DR slot. x86 traps after the access, so the stop's
+    /// pc is the instruction after the one that touched the address.
+    fn set_watchpoint(&mut self, addr: u64, rw: WatchRw, len: u8) -> Result<serde_json::Value> {
+        let pid = self.require_live_pid()?;
+        let rw_len = dr7_rw_len(Some((rw, len)))?;
+        if !addr.is_multiple_of(u64::from(len)) {
+            bail!(
+                "watch address 0x{addr:x} must be aligned to len {len}; watch 0x{:x} (len {len}) or use a smaller len",
+                addr & !(u64::from(len) - 1)
+            );
+        }
+        let slot_idx = self.free_hw_slot()?;
+        install_hw_slot(pid, slot_idx as u8, addr, rw_len).map_err(|e| self.escalate_gone(e))?;
+        let mut current = vec![0u8; len as usize];
+        let current = read_proc_mem(pid, addr, &mut current)
+            .ok()
+            .map(|()| current);
+        let kind = BreakpointKind::Watch { rw, len };
+        let slot = self.active_slot_mut()?;
+        let id = slot.next_bp_id;
+        slot.next_bp_id += 1;
+        slot.hw_slots[slot_idx] = Some(id);
+        slot.breakpoints.insert(
+            id,
+            Breakpoint {
+                id,
+                addr,
+                original: None,
+                hw_slot: Some(slot_idx as u8),
+                kind,
+                enabled: true,
+                hit_count: 0,
+                last_bytes: current.clone(),
+            },
+        );
+        self.sync_ir_breakpoints();
+        Ok(serde_json::json!({
+            "id": id,
+            "addr": addr,
+            "kind": kind.name(),
+            "len": len,
+            "hw_slot": slot_idx,
+            "current_hex": current.map(hex::encode),
+            "note": "Stops after the access; the stop's pc is the next instruction. Watches the main thread only.",
+        }))
+    }
+
+    /// Symbols and line tables for the active target's mapped files.
+    fn resolver(&mut self) -> Result<Resolver> {
+        let slot = self.active_slot()?;
+        let pid = slot.pid.as_raw();
+        let binary = slot.binary.clone();
+        let regions = memory::read_regions(pid)?;
+        Ok(self.symbols.resolver(&regions, binary.as_deref()))
+    }
+
+    /// Address argument → runtime address: an integer, or a string holding a number,
+    /// `symbol`, `symbol+off`, `module!symbol` or `file:line`.
+    pub fn resolve_addr(&mut self, v: &Value) -> Result<u64> {
+        if let Some(n) = v.as_u64() {
+            return Ok(n);
+        }
+        if v.is_null() {
+            bail!("address required");
+        }
+        let resolver = self
+            .resolver()
+            .context("resolving a symbolic address needs a live target")?;
+        resolver.resolve(v)
+    }
+
+    /// `lookup_symbol`: an address → its symbol and line; a name, `symbol+off` or
+    /// `file:line` → its address; otherwise a substring search over symbol names.
+    pub fn lookup_symbol(&mut self, query: &str, limit: usize) -> Result<serde_json::Value> {
+        let resolver = self.resolver()?;
+        let q = query.trim();
+        if let Ok(addr) = resolver.resolve_str(q) {
+            let loc = resolver.locate(addr);
+            return Ok(serde_json::json!({
+                "query": q,
+                "addr": addr,
+                "addr_hex": format!("0x{addr:x}"),
+                "location": loc.map(|l| l.to_json()),
+            }));
+        }
+        let matches = resolver.search(q, limit.clamp(1, 200));
+        Ok(serde_json::json!({
+            "query": q,
+            "matches": matches,
+            "modules": resolver.module_count(),
+        }))
+    }
+
+    /// Unwind the active thread's stack: `.eh_frame` rules where the module has them,
+    /// frame pointers otherwise.
+    pub fn backtrace(&mut self, max_frames: usize) -> Result<serde_json::Value> {
+        let pid = self.require_live_pid()?;
+        let regs = get_user_regs(pid).map_err(|e| self.escalate_gone(e))?;
+        let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let (mut pc, mut sp, mut bp) = (reg("rip"), reg("rsp"), reg("rbp"));
+        let resolver = self.resolver()?;
+        let read_u64 = |addr: u64| -> Option<u64> {
+            let mut b = [0u8; 8];
+            read_proc_mem(pid, addr, &mut b).ok()?;
+            Some(u64::from_le_bytes(b))
+        };
+        let mut frames = Vec::new();
+        let mut how = "registers";
+        let mut end = "max_frames";
+        for depth in 0..max_frames.clamp(1, 256) {
+            let mut loc = resolver.locate(pc);
+            // Caller frames: the return address is past the call, so its line can be the
+            // next statement; report the line of the call instead (pc - 1).
+            if depth > 0 {
+                if let (Some(l), Some(call)) = (loc.as_mut(), resolver.locate(pc.saturating_sub(1)))
+                {
+                    l.file = call.file;
+                    l.line = call.line;
+                }
+            }
+            frames.push(serde_json::json!({
+                "frame": depth,
+                "pc": pc,
+                "pc_hex": format!("0x{pc:x}"),
+                "label": loc.as_ref().map(|l| l.label()),
+                "symbol": loc.as_ref().and_then(|l| l.symbol.clone()),
+                "file": loc.as_ref().and_then(|l| l.file.clone()),
+                "line": loc.as_ref().and_then(|l| l.line),
+                "sp": sp,
+                "unwound_by": how,
+            }));
+            // A return address points after the call; look up the call itself.
+            let lookup = if depth == 0 { pc } else { pc.saturating_sub(1) };
+            let next = match resolver.frame_rule(lookup) {
+                Some(rule) => {
+                    let base = match rule.cfa_reg {
+                        CfaReg::Rsp => sp,
+                        CfaReg::Rbp => bp,
+                    };
+                    let cfa = base.wrapping_add_signed(rule.cfa_offset);
+                    match rule.ra_offset {
+                        // No return-address rule: the outermost frame (e.g. _start).
+                        None => {
+                            end = "outermost_frame";
+                            None
+                        }
+                        Some(off) => read_u64(cfa.wrapping_add_signed(off)).map(|ra| {
+                            let saved_bp = rule
+                                .rbp_offset
+                                .and_then(|o| read_u64(cfa.wrapping_add_signed(o)))
+                                .unwrap_or(bp);
+                            (ra, cfa, saved_bp, "cfi")
+                        }),
+                    }
+                }
+                None if bp != 0 && bp > sp.saturating_sub(1) => {
+                    match (read_u64(bp.wrapping_add(8)), read_u64(bp)) {
+                        (Some(ra), Some(saved)) => {
+                            Some((ra, bp.wrapping_add(16), saved, "frame_pointer"))
+                        }
+                        _ => None,
+                    }
+                }
+                None => {
+                    end = "no_unwind_info";
+                    None
+                }
+            };
+            let Some((ra, new_sp, new_bp, method)) = next else {
+                if end == "max_frames" {
+                    end = "unreadable_frame";
+                }
+                break;
+            };
+            if ra < 0x1000 {
+                end = "outermost_frame";
+                break;
+            }
+            if new_sp <= sp {
+                end = "stack_not_advancing";
+                break;
+            }
+            pc = ra;
+            sp = new_sp;
+            bp = new_bp;
+            how = method;
+        }
+        Ok(serde_json::json!({
+            "pid": pid.as_raw(),
+            "frames": frames,
+            "end": end,
+        }))
+    }
+
+    /// Captured stdout/stderr tail of the active target, or of the last launched one
+    /// after it exited.
+    pub fn read_output(&mut self, max_bytes: usize) -> Result<serde_json::Value> {
+        let pid = self
+            .active_pid
+            .or_else(|| self.last_output.as_ref().map(|(p, _)| *p))
+            .ok_or_else(|| {
+                anyhow!("no launched target; output is captured for launch, not attach")
+            })?;
+        let cap = self.output_for(pid).ok_or_else(|| {
+            anyhow!("target {pid} was attached, not launched; its output is not captured")
+        })?;
+        let mut out = cap.snapshot(max_bytes);
+        out["pid"] = serde_json::json!(pid);
+        out["live"] = serde_json::json!(self.targets.contains_key(&pid));
+        Ok(out)
+    }
+
+    fn output_for(&self, pid: i32) -> Option<Arc<OutputCapture>> {
+        if let Some(cap) = self.targets.get(&pid).and_then(|t| t.output.clone()) {
+            return Some(cap);
+        }
+        self.last_output
+            .as_ref()
+            .filter(|(p, _)| *p == pid)
+            .map(|(_, c)| Arc::clone(c))
+    }
+
+    /// Add the stop pc's `symbol+off (file:line)` and any new target output.
+    fn annotate_stop(&mut self, mut reason: StopReason, pid: i32) -> StopReason {
+        let gone = matches!(reason.kind.as_str(), "exited" | "signaled");
+        if !gone && self.targets.contains_key(&pid) {
+            if let Ok(resolver) = self.resolver() {
+                let rip = get_user_regs(Pid::from_raw(pid))
+                    .ok()
+                    .and_then(|r| r.get("rip").and_then(Value::as_u64));
+                reason.location = rip.and_then(|rip| resolver.label(rip));
+                if let Some(w) = reason.watch.as_mut() {
+                    if let Some(pc) = w["pc_after"].as_u64() {
+                        w["pc_after_location"] = serde_json::json!(resolver.label(pc));
+                    }
+                    if let Some(addr) = w["addr"].as_u64() {
+                        w["addr_location"] = serde_json::json!(resolver.label(addr));
+                    }
+                }
+            }
+        }
+        if let Some(cap) = self.output_for(pid) {
+            if gone {
+                cap.settle(Duration::from_millis(300));
+            }
+            reason.output = cap.take_new();
+        }
+        reason
     }
 
     /// `kind` is `software` (int3) or `hardware` (DR0..DR3, max 4).
@@ -737,6 +1100,7 @@ impl DebugSession {
                         kind: BreakpointKind::Software,
                         enabled: true,
                         hit_count: 0,
+                        last_bytes: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -748,17 +1112,7 @@ impl DebugSession {
                 }))
             }
             "hardware" | "hw" => {
-                let slot_idx = {
-                    let slot = self.active_slot()?;
-                    slot.hw_slots
-                        .iter()
-                        .position(|s| s.is_none())
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "hardware breakpoint limit reached ({HW_BREAKPOINT_SLOTS} DR slots on x86_64); remove a hardware breakpoint or use kind=software"
-                            )
-                        })?
-                };
+                let slot_idx = self.free_hw_slot()?;
                 install_hw_breakpoint(pid, slot_idx as u8, addr)
                     .map_err(|e| self.escalate_gone(e))?;
                 let slot = self.active_slot_mut()?;
@@ -775,6 +1129,7 @@ impl DebugSession {
                         kind: BreakpointKind::Hardware,
                         enabled: true,
                         hit_count: 0,
+                        last_bytes: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -790,7 +1145,9 @@ impl DebugSession {
                             .unwrap_or(0),
                 }))
             }
-            other => bail!("breakpoint kind must be software or hardware, got {other}"),
+            other => bail!(
+                "breakpoint kind must be software, hardware, watch_write or watch_rw, got {other}"
+            ),
         }
     }
 
@@ -832,7 +1189,7 @@ impl DebugSession {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default(),
-                "note": "DR0..DR3; execute breakpoints only in Phase 4"
+                "note": "DR0..DR3 shared by hardware breakpoints (execute) and data watchpoints (kind=watch_write or watch_rw, len 1/2/4/8, address aligned to len)"
             }
         }))
     }
@@ -856,10 +1213,7 @@ impl DebugSession {
             write_proc_mem(pid, bp.addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         }
         self.sync_ir_breakpoints();
-        Ok(serde_json::json!({ "ok": true, "kind": match bp.kind {
-            BreakpointKind::Software => "software",
-            BreakpointKind::Hardware => "hardware",
-        }}))
+        Ok(serde_json::json!({ "ok": true, "kind": bp.kind.name() }))
     }
 
     pub fn maps(&mut self) -> Result<Vec<MapEntry>> {
@@ -1056,10 +1410,7 @@ impl DebugSession {
                 s.breakpoints
                     .values()
                     .map(|b| {
-                        let kind = match b.kind {
-                            BreakpointKind::Software => "software".to_string(),
-                            BreakpointKind::Hardware => "hardware".to_string(),
-                        };
+                        let kind = b.kind.name().to_string();
                         (b.id, b.addr, b.enabled, b.hit_count, kind, b.hw_slot)
                     })
                     .collect()
@@ -1137,6 +1488,11 @@ impl DebugSession {
                 BreakpointKind::Hardware => {
                     if let Some(hw) = bp.hw_slot {
                         install_hw_breakpoint(pid, hw, bp.addr)?;
+                    }
+                }
+                BreakpointKind::Watch { rw, len } => {
+                    if let Some(hw) = bp.hw_slot {
+                        install_hw_slot(pid, hw, bp.addr, dr7_rw_len(Some((rw, len)))?)?;
                     }
                 }
             }
@@ -1244,6 +1600,7 @@ impl DebugSession {
                 signal: Some("SIGSTOP".into()),
                 exit_code: None,
                 breakpoint_id: None,
+                ..Default::default()
             });
         }
         match status {
@@ -1254,6 +1611,7 @@ impl DebugSession {
                     signal: None,
                     exit_code: Some(code),
                     breakpoint_id: None,
+                    ..Default::default()
                 })
             }
             WaitStatus::Signaled(_, sig, _) => {
@@ -1263,34 +1621,76 @@ impl DebugSession {
                     signal: Some(format!("{sig:?}")),
                     exit_code: None,
                     breakpoint_id: None,
+                    ..Default::default()
                 })
             }
             WaitStatus::Stopped(_, sig) => {
                 let mut breakpoint_id = None;
                 let mut kind = "signal".to_string();
+                let mut watch = None;
                 if sig == Signal::SIGTRAP {
-                    // Hardware DR hit (RIP already on instruction; no rearm).
+                    // DR6 names the debug-register slot that fired: an execute breakpoint
+                    // (RIP on the instruction, no rearm) or a data watchpoint (RIP after
+                    // the instruction that touched the address).
                     if let Ok(dr6) = peek_debug_reg(pid, 6) {
                         for slot_i in 0..HW_BREAKPOINT_SLOTS {
-                            if dr6 & (1u64 << slot_i) != 0 {
-                                let hit_id = self.active_slot_mut().ok().and_then(|slot| {
-                                    let id = slot.hw_slots[slot_i]?;
-                                    let bp = slot.breakpoints.get_mut(&id)?;
-                                    if bp.enabled {
-                                        bp.hit_count += 1;
-                                        Some(id)
-                                    } else {
-                                        None
-                                    }
-                                });
-                                if let Some(id) = hit_id {
-                                    breakpoint_id = Some(id);
-                                    kind = "hardware_breakpoint".into();
-                                    let _ = poke_debug_reg(pid, 6, 0);
-                                    self.sync_ir_breakpoints();
-                                    break;
-                                }
+                            if dr6 & (1u64 << slot_i) == 0 {
+                                continue;
                             }
+                            let hit = self.active_slot_mut().ok().and_then(|slot| {
+                                let id = slot.hw_slots[slot_i]?;
+                                let bp = slot.breakpoints.get_mut(&id)?;
+                                if !bp.enabled {
+                                    return None;
+                                }
+                                bp.hit_count += 1;
+                                Some((id, bp.kind, bp.addr, bp.last_bytes.clone(), bp.hit_count))
+                            });
+                            let Some((id, bp_kind, addr, before, hits)) = hit else {
+                                continue;
+                            };
+                            breakpoint_id = Some(id);
+                            let _ = poke_debug_reg(pid, 6, 0);
+                            if let BreakpointKind::Watch { len, .. } = bp_kind {
+                                kind = "watchpoint".into();
+                                let mut now = vec![0u8; len as usize];
+                                let read_ok = read_proc_mem(pid, addr, &mut now).is_ok();
+                                if read_ok {
+                                    if let Some(bp) = self
+                                        .active_slot_mut()
+                                        .ok()
+                                        .and_then(|s| s.breakpoints.get_mut(&id))
+                                    {
+                                        bp.last_bytes = Some(now.clone());
+                                    }
+                                }
+                                let pc_after = get_user_regs(pid)
+                                    .ok()
+                                    .and_then(|r| r.get("rip").and_then(Value::as_u64));
+                                watch = Some(serde_json::json!({
+                                    "breakpoint_id": id,
+                                    "watch": bp_kind.name(),
+                                    "addr": addr,
+                                    "addr_hex": format!("0x{addr:x}"),
+                                    "len": len,
+                                    "hit_count": hits,
+                                    "old_hex": before.map(hex::encode),
+                                    "new_hex": read_ok.then(|| hex::encode(&now)),
+                                    "changed": None::<bool>,
+                                    "pc_after": pc_after,
+                                }));
+                                if let Some(w) = watch.as_mut() {
+                                    let changed = w["old_hex"]
+                                        .as_str()
+                                        .zip(w["new_hex"].as_str())
+                                        .map(|(a, b)| a != b);
+                                    w["changed"] = serde_json::json!(changed);
+                                }
+                            } else {
+                                kind = "hardware_breakpoint".into();
+                            }
+                            self.sync_ir_breakpoints();
+                            break;
                         }
                     }
                     if breakpoint_id.is_none() {
@@ -1332,6 +1732,8 @@ impl DebugSession {
                     signal: Some(format!("{sig:?}")),
                     exit_code: None,
                     breakpoint_id,
+                    watch,
+                    ..Default::default()
                 })
             }
             other => Ok(StopReason {
@@ -1339,6 +1741,7 @@ impl DebugSession {
                 signal: None,
                 exit_code: None,
                 breakpoint_id: None,
+                ..Default::default()
             }),
         }
     }
@@ -1430,18 +1833,44 @@ fn poke_debug_reg(pid: Pid, index: usize, value: u64) -> Result<()> {
 }
 
 fn install_hw_breakpoint(pid: Pid, slot: u8, addr: u64) -> Result<()> {
+    install_hw_slot(pid, slot, addr, 0)
+}
+
+/// DR7 condition and length bits (`RW` low, `LEN` high) for one slot: execute is `0`.
+fn dr7_rw_len(watch: Option<(WatchRw, u8)>) -> Result<u64> {
+    let Some((rw, len)) = watch else {
+        return Ok(0);
+    };
+    let rw_bits = match rw {
+        WatchRw::Write => 0b01,
+        WatchRw::ReadWrite => 0b11,
+    };
+    let len_bits = match len {
+        1 => 0b00,
+        2 => 0b01,
+        4 => 0b11,
+        8 => 0b10,
+        other => bail!("watchpoint len must be 1, 2, 4 or 8, got {other}"),
+    };
+    Ok(rw_bits | (len_bits << 2))
+}
+
+/// Program DRn with `addr` and its 4 condition/length bits, then enable it in DR7.
+fn install_hw_slot(pid: Pid, slot: u8, addr: u64, rw_len: u64) -> Result<()> {
     if slot as usize >= HW_BREAKPOINT_SLOTS {
         bail!("invalid hardware slot {slot}");
     }
     poke_debug_reg(pid, slot as usize, addr)?;
-    let mut dr7 = peek_debug_reg(pid, 7).unwrap_or(0);
-    // Local enable bit for DRn is 2*n; condition=00 (exec), len=00 (1 byte).
+    let dr7 = peek_debug_reg(pid, 7).unwrap_or(0);
+    poke_debug_reg(pid, 7, dr7_with_slot(dr7, slot, rw_len))?;
+    Ok(())
+}
+
+/// DR7 with slot `slot` locally enabled (bit 2n) and its RW/LEN nibble at bit 16+4n.
+fn dr7_with_slot(dr7: u64, slot: u8, rw_len: u64) -> u64 {
     let enable = 1u64 << (2 * slot);
     let cond_shift = 16 + 4 * slot as u64;
-    dr7 |= enable;
-    dr7 &= !(0b1111u64 << cond_shift); // exec + len 1
-    poke_debug_reg(pid, 7, dr7)?;
-    Ok(())
+    (dr7 | enable) & !(0b1111u64 << cond_shift) | ((rw_len & 0b1111) << cond_shift)
 }
 
 fn clear_hw_breakpoint(pid: Pid, slot: u8) -> Result<()> {
@@ -1778,7 +2207,9 @@ pub(crate) mod tests {
             std::thread::spawn(move || {
                 let mut s = DebugSession::new();
                 let args = ["-c".to_string(), "while :; do :; done".to_string()];
-                let pid = s.launch("/bin/sh", &args, &HashMap::new()).expect("launch")["pid"]
+                let pid = s
+                    .launch("/bin/sh", &args, &HashMap::new(), None)
+                    .expect("launch")["pid"]
                     .as_i64()
                     .unwrap() as i32;
                 ready_tx.send((pid, s.interrupt_gate())).unwrap();
@@ -1916,6 +2347,21 @@ pub(crate) mod tests {
 
         o.send("reset");
         o.wait(Duration::from_secs(3));
+    }
+
+    #[test]
+    fn dr7_encodes_watch_condition_and_length_per_slot() {
+        assert_eq!(dr7_rw_len(None).unwrap(), 0);
+        // Write = 01, len 4 = 11: nibble 0b1101 at bit 16 + 4 * slot.
+        let w4 = dr7_rw_len(Some((WatchRw::Write, 4))).unwrap();
+        assert_eq!(w4, 0b1101);
+        assert_eq!(dr7_with_slot(0, 1, w4), (1 << 2) | (0b1101 << 20));
+        // Read/write = 11, len 8 = 10.
+        assert_eq!(dr7_rw_len(Some((WatchRw::ReadWrite, 8))).unwrap(), 0b1011);
+        // Re-programming a slot replaces its nibble and keeps other slots.
+        let both = dr7_with_slot(dr7_with_slot(0, 0, 0b1111), 1, 0);
+        assert_eq!(dr7_with_slot(both, 0, 0b0001), 0b0101 | (0b0001 << 16));
+        assert!(dr7_rw_len(Some((WatchRw::Write, 3))).is_err());
     }
 
     #[test]

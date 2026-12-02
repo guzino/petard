@@ -1,7 +1,7 @@
 {
   "tools": [
     {
-      "description": "Launch a binary under ptrace. Returns pid and initial memory maps.",
+      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Returns pid and initial memory maps.",
       "inputSchema": {
         "properties": {
           "args": {
@@ -12,7 +12,11 @@
             "type": "array"
           },
           "binary": {
-            "description": "Path to executable inside the sandbox",
+            "description": "Executable path inside the sandbox; relative to cwd when not absolute",
+            "type": "string"
+          },
+          "cwd": {
+            "description": "Working directory; relative to the project root. Default: the project root",
             "type": "string"
           },
           "env": {
@@ -70,7 +74,7 @@
       "name": "reset"
     },
     {
-      "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason.",
+      "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop.",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -98,8 +102,11 @@
       "inputSchema": {
         "properties": {
           "addr": {
-            "description": "Start address (integer)",
-            "type": "integer"
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line",
+            "type": [
+              "integer",
+              "string"
+            ]
           },
           "len": {
             "description": "Byte length",
@@ -115,11 +122,15 @@
       "name": "read_memory"
     },
     {
-      "description": "Write target memory from hex-encoded bytes. For wrong live values / traps: call this to prove golden under the debugger BEFORE workspace_write. Live patch proves a fix only for this process; you must still promote with workspace_write and call project before ending the turn.",
+      "description": "Write target memory from hex-encoded bytes. For wrong live values / traps: call this to prove the fix under the debugger BEFORE editing source. A live patch proves a fix only for this process; you must still promote it to source (workspace_patch or workspace_write), build and test, and call project before ending the turn.",
       "inputSchema": {
         "properties": {
           "addr": {
-            "type": "integer"
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line",
+            "type": [
+              "integer",
+              "string"
+            ]
           },
           "data": {
             "description": "Hex-encoded bytes",
@@ -135,7 +146,7 @@
       "name": "write_memory"
     },
     {
-      "description": "Get general-purpose registers (x86_64).",
+      "description": "Get general-purpose registers (x86_64) and pc_location (symbol+off (file:line) of rip).",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -158,19 +169,35 @@
       "name": "set_regs"
     },
     {
-      "description": "Plant a breakpoint at addr. kind=software (int3, default) or hardware (DR0..DR3, max 4 on x86_64).",
+      "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line or address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access.",
       "inputSchema": {
         "properties": {
           "addr": {
-            "type": "integer"
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line",
+            "type": [
+              "integer",
+              "string"
+            ]
           },
           "kind": {
             "default": "software",
             "enum": [
               "software",
-              "hardware"
+              "hardware",
+              "watch_write",
+              "watch_rw"
             ],
             "type": "string"
+          },
+          "len": {
+            "description": "Watchpoint length in bytes (default 8)",
+            "enum": [
+              1,
+              2,
+              4,
+              8
+            ],
+            "type": "integer"
           }
         },
         "required": [
@@ -179,6 +206,51 @@
         "type": "object"
       },
       "name": "set_breakpoint"
+    },
+    {
+      "description": "Call stack of the stopped target: each frame's pc with symbol+off (file:line). Unwinds with .eh_frame rules, falling back to frame pointers.",
+      "inputSchema": {
+        "properties": {
+          "max_frames": {
+            "default": 32,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "backtrace"
+    },
+    {
+      "description": "Resolve symbols in the live target. An address returns its symbol+off and file:line; a name, symbol+off or file:line returns its runtime address (PIE base applied); any other text searches symbol names.",
+      "inputSchema": {
+        "properties": {
+          "limit": {
+            "default": 20,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "lookup_symbol"
+    },
+    {
+      "description": "Tail of the launched target's captured stdout and stderr (also after it exits).",
+      "inputSchema": {
+        "properties": {
+          "max_bytes": {
+            "default": 4096,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "read_output"
     },
     {
       "description": "Remove a software or hardware breakpoint by id.",
