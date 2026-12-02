@@ -1094,4 +1094,112 @@ mod tests {
             "reopened viewer starts at the top"
         );
     }
+
+    #[test]
+    fn file_viewer_close_button_closes_it() {
+        for ppp in [1.0_f32, 1.25, 1.5] {
+            file_viewer_close_at_scale(ppp);
+        }
+    }
+
+    fn file_viewer_close_at_scale(ppp: f32) {
+        let text = include_str!("../../../../README.md").to_string();
+        let mut popup = ChatPopup::open_file(None, "README.md".into(), None);
+        if let ChatPopup::FileViewer { content, error, .. } = &mut popup {
+            *content = Some(text);
+            *error = None;
+        }
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(ppp);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1152.0));
+        let run = |popup: &mut ChatPopup, n: u32, events: Vec<egui::Event>| {
+            let mut cache = ArtifactImageCache::default();
+            let mut out = PopupOutput::default();
+            let full = ctx.run(
+                egui::RawInput {
+                    time: Some(n as f64 * 0.05),
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| out = show_popup(ctx, popup, None, &mut cache),
+            );
+            (full, out)
+        };
+        let mut last = None;
+        for n in 0..10 {
+            last = Some(run(&mut popup, n, Vec::new()).0);
+        }
+        let find_pill = |full: &egui::FullOutput| {
+            full.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == palette::SURFACE_2
+                            && r.rect.height() < 30.0
+                            && r.rect.width() < 40.0 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| {
+                    a.top()
+                        .total_cmp(&b.top())
+                        .then(b.right().total_cmp(&a.right()))
+                })
+        };
+        let mut seen = Vec::new();
+        for n in 100..106 {
+            let full = run(&mut popup, n, Vec::new()).0;
+            seen.push(find_pill(&full).map(|r| r.min));
+        }
+        assert!(
+            seen.windows(2).all(|w| w[0] == w[1]),
+            "close pill moves between frames (ppp {ppp}): {seen:?}"
+        );
+        // The close pill: the right-most small SURFACE_2 rect in the header row.
+        let pill = last
+            .unwrap()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == palette::SURFACE_2
+                        && r.rect.height() < 30.0
+                        && r.rect.width() < 40.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| {
+                a.top()
+                    .total_cmp(&b.top())
+                    .then(b.right().total_cmp(&a.right()))
+            })
+            .expect("close pill painted");
+        let at = pill.center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut closed = false;
+        // Hover long enough for the "Close (Esc)" tooltip to show, as a person would.
+        let mut hover = vec![vec![egui::Event::PointerMoved(at)]];
+        hover.extend((0..30).map(|_| Vec::new()));
+        for (n, events) in hover
+            .into_iter()
+            .chain([vec![press(true)], vec![press(false)], vec![]])
+            .enumerate()
+        {
+            closed |= run(&mut popup, 10 + n as u32, events).1.close;
+        }
+        assert!(
+            closed,
+            "clicking x at {at:?} closes the file viewer (ppp {ppp})"
+        );
+    }
 }
