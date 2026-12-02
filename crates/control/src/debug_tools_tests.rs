@@ -28,6 +28,11 @@ int main(void) {
     fprintf(stderr, "done\n");
     return 3;
 }
+struct pair {
+    int a;
+    long b;
+    unsigned char c[3];
+} g_pair = {1, 2, {3, 4, 5}};
 "#;
 /// Line of `*p += 1;` in `FIXTURE`.
 const LEAF_LINE: u32 = 4;
@@ -351,6 +356,109 @@ async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
 
     // Control is still usable afterwards.
     tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_layout_reads_struct_fields_by_name() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-type-layout");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "fixture", "cwd": root.display().to_string() }),
+    )
+    .await;
+    let layout = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "pair", "addr": "g_pair" }),
+    )
+    .await;
+    let m = layout["members"].as_array().unwrap();
+    let field = |name: &str| m.iter().find(|x| x["name"] == name).unwrap().clone();
+    assert_eq!(layout["size"], 24, "{layout}");
+    assert_eq!(field("a")["offset"], 0);
+    assert_eq!(field("a")["type"], "int");
+    assert_eq!(field("a")["value"], 1);
+    assert_eq!(field("b")["offset"], 8);
+    assert_eq!(field("b")["value"], 2);
+    assert_eq!(field("c")["type"], "unsigned char[3]");
+    assert_eq!(field("c")["size"], 3);
+    let missing = call_tool("type_layout", json!({ "type": "nope" }), &state).await;
+    assert!(missing.unwrap_err().to_string().contains("no struct"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn log_and_conditional_breakpoints_count_hits_without_stopping() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = threads_state("debug-logbp").await;
+    tool(&state, "launch", json!({ "binary": "threads" })).await;
+    // Logging breakpoint: both workers' calls are recorded and the program runs to exit.
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "bump", "action": "log" }),
+    )
+    .await;
+    assert_eq!(bp["action"], "log");
+    // Logging watchpoint on the shared counter.
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "shared", "kind": "watch_write", "len": 4, "action": "log" }),
+    )
+    .await;
+    let exit = cont(&state).await;
+    let reason = &exit["stop_reason"];
+    assert_eq!(reason["kind"], "exited", "{exit}");
+    assert_eq!(reason["logged"]["logged_hits"], 4, "{exit}");
+    let summary = tool(&state, "hit_summary", json!({})).await;
+    assert_eq!(summary["total_hits"], 4, "{summary}");
+    let sites = summary["sites"].as_array().unwrap();
+    let at_bump = sites
+        .iter()
+        .find(|s| s["breakpoint_id"] == bp["id"])
+        .expect("bump site");
+    assert_eq!(at_bump["hits"], 2);
+    assert_eq!(at_bump["by_tid"].as_array().unwrap().len(), 2, "{summary}");
+    // The watch site is the writing line (`shared += id;`), not the line after it.
+    let writer = sites
+        .iter()
+        .find(|s| s["breakpoint_id"] != bp["id"])
+        .expect("watch site");
+    assert!(text(&writer["at"]).ends_with("threads.c:5)"), "{summary}");
+    assert_eq!(
+        summary["watch_changes"].as_array().unwrap().len(),
+        2,
+        "{summary}"
+    );
+
+    // Conditional breakpoint: stops only when bump's argument (rdi) is 2.
+    tool(&state, "launch", json!({ "binary": "threads" })).await;
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "bump", "condition": "rdi == 2" }),
+    )
+    .await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rdi"], 2, "{regs}");
+    let bad = call_tool(
+        "set_breakpoint",
+        json!({ "addr": "bump", "condition": "rdi = 2" }),
+        &state,
+    )
+    .await;
+    assert!(bad.unwrap_err().to_string().contains("condition"));
     let exit = cont(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 }

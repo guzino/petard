@@ -272,8 +272,81 @@ fn parse_int(s: &str) -> Result<u64> {
     }
 }
 
+/// Breakpoint condition: `lhs OP rhs` with OP one of `== != <= >= < >` (unsigned u64
+/// compare), or a single expression that is true when non-zero. Each side uses the
+/// [`evaluate_expr`] grammar (registers, arithmetic, `*(u32)` loads).
+pub fn eval_condition(
+    cond: &str,
+    regs: &Value,
+    mut read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+) -> Result<bool> {
+    let value = |expr: &str, read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>| -> Result<u64> {
+        evaluate_expr(expr, regs, &mut *read)?["value"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("`{expr}` has no integer value"))
+    };
+    match split_comparison(cond) {
+        Some((lhs, op, rhs)) => {
+            let l = value(lhs, &mut read_mem)?;
+            let r = value(rhs, &mut read_mem)?;
+            Ok(match op {
+                "==" => l == r,
+                "!=" => l != r,
+                "<=" => l <= r,
+                ">=" => l >= r,
+                "<" => l < r,
+                _ => l > r,
+            })
+        }
+        None => Ok(value(cond, &mut read_mem)? != 0),
+    }
+}
+
+/// Split at the first comparison operator outside parentheses.
+fn split_comparison(cond: &str) -> Option<(&str, &'static str, &str)> {
+    let b = cond.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ if depth == 0 => {
+                let two = cond.get(i..i + 2).unwrap_or("");
+                for op in ["==", "!=", "<=", ">="] {
+                    if two == op {
+                        return Some((cond[..i].trim(), op, cond[i + 2..].trim()));
+                    }
+                }
+                if b[i] == b'<' || b[i] == b'>' {
+                    let op = if b[i] == b'<' { "<" } else { ">" };
+                    return Some((cond[..i].trim(), op, cond[i + 1..].trim()));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conditions_compare_registers_and_loads() {
+        let regs = serde_json::json!({ "rdi": 3, "rsi": 0x1000 });
+        let mem = |addr: u64, len: usize| -> anyhow::Result<Vec<u8>> {
+            assert_eq!(addr, 0x1008);
+            Ok(vec![7u8; len])
+        };
+        assert!(super::eval_condition("rdi == 3", &regs, mem).unwrap());
+        assert!(!super::eval_condition("$rdi != 3", &regs, mem).unwrap());
+        assert!(super::eval_condition("*(u8)(rsi + 8) > 6", &regs, mem).unwrap());
+        assert!(super::eval_condition("(rdi - 3) <= 0", &regs, mem).unwrap());
+        assert!(super::eval_condition("rdi", &regs, mem).unwrap());
+        assert!(super::eval_condition("rdi = 3", &regs, mem).is_err());
+    }
+
     use super::*;
 
     #[test]

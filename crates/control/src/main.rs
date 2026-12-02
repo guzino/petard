@@ -3,6 +3,9 @@
 
 //! petard control process — MCP + ptrace + IR + live agent surface.
 
+// The MCP tool schema list is one large `json!` literal.
+#![recursion_limit = "256"]
+
 mod debug;
 mod diff_engine;
 mod eval;

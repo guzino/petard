@@ -70,7 +70,7 @@ pub const TOOL_RESULT_MAX_CHARS_WORKSPACE_READ: usize = 32_000;
 pub fn tool_result_max_chars(tool_name: &str, mechanical: bool) -> usize {
     if matches!(
         tool_name,
-        "workspace_read" | "facts_read" | "web_fetch" | "github_read" | "terminal"
+        "workspace_read" | "facts_read" | "web_fetch" | "github_read" | "terminal" | "sweep"
     ) {
         TOOL_RESULT_MAX_CHARS_WORKSPACE_READ
     } else if mechanical {
@@ -1612,6 +1612,7 @@ pub fn is_host_local_tool(name: &str) -> bool {
                 | "web_fetch"
                 | "github_read"
                 | "terminal"
+                | "sweep"
         )
 }
 
@@ -1703,6 +1704,7 @@ pub fn host_local_tool_schemas() -> Vec<Value> {
         }),
         facts_read_tool_schema(),
         crate::terminal::tool_schema(),
+        crate::sweep::tool_schema(),
     ]);
     if crate::web_fetch::is_enabled() {
         tools.push(crate::web_fetch::tool_schema());
@@ -1743,6 +1745,10 @@ pub fn system_prompt(
          - Web: web_fetch (read public HTTP/HTTPS URLs)\n\
          - GitHub: github_read (read public or private GitHub issues, PRs, comments, and repo metadata)\n\
          - Terminal: terminal (run a shell command in the sandbox and read stdout/stderr)\n\
+         - Experiments: sweep (run one command over a parameter grid; reports which \
+         parameter alone changes the result, and nondeterminism)\n\
+         - Counting: set_breakpoint action=log / condition, then hit_summary (hits by \
+         line and thread in one continue); type_layout (struct fields by name)\n\
          - Evidence: snapshot_ir / project\n\
          \n\
          Required loop (do not skip steps):\n\
@@ -1753,6 +1759,22 @@ pub fn system_prompt(
          4) Promote with workspace_patch or workspace_write (and build/relaunch if needed). \
          A live patch alone is not a finished fix.\n\
          5) Call project before your final reply so the human has a revision to review.\n\
+         \n\
+         Method (state, counting and concurrency bugs):\n\
+         - The task's stated cause is a hypothesis. Before explaining a value that \
+         \"depends on X\", sweep X AND the alternatives that move with it (inputs, sizes, \
+         limits, concurrency, flags), others fixed. The parameter that alone \
+         changes the value is the cause; say when the stated one is only correlated.\n\
+         - Establish ground truth before calling a number correct: count the real \
+         units independently of the code under test (from the input itself or a \
+         reference) and make the fix match that count, not just be consistent.\n\
+         - Count events with action=log breakpoints/watchpoints and hit_summary instead \
+         of one continue per hit; read struct fields with type_layout.\n\
+         - A check's expected value must equal the ground truth you established; if it \
+         differs (for example a degenerate input), say why in resolution.notes.\n\
+         - Make the resolution self-evident in project evidence: the before/after sweep, \
+         the ground truth, and the tests that pin it. project requires resolution {cause, \
+         ground_truth, before_after, ruled_out, notes}; it becomes the closing message.\n\
          \n\
          Hard rules:\n\
          - Live proof before promote: when the bug is a wrong live value or intentional \
@@ -1955,6 +1977,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "lookup_symbol"
             | "read_output"
             | "select_thread"
+            | "hit_summary"
+            | "type_layout"
     )
 }
 
@@ -1975,6 +1999,8 @@ pub fn is_parallel_safe_tool(name: &str) -> bool {
             | "backtrace"
             | "lookup_symbol"
             | "read_output"
+            | "type_layout"
+            | "hit_summary"
             | "snapshot_ir"
             | "list_processes"
             | "list_threads"
@@ -2082,8 +2108,10 @@ pub fn close_loop_gap(
              Do not stop.",
         );
     }
-    // Launched and promoted with no live memory proof — push invasive path when relevant.
-    if has_launch && has_ww && !has_wm {
+    // Launched and promoted with no live memory proof — push invasive path when relevant,
+    // unless the turn is verifying a logic fix with experiments (#315).
+    let verifying_logic = tools.iter().any(|t| t == "sweep" || t == "record_test");
+    if has_launch && has_ww && !has_wm && !verifying_logic {
         return Some(
             "Host check: launch/attach and workspace_write without write_memory. If \
              the failure is a wrong live value or intentional trap, relaunch, \
@@ -3147,6 +3175,16 @@ mod tests {
         assert!(n.contains("record_test"));
         assert!(!n.contains("Host will"), "{n}");
         assert!(!n.contains("Do not diagnose"), "{n}");
+    }
+
+    #[test]
+    fn logic_fixes_verified_by_experiments_are_not_pushed_to_write_memory() {
+        let tools: Vec<String> = vec!["launch".into(), "workspace_patch".into()];
+        let gap = close_loop_gap(&tools, None).unwrap_or_default();
+        assert!(gap.contains("without write_memory"), "{gap}");
+        let tools: Vec<String> = vec!["launch".into(), "sweep".into(), "workspace_patch".into()];
+        let gap = close_loop_gap(&tools, None).unwrap_or_default();
+        assert!(!gap.contains("without write_memory"), "{gap}");
     }
 
     #[test]

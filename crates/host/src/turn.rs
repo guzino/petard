@@ -1552,6 +1552,8 @@ async fn model_turn_inner(
     let mut last_build_args: Option<Value> = {
         let mut st = state.lock().await;
         st.rebuilds_this_turn = 0;
+        st.turn_sweep_evidence.clear();
+        st.turn_resolution = None;
         st.last_build_args.clone()
     };
     let mut last_run_binary_path: Option<String> = {
@@ -2211,14 +2213,20 @@ async fn model_turn_inner(
                         .iter()
                         .any(|t| provider::is_workspace_write_tool(t));
                     let has_wm = turn_tools.iter().any(|t| t == "write_memory");
-                    if has_launch && has_ww && !has_wm {
+                    // A logic or accounting fix verified by experiments has no live value
+                    // to patch; do not push write_memory on it (#315).
+                    let verifying_logic = turn_tools
+                        .iter()
+                        .any(|t| t == "sweep" || t == "record_test");
+                    if has_launch && has_ww && !has_wm && !verifying_logic {
                         tracing::info!("host mid-turn live-proof-before-promote nudge");
                         close_loop_nudges += 1;
                         messages.push(ChatMsg::user(
                             "Host check: you promoted after launch/attach without write_memory. \
-                         If this is a wrong live value or trap, call write_memory NOW to prove \
-                         golden under the debugger before further workspace_write. Then promote \
-                         source to match; host will verify and project."
+                         If the bug is a wrong live value or a trap, prove the fix with \
+                         write_memory before further source edits. If the fix changes logic or \
+                         accounting that no single memory write can show, skip this (no reply \
+                         needed) and verify with sweep and tests instead."
                                 .to_string(),
                         ));
                     }
@@ -2518,8 +2526,26 @@ async fn model_turn_inner(
             }
         }
 
-        if project_ok && final_text.is_empty() {
-            final_text = PROJECT_STOP_TEXT.into();
+        if project_ok {
+            // Close with the agent's resolution, so the chat states the conclusion and
+            // its evidence instead of a bare stop line (or a one-line reply).
+            let closing = state
+                .lock()
+                .await
+                .turn_resolution
+                .as_ref()
+                .and_then(resolution_closing);
+            match closing {
+                Some(c) if final_text.trim().chars().count() < 300 => {
+                    final_text = if final_text.trim().is_empty() {
+                        c
+                    } else {
+                        format!("{}\n\n{c}", final_text.trim())
+                    };
+                }
+                _ if final_text.is_empty() => final_text = PROJECT_STOP_TEXT.into(),
+                _ => {}
+            }
         }
         if loop_closed && final_text.is_empty() {
             final_text = "Host closed the fix loop (rebuild/golden/project).".into();
@@ -3823,6 +3849,168 @@ async fn run_host_local_mechanical(
 }
 
 #[allow(clippy::too_many_arguments)]
+const RESOLUTION_REQUIRED: &str = "project needs a resolution: {\"cause\": the root cause (name the variable that actually drives the symptom, and any stated cause that was only correlated), \"ground_truth\": the correct value or behaviour and how you established it independently of the code under test, \"before_after\": [measurements before and after the fix], \"ruled_out\": [hypotheses tested and rejected], \"notes\": caveats, and why any expected value in your checks differs from the ground truth}. Call project again with it.";
+
+/// Before `project` reaches control: a live model must state a resolution (cause and
+/// ground truth at least), and the turn's sweep traces join the evidence. Returns an
+/// error for the model when the resolution is missing.
+async fn prepare_project_args(state: &Arc<Mutex<HostState>>, args: &mut Value) -> Option<String> {
+    let mut st = state.lock().await;
+    let filled = |key: &str| {
+        args.get("resolution")
+            .and_then(|r| r.get(key))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    if st.model.kind == provider::ProviderKind::OpenaiCompatible
+        && !(filled("cause") && filled("ground_truth"))
+    {
+        return Some(RESOLUTION_REQUIRED.to_string());
+    }
+    if !st.turn_sweep_evidence.is_empty() {
+        if let Some(obj) = args.as_object_mut() {
+            let ids = obj.entry("evidence_node_ids").or_insert_with(|| json!([]));
+            if let Some(list) = ids.as_array_mut() {
+                for id in &st.turn_sweep_evidence {
+                    if !list.iter().any(|v| v.as_str() == Some(id)) {
+                        list.push(json!(id));
+                    }
+                }
+            }
+        }
+    }
+    st.turn_resolution = args.get("resolution").cloned();
+    None
+}
+
+/// Record a sweep's result as a Trace node in control, so it backs the revision.
+async fn record_sweep_evidence(
+    control: &str,
+    cancel: &AtomicBool,
+    client: Option<&mut McpClient>,
+    sweep: &Value,
+) -> Option<String> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let command = sweep["command"].as_str().unwrap_or("");
+    let mut effects = Vec::new();
+    if let Some(by) = sweep["by_param"].as_object() {
+        for (param, a) in by {
+            let verdict = if a["changes_value"].as_bool() == Some(true) {
+                "changes the value"
+            } else {
+                "does not change the value"
+            };
+            effects.push(format!("{param} {verdict}"));
+        }
+    }
+    let summary: String = format!(
+        "sweep `{}`: {}; values {}",
+        command.chars().take(120).collect::<String>(),
+        effects.join(", "),
+        sweep["distinct_values"]
+    )
+    .chars()
+    .take(400)
+    .collect();
+    let table: Vec<Value> = sweep["table"]
+        .as_array()
+        .map(|t| t.iter().take(32).cloned().collect())
+        .unwrap_or_default();
+    let args = json!({
+        "key": format!("sweep-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+        "summary": summary,
+        "events": {
+            "command": command,
+            "by_param": sweep["by_param"],
+            "distinct_values": sweep["distinct_values"],
+            "nondeterministic": sweep["nondeterministic"],
+            "table": table,
+        },
+    });
+    let result = match client {
+        Some(c) => c.tool_with_meta("record_trace", args, None).await,
+        None => match mcp_handshake(control, cancel).await {
+            Ok((mut c, _)) => c.tool_with_meta("record_trace", args, None).await,
+            Err(e) => Err(e),
+        },
+    };
+    match result {
+        Ok(v) => {
+            let id = mcp_result_str(&v, "node_id");
+            if id.is_none() {
+                tracing::warn!("sweep evidence: record_trace returned no node_id");
+            }
+            id
+        }
+        Err(e) => {
+            tracing::warn!("sweep evidence not recorded: {e:#}");
+            None
+        }
+    }
+}
+
+/// A string field of an MCP `tools/call` result: top level, `structuredContent`, or the
+/// JSON text in `content[0]` (control returns the last two).
+fn mcp_result_str(result: &Value, key: &str) -> Option<String> {
+    let direct = result
+        .get(key)
+        .or_else(|| result.get("structuredContent").and_then(|s| s.get(key)))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    direct.or_else(|| {
+        let text = result.pointer("/content/0/text")?.as_str()?;
+        let parsed: Value = serde_json::from_str(text).ok()?;
+        parsed.get(key)?.as_str().map(str::to_string)
+    })
+}
+
+/// Closing chat message from a `project` resolution (markdown, ASCII only).
+fn resolution_closing(res: &Value) -> Option<String> {
+    let text = |k: &str| {
+        res.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let list = |k: &str| -> Vec<String> {
+        match res.get(k) {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+            _ => Vec::new(),
+        }
+    };
+    let cause = text("cause")?;
+    let mut out = format!("**Resolution** (proposed for review)\n\n- **Cause:** {cause}");
+    if let Some(g) = text("ground_truth") {
+        out.push_str(&format!("\n- **Ground truth:** {g}"));
+    }
+    let rows = list("before_after");
+    if !rows.is_empty() {
+        out.push_str("\n- **Before / after:**");
+        for r in rows {
+            out.push_str(&format!("\n  - {r}"));
+        }
+    }
+    let ruled = list("ruled_out");
+    if !ruled.is_empty() {
+        out.push_str("\n- **Ruled out:**");
+        for r in ruled {
+            out.push_str(&format!("\n  - {r}"));
+        }
+    }
+    if let Some(n) = text("notes") {
+        out.push_str(&format!("\n- **Notes:** {n}"));
+    }
+    Some(out)
+}
+
 async fn execute_one_tool(
     control: &str,
     state: &Arc<Mutex<HostState>>,
@@ -3944,6 +4132,25 @@ async fn execute_one_tool(
         });
         return Ok((call_id, name, result, true, None, "-".into(), false));
     }
+    let mut args = args;
+    if name == "project" {
+        if let Some(msg) = prepare_project_args(state, &mut args).await {
+            if assistant_msg_id.is_some() {
+                record_tool_step_update(
+                    state,
+                    assistant_msg_id,
+                    &call_id,
+                    "error",
+                    Some(0),
+                    None,
+                    Some(msg.clone()),
+                )
+                .await;
+            }
+            let result = json!({ "ok": false, "error": msg, "tool": name });
+            return Ok((call_id, name, result, false, Some(msg), "-".into(), false));
+        }
+    }
     begin_call(state, &name).await;
 
     let t0 = std::time::Instant::now();
@@ -3961,8 +4168,14 @@ async fn execute_one_tool(
             work.await
         };
         match outcome {
-            Ok(v) => {
+            Ok(mut v) => {
                 let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+                if name == "sweep" && ok {
+                    if let Some(id) = record_sweep_evidence(control, cancel, client, &v).await {
+                        state.lock().await.turn_sweep_evidence.push(id.clone());
+                        v["evidence_node_id"] = json!(id);
+                    }
+                }
                 (v, ok, None, summary)
             }
             Err(e) => {
@@ -4097,7 +4310,7 @@ fn host_local_args_summary(name: &str, args: &Value) -> String {
                 }
             }
         }
-        "terminal" => {
+        "terminal" | "sweep" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("-");
             let shown: String = cmd.chars().take(80).collect();
             format!("command={shown}")
@@ -4357,6 +4570,10 @@ async fn run_host_local_tool(
                 None
             };
             crate::terminal::run_tool(&root, args, auth.as_ref()).await
+        }
+        "sweep" => {
+            drop(st);
+            crate::sweep::run_tool(&root, args).await
         }
         other => Err(anyhow!("not a host-local tool: {other}")),
     }
@@ -5032,5 +5249,171 @@ mod tests {
             "Inspecting stream layout and popover state."
         );
         assert_eq!(msg.round_explanations[0].duration_ms, Some(820));
+    }
+}
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+
+    fn live_state() -> Arc<Mutex<HostState>> {
+        let mut st = HostState::new(
+            "127.0.0.1:0".into(),
+            PathBuf::from("."),
+            ModelConfig::from_env(),
+        );
+        st.model.kind = provider::ProviderKind::OpenaiCompatible;
+        Arc::new(Mutex::new(st))
+    }
+
+    #[tokio::test]
+    async fn live_project_needs_a_resolution_and_carries_sweep_evidence() {
+        let state = live_state();
+        let mut bare = json!({ "summary": "fix" });
+        let err = prepare_project_args(&state, &mut bare)
+            .await
+            .expect("refused");
+        assert!(err.contains("ground_truth"), "{err}");
+
+        let mut thin = json!({ "resolution": { "cause": "x", "ground_truth": "  " } });
+        assert!(prepare_project_args(&state, &mut thin).await.is_some());
+
+        state.lock().await.turn_sweep_evidence = vec!["trace:sweep-1".into()];
+        let mut full = json!({
+            "evidence_node_ids": ["trace:other"],
+            "resolution": { "cause": "chunk size", "ground_truth": "11 corrupt blocks" }
+        });
+        assert!(prepare_project_args(&state, &mut full).await.is_none());
+        assert_eq!(
+            full["evidence_node_ids"],
+            json!(["trace:other", "trace:sweep-1"])
+        );
+        let st = state.lock().await;
+        assert_eq!(st.turn_resolution.as_ref().unwrap()["cause"], "chunk size");
+    }
+
+    #[tokio::test]
+    async fn scripted_and_stub_providers_are_not_gated() {
+        let state = live_state();
+        state.lock().await.model.kind = provider::ProviderKind::Scripted;
+        let mut bare = json!({ "summary": "fix" });
+        assert!(prepare_project_args(&state, &mut bare).await.is_none());
+    }
+
+    /// MCP server answering `record_trace` the way petard-control does
+    /// (`structuredContent` + JSON text content).
+    async fn control_shaped_mcp() -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = sock.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                            continue;
+                        };
+                        let Some(id) = req.get("id").cloned() else {
+                            continue;
+                        };
+                        let result = match req["method"].as_str() {
+                            Some("tools/call") => {
+                                let key = req["params"]["arguments"]["key"].as_str().unwrap_or("");
+                                let body = json!({ "ok": true, "node_id": format!("trace:{key}") });
+                                json!({
+                                    "content": [{ "type": "text", "text": body.to_string() }],
+                                    "isError": false,
+                                    "structuredContent": body,
+                                })
+                            }
+                            Some("tools/list") => json!({ "tools": [] }),
+                            _ => json!({ "protocolVersion": "2024-11-05" }),
+                        };
+                        let resp = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                        if w.write_all(
+                            format!(
+                                "{resp}
+"
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn sweep_traces_reach_the_project_evidence() {
+        let control = control_shaped_mcp().await;
+        let cancel = AtomicBool::new(false);
+        let sweep = json!({
+            "command": "tool {t}",
+            "by_param": { "t": { "changes_value": false } },
+            "distinct_values": ["69"],
+            "table": [],
+        });
+        let id = record_sweep_evidence(&control, &cancel, None, &sweep)
+            .await
+            .expect("node id from a control-shaped result");
+        assert!(id.starts_with("trace:sweep-"), "{id}");
+        let state = live_state();
+        state.lock().await.turn_sweep_evidence.push(id.clone());
+        let mut args = json!({ "resolution": { "cause": "c", "ground_truth": "g" } });
+        assert!(prepare_project_args(&state, &mut args).await.is_none());
+        assert_eq!(args["evidence_node_ids"], json!([id]));
+    }
+
+    #[test]
+    fn mcp_result_fields_are_found_in_every_result_shape() {
+        let structured = json!({
+            "content": [{ "type": "text", "text": "{\"node_id\":\"trace:sweep-1\"}" }],
+            "isError": false,
+            "structuredContent": { "node_id": "trace:sweep-1", "ok": true }
+        });
+        assert_eq!(
+            mcp_result_str(&structured, "node_id").as_deref(),
+            Some("trace:sweep-1")
+        );
+        let text_only = json!({
+            "content": [{ "type": "text", "text": "{\"node_id\":\"trace:sweep-2\"}" }]
+        });
+        assert_eq!(
+            mcp_result_str(&text_only, "node_id").as_deref(),
+            Some("trace:sweep-2")
+        );
+        let flat = json!({ "node_id": "trace:sweep-3" });
+        assert_eq!(
+            mcp_result_str(&flat, "node_id").as_deref(),
+            Some("trace:sweep-3")
+        );
+        assert_eq!(mcp_result_str(&json!({ "ok": true }), "node_id"), None);
+    }
+
+    #[test]
+    fn closing_message_renders_the_resolution() {
+        let text = resolution_closing(&json!({
+            "cause": "count follows the read chunk size",
+            "ground_truth": "11 corrupt blocks (input diff)",
+            "before_after": ["chunk 4096: 101 -> 11", "chunk 192000: 69 -> 11"],
+            "ruled_out": "threads: no effect at a fixed chunk",
+            "notes": "corrupt6 opens as mono; 69 measures that"
+        }))
+        .unwrap();
+        assert!(text.starts_with("**Resolution** (proposed for review)"));
+        assert!(text.contains("- **Cause:** count follows the read chunk size"));
+        assert!(text.contains("- **Ground truth:** 11 corrupt blocks"));
+        assert!(text.contains("  - chunk 192000: 69 -> 11"));
+        assert!(text.contains("- **Ruled out:**\n  - threads: no effect"));
+        assert!(text.contains("- **Notes:** corrupt6 opens as mono"));
+        assert!(resolution_closing(&json!({ "ground_truth": "g" })).is_none());
     }
 }

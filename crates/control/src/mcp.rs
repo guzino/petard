@@ -211,6 +211,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "select_target"
             | "list_threads"
             | "select_thread"
+            | "hit_summary"
+            | "type_layout"
             | "set_breakpoint"
             | "remove_breakpoint"
             | "breakpoint_limits"
@@ -391,9 +393,35 @@ pub fn tool_schemas() -> Value {
                 "properties": {
                     "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line" },
                     "kind": { "type": "string", "enum": ["software", "hardware", "watch_write", "watch_rw"], "default": "software" },
-                    "len": { "type": "integer", "enum": [1, 2, 4, 8], "description": "Watchpoint length in bytes (default 8)" }
+                    "len": { "type": "integer", "enum": [1, 2, 4, 8], "description": "Watchpoint length in bytes (default 8)" },
+                    "condition": { "type": "string", "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"" },
+                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits" }
                 },
                 "required": ["addr"]
+            }
+        },
+        {
+            "name": "hit_summary",
+            "description": "Hits recorded by action=log breakpoints/watchpoints, grouped by breakpoint and source line (watchpoints: the writing instruction's line) with per-thread counts and watched-value changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "breakpoint_id": { "type": "integer", "description": "Only this breakpoint" },
+                    "recent": { "type": "boolean", "default": false, "description": "Also list the last 10 individual hits" },
+                    "clear": { "type": "boolean", "default": false, "description": "Reset the log after reading" }
+                }
+            }
+        },
+        {
+            "name": "type_layout",
+            "description": "DWARF layout of a struct/union/typedef in the target binary: members with offset, size and type. With addr (an address or symbol), also each member's address and current scalar value, so a field can be read or watched by name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string", "description": "Type name, e.g. WavpackContext" },
+                    "addr": { "type": ["integer", "string"], "description": "Optional base address of an instance" }
+                },
+                "required": ["type"]
             }
         },
         {
@@ -483,7 +511,19 @@ pub fn tool_schemas() -> Value {
                     "rationale": { "type": "string", "description": "Why this change fixes the problem" },
                     "confidence": { "type": "string", "enum": ["low", "medium", "high"] },
                     "confidence_note": { "type": "string" },
-                    "evidence_node_ids": { "type": "array", "items": { "type": "string" }, "description": "IR node ids that back the change" }
+                    "evidence_node_ids": { "type": "array", "items": { "type": "string" }, "description": "IR node ids that back the change" },
+                    "resolution": {
+                        "type": "object",
+                        "description": "Conclusion shown first in Review, so a reviewer can check it without redoing the investigation.",
+                        "properties": {
+                            "cause": { "type": "string", "description": "Root cause, naming the variable that actually drives the symptom (and any stated cause that was only correlated)" },
+                            "ground_truth": { "type": "string", "description": "The correct value or behaviour and how it was established independently of the code under test" },
+                            "before_after": { "type": "array", "items": { "type": "string" }, "description": "Measurements before and after the fix, one row each (e.g. a sweep's results)" },
+                            "ruled_out": { "type": "array", "items": { "type": "string" }, "description": "Hypotheses tested and rejected, with the evidence" },
+                            "notes": { "type": "string", "description": "Caveats, expected values that differ from ground truth and why, open questions" }
+                        },
+                        "required": ["cause", "ground_truth"]
+                    }
                 }
             }
         },
@@ -927,7 +967,29 @@ pub(crate) async fn call_tool_with_meta(
                     Some(n) => Some(u8::try_from(n).context("len must be 1, 2, 4 or 8")?),
                     None => None,
                 };
-                app.session.set_breakpoint(addr, kind, len)
+                let condition = args
+                    .get("condition")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let log = args.get("action").and_then(|v| v.as_str()) == Some("log");
+                app.session.set_breakpoint(addr, kind, len, condition, log)
+            }
+            "hit_summary" => {
+                let bp = args.get("breakpoint_id").and_then(|v| v.as_u64());
+                let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+                let recent = args.get("recent").and_then(|v| v.as_bool()).unwrap_or(false);
+                app.session.hit_summary(bp, clear, recent)
+            }
+            "type_layout" => {
+                let name = args
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("type required"))?;
+                let addr = match args.get("addr") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(app.session.resolve_addr(v)?),
+                };
+                app.session.type_layout(name, addr)
             }
             "select_thread" => {
                 let tid = args

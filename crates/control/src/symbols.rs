@@ -580,6 +580,11 @@ impl Resolver {
         })
     }
 
+    /// Path of the main program's ELF file, falling back to the first mapped module.
+    pub fn main_module_path(&self) -> Option<String> {
+        self.modules.first().map(|m| m.info.path.clone())
+    }
+
     /// Number of modules with symbols (for diagnostics).
     pub fn module_count(&self) -> usize {
         self.modules.len()
@@ -673,5 +678,205 @@ mod tests {
             "/usr/include/stdio.h"
         );
         assert_eq!(join_dwarf_path("/src", "", "/abs/x.c"), "/abs/x.c");
+    }
+}
+
+/// One struct/union member from DWARF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub name: String,
+    pub offset: u64,
+    pub size: Option<u64>,
+    pub type_name: String,
+    pub bit_size: Option<u64>,
+    pub bit_offset: Option<u64>,
+}
+
+/// Layout of a named struct, union or typedef to one, from the DWARF of `path`:
+/// `(resolved name, byte size, members)`.
+pub fn type_layout(path: &str, name: &str) -> Result<(String, Option<u64>, Vec<Member>)> {
+    use gimli::{EndianSlice, RunTimeEndian};
+    let data = fs::read(path).with_context(|| format!("read {path}"))?;
+    let file = object::File::parse(&*data).context("parse ELF")?;
+    let endian = if file.is_little_endian() {
+        RunTimeEndian::Little
+    } else {
+        RunTimeEndian::Big
+    };
+    let load = |id: gimli::SectionId| -> std::result::Result<EndianSlice<'_, RunTimeEndian>, gimli::Error> {
+        let data = file
+            .section_by_name(id.name())
+            .and_then(|s| s.data().ok())
+            .unwrap_or(&[]);
+        Ok(EndianSlice::new(data, endian))
+    };
+    let dwarf = gimli::Dwarf::load(load)?;
+    let mut units = dwarf.units();
+    while let Some(header) = units.next()? {
+        let unit = dwarf.unit(header)?;
+        let mut entries = unit.entries();
+        while let Some(entry) = entries.next_dfs()? {
+            let tag = entry.tag();
+            if !matches!(
+                tag,
+                gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type | gimli::DW_TAG_typedef
+            ) {
+                continue;
+            }
+            if die_name(&dwarf, &unit, entry).as_deref() != Some(name) {
+                continue;
+            }
+            // A typedef points at the struct; a forward declaration has no members.
+            let mut offset = entry.offset();
+            for _ in 0..8 {
+                let die = unit.entry(offset)?;
+                if die.tag() == gimli::DW_TAG_typedef {
+                    match die.attr_value(gimli::DW_AT_type) {
+                        Some(gimli::AttributeValue::UnitRef(o)) => offset = o,
+                        _ => break,
+                    }
+                    continue;
+                }
+                break;
+            }
+            let die = unit.entry(offset)?;
+            if die.attr_value(gimli::DW_AT_declaration).is_some()
+                || !matches!(
+                    die.tag(),
+                    gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type
+                )
+            {
+                continue;
+            }
+            let size = die
+                .attr_value(gimli::DW_AT_byte_size)
+                .and_then(|v| v.udata_value());
+            let resolved = die_name(&dwarf, &unit, &die).unwrap_or_else(|| name.to_string());
+            let mut members = Vec::new();
+            let mut tree = unit.entries_tree(Some(offset))?;
+            let root = tree.root()?;
+            let mut children = root.children();
+            while let Some(child) = children.next()? {
+                let m = child.entry();
+                if m.tag() != gimli::DW_TAG_member {
+                    continue;
+                }
+                let bit_offset = m
+                    .attr_value(gimli::DW_AT_data_bit_offset)
+                    .and_then(|v| v.udata_value());
+                let offset = m
+                    .attr_value(gimli::DW_AT_data_member_location)
+                    .and_then(|v| v.udata_value())
+                    .or(bit_offset.map(|b| b / 8))
+                    .unwrap_or(0);
+                let (type_name, msize) = match m.attr_value(gimli::DW_AT_type) {
+                    Some(gimli::AttributeValue::UnitRef(o)) => describe_type(&dwarf, &unit, o, 0),
+                    _ => ("?".to_string(), None),
+                };
+                members.push(Member {
+                    name: die_name(&dwarf, &unit, m).unwrap_or_else(|| "<anon>".into()),
+                    offset,
+                    size: msize,
+                    type_name,
+                    bit_size: m
+                        .attr_value(gimli::DW_AT_bit_size)
+                        .and_then(|v| v.udata_value()),
+                    bit_offset,
+                });
+            }
+            return Ok((resolved, size, members));
+        }
+    }
+    bail!(
+        "no struct, union or typedef `{name}` with members in the DWARF of {path} (built with -g?)"
+    )
+}
+
+type Reader<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
+
+fn die_name(
+    dwarf: &gimli::Dwarf<Reader<'_>>,
+    unit: &gimli::Unit<Reader<'_>>,
+    entry: &gimli::DebuggingInformationEntry<Reader<'_>>,
+) -> Option<String> {
+    let v = entry.attr_value(gimli::DW_AT_name)?;
+    Some(
+        dwarf
+            .attr_string(unit, v)
+            .ok()?
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// C-style name and byte size of the type at `offset` (`int32_t`, `struct x *`, `int[4]`).
+fn describe_type(
+    dwarf: &gimli::Dwarf<Reader<'_>>,
+    unit: &gimli::Unit<Reader<'_>>,
+    offset: gimli::UnitOffset,
+    depth: usize,
+) -> (String, Option<u64>) {
+    let Ok(die) = unit.entry(offset) else {
+        return ("?".into(), None);
+    };
+    let size = die
+        .attr_value(gimli::DW_AT_byte_size)
+        .and_then(|v| v.udata_value());
+    let inner = || match die.attr_value(gimli::DW_AT_type) {
+        Some(gimli::AttributeValue::UnitRef(o)) if depth < 8 => {
+            describe_type(dwarf, unit, o, depth + 1)
+        }
+        _ => ("void".to_string(), None),
+    };
+    let named = die_name(dwarf, unit, &die);
+    match die.tag() {
+        gimli::DW_TAG_pointer_type => (format!("{} *", inner().0), size.or(Some(8))),
+        gimli::DW_TAG_const_type => {
+            let (n, s) = inner();
+            (format!("const {n}"), s)
+        }
+        gimli::DW_TAG_volatile_type => {
+            let (n, s) = inner();
+            (format!("volatile {n}"), s)
+        }
+        gimli::DW_TAG_typedef => {
+            let (_, s) = inner();
+            (named.unwrap_or_else(|| "?".into()), s)
+        }
+        gimli::DW_TAG_array_type => {
+            let (elem, esize) = inner();
+            let mut count = None;
+            if let Ok(mut tree) = unit.entries_tree(Some(offset)) {
+                if let Ok(root) = tree.root() {
+                    let mut kids = root.children();
+                    while let Ok(Some(k)) = kids.next() {
+                        let e = k.entry();
+                        if e.tag() == gimli::DW_TAG_subrange_type {
+                            count = e
+                                .attr_value(gimli::DW_AT_count)
+                                .and_then(|v| v.udata_value())
+                                .or_else(|| {
+                                    e.attr_value(gimli::DW_AT_upper_bound)
+                                        .and_then(|v| v.udata_value())
+                                        .map(|u| u + 1)
+                                });
+                        }
+                    }
+                }
+            }
+            let total = size.or_else(|| Some(esize? * count?));
+            (
+                format!(
+                    "{elem}[{}]",
+                    count.map(|c| c.to_string()).unwrap_or_default()
+                ),
+                total,
+            )
+        }
+        gimli::DW_TAG_structure_type => (format!("struct {}", named.unwrap_or_default()), size),
+        gimli::DW_TAG_union_type => (format!("union {}", named.unwrap_or_default()), size),
+        gimli::DW_TAG_enumeration_type => (format!("enum {}", named.unwrap_or_default()), size),
+        gimli::DW_TAG_subroutine_type => ("function".into(), None),
+        _ => (named.unwrap_or_else(|| "?".into()), size),
     }
 }
