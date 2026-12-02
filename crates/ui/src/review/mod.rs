@@ -559,7 +559,12 @@ impl ReviewViewState {
                 if let Some(feed) = feed {
                     feed::apply_deleted_revision(feed, deleted, latest);
                 }
-                Activity::new(ActivityKind::Done, format!("Deleted rev {deleted}"))
+                let now = if latest == 0 {
+                    "No revisions remain".to_string()
+                } else {
+                    format!("Rev {latest} is now the latest")
+                };
+                Activity::new(ActivityKind::Done, format!("Deleted rev {deleted}")).with_detail(now)
             }
             ReviewMutationOutcome::ToastErr(msg) => Activity::new(ActivityKind::Warn, msg),
             ReviewMutationOutcome::StaleApprove(err) => {
@@ -903,6 +908,17 @@ mod tests {
         assert_eq!(pr.link.as_deref(), Some("https://github.com/o/r/pull/12"));
         assert!(pr.opens());
         assert_eq!(state.last_published_branch.as_deref(), Some("petard/fix"));
+
+        let deleted = state.apply_mutation_outcome(
+            ReviewMutationOutcome::DeletedLast {
+                deleted: 5,
+                latest: 4,
+            },
+            None,
+        );
+        assert_eq!(deleted.kind, ActivityKind::Done);
+        assert_eq!(deleted.text, "Deleted rev 5");
+        assert_eq!(deleted.detail.as_deref(), Some("Rev 4 is now the latest"));
 
         let failed = state.apply_mutation_outcome(
             ReviewMutationOutcome::ToastErr("Commit failed".into()),
