@@ -1604,7 +1604,7 @@ async fn content_put_keeps_bom_crlf_and_unknown_keys_and_checks_the_etag() {
 #[cfg(unix)]
 #[tokio::test]
 async fn content_put_refuses_to_write_through_a_symlink() {
-    let root = fixture_repo("symlink");
+    let root = fixture_repo("symlink-put");
     std::os::unix::fs::symlink(root.join("AGENTS.md"), root.join(".cursor/rules/link.mdc"))
         .unwrap();
     let (state, _rx) = state_with(Some(&root), "local").await;

@@ -8,6 +8,7 @@
 //! drag-and-drop file attachment, large multi-line paste conversion, `@` mention attachment,
 //! cross-tab `Ask Agent` extraction, and prompt/attachment serialization.
 
+use super::client::OutgoingAttachment;
 use super::palette;
 use crate::theme::Tokens;
 use eframe::egui::{
@@ -16,6 +17,7 @@ use eframe::egui::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Multi-line pastes exceeding this many lines are converted into a compact snippet chip.
 pub const PASTE_SNIPPET_LINE_THRESHOLD: usize = 12;
@@ -35,6 +37,8 @@ pub enum ChipKind {
     Target,
     /// Code selection excerpt (`⌖ file :start–end`) rendered in violet tint.
     Selection,
+    /// A picture sent to the model (pasted, dropped or picked).
+    Image,
 }
 
 impl ChipKind {
@@ -59,12 +63,13 @@ impl ChipKind {
             ChipKind::ReviewRev => "rev",
             ChipKind::Target => "target",
             ChipKind::Selection => "sel",
+            ChipKind::Image => "image",
         }
     }
 
     pub fn accent(self, _t: &Tokens) -> Color32 {
         match self {
-            ChipKind::File | ChipKind::Region => palette::TEAL_TEXT,
+            ChipKind::File | ChipKind::Region | ChipKind::Image => palette::TEAL_TEXT,
             ChipKind::MemoryRange | ChipKind::Target => palette::AMBER_TEXT,
             ChipKind::Symbol | ChipKind::IrNode | ChipKind::Selection => palette::VIOLET_TEXT,
             ChipKind::ReviewRev => palette::GREEN_TEXT,
@@ -78,6 +83,38 @@ pub struct ContextChip {
     pub label: String,
     pub detail: String,
     pub payload: String,
+    /// A real file or image sent as an `attachments[]` entry instead of prompt text.
+    pub attachment: Option<OutgoingAttachment>,
+}
+
+/// Composer-side attachment limits (the host enforces the same ones).
+pub const MAX_ATTACHMENTS: usize = 8;
+pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_FILE_BYTES: usize = 256 * 1024;
+
+/// Image media type from magic bytes (PNG, JPEG, GIF, WebP).
+pub fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+pub fn human_bytes(n: usize) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MiB", n as f64 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{:.1} KiB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
 }
 
 impl ContextChip {
@@ -89,6 +126,7 @@ impl ContextChip {
             detail: payload.clone(),
             label,
             payload,
+            attachment: None,
         }
     }
 
@@ -103,6 +141,7 @@ impl ContextChip {
             label: label.into(),
             detail: detail.into(),
             payload: payload.into(),
+            attachment: None,
         }
     }
 
@@ -135,16 +174,109 @@ impl ContextChip {
         })
     }
 
-    /// Builds a `File` chip from a dropped file path.
-    pub fn from_dropped_path(path: &Path) -> Self {
-        let full = path.display().to_string();
-        let label = path
+    /// A chip that sends `att` as a real attachment.
+    pub fn from_attachment(att: OutgoingAttachment) -> Self {
+        let label = att.label();
+        let (kind, detail) = match &att {
+            OutgoingAttachment::WorkspaceFile { path } => {
+                (ChipKind::File, format!("{path} (workspace file)"))
+            }
+            OutgoingAttachment::File {
+                media_type, data, ..
+            } => (
+                ChipKind::File,
+                format!(
+                    "{label} · {media_type} · {} (from disk)",
+                    human_bytes(data.len())
+                ),
+            ),
+            OutgoingAttachment::Image {
+                media_type, data, ..
+            } => (
+                ChipKind::Image,
+                format!("{label} · {media_type} · {}", human_bytes(data.len())),
+            ),
+        };
+        Self {
+            kind,
+            payload: label.clone(),
+            label,
+            detail,
+            attachment: Some(att),
+        }
+    }
+
+    /// A chip for a file's bytes: an image (PNG, JPEG, GIF, WebP up to 4 MiB) or a file up to
+    /// 256 KiB. `Err` explains why it cannot be attached.
+    pub fn from_file_bytes(name: &str, bytes: Vec<u8>) -> Result<Self, String> {
+        let label = Path::new(name)
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or(&full)
+            .unwrap_or(name)
             .to_string();
-        Self::with_detail(ChipKind::File, label, full.clone(), full)
+        if let Some(media_type) = sniff_image(&bytes) {
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return Err(format!("{label} is larger than 4 MiB"));
+            }
+            return Ok(Self::from_attachment(OutgoingAttachment::Image {
+                label,
+                media_type: media_type.into(),
+                data: Arc::new(bytes),
+            }));
+        }
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(format!("{label} is larger than 256 KiB"));
+        }
+        let media_type = if std::str::from_utf8(&bytes).is_ok() && !bytes.contains(&0) {
+            "text/plain"
+        } else {
+            "application/octet-stream"
+        };
+        Ok(Self::from_attachment(OutgoingAttachment::File {
+            label,
+            media_type: media_type.into(),
+            data: Arc::new(bytes),
+        }))
+    }
+
+    /// A chip for a dropped or picked file. Files inside `workspace_root` go by their
+    /// project path (the host reads them in place); others are read and uploaded.
+    pub fn from_dropped_path(path: &Path, workspace_root: Option<&Path>) -> Result<Self, String> {
+        if let Some(rel) = workspace_root.and_then(|root| workspace_rel(root, path)) {
+            return Ok(Self::from_attachment(OutgoingAttachment::WorkspaceFile {
+                path: rel,
+            }));
+        }
+        let name = path.display().to_string();
+        let meta = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{name} is not a file"));
+        }
+        if meta.len() as usize > MAX_IMAGE_BYTES {
+            return Err(format!("{name} is larger than 4 MiB"));
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
+        Self::from_file_bytes(&name, bytes)
+    }
+
+    /// A chip for a clipboard picture (`rgba` is straight RGBA, `width` x `height`), encoded
+    /// as PNG.
+    pub fn from_clipboard_image(
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        n: usize,
+    ) -> Result<Self, String> {
+        let png = encode_png(rgba, width, height).ok_or("could not read the clipboard image")?;
+        if png.len() > MAX_IMAGE_BYTES {
+            return Err("the pasted image is larger than 4 MiB".into());
+        }
+        Ok(Self::from_attachment(OutgoingAttachment::Image {
+            label: format!("pasted-image-{n}.png"),
+            media_type: "image/png".into(),
+            data: Arc::new(png),
+        }))
     }
 
     /// Converts a large multi-line paste (> `PASTE_SNIPPET_LINE_THRESHOLD` lines) into a chip.
@@ -187,7 +319,14 @@ impl ContextChip {
         } else {
             row_label.trim()
         };
-        Some(Self::with_detail(kind, label, rest.trim(), trimmed))
+        let mut chip = Self::with_detail(kind, label, rest.trim(), trimmed);
+        let path = rest.trim();
+        if kind == ChipKind::File && !path.is_empty() && !path.contains(char::is_whitespace) {
+            chip.attachment = Some(OutgoingAttachment::WorkspaceFile {
+                path: path.to_string(),
+            });
+        }
+        Some(chip)
     }
 
     /// Extracts a structured `MemoryRange` or `ReviewRev` chip from cross-tab `Ask Agent` text.
@@ -242,6 +381,29 @@ impl ContextChip {
     }
 }
 
+/// `path` relative to `root` with `/` separators, when it lies inside `root`.
+pub fn workspace_rel(root: &Path, path: &Path) -> Option<String> {
+    let root = root.canonicalize().ok()?;
+    let full = path.canonicalize().ok()?;
+    let rel = full.strip_prefix(&root).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// PNG bytes for a straight-alpha RGBA buffer.
+pub fn encode_png(rgba: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || rgba.len() != width * height * 4 {
+        return None;
+    }
+    let img = image::RgbaImage::from_raw(width as u32, height as u32, rgba.to_vec())?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
 fn is_hex_addr(s: &str) -> bool {
     let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) else {
         return false;
@@ -287,6 +449,27 @@ impl ChipShelf {
         self.chips.clear();
     }
 
+    /// Chips that travel as real attachments.
+    pub fn outgoing(&self) -> Vec<OutgoingAttachment> {
+        self.chips
+            .iter()
+            .filter_map(|c| c.attachment.clone())
+            .collect()
+    }
+
+    pub fn attachment_count(&self) -> usize {
+        self.chips.iter().filter(|c| c.attachment.is_some()).count()
+    }
+
+    /// Adds an attachment chip unless the per-message limit is reached (`Err` says so).
+    pub fn push_attachment(&mut self, chip: ContextChip) -> Result<(), String> {
+        if chip.attachment.is_some() && self.attachment_count() >= MAX_ATTACHMENTS {
+            return Err(format!("at most {MAX_ATTACHMENTS} attachments per message"));
+        }
+        self.push(chip);
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         self.chips.len()
     }
@@ -316,11 +499,12 @@ impl ChipShelf {
     /// Formats attached chips together with `user_text` for send/queue/steer delivery.
     pub fn format_for_prompt(&self, user_text: &str) -> String {
         let trimmed = user_text.trim();
-        if self.chips.is_empty() {
+        if self.chips.iter().all(|c| c.attachment.is_some()) {
             return trimmed.to_string();
         }
         let mut lines = Vec::with_capacity(self.chips.len() + 2);
-        for chip in &self.chips {
+        // Attachment chips travel as `attachments[]`, not as prompt text.
+        for chip in self.chips.iter().filter(|c| c.attachment.is_none()) {
             if chip.payload.contains('\n') {
                 lines.push(format!(
                     "[attached {}: {}]\n```\n{}\n```",
@@ -394,6 +578,10 @@ impl ChipShelf {
                                 palette::GlyphIcon::Target,
                                 palette::VIOLET_TEXT,
                             );
+                        } else if chip.kind == ChipKind::Image {
+                            let (ic_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                            paint_image_glyph(ui.painter(), ic_r.center(), accent);
                         } else if chip.kind != ChipKind::File {
                             ui.label(
                                 RichText::new(chip.kind.tag())
@@ -414,7 +602,11 @@ impl ChipShelf {
                             ui.allocate_exact_size(Vec2::splat(12.0), Sense::click());
                         let x_resp = x_resp
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Remove attached context");
+                            .on_hover_text(if chip.attachment.is_some() {
+                                "Remove attachment"
+                            } else {
+                                "Remove attached context"
+                            });
                         if ui.is_rect_visible(x_r) {
                             let x_col = if x_resp.hovered() {
                                 palette::TEXT_HEADING
@@ -440,6 +632,26 @@ impl ChipShelf {
             self.remove(idx);
         }
     }
+}
+
+/// A small picture glyph (frame, sun, hill) for image chips.
+pub fn paint_image_glyph(p: &egui::Painter, c: egui::Pos2, col: Color32) {
+    let r = egui::Rect::from_center_size(c, Vec2::new(11.0, 9.0));
+    p.rect_stroke(
+        r,
+        CornerRadius::same(2),
+        egui::Stroke::new(1.1_f32, col),
+        egui::StrokeKind::Inside,
+    );
+    p.circle_filled(r.left_top() + Vec2::new(3.4, 3.0), 1.1, col);
+    p.add(egui::Shape::line(
+        vec![
+            r.left_bottom() + Vec2::new(1.5, -1.5),
+            r.center() + Vec2::new(-0.5, 0.8),
+            r.right_bottom() + Vec2::new(-1.5, -1.5),
+        ],
+        egui::Stroke::new(1.1_f32, col),
+    ));
 }
 
 #[cfg(test)]
@@ -491,6 +703,65 @@ mod tests {
     }
 
     #[test]
+    fn attachment_chips_travel_as_attachments_not_prompt_text() {
+        let mut shelf = ChipShelf::default();
+        let png = b"\x89PNG\r\n\x1a\n....".to_vec();
+        let img = ContextChip::from_file_bytes("C:/shots/crash.png", png.clone()).unwrap();
+        assert_eq!(img.kind, ChipKind::Image);
+        assert_eq!(img.label, "crash.png");
+        shelf.push_attachment(img).unwrap();
+        let txt = ContextChip::from_file_bytes("notes.txt", b"guard the loop".to_vec()).unwrap();
+        assert_eq!(txt.kind, ChipKind::File);
+        shelf.push_attachment(txt).unwrap();
+        let ws = ContextChip::from_mention_pick("bugsum.c", "[file src/bugsum.c]").unwrap();
+        assert_eq!(
+            ws.attachment,
+            Some(OutgoingAttachment::WorkspaceFile {
+                path: "src/bugsum.c".into()
+            })
+        );
+        shelf.push(ws);
+        shelf.push(ContextChip::new(
+            ChipKind::MemoryRange,
+            "0x10..0x20",
+            "0x10..0x20",
+        ));
+
+        let out = shelf.outgoing();
+        assert_eq!(out.len(), 3);
+        let json = out[0].to_json();
+        assert_eq!(json["kind"], "image");
+        assert_eq!(json["encoding"], "base64");
+        assert_eq!(
+            super::super::client::base64_decode(json["data"].as_str().unwrap()).unwrap(),
+            png
+        );
+        assert_eq!(out[2].to_json()["kind"], "workspace_file");
+
+        // Only the non-attachment chip is written into the prompt.
+        let prompt = shelf.format_for_prompt("look");
+        assert!(prompt.contains("[attached mem: 0x10..0x20]"));
+        assert!(!prompt.contains("crash.png") && !prompt.contains("bugsum.c"));
+
+        // Limits.
+        assert!(
+            ContextChip::from_file_bytes("big.log", vec![b'a'; MAX_FILE_BYTES + 1])
+                .unwrap_err()
+                .contains("256 KiB")
+        );
+        for i in 0..MAX_ATTACHMENTS {
+            let _ = shelf.push_attachment(
+                ContextChip::from_file_bytes(&format!("f{i}.txt"), b"x".to_vec()).unwrap(),
+            );
+        }
+        assert_eq!(shelf.attachment_count(), MAX_ATTACHMENTS);
+        assert!(shelf
+            .push_attachment(ContextChip::from_file_bytes("one-more.txt", b"x".to_vec()).unwrap())
+            .unwrap_err()
+            .contains("at most 8"));
+    }
+
+    #[test]
     fn paste_drop_mention_and_ask_agent_create_structured_chips() {
         // Short paste stays inline; >12-line paste becomes a snippet chip.
         assert!(ContextChip::from_pasted_snippet("line1\nline2").is_none());
@@ -502,10 +773,8 @@ mod tests {
         assert_eq!(snippet.kind, ChipKind::File);
         assert_eq!(snippet.label, "snippet (15 lines)");
 
-        // Dropped file path.
-        let dropped = ContextChip::from_dropped_path(Path::new("/tmp/target.bin"));
-        assert_eq!(dropped.kind, ChipKind::File);
-        assert_eq!(dropped.label, "target.bin");
+        // Dropped file path (missing file: a clear error, no chip).
+        assert!(ContextChip::from_dropped_path(Path::new("/no/such/target.bin"), None).is_err());
 
         // Mention pick.
         let mention = ContextChip::from_mention_pick("main", "[symbol main]").expect("sym chip");

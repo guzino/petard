@@ -357,6 +357,37 @@ async fn model_round(
     out
 }
 
+/// Images to send with each user message (vision models only): the newest
+/// `MAX_IMAGES_PER_REQUEST` across the thread, keyed by chat message id.
+fn thread_images(
+    root: Option<&std::path::Path>,
+    history: &[ChatMessage],
+    vision: bool,
+) -> std::collections::HashMap<u64, Vec<provider::ImagePart>> {
+    let mut out = std::collections::HashMap::new();
+    let Some(root) = root.filter(|_| vision) else {
+        return out;
+    };
+    let mut budget = crate::attachments::MAX_IMAGES_PER_REQUEST;
+    for msg in history.iter().rev().filter(|m| m.role == "user") {
+        if budget == 0 {
+            break;
+        }
+        let mut parts: Vec<provider::ImagePart> = msg
+            .attachments
+            .iter()
+            .filter(|a| a.is_image())
+            .filter_map(|a| crate::attachments::image_part(root, a))
+            .collect();
+        parts.truncate(budget);
+        budget -= parts.len();
+        if !parts.is_empty() {
+            out.insert(msg.id, parts);
+        }
+    }
+    out
+}
+
 /// Assistant chat text the host wrote itself (turn placeholders and tool-count fallbacks).
 /// Replaying it would show the model past "answers" that never came from a model.
 /// A real `Turn failed` line is kept only when the turn status is `error`.
@@ -375,10 +406,18 @@ fn is_host_synthesized_reply(text: &str) -> bool {
 /// Prior chat turns for the next model request: tool calls and tool results, not only
 /// the assistant's final sentence. Host tool-count lines are omitted. `Turn failed`
 /// is included only when that turn's status is `error`.
-fn replay_prior_turns(messages: &mut Vec<ChatMsg>, prior: &[ChatMessage]) {
+fn replay_prior_turns(
+    messages: &mut Vec<ChatMsg>,
+    prior: &[ChatMessage],
+    images: &std::collections::HashMap<u64, Vec<provider::ImagePart>>,
+) {
     for msg in prior {
         if msg.role == "user" {
-            messages.push(ChatMsg::user(msg.model_text().to_string()));
+            let imgs = images.get(&msg.id).cloned().unwrap_or_default();
+            messages.push(ChatMsg::user_with_images(
+                msg.model_text().to_string(),
+                imgs,
+            ));
             continue;
         }
         if msg.role != "assistant" {
@@ -424,6 +463,7 @@ fn replay_prior_turns(messages: &mut Vec<ChatMsg>, prior: &[ChatMessage]) {
                 tool_calls: Some(Value::Array(calls)),
                 tool_call_id: None,
                 name: None,
+                images: Vec::new(),
             });
             for (i, step) in steps.iter().enumerate() {
                 let id = if step.id.is_empty() {
@@ -1364,8 +1404,23 @@ async fn model_turn_inner(
     messages.push(ChatMsg::system(sys));
     // Drop the in-progress assistant placeholder. `user_text` is appended below.
     let prior = history.len().saturating_sub(1);
-    replay_prior_turns(&mut messages, &history[..prior]);
-    messages.push(ChatMsg::user(user_text.to_string()));
+    let mut images = thread_images(
+        workspace_path.as_deref().map(std::path::Path::new),
+        &history,
+        cfg.supports_vision(),
+    );
+    // The current message's images ride on `user_text` below, not on its history copy.
+    let current_images = history
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .and_then(|m| images.remove(&m.id))
+        .unwrap_or_default();
+    replay_prior_turns(&mut messages, &history[..prior], &images);
+    messages.push(ChatMsg::user_with_images(
+        user_text.to_string(),
+        current_images,
+    ));
 
     let mut stats = TurnStats {
         context_pack_chars: pack_chars,
@@ -4789,6 +4844,7 @@ mod tests {
                 }])),
                 tool_call_id: None,
                 name: None,
+                images: Vec::new(),
             },
             reasoning: Some("Checking why composer shifted.".into()),
             usage: None,

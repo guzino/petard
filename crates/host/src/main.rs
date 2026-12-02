@@ -3,6 +3,7 @@
 
 //! Petard agent host: session, stub/model turns (H2), project mounts, chat → MCP tools.
 
+mod attachments;
 mod context_index;
 mod exec_test;
 mod facts;
@@ -251,6 +252,9 @@ pub(crate) struct ChatMessage {
     /// Optional code selection card attached to a user turn (`⌖ Selection · path :start–end`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<ChatSelectionAttachment>,
+    /// Files and images sent with a user turn (metadata only; bytes live in the project).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<attachments::ChatAttachment>,
 }
 
 impl ChatMessage {
@@ -284,6 +288,7 @@ impl ChatMessage {
             delegations: Vec::new(),
             reply_to: None,
             selection: None,
+            attachments: Vec::new(),
         }
     }
 }
@@ -983,6 +988,7 @@ impl HostState {
             delegations: Vec::new(),
             reply_to: None,
             selection: None,
+            attachments: Vec::new(),
         });
         id
     }
@@ -1990,17 +1996,51 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
         );
     }
 
+    // Attachments: validated and staged in the project before anything is recorded, so a
+    // rejected file leaves no user message behind and the composer keeps its draft.
+    let attached = match body.get("attachments") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(raw) => {
+            let root = match st.project.as_ref() {
+                Some(p) => std::path::PathBuf::from(&p.workspace_path),
+                None => return (400, json!({ "ok": false, "error": "no_project" })),
+            };
+            match attachments::accept(&root, raw) {
+                Ok(list) => {
+                    turn_text.push_str(&attachments::model_text(
+                        &root,
+                        &list,
+                        st.model.supports_vision(),
+                    ));
+                    list
+                }
+                Err(e) => {
+                    return (
+                        400,
+                        json!({
+                            "ok": false,
+                            "error": "attachment_rejected",
+                            "message": e.message,
+                            "index": e.index,
+                        }),
+                    )
+                }
+            }
+        }
+    };
+
     let model_ready = st.model.ready();
     let user_msg_id = st.push_chat_msg("user", text.clone(), None, None);
     if let Some(m) = st.chat_msg_mut(user_msg_id) {
         if let Some(x) = &expansion {
             m.command = Some(x.summary());
             m.expanded_text = Some(turn_text.clone());
-        } else if reply_to.is_some() || selection.is_some() {
+        } else if reply_to.is_some() || selection.is_some() || !attached.is_empty() {
             m.expanded_text = Some(turn_text.clone());
         }
         m.reply_to = reply_to;
         m.selection = selection;
+        m.attachments = attached;
     }
     let assistant_msg_id = push_turn_placeholder(&mut st, model_ready);
     if !spawn_chat_turn_locked(&mut st, state, turn_text, Some(assistant_msg_id)) {
@@ -2037,6 +2077,45 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
         obj.insert("rev".into(), json!(rev));
     }
     (200, out)
+}
+
+/// `GET /chat/attachment?id=att-...`: the bytes of a file or image sent with a chat message
+/// (base64 JSON). Only attachments recorded on a message in the active thread are served.
+async fn handle_chat_attachment(state: &Arc<Mutex<HostState>>, query: &str) -> (u16, Value) {
+    let Some(id) = query_param(query, "id").filter(|s| !s.is_empty()) else {
+        return (400, json!({ "ok": false, "error": "id required" }));
+    };
+    let (meta, root) = {
+        let st = state.lock().await;
+        let meta = st
+            .chat
+            .iter()
+            .flat_map(|m| m.attachments.iter())
+            .find(|a| a.id == id)
+            .cloned();
+        let root = st
+            .project
+            .as_ref()
+            .map(|p| std::path::PathBuf::from(&p.workspace_path));
+        (meta, root)
+    };
+    let (Some(meta), Some(root)) = (meta, root) else {
+        return (404, json!({ "ok": false, "error": "not_found" }));
+    };
+    match attachments::read_bytes(&root, &meta) {
+        Some(bytes) => (
+            200,
+            json!({
+                "ok": true,
+                "id": meta.id,
+                "label": meta.label,
+                "media_type": meta.media_type,
+                "bytes": bytes.len(),
+                "data": attachments::base64_encode(&bytes),
+            }),
+        ),
+        None => (410, json!({ "ok": false, "error": "gone", "id": meta.id })),
+    }
 }
 
 /// `POST /chat/clear`: starts a fresh thread in the active project (composer `New` / `/new`).
@@ -2686,6 +2765,8 @@ fn urlencoding_decode(s: &str) -> String {
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// `POST /chat` carries base64 attachments (8 MiB of files is about 10.7 MiB encoded).
+const MAX_CHAT_BODY_BYTES: usize = 12 * 1024 * 1024;
 
 /// Reads HTTP request headers up to `\r\n\r\n`, returning `(head_bytes, body_prefix)`.
 /// Returns `Ok(None)` if the peer closed before sending any bytes.
@@ -4007,7 +4088,11 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         stream,
         body_prefix,
         content_length.unwrap_or(0),
-        MAX_JSON_BODY_BYTES,
+        if method == "POST" && path == "/chat" {
+            MAX_CHAT_BODY_BYTES
+        } else {
+            MAX_JSON_BODY_BYTES
+        },
     )
     .await
     {
@@ -4090,6 +4175,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
             let id = p.trim_start_matches("/projects/");
             handle_project_delete(&state, id).await
         }
+        ("GET", "/chat/attachment") => handle_chat_attachment(&state, &query).await,
         ("GET", "/chat") => {
             let since_rev = query_param(&query, "since_rev").and_then(|s| s.parse::<u64>().ok());
             let snap = {

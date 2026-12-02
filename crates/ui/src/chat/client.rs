@@ -155,6 +155,156 @@ pub struct ChatReplyQuote {
     pub msg_id: Option<String>,
 }
 
+/// A file or image recorded on a user message (`GET /api/chat`, issue #173).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatAttachmentMeta {
+    pub id: String,
+    /// `workspace_file` | `file` | `image`.
+    pub kind: String,
+    pub label: String,
+    pub media_type: String,
+    pub bytes: u64,
+    pub path: Option<String>,
+    pub staged: Option<String>,
+}
+
+impl ChatAttachmentMeta {
+    pub fn is_image(&self) -> bool {
+        self.media_type.starts_with("image/")
+    }
+}
+
+/// An attachment the composer sends with `POST /api/chat`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutgoingAttachment {
+    /// A file in the project, by project-relative path (the host reads it in place).
+    WorkspaceFile { path: String },
+    /// A file from outside the project.
+    File {
+        label: String,
+        media_type: String,
+        data: Arc<Vec<u8>>,
+    },
+    Image {
+        label: String,
+        media_type: String,
+        data: Arc<Vec<u8>>,
+    },
+}
+
+impl OutgoingAttachment {
+    pub fn label(&self) -> String {
+        match self {
+            Self::WorkspaceFile { path } => path.rsplit('/').next().unwrap_or(path).to_string(),
+            Self::File { label, .. } | Self::Image { label, .. } => label.clone(),
+        }
+    }
+
+    pub fn bytes(&self) -> Option<usize> {
+        match self {
+            Self::WorkspaceFile { .. } => None,
+            Self::File { data, .. } | Self::Image { data, .. } => Some(data.len()),
+        }
+    }
+
+    /// The `attachments[]` entry for `POST /api/chat`.
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::WorkspaceFile { path } => json!({ "kind": "workspace_file", "path": path }),
+            Self::File {
+                label,
+                media_type,
+                data,
+            } => json!({
+                "kind": "file",
+                "label": label,
+                "media_type": media_type,
+                "encoding": "base64",
+                "data": base64_encode(data),
+            }),
+            Self::Image {
+                label,
+                media_type,
+                data,
+            } => json!({
+                "kind": "image",
+                "label": label,
+                "media_type": media_type,
+                "encoding": "base64",
+                "data": base64_encode(data),
+            }),
+        }
+    }
+
+    /// What the local echo of the user message shows until the host answers.
+    pub fn local_meta(&self) -> ChatAttachmentMeta {
+        let (kind, media_type, path) = match self {
+            Self::WorkspaceFile { path } => ("workspace_file", String::new(), Some(path.clone())),
+            Self::File { media_type, .. } => ("file", media_type.clone(), None),
+            Self::Image { media_type, .. } => ("image", media_type.clone(), None),
+        };
+        ChatAttachmentMeta {
+            id: String::new(),
+            kind: kind.into(),
+            label: self.label(),
+            media_type,
+            bytes: self.bytes().unwrap_or(0) as u64,
+            path,
+            staged: None,
+        }
+    }
+}
+
+/// Standard base64 with padding (attachment upload).
+pub fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | *chunk.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Standard base64 decode (attachment download); `None` on bad input.
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct ChatSelectionAttachment {
     pub path: String,
@@ -206,6 +356,9 @@ pub struct ChatMessage {
     /// Optional code selection card rendered above a user bubble.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub selection: Option<ChatSelectionAttachment>,
+    /// Files and images sent with this user message.
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub attachments: Vec<ChatAttachmentMeta>,
 }
 
 impl Default for ChatMessage {
@@ -241,6 +394,7 @@ impl ChatMessage {
             delegations: Vec::new(),
             reply_to: None,
             selection: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -301,6 +455,8 @@ pub struct ChatState {
     pub sending: bool,
     /// Text of a send the host refused, so the composer can restore it.
     pub rejected_draft: Option<String>,
+    /// Attachments of a send the host refused, restored to the composer with the draft.
+    pub rejected_attachments: Option<Vec<OutgoingAttachment>>,
     /// One-line outcome of a steer the composer should show (taken once).
     pub steer_notice: Option<String>,
 }
@@ -396,6 +552,9 @@ struct ActionBody {
     ok: Option<bool>,
     #[serde(default)]
     error: Option<String>,
+    /// Human-readable detail (`attachment_rejected`).
+    #[serde(default)]
+    message: Option<String>,
     #[serde(default)]
     last_error: Option<String>,
     #[serde(default)]
@@ -1035,16 +1194,80 @@ fn close_result(code: u16, value: &Value) -> Result<(), String> {
 }
 
 pub fn send_message(slot: Arc<Mutex<ChatState>>, message: String) {
-    send_message_with_meta(slot, message, None, None);
+    send_message_with_meta(slot, message, None, None, Vec::new());
 }
+
+/// Entries of a project directory (`GET /api/host/workspace/list?path=`).
+pub fn list_workspace_dir(rel: &str) -> Result<Vec<Value>, String> {
+    let q = format!("path={}", percent_encode(rel));
+    let v = get_json(
+        &format!("/api/host/workspace/list?{q}"),
+        &format!("/workspace/list?{q}"),
+    )?;
+    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(v
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("could not list the folder")
+            .to_string());
+    }
+    Ok(v.get("entries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// Bytes of an attachment sent earlier (`GET /api/chat/attachment?id=`).
+pub fn fetch_attachment(id: &str) -> Result<Vec<u8>, String> {
+    let q = format!("id={}", percent_encode(id));
+    let v = get_json(
+        &format!("/api/chat/attachment?{q}"),
+        &format!("/chat/attachment?{q}"),
+    )
+    .map_err(|e| {
+        if e.contains("410") {
+            "The attachment is no longer in the project.".to_string()
+        } else if e.contains("404") {
+            "This attachment is not in the current chat.".to_string()
+        } else {
+            e
+        }
+    })?;
+    match v.get("data").and_then(Value::as_str) {
+        Some(data) => base64_decode(data).ok_or_else(|| "attachment data is corrupt".to_string()),
+        None => Err(match v.get("error").and_then(Value::as_str) {
+            Some("gone") => "The attachment is no longer in the project.".to_string(),
+            Some(e) => e.to_string(),
+            None => "attachment unavailable".to_string(),
+        }),
+    }
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The text sent when the user attaches files without typing anything.
+pub const ATTACHMENT_ONLY_MESSAGE: &str = "(see attached)";
 
 pub fn send_message_with_meta(
     slot: Arc<Mutex<ChatState>>,
     message: String,
     reply_to: Option<ChatReplyQuote>,
     selection: Option<ChatSelectionAttachment>,
+    attachments: Vec<OutgoingAttachment>,
 ) {
-    let message = message.trim().to_string();
+    let mut message = message.trim().to_string();
+    if message.is_empty() && !attachments.is_empty() {
+        message = ATTACHMENT_ONLY_MESSAGE.to_string();
+    }
     if message.is_empty() {
         return;
     }
@@ -1058,6 +1281,7 @@ pub fn send_message_with_meta(
                 let mut user_msg = ChatMessage::local("user", &message);
                 user_msg.reply_to = reply_to.clone();
                 user_msg.selection = selection.clone();
+                user_msg.attachments = attachments.iter().map(|a| a.local_meta()).collect();
                 g.messages.push(user_msg);
                 g.messages
                     .push(ChatMessage::local("assistant", SENDING_PLACEHOLDER));
@@ -1069,6 +1293,14 @@ pub fn send_message_with_meta(
             if let Some(sel) = selection {
                 body["selection"] = serde_json::to_value(sel).unwrap_or(Value::Null);
             }
+            if !attachments.is_empty() {
+                body["attachments"] = Value::Array(
+                    attachments
+                        .iter()
+                        .map(OutgoingAttachment::to_json)
+                        .collect(),
+                );
+            }
             let result = post_once("/api/chat", "/chat", Some(body));
             if let Ok(mut g) = slot.lock() {
                 g.sending = false;
@@ -1076,6 +1308,9 @@ pub fn send_message_with_meta(
                     Ok((code, value)) => {
                         if code >= 400 {
                             g.rejected_draft = Some(message.clone());
+                            if !attachments.is_empty() {
+                                g.rejected_attachments = Some(attachments.clone());
+                            }
                         }
                         apply_action(&mut g, code, value);
                         drop(g);
@@ -1084,6 +1319,9 @@ pub fn send_message_with_meta(
                     Err(e) => {
                         g.action_error = Some(format!("send failed: {e}"));
                         g.rejected_draft = Some(message.clone());
+                        if !attachments.is_empty() {
+                            g.rejected_attachments = Some(attachments.clone());
+                        }
                         if let Some(last) = g.messages.last_mut() {
                             if last.role == "assistant" {
                                 last.text = format!("Send failed: {e}");
@@ -1206,7 +1444,10 @@ fn apply_action(state: &mut ChatState, code: u16, value: Value) {
         Ok(body) => {
             state.reachable = true;
             let rejected = code >= 400 || body.ok == Some(false);
-            let err = body.error.or(body.last_error);
+            let err = match (body.error.as_deref(), body.message) {
+                (Some("attachment_rejected"), Some(m)) => Some(format!("Attachment rejected: {m}")),
+                (_, _) => body.error.or(body.last_error),
+            };
             state.action_error = if rejected {
                 Some(
                     err.map(|e| rejection_text(&e))

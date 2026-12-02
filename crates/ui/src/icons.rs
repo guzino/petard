@@ -76,6 +76,55 @@ pub fn paint_folder_icon(painter: &Painter, center: Pos2, color: Color32) {
 
 /// Paints a crisp hollow geometric checkmark centered at `center` (1.5 pt stroke) for brief
 /// in-place copy confirmation.
+/// A 9x11 pt page with a folded corner (files in pickers and chips).
+pub fn paint_file_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let page = Rect::from_center_size(center, Vec2::new(9.0, 11.0));
+    let fold = 2.8;
+    painter.add(Shape::closed_line(
+        vec![
+            page.left_top(),
+            Pos2::new(page.right() - fold, page.top()),
+            Pos2::new(page.right(), page.top() + fold),
+            page.right_bottom(),
+            page.left_bottom(),
+        ],
+        Stroke::new(1.2_f32, color),
+    ));
+}
+
+/// A paperclip (the composer's Attach button), about 9x14 pt.
+pub fn paint_paperclip_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.3_f32, color);
+    let arc = |c: Pos2, r: f32, from: f32, to: f32| -> Vec<Pos2> {
+        (0..=10)
+            .map(|i| {
+                let a = from + (to - from) * i as f32 / 10.0;
+                Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
+            })
+            .collect()
+    };
+    let pi = std::f32::consts::PI;
+    // Outer loop: up the right side, round the top, down the left, round the bottom.
+    let top = Pos2::new(center.x, center.y - 3.5);
+    let bottom = Pos2::new(center.x, center.y + 3.5);
+    let mut pts = vec![Pos2::new(center.x + 3.0, center.y + 2.0)];
+    pts.push(Pos2::new(center.x + 3.0, top.y));
+    pts.extend(arc(top, 3.0, 0.0, -pi));
+    pts.push(Pos2::new(center.x - 3.0, bottom.y));
+    pts.extend(
+        arc(bottom, 3.0, pi, 0.0)
+            .into_iter()
+            .map(|p| p + Vec2::new(0.0, 0.0)),
+    );
+    painter.add(Shape::line(pts, stroke));
+    // Inner wire.
+    let mut inner = vec![Pos2::new(center.x + 1.5, center.y - 3.0)];
+    inner.push(Pos2::new(center.x + 1.5, center.y + 3.2));
+    inner.extend(arc(Pos2::new(center.x, center.y + 3.2), 1.5, 0.0, pi));
+    inner.push(Pos2::new(center.x - 1.5, center.y - 2.0));
+    painter.add(Shape::line(inner, stroke));
+}
+
 pub fn paint_check_icon(painter: &Painter, center: Pos2, color: Color32) {
     let pts = vec![
         center + Vec2::new(-4.5, 0.2),

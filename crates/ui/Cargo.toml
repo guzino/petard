@@ -18,6 +18,10 @@ path = "src/main.rs"
 eframe = { version = "0.31", default-features = true, features = ["default_fonts", "glow", "persistence"] }
 egui = "0.31"
 egui_material_icons = "0.3.0"
+# Chat attachments (#173): clipboard images and PNG encoding. Both are already built for
+# eframe's clipboard support (egui-winit); naming them keeps the features explicit.
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 # CommonMark + GFM parser for the Facts Markdown preview (rendering is our own).
 pulldown-cmark = { version = "0.12.2", default-features = false }
 resvg = "0.45"
