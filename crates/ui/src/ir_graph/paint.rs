@@ -1050,9 +1050,10 @@ pub fn draw_selection_popover(
     let scroll_height = (max_height - POPOVER_HEADER_RESERVE - 2.0 * POPOVER_PADDING).max(40.0);
     let mut action = None;
 
+    let offset = crate::shell::keyed_popup_offset(ctx, id, &card.id);
     let shown = egui::Area::new(id)
         .order(Order::Foreground)
-        .fixed_pos(rect.min)
+        .fixed_pos(rect.min + offset)
         .constrain(true)
         .show(ctx, |ui| {
             Frame::NONE
@@ -1061,8 +1062,16 @@ pub fn draw_selection_popover(
                 .corner_radius(8)
                 .inner_margin(Margin::same(POPOVER_PADDING as i8))
                 .show(ui, |ui| {
+                    // The title band drags the popover; registered first so the close
+                    // button stays on top of it.
+                    let band = Rect::from_min_size(
+                        ui.max_rect().min - Vec2::splat(POPOVER_PADDING),
+                        Vec2::new(POPOVER_WIDTH, POPOVER_PADDING + 24.0),
+                    );
+                    crate::shell::popup_drag_handle(ui, id, band);
                     ui.set_width(POPOVER_WIDTH - 2.0 * POPOVER_PADDING - 2.0);
                     ui.horizontal(|ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
                         ui.label(
                             RichText::new(&card.display.title)
                                 .strong()

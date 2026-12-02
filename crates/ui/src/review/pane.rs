@@ -29,8 +29,8 @@ use crate::shell::{
 };
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Order, Pos2,
-    Rect, RichText, Sense, Ui, Vec2,
+    self, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Order, Pos2, Rect,
+    RichText, Sense, Ui, Vec2,
 };
 use std::sync::{Arc, Mutex};
 
@@ -981,26 +981,28 @@ fn draw_delete_last_popup(
     if !state.confirm_delete_last {
         return;
     }
-    let mut open = true;
-    let mut dismiss = false;
-    egui::Window::new("Delete last revision")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .default_width(360.0)
-        .open(&mut open)
-        .show(ui.ctx(), |ui| {
-            ui.label(
+    let can_confirm = !state.action_in_flight;
+    let modal = crate::shell::themed_modal(
+        ui.ctx(),
+        t,
+        "review_delete_last",
+        "Delete last revision",
+        420.0,
+        |ui| {
+            ui.add(
+            egui::Label::new(
                 RichText::new(
                     "Delete the latest revision in the review store? Earlier revisions, the session, and the baseline stay. The working tree is not changed.",
                 )
-                .size(12.0)
+                .size(12.5)
                 .color(t.ink),
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            )
+            .wrap(),
+        );
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let can_confirm = !state.action_in_flight;
+                let mut dismiss = false;
                 if themed_danger_button(ui, t, "Delete revision", can_confirm).clicked() {
                     actions.push(ReviewAction::DeleteLastRevision);
                     dismiss = true;
@@ -1008,9 +1010,12 @@ fn draw_delete_last_popup(
                 if themed_secondary_button(ui, t, "Cancel", true).clicked() {
                     dismiss = true;
                 }
-            });
-        });
-    state.confirm_delete_last = open && !dismiss;
+                dismiss
+            })
+            .inner
+        },
+    );
+    state.confirm_delete_last = !(modal.inner || modal.close);
 }
 
 /// Width of the header revision selector.

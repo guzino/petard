@@ -218,6 +218,14 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
 - **Popups (file viewer, thinking trace):** `SURFACE_1` card, `INSET_BG` body. Scrollable code
   uses solid (non-floating) scroll bars and an exact clip so text never paints under bars or
   outside the well; long lines scroll horizontally with a pinned line-number gutter.
+- **Dialogs:** `shell::themed_modal` (or `shell::modal_chrome` inside `modal_shell_frame` for a
+  dialog that owns its own scrim): `SHELL_BG` shell, 44 pt header with the 15 pt title and a
+  vector close X, the body in an inset `bg_island` island. Confirmations put the danger action
+  right, then Cancel. Never ship a bare egui `Window` or a bordered `bg_panel` card.
+- **Movable popups:** every dialog and popover moves by dragging its header
+  (`shell::popup_drag_handle`, offset from `popup_offset` / `keyed_popup_offset`); the header's
+  buttons stay clickable on top of the handle. Anchored popovers (graph node, memory guard)
+  return to their anchor for a new target. Settings is the one fixed dialog.
 - **Bottom bar (right corner):** the activity slot (see 8); the pending-write inspect button
   appears only at a write gate.
 

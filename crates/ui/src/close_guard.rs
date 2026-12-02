@@ -11,9 +11,7 @@ use crate::app_state::{GuardPhase, GuardSession};
 use crate::settings::StopBehavior;
 use crate::theme::Tokens;
 use crate::transport::{HostRunView, RunState, StopTargetOption};
-use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Id, Margin, Modal, RichText, Sense, Shadow, Stroke, Vec2,
-};
+use eframe::egui::{self, RichText};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardKind {
@@ -304,7 +302,7 @@ pub enum DialogAction {
 
 const DIALOG_W: f32 = 480.0;
 
-/// Paints the guard sheet (Settings-modal styling). Initial focus is on `Cancel` so Enter never
+/// Paints the guard dialog (shared app modal, movable by its header). Initial focus is on `Cancel` so Enter never
 /// destroys work by accident.
 pub fn show_dialog(
     ctx: &egui::Context,
@@ -313,122 +311,81 @@ pub fn show_dialog(
     project_name: Option<&str>,
 ) -> Option<DialogAction> {
     let mut action = None;
-    let width = (ctx.screen_rect().width() - 48.0).clamp(280.0, DIALOG_W);
     let kind = session.kind;
     let f = &session.facts;
-    let frame = Frame::NONE
-        .fill(t.bg_panel)
-        .stroke(Stroke::new(1.0_f32, t.border))
-        .corner_radius(CornerRadius::same(10))
-        .shadow(Shadow::NONE)
-        .inner_margin(Margin::ZERO);
     let busy = matches!(session.phase, GuardPhase::Stopping { .. });
-    let resp = Modal::new(Id::new("close_guard_modal"))
-        .backdrop_color(Color32::from_black_alpha(140))
-        .frame(frame)
-        .show(ctx, |ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            let (hdr, _) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::hover());
-            let heading = title(kind, project_name);
-            for dx in [0.0, 0.4] {
-                ui.painter().text(
-                    egui::pos2(hdr.left() + 18.0 + dx, hdr.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    &heading,
-                    egui::FontId::proportional(15.0),
-                    t.ink,
+    let heading = title(kind, project_name);
+    let resp = crate::shell::themed_modal(ctx, t, "close_guard", &heading, DIALOG_W, |ui| {
+        for line in lines(kind, f) {
+            let sandbox_note = line.starts_with("The sandbox keeps running");
+            let color = if sandbox_note { t.amber } else { t.ink };
+            ui.label(RichText::new(line).size(13.0).color(color));
+        }
+        let opts = options(kind, f);
+        if opts.len() > 1 {
+            ui.add_space(8.0);
+            let verb = if kind == GuardKind::Exit {
+                "When exiting:"
+            } else {
+                "When closing:"
+            };
+            ui.label(RichText::new(verb).size(12.0).color(t.muted));
+            for opt in opts {
+                let label = choice_label(kind, f, opt);
+                let r = ui.add_enabled_ui(!busy, |ui| {
+                    crate::shell::themed_selectable(ui, t, session.choice == opt, &label, true)
+                });
+                if r.inner.clicked() {
+                    action = Some(DialogAction::Choose(opt));
+                }
+            }
+        }
+        match &session.phase {
+            GuardPhase::Failed(err) => {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).size(12.0).color(t.danger));
+            }
+            GuardPhase::Stopping { .. } => {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Stopping the turn in the sandbox...")
+                        .size(12.0)
+                        .color(t.muted),
                 );
             }
-            ui.painter().line_segment(
-                [
-                    egui::pos2(hdr.left(), hdr.bottom() - 0.5),
-                    egui::pos2(hdr.right(), hdr.bottom() - 0.5),
-                ],
-                Stroke::new(1.0_f32, t.border),
-            );
-
-            Frame::NONE
-                .inner_margin(Margin::symmetric(18, 14))
-                .show(ui, |ui| {
-                    ui.set_width(width - 36.0);
-                    for line in lines(kind, f) {
-                        let sandbox_note = line.starts_with("The sandbox keeps running");
-                        let color = if sandbox_note { t.amber } else { t.ink };
-                        ui.label(RichText::new(line).size(13.0).color(color));
-                    }
-                    let opts = options(kind, f);
-                    if opts.len() > 1 {
-                        ui.add_space(8.0);
-                        let verb = if kind == GuardKind::Exit {
-                            "When exiting:"
-                        } else {
-                            "When closing:"
-                        };
-                        ui.label(RichText::new(verb).size(12.0).color(t.muted));
-                        for opt in opts {
-                            let label = choice_label(kind, f, opt);
-                            let r = ui.add_enabled_ui(!busy, |ui| {
-                                crate::shell::themed_selectable(
-                                    ui,
-                                    t,
-                                    session.choice == opt,
-                                    &label,
-                                    true,
-                                )
-                            });
-                            if r.inner.clicked() {
-                                action = Some(DialogAction::Choose(opt));
-                            }
-                        }
-                    }
-                    match &session.phase {
-                        GuardPhase::Failed(err) => {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(err).size(12.0).color(t.danger));
-                        }
-                        GuardPhase::Stopping { .. } => {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("Stopping the turn in the sandbox...")
-                                    .size(12.0)
-                                    .color(t.muted),
-                            );
-                        }
-                        GuardPhase::Asking => {}
-                    }
-                    ui.add_space(10.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let primary = match (&session.phase, kind) {
-                            (GuardPhase::Stopping { .. }, _) => "Stopping...".to_string(),
-                            (_, GuardKind::Exit) => "Exit".to_string(),
-                            (_, GuardKind::CloseProject) => "Close project".to_string(),
-                        };
-                        let p = crate::shell::themed_primary_button(ui, t, &primary, !busy);
-                        if p.clicked() {
-                            action = Some(DialogAction::Confirm);
-                        }
-                        let cancel = crate::shell::themed_secondary_button(ui, t, "Cancel", true);
-                        if session.focus_cancel {
-                            cancel.request_focus();
-                        }
-                        if cancel.clicked() {
-                            action = Some(DialogAction::Cancel);
-                        }
-                        if matches!(session.phase, GuardPhase::Failed(_)) {
-                            let anyway = if kind == GuardKind::Exit {
-                                "Exit anyway"
-                            } else {
-                                "Close anyway"
-                            };
-                            if crate::shell::themed_danger_button(ui, t, anyway, true).clicked() {
-                                action = Some(DialogAction::ForceProceed);
-                            }
-                        }
-                    });
-                });
+            GuardPhase::Asking => {}
+        }
+        ui.add_space(10.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let primary = match (&session.phase, kind) {
+                (GuardPhase::Stopping { .. }, _) => "Stopping...".to_string(),
+                (_, GuardKind::Exit) => "Exit".to_string(),
+                (_, GuardKind::CloseProject) => "Close project".to_string(),
+            };
+            let p = crate::shell::themed_primary_button(ui, t, &primary, !busy);
+            if p.clicked() {
+                action = Some(DialogAction::Confirm);
+            }
+            let cancel = crate::shell::themed_secondary_button(ui, t, "Cancel", true);
+            if session.focus_cancel {
+                cancel.request_focus();
+            }
+            if cancel.clicked() {
+                action = Some(DialogAction::Cancel);
+            }
+            if matches!(session.phase, GuardPhase::Failed(_)) {
+                let anyway = if kind == GuardKind::Exit {
+                    "Exit anyway"
+                } else {
+                    "Close anyway"
+                };
+                if crate::shell::themed_danger_button(ui, t, anyway, true).clicked() {
+                    action = Some(DialogAction::ForceProceed);
+                }
+            }
         });
-    if action.is_none() && resp.should_close() {
+    });
+    if action.is_none() && resp.close {
         action = Some(DialogAction::Cancel);
     }
     action

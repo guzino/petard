@@ -98,12 +98,14 @@ pub fn paint_control_border(ui: &egui::Ui, rect: Rect, hovered: bool, focused: b
 
 #[allow(unused_imports)]
 pub use crate::widgets::{
-    paint_kit_icon, themed_button, themed_button_with_icon, themed_checkbox, themed_danger_button,
-    themed_disclosure, themed_dropdown, themed_ghost_button, themed_ghost_button_with_icon,
-    themed_icon_button, themed_primary_button, themed_secondary_button, themed_segmented_control,
-    themed_selectable, themed_slider_i32, themed_stepper_i32, themed_text_area, themed_text_input,
-    themed_toggle, ButtonVariant, DropdownOption, DropdownResponse, KitIcon, SegmentOption,
-    SegmentedResponse, TextInputOptions, TextInputResponse,
+    keyed_popup_offset, modal_chrome, modal_shell_frame, movable_modal_area, paint_kit_icon,
+    popup_drag_handle, popup_offset, themed_button, themed_button_with_icon, themed_checkbox,
+    themed_danger_button, themed_disclosure, themed_dropdown, themed_ghost_button,
+    themed_ghost_button_with_icon, themed_icon_button, themed_modal, themed_primary_button,
+    themed_secondary_button, themed_segmented_control, themed_selectable, themed_slider_i32,
+    themed_stepper_i32, themed_text_area, themed_text_input, themed_toggle, ButtonVariant,
+    DropdownOption, DropdownResponse, KitIcon, ModalResponse, SegmentOption, SegmentedResponse,
+    TextInputOptions, TextInputResponse, MODAL_HEADER_H,
 };
 
 /// Subdivided grid columns for the cached obsidian-silk backdrop mesh.

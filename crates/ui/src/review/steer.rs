@@ -1048,6 +1048,10 @@ pub fn draw_publish_modal(
         && ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Enter));
 
     let modal_resp = Modal::new(Id::new("review_publish_modal"))
+        .area(crate::shell::movable_modal_area(
+            ctx,
+            Id::new("review_publish_modal"),
+        ))
         .backdrop_color(Color32::from_black_alpha(140))
         .frame(modal_frame)
         .show(ctx, |ui| {
@@ -1059,6 +1063,10 @@ pub fn draw_publish_modal(
                 // 1. Header row (44 pt) on the obsidian-silk shell (Settings modal anatomy).
                 let (hdr_rect, _) =
                     ui.allocate_exact_size(Vec2::new(modal_w, PUBLISH_HEADER_H), Sense::hover());
+                // The header (minus the close button) drags the dialog.
+                let mut drag_rect = hdr_rect;
+                drag_rect.max.x -= 44.0;
+                crate::shell::popup_drag_handle(ui, Id::new("review_publish_modal"), drag_rect);
                 let cy = hdr_rect.center().y;
                 let title_font = FontId::proportional(15.0);
                 let title_w = ui.fonts(|f| {
