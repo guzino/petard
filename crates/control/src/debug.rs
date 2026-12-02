@@ -7,6 +7,7 @@ use crate::ir::IrGraph;
 use crate::memory::{self, MemoryView};
 use crate::symbols::{CfaReg, Resolver, SymbolCache};
 use crate::target_output::OutputCapture;
+use crate::threads::{self, Tasks};
 use anyhow::{anyhow, bail, Context, Result};
 use nix::errno::Errno;
 use nix::sys::ptrace;
@@ -47,6 +48,12 @@ pub struct StopReason {
     /// Target stdout/stderr printed since the previous stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,
+    /// Thread that stopped (now the current thread for registers, backtrace, step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tid: Option<i32>,
+    /// Number of threads, when the target has more than one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<usize>,
 }
 
 /// x86_64 debug-register hardware breakpoint capacity (DR0..DR3).
@@ -107,8 +114,10 @@ struct TargetSlot {
     /// Which breakpoint id owns each DR slot.
     hw_slots: [Option<u64>; HW_BREAKPOINT_SLOTS],
     next_bp_id: u64,
-    /// Soft-BP id whose original byte is restored and RIP sits on the site.
-    pending_rearm: Option<u64>,
+    /// Soft-BP id (and the thread sitting on it) whose original byte is restored.
+    pending_rearm: Option<(u64, i32)>,
+    /// Every thread of the target and its ptrace state (all-stop).
+    tasks: Tasks,
     /// stdout/stderr of a launched target (attach has none).
     output: Option<Arc<OutputCapture>>,
 }
@@ -343,13 +352,54 @@ impl DebugSession {
             let view: Vec<(i32, &str)> = threads.iter().map(|t| (t.0, t.1.as_str())).collect();
             self.ir.sync_threads(&process_id, &view);
         }
+        let resolver = self.symbols_for_threads();
+        let slot = self.active_slot()?;
+        let current = slot.tasks.current;
         Ok(serde_json::json!({
             "pid": pid.as_raw(),
+            "current_tid": current,
             "threads": threads
                 .iter()
-                .map(|(tid, state)| serde_json::json!({ "tid": tid, "state": state }))
+                .map(|(tid, state)| {
+                    let task = slot.tasks.get(*tid);
+                    let pc = get_user_regs(Pid::from_raw(*tid))
+                        .ok()
+                        .and_then(|r| r.get("rip").and_then(Value::as_u64));
+                    serde_json::json!({
+                        "tid": tid,
+                        "state": state,
+                        "current": *tid == current,
+                        "traced": task.is_some(),
+                        "held_stop": task.and_then(|t| t.held.map(|h| format!("{h:?}"))),
+                        "pc": pc,
+                        "pc_location": pc.and_then(|pc| resolver.as_ref()?.label(pc)),
+                    })
+                })
                 .collect::<Vec<_>>(),
         }))
+    }
+
+    fn symbols_for_threads(&mut self) -> Option<Resolver> {
+        self.resolver().ok()
+    }
+
+    /// Make `tid` the current thread for registers, memory-relative work, backtrace
+    /// and step.
+    pub fn select_thread(&mut self, tid: i32) -> Result<serde_json::Value> {
+        self.require_live_pid()?;
+        let slot = self.active_slot_mut()?;
+        if !slot.tasks.contains(tid) {
+            bail!(
+                "unknown thread {tid}; threads: {:?} (call list_threads)",
+                slot.tasks.tids()
+            );
+        }
+        slot.tasks.current = tid;
+        let pc = get_user_regs(Pid::from_raw(tid))
+            .ok()
+            .and_then(|r| r.get("rip").and_then(Value::as_u64));
+        let label = pc.and_then(|pc| self.resolver().ok()?.label(pc));
+        Ok(serde_json::json!({ "ok": true, "current_tid": tid, "pc": pc, "pc_location": label }))
     }
 
     fn refresh_threads_ir(&mut self, process_id: &str) -> Result<()> {
@@ -449,6 +499,7 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
+                tasks: Tasks::new(raw),
                 output: Some(Arc::clone(&output)),
             },
         );
@@ -495,6 +546,27 @@ impl DebugSession {
                 | ptrace::Options::PTRACE_O_TRACEVFORK,
         )
         .ok();
+        // Attach the process's other threads too, or they would run untraced and die
+        // on the first int3 they meet.
+        let mut tasks = Tasks::new(pid);
+        for (tid, _) in read_task_threads(pid).unwrap_or_default() {
+            if tid == pid {
+                continue;
+            }
+            let t = Pid::from_raw(tid);
+            if ptrace::attach(t).is_ok() {
+                let _ = waitpid(t, Some(WaitPidFlag::__WALL));
+                let _ = ptrace::setoptions(
+                    t,
+                    ptrace::Options::PTRACE_O_EXITKILL
+                        | ptrace::Options::PTRACE_O_TRACESYSGOOD
+                        | ptrace::Options::PTRACE_O_TRACECLONE
+                        | ptrace::Options::PTRACE_O_TRACEFORK
+                        | ptrace::Options::PTRACE_O_TRACEVFORK,
+                );
+                tasks.add_stopped(tid);
+            }
+        }
         let exe = fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
             .map(|p| p.to_string_lossy().to_string())
@@ -509,6 +581,7 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
+                tasks,
                 output: None,
             },
         );
@@ -527,6 +600,11 @@ impl DebugSession {
         if let Some(pid) = self.active_pid {
             if let Some(slot) = self.targets.get(&pid) {
                 restore_slot_originals(slot);
+                for tid in slot.tasks.tids() {
+                    if tid != pid {
+                        let _ = ptrace::detach(Pid::from_raw(tid), None);
+                    }
+                }
             }
             let _ = ptrace::detach(Pid::from_raw(pid), None);
             self.forget_pid(pid, "detached");
@@ -542,7 +620,16 @@ impl DebugSession {
                 restore_slot_originals(slot);
             }
             let p = Pid::from_raw(pid);
+            let others: Vec<i32> = self
+                .targets
+                .get(&pid)
+                .map(|s| s.tasks.tids().into_iter().filter(|t| *t != pid).collect())
+                .unwrap_or_default();
             let _ = nix::sys::signal::kill(p, Signal::SIGKILL);
+            // The leader's death is only reported once every traced thread is reaped.
+            for tid in others {
+                reap_killed(Pid::from_raw(tid));
+            }
             reap_killed(p);
             let _ = ptrace::detach(p, None);
             self.forget_pid(pid, "reset");
@@ -554,6 +641,11 @@ impl DebugSession {
 
     pub fn stop(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_pid()?;
+        // Between tool calls the target is always all-stopped: a SIGSTOP would stay queued
+        // and a wait for it would block forever.
+        if self.active_slot()?.tasks.all_stopped() {
+            return Ok(serde_json::json!({ "ok": true, "already_stopped": true }));
+        }
         match nix::sys::signal::kill(pid, Signal::SIGSTOP) {
             Ok(()) => {}
             Err(Errno::ESRCH) => {
@@ -602,12 +694,57 @@ impl DebugSession {
         let pid = self.require_live_pid()?;
         self.apply_all_breakpoints()
             .map_err(|e| self.escalate_gone(e))?;
-        self.gate.enter(pid.as_raw());
-        if let Err(e) = ptrace::cont(pid, None) {
-            self.gate.leave(pid.as_raw());
-            return Err(self.escalate_gone(anyhow!("PTRACE_CONT: {e}")));
+        // A second thread stopped while the first stop was being reported: report it now
+        // without resuming anything.
+        if let Some((tid, status)) = self.active_slot_mut()?.tasks.take_held() {
+            let reason = self.report_task_stop(tid, status)?;
+            let reason = self.annotate_stop(reason, pid.as_raw());
+            return Ok(serde_json::json!({ "stop_reason": reason }));
         }
-        let reason = self.wait_stop_reason(cont_resume)?;
+        self.gate.enter(pid.as_raw());
+        if let Err(e) = self.resume_all_tasks() {
+            self.gate.leave(pid.as_raw());
+            return Err(self.escalate_gone(e));
+        }
+        let reason = loop {
+            let (tid, status) = match self.wait_any_task() {
+                Ok(x) => x,
+                Err(e) => {
+                    self.gate.leave(pid.as_raw());
+                    return Err(self.escalate_gone(e));
+                }
+            };
+            let stop = match self.absorb_task_event(tid, status) {
+                Ok(Some(stop)) => stop,
+                Ok(None) => continue,
+                Err(e) => {
+                    self.gate.leave(pid.as_raw());
+                    return Err(self.escalate_gone(e));
+                }
+            };
+            self.gate.leave(pid.as_raw());
+            let (tid, status, interrupted) = match stop {
+                TaskStop::Gone(status) => break self.process_gone_reason(status),
+                TaskStop::Interrupted(tid) => (tid, None, true),
+                TaskStop::Stopped(tid, status) => (tid, Some(status), false),
+            };
+            if let Some(gone) = self.stop_other_tasks(tid)? {
+                break self.process_gone_reason(gone);
+            }
+            if interrupted {
+                if let Ok(slot) = self.active_slot_mut() {
+                    slot.tasks.current = tid;
+                }
+                self.sync_ir_process("stopped");
+                break StopReason {
+                    kind: "interrupted".into(),
+                    signal: Some("SIGSTOP".into()),
+                    tid: Some(tid),
+                    ..Default::default()
+                };
+            }
+            break self.report_task_stop(tid, status.expect("stopped status"))?;
+        };
         let reason = self.annotate_stop(reason, pid.as_raw());
         Ok(serde_json::json!({ "stop_reason": reason }))
     }
@@ -622,14 +759,14 @@ impl DebugSession {
 
     fn step_inner(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
+        let tid = self.active_slot()?.tasks.current;
         let pending = self.active_slot().map(|s| s.pending_rearm).unwrap_or(None);
-        if pending.is_some() {
+        if pending.is_some_and(|(_, t)| t == tid) {
             self.step_past_pending_rearm()?;
             let reason = StopReason {
                 kind: "step".into(),
                 signal: Some("SIGTRAP".into()),
-                exit_code: None,
-                breakpoint_id: None,
+                tid: Some(tid),
                 ..Default::default()
             };
             if self.active_pid.is_some() {
@@ -638,11 +775,28 @@ impl DebugSession {
             let reason = self.annotate_stop(reason, pid.as_raw());
             return Ok(serde_json::json!({ "stop_reason": reason }));
         }
-        self.apply_breakpoints_except_rip(pid)
+        // Another thread sits on a restored breakpoint site: re-plant it first.
+        self.step_past_pending_rearm()?;
+        self.apply_breakpoints_except_rip(Pid::from_raw(tid))
             .map_err(|e| self.escalate_gone(e))?;
-        ptrace::step(pid, None)
-            .map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
-        let reason = self.wait_stop_reason(step_resume)?;
+        let status = self.single_step_task(tid)?;
+        let reason = match status {
+            WaitStatus::Exited(..) | WaitStatus::Signaled(..) if tid == pid.as_raw() => {
+                self.process_gone_reason(status)
+            }
+            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                // The stepped thread ended (pthread_exit); the others stay stopped.
+                if let Ok(slot) = self.active_slot_mut() {
+                    slot.tasks.remove(tid);
+                }
+                StopReason {
+                    kind: "thread_exited".into(),
+                    tid: Some(tid),
+                    ..Default::default()
+                }
+            }
+            other => self.report_task_stop(tid, other)?,
+        };
         let reason = self.annotate_stop(reason, pid.as_raw());
         Ok(serde_json::json!({ "stop_reason": reason }))
     }
@@ -776,19 +930,21 @@ impl DebugSession {
     }
 
     pub fn get_regs(&mut self) -> Result<serde_json::Value> {
-        let pid = self.require_live_pid()?;
-        let regs = get_user_regs(pid).map_err(|e| self.escalate_gone(e))?;
+        self.require_live_pid()?;
+        let tid = self.current_tid()?;
+        let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
         let pc_location = regs
             .get("rip")
             .and_then(Value::as_u64)
             .and_then(|rip| self.resolver().ok()?.label(rip));
-        Ok(serde_json::json!({ "regs": regs, "pc_location": pc_location }))
+        Ok(serde_json::json!({ "regs": regs, "pc_location": pc_location, "tid": tid.as_raw() }))
     }
 
     pub fn set_regs(&mut self, regs: &serde_json::Value) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
-        set_user_regs(pid, regs).map_err(|e| self.escalate_gone(e))?;
-        let now = get_user_regs(pid).ok().map(|r| (pid.as_raw(), r));
+        let tid = self.current_tid()?;
+        set_user_regs(tid, regs).map_err(|e| self.escalate_gone(e))?;
+        let now = get_user_regs(tid).ok().map(|r| (pid.as_raw(), r));
         self.memory.wrote(pid.as_raw(), now);
         Ok(serde_json::json!({ "ok": true }))
     }
@@ -841,6 +997,11 @@ impl DebugSession {
         }
         let slot_idx = self.free_hw_slot()?;
         install_hw_slot(pid, slot_idx as u8, addr, rw_len).map_err(|e| self.escalate_gone(e))?;
+        for tid in self.active_slot()?.tasks.tids() {
+            if tid != pid.as_raw() {
+                let _ = install_hw_slot(Pid::from_raw(tid), slot_idx as u8, addr, rw_len);
+            }
+        }
         let mut current = vec![0u8; len as usize];
         let current = read_proc_mem(pid, addr, &mut current)
             .ok()
@@ -871,7 +1032,7 @@ impl DebugSession {
             "len": len,
             "hw_slot": slot_idx,
             "current_hex": current.map(hex::encode),
-            "note": "Stops after the access; the stop's pc is the next instruction. Watches the main thread only.",
+            "note": "Stops after the access in any thread (the stop names the tid); the stop's pc is the next instruction.",
         }))
     }
 
@@ -925,7 +1086,8 @@ impl DebugSession {
     /// frame pointers otherwise.
     pub fn backtrace(&mut self, max_frames: usize) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
-        let regs = get_user_regs(pid).map_err(|e| self.escalate_gone(e))?;
+        let tid = self.current_tid()?;
+        let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
         let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
         let (mut pc, mut sp, mut bp) = (reg("rip"), reg("rsp"), reg("rbp"));
         let resolver = self.resolver()?;
@@ -1017,6 +1179,7 @@ impl DebugSession {
         }
         Ok(serde_json::json!({
             "pid": pid.as_raw(),
+            "tid": tid.as_raw(),
             "frames": frames,
             "end": end,
         }))
@@ -1055,7 +1218,8 @@ impl DebugSession {
         let gone = matches!(reason.kind.as_str(), "exited" | "signaled");
         if !gone && self.targets.contains_key(&pid) {
             if let Ok(resolver) = self.resolver() {
-                let rip = get_user_regs(Pid::from_raw(pid))
+                let tid = self.current_tid().unwrap_or(Pid::from_raw(pid));
+                let rip = get_user_regs(tid)
                     .ok()
                     .and_then(|r| r.get("rip").and_then(Value::as_u64));
                 reason.location = rip.and_then(|rip| resolver.label(rip));
@@ -1115,6 +1279,11 @@ impl DebugSession {
                 let slot_idx = self.free_hw_slot()?;
                 install_hw_breakpoint(pid, slot_idx as u8, addr)
                     .map_err(|e| self.escalate_gone(e))?;
+                for tid in self.active_slot()?.tasks.tids() {
+                    if tid != pid.as_raw() {
+                        let _ = install_hw_breakpoint(Pid::from_raw(tid), slot_idx as u8, addr);
+                    }
+                }
                 let slot = self.active_slot_mut()?;
                 let id = slot.next_bp_id;
                 slot.next_bp_id += 1;
@@ -1201,12 +1370,17 @@ impl DebugSession {
             .breakpoints
             .remove(&id)
             .ok_or_else(|| anyhow!("unknown breakpoint id {id}"))?;
-        if slot.pending_rearm == Some(id) {
+        if slot.pending_rearm.is_some_and(|(bp_id, _)| bp_id == id) {
             slot.pending_rearm = None;
         }
         if let Some(hw) = bp.hw_slot {
             if (hw as usize) < HW_BREAKPOINT_SLOTS {
                 slot.hw_slots[hw as usize] = None;
+            }
+            for tid in slot.tasks.tids() {
+                if tid != pid.as_raw() {
+                    let _ = clear_hw_breakpoint(Pid::from_raw(tid), hw);
+                }
             }
             clear_hw_breakpoint(pid, hw).map_err(|e| self.escalate_gone(e))?;
         } else if let Some(original) = bp.original {
@@ -1478,32 +1652,25 @@ impl DebugSession {
         let slot = self.active_slot()?;
         let pid = slot.pid;
         for bp in slot.breakpoints.values() {
-            if !bp.enabled {
-                continue;
+            if bp.enabled && matches!(bp.kind, BreakpointKind::Software) {
+                write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
-            match bp.kind {
-                BreakpointKind::Software => {
-                    write_proc_mem(pid, bp.addr, &[0xCCu8])?;
-                }
-                BreakpointKind::Hardware => {
-                    if let Some(hw) = bp.hw_slot {
-                        install_hw_breakpoint(pid, hw, bp.addr)?;
-                    }
-                }
-                BreakpointKind::Watch { rw, len } => {
-                    if let Some(hw) = bp.hw_slot {
-                        install_hw_slot(pid, hw, bp.addr, dr7_rw_len(Some((rw, len)))?)?;
-                    }
-                }
+        }
+        // DR slots are per thread.
+        install_hw_all(pid, slot)?;
+        for tid in slot.tasks.tids() {
+            if tid != pid.as_raw() {
+                let _ = install_hw_all(Pid::from_raw(tid), slot);
             }
         }
         Ok(())
     }
 
-    fn apply_breakpoints_except_rip(&self, pid: Pid) -> Result<()> {
-        let regs = get_user_regs(pid)?;
+    fn apply_breakpoints_except_rip(&self, tid: Pid) -> Result<()> {
+        let regs = get_user_regs(tid)?;
         let rip = regs.get("rip").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
         let slot = self.active_slot()?;
+        let pid = slot.pid;
         for bp in slot.breakpoints.values() {
             if !bp.enabled || !matches!(bp.kind, BreakpointKind::Software) {
                 continue;
@@ -1521,10 +1688,10 @@ impl DebugSession {
     /// If a soft-BP was just hit (original restored, RIP on site), single-step
     /// one instruction then re-plant 0xCC so a following CONT does not re-trap.
     fn step_past_pending_rearm(&mut self) -> Result<()> {
-        let bp_id = {
+        let (bp_id, tid) = {
             let slot = self.active_slot_mut()?;
             match slot.pending_rearm.take() {
-                Some(id) => id,
+                Some(p) => p,
                 None => return Ok(()),
             }
         };
@@ -1541,12 +1708,29 @@ impl DebugSession {
             (bp.addr, original)
         };
         write_proc_mem(pid, addr, &[original]).map_err(|e| self.escalate_gone(e))?;
-        ptrace::step(pid, None).map_err(|e| self.escalate_gone(anyhow!("step past BP: {e}")))?;
-        let (status, _) = self.wait_gated(pid, step_resume)?;
+        if !self.active_slot()?.tasks.contains(tid) {
+            // The thread that hit it is gone; just re-plant.
+            write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            return Ok(());
+        }
+        let status = self.single_step_task(tid)?;
         match status {
-            WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _) => {
+            WaitStatus::Exited(..) | WaitStatus::Signaled(..) if tid == pid.as_raw() => {
                 self.note_process_gone(pid, &status);
                 return Ok(());
+            }
+            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                if let Ok(slot) = self.active_slot_mut() {
+                    slot.tasks.remove(tid);
+                }
+            }
+            WaitStatus::Stopped(_, sig) => {
+                // A real signal during the step-off (SIGSEGV) is delivered on resume.
+                if let Some(d) = threads::deliverable(sig) {
+                    if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                        t.deliver = Some(d);
+                    }
+                }
             }
             _ => {}
         }
@@ -1560,191 +1744,518 @@ impl DebugSession {
         Ok(())
     }
 
-    /// Wait for the next stop, swallowing stale interrupt SIGSTOPs by resuming
-    /// the same way the caller did. `true` means a human interrupt caused it.
-    fn wait_gated(
-        &mut self,
-        pid: Pid,
-        resume: fn(Pid) -> nix::Result<()>,
-    ) -> Result<(WaitStatus, bool)> {
-        let raw = pid.as_raw();
+    /// Thread the agent inspects (registers, backtrace, step): the one that caused the
+    /// last stop, or the one picked with `select_thread`.
+    fn current_tid(&self) -> Result<Pid> {
+        Ok(Pid::from_raw(self.active_slot()?.tasks.current))
+    }
+
+    /// Resume every stopped task of the active target, delivering pending real signals.
+    fn resume_all_tasks(&mut self) -> Result<()> {
+        let tids = self.active_slot()?.tasks.tids();
+        for tid in tids {
+            if self
+                .active_slot()?
+                .tasks
+                .get(tid)
+                .is_some_and(|t| t.stopped)
+            {
+                self.resume_task(tid)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resume_task(&mut self, tid: i32) -> Result<()> {
+        let leader = self.active_slot()?.pid.as_raw();
+        let sig = {
+            let task = self
+                .active_slot_mut()?
+                .tasks
+                .get_mut(tid)
+                .ok_or_else(|| anyhow!("unknown thread {tid}"))?;
+            task.stopped = false;
+            task.deliver.take()
+        };
+        match ptrace::cont(Pid::from_raw(tid), sig) {
+            Ok(()) => Ok(()),
+            // A non-leader thread can vanish between its stop and our resume.
+            Err(Errno::ESRCH) if tid != leader => {
+                self.active_slot_mut()?.tasks.remove(tid);
+                Ok(())
+            }
+            Err(e) => Err(anyhow!("PTRACE_CONT {tid}: {e}")),
+        }
+    }
+
+    /// Wait until any running task of the active target reports. Each task is polled
+    /// with a non-blocking `__WALL` wait: a blocking wait on one task would never see
+    /// the others (and would deadlock on a leader whose threads are unreaped zombies).
+    fn wait_any_task(&mut self) -> Result<(i32, WaitStatus)> {
+        let mut nap = Duration::from_micros(100);
         loop {
-            let status = match wait_for_stop(pid) {
-                Ok(s) => s,
-                Err(e) => {
-                    self.gate.leave(raw);
-                    return Err(self.escalate_gone(e));
-                }
-            };
-            let sigstop = matches!(status, WaitStatus::Stopped(_, Signal::SIGSTOP));
-            match self.gate.on_stop(raw, sigstop) {
-                StopDisposition::Interrupted => return Ok((status, true)),
-                StopDisposition::Normal => return Ok((status, false)),
-                StopDisposition::Stale => {
-                    if let Err(e) = resume(pid) {
-                        self.gate.leave(raw);
-                        return Err(self.escalate_gone(anyhow!("resume past stale SIGSTOP: {e}")));
+            let slot = self.active_slot()?;
+            let leader = slot.pid.as_raw();
+            let running = slot.tasks.running();
+            if running.is_empty() {
+                bail!("internal: no running thread to wait for");
+            }
+            for tid in running {
+                match waitpid(
+                    Pid::from_raw(tid),
+                    Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
+                ) {
+                    Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+                    Ok(status) => {
+                        if !matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
+                            if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                                t.stopped = true;
+                            }
+                        }
+                        return Ok((tid, status));
                     }
+                    Err(Errno::ECHILD) if tid != leader => {
+                        self.active_slot_mut()?.tasks.remove(tid);
+                    }
+                    Err(e) => return Err(anyhow!("waitpid {tid}: {e} (ESRCH)")),
                 }
+            }
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(Duration::from_millis(5));
+        }
+    }
+
+    /// Handle one report from a running target. Thread births and exits, forks, execs,
+    /// start-up SIGSTOPs, stale SIGSTOPs and pass-through signals are absorbed (the task
+    /// is resumed and `None` returned); anything the agent must see is returned.
+    fn absorb_task_event(&mut self, tid: i32, status: WaitStatus) -> Result<Option<TaskStop>> {
+        let leader = self.active_slot()?.pid.as_raw();
+        match status {
+            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                if tid == leader {
+                    return Ok(Some(TaskStop::Gone(status)));
+                }
+                self.active_slot_mut()?.tasks.remove(tid);
+                Ok(None)
+            }
+            WaitStatus::PtraceEvent(_, _, event) => {
+                self.track_ptrace_event(tid, event);
+                self.resume_task(tid)?;
+                Ok(None)
+            }
+            WaitStatus::PtraceSyscall(_) => {
+                self.resume_task(tid)?;
+                Ok(None)
+            }
+            WaitStatus::Stopped(_, sig) => {
+                let (initial, ours) = self
+                    .active_slot()?
+                    .tasks
+                    .get(tid)
+                    .map(|t| (t.awaiting_initial_stop, t.sigstop_pending))
+                    .unwrap_or((false, false));
+                if sig == Signal::SIGSTOP && initial {
+                    if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                        t.awaiting_initial_stop = false;
+                    }
+                    self.install_hw_on(tid);
+                    self.resume_task(tid)?;
+                    return Ok(None);
+                }
+                if sig == Signal::SIGSTOP && ours {
+                    if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                        t.sigstop_pending = false;
+                    }
+                    self.resume_task(tid)?;
+                    return Ok(None);
+                }
+                if sig == Signal::SIGSTOP {
+                    return match self.gate.on_stop(leader, true) {
+                        StopDisposition::Interrupted => Ok(Some(TaskStop::Interrupted(tid))),
+                        StopDisposition::Stale => {
+                            self.resume_task(tid)?;
+                            Ok(None)
+                        }
+                        StopDisposition::Normal => Ok(Some(TaskStop::Stopped(tid, status))),
+                    };
+                }
+                if threads::pass_silently(sig) {
+                    if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                        t.deliver = Some(sig);
+                    }
+                    self.resume_task(tid)?;
+                    return Ok(None);
+                }
+                self.gate.on_stop(leader, false);
+                Ok(Some(TaskStop::Stopped(tid, status)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// New threads join the task table; forked children are let go.
+    fn track_ptrace_event(&mut self, tid: i32, event: i32) {
+        let new_task = || ptrace::getevent(Pid::from_raw(tid)).ok().map(|v| v as i32);
+        if event == libc::PTRACE_EVENT_CLONE {
+            if let (Some(child), Ok(slot)) = (new_task(), self.active_slot_mut()) {
+                slot.tasks.add_new_thread(child);
+            }
+        } else if event == libc::PTRACE_EVENT_FORK || event == libc::PTRACE_EVENT_VFORK {
+            if let Some(child) = new_task() {
+                self.release_fork_child(child);
             }
         }
     }
 
-    fn wait_stop_reason(&mut self, resume: fn(Pid) -> nix::Result<()>) -> Result<StopReason> {
-        let pid = self.require_pid()?;
-        let (status, interrupted) = self.wait_gated(pid, resume)?;
-        if interrupted {
-            self.sync_ir_process("stopped");
-            return Ok(StopReason {
-                kind: "interrupted".into(),
-                signal: Some("SIGSTOP".into()),
-                exit_code: None,
-                breakpoint_id: None,
-                ..Default::default()
-            });
+    /// A forked child starts traced (PTRACE_O_TRACEFORK) with a copy of our int3 bytes
+    /// and debug registers. Put the original bytes back and detach so it runs normally.
+    fn release_fork_child(&mut self, child: i32) {
+        let c = Pid::from_raw(child);
+        let _ = waitpid(c, Some(WaitPidFlag::__WALL));
+        if let Ok(slot) = self.active_slot() {
+            for bp in slot.breakpoints.values() {
+                if let Some(original) = bp.original {
+                    let _ = write_proc_mem(c, bp.addr, &[original]);
+                }
+                if let Some(hw) = bp.hw_slot {
+                    let _ = clear_hw_breakpoint(c, hw);
+                }
+            }
         }
-        match status {
-            WaitStatus::Exited(_, code) => {
-                self.note_process_gone(pid, &status);
-                Ok(StopReason {
-                    kind: "exited".into(),
-                    signal: None,
-                    exit_code: Some(code),
-                    breakpoint_id: None,
-                    ..Default::default()
+        let _ = ptrace::detach(c, None);
+    }
+
+    /// SIGSTOP every other running task and wait until each is in a ptrace stop. A task
+    /// that stops for another reason first (a breakpoint in a second thread) keeps that
+    /// stop in `held`. Returns the leader's exit status if the process died meanwhile.
+    fn stop_other_tasks(&mut self, except: i32) -> Result<Option<WaitStatus>> {
+        let leader = self.active_slot()?.pid.as_raw();
+        let to_signal: Vec<i32> = {
+            let tasks = &self.active_slot()?.tasks;
+            tasks
+                .running()
+                .into_iter()
+                .filter(|tid| {
+                    *tid != except
+                        && tasks
+                            .get(*tid)
+                            .is_some_and(|t| !t.awaiting_initial_stop && !t.sigstop_pending)
                 })
+                .collect()
+        };
+        for tid in to_signal {
+            let r = unsafe { libc::syscall(libc::SYS_tgkill, leader, tid, libc::SIGSTOP) };
+            let slot = self.active_slot_mut()?;
+            if r == 0 {
+                if let Some(t) = slot.tasks.get_mut(tid) {
+                    t.sigstop_pending = true;
+                }
+            } else {
+                slot.tasks.remove(tid);
             }
-            WaitStatus::Signaled(_, sig, _) => {
-                self.note_process_gone(pid, &status);
-                Ok(StopReason {
-                    kind: "signaled".into(),
-                    signal: Some(format!("{sig:?}")),
-                    exit_code: None,
-                    breakpoint_id: None,
-                    ..Default::default()
-                })
+        }
+        let mut nap = Duration::from_micros(50);
+        loop {
+            let waiting: Vec<i32> = self
+                .active_slot()?
+                .tasks
+                .running()
+                .into_iter()
+                .filter(|tid| *tid != except)
+                .collect();
+            if waiting.is_empty() {
+                return Ok(None);
             }
-            WaitStatus::Stopped(_, sig) => {
-                let mut breakpoint_id = None;
-                let mut kind = "signal".to_string();
-                let mut watch = None;
-                if sig == Signal::SIGTRAP {
-                    // DR6 names the debug-register slot that fired: an execute breakpoint
-                    // (RIP on the instruction, no rearm) or a data watchpoint (RIP after
-                    // the instruction that touched the address).
-                    if let Ok(dr6) = peek_debug_reg(pid, 6) {
-                        for slot_i in 0..HW_BREAKPOINT_SLOTS {
-                            if dr6 & (1u64 << slot_i) == 0 {
-                                continue;
-                            }
-                            let hit = self.active_slot_mut().ok().and_then(|slot| {
-                                let id = slot.hw_slots[slot_i]?;
-                                let bp = slot.breakpoints.get_mut(&id)?;
-                                if !bp.enabled {
-                                    return None;
-                                }
-                                bp.hit_count += 1;
-                                Some((id, bp.kind, bp.addr, bp.last_bytes.clone(), bp.hit_count))
-                            });
-                            let Some((id, bp_kind, addr, before, hits)) = hit else {
-                                continue;
-                            };
-                            breakpoint_id = Some(id);
-                            let _ = poke_debug_reg(pid, 6, 0);
-                            if let BreakpointKind::Watch { len, .. } = bp_kind {
-                                kind = "watchpoint".into();
-                                let mut now = vec![0u8; len as usize];
-                                let read_ok = read_proc_mem(pid, addr, &mut now).is_ok();
-                                if read_ok {
-                                    if let Some(bp) = self
-                                        .active_slot_mut()
-                                        .ok()
-                                        .and_then(|s| s.breakpoints.get_mut(&id))
-                                    {
-                                        bp.last_bytes = Some(now.clone());
-                                    }
-                                }
-                                let pc_after = get_user_regs(pid)
-                                    .ok()
-                                    .and_then(|r| r.get("rip").and_then(Value::as_u64));
-                                watch = Some(serde_json::json!({
-                                    "breakpoint_id": id,
-                                    "watch": bp_kind.name(),
-                                    "addr": addr,
-                                    "addr_hex": format!("0x{addr:x}"),
-                                    "len": len,
-                                    "hit_count": hits,
-                                    "old_hex": before.map(hex::encode),
-                                    "new_hex": read_ok.then(|| hex::encode(&now)),
-                                    "changed": None::<bool>,
-                                    "pc_after": pc_after,
-                                }));
-                                if let Some(w) = watch.as_mut() {
-                                    let changed = w["old_hex"]
-                                        .as_str()
-                                        .zip(w["new_hex"].as_str())
-                                        .map(|(a, b)| a != b);
-                                    w["changed"] = serde_json::json!(changed);
-                                }
-                            } else {
-                                kind = "hardware_breakpoint".into();
-                            }
-                            self.sync_ir_breakpoints();
-                            break;
+            for tid in waiting {
+                let status = match waitpid(
+                    Pid::from_raw(tid),
+                    Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
+                ) {
+                    Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => continue,
+                    Ok(s) => s,
+                    Err(_) => {
+                        if tid == leader {
+                            bail!("waitpid leader {tid} while stopping threads (ESRCH)");
+                        }
+                        self.active_slot_mut()?.tasks.remove(tid);
+                        continue;
+                    }
+                };
+                match status {
+                    WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                        if tid == leader {
+                            return Ok(Some(status));
+                        }
+                        self.active_slot_mut()?.tasks.remove(tid);
+                    }
+                    WaitStatus::PtraceEvent(_, _, event) => {
+                        self.track_ptrace_event(tid, event);
+                        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                            t.stopped = true;
                         }
                     }
-                    if breakpoint_id.is_none() {
-                        if let Ok(regs) = get_user_regs(pid) {
-                            if let Some(rip) = regs.get("rip").and_then(|v| v.as_u64()) {
-                                let hit_addr = rip.saturating_sub(1);
-                                let hit = self.active_slot_mut().ok().and_then(|slot| {
-                                    slot.breakpoints
-                                        .iter_mut()
-                                        .find(|(_, b)| {
-                                            b.enabled
-                                                && matches!(b.kind, BreakpointKind::Software)
-                                                && b.addr == hit_addr
-                                        })
-                                        .map(|(id, b)| {
-                                            b.hit_count += 1;
-                                            (*id, b.addr, b.original.unwrap_or(0x90))
-                                        })
-                                });
-                                if let Some((id, addr, original)) = hit {
-                                    write_proc_mem(pid, addr, &[original])?;
-                                    let mut new_regs = regs.clone();
-                                    new_regs["rip"] = serde_json::json!(hit_addr);
-                                    set_user_regs(pid, &new_regs)?;
-                                    if let Ok(slot) = self.active_slot_mut() {
-                                        slot.pending_rearm = Some(id);
-                                    }
-                                    breakpoint_id = Some(id);
-                                    kind = "breakpoint".into();
-                                    self.sync_ir_breakpoints();
-                                }
+                    WaitStatus::Stopped(_, sig) => {
+                        let mut new_thread = false;
+                        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                            t.stopped = true;
+                            if sig == Signal::SIGSTOP && t.sigstop_pending {
+                                t.sigstop_pending = false;
+                            } else if sig == Signal::SIGSTOP && t.awaiting_initial_stop {
+                                t.awaiting_initial_stop = false;
+                                new_thread = true;
+                            } else if threads::pass_silently(sig) {
+                                t.deliver = Some(sig);
+                            } else if sig != Signal::SIGSTOP {
+                                t.held = Some(status);
                             }
+                        }
+                        if new_thread {
+                            self.install_hw_on(tid);
+                        }
+                    }
+                    _ => {
+                        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                            t.stopped = true;
                         }
                     }
                 }
-                self.sync_ir_process("stopped");
-                Ok(StopReason {
-                    kind,
-                    signal: Some(format!("{sig:?}")),
-                    exit_code: None,
-                    breakpoint_id,
-                    watch,
-                    ..Default::default()
-                })
             }
-            other => Ok(StopReason {
-                kind: format!("other:{other:?}"),
-                signal: None,
-                exit_code: None,
-                breakpoint_id: None,
-                ..Default::default()
-            }),
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(Duration::from_millis(2));
         }
     }
+
+    /// Program every enabled hardware breakpoint and watchpoint into one task's DR slots
+    /// (debug registers are per thread; new threads start without them).
+    fn install_hw_on(&self, tid: i32) {
+        let Ok(slot) = self.active_slot() else {
+            return;
+        };
+        let t = Pid::from_raw(tid);
+        for bp in slot.breakpoints.values().filter(|b| b.enabled) {
+            let Some(hw) = bp.hw_slot else { continue };
+            let rw_len = match bp.kind {
+                BreakpointKind::Watch { rw, len } => dr7_rw_len(Some((rw, len))).unwrap_or(0),
+                _ => 0,
+            };
+            let _ = install_hw_slot(t, hw, bp.addr, rw_len);
+        }
+    }
+
+    /// Single-step one task while the others stay stopped. Bookkeeping stops (a clone
+    /// during the step, our own stale SIGSTOP) re-issue the step.
+    fn single_step_task(&mut self, tid: i32) -> Result<WaitStatus> {
+        let t = Pid::from_raw(tid);
+        let leader = self.active_slot()?.pid.as_raw();
+        let deliver = self
+            .active_slot_mut()?
+            .tasks
+            .get_mut(tid)
+            .and_then(|task| task.deliver.take());
+        ptrace::step(t, deliver)
+            .map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
+        loop {
+            let status = loop {
+                match waitpid(t, Some(WaitPidFlag::__WALL)) {
+                    Err(Errno::EINTR) => continue,
+                    Ok(s) => break s,
+                    Err(e) => return Err(self.escalate_gone(anyhow!("waitpid {tid}: {e}"))),
+                }
+            };
+            match status {
+                WaitStatus::PtraceEvent(_, _, event) => {
+                    self.track_ptrace_event(tid, event);
+                }
+                WaitStatus::PtraceSyscall(_) => {}
+                WaitStatus::Stopped(_, Signal::SIGSTOP)
+                    if self
+                        .active_slot()?
+                        .tasks
+                        .get(tid)
+                        .is_some_and(|x| x.sigstop_pending) =>
+                {
+                    if let Some(x) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                        x.sigstop_pending = false;
+                    }
+                }
+                WaitStatus::Stopped(_, Signal::SIGSTOP)
+                    if self.gate.on_stop(leader, true) == StopDisposition::Stale => {}
+                other => return Ok(other),
+            }
+            ptrace::step(t, None)
+                .map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
+        }
+    }
+
+    /// Stop reason for an exited or killed process; forgets the target.
+    fn process_gone_reason(&mut self, status: WaitStatus) -> StopReason {
+        let pid = match status {
+            WaitStatus::Exited(p, _) | WaitStatus::Signaled(p, _, _) => p,
+            _ => return StopReason::default(),
+        };
+        self.note_process_gone(pid, &status);
+        match status {
+            WaitStatus::Exited(_, code) => StopReason {
+                kind: "exited".into(),
+                exit_code: Some(code),
+                ..Default::default()
+            },
+            WaitStatus::Signaled(_, sig, _) => StopReason {
+                kind: "signaled".into(),
+                signal: Some(format!("{sig:?}")),
+                ..Default::default()
+            },
+            _ => StopReason::default(),
+        }
+    }
+
+    /// Classify a stop of thread `tid` (all other threads already stopped): software
+    /// breakpoint (RIP rewound, rearm pending), hardware breakpoint, data watchpoint,
+    /// single-step or signal. Makes `tid` the current thread.
+    fn report_task_stop(&mut self, tid: i32, status: WaitStatus) -> Result<StopReason> {
+        let tp = Pid::from_raw(tid);
+        if let Ok(slot) = self.active_slot_mut() {
+            slot.tasks.current = tid;
+        }
+        let threads_total = self.active_slot().map(|s| s.tasks.len()).unwrap_or(1);
+        let sig = match status {
+            WaitStatus::Stopped(_, sig) => sig,
+            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                return Ok(self.process_gone_reason(status));
+            }
+            other => {
+                self.sync_ir_process("stopped");
+                return Ok(StopReason {
+                    kind: format!("other:{other:?}"),
+                    tid: Some(tid),
+                    ..Default::default()
+                });
+            }
+        };
+        if let Some(d) = threads::deliverable(sig) {
+            if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                t.deliver = Some(d);
+            }
+        }
+        let mut breakpoint_id = None;
+        let mut kind = "signal".to_string();
+        let mut watch = None;
+        if sig == Signal::SIGTRAP {
+            // DR6 names the debug-register slot that fired: an execute breakpoint
+            // (RIP on the instruction, no rearm) or a data watchpoint (RIP after
+            // the instruction that touched the address).
+            if let Ok(dr6) = peek_debug_reg(tp, 6) {
+                for slot_i in 0..HW_BREAKPOINT_SLOTS {
+                    if dr6 & (1u64 << slot_i) == 0 {
+                        continue;
+                    }
+                    let hit = self.active_slot_mut().ok().and_then(|slot| {
+                        let id = slot.hw_slots[slot_i]?;
+                        let bp = slot.breakpoints.get_mut(&id)?;
+                        if !bp.enabled {
+                            return None;
+                        }
+                        bp.hit_count += 1;
+                        Some((id, bp.kind, bp.addr, bp.last_bytes.clone(), bp.hit_count))
+                    });
+                    let Some((id, bp_kind, addr, before, hits)) = hit else {
+                        continue;
+                    };
+                    breakpoint_id = Some(id);
+                    let _ = poke_debug_reg(tp, 6, 0);
+                    if let BreakpointKind::Watch { len, .. } = bp_kind {
+                        kind = "watchpoint".into();
+                        let mut now = vec![0u8; len as usize];
+                        let read_ok = read_proc_mem(tp, addr, &mut now).is_ok();
+                        if read_ok {
+                            if let Some(bp) = self
+                                .active_slot_mut()
+                                .ok()
+                                .and_then(|s| s.breakpoints.get_mut(&id))
+                            {
+                                bp.last_bytes = Some(now.clone());
+                            }
+                        }
+                        let pc_after = get_user_regs(tp)
+                            .ok()
+                            .and_then(|r| r.get("rip").and_then(Value::as_u64));
+                        let changed = before
+                            .as_ref()
+                            .filter(|_| read_ok)
+                            .map(|b| b.as_slice() != now.as_slice());
+                        watch = Some(serde_json::json!({
+                            "breakpoint_id": id,
+                            "watch": bp_kind.name(),
+                            "addr": addr,
+                            "addr_hex": format!("0x{addr:x}"),
+                            "len": len,
+                            "hit_count": hits,
+                            "old_hex": before.map(hex::encode),
+                            "new_hex": read_ok.then(|| hex::encode(&now)),
+                            "changed": changed,
+                            "pc_after": pc_after,
+                            "tid": tid,
+                        }));
+                    } else {
+                        kind = "hardware_breakpoint".into();
+                    }
+                    self.sync_ir_breakpoints();
+                    break;
+                }
+            }
+            if breakpoint_id.is_none() {
+                if let Ok(regs) = get_user_regs(tp) {
+                    if let Some(rip) = regs.get("rip").and_then(|v| v.as_u64()) {
+                        let hit_addr = rip.saturating_sub(1);
+                        let hit = self.active_slot_mut().ok().and_then(|slot| {
+                            slot.breakpoints
+                                .iter_mut()
+                                .find(|(_, b)| {
+                                    b.enabled
+                                        && matches!(b.kind, BreakpointKind::Software)
+                                        && b.addr == hit_addr
+                                })
+                                .map(|(id, b)| {
+                                    b.hit_count += 1;
+                                    (*id, b.addr, b.original.unwrap_or(0x90))
+                                })
+                        });
+                        if let Some((id, addr, original)) = hit {
+                            write_proc_mem(tp, addr, &[original])?;
+                            let mut new_regs = regs.clone();
+                            new_regs["rip"] = serde_json::json!(hit_addr);
+                            set_user_regs(tp, &new_regs)?;
+                            if let Ok(slot) = self.active_slot_mut() {
+                                slot.pending_rearm = Some((id, tid));
+                            }
+                            breakpoint_id = Some(id);
+                            kind = "breakpoint".into();
+                            self.sync_ir_breakpoints();
+                        }
+                    }
+                }
+            }
+        }
+        self.sync_ir_process("stopped");
+        let _ = self.refresh_threads_ir(&self.ir.process_node_id().unwrap_or_default());
+        Ok(StopReason {
+            kind,
+            signal: Some(format!("{sig:?}")),
+            exit_code: None,
+            breakpoint_id,
+            watch,
+            tid: Some(tid),
+            threads: (threads_total > 1).then_some(threads_total),
+            ..Default::default()
+        })
+    }
+}
+
+/// What a running target reported that the agent must see.
+enum TaskStop {
+    Stopped(i32, WaitStatus),
+    Interrupted(i32),
+    Gone(WaitStatus),
 }
 
 fn process_alive(pid: Pid) -> bool {
@@ -1757,9 +2268,26 @@ fn restore_slot_originals(slot: &TargetSlot) {
             let _ = write_proc_mem(slot.pid, bp.addr, &[original]);
         }
         if let Some(hw) = bp.hw_slot {
-            let _ = clear_hw_breakpoint(slot.pid, hw);
+            for tid in slot.tasks.tids() {
+                let _ = clear_hw_breakpoint(Pid::from_raw(tid), hw);
+            }
         }
     }
+}
+
+/// Program every enabled DR-slot breakpoint and watchpoint of `slot` into one thread.
+fn install_hw_all(tid: Pid, slot: &TargetSlot) -> Result<()> {
+    for bp in slot.breakpoints.values().filter(|b| b.enabled) {
+        let Some(hw) = bp.hw_slot else { continue };
+        match bp.kind {
+            BreakpointKind::Software => {}
+            BreakpointKind::Hardware => install_hw_breakpoint(tid, hw, bp.addr)?,
+            BreakpointKind::Watch { rw, len } => {
+                install_hw_slot(tid, hw, bp.addr, dr7_rw_len(Some((rw, len)))?)?
+            }
+        }
+    }
+    Ok(())
 }
 
 fn runtime_language_hints(binary: &str, maps: &[MapEntry]) -> Vec<String> {
@@ -1914,14 +2442,6 @@ fn read_task_threads(pid: i32) -> Result<Vec<(i32, String)>> {
 fn is_esrch_anyhow(err: &anyhow::Error) -> bool {
     let s = format!("{err:#}");
     s.contains("ESRCH") || s.contains("No such process") || s.contains("os error 3")
-}
-
-fn cont_resume(pid: Pid) -> nix::Result<()> {
-    ptrace::cont(pid, None)
-}
-
-fn step_resume(pid: Pid) -> nix::Result<()> {
-    ptrace::step(pid, None)
 }
 
 /// Reap a SIGKILLed tracee so it does not linger as a zombie in `ps`.

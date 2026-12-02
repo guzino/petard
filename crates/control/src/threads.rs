@@ -1,0 +1,192 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Per-thread ptrace bookkeeping for all-stop debugging of multi-threaded targets.
+//!
+//! Every task (thread) of a traced process is a separate tracee: it stops, reports and
+//! is resumed on its own. The debugger keeps the process "all-stop": while the agent
+//! inspects a stop, every task is in a ptrace stop; `continue` resumes them all and the
+//! first real stop (breakpoint, watchpoint, signal, interrupt) stops the rest again.
+//! A second thread that hits a breakpoint while the others are being stopped keeps its
+//! stop in `held`, and the next `continue` reports it without resuming anything.
+
+use nix::sys::signal::Signal;
+use nix::sys::wait::WaitStatus;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default)]
+pub struct Task {
+    /// In a ptrace stop: ptrace requests on it are allowed.
+    pub stopped: bool,
+    /// We sent this task SIGSTOP (to stop it with the others) and it is still queued.
+    pub sigstop_pending: bool,
+    /// New thread (from PTRACE_EVENT_CLONE) whose start-up SIGSTOP has not arrived.
+    pub awaiting_initial_stop: bool,
+    /// A stop seen while the other tasks were being stopped; reported on the next resume.
+    pub held: Option<WaitStatus>,
+    /// A real signal to deliver when the task is resumed (SIGSEGV, SIGCHLD, ...).
+    pub deliver: Option<Signal>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Tasks {
+    pub leader: i32,
+    /// The thread the agent inspects: the one that caused the last stop, or `select_thread`.
+    pub current: i32,
+    map: BTreeMap<i32, Task>,
+}
+
+impl Tasks {
+    /// A freshly launched or attached leader, stopped.
+    pub fn new(leader: i32) -> Self {
+        let mut map = BTreeMap::new();
+        map.insert(
+            leader,
+            Task {
+                stopped: true,
+                ..Task::default()
+            },
+        );
+        Self {
+            leader,
+            current: leader,
+            map,
+        }
+    }
+
+    pub fn tids(&self) -> Vec<i32> {
+        self.map.keys().copied().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn contains(&self, tid: i32) -> bool {
+        self.map.contains_key(&tid)
+    }
+
+    pub fn get(&self, tid: i32) -> Option<&Task> {
+        self.map.get(&tid)
+    }
+
+    pub fn get_mut(&mut self, tid: i32) -> Option<&mut Task> {
+        self.map.get_mut(&tid)
+    }
+
+    /// Thread announced by PTRACE_EVENT_CLONE: running until its start-up SIGSTOP.
+    pub fn add_new_thread(&mut self, tid: i32) {
+        self.map.entry(tid).or_insert(Task {
+            awaiting_initial_stop: true,
+            ..Task::default()
+        });
+    }
+
+    /// An existing thread attached with PTRACE_ATTACH (already stopped).
+    pub fn add_stopped(&mut self, tid: i32) {
+        self.map.insert(
+            tid,
+            Task {
+                stopped: true,
+                ..Task::default()
+            },
+        );
+    }
+
+    pub fn remove(&mut self, tid: i32) {
+        self.map.remove(&tid);
+        if self.current == tid {
+            self.current = self.leader;
+        }
+    }
+
+    /// Tasks not in a ptrace stop (to wait on).
+    pub fn running(&self) -> Vec<i32> {
+        self.map
+            .iter()
+            .filter(|(_, t)| !t.stopped)
+            .map(|(tid, _)| *tid)
+            .collect()
+    }
+
+    pub fn all_stopped(&self) -> bool {
+        self.map.values().all(|t| t.stopped)
+    }
+
+    /// The oldest held stop, current thread first, removed from its task.
+    pub fn take_held(&mut self) -> Option<(i32, WaitStatus)> {
+        let current = self.current;
+        let tid = self
+            .map
+            .iter()
+            .filter(|(_, t)| t.held.is_some())
+            .map(|(tid, _)| *tid)
+            .min_by_key(|tid| (*tid != current, *tid))?;
+        let status = self.map.get_mut(&tid)?.held.take()?;
+        Some((tid, status))
+    }
+}
+
+/// Signals passed straight through without reporting a stop (gdb's `nostop` defaults):
+/// child, timer and window noise a target expects to receive.
+pub fn pass_silently(sig: Signal) -> bool {
+    matches!(
+        sig,
+        Signal::SIGCHLD
+            | Signal::SIGWINCH
+            | Signal::SIGURG
+            | Signal::SIGALRM
+            | Signal::SIGPROF
+            | Signal::SIGVTALRM
+            | Signal::SIGIO
+            | Signal::SIGPWR
+    )
+}
+
+/// A stop signal that belongs to the target and must be delivered when it resumes.
+/// SIGTRAP and SIGSTOP are the debugger's own and are never delivered.
+pub fn deliverable(sig: Signal) -> Option<Signal> {
+    (!matches!(sig, Signal::SIGTRAP | Signal::SIGSTOP)).then_some(sig)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::unistd::Pid;
+
+    #[test]
+    fn new_threads_wait_for_their_start_up_stop_and_removal_resets_current() {
+        let mut t = Tasks::new(10);
+        assert!(t.all_stopped());
+        t.add_new_thread(11);
+        assert_eq!(t.running(), vec![11]);
+        assert!(t.get(11).unwrap().awaiting_initial_stop);
+        t.current = 11;
+        t.remove(11);
+        assert_eq!(t.current, 10);
+        assert_eq!(t.tids(), vec![10]);
+    }
+
+    #[test]
+    fn held_stops_are_reported_current_thread_first() {
+        let mut t = Tasks::new(10);
+        t.add_stopped(11);
+        t.add_stopped(12);
+        let trap = |tid| WaitStatus::Stopped(Pid::from_raw(tid), Signal::SIGTRAP);
+        t.get_mut(11).unwrap().held = Some(trap(11));
+        t.get_mut(12).unwrap().held = Some(trap(12));
+        t.current = 12;
+        assert_eq!(t.take_held().map(|(tid, _)| tid), Some(12));
+        assert_eq!(t.take_held().map(|(tid, _)| tid), Some(11));
+        assert!(t.take_held().is_none());
+    }
+
+    #[test]
+    fn debugger_signals_are_never_delivered() {
+        assert_eq!(deliverable(Signal::SIGTRAP), None);
+        assert_eq!(deliverable(Signal::SIGSTOP), None);
+        assert_eq!(deliverable(Signal::SIGSEGV), Some(Signal::SIGSEGV));
+        assert!(pass_silently(Signal::SIGCHLD));
+        assert!(!pass_silently(Signal::SIGSEGV));
+    }
+}

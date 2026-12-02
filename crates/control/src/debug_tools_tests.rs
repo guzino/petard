@@ -212,3 +212,145 @@ async fn launch_cwd_is_relative_to_the_project_root() {
         .to_string()
         .contains("relative paths resolve against"));
 }
+
+const THREADS_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdio.h>
+int shared;
+__attribute__((noinline)) void bump(int id) {
+    shared += id;
+}
+void *worker(void *arg) {
+    bump((int)(long)arg);
+    return NULL;
+}
+int main(void) {
+    pthread_t t[2];
+    for (long i = 1; i <= 2; i++) pthread_create(&t[i - 1], NULL, worker, (void *)i);
+    for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
+    printf("shared=%d\n", shared);
+    return 0;
+}
+"#;
+
+async fn threads_state(name: &str) -> (Arc<Mutex<AppState>>, std::path::PathBuf) {
+    let base = scratch(name);
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("threads.c"), THREADS_FIXTURE).unwrap();
+    let status = std::process::Command::new("gcc")
+        .args(["-O0", "-g", "-pthread", "-o", "threads", "threads.c"])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success(), "threads fixture build failed");
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+    (state, root)
+}
+
+/// `continue` with a deadline: a hang here is the bug (#312), not a slow test.
+async fn cont(state: &Arc<Mutex<AppState>>) -> Value {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tool(state, "continue", json!({})),
+    )
+    .await
+    .expect("continue returned (multi-threaded target must not wedge control)")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn breakpoints_and_steps_in_worker_threads_then_clean_exit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = threads_state("debug-threads-bp").await;
+    let launched = tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+
+    let mut tids = Vec::new();
+    for hit in 0..2 {
+        let stop = cont(&state).await;
+        let reason = &stop["stop_reason"];
+        assert_eq!(reason["kind"], "breakpoint", "hit {hit}: {stop}");
+        let tid = reason["tid"].as_i64().unwrap();
+        assert_ne!(tid, pid, "bump runs in a worker thread: {stop}");
+        assert!(reason["threads"].as_u64().unwrap_or(1) >= 2, "{stop}");
+        assert!(text(&reason["location"]).starts_with("bump"), "{stop}");
+        let regs = tool(&state, "get_regs", json!({})).await;
+        assert_eq!(regs["tid"].as_i64(), Some(tid));
+        let bt = tool(&state, "backtrace", json!({})).await;
+        let syms: Vec<&str> = bt["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["symbol"].as_str())
+            .collect();
+        assert!(syms.starts_with(&["bump", "worker"]), "{syms:?}");
+        let threads = tool(&state, "list_threads", json!({})).await;
+        assert_eq!(threads["current_tid"].as_i64(), Some(tid), "{threads}");
+        if hit == 0 {
+            // Stepping moves only the current thread.
+            let step = tool(&state, "step", json!({})).await;
+            assert_eq!(step["stop_reason"]["tid"].as_i64(), Some(tid), "{step}");
+        }
+        tids.push(tid);
+    }
+    assert_ne!(tids[0], tids[1], "each worker hit the breakpoint once");
+
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0);
+    assert_eq!(
+        exit["stop_reason"]["output"]["stdout"]["text"],
+        "shared=3\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = threads_state("debug-threads-watch").await;
+    let launched = tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "shared", "kind": "watch_write", "len": 4 }),
+    )
+    .await;
+    let mut seen = 0;
+    for _ in 0..2 {
+        let hit = cont(&state).await;
+        let reason = &hit["stop_reason"];
+        assert_eq!(reason["kind"], "watchpoint", "{hit}");
+        assert_ne!(reason["tid"].as_i64(), Some(pid), "{hit}");
+        assert!(
+            text(&reason["watch"]["pc_after_location"]).starts_with("bump+"),
+            "{hit}"
+        );
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
+
+    // A target stopped with live worker threads: reset must reap them all.
+    let reset = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tool(&state, "reset", json!({})),
+    )
+    .await
+    .expect("reset returned");
+    assert_eq!(reset["ok"], true);
+
+    // Control is still usable afterwards.
+    tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+}

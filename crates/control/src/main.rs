@@ -19,6 +19,7 @@ mod symbols;
 mod target_output;
 #[cfg(test)]
 mod debug_tools_tests;
+mod threads;
 mod tracer;
 
 use anyhow::Result;

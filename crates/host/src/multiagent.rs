@@ -503,6 +503,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "backtrace"
             | "lookup_symbol"
             | "read_output"
+            | "select_thread"
     )
 }
 
