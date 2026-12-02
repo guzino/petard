@@ -193,6 +193,11 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
 - **Chat island:** borderless, symmetric `R_ISLAND` corners, content clipped to the island,
   top fade scrim inset from the rounded corners.
 - **Collapsible rows:** thought rounds and the tool-call group share `SUMMARY_ROW_H`.
+- **Streaming stability:** content that streams or reveals must never make the transcript jump.
+  The live (latest) round renders in a fixed `LIVE_ROUND_BODY_H` window pinned to its newest
+  lines with a top fade; finished rounds become collapsed rows, so each round adds one row. The
+  live assistant turn is laid out grow-only (never shorter than it has been) until it settles.
+  Indicators that appear while revealing (typing bar) reserve their space even when hidden.
 - **Working state** (`chat::working::paint_working_pill`): 32 pt flat `SURFACE_1` capsule with the
   control border; the real Petard mark (from `assets/petard-logo.svg`) inside a thin orbit ring
   with a fading violet comet (1.25 s per revolution); the status line in `TEXT_SECONDARY` with a

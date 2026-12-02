@@ -836,6 +836,52 @@ pub fn collect_round_explanations(msg: &ChatMessage) -> Vec<RoundExplanationItem
 
 /// Tracks expand/collapse state for per-round explanations with automatic collapse on new round
 /// arrival and on turn finalization, while respecting explicit manual toggles by the user.
+/// Body height of the live (latest, still streaming) round card. Fixed so the transcript only
+/// grows by one collapsed row per finished round instead of growing and snapping shut.
+pub const LIVE_ROUND_BODY_H: f32 = 120.0;
+/// Fade at the top of the live window when older lines have scrolled out of view.
+const LIVE_ROUND_FADE_H: f32 = 22.0;
+
+/// Renders `body` inside a fixed `LIVE_ROUND_BODY_H` window pinned to its newest content.
+fn live_round_window(ui: &mut Ui, key: &str, body: &mut dyn FnMut(&mut Ui)) {
+    let out = egui::ScrollArea::vertical()
+        .id_salt(("live_round_window", key))
+        .max_height(LIVE_ROUND_BODY_H)
+        .min_scrolled_height(LIVE_ROUND_BODY_H)
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            body(ui);
+        });
+    if out.state.offset.y > 0.5 {
+        paint_top_fade(ui.painter(), out.inner_rect, palette::INSET_BG);
+    }
+}
+
+/// Vertical fade from `bg` (opaque) to transparent over the top `LIVE_ROUND_FADE_H` of `rect`.
+fn paint_top_fade(painter: &egui::Painter, rect: Rect, bg: Color32) {
+    use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
+    let h = LIVE_ROUND_FADE_H.min(rect.height());
+    let clear = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0);
+    let mut mesh = Mesh::default();
+    for (pos, color) in [
+        (rect.left_top(), bg),
+        (rect.right_top(), bg),
+        (Pos2::new(rect.right(), rect.top() + h), clear),
+        (Pos2::new(rect.left(), rect.top() + h), clear),
+    ] {
+        mesh.vertices.push(Vertex {
+            pos,
+            uv: WHITE_UV,
+            color,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RoundCollapseState {
     session_id: Option<String>,
@@ -1299,37 +1345,48 @@ pub fn render_round_explanations(
                                 .inner_margin(egui::Margin::symmetric(11, 8))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    let md_out = markdown::render_with_index(
-                                        ui,
-                                        t,
-                                        &rkey,
-                                        slice.text,
-                                        copied_feedback,
-                                        expanded_code,
-                                        file_index,
-                                    );
-                                    if let Some(ck) = md_out.copied_key {
-                                        out.copied_key = Some(ck);
-                                    }
-                                    if let Some(toast) = md_out.copied_toast {
-                                        out.copied_toast = Some(toast);
-                                    }
-                                    out.clicked_links.extend(md_out.clicked_links);
-
-                                    if slice.revealing {
+                                    let mut body = |ui: &mut Ui| {
+                                        let md_out = markdown::render_with_index(
+                                            ui,
+                                            t,
+                                            &rkey,
+                                            slice.text,
+                                            copied_feedback,
+                                            expanded_code,
+                                            file_index,
+                                        );
+                                        if let Some(ck) = md_out.copied_key {
+                                            out.copied_key = Some(ck);
+                                        }
+                                        if let Some(toast) = md_out.copied_toast {
+                                            out.copied_toast = Some(toast);
+                                        }
+                                        out.clicked_links.extend(md_out.clicked_links);
+                                        // The typing bar always reserves its row so the card
+                                        // does not snap shorter the moment the reveal ends.
                                         ui.add_space(4.0);
-                                        let time_s = ui.input(|i| i.time);
-                                        let alpha =
-                                            crate::motion::pulse_alpha(time_s, reduce_motion);
                                         let (bar, _) = ui.allocate_exact_size(
                                             Vec2::new(10.0, 4.0),
                                             Sense::hover(),
                                         );
-                                        ui.painter().rect_filled(
-                                            bar,
-                                            CornerRadius::same(2),
-                                            palette::VIOLET_TEXT.gamma_multiply(alpha),
-                                        );
+                                        if slice.revealing {
+                                            let time_s = ui.input(|i| i.time);
+                                            let alpha =
+                                                crate::motion::pulse_alpha(time_s, reduce_motion);
+                                            ui.painter().rect_filled(
+                                                bar,
+                                                CornerRadius::same(2),
+                                                palette::VIOLET_TEXT.gamma_multiply(alpha),
+                                            );
+                                        }
+                                    };
+                                    if is_latest_live {
+                                        // Live round: a fixed-height window that keeps the newest
+                                        // lines pinned at the bottom, so the card never grows
+                                        // and shrinks while words stream in.
+                                        live_round_window(ui, &rkey, &mut body);
+                                    } else {
+                                        body(ui);
                                     }
                                 });
                         });
@@ -2195,5 +2252,86 @@ mod tests {
         assert!(painted.contains("words"));
         assert!(painted.contains("27.6s"));
         assert!(painted.contains("4.2s"));
+    }
+
+    /// Height of the rounds block for one frame with `items`, the last one live and expanded.
+    fn live_rounds_height(items: &[RoundExplanationItem]) -> f32 {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut collapse = RoundCollapseState::default();
+        collapse.toggle("m1", items.len() - 1);
+        let mut reveal = RevealTracker::default();
+        let mut expanded_code = HashSet::new();
+        let mut h = 0.0;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let top = ui.cursor().top();
+                        let _ = render_round_explanations(
+                            ui,
+                            &t,
+                            "m1",
+                            items,
+                            true,
+                            false,
+                            &mut collapse,
+                            &mut reveal,
+                            true,
+                            &mut expanded_code,
+                            None,
+                            None,
+                        );
+                        h = ui.cursor().top() - top;
+                    });
+                },
+            );
+        }
+        h
+    }
+
+    fn item(round: u32, text: &str) -> RoundExplanationItem {
+        RoundExplanationItem {
+            round,
+            title: format!("Step {round}"),
+            word_count: text.split_whitespace().count(),
+            text: text.into(),
+            duration_ms: None,
+            is_thinking: false,
+        }
+    }
+
+    #[test]
+    fn live_round_card_keeps_one_height_while_text_streams_in() {
+        let short = live_rounds_height(&[item(1, "Checking the build.")]);
+        let long_text = "Reading the transport code and the chat stream to find why the \
+            layout jumps while words arrive. "
+            .repeat(12);
+        let long = live_rounds_height(&[item(1, &long_text)]);
+        assert!(
+            (short - long).abs() < 0.5,
+            "live round card must not grow or shrink with its text: {short} vs {long}"
+        );
+    }
+
+    #[test]
+    fn finishing_a_round_only_adds_a_collapsed_row() {
+        let one = live_rounds_height(&[item(1, &"first round text ".repeat(40))]);
+        let two = live_rounds_height(&[
+            item(1, &"first round text ".repeat(40)),
+            item(2, "second round starts"),
+        ]);
+        assert!(
+            two > one,
+            "a new round must not shrink the block: {one} -> {two}"
+        );
+        assert!(
+            two - one <= SUMMARY_ROW_H + 12.0,
+            "a new round adds about one collapsed row: {one} -> {two}"
+        );
     }
 }

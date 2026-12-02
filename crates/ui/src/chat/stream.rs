@@ -16,13 +16,13 @@ use super::artifacts::{self, ArtifactImageCache};
 use super::client::{
     is_ready_banner, ChatMessage, ChatReplyQuote, ChatToolStep, GateResolution, ThinkingSegment,
 };
-use super::working;
 use super::layout;
 use super::palette;
 use super::popups::{self, ActiveTextSelection, SelectionPopoverState};
 use super::reveal::{RevealTracker, REVEAL_REPAINT};
 use super::timeline::{self, TimelineLink};
 use super::turn_rail::{self, TurnRailEntry, TurnRailState, RAIL_COL_W};
+use super::working;
 use crate::theme::Tokens;
 use crate::transport::{PauseBoundary, PauseReason, RunSnapshot, RunState, RunSubstate};
 use eframe::egui::{
@@ -87,6 +87,10 @@ pub enum GateDecisionTone {
 pub struct StreamState {
     /// True while the view follows new output.
     pub pin_to_bottom: bool,
+    /// Tallest height seen for the live assistant turn while it streams or reveals. The turn is
+    /// never laid out shorter than this, so partial markdown or round hand-offs cannot make the
+    /// transcript jump upward. Cleared once the turn is settled.
+    live_turn_floor: Option<(String, f32)>,
     /// Scroll to the end on the next frame (pill click or a fresh send).
     pub jump_requested: bool,
     /// Message count when the user scrolled away, to tell "new output" from plain history.
@@ -179,6 +183,7 @@ impl Default for StreamState {
             pending_scroll_y: None,
             workspace_root: None,
             file_index_cache: None,
+            live_turn_floor: None,
             image_cache: ArtifactImageCache::default(),
             selection_popover: SelectionPopoverState::default(),
             active_model_label: String::new(),
@@ -713,17 +718,42 @@ pub fn show(
                                     && (msg.is_placeholder()
                                         || open_promise
                                         || state.waiting_model_since.is_some());
-                                message(
-                                    ui,
-                                    t,
-                                    i,
-                                    msg,
-                                    inner_col_w,
-                                    is_active_assistant,
-                                    messages,
-                                    state,
-                                );
+                                // While the last assistant turn streams or reveals, lay it out
+                                // no shorter than it has already been (grow-only).
+                                // Keyed by position: the placeholder -> final swap keeps it.
+                                let live_key = format!("turn:{i}");
+                                let live = last
+                                    && msg.role != "user"
+                                    && (is_active_assistant || state.reveal.has_active());
+                                let floor = state
+                                    .live_turn_floor
+                                    .as_ref()
+                                    .filter(|(k, _)| live && *k == live_key)
+                                    .map_or(0.0, |(_, h)| *h);
+                                ui.vertical(|ui| {
+                                    ui.set_min_height(floor);
+                                    message(
+                                        ui,
+                                        t,
+                                        i,
+                                        msg,
+                                        inner_col_w,
+                                        is_active_assistant,
+                                        messages,
+                                        state,
+                                    );
+                                });
                                 let turn_bot = ui.cursor().top();
+                                if live {
+                                    let h = (turn_bot - turn_top).max(floor);
+                                    state.live_turn_floor = Some((live_key, h));
+                                } else if state
+                                    .live_turn_floor
+                                    .as_ref()
+                                    .is_some_and(|(k, _)| *k == live_key)
+                                {
+                                    state.live_turn_floor = None;
+                                }
                                 let turn_rect = Rect::from_min_max(
                                     Pos2::new(ui.min_rect().left() - 8.0, turn_top - 4.0),
                                     Pos2::new(
@@ -2545,6 +2575,66 @@ mod tests {
         let long = format!("I'll investigate the crash. {}", "x".repeat(280));
         assert!(!promise_closer_text(&long));
         assert!(!promise_closer_text(""));
+    }
+
+    /// Content height of the transcript after rendering `msgs` for a couple of frames.
+    fn content_height(msgs: &[ChatMessage], state: &mut StreamState, time: f64) -> f32 {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        for frame in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time + frame as f64 * 0.016),
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(900.0, 2000.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            msgs,
+                            StreamGeom {
+                                col_w: 760.0,
+                                side_pad: 50.0,
+                            },
+                            state,
+                        );
+                    });
+                },
+            );
+        }
+        state.last_content_h
+    }
+
+    #[test]
+    fn live_turn_never_gets_shorter_while_it_streams_and_reveals() {
+        let user = ChatMessage::local("user", "why does the layout jump?");
+        let mut running = ChatMessage::local("assistant", "Running model...");
+        running.status = Some("running".into());
+        running.thinking = vec![crate::chat::client::ThinkingSegment {
+            round: 1,
+            text: "Reading the stream and timeline layout code to see what changes height. "
+                .repeat(8),
+            duration_ms: Some(2_000),
+        }];
+        let mut state = StreamState::default();
+        let live_h = content_height(&[user.clone(), running.clone()], &mut state, 1.0);
+
+        // The same turn becomes final with a short answer that starts revealing word by word;
+        // the long round collapses in the same frame.
+        let mut done = running.clone();
+        done.status = Some("final".into());
+        done.text = "Fixed: the live round now keeps a fixed height while it streams.".into();
+        let revealing_h = content_height(&[user, done], &mut state, 1.1);
+        assert!(
+            revealing_h + 0.5 >= live_h,
+            "transcript shrank while the turn was still revealing: {live_h} -> {revealing_h}"
+        );
     }
 
     fn painted_lines(msg: &ChatMessage, state: &mut StreamState) -> Vec<String> {
