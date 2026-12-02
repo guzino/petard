@@ -198,6 +198,15 @@ impl Default for SettingsModalState {
 }
 
 impl SettingsModalState {
+    /// Default state sharing `keys` with the host status poller, which re-sends the
+    /// saved provider's key after a host restart.
+    pub fn with_provider_keys(keys: Arc<Mutex<PopupKeys>>) -> Self {
+        Self {
+            provider_keys: keys,
+            ..Self::default()
+        }
+    }
+
     pub fn open_to(&mut self, category: SettingsCategory, current: &UiSettings) {
         self.category = category;
         self.open_preserving_category(current);

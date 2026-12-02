@@ -332,6 +332,11 @@ impl PopupKeys {
         self.posted_provider = None;
     }
 
+    /// The key remembered for `provider`, to re-send after the host restarts.
+    pub fn key(&self, provider: &str) -> Option<String> {
+        self.by_provider.get(&popup_provider(provider)).cloned()
+    }
+
     /// After a non-secret Apply. `host_key_source` is the public `key_source`
     /// (`env`, `settings`, `none`), or `None` when the host view has not arrived.
     /// A remembered key is sent unless this popup already posted it and the host
