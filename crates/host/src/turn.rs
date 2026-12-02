@@ -1638,6 +1638,7 @@ async fn model_turn_inner(
     let max_total = cfg.max_rounds;
     'bursts: loop {
         round = 0;
+        let burst_start_rounds = stats.model_rounds;
         while round < max_total && stats.model_rounds < MAX_TURN_MODEL_ROUNDS {
             if cancel.load(Ordering::SeqCst) {
                 return Err(anyhow!("cancelled"));
@@ -1661,17 +1662,24 @@ async fn model_turn_inner(
             if round >= cfg.max_rounds {
                 break;
             }
-            // P4: after live proof, cap further LLM rounds; host-local closes when promote landed.
-            if !is_scripted
+            // P4: after live proof, cap further LLM rounds and let the host finish the
+            // promote itself. The cap only applies when there is a host-local step to run;
+            // without one (the agent builds and tests with `terminal`), stopping here would
+            // leave the turn with nothing to do, so the model keeps driving.
+            let post_proof_action = (!is_scripted
                 && saw_write_memory
-                && rounds_since_wm >= provider::POST_PROOF_MODEL_ROUND_CAP
-            {
-                if let Some(action) = provider::host_local_mechanical_action(
-                    &turn_tools,
-                    run_binary_ok_after_write,
-                    last_build_args.is_some(),
-                    last_run_binary_path.is_some(),
-                ) {
+                && rounds_since_wm >= provider::POST_PROOF_MODEL_ROUND_CAP)
+                .then(|| {
+                    provider::host_local_mechanical_action(
+                        &turn_tools,
+                        run_binary_ok_after_write,
+                        last_build_args.is_some(),
+                        last_run_binary_path.is_some(),
+                    )
+                })
+                .flatten();
+            if let Some(action) = post_proof_action {
+                {
                     let n = run_host_local_mechanical(
                         control,
                         state,
@@ -2510,10 +2518,14 @@ async fn model_turn_inner(
         if cancel.load(Ordering::SeqCst) && final_text.is_empty() {
             return Err(anyhow!("cancelled"));
         }
-        if final_text.is_empty() && stats.model_rounds < MAX_TURN_MODEL_ROUNDS {
+        if final_text.is_empty()
+            && stats.model_rounds < MAX_TURN_MODEL_ROUNDS
+            && stats.model_rounds > burst_start_rounds
+        {
             // Budget spent on tool calls. A tool-less summary is not a closer, so
             // start another burst with tools still available without burning the
-            // idle-closer continuation cap.
+            // idle-closer continuation cap. A burst that made no model round would
+            // only repeat itself, so it falls through to the closer instead.
             messages.push(ChatMsg::user(CONTINUE_NUDGE.to_string()));
             final_text.clear();
             continue 'bursts;
