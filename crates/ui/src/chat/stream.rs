@@ -1131,6 +1131,7 @@ fn message(
     let key = msg_key(idx, msg);
     match msg.role.as_str() {
         "user" => user_message(ui, t, &key, msg, col_w, all_messages, state),
+        "system" if msg.is_summary() => summary_card(ui, t, &key, msg, state),
         "system" => {
             ui.add(
                 Label::new(
@@ -1143,6 +1144,148 @@ fn message(
         }
         _ => assistant_message(ui, t, &key, msg, is_active_assistant, state),
     }
+}
+
+/// Lines of a collapsed summary card.
+const SUMMARY_PREVIEW_LINES: usize = 3;
+
+/// Compact count: `12.3k`.
+fn compact_count(n: u64) -> String {
+    if n >= 10_000 {
+        format!("{:.0}k", n as f64 / 1000.0)
+    } else if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// One line about a summary: what it replaced and what it cost.
+pub(crate) fn summary_meta(msg: &ChatMessage) -> String {
+    let mut parts = Vec::new();
+    if let Some(info) = msg.compaction.as_ref() {
+        if info.automatic {
+            parts.push(match info.tokens_before {
+                Some(n) => format!("automatic at {} tokens", compact_count(n)),
+                None => "automatic".to_string(),
+            });
+        }
+        parts.push(format!(
+            "replaced {} message{}",
+            info.replaced_messages,
+            if info.replaced_messages == 1 { "" } else { "s" }
+        ));
+        if info.kept_tail_turns > 0 {
+            parts.push(format!(
+                "kept the last {} turn{}",
+                info.kept_tail_turns,
+                if info.kept_tail_turns == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    if let Some(model) = msg.model.as_deref().filter(|m| !m.is_empty()) {
+        parts.push(model.to_string());
+    }
+    if let Some(u) = msg.usage.as_ref() {
+        let mut tok = format!("{} in", compact_count(u.prompt_tokens));
+        if let Some(c) = u.cached_tokens.filter(|c| *c > 0) {
+            tok.push_str(&format!(" ({} cached)", compact_count(c)));
+        }
+        tok.push_str(&format!(", {} out", compact_count(u.completion_tokens)));
+        parts.push(tok);
+    }
+    parts.join(" · ")
+}
+
+/// A chat summary: a distinct card standing in for the older conversation. Collapsed it
+/// shows the first lines; the header expands it to the full summary.
+fn summary_card(ui: &mut Ui, t: &Tokens, key: &str, msg: &ChatMessage, state: &mut StreamState) {
+    let card_key = format!("summary:{key}");
+    let open = state.expanded_delegations.contains(&card_key);
+    egui::Frame::NONE
+        .fill(palette::SURFACE_1)
+        .corner_radius(palette::R_CARD)
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let hdr = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.style_mut().interaction.selectable_labels = false;
+                    ui.label(
+                        RichText::new("Conversation summary")
+                            .size(12.5)
+                            .strong()
+                            .color(palette::VIOLET_TEXT),
+                    );
+                    let meta = summary_meta(msg);
+                    if !meta.is_empty() {
+                        ui.add(
+                            Label::new(RichText::new(meta).size(11.0).color(palette::TEXT_MUTED))
+                                .truncate(),
+                        );
+                    }
+                })
+                .response
+                .interact(Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(if open {
+                    "Collapse the summary"
+                } else {
+                    "Show the full summary"
+                });
+            if hdr.clicked() {
+                if open {
+                    state.expanded_delegations.remove(&card_key);
+                } else {
+                    state.expanded_delegations.insert(card_key.clone());
+                }
+            }
+            ui.add_space(6.0);
+            if open {
+                let file_index = state.file_index_cache.as_ref().map(|(_, _, idx)| idx);
+                let md_out = markdown::render_with_index(
+                    ui,
+                    t,
+                    key,
+                    &msg.text,
+                    state.copied_feedback.as_ref(),
+                    &mut state.expanded_code,
+                    file_index,
+                );
+                if let Some(copied) = md_out.copied_key {
+                    state.copied_feedback = Some((copied, Instant::now()));
+                }
+                if let Some(archive) = msg.compaction.as_ref().and_then(|c| c.archive.as_deref()) {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Original messages: {archive}"))
+                            .size(11.0)
+                            .monospace()
+                            .color(palette::TEXT_MUTED),
+                    );
+                }
+            } else {
+                let preview: String = msg
+                    .text
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(SUMMARY_PREVIEW_LINES)
+                    .collect::<Vec<_>>()
+                    .join(
+                        "
+",
+                    );
+                ui.add(
+                    Label::new(
+                        RichText::new(preview)
+                            .size(12.5)
+                            .color(palette::TEXT_SECONDARY),
+                    )
+                    .wrap(),
+                );
+            }
+        });
 }
 
 /// `(floor, ceiling)` for a user bubble in a column of `col_w`.
@@ -3364,6 +3507,99 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_summary_renders_as_a_collapsible_card() {
+        let mut summary = ChatMessage::local(
+            "system",
+            "## Goal
+Fix the parser
+
+## Done so far
+Patched src/p.rs
+
+## Findings
+SECRET_DETAIL_LINE",
+        );
+        summary.status = Some("summary".into());
+        summary.model = Some("gemini-4-neon".into());
+        summary.usage = Some(TokenUsage {
+            prompt_tokens: 152_000,
+            completion_tokens: 900,
+            total_tokens: 152_900,
+            cached_tokens: Some(140_000),
+        });
+        summary.compaction = Some(super::super::client::CompactionInfo {
+            replaced_messages: 40,
+            kept_tail_turns: 2,
+            cache: "warm".into(),
+            archive: Some(".petard/chat-archive/chat-1.json".into()),
+            automatic: true,
+            tokens_before: Some(163_400),
+        });
+        assert_eq!(
+            summary_meta(&summary),
+            "automatic at 163k tokens · replaced 40 messages · kept the last 2 turns · gemini-4-neon · 152k in (140k cached), 900 out"
+        );
+        let msgs = vec![summary, ChatMessage::local("user", "next question")];
+        let ctx = egui::Context::default();
+        let mut state = StreamState::default();
+        let texts = |ctx: &egui::Context, state: &mut StreamState| {
+            let t = Tokens::default();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(900.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            &msgs,
+                            StreamGeom {
+                                col_w: 760.0,
+                                side_pad: 50.0,
+                            },
+                            state,
+                        );
+                    });
+                },
+            );
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                )
+        };
+        let collapsed = texts(&ctx, &mut state);
+        assert!(collapsed.contains("Conversation summary"), "{collapsed}");
+        assert!(collapsed.contains("Fix the parser"));
+        assert!(
+            !collapsed.contains("SECRET_DETAIL_LINE"),
+            "collapsed shows the first lines only"
+        );
+        state.expanded_delegations.extend(
+            state
+                .expanded_delegations
+                .clone()
+                .into_iter()
+                .chain((0..2).map(|i| format!("summary:{}", msg_key(i, &msgs[i])))),
+        );
+        let open = texts(&ctx, &mut state);
+        assert!(open.contains("SECRET_DETAIL_LINE"), "{open}");
+        assert!(open.contains(".petard/chat-archive/chat-1.json"));
+    }
+
+    #[test]
     fn stream_stays_pinned_while_messages_append_at_the_bottom() {
         let ctx = egui::Context::default();
         let mut state = StreamState::default();
@@ -3483,6 +3719,7 @@ mod tests {
             prompt_tokens: 200,
             completion_tokens: 100,
             total_tokens: 300,
+            cached_tokens: None,
         });
         asst.thinking = vec![ThinkingSegment {
             round: 1,

@@ -69,7 +69,6 @@ pub enum ChatAction {
     SetPin(bool),
     /// Use the fast model for the session, or return to the session model.
     SetFast(bool),
-    SummarizeContext,
     OpenMemory,
     /// Inline gate band: approve once through the transport latch (same path as F10).
     ApproveGate,
@@ -115,7 +114,18 @@ pub struct ChatViewState {
     pub attach: attach::AttachUi,
     /// Scroll and expansion state of each spawned agent's chat tab, by agent id.
     worker_streams: std::collections::HashMap<String, stream::StreamState>,
+    /// The Summarize confirm dialog, while open: how many recent turns stay verbatim.
+    summarize_dialog: Option<usize>,
+    /// The host was summarizing last frame (to report when it finishes).
+    was_compacting: bool,
+    /// Last summarize error already posted to the activity feed.
+    posted_compaction_error: Option<String>,
 }
+
+/// Turns kept verbatim by default (the host's default too).
+const SUMMARIZE_DEFAULT_KEEP: usize = 2;
+/// Composer notice while the host summarizes.
+const SUMMARIZING_NOTICE: &str = "Summarizing the conversation. Sending waits until it is done.";
 
 impl ChatViewState {
     /// Queues a short result line for the bottom-bar activity slot.
@@ -224,6 +234,7 @@ pub fn draw_agents_page(
             view.notice = steer_notice;
         }
     }
+    track_compaction(view, chat);
     let busy = page_busy(chat, page.run);
     let ready = chat.reachable && chat.has_chat_project();
     let turn_id = page.run.and_then(|r| r.turn_id.as_deref());
@@ -778,6 +789,7 @@ pub fn draw_agents_page(
             run_attach_request(ui.ctx(), view, req);
         }
         drive_attach_ui(ui.ctx(), t, view);
+        drive_summarize_dialog(ui.ctx(), t, view, slot, busy);
 
         if out.stop {
             actions.push(ChatAction::Stop);
@@ -801,7 +813,7 @@ pub fn draw_agents_page(
             actions.push(ChatAction::SetFast(fast));
         }
         if out.summarize {
-            actions.push(ChatAction::SummarizeContext);
+            open_summarize_dialog(view, chat, busy);
         }
         if let Some(prompt) = out.quick_send.clone() {
             view.active_tab_id = "primary".into();
@@ -914,6 +926,113 @@ fn region<R>(ui: &mut Ui, rect: egui::Rect, top_gap: f32, add: impl FnOnce(&mut 
     .inner
 }
 
+/// Summarize is offered when idle and there is a conversation to compact.
+fn open_summarize_dialog(view: &mut ChatViewState, chat: &ChatState, busy: bool) {
+    if busy {
+        view.notice = Some("Summarize is available once the turn ends.".into());
+    } else if !chat.has_conversation() {
+        view.notice = Some("Nothing to summarize yet.".into());
+    } else {
+        view.summarize_dialog = Some(SUMMARIZE_DEFAULT_KEEP);
+    }
+}
+
+/// Composer notice while the host summarizes; the outcome goes to the activity feed.
+fn track_compaction(view: &mut ChatViewState, chat: &ChatState) {
+    if chat.compacting {
+        view.notice = Some(SUMMARIZING_NOTICE.into());
+    } else if view.notice.as_deref() == Some(SUMMARIZING_NOTICE) {
+        view.notice = None;
+    }
+    match chat.compaction_error.as_ref() {
+        Some(err) if view.posted_compaction_error.as_ref() != Some(err) => {
+            view.posted_compaction_error = Some(err.clone());
+            view.post(ActivityKind::Warn, err.clone());
+        }
+        Some(_) => {}
+        None => {
+            view.posted_compaction_error = None;
+            if view.was_compacting && !chat.compacting {
+                view.post(ActivityKind::Done, "Conversation summarized");
+            }
+        }
+    }
+    view.was_compacting = chat.compacting;
+}
+
+/// The Summarize confirm dialog: what it does, how many recent turns stay verbatim.
+fn drive_summarize_dialog(
+    ctx: &egui::Context,
+    t: &Tokens,
+    view: &mut ChatViewState,
+    slot: &Arc<Mutex<ChatState>>,
+    busy: bool,
+) {
+    let Some(mut keep) = view.summarize_dialog else {
+        return;
+    };
+    let mut confirm = false;
+    let mut cancel = false;
+    let modal = crate::shell::themed_modal(
+        ctx,
+        t,
+        "chat_summarize",
+        "Summarize conversation",
+        460.0,
+        |ui| {
+            ui.label(
+            RichText::new(
+                "Older messages are replaced by a summary the agent keeps working from, so later turns send less. The originals are archived in the project's .petard/chat-archive folder.",
+            )
+            .size(12.5)
+            .color(palette::TEXT_SECONDARY),
+        );
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Keep verbatim")
+                    .size(11.5)
+                    .color(palette::TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            crate::shell::themed_segmented_control(
+                ui,
+                t,
+                "chat_summarize_keep",
+                &mut keep,
+                &[
+                    crate::shell::SegmentOption::new(1, "Last turn"),
+                    crate::shell::SegmentOption::new(2, "Last 2 turns"),
+                    crate::shell::SegmentOption::new(4, "Last 4 turns"),
+                ],
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if crate::shell::themed_primary_button(ui, t, "Summarize", !busy)
+                        .on_disabled_hover_text("Wait for the current turn to finish")
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if crate::shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        },
+    );
+    if confirm {
+        client::summarize_chat(Arc::clone(slot), keep);
+        view.notice = Some(SUMMARIZING_NOTICE.into());
+        view.summarize_dialog = None;
+    } else if cancel || modal.close {
+        view.summarize_dialog = None;
+    } else {
+        view.summarize_dialog = Some(keep);
+    }
+}
+
 /// Executes a `/` command picked in the composer popover.
 fn run_slash_command(
     cmd: popover::SlashCommand,
@@ -957,6 +1076,7 @@ fn run_slash_command(
             ctx.copy_text(client::export_markdown(&page.chat.messages));
             view.notice = Some("Conversation copied as Markdown.".into());
         }
+        C::Summarize => open_summarize_dialog(view, page.chat, busy),
         C::Clear => {
             view.queue.clear();
             view.notice = Some("Queued follow-ups cleared.".into());
@@ -1181,6 +1301,46 @@ fn worker_tabs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summarize_opens_only_when_idle_and_reports_the_outcome() {
+        let mut view = ChatViewState::default();
+        let mut chat = ChatState::default();
+        open_summarize_dialog(&mut view, &chat, false);
+        assert!(view.summarize_dialog.is_none(), "nothing to summarize");
+        chat.messages = vec![
+            client::ChatMessage::local("user", "q"),
+            client::ChatMessage::local("assistant", "a"),
+        ];
+        open_summarize_dialog(&mut view, &chat, true);
+        assert!(view.summarize_dialog.is_none(), "not while a turn runs");
+        open_summarize_dialog(&mut view, &chat, false);
+        assert_eq!(view.summarize_dialog, Some(SUMMARIZE_DEFAULT_KEEP));
+
+        // Running: the composer says so; done: the feed says so.
+        chat.compacting = true;
+        track_compaction(&mut view, &chat);
+        assert_eq!(view.notice.as_deref(), Some(SUMMARIZING_NOTICE));
+        assert!(chat.turn_busy(), "sending waits while summarizing");
+        chat.compacting = false;
+        track_compaction(&mut view, &chat);
+        assert!(view.notice.is_none());
+        assert_eq!(
+            view.outbox.last().map(|a| a.text.as_str()),
+            Some("Conversation summarized")
+        );
+
+        // A failure is posted once.
+        chat.compaction_error = Some("Summarize failed: boom".into());
+        track_compaction(&mut view, &chat);
+        track_compaction(&mut view, &chat);
+        let warns = view
+            .outbox
+            .iter()
+            .filter(|a| a.text == "Summarize failed: boom")
+            .count();
+        assert_eq!(warns, 1);
+    }
 
     #[test]
     fn spawned_agents_keep_a_tab_after_they_finish() {
@@ -2332,6 +2492,7 @@ mod tests {
             prompt_tokens: 18_000,
             completion_tokens: 1_240,
             total_tokens: 19_240,
+            cached_tokens: None,
         });
         chat.messages[1].thinking = vec![client::ThinkingSegment {
             round: 1,

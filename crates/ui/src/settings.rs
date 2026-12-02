@@ -71,7 +71,28 @@ pub struct ModelSettings {
     #[serde(default)]
     pub rounds_set: bool,
     pub applied: bool,
+    /// Summarize older history automatically when a request nears the context limit.
+    #[serde(default = "default_auto_summarize")]
+    pub auto_summarize: bool,
+    /// Where that happens, in percent of the context window (50-95).
+    #[serde(default = "default_auto_summarize_percent")]
+    pub auto_summarize_percent: u8,
+    /// The user changed auto-summarize here; until then the host's own default stands.
+    #[serde(default)]
+    pub auto_set: bool,
 }
+
+fn default_auto_summarize() -> bool {
+    true
+}
+
+fn default_auto_summarize_percent() -> u8 {
+    AUTO_SUMMARIZE_DEFAULT_PERCENT
+}
+
+pub const AUTO_SUMMARIZE_DEFAULT_PERCENT: u8 = 80;
+pub const AUTO_SUMMARIZE_MIN_PERCENT: u8 = 50;
+pub const AUTO_SUMMARIZE_MAX_PERCENT: u8 = 95;
 
 impl Default for ModelSettings {
     fn default() -> Self {
@@ -83,6 +104,9 @@ impl Default for ModelSettings {
             max_rounds: 8,
             rounds_set: false,
             applied: false,
+            auto_summarize: true,
+            auto_summarize_percent: AUTO_SUMMARIZE_DEFAULT_PERCENT,
+            auto_set: false,
         }
     }
 }
@@ -104,6 +128,16 @@ impl ModelSettings {
             "fast_model": field(&self.fast_model),
             "base_url": field(&self.base_url),
             "max_rounds": self.max_rounds,
+        })
+    }
+
+    /// Body for an auto-summarize change (`POST /model` takes these off before the model
+    /// fields).
+    pub fn auto_summarize_body(&self) -> Value {
+        json!({
+            "auto_summarize": self.auto_summarize,
+            "auto_summarize_percent": self.auto_summarize_percent
+                .clamp(AUTO_SUMMARIZE_MIN_PERCENT, AUTO_SUMMARIZE_MAX_PERCENT),
         })
     }
 
@@ -487,6 +521,9 @@ fn clamp_model(mut model: ModelSettings) -> ModelSettings {
     model.fast_model = clamp_model_text(&model.fast_model, 200);
     model.base_url = clamp_base_url(&model.base_url);
     model.max_rounds = clamp_chat_rounds(model.max_rounds);
+    model.auto_summarize_percent = model
+        .auto_summarize_percent
+        .clamp(AUTO_SUMMARIZE_MIN_PERCENT, AUTO_SUMMARIZE_MAX_PERCENT);
     model
 }
 
@@ -887,6 +924,42 @@ mod tests {
         assert!(!json.contains("s3cret"));
         assert!(!json.contains("sk-sentinel-do-not-leak"));
         assert_eq!(clamped.version, SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn auto_summarize_prefs_default_on_and_clamp() {
+        let old: ModelSettings = serde_json::from_value(
+            serde_json::json!({"provider": "xai", "model": "", "fast_model": "",
+                "base_url": "", "max_rounds": 8, "applied": true}),
+        )
+        .unwrap();
+        assert!(
+            old.auto_summarize,
+            "settings saved before this default to on"
+        );
+        assert_eq!(old.auto_summarize_percent, AUTO_SUMMARIZE_DEFAULT_PERCENT);
+        assert!(!old.auto_set, "the host default stands until changed here");
+        let s = UiSettings {
+            model: ModelSettings {
+                auto_summarize_percent: 99,
+                ..ModelSettings::default()
+            },
+            ..UiSettings::default()
+        };
+        assert_eq!(
+            s.clamp().model.auto_summarize_percent,
+            AUTO_SUMMARIZE_MAX_PERCENT
+        );
+        let body = ModelSettings {
+            auto_summarize: false,
+            auto_summarize_percent: 70,
+            ..ModelSettings::default()
+        }
+        .auto_summarize_body();
+        assert_eq!(
+            body,
+            serde_json::json!({"auto_summarize": false, "auto_summarize_percent": 70})
+        );
     }
 
     #[test]

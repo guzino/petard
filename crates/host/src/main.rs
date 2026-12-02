@@ -4,6 +4,7 @@
 //! Petard agent host: session, stub/model turns (H2), project mounts, chat → MCP tools.
 
 mod attachments;
+mod compact;
 mod context_index;
 mod exec_test;
 mod facts;
@@ -256,6 +257,9 @@ pub(crate) struct ChatMessage {
     /// Files and images sent with a user turn (metadata only; bytes live in the project).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<attachments::ChatAttachment>,
+    /// Set on a chat summary (`status: "summary"`): what it replaced and how it was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<compact::CompactionInfo>,
 }
 
 impl ChatMessage {
@@ -290,6 +294,7 @@ impl ChatMessage {
             reply_to: None,
             selection: None,
             attachments: Vec::new(),
+            compaction: None,
         }
     }
 }
@@ -342,6 +347,15 @@ struct HostState {
     last_context_pack_chars: u32,
     /// Prompt tokens from the latest model round. `None` until a completion reports usage.
     last_prompt_tokens: Option<u32>,
+    /// The last model round's model, system message and tools: the prompt-cache anchor a
+    /// chat summary reuses (`compact`).
+    last_request: Option<compact::RequestShape>,
+    /// A chat summarize is running (`POST /chat/summarize`); blocks new turns.
+    compacting: bool,
+    /// Why the last chat summarize failed; cleared by the next success, clear or new chat.
+    compaction_error: Option<String>,
+    /// Automatic summarize before a request that would pass `compact::auto_limit`.
+    auto_compact: compact::AutoCompact,
     /// Model id before composer session overrides. New chat restores this unless pinned.
     model_baseline: String,
     /// Reasoning effort paired with `model_baseline`.
@@ -503,6 +517,10 @@ impl HostState {
             host_local_mechanical_ops: 0,
             last_context_pack_chars: 0,
             last_prompt_tokens: None,
+            last_request: None,
+            compacting: false,
+            compaction_error: None,
+            auto_compact: compact::AutoCompact::from_env(),
             model_baseline,
             effort_baseline,
             context_window_baseline,
@@ -679,6 +697,22 @@ impl HostState {
         }
         if let Some(effort) = self.turn_effort.take() {
             model.reasoning_effort = effort;
+        }
+        model
+    }
+
+    /// The model a chat summary uses as primary: the session's choice, without consuming a
+    /// one-shot override meant for the next turn.
+    fn summary_config(&self) -> ModelConfig {
+        let mut model = self.model.clone();
+        if self.composer_fast {
+            let fast = self.model.fast_model.trim();
+            if !fast.is_empty() {
+                model.model = fast.to_string();
+            }
+        }
+        if let Some(id) = self.turn_model.as_ref() {
+            model.model = id.clone();
         }
         model
     }
@@ -923,6 +957,12 @@ impl HostState {
             .unwrap_or_default();
         if let Some(obj) = snap.as_object_mut() {
             obj.insert("agent_id".into(), json!(DEFAULT_AGENT_ID));
+            obj.insert("compacting".into(), json!(self.compacting));
+            obj.insert("compaction_error".into(), json!(self.compaction_error));
+            obj.insert(
+                "auto_summarize".into(),
+                self.auto_compact.view(self.active_context_window_tokens()),
+            );
             obj.insert(
                 "context_window_tokens".into(),
                 json!(self.active_context_window_tokens()),
@@ -1008,6 +1048,7 @@ impl HostState {
             reply_to: None,
             selection: None,
             attachments: Vec::new(),
+            compaction: None,
         }
     }
 
@@ -1137,7 +1178,8 @@ impl HostState {
     }
 
     pub(crate) fn is_turn_busy(&self) -> bool {
-        self.turn.is_some()
+        self.compacting
+            || self.turn.is_some()
             || self.run.active()
             || matches!(
                 self.status,
@@ -2157,6 +2199,9 @@ async fn handle_chat_clear(state: &Arc<Mutex<HostState>>) -> (u16, Value) {
     st.chat.clear();
     st.worker_chats.clear();
     st.clear_chat_overrides();
+    // Nothing is replayed any more: the ring falls back to the context pack estimate.
+    st.last_prompt_tokens = None;
+    st.compaction_error = None;
     st.bump_chat_rev();
     st.persist_active_chat();
     publish_chat_state(&mut st);
@@ -4155,8 +4200,23 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         }
         ("POST", "/model") => {
             let mut st = state.lock().await;
-            match st.apply_model_post(&body_json) {
-                Ok(()) => (200, st.model_view()),
+            // Auto-summarize settings ride on this route but are not model fields.
+            let mut body = body_json.clone();
+            let applied = st.auto_compact.apply(&mut body).and_then(|auto| {
+                let model_fields = body.as_object().is_some_and(|o| !o.is_empty());
+                if model_fields || !auto {
+                    st.apply_model_post(&body)
+                } else {
+                    Ok(())
+                }
+            });
+            match applied {
+                Ok(()) => {
+                    let mut view = st.model_view();
+                    view["auto_summarize"] =
+                        st.auto_compact.view(st.active_context_window_tokens());
+                    (200, view)
+                }
                 Err(e) => (400, json!({ "ok": false, "error": e })),
             }
         }
@@ -4248,6 +4308,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         ("POST", "/chat") => handle_chat_post(&state, &body_json).await,
         ("POST", "/chat/steer") => handle_chat_steer(&state, &body_json).await,
         ("POST", "/chat/clear") => handle_chat_clear(&state).await,
+        ("POST", "/chat/summarize") => compact::handle_summarize(&state, &body_json).await,
         ("GET", "/index/status") => {
             let st = state.lock().await;
             (200, context_index::status_for(&st))
@@ -4574,7 +4635,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 "paths": [
                     "/health", "/status", "/start", "/stop", "/last_error",
                     "/run/control", "/run/mode", "/run/policy", "/model", "/model/key", "/model/test",
-                    "/projects", "/project", "/project/open", "/project/close", "/chat", "/chat/clear",
+                    "/projects", "/project", "/project/open", "/project/close", "/chat", "/chat/clear", "/chat/summarize",
                     "/workspace/list", "/workspace/read", "/workspace/write", "/index/status",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",
                     "/github/session", "/github/status", "/github/installation",

@@ -88,12 +88,13 @@ pub enum SlashCommand {
     Settings,
     Mode(StepMode),
     Export,
+    Summarize,
     Clear,
     Help,
 }
 
 impl SlashCommand {
-    pub const ALL: [SlashCommand; 12] = [
+    pub const ALL: [SlashCommand; 13] = [
         SlashCommand::Rebuild,
         SlashCommand::Diff,
         SlashCommand::Console,
@@ -104,6 +105,7 @@ impl SlashCommand {
         SlashCommand::Mode(StepMode::ToolStep),
         SlashCommand::Mode(StepMode::MutationGate),
         SlashCommand::Export,
+        SlashCommand::Summarize,
         SlashCommand::Clear,
         SlashCommand::Help,
     ];
@@ -120,6 +122,7 @@ impl SlashCommand {
             SlashCommand::Mode(StepMode::ToolStep) => "mode tool",
             SlashCommand::Mode(StepMode::MutationGate) => "mode gate",
             SlashCommand::Export => "export",
+            SlashCommand::Summarize => "summarize",
             SlashCommand::Clear => "clear",
             SlashCommand::Help => "help",
         }
@@ -135,6 +138,7 @@ impl SlashCommand {
             SlashCommand::Stop => "Stop the running turn",
             SlashCommand::Mode(m) => m.description(),
             SlashCommand::Export => "Copy conversation as Markdown",
+            SlashCommand::Summarize => "Compact older history into a summary",
             SlashCommand::Clear => "Clear queued follow-ups",
             SlashCommand::Help => "Show chat shortcuts",
         }
@@ -719,6 +723,7 @@ mod tests {
                 "/mode tool",
                 "/mode gate",
                 "/export",
+                "/summarize",
                 "/clear",
                 "/help"
             ]

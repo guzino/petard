@@ -20,9 +20,9 @@ mod github;
 mod github_session;
 mod icons;
 mod ir_graph;
+mod markdown_doc;
 mod memory;
 mod menu;
-mod markdown_doc;
 mod motion;
 mod nav_history;
 mod readiness;
@@ -98,6 +98,16 @@ pub(crate) struct HostRunInfo {
     pub(crate) live_targets: usize,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub(crate) struct AutoSummarizeStatus {
+    #[serde(default)]
+    pub(crate) enabled: bool,
+    #[serde(default)]
+    pub(crate) percent: u8,
+    #[serde(default)]
+    pub(crate) limit_tokens: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct HostStatus {
     #[serde(default)]
@@ -122,6 +132,9 @@ pub(crate) struct HostStatus {
     pub(crate) context_window_max_tokens: u32,
     #[serde(default)]
     pub(crate) context_used_tokens: u32,
+    /// Auto-summarize: on/off, percent, and the request size it triggers at.
+    #[serde(default)]
+    pub(crate) auto_summarize: AutoSummarizeStatus,
     #[serde(default)]
     pub(crate) last_context_pack_chars: u32,
     #[serde(default)]
@@ -574,20 +587,19 @@ impl PetardApp {
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -72.0))
             .show(ctx, |ui| {
-                shell::popover_frame(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            // An amber dot marks the notice; the frame itself has no border.
-                            let (dot, _) =
-                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                            ui.painter()
-                                .circle_filled(dot.center(), 3.5, t.amber.gamma_multiply(0.85));
-                            ui.label(RichText::new(msg.as_str()).color(t.ink).size(12.0));
-                            if let Some(label) = offer.label() {
-                                clicked = shell::themed_ghost_button(ui, t, label, true).clicked();
-                            }
-                        });
+                shell::popover_frame(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        // An amber dot marks the notice; the frame itself has no border.
+                        let (dot, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot.center(), 3.5, t.amber.gamma_multiply(0.85));
+                        ui.label(RichText::new(msg.as_str()).color(t.ink).size(12.0));
+                        if let Some(label) = offer.label() {
+                            clicked = shell::themed_ghost_button(ui, t, label, true).clicked();
+                        }
                     });
+                });
             })
             .response;
         let dismissed = offer == ToastOffer::None
@@ -2572,9 +2584,6 @@ impl PetardApp {
                 chat::ChatAction::SetFast(on) => {
                     dispatch_model_patch(ctx.clone(), serde_json::json!({ "fast": on }));
                 }
-                chat::ChatAction::SummarizeContext => {
-                    self.toast = Some(("Summarize is not available yet.".into(), Instant::now()));
-                }
                 chat::ChatAction::OpenMemory => ws.nav = NavId::Memory,
                 chat::ChatAction::ApproveGate => {
                     if !transport::approve_gate_once(ctx, &mut ws.transport_ui, &self.run_store) {
@@ -3695,6 +3704,7 @@ fn composer_controls(host: Option<&HostStatus>) -> chat::composer::ComposerContr
         context_pack_chars: host.last_context_pack_chars,
         turn_model: host.turn_model.clone().unwrap_or_default(),
         fast_active: host.fast_active,
+        auto_summarize_at: host.auto_summarize.limit_tokens,
     }
 }
 
@@ -4102,14 +4112,26 @@ fn sync_saved_model(
         Ok(g) => g.model.clone(),
         Err(_) => return,
     };
-    let body = if prefs.applied {
+    let mut body = if prefs.applied {
         prefs.post_body()
     } else if prefs.rounds_set {
         ModelSettings::chat_rounds_body(prefs.max_rounds)
     } else {
+        serde_json::json!({})
+    };
+    // Auto-summarize changed in Settings follows the host across restarts too.
+    if prefs.auto_set {
+        if let (Some(obj), Some(auto)) = (
+            body.as_object_mut(),
+            prefs.auto_summarize_body().as_object().cloned(),
+        ) {
+            obj.extend(auto);
+        }
+    }
+    if body.as_object().is_some_and(|o| o.is_empty()) {
         *last_session = Some(session);
         return;
-    };
+    }
     match transport::post_model(&body) {
         Ok((code, _)) if (200..300).contains(&code) => {
             *last_session = Some(session);

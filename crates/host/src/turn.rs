@@ -345,13 +345,35 @@ async fn model_round(
             prompt_tokens = ?usage.map(|u| u.prompt_tokens),
             completion_tokens = ?usage.map(|u| u.completion_tokens),
             reasoning_tokens = ?usage.and_then(|u| u.reasoning_tokens),
+            cached_tokens = ?usage.and_then(|u| u.cached_tokens),
             total_tokens = ?usage.map(|u| u.total_tokens),
             round_ms,
             "model round outcome"
         );
+        let mut st = state.lock().await;
         if let Some(n) = usage.map(|u| u.prompt_tokens).filter(|n| *n > 0) {
-            state.lock().await.last_prompt_tokens = Some(n);
+            st.last_prompt_tokens = Some(n);
         }
+        // The prompt-cache anchor a chat summary reuses: this round's model, system message
+        // and tools.
+        if let Some(system) = messages
+            .first()
+            .filter(|m| m.role == "system")
+            .and_then(|m| m.content.clone())
+        {
+            let tokens = usage
+                .map(|u| u.prompt_tokens.saturating_add(u.completion_tokens))
+                .unwrap_or(0);
+            st.last_request = Some(crate::compact::RequestShape {
+                model: cfg.model.clone(),
+                system,
+                tools: tools.to_vec(),
+                at: std::time::Instant::now(),
+                tokens,
+                messages_len: messages.len(),
+            });
+        }
+        drop(st);
         record_round_outcome(state, assistant_msg_id, round, outcome, round_ms).await;
     }
     out
@@ -359,7 +381,7 @@ async fn model_round(
 
 /// Images to send with each user message (vision models only): the newest
 /// `MAX_IMAGES_PER_REQUEST` across the thread, keyed by chat message id.
-fn thread_images(
+pub(crate) fn thread_images(
     root: Option<&std::path::Path>,
     history: &[ChatMessage],
     vision: bool,
@@ -403,15 +425,51 @@ fn is_host_synthesized_reply(text: &str) -> bool {
             .is_some_and(|n| n.parse::<u64>().is_ok())
 }
 
+/// The system message: the playbook for this project. Nothing in it changes from turn to
+/// turn (the multi-agent Coordinator section is appended by the caller when on), so it is
+/// the start of the provider's cached prompt prefix.
+pub(crate) fn stable_system_prompt(
+    workspace_path: Option<&str>,
+    project_name: Option<&str>,
+    toolchain: Option<&str>,
+) -> String {
+    provider::system_prompt(workspace_path, project_name, toolchain)
+}
+
+/// Header of the per-turn host context message.
+pub(crate) const TURN_CONTEXT_HEADER: &str = "[Host context for this turn: workspace state, Facts, file index and constraints. Refreshed by the host every turn; not written by the user.]";
+
+/// The per-turn host context as a user-role message placed after the replayed history and
+/// before the newest user message, so a change in it never invalidates the cached history.
+pub(crate) fn turn_context_message(context: &str) -> Option<ChatMsg> {
+    let body = context.trim();
+    (!body.is_empty()).then(|| {
+        ChatMsg::user(format!(
+            "{TURN_CONTEXT_HEADER}
+
+{body}"
+        ))
+    })
+}
+
+/// Index of this turn's own user message: the last user message in `history`.
+fn current_user_index(history: &[ChatMessage]) -> Option<usize> {
+    history.iter().rposition(|m| m.role == "user")
+}
+
 /// Prior chat turns for the next model request: tool calls and tool results, not only
 /// the assistant's final sentence. Host tool-count lines are omitted. `Turn failed`
 /// is included only when that turn's status is `error`.
-fn replay_prior_turns(
+pub(crate) fn replay_prior_turns(
     messages: &mut Vec<ChatMsg>,
     prior: &[ChatMessage],
     images: &std::collections::HashMap<u64, Vec<provider::ImagePart>>,
 ) {
     for msg in prior {
+        if msg.is_summary() {
+            messages.push(crate::compact::summary_message(&msg.text));
+            continue;
+        }
         if msg.role == "user" {
             let imgs = images.get(&msg.id).cloned().unwrap_or_default();
             messages.push(ChatMsg::user_with_images(
@@ -1272,6 +1330,10 @@ async fn model_turn_inner(
         st.last_error = None;
     }
 
+    // Summarize older history first when this request would pass the auto-summarize limit.
+    let mut auto_guard = crate::compact::TurnGuard::default();
+    crate::compact::auto_before_turn(state, user_text, &mut auto_guard).await;
+
     let (mut client, tools_raw) = mcp_handshake(control, cancel).await?;
     crate::facts::remember_mcp_tools(state, &tools_raw).await;
     let mut openai_tools = provider::mcp_tools_to_openai(&tools_raw);
@@ -1286,7 +1348,7 @@ async fn model_turn_inner(
         let hist: Vec<ChatMessage> = st
             .chat
             .iter()
-            .filter(|m| m.role == "user" || m.role == "assistant")
+            .filter(|m| m.role == "user" || m.role == "assistant" || m.is_summary())
             .cloned()
             .collect();
         let root = st
@@ -1383,21 +1445,26 @@ async fn model_turn_inner(
         .unwrap_or_default();
 
     let mut messages: Vec<ChatMsg> = Vec::new();
-    let mut sys = provider::system_prompt(
+    // Message 0 holds only what stays the same from turn to turn (the playbook and, with
+    // multi-agent on, the Coordinator section), so the provider's prefix cache covers it and
+    // the replayed history behind it. What changes every turn (context pack, Facts, index,
+    // constraints) goes in `turn_context`, sent right before the newest user message.
+    let mut sys = stable_system_prompt(
         workspace_path.as_deref(),
         project_name.as_deref(),
         toolchain.as_deref(),
     );
+    let mut turn_context = String::new();
     if !pack.is_empty() {
-        sys.push_str(&pack);
+        turn_context.push_str(&pack);
     }
     let (mut turn_facts, facts_section) = crate::facts::turn_start(state).await;
-    sys.push_str(&facts_section);
-    sys.push_str(&crate::facts::tools::detached_note(
+    turn_context.push_str(&facts_section);
+    turn_context.push_str(&crate::facts::tools::detached_note(
         turn_facts.detached_tools(),
     ));
     if !index_section.is_empty() {
-        sys.push_str(&index_section);
+        turn_context.push_str(&index_section);
     }
     let (surface, host_token, turn_id_for_lease, coord_meta_id) = {
         let st = state.lock().await;
@@ -1437,7 +1504,7 @@ async fn model_turn_inner(
         Ok(set) => {
             let section = provider::constraints_section(&set);
             constraints_prompt = section.clone();
-            sys.push_str(&section);
+            turn_context.push_str(&section);
             Some(set)
         }
         Err(e) => {
@@ -1446,21 +1513,25 @@ async fn model_turn_inner(
         }
     };
     messages.push(ChatMsg::system(sys));
-    // Drop the in-progress assistant placeholder. `user_text` is appended below.
-    let prior = history.len().saturating_sub(1);
     let mut images = thread_images(
         workspace_path.as_deref().map(std::path::Path::new),
         &history,
         cfg.supports_vision(),
     );
-    // The current message's images ride on `user_text` below, not on its history copy.
-    let current_images = history
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .and_then(|m| images.remove(&m.id))
+    // History ends with this turn's user message and the running placeholder. Both are
+    // left out of the replay: `user_text` below is that message (sending its history copy
+    // too would send it twice), with its images.
+    let prior = current_user_index(&history);
+    let current_images = prior
+        .and_then(|i| images.remove(&history[i].id))
         .unwrap_or_default();
+    let prior = prior.unwrap_or(history.len().saturating_sub(1));
     replay_prior_turns(&mut messages, &history[..prior], &images);
+    // Where this turn's own messages start (after the replayed history).
+    let mut turn_start = messages.len();
+    if let Some(ctx) = turn_context_message(&turn_context) {
+        messages.push(ctx);
+    }
     messages.push(ChatMsg::user_with_images(
         user_text.to_string(),
         current_images,
@@ -1691,6 +1762,20 @@ async fn model_turn_inner(
             } else {
                 fact_filtered
             };
+            // Mid-turn: summarize the history before this turn when the next request would
+            // pass the limit; this turn's own messages stay as they are.
+            if let Some((rebuilt, start)) = crate::compact::auto_mid_turn(
+                state,
+                &messages,
+                turn_start,
+                active_cfg.supports_vision(),
+                &mut auto_guard,
+            )
+            .await
+            {
+                messages = rebuilt;
+                turn_start = start;
+            }
             let outcome = model_round(
                 state,
                 cancel,
