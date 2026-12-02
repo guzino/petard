@@ -3010,8 +3010,9 @@ fn draw_open_overlay(
                             );
                         }
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
+                        // Wraps to a second row when a long snapshot name does not fit.
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                             let reset_btn = popover_btn(ui, t, "Reset Session", ButtonVariant::Primary);
                             if just_opened {
                                 reset_btn.request_focus();
@@ -3028,8 +3029,9 @@ fn draw_open_overlay(
                             }
 
                             if let Some(snap) = &bar_ctx.latest_snapshot {
-                                let label = format!("Restore \"{}\"", snap.display_name);
-                                let restore_btn = popover_btn(ui, t, &label, ButtonVariant::Secondary);
+                                let label = format!("Restore \"{}\"", clip_label(&snap.display_name, 28));
+                                let restore_btn = popover_btn(ui, t, &label, ButtonVariant::Secondary)
+                                    .on_hover_text(format!("Restore \"{}\"", snap.display_name));
                                 if restore_btn.clicked() {
                                     bar.close_overlay();
                                     dispatch_reset_and_restore_async(
@@ -3182,6 +3184,16 @@ fn draw_open_overlay(
             bar.close_overlay();
         }
     }
+}
+
+/// `text` cut to `max` characters with an ellipsis.
+fn clip_label(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// Popover action button: the shared kit button (chat control language).
@@ -3722,6 +3734,47 @@ mod tests {
             let eff = trigger_play(&ctx, &mut bar, &store, &run, &dirty);
             assert_eq!(eff, TransportUiEffect::FocusComposer);
         }
+    }
+
+    #[test]
+    fn reset_popover_keeps_every_button_whole_with_a_long_snapshot_name() {
+        use crate::widgets::overlay_test as ot;
+        let t = Tokens::default();
+        let bar_ctx = BottomBarContext {
+            latest_snapshot: Some(LatestSnapshotInfo {
+                id: "snap-1".into(),
+                display_name: "UI tester baseline (bottom bar 5 popovers and more)".into(),
+            }),
+            ..Default::default()
+        };
+        let dirty = Arc::new(AtomicBool::new(false));
+        let ctx = ot::context();
+        crate::theme::apply(&ctx, &t);
+        let view = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view,
+            last_notice: None,
+        }));
+        let mut bar = BottomBarState::default();
+        bar.toggle_overlay(OpenOverlay::ResetPopover);
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(ot::input(1280.0, 800.0), |ctx| {
+                let _ = show_bottom_bar(ctx, &t, &mut bar, &store, &dirty, &bar_ctx);
+            }));
+        }
+        let out = out.unwrap();
+        let texts = ot::texts(&out);
+        for want in ["Reset Session", "Cancel"] {
+            assert!(texts.iter().any(|s| s == want), "{want}: {texts:?}");
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|s| s.starts_with("Restore \"UI tester baseline") && s.ends_with("…\"")),
+            "{texts:?}"
+        );
+        ot::assert_fits(&out, 1280.0, "Reset popover");
     }
 
     #[test]
