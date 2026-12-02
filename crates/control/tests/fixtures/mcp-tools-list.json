@@ -208,6 +208,21 @@
       "name": "set_breakpoint"
     },
     {
+      "description": "Make a thread current: get_regs, set_regs, backtrace and step act on it. Stops make the stopping thread current; list_threads shows every thread with its pc.",
+      "inputSchema": {
+        "properties": {
+          "tid": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tid"
+        ],
+        "type": "object"
+      },
+      "name": "select_thread"
+    },
+    {
       "description": "Call stack of the stopped target: each frame's pc with symbol+off (file:line). Unwinds with .eh_frame rules, falling back to frame pointers.",
       "inputSchema": {
         "properties": {

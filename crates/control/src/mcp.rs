@@ -210,6 +210,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "step_over"
             | "select_target"
             | "list_threads"
+            | "select_thread"
             | "set_breakpoint"
             | "remove_breakpoint"
             | "breakpoint_limits"
@@ -393,6 +394,15 @@ pub fn tool_schemas() -> Value {
                     "len": { "type": "integer", "enum": [1, 2, 4, 8], "description": "Watchpoint length in bytes (default 8)" }
                 },
                 "required": ["addr"]
+            }
+        },
+        {
+            "name": "select_thread",
+            "description": "Make a thread current: get_regs, set_regs, backtrace and step act on it. Stops make the stopping thread current; list_threads shows every thread with its pc.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "tid": { "type": "integer" } },
+                "required": ["tid"]
             }
         },
         {
@@ -918,6 +928,13 @@ pub(crate) async fn call_tool_with_meta(
                     None => None,
                 };
                 app.session.set_breakpoint(addr, kind, len)
+            }
+            "select_thread" => {
+                let tid = args
+                    .get("tid")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| anyhow::anyhow!("tid required"))? as i32;
+                app.session.select_thread(tid)
             }
             "backtrace" => {
                 let max = args
