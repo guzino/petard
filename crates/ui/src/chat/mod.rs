@@ -982,7 +982,7 @@ fn drive_summarize_dialog(
         |ui| {
             ui.label(
             RichText::new(
-                "Older messages are replaced by a summary the agent keeps working from, so                  later turns send less. The originals are archived in the project's                  .petard/chat-archive folder.",
+                "Older messages are replaced by a summary the agent keeps working from, so later turns send less. The originals are archived in the project's .petard/chat-archive folder.",
             )
             .size(12.5)
             .color(palette::TEXT_SECONDARY),

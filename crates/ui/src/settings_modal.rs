@@ -1358,20 +1358,38 @@ fn draw_model_section(
         "Percent of the context window a request may reach before older messages are \
          summarized. Never past the window minus room for the reply, nor past 400k tokens.",
         |ui| {
-            let mut pct = i32::from(saved.auto_summarize_percent);
-            if shell::themed_stepper_i32(
+            // Steps of 5 between the bounds; a saved off-step value still shows.
+            let mut values: Vec<String> = (AUTO_SUMMARIZE_MIN_PERCENT..=AUTO_SUMMARIZE_MAX_PERCENT)
+                .step_by(5)
+                .map(|p| p.to_string())
+                .collect();
+            let current = saved.auto_summarize_percent.to_string();
+            if !values.contains(&current) {
+                values.push(current.clone());
+                values.sort_by_key(|v| v.parse::<u8>().unwrap_or(0));
+            }
+            let labels: Vec<String> = values.iter().map(|v| format!("{v}%")).collect();
+            let options: Vec<DropdownOption<'_>> = values
+                .iter()
+                .zip(&labels)
+                .map(|(v, l)| DropdownOption::new(v, l))
+                .collect();
+            let mut selected = current;
+            let picked = shell::themed_dropdown(
                 ui,
                 t,
                 "settings_auto_summarize_pct",
-                &mut pct,
-                i32::from(AUTO_SUMMARIZE_MIN_PERCENT)..=i32::from(AUTO_SUMMARIZE_MAX_PERCENT),
-                "%",
+                &mut selected,
+                &options,
+                96.0,
             )
-            .changed()
-                && pct as u8 != saved.auto_summarize_percent
-            {
+            .changed;
+            let pct = selected
+                .parse::<u8>()
+                .unwrap_or(saved.auto_summarize_percent);
+            if picked && pct != saved.auto_summarize_percent {
                 mctx.store.update(|s| {
-                    s.model.auto_summarize_percent = pct as u8;
+                    s.model.auto_summarize_percent = pct;
                     s.model.auto_set = true;
                 });
                 effect.settings_changed = true;

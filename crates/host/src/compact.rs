@@ -62,7 +62,7 @@ Unresolved bugs, failing tests, pending review state, and what the user asked fo
 ## Constraints
 Rules and constraints that still apply.
 
-Be specific and dense. At most about 900 words.";
+Be specific and dense. At most about 900 words. Use plain ASCII: no arrows, emoji or box-drawing characters.";
 
 /// Metadata kept on a summary message.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
