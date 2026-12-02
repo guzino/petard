@@ -43,9 +43,9 @@ Petard is designed specifically for engineers working on systems/low-level softw
 3. You review cumulative or since-last-revision diffs (word-level highlights, folded context, IR tab), then:
    - **Reject** with a note and an optional contract/intent rule. The host starts a revision turn with that feedback.
    - **Approve**. Refused with `409` if the revision is not the latest or the files changed since it was frozen.
-   - **Export** the approved revision as a `git apply`-compatible patch or a local branch `petard/rev-<N>`. Nothing is pushed.
+   - **Commit** the approved revision through a branch ref, or **Commit and Create PR** to also open the pull request (GitHub projects). These git actions are the only way an approved revision leaves Petard.
 
-Approve, reject, export, constraint retirement, and snapshot restore are HTTP-only. The agent has no MCP tool for any of them. API: [docs/host-surface-api.md](docs/host-surface-api.md).
+Approve, reject, commit / create PR, constraint retirement, and snapshot restore are HTTP-only. The agent has no MCP tool for any of them. API: [docs/host-surface-api.md](docs/host-surface-api.md).
 
 ---
 

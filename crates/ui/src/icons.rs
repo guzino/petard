@@ -9,9 +9,8 @@ use eframe::egui::{
     Stroke, StrokeKind, Ui, Vec2, WidgetText,
 };
 use egui_material_icons::icons::{
-    ICON_CHECK, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_FOLDER, ICON_GPP_BAD,
-    ICON_GPP_MAYBE, ICON_INFO, ICON_KEYBOARD, ICON_LAN, ICON_OPEN_IN_FULL, ICON_PALETTE,
-    ICON_SHIELD, ICON_SHIELD_LOCK, ICON_TUNE, ICON_VIEW_SIDEBAR,
+    ICON_CHECK, ICON_CLOSE, ICON_FOLDER, ICON_GPP_BAD, ICON_GPP_MAYBE, ICON_INFO, ICON_KEYBOARD,
+    ICON_LAN, ICON_PALETTE, ICON_SHIELD, ICON_SHIELD_LOCK, ICON_TUNE, ICON_VIEW_SIDEBAR,
 };
 use std::f32::consts::{PI, TAU};
 
@@ -25,8 +24,6 @@ pub const NAV: &[(NavId, &str)] = &[
     (NavId::Console, "Console"),
 ];
 
-pub const CHEVRON_LEFT: &str = ICON_CHEVRON_LEFT;
-pub const CHEVRON_RIGHT: &str = ICON_CHEVRON_RIGHT;
 pub const SHIELD_LOCK: &str = ICON_SHIELD_LOCK;
 pub const GPP_MAYBE: &str = ICON_GPP_MAYBE;
 pub const GPP_BAD: &str = ICON_GPP_BAD;
@@ -40,7 +37,6 @@ pub const FOLDER: &str = ICON_FOLDER;
 pub const INFO: &str = ICON_INFO;
 pub const APPROVE: &str = ICON_CHECK;
 pub const REJECT: &str = ICON_CLOSE;
-pub const EXPAND: &str = ICON_OPEN_IN_FULL;
 
 pub fn glyph(icon: &str, size: f32, color: Color32) -> RichText {
     RichText::new(icon).size(size).color(color)

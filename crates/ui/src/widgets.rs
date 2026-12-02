@@ -753,6 +753,8 @@ pub enum KitIcon {
     ChevronRight,
     /// Expanded disclosure.
     ChevronDown,
+    /// Delete / discard (trash can).
+    Trash,
 }
 
 /// Paints a [`KitIcon`] centered at `c` (about 10 x 10 pt).
@@ -777,6 +779,35 @@ pub fn paint_kit_icon(p: &egui::Painter, c: Pos2, icon: KitIcon, color: Color32)
         }
         KitIcon::ChevronRight => icons::paint_chevron(p, c, ChevronDir::Right, 8.0, color),
         KitIcon::ChevronDown => icons::paint_chevron(p, c, ChevronDir::Down, 8.0, color),
+        KitIcon::Trash => {
+            let stroke = Stroke::new(1.3_f32, color);
+            // Lid, handle, and a slightly tapered can with two ribs.
+            p.line_segment(
+                [c + Vec2::new(-5.0, -3.0), c + Vec2::new(5.0, -3.0)],
+                stroke,
+            );
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-1.8, -3.0),
+                    c + Vec2::new(-1.8, -4.8),
+                    c + Vec2::new(1.8, -4.8),
+                    c + Vec2::new(1.8, -3.0),
+                ],
+                stroke,
+            ));
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-3.8, -3.0),
+                    c + Vec2::new(-3.1, 5.0),
+                    c + Vec2::new(3.1, 5.0),
+                    c + Vec2::new(3.8, -3.0),
+                ],
+                stroke,
+            ));
+            let rib = Stroke::new(1.0_f32, color);
+            p.line_segment([c + Vec2::new(-1.1, -1.0), c + Vec2::new(-1.0, 3.2)], rib);
+            p.line_segment([c + Vec2::new(1.1, -1.0), c + Vec2::new(1.0, 3.2)], rib);
+        }
     }
 }
 
@@ -1516,6 +1547,199 @@ pub fn themed_icon_button(
     }
 }
 
+/// Offset a user dragged popup `id` away from its anchored position (zero until dragged).
+pub fn popup_offset(ctx: &egui::Context, id: egui::Id) -> Vec2 {
+    ctx.data(|d| d.get_temp::<Vec2>(id.with("petard_popup_offset")))
+        .unwrap_or(Vec2::ZERO)
+}
+
+/// Makes `rect` (a popup's header) a drag handle that moves popup `id`: grab cursor, and the
+/// offset is clamped so at least the header stays on screen. Returns the handle response.
+pub fn popup_drag_handle(ui: &mut Ui, id: egui::Id, rect: Rect) -> Response {
+    let resp = ui.interact(rect, id.with("petard_popup_drag"), Sense::drag());
+    if resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        let screen = ui.ctx().screen_rect();
+        let delta = resp.drag_delta();
+        let offset = popup_offset(ui.ctx(), id) + delta;
+        // Keep the header reachable: its center may not leave the screen.
+        let moved = rect.translate(delta);
+        let clamp_x = if moved.center().x < screen.left() + 24.0
+            || moved.center().x > screen.right() - 24.0
+        {
+            offset.x - delta.x
+        } else {
+            offset.x
+        };
+        let clamp_y = if moved.top() < screen.top() || moved.bottom() > screen.bottom() - 8.0 {
+            offset.y - delta.y
+        } else {
+            offset.y
+        };
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(id.with("petard_popup_offset"), Vec2::new(clamp_x, clamp_y))
+        });
+        ui.ctx().request_repaint();
+    } else if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
+    resp
+}
+
+/// Drag offset of an anchored popover `id` that belongs to `key` (the selected node, the
+/// guarded address). A new key starts the popover back at its anchor.
+pub fn keyed_popup_offset(ctx: &egui::Context, id: egui::Id, key: impl std::hash::Hash) -> Vec2 {
+    let key = egui::Id::new(key);
+    let key_id = id.with("petard_popup_key");
+    let changed = ctx.data_mut(|d| {
+        let prev = d.get_temp::<egui::Id>(key_id);
+        d.insert_temp(key_id, key);
+        prev != Some(key)
+    });
+    if changed {
+        ctx.data_mut(|d| d.remove::<Vec2>(id.with("petard_popup_offset")));
+    }
+    popup_offset(ctx, id)
+}
+
+/// A centered modal `Area` that follows the user's drag offset for popup `id`.
+pub fn movable_modal_area(ctx: &egui::Context, id: egui::Id) -> egui::Area {
+    egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, popup_offset(ctx, id))
+}
+
+/// Output of [`themed_modal`].
+pub struct ModalResponse<R> {
+    pub inner: R,
+    /// The user dismissed the dialog: the close button, Esc, or a click on the backdrop.
+    pub close: bool,
+}
+
+/// Height of the [`themed_modal`] header row.
+pub const MODAL_HEADER_H: f32 = 44.0;
+
+/// App dialog in the shared modal anatomy (Settings / publish modal): dimmed backdrop, borderless
+/// `SHELL_BG` shell with island corners, a 44 pt header (title + close icon), and `body` inside a
+/// recessed `bg_island` content island inset by the 8 pt shell bezel. Dragging the header moves
+/// it. Use this for every confirmation or form dialog instead of `egui::Window`.
+pub fn themed_modal<R>(
+    ctx: &egui::Context,
+    t: &Tokens,
+    id_salt: &str,
+    title: &str,
+    width: f32,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> ModalResponse<R> {
+    let w = (ctx.screen_rect().width() - 48.0).clamp(280.0, width);
+    let modal_id = egui::Id::new(("petard_modal", id_salt));
+    let resp = egui::Modal::new(modal_id)
+        .area(movable_modal_area(ctx, modal_id))
+        .backdrop_color(Color32::from_black_alpha(140))
+        .frame(modal_shell_frame())
+        .show(ctx, |ui| {
+            modal_chrome(ui, t, modal_id, title, w, true, body)
+        });
+    let should_close = resp.should_close();
+    let (inner, close_clicked) = resp.inner;
+    ModalResponse {
+        close: close_clicked || should_close,
+        inner,
+    }
+}
+
+/// The outer shell of a kit dialog: `SHELL_BG`, island radius, no stroke or shadow.
+pub fn modal_shell_frame() -> Frame {
+    Frame::NONE
+        .fill(SHELL_BG)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(crate::shell::ISLAND_RADIUS))
+        .shadow(egui::epaint::Shadow::NONE)
+        .inner_margin(Margin::ZERO)
+}
+
+/// Dialog anatomy inside [`modal_shell_frame`]: a 44 pt header (title, drag handle for popup
+/// `id`, close X) above an inset island holding `body`. Returns the body's value and whether
+/// the close X was clicked. `close_enabled` false greys the X out (a busy dialog).
+pub fn modal_chrome<R>(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: egui::Id,
+    title: &str,
+    w: f32,
+    close_enabled: bool,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    let bezel = crate::shell::SHELL_GUTTER_X;
+    ui.set_width(w);
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    let (hdr, _) = ui.allocate_exact_size(Vec2::new(w, MODAL_HEADER_H), Sense::hover());
+    // The header (minus the close button) drags the dialog.
+    let handle = Rect::from_min_max(hdr.min, Pos2::new(hdr.right() - 44.0, hdr.bottom()));
+    popup_drag_handle(ui, id, handle);
+    let cy = hdr.center().y;
+    let title_font = FontId::proportional(15.0);
+    let max_title_w = (w - 18.0 - 44.0).max(40.0);
+    let fitted = fit_single_line(ui, title, &title_font, max_title_w);
+    for dx in [0.0, 0.4] {
+        ui.painter().text(
+            Pos2::new(hdr.left() + 18.0 + dx, cy),
+            Align2::LEFT_CENTER,
+            &fitted,
+            title_font.clone(),
+            t.ink,
+        );
+    }
+    let close_rect = Rect::from_center_size(Pos2::new(hdr.right() - 22.0, cy), Vec2::splat(28.0));
+    let sense = if close_enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let mut close = ui.interact(close_rect, id.with("petard_modal_close"), sense);
+    if close_enabled {
+        close = close.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    let close = close.on_hover_text("Close (Esc)");
+    let hot = close_enabled && close.hovered();
+    if hot {
+        ui.painter()
+            .rect_filled(close_rect, CornerRadius::same(6), CONTROL_HOVER_BG);
+    }
+    let ink = if hot {
+        t.ink
+    } else if close_enabled {
+        t.muted
+    } else {
+        t.muted.gamma_multiply(0.45)
+    };
+    icons::paint_clear_x_icon(ui.painter(), close_rect.center(), 4.5, ink);
+    close.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, close_enabled, "Close")
+    });
+    let close_clicked = close_enabled && close.clicked();
+    let b = bezel as i8;
+    let inner = Frame::NONE
+        .inner_margin(Margin {
+            left: b,
+            right: b,
+            top: 0,
+            bottom: b,
+        })
+        .show(ui, |ui| {
+            Frame::NONE
+                .fill(t.bg_island)
+                .corner_radius(CornerRadius::same(crate::shell::ISLAND_RADIUS))
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.set_width(w - bezel * 2.0 - 32.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    body(ui)
+                })
+                .inner
+        })
+        .inner;
+    (inner, close_clicked)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1537,6 +1761,102 @@ mod tests {
                 modifiers: Modifiers::NONE,
             },
         ]
+    }
+
+    /// Runs `themed_modal` for one frame with `events`; returns the dialog's area rect and close.
+    fn modal_frame(ctx: &egui::Context, t: &Tokens, events: Vec<Event>) -> (Rect, bool) {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        let mut close = false;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                close = themed_modal(ctx, t, "test_modal", "Delete last revision", 420.0, |ui| {
+                    ui.label("body");
+                })
+                .close;
+            },
+        );
+        let id = egui::Id::new(("petard_modal", "test_modal"));
+        let rect = ctx.memory(|m| m.area_rect(id)).expect("modal area");
+        (rect, close)
+    }
+
+    #[test]
+    fn themed_modal_is_centered_and_moves_when_its_header_is_dragged() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        // Two frames so the area knows its size and centers.
+        modal_frame(&ctx, &t, vec![]);
+        let (start, _) = modal_frame(&ctx, &t, vec![]);
+        assert!(
+            (start.center().x - 500.0).abs() < 1.0,
+            "centered: {start:?}"
+        );
+
+        let grab = Pos2::new(start.left() + 60.0, start.top() + MODAL_HEADER_H * 0.5);
+        let to = grab + Vec2::new(-120.0, 80.0);
+        modal_frame(
+            &ctx,
+            &t,
+            vec![
+                Event::PointerMoved(grab),
+                Event::PointerButton {
+                    pos: grab,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        modal_frame(
+            &ctx,
+            &t,
+            vec![Event::PointerMoved(grab + Vec2::new(-20.0, 10.0))],
+        );
+        modal_frame(&ctx, &t, vec![Event::PointerMoved(to)]);
+        modal_frame(
+            &ctx,
+            &t,
+            vec![Event::PointerButton {
+                pos: to,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        let (moved, close) = modal_frame(&ctx, &t, vec![]);
+        assert!(!close, "dragging the header must not close the dialog");
+        let d = moved.min - start.min;
+        assert!(
+            (d.x + 120.0).abs() < 2.0 && (d.y - 80.0).abs() < 2.0,
+            "dialog follows the drag: moved by {d:?}"
+        );
+    }
+
+    #[test]
+    fn themed_modal_close_x_dismisses() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        modal_frame(&ctx, &t, vec![]);
+        let (rect, _) = modal_frame(&ctx, &t, vec![]);
+        let x = Pos2::new(rect.right() - 22.0, rect.top() + MODAL_HEADER_H * 0.5);
+        modal_frame(&ctx, &t, vec![Event::PointerMoved(x)]);
+        let (_, close) = modal_frame(&ctx, &t, click_events(x));
+        assert!(close);
+    }
+
+    #[test]
+    fn keyed_popup_offset_resets_for_a_new_key() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("pop");
+        assert_eq!(keyed_popup_offset(&ctx, id, "a"), Vec2::ZERO);
+        ctx.data_mut(|d| d.insert_temp(id.with("petard_popup_offset"), Vec2::new(5.0, 6.0)));
+        assert_eq!(keyed_popup_offset(&ctx, id, "a"), Vec2::new(5.0, 6.0));
+        assert_eq!(keyed_popup_offset(&ctx, id, "b"), Vec2::ZERO);
     }
 
     #[test]

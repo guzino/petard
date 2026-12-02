@@ -19,7 +19,7 @@ Apply these on every feature, tool, and UI decision:
 
 - **Runtime state first, files second.** Surface live process state, memory, breakpoints, registers, Semantic IR causality, and in-memory proof over traditional file trees, tabs, or text-editor chrome.
 - **Live continuity and in-memory proving.** Prefer keeping the target process under debugger control and testing hypotheses in memory before promoting fixes to source.
-- **Frozen, evidence-linked projected diffs with hard human gates.** Every proposed change must remain reviewable as a frozen revision backed by runtime/IR/test provenance. Approval, rejection, export, constraint retirement, and snapshot restore stay strictly HTTP-only human actions (never MCP agent tools).
+- **Frozen, evidence-linked projected diffs with hard human gates.** Every proposed change must remain reviewable as a frozen revision backed by runtime/IR/test provenance. Approval, rejection, constraint retirement, and snapshot restore stay strictly HTTP-only human actions (never MCP agent tools). An approved revision leaves the review store only through the git actions (Commit, Commit and Create PR), which are also human-only.
 - **Strict sandbox isolation for intrusive debugging.** Aggressive debugging and memory writes stay inside the container or microVM sandbox so the agent can debug deeply without exposing the host.
 - **Beat file-centric tools for our domains.** When choosing between generic editor familiarity and a domain-native workflow, ask: *"Does this workflow outperform traditional file-centric IDEs and coding agents for our six target domains?"*
 

@@ -229,10 +229,19 @@ pub fn draw_guard_popover(
         ),
         anchor.y.max(screen.top() + SCREEN_MARGIN),
     );
-    let area = egui::Area::new(Id::new(POPOVER_ID))
+    let pop_id = Id::new(POPOVER_ID);
+    let offset = shell::keyed_popup_offset(
+        ctx,
+        pop_id,
+        (
+            &pop.target_id,
+            pop.anchor.map(|a| (a.x.to_bits(), a.y.to_bits())),
+        ),
+    );
+    let area = egui::Area::new(pop_id)
         .order(Order::Foreground)
         .constrain(true)
-        .fixed_pos(pos)
+        .fixed_pos(pos + offset)
         .pivot(Align2::LEFT_TOP)
         .show(ctx, |ui| {
             Frame::NONE
@@ -245,6 +254,13 @@ pub fn draw_guard_popover(
                     ui.set_width(inner);
                     ui.set_max_width(inner);
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    // The title and target lines drag the popover; the fields sit on top.
+                    let band = Rect::from_min_size(
+                        ui.max_rect().min - Vec2::splat(10.0),
+                        Vec2::new(w, 10.0 + 36.0),
+                    );
+                    shell::popup_drag_handle(ui, pop_id, band);
+                    ui.style_mut().interaction.selectable_labels = false;
                     draw_form(ui, t, pop, inner, status, &mut outcome);
                 });
         });

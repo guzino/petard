@@ -22,7 +22,6 @@ const REVIEW_APPROVE_PATH: &str = "/api/review/approve";
 const REVIEW_FORCE_APPROVE_PATH: &str = "/api/review/force-approve";
 const REVIEW_DELETE_LAST_PATH: &str = "/api/review/revisions/last";
 const REVIEW_REJECT_PATH: &str = "/api/review/reject";
-const REVIEW_EXPORT_PATH: &str = "/api/review/export";
 const CONSTRAINTS_PATH: &str = "/api/constraints";
 const SNAPSHOTS_PATH: &str = "/api/snapshots";
 const POLL_FALLBACK_MS: u64 = 2000;
@@ -35,9 +34,10 @@ pub enum ProjectionStatus {
     Idle,
     Evolving,
     Proposed,
+    /// `"exported"` came from the removed export action; it reads back as approved.
+    #[serde(alias = "exported")]
     Approved,
     NeedsRevision,
-    Exported,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -629,10 +629,6 @@ pub enum ReviewMutationOutcome {
     },
     ToastErr(String),
     StaleApprove(StaleApproveErrorDto),
-    PatchReady {
-        revision: u32,
-        patch: String,
-    },
     /// The newest stored revision was deleted. `latest` is 0 when none remain.
     DeletedLast {
         deleted: u32,
@@ -1250,92 +1246,6 @@ pub fn post_restore_snapshot_async(
         .ok();
 }
 
-pub fn fetch_patch_async(
-    revision: u32,
-    scope: DiffScope,
-    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
-) {
-    std::thread::Builder::new()
-        .name("petard-review-patch".into())
-        .spawn(move || {
-            let scope_str = match scope {
-                DiffScope::Cumulative => "cumulative",
-                DiffScope::Delta => "delta",
-                DiffScope::SinceRev => "cumulative",
-            };
-            let url = format!(
-                "{}?scope={scope_str}&rev={revision}",
-                surface(REVIEW_PATCH_PATH)
-            );
-            let outcome = match ureq::get(&url).timeout(Duration::from_millis(2500)).call() {
-                Ok(resp) => match resp.into_string() {
-                    Ok(patch) => ReviewMutationOutcome::PatchReady { revision, patch },
-                    Err(e) => ReviewMutationOutcome::ToastErr(format!("Read patch failed: {e}")),
-                },
-                Err(ureq::Error::Status(code, _)) => {
-                    ReviewMutationOutcome::ToastErr(format!("Fetch patch failed (HTTP {code})"))
-                }
-                Err(_) => {
-                    ReviewMutationOutcome::ToastErr("Fetch patch failed (surface offline)".into())
-                }
-            };
-            push_outcome(&inbox, None, outcome);
-        })
-        .ok();
-}
-
-pub fn post_export_async(
-    revision: u32,
-    mode: &str,
-    dirty: Arc<AtomicBool>,
-    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
-) {
-    let mode_owned = mode.to_string();
-    std::thread::Builder::new()
-        .name("petard-review-export".into())
-        .spawn(move || {
-            let body = serde_json::json!({
-                "revision": revision,
-                "mode": mode_owned,
-            });
-            let outcome = match ureq::post(&surface(REVIEW_EXPORT_PATH))
-                .timeout(Duration::from_millis(4000))
-                .send_json(body)
-            {
-                Ok(resp) => {
-                    let info = resp.into_json::<serde_json::Value>().ok();
-                    let msg = if mode_owned == "branch" {
-                        let branch = info
-                            .as_ref()
-                            .and_then(|v| v.get("branch").and_then(|b| b.as_str()))
-                            .unwrap_or("petard/rev");
-                        format!("Committed local branch {branch}")
-                    } else {
-                        let path = info
-                            .as_ref()
-                            .and_then(|v| v.get("patch_path").and_then(|p| p.as_str()))
-                            .unwrap_or("/review/ACCEPTED.patch");
-                        format!("Exported patch to {path}")
-                    };
-                    ReviewMutationOutcome::ToastOk(msg)
-                }
-                Err(ureq::Error::Status(code, resp)) => {
-                    let detail = resp.into_string().unwrap_or_default();
-                    if detail.is_empty() {
-                        ReviewMutationOutcome::ToastErr(format!("Export failed (HTTP {code})"))
-                    } else {
-                        ReviewMutationOutcome::ToastErr(format!(
-                            "Export failed (HTTP {code}): {detail}"
-                        ))
-                    }
-                }
-                Err(_) => ReviewMutationOutcome::ToastErr("Export failed (surface offline)".into()),
-            };
-            push_outcome(&inbox, Some(&dirty), outcome);
-        })
-        .ok();
-}
-
 /// Deterministic 12-char lowercase hex content hash over `path` + every hunk line's kind and
 /// text (both sides, so pure-deletion hunks stay distinct). Matches the FNV-1a 64-bit contract in
 /// `docs/host-surface-api.md`.
@@ -1611,5 +1521,11 @@ mod tests {
 
         let live = view_of(0, &[], ".env.example");
         assert!(!shows_stored_revision_diff(&live));
+    }
+
+    #[test]
+    fn legacy_exported_status_reads_back_as_approved() {
+        let s: ProjectionStatus = serde_json::from_str("\"exported\"").unwrap();
+        assert_eq!(s, ProjectionStatus::Approved);
     }
 }

@@ -1405,16 +1405,6 @@ mod tests {
                 revision_gate(&rejected, "p1", 4, hash, kind).unwrap_err().0,
                 409
             );
-            let exported = json!({
-                "project_id": "p1",
-                "revision": 4,
-                "status": "exported",
-                "tree_hash": hash,
-                "working_tree_dirty": false,
-            });
-            let err = revision_gate(&exported, "p1", 4, hash, kind).unwrap_err();
-            assert_eq!(err.0, 409);
-            assert_eq!(err.1["reason"], "not_approved");
             assert_eq!(
                 revision_gate(&approved_view(hash), "p1", 4, "other-hash", kind)
                     .unwrap_err()

@@ -13,8 +13,7 @@ use crate::review::feed::{
 };
 use crate::review::layout::ChangeUnit;
 use crate::review::{
-    themed_menu_button, DiffLayoutPref, ExportMode, NewConstraintRequest, ReviewAction, ReviewMode,
-    ReviewViewState,
+    DiffLayoutPref, NewConstraintRequest, ReviewAction, ReviewMode, ReviewViewState,
 };
 use crate::shell::{
     self, SegmentOption, TextInputOptions, ACCENT, CONTROL_BG, CONTROL_HEIGHT, CONTROL_HOVER_BG,
@@ -108,7 +107,7 @@ pub fn handle_review_shortcuts(
         return;
     }
     let has_inline_form = state.has_inline_form();
-    let pane_active = state.pane_hovered || has_inline_form;
+    let pane_active = state.dock.pane_hovered || has_inline_form;
     let wants_kb = ctx.wants_keyboard_input();
 
     let mut snap = ShortcutInput {
@@ -172,10 +171,10 @@ pub fn apply_shortcut_command(
             if state.has_inline_form() {
                 state.close_inline_forms();
             } else {
-                match state.mode {
+                match state.dock.mode {
                     ReviewMode::Expanded => {
-                        state.mode = ReviewMode::Docked;
-                        state.last_open_mode = ReviewMode::Docked;
+                        state.dock.mode = ReviewMode::Docked;
+                        state.dock.last_open_mode = ReviewMode::Docked;
                     }
                     ReviewMode::Docked => state.collapse(),
                     ReviewMode::Collapsed => {}
@@ -304,13 +303,12 @@ pub const STEER_REJECT_W: f32 = 84.0;
 pub const STEER_CONSTRAINT_W: f32 = 108.0;
 pub const STEER_FORCE_W: f32 = 128.0;
 pub const STEER_APPROVE_W: f32 = 156.0;
-pub const STEER_EXPORT_W: f32 = 96.0;
 pub const STEER_COMMIT_W: f32 = 84.0;
 pub const STEER_PR_W: f32 = 200.0;
-pub const STEER_APPROVED_W: f32 = 180.0;
 
-/// GitHub Commit and Commit and Create PR are drawn only while the host will
-/// accept them. An exported revision is refused with 409, so it is not offered.
+/// GitHub Commit and Commit and Create PR are drawn only while the host will accept them
+/// (an approved revision on a GitHub-backed project). Git actions are the only way an
+/// approved revision leaves the review store.
 pub fn offers_github_publish(github_backed: bool, status: ProjectionStatus) -> bool {
     github_backed && status == ProjectionStatus::Approved
 }
@@ -320,30 +318,38 @@ const FORM_BUTTON_GAP: f32 = 8.0;
 
 /// How many lines the action row needs so every label stays intact at `inner_w`.
 pub fn steer_action_row_count(inner_w: f32, approved: bool, show_github: bool) -> u32 {
-    let mut widths = vec![STEER_REJECT_W, STEER_CONSTRAINT_W];
-    if approved {
-        widths.push(STEER_APPROVED_W);
-        widths.push(STEER_EXPORT_W);
+    let lead = [STEER_REJECT_W, STEER_CONSTRAINT_W];
+    let decision: &[f32] = if approved {
         if show_github {
-            widths.push(STEER_COMMIT_W);
-            widths.push(STEER_PR_W);
+            &[STEER_COMMIT_W, STEER_PR_W]
+        } else {
+            &[]
         }
     } else {
-        widths.push(STEER_FORCE_W);
-        widths.push(STEER_APPROVE_W);
-    }
+        &[STEER_FORCE_W, STEER_APPROVE_W]
+    };
     if inner_w <= 0.0 {
-        return widths.len() as u32;
+        return (lead.len() + decision.len()) as u32;
     }
-    let mut rows = 1u32;
+    let one_line: f32 = lead.iter().chain(decision).sum::<f32>()
+        + STEER_ROW_GAP * (lead.len() + decision.len()).saturating_sub(1) as f32;
+    if one_line <= inner_w + 0.5 {
+        return 1;
+    }
+    // Wrapped: the edit actions and the decision cluster each start their own line, so a pair
+    // like Commit / Commit and Create PR never splits with one button left behind.
+    greedy_rows(&lead, inner_w) + greedy_rows(decision, inner_w)
+}
+
+fn greedy_rows(widths: &[f32], inner_w: f32) -> u32 {
+    let mut rows = 0u32;
     let mut used = 0.0f32;
-    for w in widths {
-        let gap = if used == 0.0 { 0.0 } else { STEER_ROW_GAP };
-        if used > 0.0 && used + gap + w > inner_w + 0.5 {
+    for &w in widths {
+        if rows == 0 || used + STEER_ROW_GAP + w > inner_w + 0.5 {
             rows += 1;
             used = w;
         } else {
-            used += gap + w;
+            used += STEER_ROW_GAP + w;
         }
     }
     rows
@@ -360,7 +366,7 @@ pub fn steer_action_row_height(inner_w: f32, approved: bool, show_github: bool) 
 }
 
 /// Renders the sticky bottom Steer action row (`Reject`, `+ Constraint`,
-/// `Force approve`, `Approve rev N`, or `Approved` + `Export` + `Commit` +
+/// `Force approve`, `Approve rev N`, or (once approved) `Commit` +
 /// `Commit and Create PR`). Labels stay whole. A narrow pane wraps onto another
 /// line instead of overlapping.
 pub fn draw_steer_action_row(
@@ -373,10 +379,7 @@ pub fn draw_steer_action_row(
     ui.add_space(STEER_ROW_TOP);
 
     let busy = state.action_in_flight;
-    let is_approved = matches!(
-        view.status,
-        ProjectionStatus::Approved | ProjectionStatus::Exported
-    );
+    let is_approved = view.status == ProjectionStatus::Approved;
     let show_github = offers_github_publish(state.github_backed, view.status);
     let width = ui.available_width();
     if steer_action_row_count(width, is_approved, show_github) <= 1 {
@@ -395,11 +398,29 @@ pub fn draw_steer_action_row(
             );
         });
     } else {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(STEER_ROW_GAP, STEER_ROW_GAP);
-            draw_reject_button(ui, t, view, state, busy, is_approved);
-            draw_constraint_button(ui, t, state, busy);
-            draw_decision_cluster_reading_order(ui, t, view, state, actions, busy, is_approved);
+        // Edit actions on one line, the decision cluster on the next (matching
+        // `steer_action_row_count`).
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = STEER_ROW_GAP;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(STEER_ROW_GAP, STEER_ROW_GAP);
+                draw_reject_button(ui, t, view, state, busy, is_approved);
+                draw_constraint_button(ui, t, state, busy);
+            });
+            if !is_approved || show_github {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(STEER_ROW_GAP, STEER_ROW_GAP);
+                    draw_decision_cluster_reading_order(
+                        ui,
+                        t,
+                        view,
+                        state,
+                        actions,
+                        busy,
+                        is_approved,
+                    );
+                });
+            }
         });
     }
 }
@@ -434,7 +455,7 @@ fn draw_constraint_button(ui: &mut Ui, t: &Tokens, state: &mut ReviewViewState, 
     }
 }
 
-/// Right-to-left: Approve (or Export) is the rightmost control, Force approve sits on its left.
+/// Right-to-left: Approve (or the git actions) is the rightmost control, Force approve sits on its left.
 fn draw_decision_cluster(
     ui: &mut Ui,
     t: &Tokens,
@@ -447,14 +468,13 @@ fn draw_decision_cluster(
     if is_approved {
         draw_pr_button(ui, t, view, state, busy);
         draw_commit_button(ui, t, view, state, busy);
-        draw_export_menu_and_badge(ui, t, view.revision, busy, actions);
     } else {
         draw_approve_button(ui, t, view, state, actions, busy);
         draw_force_button(ui, t, view, state, actions, busy);
     }
 }
 
-/// Reading order for a wrapped row: Force approve, then Approve. Export follows the Approved label.
+/// Reading order for a wrapped row: Force approve, then Approve; once approved, the git actions.
 fn draw_decision_cluster_reading_order(
     ui: &mut Ui,
     t: &Tokens,
@@ -465,15 +485,6 @@ fn draw_decision_cluster_reading_order(
     is_approved: bool,
 ) {
     if is_approved {
-        ui.allocate_ui(Vec2::new(STEER_APPROVED_W, STEER_BUTTON_H), |ui| {
-            ui.label(
-                RichText::new(format!("Approved {} rev {}", icons::APPROVE, view.revision))
-                    .size(11.5)
-                    .strong()
-                    .color(t.ok),
-            );
-        });
-        draw_export_button(ui, t, view.revision, busy, actions);
         draw_commit_button(ui, t, view, state, busy);
         draw_pr_button(ui, t, view, state, busy);
     } else {
@@ -1037,6 +1048,10 @@ pub fn draw_publish_modal(
         && ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Enter));
 
     let modal_resp = Modal::new(Id::new("review_publish_modal"))
+        .area(crate::shell::movable_modal_area(
+            ctx,
+            Id::new("review_publish_modal"),
+        ))
         .backdrop_color(Color32::from_black_alpha(140))
         .frame(modal_frame)
         .show(ctx, |ui| {
@@ -1048,6 +1063,10 @@ pub fn draw_publish_modal(
                 // 1. Header row (44 pt) on the obsidian-silk shell (Settings modal anatomy).
                 let (hdr_rect, _) =
                     ui.allocate_exact_size(Vec2::new(modal_w, PUBLISH_HEADER_H), Sense::hover());
+                // The header (minus the close button) drags the dialog.
+                let mut drag_rect = hdr_rect;
+                drag_rect.max.x -= 44.0;
+                crate::shell::popup_drag_handle(ui, Id::new("review_publish_modal"), drag_rect);
                 let cy = hdr_rect.center().y;
                 let title_font = FontId::proportional(15.0);
                 let title_w = ui.fonts(|f| {
@@ -1424,52 +1443,6 @@ fn draw_publish_footer(
     );
 }
 
-fn draw_export_menu_and_badge(
-    ui: &mut Ui,
-    t: &Tokens,
-    revision: u32,
-    busy: bool,
-    actions: &mut Vec<ReviewAction>,
-) {
-    draw_export_button(ui, t, revision, busy, actions);
-    ui.allocate_ui(Vec2::new(STEER_APPROVED_W, STEER_BUTTON_H), |ui| {
-        ui.label(
-            RichText::new(format!("Approved {} rev {revision}", icons::APPROVE))
-                .size(11.5)
-                .strong()
-                .color(t.ok),
-        );
-    });
-}
-
-fn draw_export_button(
-    ui: &mut Ui,
-    t: &Tokens,
-    revision: u32,
-    busy: bool,
-    actions: &mut Vec<ReviewAction>,
-) {
-    themed_menu_button(ui, t, "review_export_menu", "Export", !busy, |ui| {
-        if shell::themed_selectable(ui, t, false, "Copy Patch (git apply)", true).clicked() {
-            actions.push(ReviewAction::CopyPatch { revision });
-        }
-        let download = "Download Patch (/review/ACCEPTED.rev-N.patch)";
-        if shell::themed_selectable(ui, t, false, download, true).clicked() {
-            actions.push(ReviewAction::Export {
-                revision,
-                mode: ExportMode::Patch,
-            });
-        }
-        let branch = format!("Commit to Local Branch (petard/rev-{revision})");
-        if shell::themed_selectable(ui, t, false, &branch, true).clicked() {
-            actions.push(ReviewAction::Export {
-                revision,
-                mode: ExportMode::Branch,
-            });
-        }
-    });
-}
-
 /// Low-emphasis close / dismiss icon action (chat ghost icon button with the chat close glyph).
 fn close_icon_button(ui: &mut Ui, t: &Tokens, tooltip: &str) -> egui::Response {
     shell::themed_icon_button(ui, t, tooltip, true, |p, c, ink| {
@@ -1543,20 +1516,23 @@ mod tests {
         );
 
         let mut state = ReviewViewState {
-            mode: ReviewMode::Expanded,
+            dock: crate::dock::DockLayout {
+                mode: ReviewMode::Expanded,
+                ..Default::default()
+            },
             reject_open: true,
             ..Default::default()
         };
         // Step 1: Esc closes inline form first.
         apply_shortcut_command(&mut state, &[], ReviewShortcut::StepDownMode);
         assert!(!state.reject_open);
-        assert_eq!(state.mode, ReviewMode::Expanded);
+        assert_eq!(state.dock.mode, ReviewMode::Expanded);
         // Step 2: Esc steps Expanded -> Docked.
         apply_shortcut_command(&mut state, &[], ReviewShortcut::StepDownMode);
-        assert_eq!(state.mode, ReviewMode::Docked);
+        assert_eq!(state.dock.mode, ReviewMode::Docked);
         // Step 3: Esc steps Docked -> Collapsed.
         apply_shortcut_command(&mut state, &[], ReviewShortcut::StepDownMode);
-        assert_eq!(state.mode, ReviewMode::Collapsed);
+        assert_eq!(state.dock.mode, ReviewMode::Collapsed);
     }
 
     #[test]
@@ -1699,15 +1675,18 @@ mod tests {
     }
 
     #[test]
-    fn exported_revision_is_not_offered_a_github_commit() {
+    fn git_actions_are_offered_only_for_an_approved_github_revision() {
         assert!(offers_github_publish(true, ProjectionStatus::Approved));
-        assert!(!offers_github_publish(true, ProjectionStatus::Exported));
         assert!(!offers_github_publish(true, ProjectionStatus::Proposed));
+        assert!(!offers_github_publish(
+            true,
+            ProjectionStatus::NeedsRevision
+        ));
         assert!(!offers_github_publish(false, ProjectionStatus::Approved));
-        let approved = steer_action_row_count(2000.0, true, true);
-        let exported = steer_action_row_count(2000.0, true, false);
-        assert_eq!(approved, 1);
-        assert_eq!(exported, 1);
+        let with_git = steer_action_row_count(2000.0, true, true);
+        let without_git = steer_action_row_count(2000.0, true, false);
+        assert_eq!(with_git, 1);
+        assert_eq!(without_git, 1);
         assert!(
             steer_action_row_height(360.0, true, true)
                 >= steer_action_row_height(360.0, true, false)
@@ -2046,7 +2025,7 @@ mod tests {
     fn publish_modal_auto_closes_when_revision_is_no_longer_approved() {
         let ctx = egui::Context::default();
         let t = Tokens::default();
-        let mut view = view_at(2, ProjectionStatus::Exported);
+        let mut view = view_at(2, ProjectionStatus::NeedsRevision);
         view.project_id = "p-test".into();
         let mut state = ReviewViewState {
             github_backed: true,

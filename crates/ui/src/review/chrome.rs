@@ -495,6 +495,35 @@ fn draw_snapshots_controls(
             .color(t.muted),
     );
 
+    // `+ Snap` and `Restore` wrap together as one pair rather than leaving Restore alone.
+    if ui.available_size_before_wrap().x < snapshot_buttons_width(ui) {
+        ui.end_row();
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        draw_snapshot_buttons(ui, t, view, state, live_target_attached);
+    });
+}
+
+/// Width of `+ Snap` and `Restore` side by side (kit button: text + 24 pt, + 16 pt icon).
+fn snapshot_buttons_width(ui: &Ui) -> f32 {
+    let text_w = |s: &str| {
+        ui.fonts(|f| {
+            f.layout_no_wrap(s.to_string(), FontId::proportional(12.5), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    (text_w("Snap") + 24.0 + 16.0) + 6.0 + (text_w("Restore") + 24.0)
+}
+
+fn draw_snapshot_buttons(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    live_target_attached: bool,
+) {
     if crate::shell::themed_button_with_icon(
         ui,
         t,

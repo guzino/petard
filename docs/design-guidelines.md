@@ -206,9 +206,29 @@ English: "Opened ir.rs:12", not `petard.open_file("...")`.
   with a fading violet comet (1.25 s per revolution); the status line in `TEXT_SECONDARY` with a
   soft `TEXT_HEADING` shimmer sweep; muted monospace elapsed timer. No glow, color cycling,
   particles or lightning. Reduced motion parks the comet at 12 o'clock and turns the shimmer off.
+- **Side dock (right):** one resizable panel (`crate::dock`) hosting tool tabs; Human Review is
+  the first tab, a terminal and others follow. Collapsed, it is a 40 pt rail of
+  28 pt icon buttons (kit icon-button look: muted vector icon, `CONTROL_BG` on hover), one
+  per tab and nothing else: no chevrons, counts or text. Review's icon is the file-changes
+  glyph (a page with `+` over `-` and a second page behind it). A tab's only badge is an
+  attention dot cut out of the icon's top-right corner: violet when changes wait for review,
+  breathing while they are unseen. Clicking a tab icon opens the dock on that tab.
+  Open, a tab strip (icon + title per tab, active tab raised with the control border, status
+  dot) sits above the tab body, with Expand and Collapse on the right.
+  Tabs never draw their own expand/collapse or title chrome. `Ctrl+Alt+B` toggles the dock; the
+  mode, width and active tab persist. A new tab adds a `DockTab` variant, its icon, its body and
+  its attention rule.
 - **Popups (file viewer, thinking trace):** `SURFACE_1` card, `INSET_BG` body. Scrollable code
   uses solid (non-floating) scroll bars and an exact clip so text never paints under bars or
   outside the well; long lines scroll horizontally with a pinned line-number gutter.
+- **Dialogs:** `shell::themed_modal` (or `shell::modal_chrome` inside `modal_shell_frame` for a
+  dialog that owns its own scrim): `SHELL_BG` shell, 44 pt header with the 15 pt title and a
+  vector close X, the body in an inset `bg_island` island. Confirmations put the danger action
+  right, then Cancel. Never ship a bare egui `Window` or a bordered `bg_panel` card.
+- **Movable popups:** every dialog and popover moves by dragging its header
+  (`shell::popup_drag_handle`, offset from `popup_offset` / `keyed_popup_offset`); the header's
+  buttons stay clickable on top of the handle. Anchored popovers (graph node, memory guard)
+  return to their anchor for a new target. Settings is the one fixed dialog.
 - **Bottom bar (right corner):** the activity slot (see 8); the pending-write inspect button
   appears only at a write gate.
 

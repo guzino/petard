@@ -4,13 +4,11 @@
 //! Shared flow sheet: one centered flat panel for New Project, Open Project and the later
 //! Clone / SSH / GitHub flows, plus the `Job` state machine every flow runs through.
 
-use crate::chat::palette::{paint_glyph_icon, GlyphIcon};
 use crate::shell::{self, SegmentOption, TextInputOptions};
 use crate::shortcuts;
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Id, Key, Layout, Modifiers, Response, RichText,
-    Sense, Stroke, Ui, Vec2,
+    self, Align, Align2, Color32, Id, Key, Layout, Modifiers, Response, RichText, Sense, Ui, Vec2,
 };
 use std::hash::Hash;
 
@@ -169,40 +167,25 @@ pub fn show<R>(
     let inner = egui::Area::new(id)
         .order(egui::Order::Foreground)
         .movable(false)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .anchor(Align2::CENTER_CENTER, shell::popup_offset(ctx, id))
         .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(t.bg_panel)
-                .stroke(Stroke::new(1.0_f32, t.border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(20))
+            shell::modal_shell_frame()
                 .show(ui, |ui| {
-                    let content_w = (width - 40.0).max(0.0);
-                    ui.set_width(content_w);
-                    ui.set_max_height(max_h - 40.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(title).size(16.0).strong().color(t.ink));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let close = shell::themed_icon_button(
-                                ui,
-                                t,
-                                "Close (Esc)",
-                                !busy,
-                                |p, c, ink| paint_glyph_icon(p, c, GlyphIcon::Close, ink),
-                            );
-                            dismiss = close.clicked();
+                    let (inner, close) =
+                        shell::modal_chrome(ui, t, id, title, width, !busy, |ui| {
+                            let content_w = ui.max_rect().width();
+                            egui::ScrollArea::vertical()
+                                .id_salt(id.with("body"))
+                                .auto_shrink([false, true])
+                                .max_height((max_h - shell::MODAL_HEADER_H - 44.0).max(80.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(content_w);
+                                    add(ui)
+                                })
+                                .inner
                         });
-                    });
-                    ui.add_space(12.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(id.with("body"))
-                        .auto_shrink([false, true])
-                        .max_height((max_h - 100.0).max(80.0))
-                        .show(ui, |ui| {
-                            ui.set_width(content_w);
-                            add(ui)
-                        })
-                        .inner
+                    dismiss = close;
+                    inner
                 })
                 .inner
         })

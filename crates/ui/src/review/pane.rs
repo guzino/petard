@@ -24,16 +24,15 @@ use crate::review::steer::{
 };
 use crate::review::{DiffLayoutPref, ReviewAction, ReviewMode, ReviewTab, ReviewViewState};
 use crate::shell::{
-    themed_danger_button, themed_dropdown, themed_ghost_button, themed_icon_button,
-    themed_secondary_button, themed_segmented_control, DropdownOption, SegmentOption, ACCENT,
+    themed_danger_button, themed_dropdown, themed_ghost_button, themed_secondary_button,
+    themed_segmented_control, DropdownOption, SegmentOption,
 };
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Order, Pos2,
-    Rect, RichText, Sense, Stroke, Ui, Vec2,
+    self, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Order, Pos2, Rect,
+    RichText, Sense, Ui, Vec2,
 };
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 const TOP_BAR_HEIGHT: f32 = 52.0;
 const FOOTER_HEIGHT: f32 = 56.0;
@@ -78,7 +77,7 @@ pub fn show_review_panel(
     feed_slot: &Arc<Mutex<ReviewFeedState>>,
 ) -> Vec<ReviewAction> {
     state.drain_context_results();
-    state.drain_action_results(ctx, feed_slot);
+    state.drain_action_results(feed_slot);
 
     let projection = feed_slot.lock().ok().and_then(|g| g.projection.clone());
     state.sync_projection_pulse(projection.as_ref());
@@ -93,7 +92,7 @@ pub fn show_review_panel(
 
     let screen = ctx.screen_rect();
     let window_w = screen.width();
-    let drawer = is_drawer_mode(window_w, state.mode);
+    let drawer = is_drawer_mode(window_w, state.dock.mode);
     let mut actions = Vec::new();
 
     if drawer {
@@ -114,13 +113,13 @@ pub fn show_review_panel(
     }
 
     let target_w = target_panel_width(
-        state.mode,
-        state.docked_width,
-        state.expanded_width,
+        state.dock.mode,
+        state.dock.docked_width,
+        state.dock.expanded_width,
         window_w,
         nav_width,
     );
-    let anim_secs = if state.dragging_splitter {
+    let anim_secs = if state.dock.dragging_splitter {
         0.0
     } else {
         MODE_ANIMATION_SECS
@@ -129,7 +128,7 @@ pub fn show_review_panel(
 
     let outer_r = crate::shell::outer_right_bezel(window_w) as i8;
     let outer_y = crate::shell::SHELL_OUTER_Y as i8;
-    let margin = if state.mode == ReviewMode::Collapsed {
+    let margin = if state.dock.mode == ReviewMode::Collapsed {
         egui::Margin {
             left: 6,
             right: 6,
@@ -151,14 +150,23 @@ pub fn show_review_panel(
         .show_separator_line(false)
         .frame(Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(margin))
         .show(ctx, |ui| {
-            if state.mode == ReviewMode::Collapsed {
+            if state.dock.mode == ReviewMode::Collapsed {
                 // No recessed island: the rail stays clear so the shell shows through.
-                draw_collapsed_strip(ui, ctx, t, state, projection.as_ref());
+                let badges = review_rail_badges(state, projection.as_ref());
+                let action = crate::dock::draw_rail(ui, t, &state.dock, &|tab| match tab {
+                    crate::dock::DockTab::Review => badges.clone(),
+                });
+                if let Some(a) = action {
+                    apply_dock_action(state, a);
+                }
             } else {
                 let avail = ui.available_size();
                 ui.allocate_ui_with_layout(avail, Layout::top_down(Align::Min), |ui| {
                     ui.set_min_size(avail);
                     ui.set_max_width(avail.x);
+                    // Exact gaps: the strip and its gap mirror the chat header row.
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    draw_dock_tab_strip(ui, t, state, projection.as_ref());
                     draw_open_review_body(
                         ui,
                         t,
@@ -173,12 +181,12 @@ pub fn show_review_panel(
         });
 
     let rect = resp.response.rect;
-    state.pane_hovered = ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p));
+    state.dock.pane_hovered = ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p));
 
-    if state.mode != ReviewMode::Collapsed {
+    if state.dock.mode != ReviewMode::Collapsed {
         handle_splitter(ctx, rect, window_w, nav_width, state);
     } else {
-        state.dragging_splitter = false;
+        state.dock.dragging_splitter = false;
     }
 
     if let Some(view) = projection.as_ref() {
@@ -200,9 +208,9 @@ fn draw_drawer_overlay(
     actions: &mut Vec<ReviewAction>,
 ) {
     let drawer_w = target_panel_width(
-        state.mode,
-        state.docked_width,
-        state.expanded_width,
+        state.dock.mode,
+        state.dock.docked_width,
+        state.dock.expanded_width,
         screen.width(),
         0.0,
     );
@@ -240,6 +248,7 @@ fn draw_drawer_overlay(
                     let inner_h = (body_h - 12.0).max(120.0);
                     ui.set_min_size(Vec2::new(inner_w, inner_h));
                     ui.set_max_width(inner_w);
+                    draw_dock_tab_strip(ui, t, state, projection);
                     draw_open_review_body(
                         ui,
                         t,
@@ -253,7 +262,7 @@ fn draw_drawer_overlay(
         });
 
     let rect = area_resp.response.rect;
-    state.pane_hovered = ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p));
+    state.dock.pane_hovered = ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p));
 }
 
 fn handle_splitter(
@@ -297,31 +306,33 @@ fn handle_splitter(
 
     if resp.double_clicked() {
         state.toggle_docked_expanded();
-        state.dragging_splitter = false;
+        state.dock.dragging_splitter = false;
         return;
     }
 
     if resp.dragged() {
-        state.dragging_splitter = true;
+        state.dock.dragging_splitter = true;
         let dx = -resp.drag_delta().x;
         let cap = max_side_panel_width(window_w, nav_width);
-        match state.mode {
+        match state.dock.mode {
             ReviewMode::Docked => {
                 let upper = DOCKED_MAX_WIDTH.min(cap);
                 let lower = DOCKED_MIN_WIDTH.min(upper);
-                state.docked_width = (state.docked_width + dx).clamp(lower, upper);
+                state.dock.docked_width = (state.dock.docked_width + dx).clamp(lower, upper);
             }
             ReviewMode::Expanded => {
                 let current = state
+                    .dock
                     .expanded_width
                     .unwrap_or(panel_rect.width())
                     .clamp(DOCKED_MIN_WIDTH.min(cap), cap);
-                state.expanded_width = Some((current + dx).clamp(DOCKED_MIN_WIDTH.min(cap), cap));
+                state.dock.expanded_width =
+                    Some((current + dx).clamp(DOCKED_MIN_WIDTH.min(cap), cap));
             }
             ReviewMode::Collapsed => {}
         }
-    } else if state.dragging_splitter {
-        state.dragging_splitter = false;
+    } else if state.dock.dragging_splitter {
+        state.dock.dragging_splitter = false;
     }
 }
 
@@ -329,118 +340,55 @@ fn t_purple_subtle() -> Color32 {
     Color32::from_rgb(0x7C, 0x5C, 0xFF).gamma_multiply(0.75)
 }
 
-fn draw_collapsed_strip(
+/// Review's badges on the collapsed dock rail: status dot (with a soft pulse for an unseen
+/// proposed revision, never forcing the dock open), `+A` / `-D`, the test summary dot, and the
+/// active constraint count.
+fn review_rail_badges(
+    state: &ReviewViewState,
+    projection: Option<&ProjectionViewDto>,
+) -> crate::dock::RailBadges {
+    let status = projection
+        .map(|p| p.status)
+        .unwrap_or(ProjectionStatus::Idle);
+    let waiting = status == ProjectionStatus::Proposed;
+    let tooltip = if waiting {
+        "Review: changes waiting for your review".to_string()
+    } else {
+        format!("Review ({})", status_label(status))
+    };
+    crate::dock::RailBadges {
+        attention: waiting.then_some(crate::shell::ACCENT),
+        pulse: waiting && state.unseen_proposed_pulse,
+        tooltip,
+    }
+}
+
+/// Dock tab strip above the open Review tab (status dot on the Review tab).
+fn draw_dock_tab_strip(
     ui: &mut Ui,
-    ctx: &egui::Context,
     t: &Tokens,
     state: &mut ReviewViewState,
     projection: Option<&ProjectionViewDto>,
 ) {
-    let avail = ui.available_size();
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(avail.x.max(24.0), avail.y.max(80.0)),
-        Sense::click(),
-    );
-    let painter = ui.painter();
-
-    if resp.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(10), crate::NAV_ITEM_HOVER_FILL);
-        ctx.set_cursor_icon(CursorIcon::PointingHand);
-    }
-
-    let cx = rect.center().x;
-
-    // Top expand chevron.
-    painter.text(
-        Pos2::new(cx, rect.top() + 20.0),
-        Align2::CENTER_CENTER,
-        icons::CHEVRON_LEFT,
-        FontId::proportional(18.0),
-        if resp.hovered() { t.ink } else { t.muted },
-    );
-
-    // Status dot with soft pulse on unseen Proposed revision (never forces open).
-    let status_dot_pos = Pos2::new(cx, rect.top() + 48.0);
     let status = projection
         .map(|p| p.status)
         .unwrap_or(ProjectionStatus::Idle);
-    let dot_color = status_color(t, status);
-
-    if state.unseen_proposed_pulse {
-        let phase = (ctx.input(|i| i.time) * 3.2).sin() as f32 * 0.5 + 0.5;
-        let halo_r = 5.0 + phase * 4.5;
-        let halo_alpha = 0.45 * (1.0 - phase * 0.65);
-        painter.circle_stroke(
-            status_dot_pos,
-            halo_r,
-            Stroke::new(1.5_f32, t.purple.gamma_multiply(halo_alpha)),
-        );
-        ctx.request_repaint_after(Duration::from_millis(60));
+    let review_dot = status_color(t, status);
+    let action = crate::dock::draw_tab_strip(ui, t, &state.dock, &|tab| match tab {
+        crate::dock::DockTab::Review => Some(review_dot),
+    });
+    if let Some(a) = action {
+        apply_dock_action(state, a);
     }
-    painter.circle_filled(status_dot_pos, 4.0, dot_color);
+    ui.add_space(crate::dock::TAB_STRIP_GAP);
+}
 
-    // `+A` / `-D` mono 11 counters.
-    let (adds, dels) = projection
-        .filter(|p| shows_stored_revision_diff(p))
-        .map(|p| (p.stats.additions, p.stats.deletions))
-        .unwrap_or((0, 0));
-    painter.text(
-        Pos2::new(cx, rect.top() + 76.0),
-        Align2::CENTER_CENTER,
-        format!("+{adds}"),
-        FontId::monospace(10.5),
-        if adds > 0 { t.ok } else { t.muted },
-    );
-    painter.text(
-        Pos2::new(cx, rect.top() + 92.0),
-        Align2::CENTER_CENTER,
-        format!("-{dels}"),
-        FontId::monospace(10.5),
-        if dels > 0 { t.danger } else { t.muted },
-    );
-
-    // Test summary dot.
-    let test_dot_pos = Pos2::new(cx, rect.top() + 122.0);
-    let test_color = match projection {
-        None => t.muted.gamma_multiply(0.5),
-        Some(p) if p.tests.is_empty() => t.muted.gamma_multiply(0.5),
-        Some(p) if p.tests.iter().any(|x| x.result == "fail") => t.danger,
-        Some(p) if p.tests.iter().all(|x| x.stale) => t.amber,
-        Some(_) => t.ok,
-    };
-    painter.circle_filled(test_dot_pos, 3.5, test_color);
-
-    // Constraint count badge.
-    let active_constraints = projection
-        .map(|p| p.constraints.iter().filter(|c| c.active).count())
-        .unwrap_or(0);
-    let badge_rect =
-        Rect::from_center_size(Pos2::new(cx, rect.top() + 150.0), Vec2::new(24.0, 18.0));
-    painter.rect_stroke(
-        badge_rect,
-        4.0,
-        Stroke::new(1.0_f32, t.border),
-        egui::StrokeKind::Inside,
-    );
-    painter.text(
-        badge_rect.center(),
-        Align2::CENTER_CENTER,
-        active_constraints.to_string(),
-        FontId::monospace(10.5),
-        if active_constraints > 0 {
-            t.cyan
-        } else {
-            t.muted
-        },
-    );
-
-    if resp.clicked() {
-        state.reopen_from_collapsed();
+/// Applies a dock rail / strip action; opening the Review tab also clears its unseen pulse.
+fn apply_dock_action(state: &mut ReviewViewState, action: crate::dock::DockAction) {
+    crate::dock::apply(&mut state.dock, action);
+    if state.dock.is_open() && state.dock.active == crate::dock::DockTab::Review {
+        state.unseen_proposed_pulse = false;
     }
-    resp.on_hover_text(format!(
-        "Expand Human Review ({} · +{adds} -{dels} · {active_constraints} constraints)",
-        status_label(status)
-    ));
 }
 
 fn draw_open_review_body(
@@ -507,10 +455,7 @@ fn draw_open_review_body(
     let avail_h = ui.available_height();
     let usable_h = (avail_h - gutter_y - bottom_margin.sum().y).max(0.0);
     let bottom_inner_w = (body_w - bottom_margin.sum().x).max(1.0);
-    let approved = matches!(
-        view.status,
-        ProjectionStatus::Approved | ProjectionStatus::Exported
-    );
+    let approved = matches!(view.status, ProjectionStatus::Approved);
     let show_github = crate::review::steer::offers_github_publish(state.github_backed, view.status);
     let action_need = steer_action_row_height(bottom_inner_w, approved, show_github);
     let (body_outer_h, upper_cap_h, action_h) =
@@ -537,7 +482,7 @@ fn draw_open_review_body(
             state.active_unit_id = units.first().map(|u| u.id.clone());
         }
 
-        if state.mode == ReviewMode::Expanded {
+        if state.dock.mode == ReviewMode::Expanded {
             let story_outer_w = CHANGE_STORY_EXPANDED_WIDTH.min((body_w * 0.34).max(160.0));
             let diff_outer_w = (body_w - story_outer_w - gutter_x).max(180.0);
             let inner_h = (body_outer_h - island_margin.sum().y).max(1.0);
@@ -788,15 +733,11 @@ fn draw_header(
     let rev = projection.map(|p| p.revision).unwrap_or(0);
 
     // Row 1: Title, status/revision selector, and Expand/Collapse mode buttons.
+    let mut compact_delete_out = false;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            RichText::new("HUMAN REVIEW")
-                .strong()
-                .color(t.ink)
-                .size(12.5),
-        );
-
+        ui.spacing_mut().item_spacing.x = HEADER_GAP;
+        // The dock tab strip above names the tab and carries Expand / Collapse, so this row
+        // is just the revision selector and Delete.
         let badge_text = if rev > 0 {
             format!("{} · rev {rev}", status_label(status))
         } else {
@@ -805,21 +746,32 @@ fn draw_header(
         let badge_color = status_color(t, status);
 
         if let Some(view) = projection.filter(|v| !v.history.is_empty()) {
-            icons::status_dot(ui, badge_color);
+            if status == ProjectionStatus::Approved {
+                approved_check(ui, t, view.revision);
+            } else {
+                icons::status_dot(ui, badge_color);
+            }
             let entries = revision_selector_entries(view, &badge_text);
             let options: Vec<DropdownOption<'_>> = entries
                 .iter()
                 .map(|(value, label)| DropdownOption::new(value, label))
                 .collect();
+            // Fit the row to the pane: the selector shrinks toward the kit minimum first, then
+            // Delete drops to its icon. A row wider than the pane would widen the side panel
+            // past the window edge.
+            let avail = ui.available_width() - HEADER_GAP;
+            let full_delete_w = delete_label_width(ui);
+            let compact_delete = avail < REV_SELECTOR_MIN_W + full_delete_w + HEADER_GAP;
+            let delete_w = if compact_delete {
+                COMPACT_DELETE_W
+            } else {
+                full_delete_w
+            };
+            let rev_w = (avail - delete_w - HEADER_GAP).clamp(REV_SELECTOR_MIN_W, REV_SELECTOR_W);
+            compact_delete_out = compact_delete;
             let mut selected = view.revision.to_string();
-            let picked = themed_dropdown(
-                ui,
-                t,
-                "review_rev_selector",
-                &mut selected,
-                &options,
-                REV_SELECTOR_W,
-            );
+            let picked =
+                themed_dropdown(ui, t, "review_rev_selector", &mut selected, &options, rev_w);
             if picked.changed {
                 if let (Ok(rev), Ok(mut g)) = (selected.parse::<u32>(), feed_slot.lock()) {
                     g.query.rev = Some(rev);
@@ -835,48 +787,7 @@ fn draw_header(
             );
         }
 
-        draw_delete_last_button(ui, t, state, projection);
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let collapse_btn = themed_icon_button(
-                ui,
-                t,
-                "Collapse review to 40 px strip",
-                true,
-                |p, c, ink| {
-                    p.text(
-                        c,
-                        Align2::CENTER_CENTER,
-                        icons::CHEVRON_RIGHT,
-                        FontId::proportional(15.0),
-                        ink,
-                    );
-                },
-            );
-            if collapse_btn.clicked() {
-                state.collapse();
-            }
-
-            let expanded = state.mode == ReviewMode::Expanded;
-            let expand_tip = if expanded {
-                "Return to Docked width (390 px)"
-            } else {
-                "Expand Review (68%, side-by-side)"
-            };
-            let expand_btn = themed_icon_button(ui, t, expand_tip, true, |p, c, ink| {
-                p.text(
-                    c,
-                    Align2::CENTER_CENTER,
-                    icons::EXPAND,
-                    FontId::proportional(14.0),
-                    if expanded { ACCENT } else { ink },
-                );
-            });
-            if expand_btn.clicked() {
-                state.toggle_docked_expanded();
-            }
-        });
+        draw_delete_last_button(ui, t, state, projection, compact_delete_out);
     });
 
     draw_delete_last_popup(ui, t, state, actions);
@@ -945,6 +856,21 @@ fn draw_header(
         );
 
         if let Some((additions, deletions)) = open_header_totals(view) {
+            // Right-aligned in what is left of the row; when that is narrower than the totals
+            // they move to their own line instead of painting over the Source / IR toggle.
+            let totals_w = ui.fonts(|f| {
+                [format!("+{additions}"), format!("-{deletions}")]
+                    .into_iter()
+                    .map(|s| {
+                        f.layout_no_wrap(s, FontId::monospace(11.0), Color32::WHITE)
+                            .size()
+                            .x
+                    })
+                    .sum::<f32>()
+            }) + ui.spacing().item_spacing.x * 2.0;
+            if ui.available_size_before_wrap().x < totals_w {
+                ui.end_row();
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("-{deletions}"))
@@ -972,11 +898,33 @@ fn open_header_totals(view: &ProjectionViewDto) -> Option<(usize, usize)> {
     Some((view.stats.additions, view.stats.deletions))
 }
 
+const DELETE_LAST_LABEL: &str = "Delete last revision";
+/// Horizontal gap between header row 1 controls.
+const HEADER_GAP: f32 = 6.0;
+/// Icon-only Delete (kit icon button width).
+const COMPACT_DELETE_W: f32 = 24.0;
+/// `themed_dropdown` never draws narrower than this.
+const REV_SELECTOR_MIN_W: f32 = 96.0;
+
+/// Width of the full-label Delete ghost button (kit: text + 16 pt padding).
+fn delete_label_width(ui: &Ui) -> f32 {
+    ui.fonts(|f| {
+        f.layout_no_wrap(
+            DELETE_LAST_LABEL.to_string(),
+            FontId::proportional(12.0),
+            Color32::WHITE,
+        )
+        .size()
+        .x
+    }) + 16.0
+}
+
 fn draw_delete_last_button(
     ui: &mut Ui,
     t: &Tokens,
     state: &mut ReviewViewState,
     projection: Option<&ProjectionViewDto>,
+    compact: bool,
 ) {
     let has_revision =
         projection.is_some_and(|v| v.revision > 0 || v.history.iter().any(|h| h.rev > 0));
@@ -988,7 +936,14 @@ fn draw_delete_last_button(
     } else {
         "No revision to delete"
     };
-    let resp = themed_ghost_button(ui, t, "Delete last revision", can_delete).on_hover_text(tip);
+    let resp = if compact {
+        let tooltip = format!("{DELETE_LAST_LABEL}: {tip}");
+        crate::widgets::themed_icon_button(ui, t, &tooltip, can_delete, |p, c, ink| {
+            crate::widgets::paint_kit_icon(p, c, crate::widgets::KitIcon::Trash, ink);
+        })
+    } else {
+        themed_ghost_button(ui, t, DELETE_LAST_LABEL, can_delete).on_hover_text(tip)
+    };
     if resp.clicked() {
         state.close_inline_forms();
         state.confirm_delete_last = true;
@@ -1004,26 +959,28 @@ fn draw_delete_last_popup(
     if !state.confirm_delete_last {
         return;
     }
-    let mut open = true;
-    let mut dismiss = false;
-    egui::Window::new("Delete last revision")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .default_width(360.0)
-        .open(&mut open)
-        .show(ui.ctx(), |ui| {
-            ui.label(
+    let can_confirm = !state.action_in_flight;
+    let modal = crate::shell::themed_modal(
+        ui.ctx(),
+        t,
+        "review_delete_last",
+        "Delete last revision",
+        420.0,
+        |ui| {
+            ui.add(
+            egui::Label::new(
                 RichText::new(
                     "Delete the latest revision in the review store? Earlier revisions, the session, and the baseline stay. The working tree is not changed.",
                 )
-                .size(12.0)
+                .size(12.5)
                 .color(t.ink),
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            )
+            .wrap(),
+        );
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let can_confirm = !state.action_in_flight;
+                let mut dismiss = false;
                 if themed_danger_button(ui, t, "Delete revision", can_confirm).clicked() {
                     actions.push(ReviewAction::DeleteLastRevision);
                     dismiss = true;
@@ -1031,9 +988,28 @@ fn draw_delete_last_popup(
                 if themed_secondary_button(ui, t, "Cancel", true).clicked() {
                     dismiss = true;
                 }
-            });
-        });
-    state.confirm_delete_last = open && !dismiss;
+                dismiss
+            })
+            .inner
+        },
+    );
+    state.confirm_delete_last = !(modal.inner || modal.close);
+}
+
+/// Green check in front of the revision selector while the shown revision is approved; the
+/// tooltip says what that means and where it goes next.
+fn approved_check(ui: &mut Ui, t: &Tokens, revision: u32) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        icons::paint_check_icon(ui.painter(), rect.center(), t.ok);
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Revision approved")
+    });
+    resp.on_hover_text(format!(
+        "Revision {revision} approved
+Frozen for review; ready for Commit or Commit and Create PR."
+    ));
 }
 
 /// Width of the header revision selector.
@@ -1094,7 +1070,6 @@ fn status_label(status: ProjectionStatus) -> &'static str {
         ProjectionStatus::Proposed => "PROPOSED",
         ProjectionStatus::Approved => "APPROVED",
         ProjectionStatus::NeedsRevision => "NEEDS REV",
-        ProjectionStatus::Exported => "EXPORTED",
     }
 }
 
@@ -1103,7 +1078,7 @@ fn status_color(t: &Tokens, status: ProjectionStatus) -> Color32 {
         ProjectionStatus::Idle => t.muted,
         ProjectionStatus::Evolving => t.cyan,
         ProjectionStatus::Proposed => t.purple,
-        ProjectionStatus::Approved | ProjectionStatus::Exported => t.ok,
+        ProjectionStatus::Approved => t.ok,
         ProjectionStatus::NeedsRevision => t.danger,
     }
 }
@@ -1111,6 +1086,7 @@ fn status_color(t: &Tokens, status: ProjectionStatus) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::Stroke;
 
     #[test]
     fn vertical_budget_never_overflows_or_clips_steer_action_row() {
@@ -1215,6 +1191,45 @@ mod tests {
         }
     }
 
+    fn review_labels(projection: ProjectionViewDto) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let mut state = ReviewViewState::default();
+        let feed_slot = Arc::new(Mutex::new(ReviewFeedState {
+            projection: Some(projection),
+            ..Default::default()
+        }));
+        let mut out = None;
+        for _ in 0..3 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = show_review_panel(ctx, &t, 180.0, false, &mut state, &feed_slot);
+                    egui::CentralPanel::default().show(ctx, |_| {});
+                },
+            ));
+        }
+        crate::chat::palette::accessible_labels(&out.unwrap())
+    }
+
+    #[test]
+    fn approved_revision_shows_a_check_in_front_of_the_revision_selector() {
+        let mut approved = sample_active_projection();
+        approved.status = ProjectionStatus::Approved;
+        approved.history[0].status = ProjectionStatus::Approved;
+        let labels = review_labels(approved);
+        assert!(
+            labels.iter().any(|l| l == "Revision approved"),
+            "{labels:?}"
+        );
+        let labels = review_labels(sample_active_projection());
+        assert!(!labels.iter().any(|l| l == "Revision approved"));
+    }
+
     fn collect_review_islands_and_lines(
         mode: ReviewMode,
         projection: Option<ProjectionViewDto>,
@@ -1223,7 +1238,10 @@ mod tests {
         let t = Tokens::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
         let mut state = ReviewViewState {
-            mode,
+            dock: crate::dock::DockLayout {
+                mode,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let feed_slot = Arc::new(Mutex::new(ReviewFeedState {
@@ -1288,9 +1306,14 @@ mod tests {
             "expected {} pt silk gutter between header and body, got {gap_y}",
             crate::shell::SHELL_GUTTER_Y
         );
+        // Icon strokes (tab icon, expand arrows) are short; a divider would span the pane.
+        let dividers: Vec<_> = lines
+            .iter()
+            .filter(|l| (l[0] - l[1]).length() > 24.0)
+            .collect();
         assert!(
-            lines.is_empty(),
-            "idle review should draw zero 1 px divider lines: {lines:?}"
+            dividers.is_empty(),
+            "idle review should draw zero 1 px divider lines: {dividers:?}"
         );
     }
 
@@ -1393,6 +1416,285 @@ mod tests {
         assert!(
             vertical_dividers.is_empty(),
             "unexpected vertical divider line in expanded review gutter: {vertical_dividers:?}"
+        );
+    }
+
+    /// Realistic narrow-pane fixture: long title, evidence chips, a snapshot, revision history.
+    fn sample_busy_projection() -> ProjectionViewDto {
+        use crate::review::feed::{EvidenceChipDto, OpChipDto, RevisionBriefDto, SnapshotMetaDto};
+        let mut view = sample_active_projection();
+        view.revision = 1;
+        view.status = ProjectionStatus::Approved;
+        view.provenance.summary =
+            "[Petard UI] Add open-project loading island, non-blocking project switch".into();
+        view.provenance.ir_node_ids = vec![EvidenceChipDto {
+            id: "n1".into(),
+            kind: "fn".into(),
+            label: "ui::open_project".into(),
+            ..Default::default()
+        }];
+        view.provenance.evidence_ops = [
+            "record_test",
+            "workspace_read",
+            "exec_test",
+            "record_snapshot",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(n, tool)| OpChipDto {
+            op_id: format!("op-00{}", 49 + n),
+            tool: (*tool).into(),
+            summary: "evidence".into(),
+        })
+        .collect();
+        view.snapshots = vec![SnapshotMetaDto {
+            id: "phase2-smoke".into(),
+            ..Default::default()
+        }];
+        view.history = vec![RevisionBriefDto {
+            rev: 1,
+            status: ProjectionStatus::Approved,
+            ..Default::default()
+        }];
+        view
+    }
+
+    /// Renders the open pane at `screen_w` x 900 with the docked width at `docked_w` and returns
+    /// the pane's islands plus every painted rect / text shape (full extent, clip rect).
+    fn render_review_shapes(
+        screen_w: f32,
+        docked_w: f32,
+        projection: ProjectionViewDto,
+    ) -> (Vec<Rect>, Vec<(Rect, Rect, String)>) {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(screen_w, 900.0));
+        let mut state = ReviewViewState {
+            dock: crate::dock::DockLayout {
+                mode: ReviewMode::Docked,
+                docked_width: docked_w,
+                ..Default::default()
+            },
+            github_backed: true,
+            ..Default::default()
+        };
+        let feed_slot = Arc::new(Mutex::new(ReviewFeedState {
+            projection: Some(projection),
+            ..Default::default()
+        }));
+        ctx.enable_accesskit();
+        let mut out = None;
+        for _ in 0..3 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = show_review_panel(ctx, &t, 60.0, false, &mut state, &feed_slot);
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE.fill(Color32::TRANSPARENT))
+                        .show(ctx, |_| {});
+                },
+            ));
+        }
+        let out = out.unwrap();
+        let mut islands = Vec::new();
+        let mut shapes = Vec::new();
+        // Labeled widgets (icon buttons) by their accessibility bounds, as `a11y:<label>`.
+        if let Some(update) = out.platform_output.accesskit_update.as_ref() {
+            for (_, node) in &update.nodes {
+                if let (Some(label), Some(b)) = (node.label(), node.bounds()) {
+                    let r = Rect::from_min_max(
+                        Pos2::new(b.x0 as f32, b.y0 as f32),
+                        Pos2::new(b.x1 as f32, b.y1 as f32),
+                    );
+                    shapes.push((r, Rect::EVERYTHING, format!("a11y:{label}")));
+                }
+            }
+        }
+        for c in &out.shapes {
+            match &c.shape {
+                egui::epaint::Shape::Rect(rs) => {
+                    if rs.fill == t.bg_island && rs.rect.width() > 100.0 && rs.rect.height() > 24.0
+                    {
+                        islands.push(rs.rect);
+                    } else {
+                        shapes.push((rs.rect, c.clip_rect, format!("rect fill={:?}", rs.fill)));
+                    }
+                }
+                egui::epaint::Shape::Text(ts) => {
+                    shapes.push((
+                        ts.visual_bounding_rect(),
+                        c.clip_rect,
+                        ts.galley.text().to_string(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        (islands, shapes)
+    }
+
+    fn find_text<'a>(shapes: &'a [(Rect, Rect, String)], text: &str) -> Option<&'a Rect> {
+        // Labels may carry a leading icon glyph (`✕  Reject`).
+        shapes
+            .iter()
+            .find(|(_, _, w)| w.trim() == text || w.ends_with(&format!("  {text}")))
+            .map(|(r, _, _)| r)
+    }
+
+    #[test]
+    fn review_controls_stay_inside_the_pane_at_min_and_medium_widths() {
+        // A header row wider than the pane (title + 126 pt selector + "Delete last revision" +
+        // icons, ~386 pt) made egui widen the side panel past the window edge, clipping
+        // Delete, the Source/IR toggle and the verification pill.
+        let screen_w = 1400.0;
+        for docked_w in [DOCKED_MIN_WIDTH, 360.0, 390.0] {
+            let (islands, shapes) =
+                render_review_shapes(screen_w, docked_w, sample_busy_projection());
+            assert_eq!(islands.len(), 3, "{docked_w}: header, diff, steer islands");
+            let pane_l = islands
+                .iter()
+                .map(|r| r.left())
+                .fold(f32::INFINITY, f32::min);
+            let pane_r = islands
+                .iter()
+                .map(|r| r.right())
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                pane_r <= screen_w + 0.5,
+                "{docked_w}: pane runs past the window edge ({pane_r} > {screen_w})"
+            );
+            assert!(
+                pane_r - pane_l <= docked_w + 0.5,
+                "{docked_w}: pane widened to {}",
+                pane_r - pane_l
+            );
+            for (r, clip, what) in &shapes {
+                // Skip content clipped by its own scroll area (diff lines scroll horizontally).
+                let in_inner_scroll = clip.right() < pane_r - 1.0;
+                if in_inner_scroll || r.left() < pane_l - 1.0 || r.left() >= pane_r {
+                    continue;
+                }
+                assert!(
+                    r.right() <= pane_r + 0.5,
+                    "{docked_w}: `{what}` at x {:.0}..{:.0} runs past the pane edge {pane_r:.0}",
+                    r.left(),
+                    r.right()
+                );
+            }
+            let tab = find_text(&shapes, "Review")
+                .unwrap_or_else(|| panic!("{docked_w}: dock tab `Review` not painted"));
+            assert!(tab.left() >= pane_l - 0.5 && tab.right() <= pane_r + 0.5);
+            for label in [
+                "Source",
+                "IR",
+                "Unverified",
+                "Reject",
+                "Constraint",
+                "Commit",
+                "Commit and Create PR",
+                "Restore",
+            ] {
+                let r = find_text(&shapes, label)
+                    .unwrap_or_else(|| panic!("{docked_w}: `{label}` not painted"));
+                assert!(r.left() >= pane_l - 0.5 && r.right() <= pane_r + 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_review_header_buttons_never_overlap() {
+        // The dock strip (tab, Expand, Collapse) and the review header row never overlap,
+        // and every control stays inside the pane down to the minimum width.
+        for docked_w in [DOCKED_MIN_WIDTH, 340.0, 360.0, 390.0, 460.0] {
+            let (islands, shapes) =
+                render_review_shapes(1400.0, docked_w, sample_busy_projection());
+            let pane_r = islands
+                .iter()
+                .map(|r| r.right())
+                .fold(f32::NEG_INFINITY, f32::max);
+            let button = |prefix: &str| {
+                shapes
+                    .iter()
+                    .find(|(_, _, w)| w.starts_with(&format!("a11y:{prefix}")))
+                    .map(|(r, _, _)| *r)
+                    .unwrap_or_else(|| panic!("{docked_w}: no `{prefix}` button"))
+            };
+            let delete = shapes
+                .iter()
+                .find(|(_, _, w)| {
+                    w.starts_with("a11y:Delete last revision") || w.trim() == "Delete last revision"
+                })
+                .map(|(r, _, _)| *r)
+                .unwrap_or_else(|| panic!("{docked_w}: no Delete control"));
+            // Expand / Collapse moved to the dock tab strip, a row above Delete.
+            let expand = button("Expand side panel");
+            let collapse = button("Collapse side panel");
+            let tab = find_text(&shapes, "Review").copied().unwrap();
+            assert!(
+                expand.bottom() <= delete.top() + 0.5,
+                "{docked_w}: strip {expand:?} overlaps the header row {delete:?}"
+            );
+            assert!(expand.right() <= collapse.left() + 0.5);
+            assert!(
+                tab.right() <= expand.left(),
+                "{docked_w}: tab overlaps Expand"
+            );
+            assert!(delete.right() <= pane_r + 0.5);
+            assert!(collapse.right() <= pane_r + 0.5);
+        }
+    }
+
+    #[test]
+    fn header_totals_never_paint_over_the_toggles() {
+        let mut view = sample_busy_projection();
+        view.stats.additions = 1772;
+        view.stats.deletions = 201;
+        let mut w = DOCKED_MIN_WIDTH;
+        while w <= 480.0 {
+            let (_, shapes) = render_review_shapes(1400.0, w, view.clone());
+            let totals: Vec<Rect> = ["+1772", "-201"]
+                .iter()
+                .map(|s| *find_text(&shapes, s).unwrap_or_else(|| panic!("{w}: {s} missing")))
+                .collect();
+            for toggle in ["Source", "IR", "Delta", "S"] {
+                let r = find_text(&shapes, toggle).unwrap();
+                for tr in &totals {
+                    assert!(
+                        !r.expand(2.0).intersects(*tr),
+                        "{w}: totals {tr:?} overlap `{toggle}` {r:?}"
+                    );
+                }
+            }
+            w += 4.0;
+        }
+    }
+
+    #[test]
+    fn narrow_review_wraps_button_pairs_together_inside_the_steer_island() {
+        let (mut islands, shapes) =
+            render_review_shapes(1400.0, DOCKED_MIN_WIDTH, sample_busy_projection());
+        islands.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        let steer = *islands.last().unwrap();
+        let row_y = |label: &str| find_text(&shapes, label).unwrap().center().y;
+        assert!(
+            (row_y("Commit") - row_y("Commit and Create PR")).abs() < 2.0,
+            "Commit and Commit and Create PR must wrap together"
+        );
+        assert!(
+            row_y("Reject") < row_y("Commit") - 1.0,
+            "the decision cluster starts its own line when the row wraps"
+        );
+        assert!(
+            (row_y("Snap") - row_y("Restore")).abs() < 2.0,
+            "+ Snap and Restore must wrap together"
+        );
+        let last = find_text(&shapes, "Commit and Create PR").unwrap();
+        assert!(
+            last.bottom() <= steer.bottom() + 0.5,
+            "wrapped Steer row must fit its island: {last:?} vs {steer:?}"
         );
     }
 

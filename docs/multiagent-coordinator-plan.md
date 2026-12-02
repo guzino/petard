@@ -16,7 +16,7 @@ Petard is an agent-native live debugging environment where runtime state, ptrace
    - `petard-host` dispatcher and lease manager, and
    - `petard-control` MCP execution (`call_tool_with_meta`) keyed on `_meta.agent_id` against a host-only lease table.
 3. **Single Revision Authority (`project`):** Only the **Coordinator** calls `project` after aggregating worker results and evidence node IDs, so Human Review always sees one coherent frozen revision rather than competing diffs.
-4. **Human Gates Stay HTTP-Only:** Approve, Reject, Export, Constraint retirement, and Snapshot restore remain strictly human HTTP actions (`:7410`), never MCP tools for any agent (Coordinator or worker).
+4. **Human Gates Stay HTTP-Only:** Approve, Reject, Commit / Create PR, Constraint retirement, and Snapshot restore remain strictly human HTTP actions (`:7410`), never MCP tools for any agent (Coordinator or worker).
 5. **Backward Compatibility:** Existing single-agent chat turns (`agent_id = "primary"`), wire DTOs, and stub/live tests continue to work with zero breaking changes.
 
 ---

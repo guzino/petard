@@ -87,6 +87,9 @@ pub struct PopupOutput {
     pub toast: Option<String>,
 }
 
+/// Height of a popup's header row that, with the frame margin above it, drags the popup.
+const POPUP_HEADER_DRAG_H: f32 = 28.0;
+
 /// Render the active modal popup centered over the viewport with a subtle dark scrim.
 pub fn show_popup(
     ctx: &egui::Context,
@@ -132,15 +135,26 @@ pub fn show_popup(
         ),
     };
 
-    Area::new(Id::new("petard_chat_popup_body"))
+    let body_id = Id::new("petard_chat_popup_body");
+    Area::new(body_id)
         .order(Order::Tooltip)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .anchor(
+            Align2::CENTER_CENTER,
+            crate::shell::popup_offset(ctx, body_id),
+        )
         .show(ctx, |ui| {
             let inner = Frame::NONE
                 .fill(palette::SURFACE_1)
                 .corner_radius(palette::R_ISLAND)
                 .inner_margin(egui::Margin::same(16))
                 .show(ui, |ui| {
+                    // The title band (frame edge to below the header row) drags the popup.
+                    // Registered first so the header's buttons stay on top of it.
+                    let band = Rect::from_min_size(
+                        ui.max_rect().min - Vec2::splat(16.0),
+                        Vec2::new(w + 32.0, 16.0 + POPUP_HEADER_DRAG_H),
+                    );
+                    crate::shell::popup_drag_handle(ui, body_id, band);
                     ui.set_width(w);
                     ui.set_max_height(max_h);
                     match popup {
@@ -213,6 +227,7 @@ fn show_thinking_body(
     out: &mut PopupOutput,
 ) {
     ui.horizontal(|ui| {
+        ui.style_mut().interaction.selectable_labels = false;
         ui.label(
             RichText::new(title)
                 .size(14.0)
@@ -339,6 +354,7 @@ fn show_image_body(
     out: &mut PopupOutput,
 ) {
     ui.horizontal(|ui| {
+        ui.style_mut().interaction.selectable_labels = false;
         ui.label(
             RichText::new(title)
                 .monospace()
@@ -451,6 +467,7 @@ fn show_file_body(
     out: &mut PopupOutput,
 ) {
     ui.horizontal(|ui| {
+        ui.style_mut().interaction.selectable_labels = false;
         ui.label(
             RichText::new(path)
                 .monospace()

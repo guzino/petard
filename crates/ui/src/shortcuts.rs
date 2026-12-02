@@ -80,7 +80,7 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
         scope: ShortcutScope::Global,
         chord: "Ctrl+Alt+B",
-        action: "Toggle Review pane",
+        action: "Toggle side panel",
     },
     ShortcutEntry {
         scope: ShortcutScope::Global,
@@ -224,7 +224,7 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
         scope: ShortcutScope::Review,
         chord: "Shift+R",
-        action: "Expand / dock Review pane",
+        action: "Expand / dock side panel",
     },
     ShortcutEntry {
         scope: ShortcutScope::Review,
@@ -234,7 +234,7 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
         scope: ShortcutScope::Review,
         chord: "Esc",
-        action: "Step down Review pane mode",
+        action: "Step down side panel mode",
     },
     // Agents chat (implemented chords only)
     ShortcutEntry {
@@ -627,8 +627,11 @@ mod tests {
         let dirty = Arc::new(AtomicBool::new(false));
         let mut bar = BottomBarState::default();
         let mut review_state = ReviewViewState {
-            mode: ReviewMode::Docked,
-            pane_hovered: true,
+            dock: crate::dock::DockLayout {
+                mode: ReviewMode::Docked,
+                pane_hovered: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
 
@@ -657,7 +660,7 @@ mod tests {
             );
             assert_eq!(eff, TransportUiEffect::None, "key {key:?} must be gated");
             assert_eq!(
-                review_state.mode,
+                review_state.dock.mode,
                 ReviewMode::Docked,
                 "Review mode must not change on {key:?} while modal is open"
             );
