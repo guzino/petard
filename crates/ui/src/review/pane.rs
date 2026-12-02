@@ -152,7 +152,7 @@ pub fn show_review_panel(
         .show(ctx, |ui| {
             if state.dock.mode == ReviewMode::Collapsed {
                 // No recessed island: the rail stays clear so the shell shows through.
-                let badges = review_rail_badges(t, state, projection.as_ref());
+                let badges = review_rail_badges(state, projection.as_ref());
                 let action = crate::dock::draw_rail(ui, t, &state.dock, &|tab| match tab {
                     crate::dock::DockTab::Review => badges.clone(),
                 });
@@ -342,50 +342,22 @@ fn t_purple_subtle() -> Color32 {
 /// proposed revision, never forcing the dock open), `+A` / `-D`, the test summary dot, and the
 /// active constraint count.
 fn review_rail_badges(
-    t: &Tokens,
     state: &ReviewViewState,
     projection: Option<&ProjectionViewDto>,
 ) -> crate::dock::RailBadges {
     let status = projection
         .map(|p| p.status)
         .unwrap_or(ProjectionStatus::Idle);
-    let (adds, dels) = projection
-        .filter(|p| shows_stored_revision_diff(p))
-        .map(|p| (p.stats.additions, p.stats.deletions))
-        .unwrap_or((0, 0));
-    let test_color = match projection {
-        None => t.muted.gamma_multiply(0.5),
-        Some(p) if p.tests.is_empty() => t.muted.gamma_multiply(0.5),
-        Some(p) if p.tests.iter().any(|x| x.result == "fail") => t.danger,
-        Some(p) if p.tests.iter().all(|x| x.stale) => t.amber,
-        Some(_) => t.ok,
+    let waiting = status == ProjectionStatus::Proposed;
+    let tooltip = if waiting {
+        "Review: changes waiting for your review".to_string()
+    } else {
+        format!("Review ({})", status_label(status))
     };
-    let active_constraints = projection
-        .map(|p| p.constraints.iter().filter(|c| c.active).count())
-        .unwrap_or(0);
     crate::dock::RailBadges {
-        dot: Some(status_color(t, status)),
-        pulse: state.unseen_proposed_pulse,
-        lines: vec![
-            (format!("+{adds}"), if adds > 0 { t.ok } else { t.muted }),
-            (
-                format!("-{dels}"),
-                if dels > 0 { t.danger } else { t.muted },
-            ),
-        ],
-        dots: vec![test_color],
-        count: Some((
-            active_constraints.to_string(),
-            if active_constraints > 0 {
-                t.cyan
-            } else {
-                t.muted
-            },
-        )),
-        tooltip: format!(
-            "Review ({} · +{adds} -{dels} · {active_constraints} constraints)",
-            status_label(status)
-        ),
+        attention: waiting.then_some(crate::shell::ACCENT),
+        pulse: waiting && state.unseen_proposed_pulse,
+        tooltip,
     }
 }
 

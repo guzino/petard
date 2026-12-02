@@ -163,61 +163,60 @@ pub fn paint_tab_icon(p: &Painter, c: Pos2, tab: DockTab, color: Color32) {
     let stroke = Stroke::new(1.3_f32, color);
     match tab {
         DockTab::Review => {
-            // A page with a `+` line and a `-` line: a diff under review.
-            let page = Rect::from_center_size(c, Vec2::new(11.0, 13.0));
-            let fold = 3.2;
+            // File changes: a front page (folded corner, `+` over `-`) with a second page
+            // peeking out behind it, centered as a 13.5 x 16 pt glyph.
+            let front = Rect::from_center_size(c + Vec2::new(1.5, 1.5), Vec2::new(10.5, 13.0));
+            let fold = 3.0;
+            let back_dx = 3.0;
+            // Back page: only its top-left corner shows, meeting the front page at the fold.
             p.add(Shape::line(
                 vec![
-                    page.left_top(),
-                    Pos2::new(page.right() - fold, page.top()),
-                    Pos2::new(page.right(), page.top() + fold),
-                    page.right_bottom(),
-                    page.left_bottom(),
-                    page.left_top(),
+                    Pos2::new(front.left() - back_dx, front.bottom() - 3.5),
+                    Pos2::new(front.left() - back_dx, front.top() - back_dx),
+                    Pos2::new(front.right() - fold, front.top() - back_dx),
+                    Pos2::new(front.right() - fold, front.top()),
+                ],
+                Stroke::new(1.3_f32, color.gamma_multiply(0.6)),
+            ));
+            p.add(Shape::closed_line(
+                vec![
+                    front.left_top(),
+                    Pos2::new(front.right() - fold, front.top()),
+                    Pos2::new(front.right(), front.top() + fold),
+                    front.right_bottom(),
+                    front.left_bottom(),
                 ],
                 stroke,
             ));
-            let plus_c = Pos2::new(page.left() + 3.6, page.top() + 5.2);
+            let cx = front.center().x;
+            let plus = Pos2::new(cx, front.top() + 5.0);
             p.line_segment(
-                [plus_c - Vec2::new(1.8, 0.0), plus_c + Vec2::new(1.8, 0.0)],
+                [plus - Vec2::new(2.2, 0.0), plus + Vec2::new(2.2, 0.0)],
                 stroke,
             );
             p.line_segment(
-                [plus_c - Vec2::new(0.0, 1.8), plus_c + Vec2::new(0.0, 1.8)],
+                [plus - Vec2::new(0.0, 2.2), plus + Vec2::new(0.0, 2.2)],
                 stroke,
             );
-            let minus_y = page.top() + 9.4;
+            let minus_y = front.top() + 9.6;
             p.line_segment(
-                [
-                    Pos2::new(page.left() + 1.8, minus_y),
-                    Pos2::new(page.left() + 5.4, minus_y),
-                ],
+                [Pos2::new(cx - 2.2, minus_y), Pos2::new(cx + 2.2, minus_y)],
                 stroke,
-            );
-            p.line_segment(
-                [
-                    Pos2::new(page.left() + 6.6, page.top() + 5.2),
-                    Pos2::new(page.right() - 2.0, page.top() + 5.2),
-                ],
-                Stroke::new(1.3_f32, color.gamma_multiply(0.55)),
             );
         }
     }
 }
 
-/// What a tab shows under its icon on the collapsed rail.
+/// Side of a tab button on the collapsed rail.
+pub const RAIL_BUTTON: f32 = 28.0;
+
+/// What a tab's button shows on the collapsed rail beyond its icon.
 #[derive(Debug, Clone, Default)]
 pub struct RailBadges {
-    /// Status dot drawn on the icon's corner.
-    pub dot: Option<Color32>,
-    /// Soft pulse around the icon (unseen new content; never forces the dock open).
+    /// Changes are waiting on the human: a dot on the icon's corner in this color.
+    pub attention: Option<Color32>,
+    /// The waiting changes are new since the tab was last opened: the dot breathes.
     pub pulse: bool,
-    /// Compact mono lines stacked under the icon (e.g. `+12`, `-3`).
-    pub lines: Vec<(String, Color32)>,
-    /// Small secondary dots under the lines (e.g. test summary).
-    pub dots: Vec<Color32>,
-    /// A small outlined count badge at the bottom (e.g. active constraints).
-    pub count: Option<(String, Color32)>,
     /// Hover text for the tab on the rail.
     pub tooltip: String,
 }
@@ -236,61 +235,42 @@ pub enum DockAction {
 pub fn draw_rail(
     ui: &mut Ui,
     t: &Tokens,
-    layout: &DockLayout,
+    _layout: &DockLayout,
     badges: &dyn Fn(DockTab) -> RailBadges,
 ) -> Option<DockAction> {
     let mut action = None;
-    let w = ui.available_width().max(24.0);
     ui.vertical_centered(|ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
-        let expand =
-            shell::themed_icon_button(ui, t, "Open side panel (Ctrl+Alt+B)", true, |p, c, ink| {
-                crate::icons::paint_chevron(p, c, crate::icons::ChevronDir::Left, 9.0, ink);
-            });
-        if expand.clicked() {
-            action = Some(DockAction::Open(layout.active));
-        }
-        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.y = 4.0;
         for tab in DockTab::ALL {
             let b = badges(tab);
-            let size = Vec2::new(w.min(32.0), 30.0);
-            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-            let active = tab == layout.active;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(RAIL_BUTTON), Sense::click());
             let hovered = resp.hovered();
             if ui.is_rect_visible(rect) {
                 let p = ui.painter();
                 if hovered {
                     p.rect_filled(
                         rect,
-                        CornerRadius::same(shell::CONTROL_RADIUS),
+                        CornerRadius::same(shell::CONTROL_RADIUS - 2),
                         shell::CONTROL_BG,
                     );
-                } else if active {
-                    p.rect_filled(
-                        rect,
-                        CornerRadius::same(shell::CONTROL_RADIUS),
-                        shell::CONTROL_DISABLED_BG,
-                    );
                 }
-                if b.pulse {
-                    let phase = (ui.input(|i| i.time) * 3.2).sin() as f32 * 0.5 + 0.5;
-                    p.circle_stroke(
-                        rect.center(),
-                        11.0 + phase * 3.0,
-                        Stroke::new(
-                            1.4_f32,
-                            shell::ACCENT.gamma_multiply(0.45 * (1.0 - phase * 0.6)),
-                        ),
-                    );
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(60));
-                }
-                let ink = if hovered || active { t.ink } else { t.muted };
+                let ink = if hovered { t.ink } else { t.muted };
                 paint_tab_icon(p, rect.center(), tab, ink);
-                if let Some(dot) = b.dot {
-                    let dc = rect.center() + Vec2::new(7.5, -7.5);
-                    p.circle_filled(dc, 3.6, palette::WELL_BG);
-                    p.circle_filled(dc, 2.6, dot);
+                if let Some(color) = b.attention {
+                    // Cut out of the icon's top-right corner so it reads as a badge.
+                    let dc = rect.center() + Vec2::new(7.5, -8.0);
+                    if b.pulse {
+                        let phase = (ui.input(|i| i.time) * 2.6).sin() as f32 * 0.5 + 0.5;
+                        p.circle_filled(
+                            dc,
+                            3.0 + phase * 3.0,
+                            color.gamma_multiply(0.28 * (1.0 - phase)),
+                        );
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(50));
+                    }
+                    p.circle_filled(dc, 4.2, shell::SHELL_BG);
+                    p.circle_filled(dc, 2.8, color);
                 }
             }
             let tip = if b.tooltip.is_empty() {
@@ -302,41 +282,11 @@ pub fn draw_rail(
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(tip);
             resp.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, tab.title())
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tab.title())
             });
             if resp.clicked() {
                 action = Some(DockAction::Open(tab));
             }
-            // Badges for the tab, stacked under its icon.
-            for (text, color) in &b.lines {
-                ui.label(
-                    egui::RichText::new(text)
-                        .monospace()
-                        .size(10.5)
-                        .color(*color),
-                );
-            }
-            for color in &b.dots {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 3.5, *color);
-            }
-            if let Some((text, color)) = &b.count {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(24.0, 18.0), Sense::hover());
-                ui.painter().rect_stroke(
-                    r,
-                    CornerRadius::same(4),
-                    Stroke::new(1.0_f32, shell::CONTROL_BORDER),
-                    StrokeKind::Inside,
-                );
-                ui.painter().text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    text,
-                    FontId::monospace(10.5),
-                    *color,
-                );
-            }
-            ui.add_space(6.0);
         }
     });
     action
@@ -563,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn rail_shows_each_tab_with_its_badges_and_opens_that_tab() {
+    fn rail_is_one_icon_button_per_tab_with_only_an_attention_dot() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let t = Tokens::default();
@@ -571,36 +521,35 @@ mod tests {
             mode: DockMode::Collapsed,
             ..Default::default()
         };
-        let badges = |_: DockTab| RailBadges {
-            dot: Some(Color32::GREEN),
-            lines: vec![("+12".into(), Color32::GREEN), ("-3".into(), Color32::RED)],
-            count: Some(("2".into(), Color32::WHITE)),
+        let quiet = |_: DockTab| RailBadges::default();
+        let waiting = |_: DockTab| RailBadges {
+            attention: Some(shell::ACCENT),
             ..Default::default()
         };
-        let (_, shapes) = run(&ctx, vec![], &mut |ui| draw_rail(ui, &t, &layout, &badges));
-        let texts: Vec<String> = shapes
-            .iter()
-            .filter_map(|c| match &c.shape {
-                Shape::Text(ts) => Some(ts.galley.text().to_string()),
-                _ => None,
-            })
-            .collect();
-        for want in ["+12", "-3", "2"] {
-            assert!(texts.iter().any(|s| s == want), "{want}: {texts:?}");
-        }
-        // The Review icon sits below the expand chevron (24 x 22 + spacing); click its center.
-        let mut action = None;
-        for y in (30..90).step_by(4) {
-            let ctx = egui::Context::default();
-            let _ = run(&ctx, vec![], &mut |ui| draw_rail(ui, &t, &layout, &badges));
-            let (a, _) = run(&ctx, click(Pos2::new(200.0, y as f32)), &mut |ui| {
-                draw_rail(ui, &t, &layout, &badges)
-            });
-            if a.is_some() {
-                action = a;
-                break;
-            }
-        }
+        let (_, shapes) = run(&ctx, vec![], &mut |ui| draw_rail(ui, &t, &layout, &waiting));
+        // No text at all on the rail: no counts, no +/- lines, no chevron glyphs.
+        assert!(
+            !shapes.iter().any(|c| matches!(c.shape, Shape::Text(_))),
+            "rail paints no text"
+        );
+        let accent_dots = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .filter(|c| matches!(&c.shape, Shape::Circle(cs) if cs.fill == shell::ACCENT))
+                .count()
+        };
+        assert_eq!(accent_dots(&shapes), 1, "one attention dot");
+        let (_, shapes) = run(&ctx, vec![], &mut |ui| draw_rail(ui, &t, &layout, &quiet));
+        assert_eq!(accent_dots(&shapes), 0, "no dot without changes to review");
+
+        // The first button is the Review tab and sits at the top of the rail.
+        let ctx = egui::Context::default();
+        let _ = run(&ctx, vec![], &mut |ui| draw_rail(ui, &t, &layout, &quiet));
+        let (action, _) = run(
+            &ctx,
+            click(Pos2::new(200.0, 8.0 + RAIL_BUTTON * 0.5)),
+            &mut |ui| draw_rail(ui, &t, &layout, &quiet),
+        );
         assert_eq!(action, Some(DockAction::Open(DockTab::Review)));
     }
 
