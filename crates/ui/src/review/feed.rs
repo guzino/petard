@@ -146,6 +146,23 @@ pub struct ProjectionProvenanceDto {
     pub ir_node_ids: Vec<EvidenceChipDto>,
     #[serde(default)]
     pub evidence_ops: Vec<OpChipDto>,
+    /// The agent's conclusion: cause, ground truth, before/after, ruled out.
+    #[serde(default)]
+    pub resolution: Option<ResolutionDto>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolutionDto {
+    #[serde(default)]
+    pub cause: String,
+    #[serde(default)]
+    pub ground_truth: String,
+    #[serde(default)]
+    pub before_after: Vec<String>,
+    #[serde(default)]
+    pub ruled_out: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1310,6 +1327,19 @@ pub fn hunk_content_id(path: &str, lines: &[DiffLineDto]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provenance_parses_the_resolution_from_control() {
+        let v: ProjectionProvenanceDto = serde_json::from_str(
+            r#"{"summary":"s","resolution":{"cause":"c","ground_truth":"g","before_after":["a"],"ruled_out":[],"notes":"n"}}"#,
+        )
+        .unwrap();
+        let r = v.resolution.unwrap();
+        assert_eq!((r.cause.as_str(), r.ground_truth.as_str()), ("c", "g"));
+        assert_eq!(r.before_after, vec!["a".to_string()]);
+        let old: ProjectionProvenanceDto = serde_json::from_str(r#"{"summary":"s"}"#).unwrap();
+        assert!(old.resolution.is_none());
+    }
 
     const REV3_JSON: &str = include_str!("../../../../fixtures/review/projection-rev3.json");
     const REV3_DELTA_JSON: &str =

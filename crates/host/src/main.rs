@@ -384,6 +384,10 @@ struct HostState {
     speculative_rebuild_joined: u32,
     /// P3: real compiles this turn (non-hit).
     rebuilds_this_turn: u32,
+    /// Trace node ids recorded for this turn's `sweep` runs; attached to `project`.
+    turn_sweep_evidence: Vec<String>,
+    /// `resolution` from this turn's last `project` call, for the closing message.
+    turn_resolution: Option<Value>,
     control: String,
     workspace: PathBuf,
     project: Option<Project>,
@@ -536,6 +540,8 @@ impl HostState {
             speculative_rebuilds: 0,
             speculative_rebuild_joined: 0,
             rebuilds_this_turn: 0,
+            turn_sweep_evidence: Vec::new(),
+            turn_resolution: None,
             control,
             workspace,
             project: None,

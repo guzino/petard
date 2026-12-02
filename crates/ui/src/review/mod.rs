@@ -158,6 +158,8 @@ pub struct ReviewViewState {
     pub docked_story_open: bool,
     pub ir_raw_open: bool,
     pub rationale_open: bool,
+    /// Resolution details (before/after, ruled out, notes) expanded.
+    pub resolution_open: bool,
     pub tests_open: bool,
     pub expanded_test_ids: HashSet<String>,
     /// Per-hunk reviewed checkmarks keyed by content-hash `DiffHunk.id` (survives re-diffs).
@@ -225,6 +227,7 @@ impl Default for ReviewViewState {
             docked_story_open: true,
             ir_raw_open: false,
             rationale_open: false,
+            resolution_open: false,
             tests_open: false,
             expanded_test_ids: HashSet::new(),
             reviewed_hunks: HashSet::new(),

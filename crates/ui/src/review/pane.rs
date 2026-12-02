@@ -1233,6 +1233,67 @@ mod tests {
         assert!(!labels.iter().any(|l| l == "Revision approved"));
     }
 
+    #[test]
+    fn resolution_shows_cause_and_ground_truth_first() {
+        use crate::review::feed::ResolutionDto;
+        let mut view = sample_active_projection();
+        view.provenance.resolution = Some(ResolutionDto {
+            cause: "count follows the caller's chunk size".into(),
+            ground_truth: "11 corrupt blocks from the input diff".into(),
+            before_after: vec!["chunk 4096: 101 -> 11".into()],
+            ruled_out: vec!["threads: no effect at fixed chunk".into()],
+            notes: String::new(),
+        });
+        let (_, shapes) = render_review_shapes(1400.0, 460.0, view);
+        for want in [
+            "Cause",
+            "count follows the caller's chunk size",
+            "Ground truth",
+            "11 corrupt blocks from the input diff",
+            "Evidence: 1 before/after, 1 ruled out",
+        ] {
+            assert!(find_text(&shapes, want).is_some(), "missing `{want}`");
+        }
+        let (_, plain) = render_review_shapes(1400.0, 460.0, sample_active_projection());
+        assert!(find_text(&plain, "Cause").is_none());
+    }
+
+    #[test]
+    fn expanded_resolution_caps_rows_and_keeps_the_action_bar_visible() {
+        use crate::review::feed::ResolutionDto;
+        let mut view = sample_active_projection();
+        view.provenance.resolution = Some(ResolutionDto {
+            cause: "cause".into(),
+            ground_truth: "truth".into(),
+            before_after: (1..=9)
+                .map(|i| format!("row {i}: a long before and after measurement line that has to wrap inside the dock"))
+                .collect(),
+            ruled_out: vec!["threads".into()],
+            notes: "notes".into(),
+        });
+        let (_, shapes) = render_review_shapes_with(1400.0, 460.0, view, |s| {
+            s.resolution_open = true;
+        });
+        assert!(find_text(&shapes, "+5 more (copy to read all)").is_some());
+        assert!(shapes
+            .iter()
+            .any(|(_, _, w)| w.starts_with("a11y:Copy resolution")));
+        for i in 1..=4 {
+            assert!(
+                shapes
+                    .iter()
+                    .any(|(_, _, w)| w.contains(&format!("row {i}:"))),
+                "row {i} missing"
+            );
+        }
+        assert!(!shapes.iter().any(|(_, _, w)| w.contains("row 5:")));
+        let approve = find_text(&shapes, "Approve rev 3").expect("Approve stays painted");
+        assert!(
+            approve.bottom() <= 900.0,
+            "Approve pushed off screen: {approve:?}"
+        );
+    }
+
     fn collect_review_islands_and_lines(
         mode: ReviewMode,
         projection: Option<ProjectionViewDto>,
@@ -1469,6 +1530,15 @@ mod tests {
         docked_w: f32,
         projection: ProjectionViewDto,
     ) -> (Vec<Rect>, Vec<(Rect, Rect, String)>) {
+        render_review_shapes_with(screen_w, docked_w, projection, |_| {})
+    }
+
+    fn render_review_shapes_with(
+        screen_w: f32,
+        docked_w: f32,
+        projection: ProjectionViewDto,
+        tweak: impl FnOnce(&mut ReviewViewState),
+    ) -> (Vec<Rect>, Vec<(Rect, Rect, String)>) {
         let ctx = egui::Context::default();
         let t = Tokens::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(screen_w, 900.0));
@@ -1481,6 +1551,7 @@ mod tests {
             github_backed: true,
             ..Default::default()
         };
+        tweak(&mut state);
         let feed_slot = Arc::new(Mutex::new(ReviewFeedState {
             projection: Some(projection),
             ..Default::default()

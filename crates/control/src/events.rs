@@ -528,8 +528,8 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
             args.get("pid").and_then(|v| v.as_i64()).unwrap_or(-1)
         ),
         "set_breakpoint" => format!(
-            "addr=0x{:x} kind={}",
-            args.get("addr").and_then(|v| v.as_u64()).unwrap_or(0),
+            "addr={} kind={}",
+            addr_arg(args),
             args.get("kind")
                 .and_then(|v| v.as_str())
                 .unwrap_or("software")
@@ -538,10 +538,7 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
             "id={}",
             args.get("id").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
-        "read_memory" | "write_memory" => format!(
-            "addr=0x{:x}",
-            args.get("addr").and_then(|v| v.as_u64()).unwrap_or(0)
-        ),
+        "read_memory" | "write_memory" => format!("addr={}", addr_arg(args)),
         "evaluate" => truncate(args.get("expr").and_then(|v| v.as_str()).unwrap_or(""), 48),
         "apply_constraint" | "record_test" | "record_trace" => truncate(
             args.get("key")
@@ -562,6 +559,18 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
                 "-".into()
             }
         }
+    }
+}
+
+/// `addr` as hex when numeric, otherwise the symbol / `file:line` text the agent passed.
+fn addr_arg(args: &Value) -> String {
+    match args.get("addr") {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|a| format!("0x{a:x}"))
+            .unwrap_or_else(|| n.to_string()),
+        Some(Value::String(s)) => truncate(s, 40),
+        _ => "?".into(),
     }
 }
 

@@ -140,6 +140,15 @@ pub fn draw_provenance_header(
         });
     });
 
+    if let Some(res) = view
+        .provenance
+        .resolution
+        .as_ref()
+        .filter(|r| !r.cause.trim().is_empty())
+    {
+        draw_resolution(ui, t, res, state);
+    }
+
     if !view.provenance.rationale.is_empty() {
         let preview = if state.rationale_open {
             "Rationale".to_string()
@@ -179,6 +188,125 @@ pub fn draw_provenance_header(
                 });
         }
     }
+}
+
+/// The agent's resolution, first under the summary: cause and ground truth always
+/// shown; the measurements and rejected hypotheses behind a disclosure, wrapped to the
+/// dock width, at most [`RESOLUTION_ROWS`] per list (the copy button has them all).
+fn draw_resolution(
+    ui: &mut Ui,
+    t: &Tokens,
+    res: &super::feed::ResolutionDto,
+    state: &mut ReviewViewState,
+) {
+    let row = |ui: &mut Ui, label: &str, text: &str| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new(label).size(10.5).strong().color(t.muted));
+            ui.label(RichText::new(text.trim()).size(11.5).color(t.ink));
+        });
+    };
+    row(ui, "Cause", &res.cause);
+    if !res.ground_truth.trim().is_empty() {
+        row(ui, "Ground truth", &res.ground_truth);
+    }
+    let measured = res.before_after.len();
+    let ruled = res.ruled_out.len();
+    if measured + ruled == 0 && res.notes.trim().is_empty() {
+        return;
+    }
+    let preview = format!(
+        "Evidence: {} before/after, {} ruled out{}",
+        measured,
+        ruled,
+        if res.notes.trim().is_empty() {
+            ""
+        } else {
+            ", notes"
+        }
+    );
+    ui.horizontal(|ui| {
+        if icons::disclosure_button(
+            ui,
+            state.resolution_open,
+            RichText::new(preview).size(11.0).color(t.muted),
+            t.muted,
+            t.ink,
+        )
+        .clicked()
+        {
+            state.resolution_open = !state.resolution_open;
+        }
+        if crate::shell::themed_icon_button(ui, t, "Copy resolution", true, |p, c, col| {
+            crate::chat::palette::paint_glyph_icon(p, c, crate::chat::palette::GlyphIcon::Copy, col)
+        })
+        .clicked()
+        {
+            ui.ctx().copy_text(resolution_markdown(res));
+        }
+    });
+    if !state.resolution_open {
+        return;
+    }
+    let list = |ui: &mut Ui, title: &str, items: &[String]| {
+        if items.is_empty() {
+            return;
+        }
+        ui.label(RichText::new(title).size(10.5).strong().color(t.muted));
+        for item in items.iter().take(RESOLUTION_ROWS) {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("- {}", item.trim()))
+                        .size(11.0)
+                        .color(t.ink),
+                )
+                .wrap(),
+            );
+        }
+        if items.len() > RESOLUTION_ROWS {
+            ui.label(
+                RichText::new(format!(
+                    "+{} more (copy to read all)",
+                    items.len() - RESOLUTION_ROWS
+                ))
+                .size(10.5)
+                .color(t.muted),
+            );
+        }
+    };
+    list(ui, "Before / after", &res.before_after);
+    list(ui, "Ruled out", &res.ruled_out);
+    if !res.notes.trim().is_empty() {
+        ui.label(RichText::new("Notes").size(10.5).strong().color(t.muted));
+        ui.add(egui::Label::new(RichText::new(res.notes.trim()).size(11.0).color(t.muted)).wrap());
+    }
+}
+
+/// Rows shown per resolution list in the header before "+N more".
+const RESOLUTION_ROWS: usize = 4;
+
+/// Full resolution as markdown, for the copy button.
+fn resolution_markdown(res: &super::feed::ResolutionDto) -> String {
+    let mut out = format!(
+        "**Cause:** {}\n\n**Ground truth:** {}\n",
+        res.cause.trim(),
+        res.ground_truth.trim()
+    );
+    for (title, items) in [
+        ("Before / after", &res.before_after),
+        ("Ruled out", &res.ruled_out),
+    ] {
+        if !items.is_empty() {
+            out.push_str(&format!("\n**{title}:**\n"));
+            for item in items {
+                out.push_str(&format!("- {}\n", item.trim()));
+            }
+        }
+    }
+    if !res.notes.trim().is_empty() {
+        out.push_str(&format!("\n**Notes:** {}\n", res.notes.trim()));
+    }
+    out
 }
 
 fn draw_verification_pill(
@@ -634,6 +762,42 @@ mod tests {
         view.provenance.verification = VerificationBadge::Unverified;
         let (badge, _) = derive_verification(&view);
         assert_eq!(badge, VerificationBadge::Unverified);
+    }
+
+    #[test]
+    fn resolution_copy_holds_every_row() {
+        let res = super::super::feed::ResolutionDto {
+            cause: "c".into(),
+            ground_truth: "g".into(),
+            before_after: (1..=9).map(|i| format!("row {i}")).collect(),
+            ruled_out: vec!["threads".into()],
+            notes: "n".into(),
+        };
+        let md = resolution_markdown(&res);
+        assert!(md.starts_with(
+            "**Cause:** c
+
+**Ground truth:** g
+"
+        ));
+        for i in 1..=9 {
+            assert!(
+                md.contains(&format!(
+                    "- row {i}
+"
+                )),
+                "{md}"
+            );
+        }
+        assert!(md.contains(
+            "**Ruled out:**
+- threads
+"
+        ));
+        assert!(md.ends_with(
+            "**Notes:** n
+"
+        ));
     }
 
     #[test]

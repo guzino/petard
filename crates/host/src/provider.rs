@@ -1756,8 +1756,11 @@ pub fn system_prompt(
          reference) and make the fix match that count, not just be consistent.\n\
          - Count events with action=log breakpoints/watchpoints and hit_summary instead \
          of one continue per hit; read struct fields with type_layout.\n\
+         - A check's expected value must equal the ground truth you established; if it \
+         differs (for example a degenerate input), say why in resolution.notes.\n\
          - Make the resolution self-evident in project evidence: the before/after sweep, \
-         the ground truth, and the tests that pin it.\n\
+         the ground truth, and the tests that pin it. project requires resolution {cause, \
+         ground_truth, before_after, ruled_out, notes}; it becomes the closing message.\n\
          \n\
          Hard rules:\n\
          - Live proof before promote: when the bug is a wrong live value or intentional \
