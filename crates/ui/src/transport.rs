@@ -4259,6 +4259,60 @@ mod tests {
     }
 
     #[test]
+    fn hovering_a_history_row_shows_its_detail() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, &Tokens::default());
+        let view = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view,
+            last_notice: None,
+        }));
+        let mut bar = BottomBarState::default();
+        activity::post(
+            &ctx,
+            Activity::new(ActivityKind::Done, "Deleted rev 3")
+                .with_detail("Rev 2 is now the latest"),
+        );
+        let (rep, _) = run_bar_frames(&ctx, &mut bar, &store, 1.0, vec![]);
+        let slot = rep.activity_rect.expect("slot");
+        let hist = Pos2::new(slot.right() - 11.0, slot.center().y);
+        let _ = run_bar_frames(&ctx, &mut bar, &store, 1.1, click_at(hist));
+        assert!(bar.activity_open);
+        let (_, out) = run_bar_frames(&ctx, &mut bar, &store, 1.2, vec![]);
+        // The history row, not the fresh line in the bar: the list is above the bar.
+        let row =
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(ts) if ts.galley.text() == "Deleted rev 3" => Some(
+                        Pos2::new(ts.pos.x + 4.0, ts.pos.y + ts.galley.size().y * 0.5),
+                    ),
+                    _ => None,
+                })
+                .min_by(|a, b| a.y.total_cmp(&b.y))
+                .expect("history row");
+        // Glide onto the row over a few frames, as a mouse does.
+        for (i, dx) in [-30.0, -20.0, -10.0, 0.0].into_iter().enumerate() {
+            let _ = run_bar_frames(
+                &ctx,
+                &mut bar,
+                &store,
+                1.3 + i as f64 * 0.05,
+                vec![egui::Event::PointerMoved(row + Vec2::new(dx, 0.0))],
+            );
+        }
+        let mut shown = false;
+        for n in 0..30 {
+            let (_, out) = run_bar_frames(&ctx, &mut bar, &store, 2.0 + n as f64 * 0.1, vec![]);
+            shown |= painted_text(&out)
+                .iter()
+                .any(|s| s.contains("Rev 2 is now the latest"));
+        }
+        assert!(shown, "hovering the row shows its detail");
+        assert!(bar.activity_open);
+    }
+
+    #[test]
     fn run_notices_and_pauses_post_once_to_the_activity_feed() {
         let ctx = egui::Context::default();
         let paused = parse_status_fixture(include_str!(
