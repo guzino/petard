@@ -157,6 +157,8 @@ pub struct ComposerControls {
     pub turn_model: String,
     /// Session is using `fast_model` until the toggle is turned off.
     pub fast_active: bool,
+    /// Request size (tokens) at which the host summarizes older history; `None` when off.
+    pub auto_summarize_at: Option<u32>,
 }
 
 impl Default for ComposerControls {
@@ -172,6 +174,7 @@ impl Default for ComposerControls {
             context_pack_chars: 0,
             turn_model: String::new(),
             fast_active: false,
+            auto_summarize_at: None,
         }
     }
 }
@@ -1272,9 +1275,16 @@ fn toolbar_ui(
             .unwrap_or(0.0);
         let w = 20.0 + label_w;
         let r = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(w, 20.0));
+        let auto_line = match m.controls.auto_summarize_at {
+            Some(at) => {
+                format!("Older messages are summarized automatically at about {at} tokens.")
+            }
+            None => "Automatic summarize is off (Settings > Run).".to_string(),
+        };
         let tip = format!(
             "Context about {} of {} tokens ({}%). Pack about {} tokens.
-Click to summarize older messages.",
+{auto_line}
+Click to summarize older messages now.",
             m.controls.context_used,
             active_ctx_window,
             context_pct,
@@ -1826,6 +1836,7 @@ mod tests {
                 context_pack_chars: 4_000,
                 turn_model: String::new(),
                 fast_active: false,
+                auto_summarize_at: Some(204_800),
             },
             stop_enabled: true,
             tier,

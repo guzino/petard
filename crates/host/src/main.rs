@@ -354,6 +354,8 @@ struct HostState {
     compacting: bool,
     /// Why the last chat summarize failed; cleared by the next success, clear or new chat.
     compaction_error: Option<String>,
+    /// Automatic summarize before a request that would pass `compact::auto_limit`.
+    auto_compact: compact::AutoCompact,
     /// Model id before composer session overrides. New chat restores this unless pinned.
     model_baseline: String,
     /// Reasoning effort paired with `model_baseline`.
@@ -518,6 +520,7 @@ impl HostState {
             last_request: None,
             compacting: false,
             compaction_error: None,
+            auto_compact: compact::AutoCompact::from_env(),
             model_baseline,
             effort_baseline,
             context_window_baseline,
@@ -946,8 +949,6 @@ impl HostState {
             "run": self.run_json(),
             "chat_rev": self.chat_rev,
             "project_rev": self.project_rev,
-            "compacting": self.compacting,
-            "compaction_error": self.compaction_error,
         });
         let (agents_snap, lease_snap) = self
             .multiagent
@@ -956,6 +957,12 @@ impl HostState {
             .unwrap_or_default();
         if let Some(obj) = snap.as_object_mut() {
             obj.insert("agent_id".into(), json!(DEFAULT_AGENT_ID));
+            obj.insert("compacting".into(), json!(self.compacting));
+            obj.insert("compaction_error".into(), json!(self.compaction_error));
+            obj.insert(
+                "auto_summarize".into(),
+                self.auto_compact.view(self.active_context_window_tokens()),
+            );
             obj.insert(
                 "context_window_tokens".into(),
                 json!(self.active_context_window_tokens()),
@@ -4193,8 +4200,23 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         }
         ("POST", "/model") => {
             let mut st = state.lock().await;
-            match st.apply_model_post(&body_json) {
-                Ok(()) => (200, st.model_view()),
+            // Auto-summarize settings ride on this route but are not model fields.
+            let mut body = body_json.clone();
+            let applied = st.auto_compact.apply(&mut body).and_then(|auto| {
+                let model_fields = body.as_object().is_some_and(|o| !o.is_empty());
+                if model_fields || !auto {
+                    st.apply_model_post(&body)
+                } else {
+                    Ok(())
+                }
+            });
+            match applied {
+                Ok(()) => {
+                    let mut view = st.model_view();
+                    view["auto_summarize"] =
+                        st.auto_compact.view(st.active_context_window_tokens());
+                    (200, view)
+                }
                 Err(e) => (400, json!({ "ok": false, "error": e })),
             }
         }

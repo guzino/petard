@@ -98,6 +98,16 @@ pub(crate) struct HostRunInfo {
     pub(crate) live_targets: usize,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub(crate) struct AutoSummarizeStatus {
+    #[serde(default)]
+    pub(crate) enabled: bool,
+    #[serde(default)]
+    pub(crate) percent: u8,
+    #[serde(default)]
+    pub(crate) limit_tokens: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct HostStatus {
     #[serde(default)]
@@ -122,6 +132,9 @@ pub(crate) struct HostStatus {
     pub(crate) context_window_max_tokens: u32,
     #[serde(default)]
     pub(crate) context_used_tokens: u32,
+    /// Auto-summarize: on/off, percent, and the request size it triggers at.
+    #[serde(default)]
+    pub(crate) auto_summarize: AutoSummarizeStatus,
     #[serde(default)]
     pub(crate) last_context_pack_chars: u32,
     #[serde(default)]
@@ -3691,6 +3704,7 @@ fn composer_controls(host: Option<&HostStatus>) -> chat::composer::ComposerContr
         context_pack_chars: host.last_context_pack_chars,
         turn_model: host.turn_model.clone().unwrap_or_default(),
         fast_active: host.fast_active,
+        auto_summarize_at: host.auto_summarize.limit_tokens,
     }
 }
 
@@ -4098,14 +4112,26 @@ fn sync_saved_model(
         Ok(g) => g.model.clone(),
         Err(_) => return,
     };
-    let body = if prefs.applied {
+    let mut body = if prefs.applied {
         prefs.post_body()
     } else if prefs.rounds_set {
         ModelSettings::chat_rounds_body(prefs.max_rounds)
     } else {
+        serde_json::json!({})
+    };
+    // Auto-summarize changed in Settings follows the host across restarts too.
+    if prefs.auto_set {
+        if let (Some(obj), Some(auto)) = (
+            body.as_object_mut(),
+            prefs.auto_summarize_body().as_object().cloned(),
+        ) {
+            obj.extend(auto);
+        }
+    }
+    if body.as_object().is_some_and(|o| o.is_empty()) {
         *last_session = Some(session);
         return;
-    };
+    }
     match transport::post_model(&body) {
         Ok((code, _)) if (200..300).contains(&code) => {
             *last_session = Some(session);

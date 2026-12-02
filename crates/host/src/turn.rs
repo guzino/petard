@@ -361,11 +361,16 @@ async fn model_round(
             .filter(|m| m.role == "system")
             .and_then(|m| m.content.clone())
         {
+            let tokens = usage
+                .map(|u| u.prompt_tokens.saturating_add(u.completion_tokens))
+                .unwrap_or(0);
             st.last_request = Some(crate::compact::RequestShape {
                 model: cfg.model.clone(),
                 system,
                 tools: tools.to_vec(),
                 at: std::time::Instant::now(),
+                tokens,
+                messages_len: messages.len(),
             });
         }
         drop(st);
@@ -1325,6 +1330,10 @@ async fn model_turn_inner(
         st.last_error = None;
     }
 
+    // Summarize older history first when this request would pass the auto-summarize limit.
+    let mut auto_guard = crate::compact::TurnGuard::default();
+    crate::compact::auto_before_turn(state, user_text, &mut auto_guard).await;
+
     let (mut client, tools_raw) = mcp_handshake(control, cancel).await?;
     crate::facts::remember_mcp_tools(state, &tools_raw).await;
     let mut openai_tools = provider::mcp_tools_to_openai(&tools_raw);
@@ -1518,6 +1527,8 @@ async fn model_turn_inner(
         .unwrap_or_default();
     let prior = prior.unwrap_or(history.len().saturating_sub(1));
     replay_prior_turns(&mut messages, &history[..prior], &images);
+    // Where this turn's own messages start (after the replayed history).
+    let mut turn_start = messages.len();
     if let Some(ctx) = turn_context_message(&turn_context) {
         messages.push(ctx);
     }
@@ -1751,6 +1762,20 @@ async fn model_turn_inner(
             } else {
                 fact_filtered
             };
+            // Mid-turn: summarize the history before this turn when the next request would
+            // pass the limit; this turn's own messages stay as they are.
+            if let Some((rebuilt, start)) = crate::compact::auto_mid_turn(
+                state,
+                &messages,
+                turn_start,
+                active_cfg.supports_vision(),
+                &mut auto_guard,
+            )
+            .await
+            {
+                messages = rebuilt;
+                turn_start = start;
+            }
             let outcome = model_round(
                 state,
                 cancel,

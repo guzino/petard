@@ -163,6 +163,12 @@ pub struct CompactionInfo {
     /// Workspace-relative archive of the replaced messages.
     #[serde(default)]
     pub archive: Option<String>,
+    /// Made by auto-summarize (a request neared the context limit), not `/summarize`.
+    #[serde(default)]
+    pub automatic: bool,
+    /// Projected request size that triggered an automatic summary.
+    #[serde(default)]
+    pub tokens_before: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]

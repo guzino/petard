@@ -166,6 +166,19 @@ messages are written to `<project>/.petard/chat-archive/chat-<ms>.json`; `chat.j
 keeps the summary even past its 200-message cap. Later turns replay it right after the system
 message with a fixed `[Summary of the earlier conversation ...]` wrapper.
 
+Automatic summarize (on by default): before every request the host projects its size (the
+last request's prompt + output tokens, plus what was appended since and the new message) and,
+when it reaches the limit, summarizes first keeping the turn before the current one verbatim.
+The limit is `min(percent of the context window, window - 16k reply reserve, 400k)`, 80% by
+default. It runs before a turn and, inside a long tool loop, before the next request (at most
+twice per turn; the turn's own messages are never summarized and the request is rebuilt as
+`[system][summary + kept turn][this turn]`). If the next request is still at 70% of the limit
+or more after a summary, it stops for that turn and reports it in `compaction_error`.
+`GET /status` reports `auto_summarize: { enabled, percent, limit_tokens }`; `POST /model`
+accepts `auto_summarize` (bool) and `auto_summarize_percent` (50-95); env defaults are
+`PETARD_AUTO_SUMMARIZE` and `PETARD_AUTO_SUMMARIZE_PCT`. Automatic summaries carry
+`compaction.automatic: true` and `tokens_before`.
+
 Cost: the summary request is the conversation's own prompt prefix plus one instruction
 (`tool_choice: "none"`, tools kept), so while the primary model's prompt cache is warm (a
 model round on the same model within 5 minutes) its input is billed at the cached rate. When

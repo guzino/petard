@@ -1164,6 +1164,12 @@ fn compact_count(n: u64) -> String {
 pub(crate) fn summary_meta(msg: &ChatMessage) -> String {
     let mut parts = Vec::new();
     if let Some(info) = msg.compaction.as_ref() {
+        if info.automatic {
+            parts.push(match info.tokens_before {
+                Some(n) => format!("automatic at {} tokens", compact_count(n)),
+                None => "automatic".to_string(),
+            });
+        }
         parts.push(format!(
             "replaced {} message{}",
             info.replaced_messages,
@@ -3526,10 +3532,12 @@ SECRET_DETAIL_LINE",
             kept_tail_turns: 2,
             cache: "warm".into(),
             archive: Some(".petard/chat-archive/chat-1.json".into()),
+            automatic: true,
+            tokens_before: Some(163_400),
         });
         assert_eq!(
             summary_meta(&summary),
-            "replaced 40 messages · kept the last 2 turns · gemini-4-neon · 152k in (140k cached), 900 out"
+            "automatic at 163k tokens · replaced 40 messages · kept the last 2 turns · gemini-4-neon · 152k in (140k cached), 900 out"
         );
         let msgs = vec![summary, ChatMessage::local("user", "next question")];
         let ctx = egui::Context::default();

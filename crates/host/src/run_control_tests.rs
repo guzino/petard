@@ -4446,3 +4446,155 @@ async fn summarize_replaces_older_turns_reusing_the_cached_prefix() {
     assert!(text(&next[2]).contains("TURN_TWO_Q"));
     assert!(!next.iter().any(|m| text(m).contains("TURN_ONE_Q")));
 }
+
+#[tokio::test]
+async fn auto_summarize_runs_before_a_turn_that_would_pass_the_limit() {
+    let (control, _mcp) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let usage = |prompt: u32| {
+        Some(provider::TokenUsage {
+            prompt_tokens: prompt,
+            completion_tokens: 100,
+            total_tokens: prompt + 100,
+            reasoning_tokens: None,
+            cached_tokens: None,
+        })
+    };
+    let steps = vec![
+        provider::ScriptStep {
+            text: Some("answer 1".into()),
+            usage: usage(1_000),
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("answer 2".into()),
+            usage: usage(6_000),
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("## Goal\nAUTO_SUMMARY_MARKER".into()),
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("answer 3".into()),
+            ..Default::default()
+        },
+    ];
+    let mut model_cfg = ModelConfig::scripted(steps);
+    // A 10k window: the auto limit is min(80%, window - 16k reserve floored at 50%) = 5000.
+    model_cfg.context_window_tokens = Some(10_000);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.project = Some(c0_chat_project("auto-summary"));
+    let state = Arc::new(Mutex::new(st));
+    assert_eq!(
+        state.lock().await.snapshot()["auto_summarize"]["limit_tokens"],
+        5_000
+    );
+    for q in ["AUTO_ONE", "AUTO_TWO"] {
+        let (code, body) = handle_chat_post(&state, &json!({ "message": q })).await;
+        assert_eq!(code, 200, "{body}");
+        wait_turn_idle(&state).await;
+    }
+    assert!(
+        state.lock().await.chat.iter().all(|m| !m.is_summary()),
+        "under the limit"
+    );
+
+    // The last request was 6100 tokens: the next one starts by summarizing turn one.
+    let (code, body) = handle_chat_post(&state, &json!({ "message": "AUTO_THREE" })).await;
+    assert_eq!(code, 200, "{body}");
+    wait_turn_idle(&state).await;
+    let log = model_cfg.script_log_snapshot();
+    assert_eq!(log.len(), 4, "two turns, the summary, the third turn");
+    let text = |m: &provider::ChatMsg| m.content.clone().unwrap_or_default();
+    let summary_req = &log[2];
+    assert!(text(summary_req.last().unwrap()).contains("The host is compacting"));
+    assert!(
+        !summary_req.iter().any(|m| text(m).contains("AUTO_THREE")),
+        "the turn being worked is not summarized"
+    );
+    let third = &log[3];
+    assert!(text(&third[1]).contains("AUTO_SUMMARY_MARKER"));
+    assert!(
+        text(&third[2]).contains("AUTO_TWO"),
+        "the turn before stays verbatim"
+    );
+    assert!(!third.iter().any(|m| text(m).contains("AUTO_ONE")));
+    let st = state.lock().await;
+    let info = st.chat[0].compaction.as_ref().expect("summary first");
+    assert!(info.automatic);
+    assert_eq!(
+        info.tokens_before,
+        Some(6_100 + "AUTO_THREE".len() as u32 / 4)
+    );
+    assert!(st.chat.iter().any(|m| m.text == "answer 3"));
+}
+
+#[tokio::test]
+async fn auto_summarize_mid_turn_keeps_the_turns_own_messages() {
+    let (control, _mcp) = recording_mcp().await;
+    let model_cfg = ModelConfig::scripted(vec![provider::ScriptStep {
+        text: Some("MID_SUMMARY".into()),
+        ..Default::default()
+    }]);
+    let mut cfg = model_cfg.clone();
+    cfg.context_window_tokens = Some(10_000);
+    let mut st = HostState::new(control, std::env::temp_dir(), cfg);
+    st.project = Some(c0_chat_project("auto-mid"));
+    for (role, text) in [
+        ("user", "OLD_Q1"),
+        ("assistant", "OLD_A1"),
+        ("user", "OLD_Q2"),
+        ("assistant", "OLD_A2"),
+        ("user", "CURRENT_Q"),
+    ] {
+        st.push_chat_msg(role, text.into(), Some("final"), None);
+    }
+    st.push_chat_msg("assistant", "Running".into(), Some("running"), None);
+    let system = "SYSTEM".to_string();
+    let messages = vec![
+        provider::ChatMsg::system(system.clone()),
+        provider::ChatMsg::user("OLD_Q1"),
+        provider::ChatMsg::assistant_text("OLD_A1"),
+        provider::ChatMsg::user("OLD_Q2"),
+        provider::ChatMsg::assistant_text("OLD_A2"),
+        provider::ChatMsg::user("CURRENT_Q"),
+        provider::ChatMsg::assistant_text("calling a tool"),
+        provider::ChatMsg::tool_result("c1", "BIG_TOOL_OUTPUT"),
+    ];
+    st.last_request = Some(crate::compact::RequestShape {
+        model: st.summary_config().model,
+        system,
+        tools: Vec::new(),
+        at: Instant::now(),
+        tokens: 9_000,
+        messages_len: 6,
+    });
+    let state = Arc::new(Mutex::new(st));
+    let mut guard = crate::compact::TurnGuard::default();
+    let (rebuilt, start) = crate::compact::auto_mid_turn(&state, &messages, 5, false, &mut guard)
+        .await
+        .expect("over the limit: summarized");
+    let text = |m: &provider::ChatMsg| m.content.clone().unwrap_or_default();
+    assert_eq!(
+        text(&rebuilt[0]),
+        "SYSTEM",
+        "the system message is unchanged"
+    );
+    assert!(text(&rebuilt[1]).contains("MID_SUMMARY"));
+    assert!(
+        text(&rebuilt[2]).contains("OLD_Q2"),
+        "the turn before stays verbatim"
+    );
+    assert_eq!(start, 4);
+    assert_eq!(
+        rebuilt[start..].iter().map(text).collect::<Vec<_>>(),
+        ["CURRENT_Q", "calling a tool", "BIG_TOOL_OUTPUT"],
+        "this turn's own messages are untouched"
+    );
+    let st = state.lock().await;
+    assert!(st.chat[0].is_summary());
+    assert!(st.chat.iter().any(|m| m.text == "CURRENT_Q"));
+    assert!(!st.compacting);
+}
