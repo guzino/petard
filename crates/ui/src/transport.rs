@@ -1328,6 +1328,8 @@ pub struct BottomBarState {
     /// Recent-activity list above the history button is open.
     pub activity_open: bool,
     activity_anchor: Option<Rect>,
+    /// The history entry the open right-click menu acts on.
+    activity_menu: Option<Activity>,
     /// Last run notice already posted to the activity feed.
     last_notice_posted: Option<String>,
     /// Last pause already posted to the activity feed.
@@ -2802,9 +2804,84 @@ fn open_activity(ctx: &egui::Context, entry: &Activity) -> bool {
     }
 }
 
+/// Right-click menu entries on a history row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryMenuAction {
+    Open,
+    ShowInExplorer,
+    CopyText,
+    CopyDetail,
+    CopyPath,
+    CopyLink,
+}
+
+/// The menu a history row offers (`None` is a separator): open and reveal first, then copies.
+fn history_menu_rows(entry: &Activity) -> Vec<Option<(&'static str, HistoryMenuAction)>> {
+    let mut rows = Vec::new();
+    if entry.file.is_some() {
+        rows.push(Some(("Open", HistoryMenuAction::Open)));
+        rows.push(Some((
+            "Show in Explorer",
+            HistoryMenuAction::ShowInExplorer,
+        )));
+    } else if entry.link.is_some() {
+        rows.push(Some(("Open link", HistoryMenuAction::Open)));
+    }
+    if !rows.is_empty() {
+        rows.push(None);
+    }
+    rows.push(Some(("Copy text", HistoryMenuAction::CopyText)));
+    if entry.detail.as_ref().is_some_and(|d| *d != entry.text) {
+        rows.push(Some(("Copy detail", HistoryMenuAction::CopyDetail)));
+    }
+    if entry.file.is_some() {
+        rows.push(Some(("Copy path", HistoryMenuAction::CopyPath)));
+    }
+    if entry.link.is_some() {
+        rows.push(Some(("Copy link", HistoryMenuAction::CopyLink)));
+    }
+    rows
+}
+
+/// Runs a history menu pick; returns whether the list should close.
+fn apply_history_menu(ctx: &egui::Context, entry: &Activity, action: HistoryMenuAction) -> bool {
+    match action {
+        HistoryMenuAction::Open => return open_activity(ctx, entry),
+        HistoryMenuAction::ShowInExplorer => {
+            if let Some(file) = &entry.file {
+                activity::request_reveal(ctx, file.path.clone());
+            }
+            return true;
+        }
+        HistoryMenuAction::CopyText => ctx.copy_text(entry.text.clone()),
+        HistoryMenuAction::CopyDetail => {
+            ctx.copy_text(entry.detail.clone().unwrap_or_default());
+        }
+        HistoryMenuAction::CopyPath => {
+            if let Some(file) = &entry.file {
+                ctx.copy_text(file.path.clone());
+            }
+        }
+        HistoryMenuAction::CopyLink => {
+            if let Some(url) = &entry.link {
+                ctx.copy_text(url.clone());
+            }
+        }
+    }
+    false
+}
+
+fn history_menu_id() -> egui::Id {
+    egui::Id::new("bottom_bar_activity_history_menu")
+}
+
 /// Upward list of recent activity above the history button. File entries reopen the file.
 fn draw_activity_history(ctx: &egui::Context, t: &Tokens, bar: &mut BottomBarState) {
     if !bar.activity_open {
+        // However the list closed, its menu goes with it rather than reappearing on reopen.
+        if bar.activity_menu.take().is_some() {
+            ctx.data_mut(|d| d.remove::<Pos2>(history_menu_id().with("region_menu_pos")));
+        }
         return;
     }
     let Some(anchor) = bar.activity_anchor else {
@@ -2828,6 +2905,7 @@ fn draw_activity_history(ctx: &egui::Context, t: &Tokens, bar: &mut BottomBarSta
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(RichText::new("Recent activity").size(11.0).color(t.muted));
                 ui.add_space(4.0);
+                let mut under_pointer: Option<(Rect, &Activity)> = None;
                 for entry in &recent {
                     let (r, resp) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), 24.0),
@@ -2888,14 +2966,53 @@ fn draw_activity_history(ctx: &egui::Context, t: &Tokens, bar: &mut BottomBarSta
                     if resp.clicked() && open_activity(ctx, entry) {
                         bar.activity_open = false;
                     }
+                    if ui.rect_contains_pointer(r) {
+                        under_pointer = Some((r, entry));
+                    }
+                }
+                let region = under_pointer.map_or(Rect::NOTHING, |(r, _)| r);
+                if ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(region) {
+                    bar.activity_menu = under_pointer.map(|(_, e)| e.clone());
+                }
+                let Some(entry) = bar.activity_menu.clone() else {
+                    return;
+                };
+                let rows = history_menu_rows(&entry);
+                let mut picked = None;
+                crate::shell::themed_region_menu(ui, history_menu_id(), region, |ui| {
+                    for row in &rows {
+                        match row {
+                            Some((label, action)) => {
+                                if crate::shell::themed_menu_item(
+                                    ui,
+                                    t,
+                                    crate::shell::MenuItem::new(label),
+                                ) {
+                                    picked = Some(*action);
+                                }
+                            }
+                            None => crate::shell::themed_menu_separator(ui),
+                        }
+                    }
+                    picked.is_some()
+                });
+                if let Some(action) = picked {
+                    bar.activity_menu = None;
+                    if apply_history_menu(ctx, &entry, action) {
+                        bar.activity_open = false;
+                    }
                 }
             });
         });
-    // Click anywhere else closes the list (the history button toggles it itself).
+    // Click anywhere else closes the list (the history button toggles it itself); a click in
+    // its row menu, which can hang past the list, is not outside.
+    let menu_rect = ctx.memory(|m| m.area_rect(history_menu_id().with("region_menu")));
     let clicked_outside = ctx.input(|i| i.pointer.any_click())
-        && ctx
-            .pointer_interact_pos()
-            .is_some_and(|p| !area.response.rect.contains(p) && !anchor.contains(p));
+        && ctx.pointer_interact_pos().is_some_and(|p| {
+            !area.response.rect.contains(p)
+                && !anchor.contains(p)
+                && !menu_rect.is_some_and(|r| r.contains(p))
+        });
     if clicked_outside {
         bar.activity_open = false;
     }
@@ -4275,6 +4392,143 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ]
+    }
+
+    #[test]
+    fn history_menus_offer_only_what_the_entry_can_serve() {
+        let labels = |a: &Activity| -> Vec<&'static str> {
+            history_menu_rows(a)
+                .iter()
+                .map(|r| r.map_or("-", |(l, _)| l))
+                .collect()
+        };
+        assert_eq!(
+            labels(&Activity::opened_file("crates/control/src/ir.rs", Some(12))),
+            [
+                "Open",
+                "Show in Explorer",
+                "-",
+                "Copy text",
+                "Copy detail",
+                "Copy path"
+            ]
+        );
+        assert_eq!(
+            labels(&Activity::new(ActivityKind::Done, "Deleted rev 3")),
+            ["Copy text"]
+        );
+        let mut pr = Activity::new(ActivityKind::Done, "Opened PR #12");
+        pr.link = Some("https://example.invalid/pr/12".into());
+        assert_eq!(labels(&pr), ["Open link", "-", "Copy text", "Copy link"]);
+    }
+
+    #[test]
+    fn right_click_on_a_history_row_copies_and_reveals() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, &Tokens::default());
+        ctx.enable_accesskit();
+        let view = parse_status_fixture(include_str!("../fixtures/bottom_bar/running.json"));
+        let store = Arc::new(Mutex::new(RunControlStore {
+            view,
+            last_notice: None,
+        }));
+        let mut bar = BottomBarState::default();
+        activity::post(
+            &ctx,
+            Activity::opened_file("crates/control/src/ir.rs", Some(12)),
+        );
+        let (rep, _) = run_bar_frames(&ctx, &mut bar, &store, 1.0, vec![]);
+        let slot = rep.activity_rect.expect("slot");
+        let hist = Pos2::new(slot.right() - 11.0, slot.center().y);
+        let mut time = 1.1;
+        let mut frame = |bar: &mut BottomBarState, events| {
+            time += 0.02;
+            run_bar_frames(&ctx, bar, &store, time, events).1
+        };
+        let _ = frame(&mut bar, click_at(hist));
+        let out = frame(&mut bar, vec![]);
+        let row =
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(ts) if ts.galley.text() == "Opened ir.rs:12" => Some(
+                        Pos2::new(ts.pos.x + 4.0, ts.pos.y + ts.galley.size().y * 0.5),
+                    ),
+                    _ => None,
+                })
+                .min_by(|a, b| a.y.total_cmp(&b.y))
+                .expect("history row");
+        let item_at = |out: &egui::FullOutput, label: &str| {
+            let update = out.platform_output.accesskit_update.as_ref()?;
+            let b = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())?;
+            Some(Pos2::new(
+                ((b.x0 + b.x1) / 2.0) as f32,
+                ((b.y0 + b.y1) / 2.0) as f32,
+            ))
+        };
+        let right_click = |p: Pos2| {
+            click_at(p)
+                .into_iter()
+                .map(|e| match e {
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        modifiers,
+                        ..
+                    } => egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers,
+                    },
+                    e => e,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut pick = |bar: &mut BottomBarState, label: &str| {
+            // Park the pointer so the last pick's tooltip is gone before the right-click.
+            for _ in 0..2 {
+                let _ = frame(bar, vec![egui::Event::PointerMoved(Pos2::new(5.0, 5.0))]);
+            }
+            let _ = frame(bar, right_click(row));
+            let _ = frame(bar, vec![]);
+            let out = frame(bar, vec![]);
+            let at = item_at(&out, label).unwrap_or_else(|| panic!("menu misses {label}"));
+            let out = frame(bar, click_at(at));
+            out.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            })
+        };
+
+        assert_eq!(
+            pick(&mut bar, "Copy path").as_deref(),
+            Some("crates/control/src/ir.rs")
+        );
+        assert!(bar.activity_open, "copying keeps the list open");
+        assert_eq!(
+            activity::take_reopen(&ctx),
+            None,
+            "right-click opens nothing"
+        );
+
+        pick(&mut bar, "Show in Explorer");
+        assert_eq!(
+            activity::take_reveal(&ctx).as_deref(),
+            Some("crates/control/src/ir.rs")
+        );
+        assert!(!bar.activity_open, "revealing closes the list");
+
+        // Reopening the list does not bring a stale menu back.
+        let _ = frame(&mut bar, vec![egui::Event::PointerMoved(row)]);
+        let _ = frame(&mut bar, click_at(hist));
+        let out = frame(&mut bar, vec![]);
+        assert!(bar.activity_open);
+        assert!(item_at(&out, "Copy text").is_none());
     }
 
     #[test]
