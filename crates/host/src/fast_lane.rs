@@ -155,7 +155,11 @@ impl Lane {
             "fast_lane": self.started,
             "fast_rounds": self.rounds,
             "handoff_reason": self.handoff.as_ref().map(Handoff::reason),
-            "model": if self.active() { fast_model } else { primary },
+            // The model the last round actually called, else the one the next will.
+            "model": self.round_models.last().map_or(
+                if self.active() { fast_model } else { primary },
+                String::as_str,
+            ),
             "round_models": self.round_models,
         })
     }

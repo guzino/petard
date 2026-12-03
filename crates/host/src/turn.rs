@@ -2007,8 +2007,12 @@ async fn model_turn_inner(
                 messages.push(ChatMsg::user(nudge));
             }
             let in_lane = lane.begin_round();
+            // A fast-lane turn that handed off stays on the primary model: the promote-phase
+            // routing (fast after write_memory) would otherwise take it straight back.
             let use_fast = in_lane
-                || (provider::mechanical_phase(&turn_tools) && cfg.uses_distinct_fast_model());
+                || (!lane.started
+                    && provider::mechanical_phase(&turn_tools)
+                    && cfg.uses_distinct_fast_model());
             let active_cfg = if use_fast {
                 cfg.with_mechanical_model()
             } else {

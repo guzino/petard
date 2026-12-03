@@ -5205,6 +5205,25 @@ async fn fast_lane_starts_short_follow_ups_on_the_fast_model_and_hands_off() {
     assert_eq!(models, s(&["fast-m", "primary-m"]));
     assert_eq!(reason.as_deref(), Some("workspace_patch call"));
 
+    // write_memory hands off too, and the promote-phase routing does not take it back.
+    let (models, reason, shown) = fast_lane_turn(
+        "yes, do it",
+        vec![
+            lane_tool_step(
+                "m1",
+                "write_memory",
+                json!({ "addr": "0x404000", "data": "90" }),
+            ),
+            lane_tool_step("r9", "read_memory", json!({ "addr": "0x404000", "len": 4 })),
+            lane_text_step("done"),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_eq!(models, s(&["fast-m", "primary-m", "primary-m"]));
+    assert_eq!(reason.as_deref(), Some("write_memory call"));
+    assert_eq!(shown.as_deref(), Some("primary-m"));
+
     // A failing tool hands off.
     let (models, reason, _) = fast_lane_turn(
         "run it again",
