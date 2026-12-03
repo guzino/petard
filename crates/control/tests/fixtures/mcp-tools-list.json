@@ -221,7 +221,7 @@
       "name": "set_breakpoint"
     },
     {
-      "description": "Hits recorded by action=log breakpoints/watchpoints, grouped by breakpoint and source line (watchpoints: the writing instruction's line) with per-thread counts and watched-value changes.",
+      "description": "Hits recorded by action=log breakpoints/watchpoints, grouped by breakpoint and source line (watchpoints: the writing instruction's line) with per-thread counts and watched-value changes. Counts cover the current launch/attach only (pid in the result); each launch starts a fresh log and the run before it stays readable with previous=true.",
       "inputSchema": {
         "properties": {
           "breakpoint_id": {
@@ -231,6 +231,11 @@
           "clear": {
             "default": false,
             "description": "Reset the log after reading",
+            "type": "boolean"
+          },
+          "previous": {
+            "default": false,
+            "description": "Read the run before the current launch/attach",
             "type": "boolean"
           },
           "recent": {

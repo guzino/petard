@@ -485,6 +485,27 @@ async fn log_and_conditional_breakpoints_count_hits_without_stopping() {
         "{summary}"
     );
 
+    assert_eq!(summary["run"], "current", "{summary}");
+    assert_eq!(summary["started_by"], "launch", "{summary}");
+    let first_pid = summary["pid"].clone();
+    assert!(first_pid.is_i64(), "{summary}");
+
+    // #319: a relaunch starts a fresh log; the first run stays readable.
+    tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let fresh = tool(&state, "hit_summary", json!({})).await;
+    assert_eq!(fresh["total_hits"], 0, "{fresh}");
+    assert_ne!(fresh["pid"], first_pid, "{fresh}");
+    assert_eq!(fresh["previous_run"]["total_hits"], 4, "{fresh}");
+    assert_eq!(
+        fresh["previous_run"]["launch_number"], summary["launch_number"],
+        "{fresh}"
+    );
+    let prev = tool(&state, "hit_summary", json!({ "previous": true })).await;
+    assert_eq!(prev["total_hits"], 4, "{prev}");
+    assert_eq!(prev["pid"], first_pid, "{prev}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
     // Conditional breakpoint: stops only when bump's argument (rdi) is 2.
     tool(&state, "launch", json!({ "binary": "threads" })).await;
     tool(
@@ -574,4 +595,32 @@ async fn type_layout_values_follow_typedefs_qualifiers_and_enums() {
     assert_eq!(field("ll")["raw_hex"], "0xfffffffffffffffa");
     assert_eq!(field("cd")["value"], 1.5, "{detail}");
     assert!(field("u").get("value").is_none(), "{detail}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hit_logs_stay_with_their_target_across_select_target() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = threads_state("debug-logbp-multi").await;
+    let a = tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let a_pid = a["pid"].as_i64().expect("pid");
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "bump", "action": "log" }),
+    )
+    .await;
+    // B launches while A is still stopped at its entry.
+    let b = tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let b_pid = b["pid"].as_i64().expect("pid");
+    assert_ne!(a_pid, b_pid);
+    tool(&state, "select_target", json!({ "pid": a_pid })).await;
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let a_log = tool(&state, "hit_summary", json!({})).await;
+    assert_eq!(a_log["pid"], a_pid, "{a_log}");
+    assert_eq!(a_log["total_hits"], 2, "A's hits are A's: {a_log}");
+    tool(&state, "select_target", json!({ "pid": b_pid })).await;
+    let b_log = tool(&state, "hit_summary", json!({})).await;
+    assert_eq!(b_log["pid"], b_pid, "{b_log}");
+    assert_eq!(b_log["total_hits"], 0, "{b_log}");
 }
