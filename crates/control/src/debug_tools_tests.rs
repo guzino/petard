@@ -882,6 +882,12 @@ async fn type_layout_expands_nested_structs_and_write_memory_sets_fields_by_name
     )
     .await;
     assert!(e.contains("not both"), "{e}");
+    let e =
+        err(json!({ "addr": "g_holder", "type": "holder", "field": "as_float", "value": 1e40 }))
+            .await;
+    assert!(e.contains("does not fit a 4-byte float"), "{e}");
+    let e = err(json!({ "addr": "g_holder", "type": "holder", "value": 1, "data": "00" })).await;
+    assert!(e.contains("pass field too"), "{e}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

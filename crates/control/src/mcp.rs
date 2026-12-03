@@ -963,6 +963,9 @@ pub(crate) async fn call_tool_with_meta(
                         let (at, hex, note) = app.session.plan_field_write(ty, addr, field, value)?;
                         (at, hex, Some(note))
                     }
+                    None if args.get("type").is_some() || args.get("value").is_some() => {
+                        anyhow::bail!("type and value write a field: pass field too (or only data)")
+                    }
                     None => (
                         addr,
                         args.get("data")

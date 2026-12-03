@@ -3920,6 +3920,13 @@ fn encode_field_value(value: &Value, kind: ScalarKind, size: u64) -> Result<Vec<
             _ => None,
         }
         .ok_or_else(|| anyhow!("expected a number, got {value}"))?;
+        let fits = match n {
+            4 => (f as f32).is_finite() || !f.is_finite(),
+            _ => true,
+        };
+        if !fits {
+            bail!("{f} does not fit a 4-byte float");
+        }
         return match n {
             4 => Ok((f as f32).to_le_bytes().to_vec()),
             8 => Ok(f.to_le_bytes().to_vec()),
