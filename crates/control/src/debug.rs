@@ -1206,7 +1206,15 @@ impl DebugSession {
                             .parse::<i64>()
                             .map(Value::from)
                             .or_else(|_| shown.parse::<u64>().map(Value::from))
-                            .or_else(|_| shown.parse::<f64>().map(Value::from))
+                            // NaN/inf have no JSON number: keep them as text, as compact does.
+                            .or_else(|_| {
+                                shown
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|f| f.is_finite())
+                                    .map(Value::from)
+                                    .ok_or(())
+                            })
                             .unwrap_or(Value::from(shown));
                     }
                     v
