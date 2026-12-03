@@ -1184,6 +1184,37 @@ impl PetardApp {
             .ok();
     }
 
+    /// Runs a sandbox project rename or delete off the UI thread, then lists the sandbox
+    /// again; a refusal shows above the list, which stays as it was.
+    fn spawn_sandbox_edit(
+        &mut self,
+        ctx: &egui::Context,
+        op: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        if let Some(entry::flows::Flow::Open(f)) = self.flow.as_mut() {
+            if f.sandbox.loading {
+                return;
+            }
+            f.sandbox.loading = true;
+            f.sandbox.error = None;
+        }
+        let slot = Arc::clone(&self.sandbox_result);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("petard-project-edit".into())
+            .spawn(move || {
+                let res = op().and_then(|()| {
+                    chat::client::list_projects_blocking()
+                        .map_err(|e| format!("Could not list sandbox projects: {e}"))
+                });
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(res);
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
     fn spawn_picker(&mut self, ctx: &egui::Context, locate: Option<String>) {
         if self.pick_locate.is_some()
             || matches!(&self.flow, Some(entry::flows::Flow::Open(f)) if f.picking)
@@ -1638,6 +1669,19 @@ impl PetardApp {
             A::Browse => self.spawn_picker(ctx, None),
             A::Classify(path) => self.spawn_classify(ctx, path),
             A::RefreshSandbox => self.spawn_sandbox_list(ctx),
+            A::RenameSandbox { id, name } => self.spawn_sandbox_edit(ctx, move || {
+                chat::client::rename_project_blocking(&id, &name)
+                    .map_err(|e| format!("Could not rename the project: {e}"))
+            }),
+            A::DeleteSandbox(id) => self.spawn_sandbox_edit(ctx, move || {
+                chat::client::delete_project_blocking(&id)
+                    .map_err(|e| format!("Could not delete the project: {e}"))
+            }),
+            A::ShowInExplorer(dir) => {
+                if let Err(e) = chat::popups::show_in_folder(&dir) {
+                    self.toast = Some((format!("Could not show the folder: {e}"), Instant::now()));
+                }
+            }
             A::CancelJob => {
                 self.create_cancel
                     .store(true, std::sync::atomic::Ordering::Release);

@@ -41,6 +41,15 @@ pub enum FlowAction {
     Browse,
     Classify(PathBuf),
     RefreshSandbox,
+    /// `POST /api/project/rename`, then refresh the sandbox list (#291).
+    RenameSandbox {
+        id: String,
+        name: String,
+    },
+    /// `DELETE /api/projects/<id>`, then refresh the sandbox list (#291).
+    DeleteSandbox(String),
+    /// Reveal a sandbox project's folder through the local bind mount.
+    ShowInExplorer(std::path::PathBuf),
     /// Cancel the running import or clone job.
     CancelJob,
     /// Open the sandbox project list (after an SSH connect).

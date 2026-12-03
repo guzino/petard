@@ -917,6 +917,45 @@ fn open_result(code: u16, value: &Value) -> Result<(), OpenError> {
     }
 }
 
+/// `POST /api/project/rename` (#291). Blocking; call it from a worker thread.
+pub fn rename_project_blocking(project_id: &str, name: &str) -> Result<(), String> {
+    let body = json!({ "project_id": project_id, "name": name });
+    let (code, value) = post_once("/api/project/rename", "/project/rename", Some(body))?;
+    project_edit_result(code, &value)
+}
+
+/// `DELETE /api/projects/<id>` (#291). Blocking; call it from a worker thread.
+pub fn delete_project_blocking(project_id: &str) -> Result<(), String> {
+    let path = format!("/projects/{}", percent_encode(project_id));
+    let url = post_target(endpoints::current().candidates(&format!("/api{path}"), &path))
+        .ok_or_else(|| "no endpoint configured".to_string())?;
+    match ureq::delete(&url).timeout(POST_TIMEOUT).call() {
+        Ok(resp) => {
+            let code = resp.status();
+            project_edit_result(code, &resp.into_json().unwrap_or(Value::Null))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            project_edit_result(code, &resp.into_json().unwrap_or(Value::Null))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The user-facing outcome of a rename or delete.
+fn project_edit_result(code: u16, value: &Value) -> Result<(), String> {
+    if (200..300).contains(&code) && value.get("ok").and_then(Value::as_bool) != Some(false) {
+        return Ok(());
+    }
+    Err(
+        match value.get("error").and_then(Value::as_str).unwrap_or("") {
+            "project_active" => "Close the project before deleting it.".into(),
+            "not_found" => "That project is no longer in the sandbox.".into(),
+            "" => format!("HTTP {code}"),
+            e => e.to_string(),
+        },
+    )
+}
+
 /// `GET /api/projects`, for the Recent Projects missing check.
 pub fn list_projects_blocking() -> Result<crate::entry::recents::ProjectList, String> {
     let value = get_json("/api/projects", "/projects")?;
@@ -1999,6 +2038,27 @@ mod tests {
             serde_json::from_value(json!({ "role": "user", "text": "x", "kind": "steer" }))
                 .unwrap();
         assert_eq!(legacy_msg.status.as_deref(), Some("steer"));
+    }
+
+    #[test]
+    fn project_edits_explain_a_refusal() {
+        assert_eq!(project_edit_result(200, &json!({ "ok": true })), Ok(()));
+        assert_eq!(
+            project_edit_result(409, &json!({ "ok": false, "error": "project_active" })),
+            Err("Close the project before deleting it.".into())
+        );
+        assert_eq!(
+            project_edit_result(404, &json!({ "error": "not_found" })),
+            Err("That project is no longer in the sandbox.".into())
+        );
+        assert_eq!(
+            project_edit_result(400, &json!({ "error": "name must be 1 to 80 characters" })),
+            Err("name must be 1 to 80 characters".into())
+        );
+        assert_eq!(
+            project_edit_result(502, &Value::Null),
+            Err("HTTP 502".into())
+        );
     }
 
     #[test]

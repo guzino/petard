@@ -327,6 +327,36 @@ pub fn find_project(workspace: &Path, project_id: &str) -> Result<Option<(Projec
     Ok(None)
 }
 
+/// Longest name `rename_project` accepts.
+pub const MAX_NAME_CHARS: usize = 80;
+
+/// Gives a project a new display name; its id and folder stay. `Ok(None)` when the id is
+/// unknown. The name is trimmed and must be 1 to [`MAX_NAME_CHARS`] characters, with no
+/// control characters.
+pub fn rename_project(
+    workspace: &Path,
+    project_id: &str,
+    name: &str,
+) -> Result<Option<ProjectMeta>> {
+    let id = validate_project_id(project_id)?;
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > MAX_NAME_CHARS
+        || name.chars().any(char::is_control)
+    {
+        bail!("name must be 1 to {MAX_NAME_CHARS} characters");
+    }
+    let Some((mut meta, exists)) = find_project(workspace, &id)? else {
+        return Ok(None);
+    };
+    meta.name = name.to_string();
+    if exists {
+        save_project_meta(&project_dir_for_meta(&meta)?, &meta)?;
+    }
+    let _ = sync_registry(workspace, Some(&meta), None);
+    Ok(Some(meta))
+}
+
 pub fn delete_project(workspace: &Path, project_id: &str) -> Result<bool> {
     let id = validate_project_id(project_id)?;
     let dir = workspace.join("projects").join(&id);

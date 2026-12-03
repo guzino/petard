@@ -658,6 +658,9 @@ pub struct SandboxProject {
     pub exists_on_disk: bool,
     #[serde(default)]
     pub last_opened_at_ms: u64,
+    /// The project's folder in the sandbox (`/workspace/projects/<id>`).
+    #[serde(default)]
+    pub workspace_path: String,
 }
 
 impl SandboxProject {
