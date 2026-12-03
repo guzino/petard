@@ -962,57 +962,116 @@ fn die_name(
     )
 }
 
-/// `at` on `entry`, or on the DIE it is a concrete instance or definition of: an optimized
-/// out-of-line copy of an inlined function (or a `.constprop` / `.isra` / `.part` clone)
-/// carries only `DW_AT_abstract_origin` plus its own location, and its name, type and
-/// declaration line live on the abstract DIE. A few hops at most, within the unit (an
-/// LTO `DW_FORM_ref_addr` origin is followed when it points into the same unit).
-fn origin_attr<'a>(
-    unit: &gimli::Unit<Reader<'a>>,
-    entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
-    at: gimli::DwAt,
-) -> Option<gimli::AttributeValue<Reader<'a>>> {
-    fn origin_of<'a>(
-        unit: &gimli::Unit<Reader<'a>>,
-        e: &gimli::DebuggingInformationEntry<Reader<'a>>,
-    ) -> Option<gimli::UnitOffset> {
-        match e
-            .attr_value(gimli::DW_AT_abstract_origin)
-            .or_else(|| e.attr_value(gimli::DW_AT_specification))
-        {
-            Some(gimli::AttributeValue::UnitRef(o)) => Some(o),
-            Some(gimli::AttributeValue::DebugInfoRef(o)) => o.to_unit_offset(&unit.header),
-            _ => None,
+/// The unit holding `.debug_info` offset `at`, for a `DW_FORM_ref_addr` reference that leaves
+/// its own unit (gcc LTO puts concrete instances in an `<artificial>` unit whose origins and
+/// types live in the per-file units).
+fn unit_containing<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    at: gimli::DebugInfoOffset,
+) -> Option<gimli::Unit<Reader<'a>>> {
+    let mut headers = dwarf.units();
+    while let Ok(Some(h)) = headers.next() {
+        // `Some` only when `at` falls inside this unit.
+        if at.to_unit_offset(&h).is_some() {
+            return dwarf.unit(h).ok();
         }
-    }
-    if let Some(v) = entry.attr_value(at) {
-        return Some(v);
-    }
-    let mut next = origin_of(unit, entry);
-    for _ in 0..4 {
-        let die = unit.entry(next?).ok()?;
-        if let Some(v) = die.attr_value(at) {
-            return Some(v);
-        }
-        next = origin_of(unit, &die);
     }
     None
 }
 
-/// [`die_name`], falling back to the abstract origin or specification (see [`origin_attr`]).
-fn origin_name<'a>(
+/// Where a reference attribute points: an offset in `unit`, or in another unit (returned
+/// loaded) when a `DW_FORM_ref_addr` leaves it.
+fn resolve_ref<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    v: gimli::AttributeValue<Reader<'a>>,
+) -> Option<(Option<gimli::Unit<Reader<'a>>>, gimli::UnitOffset)> {
+    match v {
+        gimli::AttributeValue::UnitRef(o) => Some((None, o)),
+        gimli::AttributeValue::DebugInfoRef(o) => match o.to_unit_offset(&unit.header) {
+            Some(local) => Some((None, local)),
+            None => {
+                let other = unit_containing(dwarf, o)?;
+                let local = o.to_unit_offset(&other.header)?;
+                Some((Some(other), local))
+            }
+        },
+        _ => None,
+    }
+}
+
+/// Name, type and declaration line of a variable, parameter or function DIE.
+#[derive(Debug, Default)]
+struct OriginInfo {
+    name: Option<String>,
+    /// C name, byte size and scalar kind of the type.
+    ty: Option<(String, Option<u64>, Option<ScalarKind>)>,
+    decl_line: Option<u64>,
+}
+
+/// The [`OriginInfo`] of `entry`, filled from the DIE it is a concrete instance or definition
+/// of where it lacks its own: an optimized out-of-line copy of an inlined function (or a
+/// `.constprop` / `.isra` / `.part` clone) carries only `DW_AT_abstract_origin` plus its own
+/// location, and its name, type and declaration line live on the abstract DIE. Follows
+/// `DW_AT_abstract_origin` / `DW_AT_specification` a few hops, across units when a
+/// `DW_FORM_ref_addr` leaves this one (gcc LTO); types resolve in the unit they are read in.
+fn origin_info<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     unit: &gimli::Unit<Reader<'a>>,
     entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
-) -> Option<String> {
-    let v = origin_attr(unit, entry, gimli::DW_AT_name)?;
-    Some(
-        dwarf
-            .attr_string(unit, v)
-            .ok()?
-            .to_string_lossy()
-            .into_owned(),
-    )
+) -> OriginInfo {
+    fn fill<'a>(
+        info: &mut OriginInfo,
+        dwarf: &gimli::Dwarf<Reader<'a>>,
+        unit: &gimli::Unit<Reader<'a>>,
+        die: &gimli::DebuggingInformationEntry<Reader<'a>>,
+    ) {
+        if info.name.is_none() {
+            info.name = die_name(dwarf, unit, die);
+        }
+        if info.ty.is_none() {
+            if let Some(v) = die.attr_value(gimli::DW_AT_type) {
+                info.ty = resolve_ref(dwarf, unit, v).map(|(other, o)| {
+                    let u = other.as_ref().unwrap_or(unit);
+                    let (n, s) = describe_type(dwarf, u, o, 0);
+                    (n, s, scalar_kind(u, o, 0))
+                });
+            }
+        }
+        if info.decl_line.is_none() {
+            info.decl_line = die
+                .attr_value(gimli::DW_AT_decl_line)
+                .and_then(|v| v.udata_value());
+        }
+    }
+    fn origin_of<'a>(
+        e: &gimli::DebuggingInformationEntry<Reader<'a>>,
+    ) -> Option<gimli::AttributeValue<Reader<'a>>> {
+        e.attr_value(gimli::DW_AT_abstract_origin)
+            .or_else(|| e.attr_value(gimli::DW_AT_specification))
+    }
+    let mut info = OriginInfo::default();
+    fill(&mut info, dwarf, unit, entry);
+    let mut next = origin_of(entry);
+    // The unit the last hop landed in, when it left `unit`.
+    let mut held: Option<gimli::Unit<Reader<'a>>> = None;
+    for _ in 0..4 {
+        if info.name.is_some() && info.ty.is_some() && info.decl_line.is_some() {
+            break;
+        }
+        let Some(v) = next.take() else { break };
+        let Some((other, o)) = resolve_ref(dwarf, held.as_ref().unwrap_or(unit), v) else {
+            break;
+        };
+        if other.is_some() {
+            held = other;
+        }
+        let cur = held.as_ref().unwrap_or(unit);
+        let Ok(die) = cur.entry(o) else { break };
+        fill(&mut info, dwarf, cur, &die);
+        next = origin_of(&die);
+    }
+    info
 }
 
 /// C-style name and byte size of the type at `offset` (`int32_t`, `struct x *`, `int[4]`).
@@ -1037,13 +1096,21 @@ fn describe_type(
     let named = die_name(dwarf, unit, &die);
     match die.tag() {
         gimli::DW_TAG_pointer_type => (format!("{} *", inner().0), size.or(Some(8))),
+        // gcc qualifies both an array and its element (`volatile long[4]` comes out as
+        // volatile(array(volatile long))): say each qualifier once.
         gimli::DW_TAG_const_type => {
             let (n, s) = inner();
-            (format!("const {n}"), s)
+            match n.starts_with("const ") {
+                true => (n, s),
+                false => (format!("const {n}"), s),
+            }
         }
         gimli::DW_TAG_volatile_type => {
             let (n, s) = inner();
-            (format!("volatile {n}"), s)
+            match n.starts_with("volatile ") {
+                true => (n, s),
+                false => (format!("volatile {n}"), s),
+            }
         }
         gimli::DW_TAG_typedef => {
             let (_, s) = inner();
@@ -1192,7 +1259,9 @@ pub fn frame_variables(path: &str, rel_pc: u64) -> Result<FrameScope> {
         let sub = unit.entry(offset)?;
         // An out-of-line definition names itself through DW_AT_specification, a concrete
         // instance of an inlined function through DW_AT_abstract_origin.
-        let function = origin_name(&dwarf, &unit, &sub).unwrap_or_else(|| "<anon>".into());
+        let function = origin_info(&dwarf, &unit, &sub)
+            .name
+            .unwrap_or_else(|| "<anon>".into());
         let frame_base = match sub.attr_value(gimli::DW_AT_frame_base) {
             Some(gimli::AttributeValue::Exprloc(e)) => frame_base_rule(e, unit.encoding()),
             _ => FrameBaseRule::Unknown,
@@ -1293,16 +1362,11 @@ fn collect_vars<'a>(
             gimli::DW_TAG_formal_parameter | gimli::DW_TAG_variable => {
                 // Name, type and line may live on the abstract origin; the location is
                 // always the concrete DIE's own.
-                let Some(name) = origin_name(dwarf, unit, e) else {
+                let info = origin_info(dwarf, unit, e);
+                let Some(name) = info.name else {
                     continue;
                 };
-                let (type_name, size, kind) = match origin_attr(unit, e, gimli::DW_AT_type) {
-                    Some(gimli::AttributeValue::UnitRef(o)) => {
-                        let (n, s) = describe_type(dwarf, unit, o, 0);
-                        (n, s, scalar_kind(unit, o, 0))
-                    }
-                    _ => ("?".to_string(), None, None),
-                };
+                let (type_name, size, kind) = info.ty.unwrap_or(("?".to_string(), None, None));
                 out.push(FrameVar {
                     name,
                     is_param: e.tag() == gimli::DW_TAG_formal_parameter,
@@ -1313,8 +1377,7 @@ fn collect_vars<'a>(
                     location_listed: e
                         .attr_value(gimli::DW_AT_location)
                         .is_some_and(|a| !matches!(a, gimli::AttributeValue::Exprloc(_))),
-                    decl_line: origin_attr(unit, e, gimli::DW_AT_decl_line)
-                        .and_then(|v| v.udata_value()),
+                    decl_line: info.decl_line,
                 });
             }
             gimli::DW_TAG_lexical_block => {
