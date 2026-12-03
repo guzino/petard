@@ -2507,6 +2507,29 @@ impl PetardApp {
                             );
                         }
                     }
+                    ReviewAction::AttachLinesToChat {
+                        path,
+                        first,
+                        last,
+                        excerpt,
+                    } => {
+                        ws.chat_view
+                            .composer
+                            .chips
+                            .push(chat::chips::ContextChip::from_selection(
+                                &path,
+                                first as usize,
+                                last as usize,
+                                excerpt,
+                            ));
+                        activity::post(
+                            ctx,
+                            activity::Activity::new(
+                                activity::ActivityKind::Done,
+                                format!("Attached {path} :{first}–{last} to Chat"),
+                            ),
+                        );
+                    }
                     ReviewAction::AskAgent(text) => {
                         chat::apply_ask_agent(&mut ws.chat_draft, &text);
                         ws.nav = NavId::Agents;

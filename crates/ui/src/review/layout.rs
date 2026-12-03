@@ -646,6 +646,19 @@ impl VirtualMetrics {
         start..stop
     }
 
+    /// The row at content `y` (clamped to the last row); `None` with no rows.
+    pub fn row_at(&self, y: f32) -> Option<usize> {
+        let n = self.row_heights.len();
+        if n == 0 {
+            return None;
+        }
+        Some(
+            self.prefix_sums[1..]
+                .partition_point(|&bottom| bottom <= y)
+                .min(n - 1),
+        )
+    }
+
     pub fn build_unified(
         files: &[DiffFileDto],
         rows: &[UnifiedRow],

@@ -344,6 +344,11 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         scope: ShortcutScope::Review,
+        chord: "Click / Shift+click a diff line",
+        action: "Select lines (Ctrl+C copies; right-click: Attach to Chat, Add constraint)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Review,
         chord: "Shift+R",
         action: "Expand / dock side panel",
     },
