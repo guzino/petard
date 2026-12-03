@@ -593,6 +593,13 @@ fn open_with_default_app(file: &Path) -> std::io::Result<()> {
             "not opened: only images, documents, text and source open externally",
         ));
     }
+    // A folder named like a file (`shots.png`) would open in Explorer instead.
+    if !file.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not opened: not a file",
+        ));
+    }
     // explorer splits its argument at commas (`evil.bat,.png`); refuse rather than guess.
     if cfg!(windows) && file.to_string_lossy().contains(',') {
         return Err(std::io::Error::new(
@@ -649,8 +656,10 @@ fn show_file_body(
     let mut stepped = false;
     // The viewer owns the keyboard: a text box focused behind it (the composer) would
     // otherwise also take these arrows and Ctrl+C. Only when it opens, so a dialog opened
-    // over the viewer later (Settings) keeps its own text focus.
-    if *fresh && crate::shortcuts::text_input_focused(ui.ctx()) {
+    // over the viewer later (Settings) keeps its own text focus. Only once there are lines
+    // to own: `fresh` clears on the first frame that shows content, so an errored or still
+    // loading viewer must not take focus every frame.
+    if *fresh && content.is_some() && crate::shortcuts::text_input_focused(ui.ctx()) {
         ui.memory_mut(|m| {
             if let Some(id) = m.focused() {
                 m.surrender_focus(id);
@@ -1373,6 +1382,12 @@ mod tests {
         }
         #[cfg(windows)]
         assert!(super::open_with_default_app(std::path::Path::new("evil.bat,.png")).is_err());
+        // A folder with a viewable name is not opened (it would open in Explorer).
+        let dir = std::env::temp_dir().join(format!("petard-dir-{}.png", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opened = super::open_with_default_app(&dir);
+        let _ = std::fs::remove_dir(&dir);
+        assert!(opened.is_err(), "a directory opened externally");
         for f in [
             "plot.png",
             "notes.TXT",
@@ -1629,6 +1644,66 @@ mod tests {
             paints(out.as_ref().unwrap(), "row1"),
             "reopened viewer starts at the top"
         );
+    }
+
+    #[test]
+    fn errored_or_loading_viewer_leaves_a_text_box_over_it_focused() {
+        // A text box drawn over the viewer (Settings) keeps typing while the viewer has no
+        // lines; once a file's content arrives the viewer takes the keyboard once.
+        let ctx = egui::Context::default();
+        let mut cache = ArtifactImageCache::default();
+        let mut draft = String::new();
+        let mut frame = |popup: &mut ChatPopup, n: u32, draft: &mut String| {
+            let events = if n > 0 {
+                vec![egui::Event::Text("k".into())]
+            } else {
+                Vec::new()
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(n as f64 * 0.05),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 705.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = show_popup(ctx, popup, None, &mut cache);
+                    egui::Area::new(egui::Id::new("over_viewer"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(Pos2::new(20.0, 20.0))
+                        .show(ctx, |ui| {
+                            let r = ui.text_edit_singleline(draft);
+                            if n == 0 {
+                                r.request_focus();
+                            }
+                        });
+                },
+            );
+        };
+        let mut errored = ChatPopup::open_file(None, "missing.md".into(), None);
+        if let ChatPopup::FileViewer { error, .. } = &mut errored {
+            *error = Some("file not found".into());
+        }
+        for n in 0..7 {
+            frame(&mut errored, n, &mut draft);
+        }
+        assert_eq!(draft, "kkkkkk", "errored viewer stole focus");
+
+        let mut loading = ChatPopup::open_file(None, "README.md".into(), None);
+        if let ChatPopup::FileViewer { content, error, .. } = &mut loading {
+            (*content, *error) = (None, None);
+        }
+        draft.clear();
+        for n in 0..4 {
+            frame(&mut loading, n, &mut draft);
+        }
+        assert_eq!(draft, "kkk", "loading viewer stole focus");
+        if let ChatPopup::FileViewer { content, .. } = &mut loading {
+            *content = Some("line one\nline two\n".into());
+        }
+        frame(&mut loading, 4, &mut draft);
+        assert_eq!(draft, "kkk", "loaded viewer takes the keyboard once");
+        assert!(!ctx.memory(|m| m.focused().is_some()));
     }
 
     #[test]
