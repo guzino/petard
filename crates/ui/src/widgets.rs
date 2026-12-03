@@ -1747,6 +1747,7 @@ pub fn themed_icon_button(
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), sense);
+    crate::shell::paint_row_focus(ui, &resp);
     if ui.is_rect_visible(rect) {
         let hovered = enabled && resp.hovered();
         if hovered {
