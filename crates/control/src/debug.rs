@@ -679,8 +679,34 @@ impl DebugSession {
     /// Detach from the active target (restores soft-BP bytes).
     pub fn detach(&mut self) -> Result<serde_json::Value> {
         if let Some(pid) = self.active_pid {
+            // Threads holding an int3 hit sit one byte into the restored instruction.
+            let soft: Vec<u64> = self
+                .targets
+                .get(&pid)
+                .map(|s| {
+                    s.breakpoints
+                        .values()
+                        .filter(|b| b.original.is_some())
+                        .map(|b| b.addr)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for addr in soft {
+                self.rewind_held_traps(addr);
+            }
             if let Some(slot) = self.targets.get(&pid) {
                 restore_slot_originals(slot);
+                // A thread that stopped for something else before our SIGSTOP still
+                // has it pending and would group-stop the target once detached.
+                // Generating SIGCONT discards pending stop signals.
+                if slot
+                    .tasks
+                    .tids()
+                    .iter()
+                    .any(|t| slot.tasks.get(*t).is_some_and(|t| t.sigstop_pending))
+                {
+                    let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGCONT);
+                }
                 for tid in slot.tasks.tids() {
                     if tid != pid {
                         let _ = ptrace::detach(Pid::from_raw(tid), None);
@@ -893,6 +919,18 @@ impl DebugSession {
         }
         // Another thread sits on a restored breakpoint site: re-plant it first.
         self.step_past_pending_rearm()?;
+        // The selected thread already stopped while another stop was being reported:
+        // report that stop instead of stepping from it, as `continue` does.
+        let held = self
+            .active_slot_mut()?
+            .tasks
+            .get_mut(tid)
+            .and_then(|t| t.held.take());
+        if let Some(status) = held {
+            let reason = self.report_task_stop(tid, status)?;
+            let reason = self.annotate_stop(reason, pid.as_raw());
+            return Ok(serde_json::json!({ "stop_reason": reason }));
+        }
         self.apply_breakpoints_except_rip(Pid::from_raw(tid))
             .map_err(|e| self.escalate_gone(e))?;
         let status = self.single_step_task(tid)?;
@@ -2327,8 +2365,94 @@ impl DebugSession {
         } else if let Some(original) = bp.original {
             write_proc_mem(pid, bp.addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         }
+        let rewound = if bp.original.is_some() {
+            self.rewind_held_traps(bp.addr)
+        } else {
+            Vec::new()
+        };
+        let dropped = match bp.hw_slot {
+            Some(hw) if (hw as usize) < HW_BREAKPOINT_SLOTS => self.drop_held_dr_stops(hw),
+            _ => Vec::new(),
+        };
         self.sync_ir_breakpoints();
-        Ok(serde_json::json!({ "ok": true, "kind": bp.kind.name() }))
+        let mut out = serde_json::json!({ "ok": true, "kind": bp.kind.name() });
+        if !rewound.is_empty() {
+            out["rewound_threads"] = serde_json::json!(rewound);
+        }
+        if !dropped.is_empty() {
+            out["dropped_held_stops"] = serde_json::json!(dropped);
+        }
+        Ok(out)
+    }
+
+    /// Other threads holding a stop from the freed debug-register slot `hw` would report
+    /// it later against nothing (or against a breakpoint that reuses the slot): clear
+    /// that DR6 bit and drop the stop when no other slot fired. Returns the tids.
+    fn drop_held_dr_stops(&mut self, hw: u8) -> Vec<i32> {
+        let Ok(slot) = self.active_slot_mut() else {
+            return Vec::new();
+        };
+        let bit = 1u64 << hw;
+        let mut dropped = Vec::new();
+        for tid in slot.tasks.tids() {
+            let Some(task) = slot.tasks.get_mut(tid) else {
+                continue;
+            };
+            if !matches!(task.held, Some(WaitStatus::Stopped(_, Signal::SIGTRAP))) {
+                continue;
+            }
+            let tp = Pid::from_raw(tid);
+            let Ok(dr6) = peek_debug_reg(tp, 6) else {
+                continue;
+            };
+            if dr6 & bit == 0 || poke_debug_reg(tp, 6, dr6 & !bit).is_err() {
+                continue;
+            }
+            if (dr6 & !bit) & 0xF == 0 && !is_int3_trap(tp) {
+                task.held = None;
+                dropped.push(tid);
+            }
+        }
+        dropped
+    }
+
+    /// Other threads that executed a software breakpoint's int3 in the same run as the
+    /// reported stop hold a SIGTRAP with RIP one byte past `addr`. Once that breakpoint
+    /// is gone, nothing would rewind them: put RIP back on `addr` (the restored
+    /// original instruction) and drop the held stop, which belonged to the removed
+    /// breakpoint. Returns the rewound tids.
+    fn rewind_held_traps(&mut self, addr: u64) -> Vec<i32> {
+        let Ok(slot) = self.active_slot_mut() else {
+            return Vec::new();
+        };
+        let mut rewound = Vec::new();
+        for tid in slot.tasks.tids() {
+            let Some(task) = slot.tasks.get_mut(tid) else {
+                continue;
+            };
+            if !matches!(task.held, Some(WaitStatus::Stopped(_, Signal::SIGTRAP))) {
+                continue;
+            }
+            let tp = Pid::from_raw(tid);
+            // Only an int3 trap belongs to the breakpoint. A data watchpoint after a
+            // 1-byte instruction at `addr`, or a SIGTRAP the program sent itself, also
+            // leaves RIP there: those stops are kept.
+            if !is_int3_trap(tp) {
+                continue;
+            }
+            let Ok(mut regs) = get_user_regs(tp) else {
+                continue;
+            };
+            if regs.get("rip").and_then(Value::as_u64) != Some(addr.wrapping_add(1)) {
+                continue;
+            }
+            regs["rip"] = serde_json::json!(addr);
+            if set_user_regs(tp, &regs).is_ok() {
+                task.held = None;
+                rewound.push(tid);
+            }
+        }
+        rewound
     }
 
     pub fn maps(&mut self) -> Result<Vec<MapEntry>> {
@@ -3087,6 +3211,10 @@ impl DebugSession {
             // (RIP on the instruction, no rearm) or a data watchpoint (RIP after
             // the instruction that touched the address).
             if let Ok(dr6) = peek_debug_reg(tp, 6) {
+                // The CPU never clears DR6: a stale bit would misread a later stop.
+                if dr6 != 0 {
+                    let _ = poke_debug_reg(tp, 6, 0);
+                }
                 for slot_i in 0..HW_BREAKPOINT_SLOTS {
                     if dr6 & (1u64 << slot_i) == 0 {
                         continue;
@@ -3104,7 +3232,6 @@ impl DebugSession {
                         continue;
                     };
                     breakpoint_id = Some(id);
-                    let _ = poke_debug_reg(tp, 6, 0);
                     if let BreakpointKind::Watch { len, .. } = bp_kind {
                         kind = "watchpoint".into();
                         let mut now = vec![0u8; len as usize];
@@ -3264,6 +3391,13 @@ fn debugreg_user_offset(index: usize) -> Result<usize> {
     // glibc x86_64 struct user ends with u_debugreg[8].
     let base = std::mem::offset_of!(libc::user, u_debugreg);
     Ok(base + index * std::mem::size_of::<libc::c_ulong>())
+}
+
+/// True when `tid`'s current SIGTRAP stop came from an `int3` (si_code SI_KERNEL), not
+/// a debug-register hit (TRAP_HWBKPT) or a SIGTRAP sent by the program (SI_TKILL,
+/// SI_USER).
+fn is_int3_trap(tid: Pid) -> bool {
+    ptrace::getsiginfo(tid).is_ok_and(|si| si.si_code == libc::SI_KERNEL)
 }
 
 fn peek_debug_reg(pid: Pid, index: usize) -> Result<u64> {
