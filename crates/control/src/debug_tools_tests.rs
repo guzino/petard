@@ -525,6 +525,16 @@ async fn log_and_conditional_breakpoints_count_hits_without_stopping() {
     )
     .await;
     assert!(bad.unwrap_err().to_string().contains("condition"));
+    // A load from an address that is unmapped right now is still a valid condition:
+    // it is only evaluated at hits (planting used to fail with EIO).
+    let later = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "bump", "condition": "*(u16)(0x10+rdi) != 128" }),
+    )
+    .await;
+    assert!(later["id"].is_u64(), "{later}");
+    tool(&state, "remove_breakpoint", json!({ "id": later["id"] })).await;
     let exit = cont(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 }

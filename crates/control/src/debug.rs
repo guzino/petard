@@ -89,6 +89,38 @@ enum AutoResume {
     Skipped,
 }
 
+/// Which auto-resume cap a logging/conditional `continue` has reached, if any.
+fn auto_resume_cap(hits: u64, elapsed: Duration) -> Option<&'static str> {
+    if hits >= MAX_AUTO_HITS {
+        Some("hits")
+    } else if elapsed >= MAX_AUTO_TIME {
+        Some("time")
+    } else {
+        None
+    }
+}
+
+/// Validate a breakpoint condition when it is planted: grammar and register names only.
+/// Loads read as zero instead of touching live memory, because the condition is meant
+/// for the hit site: `*(u16)(rdi+16) != 128` on a function entry is valid even when
+/// `rdi` is not a pointer where the target is stopped now.
+fn check_condition_syntax(cond: &str, regs: &Value) -> Result<()> {
+    crate::eval::eval_condition(cond, regs, |_, len| Ok(vec![0u8; len]))
+        .map(|_| ())
+        .map_err(|e| anyhow!("condition `{cond}`: {e:#}"))
+}
+
+/// Turn the last auto-resumed stop into a `log_limit` hand-back. That breakpoint only
+/// logged or had a false condition, so the stop must not name it as `breakpoint_id`
+/// nor carry its watchpoint bytes: agents read either as "this fired for me". Its id is
+/// returned so the caller can report it under `logged.last_resumed_breakpoint_id`.
+fn hand_back_at_cap(mut reason: StopReason) -> (StopReason, Option<u64>) {
+    reason.kind = "log_limit".into();
+    reason.watch = None;
+    let resumed = reason.breakpoint_id.take();
+    (reason, resumed)
+}
+
 /// x86_64 debug-register hardware breakpoint capacity (DR0..DR3).
 pub const HW_BREAKPOINT_SLOTS: usize = 4;
 
@@ -741,6 +773,7 @@ impl DebugSession {
     fn cont_auto(&mut self, pid: i32) -> Result<serde_json::Value> {
         let started = std::time::Instant::now();
         let (mut logged, mut skipped) = (0u64, 0u64);
+        let mut capped: Option<(&'static str, Option<u64>)> = None;
         let mut reason = loop {
             let reason = self.cont_inner()?;
             match self.auto_resume(&reason)? {
@@ -748,9 +781,9 @@ impl DebugSession {
                 AutoResume::Logged => logged += 1,
                 AutoResume::Skipped => skipped += 1,
             }
-            if logged + skipped >= MAX_AUTO_HITS || started.elapsed() >= MAX_AUTO_TIME {
-                let mut r = reason;
-                r.kind = "log_limit".into();
+            if let Some(cap) = auto_resume_cap(logged + skipped, started.elapsed()) {
+                let (r, resumed_bp) = hand_back_at_cap(reason);
+                capped = Some((cap, resumed_bp));
                 break r;
             }
             if !self.targets.contains_key(&pid) {
@@ -758,12 +791,17 @@ impl DebugSession {
             }
         };
         if logged + skipped > 0 {
-            reason.logged = Some(serde_json::json!({
+            let mut info = serde_json::json!({
                 "logged_hits": logged,
                 "condition_false_hits": skipped,
                 "seconds": started.elapsed().as_secs_f32(),
                 "details": "hit_summary",
-            }));
+            });
+            if let Some((cap, resumed_bp)) = capped {
+                info["cap"] = serde_json::json!(cap);
+                info["last_resumed_breakpoint_id"] = serde_json::json!(resumed_bp);
+            }
+            reason.logged = Some(info);
         }
         let reason = self.annotate_stop(reason, pid);
         Ok(serde_json::json!({ "stop_reason": reason }))
@@ -1097,12 +1135,7 @@ impl DebugSession {
             // Reject a malformed condition now, not at the first hit.
             let tid = self.current_tid()?;
             let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
-            crate::eval::eval_condition(cond, &regs, |a, l| {
-                let mut buf = vec![0u8; l];
-                read_proc_mem(tid, a, &mut buf)?;
-                Ok(buf)
-            })
-            .map_err(|e| anyhow!("condition `{cond}`: {e:#}"))?;
+            check_condition_syntax(cond, &regs)?;
         }
         let mut out = match kind.trim().to_ascii_lowercase().as_str() {
             k @ ("watch" | "watch_write" | "watch_rw" | "watch_readwrite") => {
@@ -3335,6 +3368,43 @@ pub(crate) mod tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn condition_check_ignores_live_memory_but_rejects_bad_syntax() {
+        // rdi = 0 at plant time: the load must not be attempted against the target.
+        let regs = serde_json::json!({ "rdi": 0, "rax": 5, "rdx": 5 });
+        check_condition_syntax("*(u16)(rdi+16) != 128", &regs).unwrap();
+        check_condition_syntax("rax == rdx", &regs).unwrap();
+        let bad = check_condition_syntax("rdi = 2", &regs).unwrap_err();
+        assert!(bad.to_string().contains("condition `rdi = 2`"), "{bad}");
+        let unknown = check_condition_syntax("rzz == 1", &regs).unwrap_err();
+        assert!(
+            unknown.to_string().contains("unknown register"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn log_limit_hand_back_does_not_name_the_resumed_breakpoint() {
+        assert_eq!(
+            auto_resume_cap(MAX_AUTO_HITS - 1, Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(auto_resume_cap(MAX_AUTO_HITS, Duration::ZERO), Some("hits"));
+        assert_eq!(auto_resume_cap(1, MAX_AUTO_TIME), Some("time"));
+        let reason = StopReason {
+            kind: "watchpoint".into(),
+            signal: Some("SIGTRAP".into()),
+            breakpoint_id: Some(2),
+            watch: Some(serde_json::json!({ "old_hex": "00", "new_hex": "01" })),
+            ..Default::default()
+        };
+        let (r, resumed) = hand_back_at_cap(reason);
+        assert_eq!(r.kind, "log_limit");
+        assert_eq!(r.breakpoint_id, None);
+        assert!(r.watch.is_none(), "a capped watchpoint must not look fired");
+        assert_eq!(resumed, Some(2));
+    }
+
     /// `std::thread::sleep` panics when `clock_nanosleep` fails with anything but EINTR, and
     /// the ptrace profile answers unknown syscalls with EPERM.
     #[test]
@@ -3349,7 +3419,9 @@ pub(crate) mod tests {
             .flat_map(|rule| rule["names"].as_array().unwrap().iter())
             .filter_map(Value::as_str)
             .collect();
-        for syscall in ["nanosleep", "clock_nanosleep", "wait4", "kill"] {
+        // splice: GNU grep drains piped input with it when stdout is /dev/null, so
+        // autoconf's `... | $EGREP pat >/dev/null` checks failed with EPERM.
+        for syscall in ["nanosleep", "clock_nanosleep", "wait4", "kill", "splice"] {
             assert!(
                 allowed.contains(&syscall),
                 "{syscall} missing from ptrace.json"

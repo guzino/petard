@@ -8,6 +8,8 @@ Framing: newline-delimited JSON-RPC 2.0 over TCP `7400` (or `--transport stdio`)
 
 Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `continue` still steps past `int3` (write `0xCC` in prose) before re-arm.
 
+`continue` resumes by itself past `action: "log"` hits and false conditions. It hands back after 100,000 such hits or 120 s with `stop_reason.kind = "log_limit"`. That stop is not a breakpoint hit: `breakpoint_id` is `null` and there is no `watch`, and `logged` carries `cap` (`"hits"` or `"time"`) and `last_resumed_breakpoint_id`. Call `continue` again to keep going.
+
 ## set_breakpoint / remove_breakpoint / breakpoint_limits
 
 ```json
@@ -21,6 +23,7 @@ Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `contin
 - `software` (default): plant `int3`.
 - `hardware`: use an x86_64 DR0..DR3 slot (max **4**). Fails with a clear limit error when full.
 - `breakpoint_limits` reports soft used vs hardware limit/used/remaining/slots.
+- `condition` is checked for grammar and register names when planted; loads are only performed at hits, so `*(u16)(rdi+16) != 128` is accepted on a function entry even while `rdi` is not a pointer. The check does not tell whether a condition can ever hold: `*(u64)rdi == *(u64)rdi + 1` is accepted and never stops.
 
 ## runtime_info
 
