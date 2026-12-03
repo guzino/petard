@@ -961,6 +961,21 @@ impl DebugSession {
         let pid = self.require_live_pid().ok()?;
         let mut buf = vec![0u8; len];
         read_proc_mem(pid, addr, &mut buf).ok()?;
+        // Armed int3s are ours, not the target's: record the original bytes, so reverting a
+        // patch from this "before" image never writes 0xCC back as program text.
+        if let Ok(slot) = self.active_slot() {
+            let end = addr.saturating_add(len as u64);
+            for bp in slot.breakpoints.values() {
+                if let Some(original) = bp.original {
+                    if bp.addr >= addr && bp.addr < end {
+                        let i = (bp.addr - addr) as usize;
+                        if buf[i] == 0xCC {
+                            buf[i] = original;
+                        }
+                    }
+                }
+            }
+        }
         Some(buf)
     }
 
@@ -1028,7 +1043,11 @@ impl DebugSession {
             if bp.original.is_none() || bp.addr < addr || bp.addr >= end {
                 continue;
             }
-            bp.original = Some(data[(bp.addr - addr) as usize]);
+            // Writing an int3 over a breakpoint is not new program text: keep the original.
+            let written = data[(bp.addr - addr) as usize];
+            if written != 0xCC {
+                bp.original = Some(written);
+            }
             if bp.enabled && stepping != Some(bp.id) {
                 rewrite.push(bp.addr);
             }
@@ -1568,7 +1587,10 @@ impl DebugSession {
             if let Some(original) = bp.original {
                 shadow.insert(bp.addr, original);
             }
-            bp_ids.insert(bp.addr, bp.id);
+            // Execution breakpoints only: a watchpoint's address is data, not this code.
+            if !matches!(bp.kind, BreakpointKind::Watch { .. }) {
+                bp_ids.insert(bp.addr, bp.id);
+            }
         }
         let (max, window) = match byte_len {
             Some(n) => (MAX_INSNS, n.clamp(1, MAX_BYTES)),

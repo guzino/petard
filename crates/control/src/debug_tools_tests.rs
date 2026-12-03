@@ -706,6 +706,13 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
     let patched = tool(&state, "disassemble", json!({ "addr": "leaf", "count": 1 })).await;
     assert_eq!(patched["masked_breakpoints"], 1, "still armed: {patched}");
     assert_eq!(patched["instructions"][0]["text"], "nop", "{patched}");
+    // An int3 written over a breakpoint is not adopted as its original byte.
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": leaf_addr, "data": "cc" }),
+    )
+    .await;
     tool(&state, "remove_breakpoint", json!({ "id": leaf_bp["id"] })).await;
     let after = tool(&state, "disassemble", json!({ "addr": "leaf", "count": 1 })).await;
     assert_eq!(after["masked_breakpoints"], 0, "{after}");
