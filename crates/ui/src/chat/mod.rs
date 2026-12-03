@@ -81,6 +81,13 @@ pub enum ChatAction {
     OpenDiff(Option<String>),
     /// Switch to Console view (optionally flashing a specific op_id).
     OpenConsole(Option<String>),
+    /// Middle-clicked address chip: queue it in Memory, stay on this page (#295).
+    QueueMemory {
+        raw: String,
+        addr: u64,
+    },
+    /// Middle-clicked op chip: queue its flash in Console, stay on this page (#295).
+    QueueConsole(String),
     /// Open Settings modal.
     OpenSettings,
     /// Dispatch fast-path rebuild & launch target.
@@ -696,6 +703,18 @@ pub fn draw_agents_page(
                         line,
                     ));
                     view.post_activity(crate::activity::Activity::opened_file(&path, line));
+                }
+                other => passthrough.push(other),
+            }
+        }
+        // Middle-clicked chips: pages of their own are queued; the rest open over this page.
+        for link in view.stream.take_background_links() {
+            match link {
+                stream::StreamDeepLink::MemoryAddr { raw, addr } => {
+                    actions.push(ChatAction::QueueMemory { raw, addr });
+                }
+                stream::StreamDeepLink::ConsoleOp { op_id, .. } => {
+                    actions.push(ChatAction::QueueConsole(op_id));
                 }
                 other => passthrough.push(other),
             }

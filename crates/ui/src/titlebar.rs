@@ -1278,7 +1278,6 @@ fn icon_hover_button(
         .on_hover_text(tooltip)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Whether the dock is showing `tab` (Review is the only tab so far).
 fn dock_tab_open(model: &TitlebarModel, tab: DockTab) -> bool {
     match tab {
@@ -1293,6 +1292,7 @@ fn dock_tab_badge(model: &TitlebarModel, tab: DockTab) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tool_icon_button(
     ui: &mut Ui,
     t: &Tokens,

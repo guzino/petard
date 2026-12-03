@@ -107,6 +107,19 @@ pub enum StreamDeepLink {
     FilePath { path: String, line: Option<usize> },
 }
 
+/// The stream link a clicked markdown chip asks for.
+fn stream_link(tok: DeepLinkToken) -> StreamDeepLink {
+    match tok {
+        DeepLinkToken::Address { raw, addr } => StreamDeepLink::MemoryAddr { raw, addr },
+        DeepLinkToken::OpId(op_id) => StreamDeepLink::ConsoleOp {
+            op_id,
+            tool: String::new(),
+        },
+        DeepLinkToken::ReviewRev { rev, .. } => StreamDeepLink::ReviewRev(rev),
+        DeepLinkToken::FilePath { path, line } => StreamDeepLink::FilePath { path, line },
+    }
+}
+
 /// Extra Flat Obsidian-Neon actions emitted from stream turns (artifacts, reply, popups).
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamAction {
@@ -187,6 +200,8 @@ pub struct StreamState {
     pending_reuse: Option<String>,
     /// Deep links clicked during the current frame, drained by `main.rs`.
     pending_links: Vec<StreamDeepLink>,
+    /// Links middle-clicked to open in the background: their page is queued, not shown.
+    background_links: Vec<StreamDeepLink>,
     /// Extra UI actions (Reply, Diff View, Image Popup, Thinking Popup, Launch, Toast).
     pending_actions: Vec<StreamAction>,
     /// Incremental reveal tracker for newly arriving assistant text responses.
@@ -234,6 +249,7 @@ impl Default for StreamState {
             running_step: None,
             pending_reuse: None,
             pending_links: Vec::new(),
+            background_links: Vec::new(),
             pending_actions: Vec::new(),
             reveal: RevealTracker::default(),
             rail: TurnRailState::default(),
@@ -356,6 +372,11 @@ impl StreamState {
         std::mem::take(&mut self.pending_links)
     }
 
+    /// Links middle-clicked this frame (see [`StreamState::take_pending_links`]).
+    pub fn take_background_links(&mut self) -> Vec<StreamDeepLink> {
+        std::mem::take(&mut self.background_links)
+    }
+
     pub fn push_deep_link(&mut self, link: StreamDeepLink) {
         self.pending_links.push(link);
     }
@@ -365,6 +386,7 @@ impl StreamState {
     pub fn absorb_pending(&mut self, other: &mut StreamState) {
         self.pending_actions.append(&mut other.pending_actions);
         self.pending_links.append(&mut other.pending_links);
+        self.background_links.append(&mut other.background_links);
     }
 
     pub fn take_pending_actions(&mut self) -> Vec<StreamAction> {
@@ -2018,29 +2040,12 @@ fn assistant_message(
             if let Some(toast) = round_out.copied_toast {
                 state.pending_actions.push(StreamAction::Toast(toast));
             }
-            for tok in round_out.clicked_links {
-                match tok {
-                    DeepLinkToken::Address { raw, addr } => {
-                        state
-                            .pending_links
-                            .push(StreamDeepLink::MemoryAddr { raw, addr });
-                    }
-                    DeepLinkToken::OpId(op_id) => {
-                        state.pending_links.push(StreamDeepLink::ConsoleOp {
-                            op_id,
-                            tool: String::new(),
-                        });
-                    }
-                    DeepLinkToken::ReviewRev { rev, .. } => {
-                        state.pending_links.push(StreamDeepLink::ReviewRev(rev));
-                    }
-                    DeepLinkToken::FilePath { path, line } => {
-                        state
-                            .pending_links
-                            .push(StreamDeepLink::FilePath { path, line });
-                    }
-                }
-            }
+            state
+                .pending_links
+                .extend(round_out.clicked_links.into_iter().map(stream_link));
+            state
+                .background_links
+                .extend(round_out.background_links.into_iter().map(stream_link));
         }
 
         // 3. Borderless `SURFACE_1` Collapsible Tool Group.
@@ -2170,29 +2175,12 @@ fn assistant_message(
             if let Some(toast) = md_out.copied_toast {
                 state.pending_actions.push(StreamAction::Toast(toast));
             }
-            for tok in md_out.clicked_links {
-                match tok {
-                    DeepLinkToken::Address { raw, addr } => {
-                        state
-                            .pending_links
-                            .push(StreamDeepLink::MemoryAddr { raw, addr });
-                    }
-                    DeepLinkToken::OpId(op_id) => {
-                        state.pending_links.push(StreamDeepLink::ConsoleOp {
-                            op_id,
-                            tool: String::new(),
-                        });
-                    }
-                    DeepLinkToken::ReviewRev { rev, .. } => {
-                        state.pending_links.push(StreamDeepLink::ReviewRev(rev));
-                    }
-                    DeepLinkToken::FilePath { path, line } => {
-                        state
-                            .pending_links
-                            .push(StreamDeepLink::FilePath { path, line });
-                    }
-                }
-            }
+            state
+                .pending_links
+                .extend(md_out.clicked_links.into_iter().map(stream_link));
+            state
+                .background_links
+                .extend(md_out.background_links.into_iter().map(stream_link));
 
             // 3. Rich Inline Artifacts (Diff Cards + Image/SVG Cards) & Console Build/Test Strips.
             let (diffs, images, strips) = artifacts::extract_turn_extras(&msg.tool_steps);

@@ -17,7 +17,8 @@ const CONSOLE_FLASH_SECS: f32 = 1.2;
 pub struct ConsoleFlash {
     op_id: String,
     tool: String,
-    started_at: Instant,
+    /// When the flash first showed; `None` while it waits for the Console page.
+    started_at: Option<Instant>,
     scrolled: bool,
 }
 
@@ -26,8 +27,17 @@ impl ConsoleFlash {
         Self {
             op_id,
             tool,
-            started_at: Instant::now(),
+            started_at: Some(Instant::now()),
             scrolled: false,
+        }
+    }
+
+    /// A flash that starts when the Console page next draws (a link opened in the
+    /// background), so it is not spent before anyone sees it.
+    pub fn queued(op_id: String, tool: String) -> Self {
+        Self {
+            started_at: None,
+            ..Self::new(op_id, tool)
         }
     }
 
@@ -43,7 +53,7 @@ impl ConsoleFlash {
     }
 
     fn intensity(&self) -> f32 {
-        let elapsed = self.started_at.elapsed().as_secs_f32();
+        let elapsed = self.started_at.map_or(0.0, |t| t.elapsed().as_secs_f32());
         if elapsed >= CONSOLE_FLASH_SECS {
             0.0
         } else {
@@ -149,6 +159,10 @@ pub fn draw_console(
     console_flash: &mut Option<ConsoleFlash>,
     state: &mut ConsoleViewState,
 ) -> Option<ConsoleAction> {
+    // A queued flash starts now that the page shows.
+    if let Some(f) = console_flash.as_mut() {
+        f.started_at.get_or_insert_with(Instant::now);
+    }
     let flash_intensity = console_flash.as_ref().map(|f| f.intensity()).unwrap_or(0.0);
     if flash_intensity <= 0.0 {
         *console_flash = None;
@@ -420,6 +434,31 @@ mod tests {
     use super::*;
     use crate::bus::LogOp;
     use eframe::egui::Pos2;
+
+    #[test]
+    fn a_queued_flash_waits_for_the_page() {
+        let mut flash = Some(ConsoleFlash::queued("op-0012".into(), String::new()));
+        std::thread::sleep(Duration::from_millis(20));
+        // Not started: full strength however long it waited.
+        assert_eq!(flash.as_ref().unwrap().intensity(), 1.0);
+        let ctx = egui::Context::default();
+        let bus = BusState::default();
+        let mut state = ConsoleViewState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                draw_console(
+                    ui,
+                    &crate::theme::Tokens::default(),
+                    &bus,
+                    &mut flash,
+                    &mut state,
+                );
+            });
+        });
+        let f = flash.expect("still flashing on its first shown frame");
+        assert!(f.started_at.is_some());
+        assert!(f.intensity() > 0.9);
+    }
 
     fn line(ts: &str, tag: &str, msg: &str, op: Option<(&str, &str)>) -> LogLine {
         LogLine {
