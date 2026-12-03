@@ -4943,3 +4943,135 @@ async fn chat_rewind_retries_and_edits_a_prompt() {
     assert_eq!(said(3, "two"), 0);
     assert_eq!(said(3, "uno"), 1);
 }
+
+/// `GET /context` (#266) describes the next request exactly: its system message, the
+/// per-turn context message, the replayed history and the tools match what two scripted
+/// turns actually sent.
+#[tokio::test]
+async fn context_sections_match_the_request_a_turn_sends() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let reply = |text: &str| provider::ScriptStep {
+        text: Some(text.into()),
+        ..Default::default()
+    };
+    let model_cfg = ModelConfig::scripted(vec![reply("first answer"), reply("second answer")]);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.project = Some(c0_chat_project("context-view"));
+    let state = Arc::new(Mutex::new(st));
+    let wait_turns = |n: u64| {
+        let state = Arc::clone(&state);
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                {
+                    let st = state.lock().await;
+                    if st.turns_completed >= n && st.turn.is_none() {
+                        return;
+                    }
+                }
+                assert!(Instant::now() < deadline, "turn {n} never finished");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    let chars = |m: &provider::ChatMsg| {
+        m.content.as_deref().map_or(0, str::len)
+            + m.tool_calls.as_ref().map_or(0, |c| c.to_string().len())
+    };
+
+    let mut seen = Vec::new();
+    for (n, prompt) in [(1u64, "hello"), (2, "again")] {
+        seen.push(crate::context_view::sections(&state).await);
+        let (c, b) = handle_chat_post(&state, &json!({ "message": prompt })).await;
+        assert_eq!(c, 200, "{b}");
+        wait_turns(n).await;
+    }
+    let log = model_cfg.script_log_snapshot();
+    let sent_tools = model_cfg.script_tools_snapshot();
+    for (i, s) in seen.iter().enumerate() {
+        let req = &log[i];
+        assert_eq!(
+            req[0].content.as_deref(),
+            Some(s.system.as_str()),
+            "turn {i}: system"
+        );
+        let ctx_at = req
+            .iter()
+            .position(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with(crate::turn::TURN_CONTEXT_HEADER))
+            })
+            .expect("a turn-context message");
+        assert_eq!(
+            chars(&req[ctx_at]),
+            s.context_pack + s.facts + s.index + s.constraints,
+            "turn {i}: turn context"
+        );
+        let replayed: usize = req[1..ctx_at].iter().map(chars).sum();
+        assert_eq!(
+            replayed,
+            s.messages + s.summary,
+            "turn {i}: replayed history"
+        );
+        let mut want: Vec<&str> = s.tools.iter().map(|t| t.0.as_str()).collect();
+        let mut got: Vec<&str> = sent_tools[i].iter().map(String::as_str).collect();
+        want.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(want, got, "turn {i}: tools");
+    }
+    assert_eq!(
+        seen[0].messages, 0,
+        "nothing to replay before the first turn"
+    );
+    assert!(seen[1].messages > 0);
+
+    // The route: rows add up to the used total.
+    let (code, body) = crate::context_view::handle_context(&state).await;
+    assert_eq!(code, 200, "{body}");
+    let sum: i64 = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["tokens"].as_i64().unwrap())
+        .sum();
+    assert_eq!(sum, body["used_tokens"].as_i64().unwrap(), "{body}");
+    assert_eq!(body["measured"], false);
+
+    // With a measured request size, a Calibration row takes the gap.
+    state.lock().await.last_prompt_tokens = Some(9_000);
+    let (_, body) = crate::context_view::handle_context(&state).await;
+    let rows = body["rows"].as_array().unwrap();
+    let sum: i64 = rows.iter().map(|r| r["tokens"].as_i64().unwrap()).sum();
+    assert_eq!(
+        (sum, body["used_tokens"].as_i64()),
+        (9_000, Some(9_000)),
+        "{body}"
+    );
+    assert!(rows.iter().any(|r| r["id"] == "calibration"));
+    assert_eq!(
+        body["until_auto_summarize"].as_u64(),
+        body["auto_summarize"]["limit_tokens"]
+            .as_u64()
+            .map(|l| l - 9_000)
+    );
+
+    // A new chat forgets the old request's size: the headline is the estimate again.
+    state.lock().await.last_request = Some(crate::compact::RequestShape {
+        model: "scripted".into(),
+        system: String::new(),
+        tools: Vec::new(),
+        at: Instant::now(),
+        tokens: 50_000,
+        messages_len: 4,
+    });
+    let (_, body) = crate::context_view::handle_context(&state).await;
+    assert_eq!(body["used_tokens"].as_u64(), Some(50_000));
+    let (code, _) = handle_chat_clear(&state).await;
+    assert_eq!(code, 200);
+    let (_, body) = crate::context_view::handle_context(&state).await;
+    assert_eq!(body["measured"], false, "{body}");
+    assert_eq!(body["used_tokens"], body["estimated_tokens"], "{body}");
+}
