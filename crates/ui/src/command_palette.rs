@@ -162,6 +162,8 @@ pub struct PaletteState {
     /// The query box's id once drawn: focus is put back on it every frame, since egui moves
     /// focus on Tab before the palette can take the key.
     query_id: Option<egui::Id>,
+    /// The widget that had keyboard focus when the palette opened: Esc gives it back.
+    restore_focus: Option<egui::Id>,
 }
 
 impl PaletteState {
@@ -173,6 +175,9 @@ impl PaletteState {
         commands: Vec<PaletteEntry>,
         files_root: Option<std::path::PathBuf>,
     ) {
+        // Reopened over itself (Ctrl+P after Ctrl+Shift+P): the widget to give focus back
+        // to is still the one from before the first open, not the palette's own box.
+        let keep = self.open.then_some(self.restore_focus).flatten();
         *self = Self {
             open: true,
             query: match mode {
@@ -182,6 +187,7 @@ impl PaletteState {
             focus: true,
             commands,
             files_root,
+            restore_focus: keep,
             ..Self::default()
         };
     }
@@ -424,7 +430,12 @@ pub fn show(ctx: &egui::Context, t: &Tokens, state: &mut PaletteState) -> Option
         )
     });
     if esc {
+        // Back to where the reader was typing (the composer, a filter).
+        let back = state.restore_focus;
         state.close();
+        if let Some(id) = back {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
         return None;
     }
     let n = state.visible().len();
@@ -473,6 +484,9 @@ pub fn show(ctx: &egui::Context, t: &Tokens, state: &mut PaletteState) -> Option
                     state.query_id = Some(search.text_response.id);
                     if std::mem::take(&mut state.focus) {
                         let id = search.text_response.id;
+                        if state.restore_focus.is_none() {
+                            state.restore_focus = ui.memory(|m| m.focused()).filter(|f| *f != id);
+                        }
                         ui.memory_mut(|m| m.request_focus(id));
                         // Caret after a seeded `>`.
                         let mut st =
@@ -693,7 +707,9 @@ mod tests {
         let ctx = egui::Context::default();
         let t = Tokens::default();
         let mut st = PaletteState::default();
-        let frame = |events: Vec<egui::Event>, st: &mut PaletteState| {
+        let mut composer = String::new();
+        let composer_id = egui::Id::new("test_composer");
+        let mut frame = |events: Vec<egui::Event>, st: &mut PaletteState| {
             let mut out = (None, None);
             let mut events = events;
             // As `PetardApp::raw_input_hook` does.
@@ -713,11 +729,27 @@ mod tests {
                         st.files = files();
                     }
                     out.1 = show(ctx, &t, st);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut composer).id(composer_id));
+                    });
                 },
             );
             out
         };
         let ctrl_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        // Typing in the composer, then the palette opens and Esc closes it: focus goes back.
+        frame(Vec::new(), &mut st);
+        ctx.memory_mut(|m| m.request_focus(composer_id));
+        frame(Vec::new(), &mut st);
+        frame(vec![key(Key::P, ctrl_shift)], &mut st);
+        assert_ne!(ctx.memory(|m| m.focused()), Some(composer_id));
+        // Ctrl+P over the open palette keeps the composer as the place to go back to.
+        frame(vec![key(Key::P, egui::Modifiers::COMMAND)], &mut st);
+        assert_eq!(st.mode(), PaletteMode::Files);
+        frame(vec![key(Key::Escape, egui::Modifiers::NONE)], &mut st);
+        assert!(!st.open);
+        frame(Vec::new(), &mut st);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(composer_id));
         assert_eq!(
             frame(vec![key(Key::P, ctrl_shift)], &mut st).0,
             Some(PaletteMode::Commands)
