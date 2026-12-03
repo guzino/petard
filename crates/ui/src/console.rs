@@ -155,18 +155,18 @@ pub fn draw_console(
     }
     let mut out = None;
 
-    // Ctrl+F focuses the filter (this page only draws while it is shown).
-    if !crate::shortcuts::is_modal_open(ui.ctx())
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F))
-    {
-        ui.memory_mut(|m| m.request_focus(filter_id()));
-    }
+    // Ctrl+F focuses the filter (this page only draws while it is shown). The focus request
+    // goes to the search box's own id once it is drawn below.
+    let focus_filter = !crate::shortcuts::is_modal_open(ui.ctx())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F));
 
     let matched_idx = console_flash
         .as_ref()
         .and_then(|f| bus.logs.iter().rposition(|l| f.matches(l)));
     let mut shown: Vec<(usize, &LogLine)> =
         visible_lines(&bus.logs, state.cleared_at.as_ref(), &state.filter);
+    // Copy all copies what the filter and Clear pick, not a line shown only for its flash.
+    let copy_lines: Vec<String> = shown.iter().map(|(_, l)| line_text(l)).collect();
     // A deep-linked evidence line shows while it flashes, even if the filter or Clear hides it.
     if let Some(i) = matched_idx.filter(|_| flash_intensity > 0.0) {
         if let Err(at) = shown.binary_search_by_key(&i, |(j, _)| *j) {
@@ -218,12 +218,11 @@ pub fn draw_console(
             {
                 state.cleared_at = bus.logs.last().cloned();
             }
-            if shell::themed_ghost_button(ui, t, "Copy all", !shown.is_empty())
+            if shell::themed_ghost_button(ui, t, "Copy all", !copy_lines.is_empty())
                 .on_hover_text("Copy the shown lines")
                 .clicked()
             {
-                let text: Vec<String> = shown.iter().map(|(_, l)| line_text(l)).collect();
-                ui.ctx().copy_text(text.join("\n"));
+                ui.ctx().copy_text(copy_lines.join("\n"));
             }
             let search = shell::themed_search_input(
                 ui,
@@ -233,6 +232,9 @@ pub fn draw_console(
                 "Filter lines (Ctrl+F)",
                 200.0,
             );
+            if focus_filter {
+                ui.memory_mut(|m| m.request_focus(search.text_response.id));
+            }
             if search.text_response.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                 state.filter.clear();
                 search.text_response.surrender_focus();
@@ -640,5 +642,48 @@ mod tests {
             text_at(&out, "Launch demo").is_none(),
             "the filter still applies"
         );
+    }
+
+    #[test]
+    fn ctrl_f_focuses_the_filter_so_typing_fills_it() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let bus = BusState {
+            logs: logs(),
+            ..Default::default()
+        };
+        let mut flash = None;
+        let mut state = ConsoleViewState::default();
+        let mut frame_no = 0u32;
+        let mut run = |events: Vec<egui::Event>, state: &mut ConsoleViewState| {
+            frame_no += 1;
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(f64::from(frame_no) / 60.0),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 500.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_console(ui, &t, &bus, &mut flash, state);
+                    });
+                },
+            );
+        };
+        run(Vec::new(), &mut state);
+        run(
+            vec![egui::Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            &mut state,
+        );
+        run(vec![egui::Event::Text("launch".into())], &mut state);
+        run(Vec::new(), &mut state);
+        assert_eq!(state.filter, "launch");
     }
 }
