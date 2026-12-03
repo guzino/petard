@@ -1179,8 +1179,9 @@ pub fn frame_variables(path: &str, rel_pc: u64) -> Result<FrameScope> {
 }
 
 /// Where the body of the function starting at `low` begins: the first line row in it marked
-/// `prologue_end`, else the first row after `low` that starts a new source line (gdb's
-/// prologue skip). `None` without a line program.
+/// `prologue_end`, else the first row after `low` that starts a new source line, else (a
+/// one-line function: gcc -O0 puts every row on the same line) the second statement row
+/// (gdb's prologue skip). `None` without a line program.
 fn body_start(unit: &gimli::Unit<Reader<'_>>, low: u64, high: u64) -> Result<Option<u64>> {
     let Some(program) = unit.line_program.clone() else {
         return Ok(None);
@@ -1188,6 +1189,7 @@ fn body_start(unit: &gimli::Unit<Reader<'_>>, low: u64, high: u64) -> Result<Opt
     let mut rows = program.rows();
     let mut first_line: Option<u64> = None;
     let mut fallback = None;
+    let mut second_stmt = None;
     let mut in_fn = false;
     while let Some((_, row)) = rows.next_row()? {
         if row.end_sequence() {
@@ -1212,15 +1214,16 @@ fn body_start(unit: &gimli::Unit<Reader<'_>>, low: u64, high: u64) -> Result<Opt
         if row.prologue_end() && addr > low {
             return Ok(Some(addr));
         }
-        if fallback.is_none()
-            && addr > low
-            && row.is_stmt()
-            && row.line().map(|l| l.get()) != first_line
-        {
-            fallback = Some(addr);
+        if addr > low && row.is_stmt() {
+            if second_stmt.is_none() {
+                second_stmt = Some(addr);
+            }
+            if fallback.is_none() && row.line().map(|l| l.get()) != first_line {
+                fallback = Some(addr);
+            }
         }
     }
-    Ok(fallback)
+    Ok(fallback.or(second_stmt))
 }
 
 fn ranges_cover(mut ranges: gimli::RangeIter<Reader<'_>>, pc: u64) -> Result<bool> {
