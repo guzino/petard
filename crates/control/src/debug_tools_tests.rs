@@ -119,7 +119,7 @@ async fn symbols_backtrace_watchpoint_and_output_on_a_pie_target() {
     assert!(text(&regs["pc_location"]).starts_with("leaf+"), "{regs}");
 
     // #298: leaf <- middle <- main, symbolized.
-    let bt = tool(&state, "backtrace", json!({})).await;
+    let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
     let symbols: Vec<&str> = bt["frames"]
         .as_array()
         .unwrap()
@@ -131,6 +131,22 @@ async fn symbols_backtrace_watchpoint_and_output_on_a_pie_target() {
         "{symbols:?} / {bt}"
     );
     assert_eq!(bt["frames"][1]["line"], 7, "{bt}");
+    // #310: the default is one compact line per frame.
+    let compact = tool(&state, "backtrace", json!({})).await;
+    let lines: Vec<&str> = compact["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().expect("compact frames are strings"))
+        .collect();
+    assert!(
+        lines[0].starts_with("#0 0x") && lines[0].contains(" leaf"),
+        "{compact}"
+    );
+    assert!(
+        lines[1].starts_with("#1 0x") && lines[1].contains("fixture.c:7)"),
+        "{compact}"
+    );
 
     // #299: a write watchpoint on a global reports old/new bytes and the writer.
     let id = bp["id"].as_u64().unwrap();
@@ -291,7 +307,7 @@ async fn breakpoints_and_steps_in_worker_threads_then_clean_exit() {
         assert!(text(&reason["location"]).starts_with("bump"), "{stop}");
         let regs = tool(&state, "get_regs", json!({})).await;
         assert_eq!(regs["tid"].as_i64(), Some(tid));
-        let bt = tool(&state, "backtrace", json!({})).await;
+        let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
         let syms: Vec<&str> = bt["frames"]
             .as_array()
             .unwrap()

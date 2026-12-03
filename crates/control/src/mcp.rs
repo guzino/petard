@@ -435,10 +435,13 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "backtrace",
-            "description": "Call stack of the stopped target: each frame's pc with symbol+off (file:line). Unwinds with .eh_frame rules, falling back to frame pointers.",
+            "description": "Call stack of the stopped target, one line per frame: `#n pc symbol+off (file:line)`. Unwinds with .eh_frame rules, falling back to frame pointers. Pass detail=true for per-frame objects (pc, sp, symbol, file, line, unwind method).",
             "inputSchema": {
                 "type": "object",
-                "properties": { "max_frames": { "type": "integer", "default": 32 } }
+                "properties": {
+                    "max_frames": { "type": "integer", "default": 32 },
+                    "detail": { "type": "boolean", "default": false }
+                }
             }
         },
         {
@@ -1003,7 +1006,8 @@ pub(crate) async fn call_tool_with_meta(
                     .get("max_frames")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(32) as usize;
-                app.session.backtrace(max)
+                let detail = args.get("detail").and_then(|v| v.as_bool()).unwrap_or(false);
+                app.session.backtrace(max, detail)
             }
             "lookup_symbol" => {
                 let query = args

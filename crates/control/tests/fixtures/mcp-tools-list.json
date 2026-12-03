@@ -282,9 +282,13 @@
       "name": "select_thread"
     },
     {
-      "description": "Call stack of the stopped target: each frame's pc with symbol+off (file:line). Unwinds with .eh_frame rules, falling back to frame pointers.",
+      "description": "Call stack of the stopped target, one line per frame: `#n pc symbol+off (file:line)`. Unwinds with .eh_frame rules, falling back to frame pointers. Pass detail=true for per-frame objects (pc, sp, symbol, file, line, unwind method).",
       "inputSchema": {
         "properties": {
+          "detail": {
+            "default": false,
+            "type": "boolean"
+          },
           "max_frames": {
             "default": 32,
             "type": "integer"
