@@ -197,6 +197,7 @@ fn draw_change_unit_row(
 ) {
     let width = ui.available_width().max(120.0);
     let (rect, row_resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
+    crate::shell::paint_row_focus(ui, &row_resp);
     if !ui.is_rect_visible(rect) {
         return;
     }

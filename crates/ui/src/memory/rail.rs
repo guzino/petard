@@ -198,6 +198,7 @@ fn section_header(
     report: &mut MemoryLayoutReport,
 ) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click());
+    shell::paint_row_focus(ui, &resp);
     report.record("rail", col_rect, rect);
     let hovered = resp.hovered();
     if ui.is_rect_visible(rect) {
@@ -331,6 +332,7 @@ fn draw_regions_section(
             let expanded = state.expanded_groups.contains(&group.key);
             let (row_rect, row_resp) =
                 ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+            shell::paint_row_focus(ui, &row_resp);
             report.record("rail", col_rect, row_rect);
             let hovered = row_resp.hovered();
             if ui.is_rect_visible(row_rect) {
@@ -475,6 +477,7 @@ fn draw_region_segment_row(
 ) {
     let selected = matches!(&state.selection, MemorySelection::Region(id) if id == &seg.id);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click());
+    shell::paint_row_focus(ui, &resp);
     report.record("rail", col_rect, rect);
     let hovered = resp.hovered();
     if ui.is_rect_visible(rect) {
@@ -685,6 +688,7 @@ fn draw_op_row(
     let selected = matches!(&state.selection, MemorySelection::Op(k) if k == &op.key)
         || (op.kind == MemoryOpKind::Gate && state.selection == MemorySelection::PendingGate);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+    shell::paint_row_focus(ui, &resp);
     report.record("rail", col_rect, rect);
     let hovered = resp.hovered();
     let accent = match op.kind {
@@ -978,6 +982,7 @@ fn draw_guards_section(
         };
         let selected = matches!(&state.selection, MemorySelection::Guard(id) if id == &g.id);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+        shell::paint_row_focus(ui, &resp);
         let x_rect = g.memory.as_ref().map(|_| {
             Rect::from_min_size(
                 Pos2::new(rect.right() - 19.0, rect.center().y - 7.5),

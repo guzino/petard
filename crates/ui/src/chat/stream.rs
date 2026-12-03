@@ -207,6 +207,8 @@ pub struct StreamState {
     pub active_model_label: String,
     /// Find in this transcript (Ctrl+F, #273).
     pub find: super::find::FindState,
+    /// Middle-click autoscroll is driving the transcript (it turns stick-to-bottom off).
+    pub autoscrolling: bool,
 }
 
 impl Default for StreamState {
@@ -245,6 +247,7 @@ impl Default for StreamState {
             selection_popover: SelectionPopoverState::default(),
             active_model_label: String::new(),
             find: super::find::FindState::default(),
+            autoscrolling: false,
         }
     }
 }
@@ -706,7 +709,8 @@ pub fn show(
         } else {
             egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
         })
-        .stick_to_bottom(explicit_scroll.is_none() && !state.rail.dragging);
+        // Middle-click autoscroll moves the offset itself: sticking would snap it back.
+        .stick_to_bottom(explicit_scroll.is_none() && !state.rail.dragging && !state.autoscrolling);
     if let Some(target_y) = explicit_scroll {
         area = area.vertical_scroll_offset(target_y.max(0.0));
         state.pin_to_bottom = false;
@@ -1044,6 +1048,10 @@ pub fn show(
             },
         )
         .inner;
+    state.autoscrolling = crate::shell::middle_autoscroll(ui, &out);
+    if state.autoscrolling {
+        state.pin_to_bottom = false;
+    }
 
     if state.reveal.has_active() {
         ui.ctx().request_repaint_after(REVEAL_REPAINT);
@@ -5044,5 +5052,76 @@ SECRET_DETAIL_LINE",
         );
         assert!(!state.find.open);
         assert_eq!(super::super::find::term(&ctx), None);
+    }
+
+    #[test]
+    fn middle_click_autoscrolls_up_from_the_pinned_tail() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut state = StreamState::default();
+        let msgs: Vec<ChatMessage> = (0..60)
+            .map(|i| {
+                let mut m = ChatMessage::local("assistant", &format!("turn {i} has some text"));
+                m.id = (i + 1) as u64;
+                m
+            })
+            .collect();
+        let mut time = 0.0;
+        let mut run = |events: Vec<egui::Event>, state: &mut StreamState| {
+            time += 1.0 / 60.0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 400.0))),
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            &msgs,
+                            StreamGeom {
+                                col_w: 760.0,
+                                side_pad: 50.0,
+                            },
+                            state,
+                        );
+                    });
+                },
+            );
+        };
+        for _ in 0..4 {
+            run(Vec::new(), &mut state);
+        }
+        assert!(state.pin_to_bottom);
+        let bottom = state.last_offset;
+        let anchor = Pos2::new(400.0, 250.0);
+        let mid = |pressed| egui::Event::PointerButton {
+            pos: anchor,
+            button: egui::PointerButton::Middle,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(vec![egui::Event::PointerMoved(anchor)], &mut state);
+        run(vec![mid(true)], &mut state);
+        run(vec![mid(false)], &mut state);
+        run(
+            vec![egui::Event::PointerMoved(anchor - Vec2::new(0.0, 90.0))],
+            &mut state,
+        );
+        for _ in 0..30 {
+            run(Vec::new(), &mut state);
+        }
+        assert!(state.autoscrolling);
+        assert!(
+            state.last_offset < bottom - 100.0,
+            "scrolled up from the tail: {bottom} -> {}",
+            state.last_offset
+        );
+        assert!(!state.pin_to_bottom);
     }
 }

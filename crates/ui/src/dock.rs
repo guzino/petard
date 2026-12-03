@@ -248,6 +248,7 @@ pub fn draw_rail(
         for tab in DockTab::ALL {
             let b = badges(tab);
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(RAIL_BUTTON), Sense::click());
+            shell::paint_row_focus(ui, &resp);
             let hovered = resp.hovered();
             if ui.is_rect_visible(rect) {
                 let p = ui.painter();
@@ -323,6 +324,7 @@ pub fn draw_tab_strip(
                 let w = 10.0 + 16.0 + 6.0 + text_w + if has_dot { 12.0 } else { 0.0 } + 10.0;
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(w, shell::CONTROL_HEIGHT), Sense::click());
+                shell::paint_row_focus(ui, &resp);
                 let hovered = resp.hovered();
                 if ui.is_rect_visible(rect) {
                     let p = ui.painter();
