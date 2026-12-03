@@ -1422,6 +1422,77 @@ pub fn send_message_with_meta(
         .ok();
 }
 
+/// The `POST /chat` body for Retry (`message: None`) or edit-and-resend (#269).
+pub fn resend_body(rewind_to: u64, message: Option<&str>) -> Value {
+    let mut body = json!({ "rewind_to": rewind_to });
+    if let Some(m) = message {
+        body["message"] = json!(m);
+    }
+    body
+}
+
+/// Shows a resend at once: the prompt and everything after it give way to the prompt as it
+/// goes out again and a placeholder response. `false` when the prompt is not in the chat.
+pub fn rewind_locally(state: &mut ChatState, rewind_to: u64, message: Option<&str>) -> bool {
+    let Some(at) = state
+        .messages
+        .iter()
+        .position(|m| m.id == rewind_to)
+        .filter(|_| rewind_to > 0)
+    else {
+        return false;
+    };
+    let old = state.messages.split_off(at).swap_remove(0);
+    let mut user_msg = ChatMessage::local("user", message.unwrap_or(&old.text));
+    user_msg.reply_to = old.reply_to;
+    user_msg.selection = old.selection;
+    user_msg.attachments = old.attachments;
+    state.messages.push(user_msg);
+    state
+        .messages
+        .push(ChatMessage::local("assistant", SENDING_PLACEHOLDER));
+    true
+}
+
+/// Retry (`message: None`) or edit-and-resend a prompt (#269): `POST /chat` with
+/// `rewind_to`. A refused edit goes back to the composer as a draft.
+pub fn resend(slot: Arc<Mutex<ChatState>>, rewind_to: u64, message: Option<String>) {
+    let message = message
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+    std::thread::Builder::new()
+        .name("petard-chat-resend".into())
+        .spawn(move || {
+            if let Ok(mut g) = slot.lock() {
+                g.sending = true;
+                g.action_error = None;
+                g.rejected_draft = None;
+                rewind_locally(&mut g, rewind_to, message.as_deref());
+            }
+            let body = resend_body(rewind_to, message.as_deref());
+            let result = post_once("/api/chat", "/chat", Some(body));
+            if let Ok(mut g) = slot.lock() {
+                g.sending = false;
+                let refused = match result {
+                    Ok((code, value)) => {
+                        apply_action(&mut g, code, value);
+                        code >= 400
+                    }
+                    Err(e) => {
+                        g.action_error = Some(format!("send failed: {e}"));
+                        true
+                    }
+                };
+                if refused {
+                    g.rejected_draft = message.clone();
+                }
+            }
+            // The host's thread replaces the local one either way.
+            refresh_chat(&slot);
+        })
+        .ok();
+}
+
 /// How the host answered `POST /chat/steer`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SteerResult {
@@ -1523,6 +1594,7 @@ pub fn steer(slot: Arc<Mutex<ChatState>>, message: String, turn_id: String) {
 fn rejection_text(error: &str) -> String {
     match error {
         "turn_busy" => "The agent is busy with a turn; message not sent.".into(),
+        "rewind_target_not_found" => "That prompt is no longer in the chat; nothing sent.".into(),
         other => other.to_string(),
     }
 }
@@ -1999,6 +2071,54 @@ mod tests {
             serde_json::from_value(json!({ "role": "user", "text": "x", "kind": "steer" }))
                 .unwrap();
         assert_eq!(legacy_msg.status.as_deref(), Some("steer"));
+    }
+
+    /// Retry / edit-and-resend (#269): the body names the prompt, and the chat shows the
+    /// resend at once in place of the prompt and everything after it.
+    #[test]
+    fn resend_rewinds_the_local_thread() {
+        assert_eq!(resend_body(7, None), json!({ "rewind_to": 7 }));
+        assert_eq!(
+            resend_body(7, Some("uno")),
+            json!({ "rewind_to": 7, "message": "uno" })
+        );
+        let mut state = ChatState::default();
+        for (id, role, text) in [
+            (1, "user", "one"),
+            (2, "assistant", "a"),
+            (3, "user", "two"),
+        ] {
+            let mut m = ChatMessage::local(role, text);
+            m.id = id;
+            if id == 1 {
+                m.reply_to = Some(ChatReplyQuote {
+                    author: "Petard".into(),
+                    snippet: "earlier".into(),
+                    msg_id: None,
+                });
+            }
+            state.messages.push(m);
+        }
+        assert!(
+            !rewind_locally(&mut state, 9, None),
+            "an unknown prompt changes nothing"
+        );
+        assert_eq!(state.messages.len(), 3);
+        assert!(rewind_locally(&mut state, 1, Some("uno")));
+        let shown: Vec<_> = state
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.text.as_str()))
+            .collect();
+        assert_eq!(shown, [("user", "uno"), ("assistant", SENDING_PLACEHOLDER)]);
+        assert!(
+            state.messages[0].reply_to.is_some(),
+            "the prompt keeps its reply quote"
+        );
+        assert!(
+            !rewind_locally(&mut state, 0, None),
+            "a local echo has no host id"
+        );
     }
 
     #[test]

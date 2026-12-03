@@ -4829,3 +4829,117 @@ async fn polling_wait_agents_is_not_a_stall() {
         "no stall warning for polling"
     );
 }
+
+/// Retry and edit-and-resend (#269): `rewind_to` drops that prompt and everything after it,
+/// then the turn runs again; the model never sees the dropped turns.
+#[tokio::test]
+async fn chat_rewind_retries_and_edits_a_prompt() {
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let reply = |text: &str| provider::ScriptStep {
+        text: Some(text.into()),
+        ..Default::default()
+    };
+    let steps = vec![
+        reply("first answer"),
+        reply("second answer"),
+        reply("retried answer"),
+        reply("edited answer"),
+    ];
+    let model_cfg = ModelConfig::scripted(steps);
+    let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
+    st.surface_url = surface_url;
+    st.project = Some(c0_chat_project("rewind"));
+    let state = Arc::new(Mutex::new(st));
+
+    let wait_turns = |n: u64| {
+        let state = Arc::clone(&state);
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                {
+                    let st = state.lock().await;
+                    if st.turns_completed >= n && st.turn.is_none() {
+                        return;
+                    }
+                }
+                assert!(Instant::now() < deadline, "turn {n} never finished");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    let users = |st: &HostState| -> Vec<String> {
+        st.chat
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.text.clone())
+            .collect()
+    };
+
+    let (c, one) = handle_chat_post(&state, &json!({ "message": "one" })).await;
+    assert_eq!(c, 200, "{one}");
+    wait_turns(1).await;
+    let (c, two) = handle_chat_post(&state, &json!({ "message": "two" })).await;
+    assert_eq!(c, 200, "{two}");
+    wait_turns(2).await;
+    let one_id = one["message_id"].as_u64().unwrap();
+    let two_id = two["message_id"].as_u64().unwrap();
+
+    // Only a user prompt in the thread can be rewound to.
+    let asst = two["assistant_message_id"].as_u64().unwrap();
+    for bad in [asst, 9999] {
+        let (c, b) = handle_chat_post(&state, &json!({ "rewind_to": bad })).await;
+        assert_eq!(c, 404, "{b}");
+        assert_eq!(b["error"], "rewind_target_not_found");
+    }
+    assert_eq!(
+        users(&*state.lock().await),
+        ["one", "two"],
+        "a refused rewind keeps the thread"
+    );
+
+    // Retry: the last prompt again, as written.
+    let (c, b) = handle_chat_post(&state, &json!({ "rewind_to": two_id })).await;
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(b["rewound_messages"], 2);
+    wait_turns(3).await;
+    {
+        let st = state.lock().await;
+        assert_eq!(users(&st), ["one", "two"]);
+        let last = st.chat.last().unwrap();
+        assert_eq!(last.text, "retried answer");
+        assert!(!st.chat.iter().any(|m| m.text == "second answer"));
+    }
+
+    // Edit and resend an earlier prompt: the later turns leave the thread.
+    let (c, b) = handle_chat_post(&state, &json!({ "rewind_to": one_id, "message": "uno" })).await;
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(b["rewound_messages"], 4);
+    wait_turns(4).await;
+    {
+        let st = state.lock().await;
+        assert_eq!(users(&st), ["uno"]);
+        assert_eq!(st.chat.last().unwrap().text, "edited answer");
+    }
+
+    let log = model_cfg.script_log_snapshot();
+    let said = |i: usize, s: &str| {
+        log[i]
+            .iter()
+            .filter(|m| m.content.as_deref().is_some_and(|c| c.contains(s)))
+            .count()
+    };
+    assert_eq!(
+        said(2, "second answer"),
+        0,
+        "Retry never replays the dropped answer"
+    );
+    assert_eq!(said(2, "first answer"), 1);
+    assert_eq!(
+        said(3, "first answer"),
+        0,
+        "an edit replays nothing after its prompt"
+    );
+    assert_eq!(said(3, "two"), 0);
+    assert_eq!(said(3, "uno"), 1);
+}

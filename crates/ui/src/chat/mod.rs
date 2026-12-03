@@ -614,6 +614,7 @@ pub fn draw_agents_page(
                     }
                 } else {
                     view.stream.turn_continuing = busy;
+                    view.stream.rewind_ready = ready && !busy && !chat.sending;
                     stream::show(
                         ui,
                         t,
@@ -689,6 +690,9 @@ pub fn draw_agents_page(
             }
             stream::StreamAction::Toast(msg) => {
                 view.post(ActivityKind::Done, msg);
+            }
+            stream::StreamAction::Resend { rewind_to, message } => {
+                client::resend(Arc::clone(slot), rewind_to, message);
             }
         }
     }
