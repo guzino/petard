@@ -14,6 +14,7 @@ pub mod chips;
 pub mod client;
 pub mod composer;
 pub mod diag;
+pub mod find;
 pub mod gate_card;
 pub mod header;
 pub mod layout;

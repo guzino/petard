@@ -205,6 +205,8 @@ pub struct StreamState {
     pub selection_popover: SelectionPopoverState,
     /// Active model name fallback shown on assistant headers when `msg.model` is absent.
     pub active_model_label: String,
+    /// Find in this transcript (Ctrl+F, #273).
+    pub find: super::find::FindState,
 }
 
 impl Default for StreamState {
@@ -242,6 +244,7 @@ impl Default for StreamState {
             image_cache: ArtifactImageCache::default(),
             selection_popover: SelectionPopoverState::default(),
             active_model_label: String::new(),
+            find: super::find::FindState::default(),
         }
     }
 }
@@ -669,6 +672,30 @@ pub fn show(
         (s_rect, r_rect)
     };
 
+    // Find (#273): Ctrl+F opens the bar; typing jumps to the first match; the renderers
+    // highlight the term while this transcript draws.
+    if !crate::shortcuts::is_modal_open(ui.ctx())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+    {
+        state.find.open = true;
+        state.find.focus = true;
+    }
+    let find_hits = state
+        .find
+        .term()
+        .map(|q| super::find::matches(messages, q))
+        .unwrap_or_default();
+    let find_query = state.find.term().unwrap_or("").to_lowercase();
+    let mut find_goto = false;
+    if state.find.seen.0 != find_query {
+        state.find.current = 0;
+        find_goto = !find_hits.is_empty();
+    } else if state.find.current >= find_hits.len() {
+        state.find.current = 0;
+    }
+    state.find.seen = (find_query, messages.len());
+    super::find::set_term(ui.ctx(), state.find.term());
+
     let jump = std::mem::take(&mut state.jump_requested);
     let explicit_scroll = state.pending_scroll_y.take();
     let mut area = egui::ScrollArea::vertical()
@@ -1077,6 +1104,41 @@ pub fn show(
         }
     }
 
+    // Find bar over the top-right of the transcript.
+    if state.find.open {
+        let bar = Rect::from_min_size(
+            Pos2::new(
+                (scroll_rect.right() - super::find::BAR_W - 12.0).max(scroll_rect.left()),
+                scroll_rect.top() + 8.0,
+            ),
+            Vec2::new(super::find::BAR_W, super::find::BAR_H),
+        );
+        let n = find_hits.len();
+        match super::find::draw_bar(ui, t, bar, &mut state.find, n) {
+            Some(super::find::FindStep::Close) => {
+                state.find.open = false;
+                super::find::set_term(ui.ctx(), None);
+            }
+            Some(super::find::FindStep::Next) if n > 0 => {
+                state.find.current = (state.find.current + 1) % n;
+                find_goto = true;
+            }
+            Some(super::find::FindStep::Prev) if n > 0 => {
+                state.find.current = (state.find.current + n - 1) % n;
+                find_goto = true;
+            }
+            _ => {}
+        }
+    }
+    if let Some(&idx) = find_hits.get(state.find.current).filter(|_| find_goto) {
+        state.selection_popover.dismiss();
+        state.pending_scroll_y = Some((msg_top_y(state, messages, idx) - 14.0).max(0.0));
+        state.pin_to_bottom = false;
+        state.rail.trigger_flash(idx);
+        ui.ctx().request_repaint();
+    }
+    super::find::set_term(ui.ctx(), None);
+
     // Floating selection popover (`↩ Reply` / `Copy`).
     let sel_out = popups::show_selection_popover(ui.ctx(), &mut state.selection_popover);
     if let Some((author, snippet, msg_id)) = sel_out.reply_quote {
@@ -1108,6 +1170,21 @@ pub fn show(
         state.request_jump();
         ui.ctx().request_repaint();
     }
+}
+
+/// Content y of message `target` from the measured (or estimated) heights before it.
+fn msg_top_y(state: &StreamState, messages: &[ChatMessage], target: usize) -> f32 {
+    messages[..target.min(messages.len())]
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            state
+                .measured_heights
+                .get(&msg_key(idx, m))
+                .copied()
+                .unwrap_or(DEFAULT_EST_MSG_H + TURN_GAP)
+        })
+        .sum()
 }
 
 fn msg_key(idx: usize, msg: &ChatMessage) -> String {
@@ -1460,17 +1537,7 @@ fn user_message(
                                 .enumerate()
                                 .position(|(idx, m)| msg_key(idx, m) == target_id)
                             {
-                                let y: f32 = all_messages[..target_idx]
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(idx, m)| {
-                                        state
-                                            .measured_heights
-                                            .get(&msg_key(idx, m))
-                                            .copied()
-                                            .unwrap_or(DEFAULT_EST_MSG_H + TURN_GAP)
-                                    })
-                                    .sum();
+                                let y = msg_top_y(state, all_messages, target_idx);
                                 state.pending_scroll_y = Some((y - 14.0).max(0.0));
                                 state.rail.trigger_flash(target_idx);
                             }
@@ -1614,6 +1681,7 @@ fn user_message(
                                 ..Default::default()
                             },
                         );
+                        crate::chat::find::highlight_active(ui.ctx(), &mut job);
                         ui.add(Label::new(job).wrap());
                     });
                 })
@@ -4807,5 +4875,136 @@ SECRET_DETAIL_LINE",
                 "scrim must cover the column"
             );
         }
+    }
+
+    #[test]
+    fn ctrl_f_finds_highlights_and_steps_through_matches() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut state = StreamState::default();
+        let msgs: Vec<ChatMessage> = (0..40)
+            .map(|i| {
+                let text = match i {
+                    3 => "the heap is corrupt".to_string(),
+                    25 => "user asks about the Heap".to_string(),
+                    31 => "heap fixed; heap verified".to_string(),
+                    _ => format!("turn {i} says nothing"),
+                };
+                let role = if i == 25 { "user" } else { "assistant" };
+                let mut m = ChatMessage::local(role, &text);
+                m.id = (i + 1) as u64;
+                m
+            })
+            .collect();
+        let mut frame_no = 0u32;
+        let mut run = |events: Vec<egui::Event>, state: &mut StreamState| {
+            frame_no += 1;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 400.0))),
+                    time: Some(f64::from(frame_no) / 60.0),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            &msgs,
+                            StreamGeom {
+                                col_w: 760.0,
+                                side_pad: 50.0,
+                            },
+                            state,
+                        );
+                    });
+                },
+            )
+        };
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        run(Vec::new(), &mut state);
+        run(
+            vec![key(egui::Key::F, egui::Modifiers::COMMAND)],
+            &mut state,
+        );
+        assert!(state.find.open, "Ctrl+F opens find");
+        run(Vec::new(), &mut state);
+        run(vec![egui::Event::Text("HEAP".into())], &mut state);
+        assert_eq!(state.find.query, "HEAP", "the query box has focus");
+        // Typing jumps to the first match (message 3).
+        let out = run(Vec::new(), &mut state);
+        assert_eq!(state.find.current, 0);
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|s| s == "1 of 4"), "{texts:?}");
+        // Once the jump lands, the matched run is painted with the match background.
+        run(Vec::new(), &mut state);
+        let out = run(Vec::new(), &mut state);
+        let highlighted = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Text(ts) => ts.galley.job.sections.iter().any(|sec| {
+                sec.format.background == super::super::find::MATCH_BG
+                    && ts.galley.job.text[sec.byte_range.clone()].eq_ignore_ascii_case("heap")
+            }),
+            _ => false,
+        });
+        let dbg: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(ts) if ts.galley.text().to_lowercase().contains("heap") => {
+                    Some(format!(
+                        "{:?} {:?}",
+                        ts.galley.text(),
+                        ts.galley
+                            .job
+                            .sections
+                            .iter()
+                            .map(|s| (s.byte_range.clone(), s.format.background))
+                            .collect::<Vec<_>>()
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(highlighted, "a match is highlighted: {dbg:?}");
+
+        // Enter steps forward and scrolls to that message; it wraps after the last match.
+        for want in [1, 2, 3, 0] {
+            run(
+                vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+                &mut state,
+            );
+            assert_eq!(state.find.current, want);
+            run(Vec::new(), &mut state);
+        }
+        // Shift+Enter steps back (wrapping to the last match).
+        run(
+            vec![key(egui::Key::Enter, egui::Modifiers::SHIFT)],
+            &mut state,
+        );
+        assert_eq!(state.find.current, 3);
+        assert!(!state.pin_to_bottom, "jumping unpins the view");
+        // Esc closes and stops highlighting.
+        run(Vec::new(), &mut state);
+        run(
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+            &mut state,
+        );
+        assert!(!state.find.open);
+        assert_eq!(super::super::find::term(&ctx), None);
     }
 }
