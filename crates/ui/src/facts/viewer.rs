@@ -488,12 +488,38 @@ fn draw_item_header(
         }
     });
 
-    ui.label(
-        RichText::new(&item.rel_path)
-            .monospace()
-            .size(11.0)
-            .color(t.muted),
-    );
+    draw_path_line(ui, t, &item.rel_path, actions);
+}
+
+/// The repo-relative path under a detail header, with Copy path and Show in Explorer.
+fn draw_path_line(ui: &mut Ui, t: &Tokens, rel_path: &str, actions: &mut Vec<FactsAction>) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add(
+            egui::Label::new(
+                RichText::new(rel_path)
+                    .monospace()
+                    .size(11.0)
+                    .color(t.muted),
+            )
+            .truncate(),
+        );
+        path_buttons(ui, t, rel_path, actions);
+    });
+}
+
+/// Copy path and Show in Explorer for a repo-relative file.
+fn path_buttons(ui: &mut Ui, t: &Tokens, rel_path: &str, actions: &mut Vec<FactsAction>) {
+    if crate::shell::themed_icon_button(ui, t, "Copy path", true, |p, c, col| {
+        crate::chat::palette::paint_glyph_icon(p, c, crate::chat::palette::GlyphIcon::Copy, col)
+    })
+    .clicked()
+    {
+        ui.ctx().copy_text(rel_path.to_string());
+    }
+    if crate::shell::themed_ghost_button(ui, t, "Show in Explorer", true).clicked() {
+        actions.push(FactsAction::RevealPath(rel_path.to_string()));
+    }
 }
 
 /// Markdown files render as documents in the preview; other files (`.cursorrules`, ...)
@@ -691,6 +717,7 @@ fn draw_detected_detail(
         badge_pill(ui, t.amber.gamma_multiply(0.18), t.amber, "Detected");
         badge_pill(ui, t.bg_elevated, t.muted, det.origin.badge());
         badge_pill(ui, t.bg_elevated, t.muted, det.suggested_kind.label());
+        path_buttons(ui, t, &det.rel_path, actions);
     });
 
     ui.add_space(6.0);

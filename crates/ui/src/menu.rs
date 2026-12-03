@@ -14,7 +14,8 @@ use eframe::egui::{
     Response, Sense, Stroke, Ui, Vec2, WidgetInfo, WidgetType,
 };
 use egui_material_icons::icons::{
-    ICON_ADD, ICON_EXIT_TO_APP, ICON_FOLDER_OPEN, ICON_HISTORY, ICON_LOGOUT, ICON_PUSH_PIN,
+    ICON_ADD, ICON_EXIT_TO_APP, ICON_FOLDER_OPEN, ICON_HISTORY, ICON_KEYBOARD, ICON_LOGOUT,
+    ICON_PUSH_PIN,
 };
 
 pub const MENU_POPUP_ID: &str = "petard_app_menu";
@@ -36,6 +37,7 @@ pub enum MenuItem {
     OpenRecent,
     CloseProject,
     Settings,
+    KeyboardShortcuts,
     Exit,
 }
 
@@ -47,6 +49,8 @@ pub enum AppMenuAction {
     ClearRecents,
     CloseProject,
     OpenSettings,
+    /// Settings on its Shortcuts page.
+    ShowShortcuts,
     Exit,
 }
 
@@ -153,6 +157,16 @@ pub fn rows(g: &MenuGates) -> Vec<MenuRow> {
             true,
             "",
             true,
+        ),
+        row(
+            MenuItem::KeyboardShortcuts,
+            "Keyboard Shortcuts",
+            "F1",
+            Key::K,
+            RowIcon::Glyph(ICON_KEYBOARD),
+            true,
+            "",
+            false,
         ),
         row(
             MenuItem::Exit,
@@ -283,6 +297,7 @@ impl AppMenuState {
             MenuItem::OpenProject => AppMenuAction::OpenProject,
             MenuItem::CloseProject => AppMenuAction::CloseProject,
             MenuItem::Settings => AppMenuAction::OpenSettings,
+            MenuItem::KeyboardShortcuts => AppMenuAction::ShowShortcuts,
             MenuItem::Exit => AppMenuAction::Exit,
         };
         self.close(ctx);
@@ -635,6 +650,7 @@ mod tests {
                 ("Open Recent", ""),
                 ("Close Project", "Ctrl+Shift+W"),
                 ("Settings", "Ctrl+,"),
+                ("Keyboard Shortcuts", "F1"),
                 ("Exit", "Alt+F4"),
             ]
         );
@@ -642,7 +658,7 @@ mod tests {
             assert!(r.label.is_ascii() && r.shortcut.is_ascii() && r.disabled_reason.is_ascii());
         }
         let separators: Vec<bool> = entry.iter().map(|r| r.separator_before).collect();
-        assert_eq!(separators, [false, false, false, true, true, true]);
+        assert_eq!(separators, [false, false, false, true, true, false, true]);
 
         let close = row(&entry, MenuItem::CloseProject);
         assert!(!close.enabled, "Close Project is disabled on Entry");
@@ -675,6 +691,7 @@ mod tests {
             assert!(!row(&busy, item).enabled, "{item:?} waits for the overlay");
         }
         assert!(row(&busy, MenuItem::Settings).enabled);
+        assert!(row(&busy, MenuItem::KeyboardShortcuts).enabled);
         assert!(row(&busy, MenuItem::Exit).enabled);
     }
 
@@ -688,9 +705,9 @@ mod tests {
             "skips Open Recent and Close Project"
         );
         assert_eq!(step(&r, Some(4), -1), Some(1));
-        assert_eq!(step(&r, Some(5), 1), Some(0), "wraps forward");
-        assert_eq!(step(&r, Some(0), -1), Some(5), "wraps backward");
-        assert_eq!(last_enabled(&r), Some(5));
+        assert_eq!(step(&r, Some(6), 1), Some(0), "wraps forward");
+        assert_eq!(step(&r, Some(0), -1), Some(6), "wraps backward");
+        assert_eq!(last_enabled(&r), Some(6));
 
         let ctx = egui::Context::default();
         let mut state = AppMenuState::default();
@@ -721,6 +738,16 @@ mod tests {
             got = handle_keys(ctx, &mut state, &r, &[]);
         });
         assert_eq!(got, Some(AppMenuAction::Exit));
+
+        frame(&ctx, vec![], |ctx| state.open(ctx, &r, false));
+        frame(&ctx, vec![key(Key::K)], |ctx| {
+            got = handle_keys(ctx, &mut state, &r, &[]);
+        });
+        assert_eq!(
+            got,
+            Some(AppMenuAction::ShowShortcuts),
+            "K opens Keyboard Shortcuts"
+        );
     }
 
     #[test]
