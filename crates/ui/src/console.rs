@@ -162,8 +162,17 @@ pub fn draw_console(
         ui.memory_mut(|m| m.request_focus(filter_id()));
     }
 
-    let shown: Vec<(usize, &LogLine)> =
+    let matched_idx = console_flash
+        .as_ref()
+        .and_then(|f| bus.logs.iter().rposition(|l| f.matches(l)));
+    let mut shown: Vec<(usize, &LogLine)> =
         visible_lines(&bus.logs, state.cleared_at.as_ref(), &state.filter);
+    // A deep-linked evidence line shows while it flashes, even if the filter or Clear hides it.
+    if let Some(i) = matched_idx.filter(|_| flash_intensity > 0.0) {
+        if let Err(at) = shown.binary_search_by_key(&i, |(j, _)| *j) {
+            shown.insert(at, (i, &bus.logs[i]));
+        }
+    }
     let after_clear = visible_lines(&bus.logs, state.cleared_at.as_ref(), "").len();
 
     ui.horizontal(|ui| {
@@ -232,9 +241,6 @@ pub fn draw_console(
     });
     ui.add_space(6.0);
 
-    let matched_idx = console_flash
-        .as_ref()
-        .and_then(|f| bus.logs.iter().rposition(|l| f.matches(l)));
     let mut under_pointer: Option<(Rect, &LogLine)> = None;
 
     // Log flush on page bg - height is exact remaining so it cannot underlap footer.
@@ -492,7 +498,7 @@ mod tests {
             logs: logs(),
             ..Default::default()
         };
-        let mut flash = None;
+        let flash = std::cell::RefCell::new(None);
         let mut state = ConsoleViewState::default();
         let mut frame_no = 0u32;
         let mut run = |events: Vec<egui::Event>, state: &mut ConsoleViewState| {
@@ -507,7 +513,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        action = draw_console(ui, &t, &bus, &mut flash, state);
+                        action = draw_console(ui, &t, &bus, &mut flash.borrow_mut(), state);
                     });
                 },
             );
@@ -624,5 +630,15 @@ mod tests {
         }
         let (out, _) = run(Vec::new(), &mut state);
         assert!(text_at(&out, "Launch demo").is_some());
+
+        // An evidence deep link shows its line even when the filter would hide it.
+        state.filter = "chrome".into();
+        *flash.borrow_mut() = Some(ConsoleFlash::new("op-0002".into(), "read_memory".into()));
+        let (out, _) = run(Vec::new(), &mut state);
+        assert!(text_at(&out, "read_memory(addr=0x1000)").is_some());
+        assert!(
+            text_at(&out, "Launch demo").is_none(),
+            "the filter still applies"
+        );
     }
 }
