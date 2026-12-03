@@ -319,6 +319,8 @@ struct PetardApp {
     seen_project_creates: u64,
     /// Host project id the last status poll showed, so a newly opened one is recorded once.
     last_host_project: Option<String>,
+    /// Sandbox (`surface_key`) `last_host_project` belongs to.
+    last_host_surface: String,
     /// Close guard Stop result, written by its worker thread.
     stop_result: Arc<Mutex<Option<Result<(), String>>>>,
     /// `POST /api/project/close` result, written by its worker thread.
@@ -499,6 +501,7 @@ impl PetardApp {
             nav_request: None,
             seen_project_creates: 0,
             last_host_project: None,
+            last_host_surface: String::new(),
             stop_result: Arc::new(Mutex::new(None)),
             close_result: Arc::new(Mutex::new(None)),
             app_menu: menu::AppMenuState::default(),
@@ -1060,12 +1063,17 @@ impl PetardApp {
     /// Sandbox projects the host opened on its own (an agent's clone job, a switch the user did
     /// not follow) join Recent Projects the first time a poll shows them (#303).
     fn remember_host_project(&mut self, snap: &StatusSnapshot) {
+        let host = host_view(snap);
         let surface = self.surface_key();
+        // The same project id on another sandbox (local vs SSH) is a different entry.
+        if self.last_host_surface != surface {
+            self.last_host_project = None;
+            self.last_host_surface = surface.clone();
+        }
         let recents = &self.recents;
-        let new =
-            host_project_to_remember(&mut self.last_host_project, host_view(snap).project, |id| {
-                recents.find_host(id, &surface).is_some()
-            });
+        let new = host_project_to_remember(&mut self.last_host_project, host, |id| {
+            recents.find_host(id, &surface).is_some()
+        });
         if let Some(project) = new {
             self.upsert_recent_in_memory(&project, None);
             self.save_recents();
@@ -3127,10 +3135,15 @@ const NOT_POLLED: &str = "not polled yet";
 /// it from Recent Projects while it stays open does not bring it back.
 fn host_project_to_remember(
     last: &mut Option<String>,
-    current: Option<ProjectRef>,
+    host: HostView,
     known: impl Fn(&str) -> bool,
 ) -> Option<ProjectRef> {
-    let Some(project) = current else {
+    // A failed poll (timeout, host restart) says nothing about the open project: treating it
+    // as "closed" would re-add an entry the user removed on the next good poll.
+    if !host.polled || !host.reachable {
+        return None;
+    }
+    let Some(project) = host.project else {
         *last = None;
         return None;
     };
@@ -4428,27 +4441,45 @@ mod tests {
 
     #[test]
     fn host_opened_projects_are_remembered_once() {
-        let p = |id: &str| {
+        let project = |id: &str| {
             Some(ProjectRef {
                 id: id.into(),
                 name: format!("{id}-name"),
             })
+        };
+        let p = |id: &str| HostView {
+            polled: true,
+            reachable: true,
+            project: project(id),
+        };
+        let closed = HostView {
+            polled: true,
+            reachable: true,
+            project: None,
+        };
+        let offline = HostView {
+            polled: true,
+            reachable: false,
+            project: None,
         };
         let mut last = None;
         let unknown = |_: &str| false;
         // An agent's clone job opens p1: recorded once, not on every poll.
         assert_eq!(
             host_project_to_remember(&mut last, p("p1"), unknown),
-            p("p1")
+            project("p1")
         );
+        assert_eq!(host_project_to_remember(&mut last, p("p1"), unknown), None);
+        // A failed poll is not a close: the user removed p1 meanwhile, it stays removed.
+        assert_eq!(host_project_to_remember(&mut last, offline, unknown), None);
         assert_eq!(host_project_to_remember(&mut last, p("p1"), unknown), None);
         // Already listed (opened from the desktop flow): nothing to add.
         assert_eq!(host_project_to_remember(&mut last, p("p2"), |_| true), None);
         // Closed, then opened again: seen afresh.
-        assert_eq!(host_project_to_remember(&mut last, None, unknown), None);
+        assert_eq!(host_project_to_remember(&mut last, closed, unknown), None);
         assert_eq!(
             host_project_to_remember(&mut last, p("p1"), unknown),
-            p("p1")
+            project("p1")
         );
     }
 
