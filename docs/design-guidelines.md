@@ -174,8 +174,10 @@ selectables, explicit ids on text inputs.
 | Code, paths, addresses, file viewer | monospace 11.5-12 pt, `CODE_TEXT` |
 | Durations, counts in rows | monospace 10.8 pt, `TEXT_MUTED` |
 
-Text truncates with ASCII `...` (tail) and the full value goes in the tooltip. Copy is plain
-English: "Opened ir.rs:12", not `petard.open_file("...")`.
+Text truncates with ASCII `...` (tail) and the full value goes in the tooltip. Where egui's own
+elision does the cut (`TextWrapping::overflow_character`, a single `char`, e.g. multi-row wrapped
+text), the `…` glyph is allowed instead. Copy is plain English: "Opened ir.rs:12", not
+`petard.open_file("...")`.
 
 ---
 
