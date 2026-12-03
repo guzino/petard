@@ -3247,13 +3247,83 @@ fn member_line(m: &Value) -> String {
     }
     if let Some(bits) = m["bit_size"].as_u64() {
         let from = m["bit_offset"].as_u64().unwrap_or(0);
-        s.push_str(&format!(" bits {from}..{}", from + bits));
+        s.push_str(&format!(" bits {from}..{} of the struct", from + bits));
     }
     if let Some(at) = m["addr_hex"].as_str() {
         s.push_str(&format!(" @{at}"));
     }
-    if let Some(v) = m["value"].as_u64() {
-        s.push_str(&format!(" = {v}"));
+    if let (Some(v), Some(n)) = (m["value"].as_u64(), m["size"].as_u64()) {
+        s.push_str(&format!(
+            " = {}",
+            typed_value(v, n, m["type"].as_str().unwrap_or(""))
+        ));
     }
     s
+}
+
+/// A little-endian scalar of `size` bytes shown by its C type: floats as floats, signed
+/// integers sign-extended, pointers in hex, everything else unsigned.
+fn typed_value(raw: u64, size: u64, ty: &str) -> String {
+    let t = ty.trim();
+    if t.ends_with('*') {
+        return format!("0x{raw:x}");
+    }
+    match (t, size) {
+        ("float", 4) => return format!("{}", f32::from_bits(raw as u32)),
+        ("double", 8) => return format!("{}", f64::from_bits(raw)),
+        _ => {}
+    }
+    let unsigned = t.contains("unsigned")
+        || t.starts_with("uint")
+        || t.starts_with("u_")
+        || matches!(
+            t,
+            "size_t" | "uintptr_t" | "bool" | "_Bool" | "u8" | "u16" | "u32" | "u64"
+        );
+    let signed = !unsigned
+        && (t.starts_with("int")
+            || t.starts_with("signed")
+            || matches!(
+                t,
+                "char"
+                    | "short"
+                    | "long"
+                    | "long long"
+                    | "long int"
+                    | "short int"
+                    | "ssize_t"
+                    | "intptr_t"
+                    | "ptrdiff_t"
+                    | "off_t"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+            ));
+    if signed && (1..=8).contains(&size) {
+        let shift = 64 - 8 * size as u32;
+        return format!("{}", ((raw << shift) as i64) >> shift);
+    }
+    format!("{raw}")
+}
+
+#[cfg(test)]
+mod typed_value_tests {
+    use super::typed_value;
+
+    #[test]
+    fn scalars_show_by_their_c_type() {
+        assert_eq!(typed_value(0xffff_fffb, 4, "int"), "-5");
+        assert_eq!(typed_value(0xfb, 1, "char"), "-5");
+        assert_eq!(typed_value(0xffff_fffb, 4, "unsigned int"), "4294967291");
+        assert_eq!(typed_value(0xffff_fffb, 4, "uint32_t"), "4294967291");
+        assert_eq!(typed_value(u64::MAX, 8, "int64_t"), "-1");
+        assert_eq!(typed_value(1.5f64.to_bits(), 8, "double"), "1.5");
+        assert_eq!(
+            typed_value(u64::from(2.25f32.to_bits()), 4, "float"),
+            "2.25"
+        );
+        assert_eq!(typed_value(0x5555_0000, 8, "struct node *"), "0x55550000");
+        assert_eq!(typed_value(7, 4, "enum color"), "7");
+    }
 }
