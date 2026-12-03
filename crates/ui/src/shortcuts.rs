@@ -131,7 +131,7 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
         scope: ShortcutScope::Global,
         chord: "Middle-click",
-        action: "Autoscroll the chat, Review diff or file viewer toward the pointer (hold: until release; click: until the next click or Esc)",
+        action: "Autoscroll the chat, Console, Review diff or file viewer toward the pointer (hold: until release; click: until the next click or Esc)",
     },
     // Transport
     ShortcutEntry {

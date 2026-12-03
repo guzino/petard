@@ -60,6 +60,8 @@ pub struct ConsoleViewState {
     cleared_at: Option<LogLine>,
     /// The line the open right-click menu acts on.
     menu_line: Option<LogLine>,
+    /// Middle-click autoscroll is driving the log (it turns stick-to-bottom off, #295).
+    autoscrolling: bool,
 }
 
 /// What a Console line asks the rest of the app to do.
@@ -254,9 +256,9 @@ pub fn draw_console(
             ui.set_min_height(log_h);
             ui.set_max_height(log_h);
             ui.set_clip_rect(ui.max_rect());
-            egui::ScrollArea::vertical()
+            let log_out = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .stick_to_bottom(matched_idx.is_none())
+                .stick_to_bottom(matched_idx.is_none() && !state.autoscrolling)
                 .id_salt("debugger_log_lines")
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -296,6 +298,7 @@ pub fn draw_console(
                         }
                     }
                 });
+            state.autoscrolling = crate::shell::middle_autoscroll(ui, &log_out);
 
             let region = under_pointer.map_or(Rect::NOTHING, |(r, _)| r);
             if ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(region) {
