@@ -2055,10 +2055,12 @@ pub fn empty_reply_error(finish_reason: &str, reasoning_tokens: Option<u32>) -> 
     format!("Model returned an empty reply (finish_reason={finish_reason}, reasoning_tokens={reasoning})")
 }
 
-/// Tools whose results verify a logic, counting or concurrency fix: hit counts, sweeps
-/// over inputs and test runs. No single memory write can prove such a fix (#315).
+/// Experiments that verify a logic, counting or concurrency fix: logged hit counts, sweeps
+/// over inputs and recorded test evidence. No single memory write can prove such a fix
+/// (#315). A plain `exec_test` run is not one: it routinely follows a wrong-constant fix
+/// too, which should still be proven live.
 fn verifies_logic(tool: &str) -> bool {
-    matches!(tool, "sweep" | "record_test" | "hit_summary" | "exec_test")
+    matches!(tool, "sweep" | "record_test" | "hit_summary")
 }
 
 /// Whether to remind the model to prove a fix with `write_memory` before promoting it:
@@ -3200,12 +3202,20 @@ mod tests {
         let tools: Vec<String> = vec!["launch".into(), "workspace_patch".into()];
         let gap = close_loop_gap(&tools, None).unwrap_or_default();
         assert!(gap.contains("without write_memory"), "{gap}");
-        for verify in ["sweep", "record_test", "hit_summary", "exec_test"] {
+        for verify in ["sweep", "record_test", "hit_summary"] {
             let tools: Vec<String> = vec!["launch".into(), verify.into(), "workspace_patch".into()];
             let gap = close_loop_gap(&tools, None).unwrap_or_default();
             assert!(!gap.contains("without write_memory"), "{verify}: {gap}");
             assert!(!super::live_proof_nudge_due(&tools), "{verify}");
         }
+        // A test run alone does not exempt a wrong-constant fix from the live proof.
+        let tools: Vec<String> = vec![
+            "launch".into(),
+            "workspace_patch".into(),
+            "exec_test".into(),
+            "project".into(),
+        ];
+        assert!(super::live_proof_nudge_due(&tools));
         // A live write already proved it: no reminder either.
         let tools: Vec<String> = vec![
             "attach".into(),

@@ -2475,8 +2475,8 @@ async fn model_turn_inner(
 
                 // Mid-turn: launched and promoted with no live memory proof yet.
                 if close_loop_nudges < 2 && !closed {
-                    // A logic or accounting fix verified by hit counts, sweeps or tests has
-                    // no live value to patch; do not push write_memory on it (#315).
+                    // A logic or accounting fix verified by hit counts, sweeps or recorded
+                    // tests has no live value to patch; do not push write_memory on it (#315).
                     if provider::live_proof_nudge_due(&turn_tools) {
                         tracing::info!("host mid-turn live-proof-before-promote nudge");
                         close_loop_nudges += 1;
