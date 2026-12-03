@@ -2241,6 +2241,17 @@ impl PetardApp {
         if activity::has_pending_reopen(ctx) {
             ws.nav = NavId::Agents;
         }
+        if let Some(path) = activity::take_reveal(ctx) {
+            if let Err(e) = chat::popups::reveal_project_file(
+                ws.chat_view.stream.workspace_root.as_deref(),
+                &path,
+            ) {
+                activity::post(
+                    ctx,
+                    activity::Activity::new(activity::ActivityKind::Warn, e),
+                );
+            }
+        }
         match bar_effect {
             TransportUiEffect::FocusComposer => {
                 ws.nav = NavId::Agents;

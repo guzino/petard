@@ -103,6 +103,8 @@ struct Feed {
     /// Newest last.
     entries: Vec<Activity>,
     reopen: Option<FileTarget>,
+    /// A file to show in the system file manager (resolved against the workspace by the app).
+    reveal: Option<String>,
 }
 
 fn feed_id() -> Id {
@@ -137,6 +139,16 @@ pub fn recent(ctx: &Context) -> Vec<Activity> {
 pub fn request_reopen(ctx: &Context, target: FileTarget) {
     with_feed(ctx, |feed| feed.reopen = Some(target));
     ctx.request_repaint();
+}
+
+/// Asks the app to show `path` in the system file manager.
+pub fn request_reveal(ctx: &Context, path: String) {
+    with_feed(ctx, |feed| feed.reveal = Some(path));
+    ctx.request_repaint();
+}
+
+pub fn take_reveal(ctx: &Context) -> Option<String> {
+    with_feed(ctx, |feed| feed.reveal.take())
 }
 
 pub fn has_pending_reopen(ctx: &Context) -> bool {
