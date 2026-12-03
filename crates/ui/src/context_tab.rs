@@ -95,6 +95,9 @@ pub struct ContextTabState {
     inflight: bool,
     fetched_at: Option<Instant>,
     tools_open: bool,
+    /// `(used tokens, auto-summarize limit)` from the host status every frame, so the
+    /// near-limit dot is live while the tab is hidden.
+    live: Option<(u64, Option<u64>)>,
 }
 
 impl ContextTabState {
@@ -107,7 +110,13 @@ impl ContextTabState {
                     self.view = Some(v);
                     self.error = None;
                 }
-                Err(e) => self.error = Some(e),
+                Err(e) => {
+                    // Without a project the old numbers describe nothing.
+                    if e.contains("no_project") {
+                        self.view = None;
+                    }
+                    self.error = Some(e);
+                }
             }
         }
         if !visible || self.inflight || self.fetched_at.is_some_and(|t| t.elapsed() < REFRESH) {
@@ -146,12 +155,23 @@ impl ContextTabState {
         self.fetched_at = None;
     }
 
-    /// The rail's attention dot: at [`NEAR_LIMIT_PERCENT`] of the auto-summarize limit.
+    /// The host status's request size and auto-summarize limit, as the composer meter
+    /// shows them.
+    pub fn set_live(&mut self, live: Option<(u64, Option<u64>)>) {
+        self.live = live;
+    }
+
+    /// The rail's attention dot: at [`NEAR_LIMIT_PERCENT`] of the auto-summarize limit. Reads
+    /// the live status, so it shows without opening the tab and clears after a summarize;
+    /// the last fetched view stands in only without a status.
     pub fn near_limit(&self) -> bool {
-        self.view
-            .as_ref()
-            .and_then(ContextView::limit_percent)
-            .is_some_and(|p| p >= NEAR_LIMIT_PERCENT)
+        let pct = match self.live {
+            Some((used, limit)) => limit
+                .filter(|l| *l > 0)
+                .map(|l| used.saturating_mul(100) / l),
+            None => self.view.as_ref().and_then(ContextView::limit_percent),
+        };
+        pct.is_some_and(|p| p >= NEAR_LIMIT_PERCENT)
     }
 }
 
@@ -483,6 +503,27 @@ mod tests {
         assert!(!s.near_limit());
         s.view.as_mut().unwrap().auto_summarize.enabled = false;
         assert_eq!(s.view.as_ref().unwrap().limit_percent(), None);
+
+        // The live status wins over the cached view: a hidden tab still lights the dot, and a
+        // summarize clears it without a refetch.
+        s.set_live(Some((NEAR_LIMIT_PERCENT * 1_000, Some(100_000))));
+        assert!(s.near_limit(), "exactly at the threshold");
+        s.set_live(Some((NEAR_LIMIT_PERCENT * 1_000 - 1, Some(100_000))));
+        assert!(!s.near_limit(), "just under it");
+        s.view.as_mut().unwrap().auto_summarize.enabled = true;
+        s.view.as_mut().unwrap().used_tokens = 690_000;
+        s.set_live(Some((10_000, Some(700_000))));
+        assert!(
+            !s.near_limit(),
+            "a stale near-limit view does not keep the dot"
+        );
+        s.set_live(Some((90_000, None)));
+        assert!(!s.near_limit(), "auto-summarize off");
+        let hidden = ContextTabState {
+            live: Some((680_000, Some(700_000))),
+            ..Default::default()
+        };
+        assert!(hidden.near_limit(), "never opened, still near the limit");
     }
 
     /// The tab at narrow, medium and wide dock widths: header, rows and footer fit and

@@ -2439,6 +2439,15 @@ impl PetardApp {
             .is_some();
 
         if let Ok(snap) = self.status.lock() {
+            // The near-limit dot follows the live request size, whether or not the tab shows.
+            self.review_view
+                .context
+                .set_live(snap.host.as_ref().map(|h| {
+                    (
+                        u64::from(h.context_used_tokens),
+                        h.auto_summarize.limit_tokens.map(u64::from),
+                    )
+                }));
             let project = snap.host.as_ref().and_then(|host| host.project.as_ref());
             self.review_view.github_backed = project
                 .and_then(|project| project.source.as_deref())
