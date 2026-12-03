@@ -638,6 +638,7 @@ fn draw_group_header(
 ) -> bool {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+    crate::shell::paint_row_focus(ui, &resp);
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         crate::icons::paint_chevron(
@@ -684,6 +685,7 @@ fn draw_item_row(
 ) -> egui::Response {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
+    crate::shell::paint_row_focus(ui, &resp);
     if ui.is_rect_visible(rect) {
         paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();
@@ -754,6 +756,7 @@ fn draw_detected_row(
 ) -> egui::Response {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
+    crate::shell::paint_row_focus(ui, &resp);
     if ui.is_rect_visible(rect) {
         paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();
@@ -785,6 +788,7 @@ fn draw_detected_row(
 fn draw_tool_row(ui: &mut Ui, t: &Tokens, tool: &ToolEntryDto, selected: bool) -> egui::Response {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
+    crate::shell::paint_row_focus(ui, &resp);
     if ui.is_rect_visible(rect) {
         paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();
@@ -831,6 +835,7 @@ fn draw_agent_row(
 ) -> egui::Response {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
+    crate::shell::paint_row_focus(ui, &resp);
     if ui.is_rect_visible(rect) {
         paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();
@@ -880,6 +885,7 @@ fn draw_mcp_row(
 ) -> egui::Response {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
+    crate::shell::paint_row_focus(ui, &resp);
     if ui.is_rect_visible(rect) {
         paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();

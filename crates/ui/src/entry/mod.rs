@@ -306,6 +306,7 @@ fn actions_column(
     }
 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::click());
+    shell::paint_row_focus(ui, &resp);
     let enabled = m.can_act();
     let resp = if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -399,6 +400,7 @@ fn action_row(
     busy_reason: &str,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ACTION_ROW_H), Sense::click());
+    shell::paint_row_focus(ui, &resp);
     let resp = if enabled {
         resp.on_hover_text(a.description)
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -483,6 +485,7 @@ fn compact_action_grid(
                 ui.id().with(("entry_action_cell", a.title)),
                 Sense::click(),
             );
+            shell::paint_row_focus(ui, &resp);
             let resp = if enabled {
                 resp.on_hover_text(a.description)
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -752,6 +755,7 @@ fn recent_row(
     let can_open = m.can_act() && reopenable && !missing;
     let subtitle = recents::subtitle(r, m.home);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+    shell::paint_row_focus(ui, &resp);
     let tip = format!(
         "{}\n{}\nOpened {}",
         r.name,
@@ -767,6 +771,20 @@ fn recent_row(
         shell::themed_context_menu(&resp, |ui| row_menu(ui, t, r, can_open, out));
     }
     let hovered = !m.is_opening() && ui.rect_contains_pointer(rect);
+    // Delete and P act on the focused row (Tab / arrow keys), else on the hovered one when
+    // nothing has keyboard focus (#292).
+    let keys_here = !m.is_opening()
+        && match ui.memory(|mem| mem.focused()) {
+            Some(_) => resp.has_focus(),
+            None => hovered,
+        };
+    if keys_here {
+        if ui.input(|i| i.key_pressed(Key::Delete) && i.modifiers.is_none()) {
+            out.push(EntryAction::Remove(r.id.clone()));
+        } else if ui.input(|i| i.key_pressed(Key::P) && i.modifiers.is_none()) {
+            out.push(EntryAction::SetPinned(r.id.clone(), !r.pinned));
+        }
+    }
 
     let p = ui.painter().clone();
     if expanded {
@@ -849,13 +867,6 @@ fn recent_row(
             },
         );
         right = pin.min.x - 6.0;
-        if !ui.ctx().wants_keyboard_input() {
-            if ui.input(|i| i.key_pressed(Key::Delete)) {
-                out.push(EntryAction::Remove(r.id.clone()));
-            } else if ui.input(|i| i.key_pressed(Key::P) && i.modifiers.is_none()) {
-                out.push(EntryAction::SetPinned(r.id.clone(), !r.pinned));
-            }
-        }
     } else {
         let time = p.text(
             Pos2::new(right, line1_y),
@@ -1709,5 +1720,103 @@ mod tests {
                 f.texts
             );
         }
+    }
+
+    #[test]
+    fn recents_take_keyboard_focus_with_a_visible_ring_and_keys_follow_it() {
+        let r = ready();
+        let recents = sample_recents(3);
+        let m = model(&r, &recents);
+        let mut st = EntryUiState::default();
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let mut frame_no = 0u32;
+        let mut run = |events: Vec<egui::Event>, st: &mut EntryUiState| {
+            frame_no += 1;
+            let mut acts = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f64::from(frame_no) / 60.0),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            acts = show(ui, &t, &m, st);
+                        });
+                },
+            );
+            (out, acts)
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (out, _) = run(Vec::new(), &mut st);
+        let name_rect = |out: &egui::FullOutput, name: &str| {
+            out.shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(ts) if ts.galley.text() == name => {
+                        Some(c.shape.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name} painted"))
+        };
+        let names: Vec<String> = recents.all().iter().map(|p| p.name.clone()).collect();
+        let row_of = |out: &egui::FullOutput, i: usize| name_rect(out, &names[i]).center();
+        let focused_rect = || {
+            ctx.memory(|mem| mem.focused())
+                .and_then(|id| ctx.read_response(id))
+                .map(|r| r.rect)
+        };
+        let first = row_of(&out, 0);
+        // Tab until the first recent row has focus.
+        let mut found = false;
+        for _ in 0..40 {
+            run(vec![key(Key::Tab)], &mut st);
+            if focused_rect().is_some_and(|r| r.contains(first)) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "Tab reaches the first recent row");
+        let (out, _) = run(Vec::new(), &mut st);
+        let ring = focused_rect().unwrap();
+        assert!(
+            out.shapes.iter().any(|c| matches!(&c.shape,
+                egui::epaint::Shape::Rect(rs)
+                    if rs.rect == ring && rs.stroke.color == shell::ACCENT_FOCUS)),
+            "the focused row paints the focus ring"
+        );
+
+        // Down moves focus to the next row; Delete and P act on it, not on the first.
+        run(vec![key(Key::ArrowDown)], &mut st);
+        let (out, _) = run(Vec::new(), &mut st);
+        assert!(
+            focused_rect().is_some_and(|r| r.contains(row_of(&out, 1))),
+            "ArrowDown moves to the second row"
+        );
+        let second = recents.all()[1].id.clone();
+        let (_, acts) = run(vec![key(Key::Delete)], &mut st);
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, EntryAction::Remove(id) if *id == second)),
+            "{acts:?}"
+        );
+        let (_, acts) = run(vec![key(Key::P)], &mut st);
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, EntryAction::SetPinned(id, true) if *id == second)),
+            "{acts:?}"
+        );
     }
 }

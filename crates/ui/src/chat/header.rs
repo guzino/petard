@@ -507,6 +507,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             )
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tip_parts.join(" · "));
+        crate::shell::paint_row_focus(ui, &tab_resp);
 
         let ccy = seg.center().y;
         let close_rect = if tab.closable {
@@ -663,6 +664,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             )
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text("New Agent");
+        crate::shell::paint_row_focus(ui, &add_resp);
         let add_hovered = add_resp.hovered();
         if add_hovered {
             p.rect_filled(add_seg, R_SEG, SEG_HOVER_BG);
@@ -692,6 +694,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
                 )
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text("Open this target in Memory");
+            crate::shell::paint_row_focus(ui, &resp);
             let p = ui.painter().with_clip_rect(left_clip);
             p.rect_filled(
                 target_rect,
@@ -799,6 +802,7 @@ fn header_button(ui: &mut Ui, _t: &Tokens, r: Rect, spec: &ButtonSpec) -> Respon
         Sense::hover()
     };
     let mut resp = ui.interact(r, id, sense).on_hover_text(spec.tooltip);
+    crate::shell::paint_row_focus(ui, &resp);
     if spec.enabled {
         resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     }
