@@ -2006,10 +2006,15 @@ fn check_chat_project_ready(project: Option<&Project>) -> Result<(), String> {
 /// recorded as `/slug args` and the turn runs on the expanded prompt.
 /// A prompt that Retry or edit-and-resend may rewind to: one the user sent to the primary
 /// agent, not a mid-turn steer.
+/// A prompt the user wrote: not a steer, and not review feedback (`status: review`), which
+/// also arrives as a user message but belongs to the review loop.
 fn is_rewind_target(m: &ChatMessage) -> bool {
     m.role == "user"
         && m.agent_id == DEFAULT_AGENT_ID
-        && !m.status.as_deref().is_some_and(|s| s.starts_with("steer"))
+        && !m
+            .status
+            .as_deref()
+            .is_some_and(|s| s.starts_with("steer") || s == "review")
 }
 
 async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {

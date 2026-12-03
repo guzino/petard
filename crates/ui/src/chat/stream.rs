@@ -1346,11 +1346,17 @@ fn msg_top_y(state: &StreamState, messages: &[ChatMessage], target: usize) -> f3
 
 /// A prompt Retry or Edit may rewind to: one the user sent to the primary agent (not a
 /// mid-turn steer) that the host has recorded.
+/// A prompt the user wrote, as the host records it: not a steer, not review feedback.
+fn is_prompt(m: &ChatMessage) -> bool {
+    m.role == "user"
+        && !m
+            .status
+            .as_deref()
+            .is_some_and(|s| s.starts_with("steer") || s == "review")
+}
+
 fn is_rewindable(m: &ChatMessage) -> bool {
-    m.id > 0
-        && m.role == "user"
-        && m.agent_id == super::client::PRIMARY_ID
-        && !m.status.as_deref().is_some_and(|s| s.starts_with("steer"))
+    m.id > 0 && m.agent_id == super::client::PRIMARY_ID && is_prompt(m)
 }
 
 /// `(response id, prompt id)` when the thread ends in a finished response to a prompt
@@ -1360,7 +1366,8 @@ pub fn retry_target(messages: &[ChatMessage]) -> Option<(u64, u64)> {
     if last.role != "assistant" || last.id == 0 || last.status.as_deref() == Some("running") {
         return None;
     }
-    let prompt = messages.iter().rev().find(|m| m.role == "user")?;
+    // The last real prompt: a steer or review feedback after it is part of its turn.
+    let prompt = messages.iter().rev().find(|m| is_prompt(m))?;
     is_rewindable(prompt).then_some((last.id, prompt.id))
 }
 
@@ -5770,7 +5777,22 @@ SECRET_DETAIL_LINE",
         assert_eq!(retry_target(&msgs[..3]), None, "no response yet");
         let mut steer = msgs.clone();
         steer[2].status = Some("steer".into());
-        assert_eq!(retry_target(&steer), None, "a steer is not a prompt");
+        assert_eq!(
+            retry_target(&steer),
+            Some((4, 1)),
+            "a steer is not a prompt: Retry reruns the one before it"
+        );
+        let mut review = msgs.clone();
+        review[2].status = Some("review".into());
+        assert_eq!(
+            retry_target(&review),
+            Some((4, 1)),
+            "nor is review feedback"
+        );
+        assert!(
+            !is_rewindable(&review[2]),
+            "no Edit pencil on review feedback"
+        );
         let mut local = msgs.clone();
         local[2].id = 0;
         assert_eq!(
