@@ -118,6 +118,8 @@ pub struct ComposerState {
     pub last_text_paste: f64,
     /// The draft field had keyboard focus last frame.
     pub draft_focused: bool,
+    /// Sent prompts for Up / Down recall in an empty draft (#272).
+    pub history: super::prompt_history::PromptHistory,
 }
 
 impl Default for ComposerState {
@@ -137,6 +139,7 @@ impl Default for ComposerState {
             pasted_images: 0,
             last_text_paste: f64::NEG_INFINITY,
             draft_focused: false,
+            history: Default::default(),
         }
     }
 }
@@ -570,6 +573,19 @@ pub fn show(
             state.chips.push(chip);
         }
         out.intent = ui.input_mut(|i| take_enter_intent(&mut i.events, m.busy));
+        if state.popover.trigger.is_none() && state.history.owns_arrows(draft) {
+            let recalled = if ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::ArrowUp)) {
+                state.history.older(draft)
+            } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::ArrowDown)) {
+                state.history.newer(draft)
+            } else {
+                None
+            };
+            if let Some(text) = recalled {
+                *draft = text;
+                caret_to_end(&ctx, id, draft);
+            }
+        }
     }
 
     let total_box_h = metrics.box_h + extra_chrome_height(state);
@@ -770,7 +786,9 @@ pub fn show(
         && (state.popover.is_open()
             || state.model_menu_open
             || state.context_menu_open
-            || state.effort_menu_open)
+            || state.effort_menu_open
+            // Up / Down recall prompts: keep egui from moving focus with them.
+            || state.history.owns_arrows(draft))
     {
         // Set after the editor, which installs its own filter every frame.
         ui.memory_mut(|mem| mem.set_focus_lock_filter(id, popover::focus_lock_filter()));
@@ -1931,6 +1949,40 @@ mod tests {
         assert!(crate::shortcuts::text_input_focused(&h.ctx));
         h.frame(&busy, vec![Event::Text("next step".into())], false);
         assert_eq!(h.draft, "next step");
+    }
+
+    #[test]
+    fn up_in_an_empty_draft_recalls_sent_prompts() {
+        let mut h = Harness::new(900.0);
+        let idle = model(false, Tier::Wide);
+        h.state.history.record("first prompt");
+        h.state.history.record("second prompt");
+        h.frame(&idle, vec![], true);
+        // Focus lands, and the editor's arrow lock is installed, on the next frame.
+        h.frame(&idle, vec![], false);
+        h.frame(&idle, vec![key(egui::Key::ArrowUp, Modifiers::NONE)], false);
+        assert_eq!(h.draft, "second prompt");
+        h.frame(&idle, vec![key(egui::Key::ArrowUp, Modifiers::NONE)], false);
+        assert_eq!(h.draft, "first prompt");
+        h.frame(
+            &idle,
+            vec![key(egui::Key::ArrowDown, Modifiers::NONE)],
+            false,
+        );
+        assert_eq!(h.draft, "second prompt");
+        h.frame(
+            &idle,
+            vec![key(egui::Key::ArrowDown, Modifiers::NONE)],
+            false,
+        );
+        assert_eq!(
+            h.draft, "",
+            "past the newest prompt: back to an empty draft"
+        );
+        // A typed draft keeps Up for the editor.
+        h.frame(&idle, vec![Event::Text("new".into())], false);
+        h.frame(&idle, vec![key(egui::Key::ArrowUp, Modifiers::NONE)], false);
+        assert_eq!(h.draft, "new");
     }
 
     #[test]
