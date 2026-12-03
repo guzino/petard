@@ -2050,6 +2050,22 @@ pub fn autoscroll_speed(d: f32) -> f32 {
 ///   of any button, Escape, or the pointer leaving the window.
 ///
 /// Returns whether autoscroll is active after this frame.
+fn middle_press_claim_id() -> egui::Id {
+    egui::Id::new("middle_press_claimed")
+}
+
+/// A widget with its own middle-click action (a chip, a link) calls this with its response:
+/// a middle press on it this pass then starts no [`middle_autoscroll`] in the area under it.
+pub fn claim_middle_press(ui: &Ui, resp: &Response) {
+    if resp.contains_pointer()
+        && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle))
+    {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(middle_press_claim_id(), pass));
+    }
+}
+
 pub fn middle_autoscroll<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R>) -> bool {
     let ctx = ui.ctx().clone();
     let key = out.id.with("middle_autoscroll");
@@ -2069,8 +2085,10 @@ pub fn middle_autoscroll<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R
         .data(|d| d.get_temp::<AutoScroll>(key))
         .filter(|s| s.pass + 1 >= pass);
     let mut started_now = false;
+    let claimed = ctx.data(|d| d.get_temp::<u64>(middle_press_claim_id())) == Some(pass);
     if st.is_none()
         && pressed_mid
+        && !claimed
         && pointer.is_some_and(|p| out.inner_rect.contains(p))
         && ui.rect_contains_pointer(out.inner_rect)
         && (out.content_size.y > out.inner_rect.height() + 0.5

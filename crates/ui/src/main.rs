@@ -2736,6 +2736,18 @@ impl PetardApp {
                     }
                     ws.nav = NavId::Console;
                 }
+                chat::ChatAction::QueueMemory { raw, addr } => {
+                    ws.memory_view.queue_deep_link(MemoryDeepLink::Address {
+                        addr: Some(addr),
+                        label: raw.clone(),
+                        ir_node_id: String::new(),
+                    });
+                    self.toast = Some((format!("{raw} queued in Memory"), Instant::now()));
+                }
+                chat::ChatAction::QueueConsole(op_id) => {
+                    self.toast = Some((format!("{op_id} queued in Console"), Instant::now()));
+                    ws.console_flash = Some(console::ConsoleFlash::queued(op_id, String::new()));
+                }
                 chat::ChatAction::OpenSettings => {
                     let cur = self.settings.get();
                     self.settings_modal.open_to(SettingsCategory::Run, &cur);

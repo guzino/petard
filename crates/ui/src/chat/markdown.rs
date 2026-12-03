@@ -439,6 +439,9 @@ pub enum SyntaxRole {
 #[derive(Debug, Default)]
 pub struct MarkdownOutput {
     pub clicked_links: Vec<DeepLinkToken>,
+    /// Memory address and Console op chips middle-clicked: queue their page without
+    /// leaving this one (#295).
+    pub background_links: Vec<DeepLinkToken>,
     pub copied_key: Option<String>,
     pub copied_toast: Option<String>,
 }
@@ -2704,7 +2707,10 @@ fn render_inlines_styled(
                             just_copied: false,
                         },
                     );
-                    if resp.clicked() {
+                    // Middle-click opens it too: the file viewer is a popup over this page. The
+                    // chip takes the press, so the transcript does not start autoscrolling.
+                    crate::shell::claim_middle_press(ui, &resp);
+                    if resp.clicked() || resp.middle_clicked() {
                         out.clicked_links.push(DeepLinkToken::FilePath {
                             path: resolved,
                             line,
@@ -2719,7 +2725,7 @@ fn render_inlines_styled(
                         if chunk.trim().is_empty() && ui.cursor().left() <= row_start_x + 1.0 {
                             continue;
                         }
-                        clicked |= ui
+                        let resp = ui
                             .add(
                                 Label::new(
                                     RichText::new(chunk)
@@ -2731,8 +2737,10 @@ fn render_inlines_styled(
                                 .sense(Sense::click()),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(&url)
-                            .clicked();
+                            .on_hover_text(&url);
+                        crate::shell::claim_middle_press(ui, &resp);
+                        // Middle-click opens it too: links already open in a browser tab.
+                        clicked |= resp.clicked() || resp.middle_clicked();
                     }
                     if clicked {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
@@ -2747,7 +2755,7 @@ fn render_inlines_styled(
                             FILE_CHIP_BORDER,
                             FILE_CHIP_BORDER_HOVER,
                             palette::TEAL_TEXT,
-                            "Inspect address in Memory",
+                            "Inspect address in Memory (middle-click: queue it, stay here)",
                         ),
                         DeepLinkToken::OpId(id) => (
                             id.as_str(),
@@ -2756,7 +2764,7 @@ fn render_inlines_styled(
                             GIT_REF_BORDER,
                             GIT_REF_BORDER_HOVER,
                             palette::VIOLET_TEXT,
-                            "Reveal op in Console",
+                            "Reveal op in Console (middle-click: queue it, stay here)",
                         ),
                         DeepLinkToken::ReviewRev { raw, .. } => (
                             raw.as_str(),
@@ -2794,8 +2802,20 @@ fn render_inlines_styled(
                             just_copied: false,
                         },
                     );
+                    crate::shell::claim_middle_press(ui, &resp);
                     if resp.clicked() {
                         out.clicked_links.push(dl);
+                    } else if resp.middle_clicked() {
+                        match dl {
+                            // Pages of their own: queue them and stay here.
+                            DeepLinkToken::Address { .. } | DeepLinkToken::OpId(_) => {
+                                out.background_links.push(dl);
+                            }
+                            // The file viewer and the Review dock open over this page.
+                            DeepLinkToken::ReviewRev { .. } | DeepLinkToken::FilePath { .. } => {
+                                out.clicked_links.push(dl);
+                            }
+                        }
                     }
                 }
             }
@@ -3770,5 +3790,89 @@ Go to Developer settings.
                 assert!(res.copied_key.is_none());
             });
         });
+    }
+
+    #[test]
+    fn middle_click_queues_page_chips_and_opens_overlay_chips() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut expanded = HashSet::new();
+        let idx = WorkspaceFileIndex::from_files(
+            PathBuf::from("/fake/ws"),
+            ["crates/ui/src/chat/header.rs"],
+        );
+        let md = "Wrote 0x401000 in op-0012, see `header.rs`.";
+        let draw = |input: egui::RawInput, expanded: &mut HashSet<String>| {
+            let mut res = MarkdownOutput::default();
+            let full = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    res = render_with_index(ui, &t, "m", md, None, expanded, Some(&idx));
+                });
+            });
+            (res, full)
+        };
+        let (_, first) = draw(egui::RawInput::default(), &mut expanded);
+        let chip = |fill: Color32, nth: usize| {
+            first
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.fill == fill => Some(r.rect.center()),
+                    _ => None,
+                })
+                .nth(nth)
+                .expect("chip rect")
+        };
+        let (addr, op, file) = (
+            chip(palette::TEAL_TINT, 0),
+            chip(palette::VIOLET_TINT, 0),
+            chip(palette::TEAL_TINT, 1),
+        );
+        let click = |pos: Pos2, button: egui::PointerButton| egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let middle = egui::PointerButton::Middle;
+
+        let (res, _) = draw(click(addr, middle), &mut expanded);
+        assert!(res.clicked_links.is_empty());
+        assert!(matches!(
+            res.background_links.as_slice(),
+            [DeepLinkToken::Address { addr: 0x401000, .. }]
+        ));
+        let (res, _) = draw(click(op, middle), &mut expanded);
+        assert!(res.clicked_links.is_empty());
+        assert_eq!(
+            res.background_links,
+            vec![DeepLinkToken::OpId("op-0012".into())]
+        );
+        // The file viewer opens over the page: a middle-click opens it like a click.
+        let (res, _) = draw(click(file, middle), &mut expanded);
+        assert!(res.background_links.is_empty());
+        assert_eq!(
+            res.clicked_links,
+            vec![DeepLinkToken::FilePath {
+                path: "crates/ui/src/chat/header.rs".to_string(),
+                line: None,
+            }]
+        );
+        // A plain click still goes to the page.
+        let (res, _) = draw(click(addr, egui::PointerButton::Primary), &mut expanded);
+        assert!(res.background_links.is_empty());
+        assert_eq!(res.clicked_links.len(), 1);
     }
 }

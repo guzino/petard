@@ -107,6 +107,19 @@ pub enum StreamDeepLink {
     FilePath { path: String, line: Option<usize> },
 }
 
+/// The stream link a clicked markdown chip asks for.
+fn stream_link(tok: DeepLinkToken) -> StreamDeepLink {
+    match tok {
+        DeepLinkToken::Address { raw, addr } => StreamDeepLink::MemoryAddr { raw, addr },
+        DeepLinkToken::OpId(op_id) => StreamDeepLink::ConsoleOp {
+            op_id,
+            tool: String::new(),
+        },
+        DeepLinkToken::ReviewRev { rev, .. } => StreamDeepLink::ReviewRev(rev),
+        DeepLinkToken::FilePath { path, line } => StreamDeepLink::FilePath { path, line },
+    }
+}
+
 /// Extra Flat Obsidian-Neon actions emitted from stream turns (artifacts, reply, popups).
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamAction {
@@ -187,6 +200,8 @@ pub struct StreamState {
     pending_reuse: Option<String>,
     /// Deep links clicked during the current frame, drained by `main.rs`.
     pending_links: Vec<StreamDeepLink>,
+    /// Links middle-clicked to open in the background: their page is queued, not shown.
+    background_links: Vec<StreamDeepLink>,
     /// Extra UI actions (Reply, Diff View, Image Popup, Thinking Popup, Launch, Toast).
     pending_actions: Vec<StreamAction>,
     /// Incremental reveal tracker for newly arriving assistant text responses.
@@ -236,6 +251,7 @@ impl Default for StreamState {
             running_step: None,
             pending_reuse: None,
             pending_links: Vec::new(),
+            background_links: Vec::new(),
             pending_actions: Vec::new(),
             reveal: RevealTracker::default(),
             rail: TurnRailState::default(),
@@ -359,6 +375,11 @@ impl StreamState {
         std::mem::take(&mut self.pending_links)
     }
 
+    /// Links middle-clicked this frame (see [`StreamState::take_pending_links`]).
+    pub fn take_background_links(&mut self) -> Vec<StreamDeepLink> {
+        std::mem::take(&mut self.background_links)
+    }
+
     pub fn push_deep_link(&mut self, link: StreamDeepLink) {
         self.pending_links.push(link);
     }
@@ -368,6 +389,7 @@ impl StreamState {
     pub fn absorb_pending(&mut self, other: &mut StreamState) {
         self.pending_actions.append(&mut other.pending_actions);
         self.pending_links.append(&mut other.pending_links);
+        self.background_links.append(&mut other.background_links);
     }
 
     pub fn take_pending_actions(&mut self) -> Vec<StreamAction> {
@@ -2124,29 +2146,12 @@ fn assistant_message(
             if let Some(toast) = round_out.copied_toast {
                 state.pending_actions.push(StreamAction::Toast(toast));
             }
-            for tok in round_out.clicked_links {
-                match tok {
-                    DeepLinkToken::Address { raw, addr } => {
-                        state
-                            .pending_links
-                            .push(StreamDeepLink::MemoryAddr { raw, addr });
-                    }
-                    DeepLinkToken::OpId(op_id) => {
-                        state.pending_links.push(StreamDeepLink::ConsoleOp {
-                            op_id,
-                            tool: String::new(),
-                        });
-                    }
-                    DeepLinkToken::ReviewRev { rev, .. } => {
-                        state.pending_links.push(StreamDeepLink::ReviewRev(rev));
-                    }
-                    DeepLinkToken::FilePath { path, line } => {
-                        state
-                            .pending_links
-                            .push(StreamDeepLink::FilePath { path, line });
-                    }
-                }
-            }
+            state
+                .pending_links
+                .extend(round_out.clicked_links.into_iter().map(stream_link));
+            state
+                .background_links
+                .extend(round_out.background_links.into_iter().map(stream_link));
         }
 
         // 3. Borderless `SURFACE_1` Collapsible Tool Group.
@@ -2276,29 +2281,12 @@ fn assistant_message(
             if let Some(toast) = md_out.copied_toast {
                 state.pending_actions.push(StreamAction::Toast(toast));
             }
-            for tok in md_out.clicked_links {
-                match tok {
-                    DeepLinkToken::Address { raw, addr } => {
-                        state
-                            .pending_links
-                            .push(StreamDeepLink::MemoryAddr { raw, addr });
-                    }
-                    DeepLinkToken::OpId(op_id) => {
-                        state.pending_links.push(StreamDeepLink::ConsoleOp {
-                            op_id,
-                            tool: String::new(),
-                        });
-                    }
-                    DeepLinkToken::ReviewRev { rev, .. } => {
-                        state.pending_links.push(StreamDeepLink::ReviewRev(rev));
-                    }
-                    DeepLinkToken::FilePath { path, line } => {
-                        state
-                            .pending_links
-                            .push(StreamDeepLink::FilePath { path, line });
-                    }
-                }
-            }
+            state
+                .pending_links
+                .extend(md_out.clicked_links.into_iter().map(stream_link));
+            state
+                .background_links
+                .extend(md_out.background_links.into_iter().map(stream_link));
 
             // 3. Rich Inline Artifacts (Diff Cards + Image/SVG Cards) & Console Build/Test Strips.
             let (diffs, images, strips) = artifacts::extract_turn_extras(&msg.tool_steps);
@@ -5123,5 +5111,91 @@ SECRET_DETAIL_LINE",
             state.last_offset
         );
         assert!(!state.pin_to_bottom);
+    }
+
+    #[test]
+    fn middle_click_on_a_chip_queues_it_without_autoscrolling() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut state = StreamState::default();
+        let msgs: Vec<ChatMessage> = (0..60)
+            .map(|i| {
+                let mut m = ChatMessage::local("assistant", &format!("turn {i} wrote op-0012"));
+                m.id = (i + 1) as u64;
+                m
+            })
+            .collect();
+        let mut time = 0.0;
+        let mut run = |events: Vec<egui::Event>, state: &mut StreamState| {
+            time += 1.0 / 60.0;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 400.0))),
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            &msgs,
+                            StreamGeom {
+                                col_w: 760.0,
+                                side_pad: 50.0,
+                            },
+                            state,
+                        );
+                    });
+                },
+            )
+        };
+        let mut last = None;
+        for _ in 0..4 {
+            last = Some(run(Vec::new(), &mut state));
+        }
+        assert!(state.pin_to_bottom);
+        let bottom = state.last_offset;
+        // The last op chip drawn (lowest on screen, inside the view).
+        let chip = last
+            .unwrap()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == palette::VIOLET_TINT => Some(r.rect.center()),
+                _ => None,
+            })
+            .filter(|p| p.y > 40.0 && p.y < 360.0)
+            .last()
+            .expect("an op chip in view");
+        let mid = |pressed| egui::Event::PointerButton {
+            pos: chip,
+            button: egui::PointerButton::Middle,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(vec![egui::Event::PointerMoved(chip)], &mut state);
+        run(vec![mid(true)], &mut state);
+        run(vec![mid(false)], &mut state);
+        assert_eq!(
+            state.take_background_links(),
+            vec![StreamDeepLink::ConsoleOp {
+                op_id: "op-0012".into(),
+                tool: String::new(),
+            }]
+        );
+        run(
+            vec![egui::Event::PointerMoved(chip - Vec2::new(0.0, 120.0))],
+            &mut state,
+        );
+        for _ in 0..20 {
+            run(Vec::new(), &mut state);
+        }
+        assert!(!state.autoscrolling);
+        assert!((state.last_offset - bottom).abs() < 1.0);
+        assert!(state.pin_to_bottom);
     }
 }
