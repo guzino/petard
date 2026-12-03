@@ -157,20 +157,21 @@ pub struct PaletteState {
     scroll_active: bool,
     /// Project root to list files from, and the background scan of it once started.
     files_root: Option<std::path::PathBuf>,
-    scan: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    scan: Option<std::sync::mpsc::Receiver<Vec<PaletteEntry>>>,
     scan_started: bool,
+    /// The query box's id once drawn: focus is put back on it every frame, since egui moves
+    /// focus on Tab before the palette can take the key.
+    query_id: Option<egui::Id>,
 }
 
 impl PaletteState {
-    /// Opens on `mode` with the rows it can offer. `cached_files` (possibly stale) show at
-    /// once; the files under `files_root` are rescanned off the UI thread the first time the
-    /// file list is shown.
+    /// Opens on `mode` with the commands it can offer. The files under `files_root` are
+    /// listed off the UI thread (scan and rows both) the first time the file list shows.
     pub fn open(
         &mut self,
         mode: PaletteMode,
         commands: Vec<PaletteEntry>,
         files_root: Option<std::path::PathBuf>,
-        cached_files: Vec<PaletteEntry>,
     ) {
         *self = Self {
             open: true,
@@ -180,7 +181,6 @@ impl PaletteState {
             },
             focus: true,
             commands,
-            files: cached_files,
             files_root,
             ..Self::default()
         };
@@ -213,7 +213,7 @@ impl PaletteState {
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
                     let idx = crate::chat::stream::markdown::WorkspaceFileIndex::scan(&root);
-                    let _ = tx.send(idx.files().map(str::to_string).collect());
+                    let _ = tx.send(idx.files().map(PaletteEntry::file).collect());
                     ctx.request_repaint();
                 });
                 self.scan = Some(rx);
@@ -221,8 +221,8 @@ impl PaletteState {
         }
         if let Some(rx) = &self.scan {
             match rx.try_recv() {
-                Ok(paths) => {
-                    self.files = paths.iter().map(|p| PaletteEntry::file(p)).collect();
+                Ok(files) => {
+                    self.files = files;
                     self.scan = None;
                     if self.mode() == PaletteMode::Files {
                         self.ranked = None;
@@ -307,6 +307,7 @@ fn rank_in(pool: &[PaletteEntry], needle: &[char], candidates: Option<Vec<usize>
 
 /// Indices of `pool` entries matching `needle`, best first, at most [`MAX_ROWS`]. An empty
 /// needle keeps the pool's own order.
+#[cfg(test)]
 pub fn rank(pool: &[PaletteEntry], needle: &str) -> Vec<usize> {
     let needle: Vec<char> = needle
         .chars()
@@ -319,6 +320,7 @@ pub fn rank(pool: &[PaletteEntry], needle: &str) -> Vec<usize> {
 /// Subsequence match of `needle` in `hay` (case-insensitive, spaces in the needle ignored).
 /// Higher is better: matches at word starts and runs of adjacent matches score more, and a
 /// shorter `hay` wins a tie. `None` when not every needle char is found in order.
+#[cfg(test)]
 pub fn fuzzy_score(hay: &str, needle: &str) -> Option<i32> {
     let needle: Vec<char> = needle
         .chars()
@@ -386,6 +388,21 @@ pub fn open_requested(ctx: &egui::Context) -> Option<PaletteMode> {
     })
 }
 
+/// Drops Tab / Shift+Tab presses from the raw input while the palette is open: egui's focus
+/// pass would move focus out of the query box before the palette can take the key.
+pub fn take_tab(events: &mut Vec<egui::Event>) {
+    events.retain(|e| {
+        !matches!(
+            e,
+            egui::Event::Key {
+                key: Key::Tab,
+                modifiers,
+                ..
+            } if !modifiers.command && !modifiers.alt
+        )
+    });
+}
+
 /// Draws the open palette and returns the command picked this frame (the palette closes).
 pub fn show(ctx: &egui::Context, t: &Tokens, state: &mut PaletteState) -> Option<PaletteCommand> {
     use crate::shell;
@@ -441,6 +458,10 @@ pub fn show(ctx: &egui::Context, t: &Tokens, state: &mut PaletteState) -> Option
                         PaletteMode::Commands => "Run a command",
                         PaletteMode::Files => "Open a file by name (type > for commands)",
                     };
+                    // Keep typing in the box: a Tab already moved focus this pass.
+                    if let Some(id) = state.query_id {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
                     let search = shell::themed_search_input(
                         ui,
                         t,
@@ -449,6 +470,7 @@ pub fn show(ctx: &egui::Context, t: &Tokens, state: &mut PaletteState) -> Option
                         placeholder,
                         W - 16.0,
                     );
+                    state.query_id = Some(search.text_response.id);
                     if std::mem::take(&mut state.focus) {
                         let id = search.text_response.id;
                         ui.memory_mut(|m| m.request_focus(id));
@@ -600,7 +622,8 @@ mod tests {
         let top = rank(&pool, "readme")[0];
         assert_eq!(pool[top].detail, "");
         let mut st = PaletteState::default();
-        st.open(PaletteMode::Files, Vec::new(), None, pool);
+        st.open(PaletteMode::Files, Vec::new(), None);
+        st.files = pool;
         st.query = "re".into();
         assert_eq!(st.visible().len(), 2);
         st.query = "rea".into();
@@ -619,10 +642,10 @@ mod tests {
         let ctx = egui::Context::default();
         let mut st = PaletteState::default();
         // Opened on commands: nothing is scanned.
-        st.open(PaletteMode::Commands, cmds(), Some(dir.clone()), Vec::new());
+        st.open(PaletteMode::Commands, cmds(), Some(dir.clone()));
         st.poll_files(&ctx);
         assert!(!st.scanning() && !st.scan_started);
-        // Switching to files starts the scan; the cached list (empty) shows meanwhile.
+        // Switching to files starts the scan; "Listing files..." shows meanwhile.
         st.query.clear();
         st.poll_files(&ctx);
         assert!(st.scan_started);
@@ -642,7 +665,8 @@ mod tests {
     #[test]
     fn the_leading_angle_switches_lists() {
         let mut st = PaletteState::default();
-        st.open(PaletteMode::Commands, cmds(), None, files());
+        st.open(PaletteMode::Commands, cmds(), None);
+        st.files = files();
         assert_eq!(st.query, ">");
         assert_eq!(st.visible().len(), 3);
         st.query = ">memory".into();
@@ -671,6 +695,11 @@ mod tests {
         let mut st = PaletteState::default();
         let frame = |events: Vec<egui::Event>, st: &mut PaletteState| {
             let mut out = (None, None);
+            let mut events = events;
+            // As `PetardApp::raw_input_hook` does.
+            if st.open {
+                take_tab(&mut events);
+            }
             let _ = ctx.run(
                 egui::RawInput {
                     events,
@@ -680,7 +709,8 @@ mod tests {
                 |ctx| {
                     if let Some(mode) = open_requested(ctx) {
                         out.0 = Some(mode);
-                        st.open(mode, cmds(), None, files());
+                        st.open(mode, cmds(), None);
+                        st.files = files();
                     }
                     out.1 = show(ctx, &t, st);
                 },
@@ -706,6 +736,16 @@ mod tests {
         );
         frame(vec![egui::Event::Text("memmod".into())], &mut st);
         assert_eq!(st.query, "memmod");
+        // Tab moves egui's focus before the palette sees the key: typing still lands here.
+        frame(
+            vec![
+                key(Key::Tab, egui::Modifiers::NONE),
+                egui::Event::Text("x".into()),
+            ],
+            &mut st,
+        );
+        frame(vec![egui::Event::Text("y".into())], &mut st);
+        assert_eq!(st.query, "memmodxy");
         let (_, picked) = frame(vec![key(Key::Escape, egui::Modifiers::NONE)], &mut st);
         assert_eq!(picked, None);
         assert!(!st.open);
