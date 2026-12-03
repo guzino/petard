@@ -225,7 +225,24 @@ fn kill_process_group(group: Option<u32>) {
     }
 }
 
-#[cfg(not(unix))]
+/// Windows has no process groups: `taskkill /T /F` ends the command's whole process tree
+/// (cmd.exe and what it started), so a child such as `ping` cannot keep the pipes open.
+#[cfg(windows)]
+fn kill_process_group(group: Option<u32>) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Some(pid) = group {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn kill_process_group(_group: Option<u32>) {}
 
 /// One PATH git network command. Credential helpers, includes, fsmonitor, and
@@ -597,7 +614,6 @@ mod tests {
     #[cfg(not(windows))]
     const PATH_SEP: char = ':';
 
-    #[cfg(unix)]
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
         let dir =
             std::env::temp_dir().join(format!("petard-terminal-{tag}-{}", std::process::id()));
@@ -640,6 +656,24 @@ mod tests {
                 .contains("held stdout/stderr"),
             "{out}"
         );
+    }
+
+    /// Windows: a timeout ends the whole tree, so `ping` cannot hold the pipes open.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn timeout_kills_the_whole_process_tree_on_windows() {
+        let dir = scratch_dir("timeout-win");
+        let started = Instant::now();
+        let out = run_tool(
+            &dir,
+            &json!({ "command": "ping -n 30 127.0.0.1", "timeout_secs": 1 }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["timed_out"], true, "{out}");
+        assert_eq!(out["output_held_open"], false, "ping died with cmd: {out}");
+        assert!(started.elapsed() < Duration::from_secs(8), "{out}");
     }
 
     /// On timeout every process the command started is killed, so nothing keeps
