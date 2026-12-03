@@ -644,7 +644,8 @@ pub fn draw_agents_page(
                 view.active_popup = Some(popups::ChatPopup::ImagePreview {
                     title,
                     path,
-                    zoom_2x: false,
+                    zoom: 1.0,
+                    pan: egui::Vec2::ZERO,
                     show_aura: true,
                 });
             }
