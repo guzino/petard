@@ -317,6 +317,8 @@ struct PetardApp {
     nav_request: Option<nav_history::NavStep>,
     /// Last `chat::client::project_create_marker` count folded into a project switch.
     seen_project_creates: u64,
+    /// Host project id the last status poll showed, so a newly opened one is recorded once.
+    last_host_project: Option<String>,
     /// Close guard Stop result, written by its worker thread.
     stop_result: Arc<Mutex<Option<Result<(), String>>>>,
     /// `POST /api/project/close` result, written by its worker thread.
@@ -496,6 +498,7 @@ impl PetardApp {
             workspace: None,
             nav_request: None,
             seen_project_creates: 0,
+            last_host_project: None,
             stop_result: Arc::new(Mutex::new(None)),
             close_result: Arc::new(Mutex::new(None)),
             app_menu: menu::AppMenuState::default(),
@@ -703,6 +706,7 @@ impl PetardApp {
         now: Instant,
     ) {
         let was_opening = self.state.open_progress().cloned();
+        self.remember_host_project(snap);
         let marker = chat::client::project_create_marker();
         let self_initiated = marker.is_some_and(|(seq, at)| {
             seq != self.seen_project_creates && at.elapsed() < app_state::OPEN_TIMEOUT
@@ -1050,6 +1054,21 @@ impl PetardApp {
                 format!("Could not save recent projects: {e}"),
                 Instant::now(),
             ));
+        }
+    }
+
+    /// Sandbox projects the host opened on its own (an agent's clone job, a switch the user did
+    /// not follow) join Recent Projects the first time a poll shows them (#303).
+    fn remember_host_project(&mut self, snap: &StatusSnapshot) {
+        let surface = self.surface_key();
+        let recents = &self.recents;
+        let new =
+            host_project_to_remember(&mut self.last_host_project, host_view(snap).project, |id| {
+                recents.find_host(id, &surface).is_some()
+            });
+        if let Some(project) = new {
+            self.upsert_recent_in_memory(&project, None);
+            self.save_recents();
         }
     }
 
@@ -3103,6 +3122,25 @@ fn inspect_pending_write(ws: &mut WorkspaceUi, store: &Arc<Mutex<RunControlStore
 /// Marks a snapshot as polled once the poller has written anything into it.
 const NOT_POLLED: &str = "not polled yet";
 
+/// The host project to add to Recent Projects: one the poll shows for the first time since
+/// it was opened (`last` tracks that) and that Recent Projects does not list yet. Removing
+/// it from Recent Projects while it stays open does not bring it back.
+fn host_project_to_remember(
+    last: &mut Option<String>,
+    current: Option<ProjectRef>,
+    known: impl Fn(&str) -> bool,
+) -> Option<ProjectRef> {
+    let Some(project) = current else {
+        *last = None;
+        return None;
+    };
+    if last.as_deref() == Some(project.id.as_str()) {
+        return None;
+    }
+    *last = Some(project.id.clone());
+    (!known(&project.id)).then_some(project)
+}
+
 fn host_view(snap: &StatusSnapshot) -> HostView {
     let project = snap
         .host
@@ -4387,6 +4425,32 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_opened_projects_are_remembered_once() {
+        let p = |id: &str| {
+            Some(ProjectRef {
+                id: id.into(),
+                name: format!("{id}-name"),
+            })
+        };
+        let mut last = None;
+        let unknown = |_: &str| false;
+        // An agent's clone job opens p1: recorded once, not on every poll.
+        assert_eq!(
+            host_project_to_remember(&mut last, p("p1"), unknown),
+            p("p1")
+        );
+        assert_eq!(host_project_to_remember(&mut last, p("p1"), unknown), None);
+        // Already listed (opened from the desktop flow): nothing to add.
+        assert_eq!(host_project_to_remember(&mut last, p("p2"), |_| true), None);
+        // Closed, then opened again: seen afresh.
+        assert_eq!(host_project_to_remember(&mut last, None, unknown), None);
+        assert_eq!(
+            host_project_to_remember(&mut last, p("p1"), unknown),
+            p("p1")
+        );
+    }
 
     #[test]
     fn closed_toast_offers_reopen_and_removal_toast_offers_undo() {
