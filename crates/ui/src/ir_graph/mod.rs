@@ -21,6 +21,24 @@ use paint::PopoverAction;
 use std::collections::{BTreeSet, HashSet};
 
 const EMPTY_IR_TEXT: &str = "No IR nodes yet - launch a target or wait for project";
+/// Rows of the empty-state message before it is elided (the tooltip has the rest).
+const EMPTY_STATE_MAX_ROWS: usize = 6;
+
+/// Centered, wrapped layout for the empty-canvas message: at most 560 px wide and never
+/// wider than the canvas less a margin; long tokens (URLs, paths) break anywhere.
+fn empty_state_job(msg: &str, canvas_width: f32, color: egui::Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple(
+        msg.to_owned(),
+        FontId::proportional(14.0),
+        color,
+        (canvas_width - 48.0).clamp(80.0, 560.0),
+    );
+    job.halign = egui::Align::Center;
+    job.wrap.max_rows = EMPTY_STATE_MAX_ROWS;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    job
+}
 const ZOOM_MIN: f32 = 0.25;
 const ZOOM_MAX: f32 = 2.5;
 const TOOLBAR_ZOOM_STEP: f32 = 1.15;
@@ -268,13 +286,19 @@ pub fn draw_ir_panel(
         } else {
             EMPTY_IR_TEXT.into()
         };
-        ui.painter().text(
-            canvas_rect.center(),
-            Align2::CENTER_CENTER,
-            msg,
-            FontId::proportional(14.0),
-            t.muted,
-        );
+        // A raw OS network error can be far wider than the canvas (#304): wrap it to the
+        // canvas, elide past a few rows, and keep the whole text in a tooltip.
+        let job = empty_state_job(&msg, canvas_rect.width(), t.muted);
+        let galley = ui.fonts(|f| f.layout_job(job));
+        if galley.elided {
+            canvas_resp.clone().on_hover_text(&msg);
+        }
+        let pos = Align2::CENTER_CENTER
+            .anchor_size(canvas_rect.center(), galley.size())
+            .min;
+        ui.painter()
+            .with_clip_rect(canvas_rect)
+            .galley(pos, galley, t.muted);
     } else {
         view.last_canvas_rect = Some(canvas_rect);
         apply_pending_fit(view, canvas_rect);
@@ -664,6 +688,32 @@ mod tests {
     use super::*;
     use crate::ir_graph::feed::{IrEdgeDto, IrGraphDto, IrNodeDto};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn long_offline_error_wraps_inside_the_canvas() {
+        let err =
+            "No IR yet\nerror sending request for url (http://127.0.0.1:7410/api/ir?since=0): \
+                   client error (Connect): tcp connect error: No connection could be made \
+                   because the target machine actively refused it. (os error 10061)";
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |_| {});
+        let canvas_w = 420.0;
+        let layout = |msg: &str| {
+            ctx.fonts(|f| f.layout_job(empty_state_job(msg, canvas_w, egui::Color32::GRAY)))
+        };
+        let galley = layout(err);
+        assert!(
+            galley.size().x <= canvas_w - 48.0 + 0.5,
+            "{:?}",
+            galley.size()
+        );
+        assert!(galley.rows.len() > 2 && galley.rows.len() <= EMPTY_STATE_MAX_ROWS);
+        assert!(!galley.elided);
+        // A huge error is elided rather than painted past the row limit.
+        let galley = layout(&err.repeat(20));
+        assert!(galley.elided);
+        assert!(galley.rows.len() <= EMPTY_STATE_MAX_ROWS);
+    }
 
     #[test]
     fn empty_ir_line_is_ascii() {
