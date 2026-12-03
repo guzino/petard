@@ -1180,20 +1180,11 @@ fn popover_body(ui: &mut Ui, t: &Tokens, g: &LaidGraph, card: &LaidCard) -> Opti
 
     let node_id = card_node_id(card);
     if is_memory_inspectable(card) {
-        let addr = card
-            .props
-            .get("addr")
-            .or_else(|| card.props.get("start"))
-            .and_then(|v| v.as_u64());
         if crate::shell::themed_secondary_button(ui, t, "Inspect in Memory", true)
             .on_hover_text("Open this node in the Memory tab")
             .clicked()
         {
-            action = Some(PopoverAction::InspectInMemory {
-                addr,
-                label: format!("{} {}", card.display.title, card.display.primary),
-                node_id: node_id.clone(),
-            });
+            action = Some(inspect_in_memory_action(card));
         }
         ui.add_space(6.0);
     }
@@ -1269,7 +1260,25 @@ fn popover_body(ui: &mut Ui, t: &Tokens, g: &LaidGraph, card: &LaidCard) -> Opti
     action
 }
 
-fn is_memory_inspectable(card: &LaidCard) -> bool {
+/// The Memory deep link for `card`: its `addr` (or region `start`) and display name.
+pub(super) fn inspect_in_memory_action(card: &LaidCard) -> PopoverAction {
+    PopoverAction::InspectInMemory {
+        addr: card
+            .props
+            .get("addr")
+            .or_else(|| card.props.get("start"))
+            .and_then(|v| v.as_u64()),
+        label: card_label(card),
+        node_id: card_node_id(card),
+    }
+}
+
+/// `title primary`, how the popover and chat name a card.
+pub(super) fn card_label(card: &LaidCard) -> String {
+    format!("{} {}", card.display.title, card.display.primary)
+}
+
+pub(super) fn is_memory_inspectable(card: &LaidCard) -> bool {
     if matches!(card.kind, CardKind::MemoryGroup { .. }) || card.class == "memory" {
         return true;
     }
@@ -1330,7 +1339,7 @@ fn group_segments(g: &LaidGraph, card: &LaidCard, member_ids: &[String]) -> Vec<
         .collect()
 }
 
-fn card_node_id(card: &LaidCard) -> String {
+pub(super) fn card_node_id(card: &LaidCard) -> String {
     card.raw_node_id.clone().unwrap_or_else(|| card.id.clone())
 }
 

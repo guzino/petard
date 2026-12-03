@@ -391,9 +391,16 @@ pub fn draw_accountability_strip(
                             EvidenceFlow::Logic => VIOLET_TEXT,
                             EvidenceFlow::Memory => t.cyan,
                         };
-                        let resp = evidence_chip(ui, &chip.label, fg, false).on_hover_text(
+                        let focused = state
+                            .focused_evidence
+                            .as_ref()
+                            .is_some_and(|(_, id)| *id == chip.id);
+                        let resp = evidence_chip(ui, &chip.label, fg, focused).on_hover_text(
                             format!("{} ({})\nClick to reveal in IR Graph", chip.kind, chip.id),
                         );
+                        if focused && std::mem::take(&mut state.scroll_to_evidence) {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
                         if resp.clicked() {
                             actions.push(ReviewAction::JumpToIrNode(chip.id.clone()));
                         }
