@@ -469,10 +469,57 @@ async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
         deep.unwrap_err().to_string().contains("past the stack"),
         "frame 200"
     );
+    let beyond = call_tool("frame_locals", json!({ "frame": 300 }), &state).await;
+    assert!(beyond.unwrap_err().to_string().contains("256"), "frame 300");
     // main's caller is libc's start code, without DWARF: named, with no variables.
     let libc = tool(&state, "frame_locals", json!({ "frame": 3 })).await;
     assert_eq!(libc["vars"].as_array().unwrap().len(), 0, "{libc}");
     assert!(text(&libc["note"]).starts_with("no variables"), "{libc}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_locals_names_an_optimized_out_of_line_instance() {
+    // At -O2 gcc inlines `twice` into main and keeps an out-of-line copy for the call
+    // through the pointer. That copy's DIEs carry only DW_AT_abstract_origin and their
+    // locations: names and types come from the abstract instance.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-frame-origin");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("origin.c"),
+        "int g = 1;\nint twice(int v)\n{\n    int w = v * 2 + g;\n    return w;\n}\n\
+         int (*volatile fp)(int) = twice;\n\
+         int main(void) { return twice(g) + fp(3) - 10; }\n",
+    )
+    .unwrap();
+    let status = std::process::Command::new("gcc")
+        .args(["-O2", "-g", "-o", "origin", "origin.c"])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success());
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "origin", "cwd": root.display().to_string() }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "twice" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let locals = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    assert_eq!(locals["function"], "twice", "{locals}");
+    let vars = locals["vars"].as_array().unwrap();
+    let v = vars
+        .iter()
+        .find(|x| x["name"] == "v")
+        .expect("param v named");
+    assert_eq!(v["type"], "int", "{locals}");
+    assert_eq!(v["value"], "3", "{locals}");
+    assert!(vars.iter().any(|x| x["name"] == "w"), "{locals}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -881,6 +881,56 @@ fn die_name(
     )
 }
 
+/// `at` on `entry`, or on the DIE it is a concrete instance or definition of: an optimized
+/// out-of-line copy of an inlined function (or a `.constprop` / `.isra` / `.part` clone)
+/// carries only `DW_AT_abstract_origin` plus its own location, and its name, type and
+/// declaration line live on the abstract DIE. A few hops at most, within the unit.
+fn origin_attr<'a>(
+    unit: &gimli::Unit<Reader<'a>>,
+    entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
+    at: gimli::DwAt,
+) -> Option<gimli::AttributeValue<Reader<'a>>> {
+    fn origin_of<'a>(
+        e: &gimli::DebuggingInformationEntry<Reader<'a>>,
+    ) -> Option<gimli::UnitOffset> {
+        match e
+            .attr_value(gimli::DW_AT_abstract_origin)
+            .or_else(|| e.attr_value(gimli::DW_AT_specification))
+        {
+            Some(gimli::AttributeValue::UnitRef(o)) => Some(o),
+            _ => None,
+        }
+    }
+    if let Some(v) = entry.attr_value(at) {
+        return Some(v);
+    }
+    let mut next = origin_of(entry);
+    for _ in 0..4 {
+        let die = unit.entry(next?).ok()?;
+        if let Some(v) = die.attr_value(at) {
+            return Some(v);
+        }
+        next = origin_of(&die);
+    }
+    None
+}
+
+/// [`die_name`], falling back to the abstract origin or specification (see [`origin_attr`]).
+fn origin_name<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
+) -> Option<String> {
+    let v = origin_attr(unit, entry, gimli::DW_AT_name)?;
+    Some(
+        dwarf
+            .attr_string(unit, v)
+            .ok()?
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
 /// C-style name and byte size of the type at `offset` (`int32_t`, `struct x *`, `int[4]`).
 fn describe_type(
     dwarf: &gimli::Dwarf<Reader<'_>>,
@@ -1056,18 +1106,9 @@ pub fn frame_variables(path: &str, rel_pc: u64) -> Result<FrameScope> {
         }
         let Some(offset) = found else { continue };
         let sub = unit.entry(offset)?;
-        let function = die_name(&dwarf, &unit, &sub)
-            .or_else(|| {
-                // An out-of-line definition names itself through DW_AT_specification.
-                match sub.attr_value(gimli::DW_AT_specification) {
-                    Some(gimli::AttributeValue::UnitRef(o)) => {
-                        let spec = unit.entry(o).ok()?;
-                        die_name(&dwarf, &unit, &spec)
-                    }
-                    _ => None,
-                }
-            })
-            .unwrap_or_else(|| "<anon>".into());
+        // An out-of-line definition names itself through DW_AT_specification, a concrete
+        // instance of an inlined function through DW_AT_abstract_origin.
+        let function = origin_name(&dwarf, &unit, &sub).unwrap_or_else(|| "<anon>".into());
         let frame_base = match sub.attr_value(gimli::DW_AT_frame_base) {
             Some(gimli::AttributeValue::Exprloc(e)) => frame_base_rule(e, unit.encoding()),
             _ => FrameBaseRule::Unknown,
@@ -1166,10 +1207,12 @@ fn collect_vars<'a>(
         let e = child.entry();
         match e.tag() {
             gimli::DW_TAG_formal_parameter | gimli::DW_TAG_variable => {
-                let Some(name) = die_name(dwarf, unit, e) else {
+                // Name, type and line may live on the abstract origin; the location is
+                // always the concrete DIE's own.
+                let Some(name) = origin_name(dwarf, unit, e) else {
                     continue;
                 };
-                let (type_name, size, kind) = match e.attr_value(gimli::DW_AT_type) {
+                let (type_name, size, kind) = match origin_attr(unit, e, gimli::DW_AT_type) {
                     Some(gimli::AttributeValue::UnitRef(o)) => {
                         let (n, s) = describe_type(dwarf, unit, o, 0);
                         (n, s, scalar_kind(unit, o, 0))
@@ -1186,8 +1229,7 @@ fn collect_vars<'a>(
                     location_listed: e
                         .attr_value(gimli::DW_AT_location)
                         .is_some_and(|a| !matches!(a, gimli::AttributeValue::Exprloc(_))),
-                    decl_line: e
-                        .attr_value(gimli::DW_AT_decl_line)
+                    decl_line: origin_attr(unit, e, gimli::DW_AT_decl_line)
                         .and_then(|v| v.udata_value()),
                 });
             }
