@@ -757,6 +757,16 @@ pub fn show(
     state.find.seen = (find_query, messages.len());
     super::find::set_term(ui.ctx(), state.find.term());
 
+    // Transcript keys (#271), read before the composer draws so it never sees them.
+    let turn_step = match transcript_key(ui.ctx()) {
+        Some(TranscriptKey::Turn(dir)) => Some(dir),
+        Some(k) => {
+            apply_transcript_key(state, k);
+            None
+        }
+        None => None,
+    };
+
     let jump = std::mem::take(&mut state.jump_requested);
     let explicit_scroll = state.pending_scroll_y.take();
     let mut area = egui::ScrollArea::vertical()
@@ -1106,6 +1116,18 @@ pub fn show(
             },
         )
         .inner;
+    // Alt+Up / Alt+Down: the turn rail's previous / next prompt step.
+    if let Some(dir) = turn_step {
+        if let Some(target) = turn_rail::step_user_turn(&rail_entries, out.state.offset.y, dir) {
+            if let Some(entry) = rail_entries.iter().find(|e| e.msg_idx == target) {
+                state.selection_popover.dismiss();
+                state.rail.trigger_flash(target);
+                state.pending_scroll_y = Some((entry.y_start - 12.0).max(0.0));
+                state.pin_to_bottom = false;
+                ui.ctx().request_repaint();
+            }
+        }
+    }
     state.autoscrolling = crate::shell::middle_autoscroll(ui, &out);
     if state.autoscrolling {
         state.pin_to_bottom = false;
@@ -2974,6 +2996,72 @@ fn render_delegations(
 }
 
 /// Floating `Live` / `Jump to latest` pill anchored bottom-right inside the stream (clear of the Turn Rail).
+/// A transcript key (#271).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptKey {
+    PageUp,
+    PageDown,
+    /// Ctrl+Home: the first message.
+    Top,
+    /// Ctrl+End: the latest output, pinned (like the Live pill).
+    Latest,
+    /// Alt+Up (-1) / Alt+Down (+1): previous / next prompt on the turn rail.
+    Turn(i32),
+}
+
+/// Consumes this frame's transcript key, if any. PageUp / PageDown and Alt+Up / Alt+Down
+/// work while typing (the composer has no use for them); Ctrl+Home / Ctrl+End only when no
+/// text field has focus, since a text field moves its caret with them.
+pub fn transcript_key(ctx: &egui::Context) -> Option<TranscriptKey> {
+    use egui::{Key, Modifiers};
+    if crate::shortcuts::is_modal_open(ctx) {
+        return None;
+    }
+    let typing = crate::shortcuts::text_input_focused(ctx);
+    ctx.input_mut(|i| {
+        if i.consume_key(Modifiers::NONE, Key::PageUp) {
+            Some(TranscriptKey::PageUp)
+        } else if i.consume_key(Modifiers::NONE, Key::PageDown) {
+            Some(TranscriptKey::PageDown)
+        } else if i.consume_key(Modifiers::ALT, Key::ArrowUp) {
+            Some(TranscriptKey::Turn(-1))
+        } else if i.consume_key(Modifiers::ALT, Key::ArrowDown) {
+            Some(TranscriptKey::Turn(1))
+        } else if !typing && i.consume_key(Modifiers::COMMAND, Key::Home) {
+            Some(TranscriptKey::Top)
+        } else if !typing && i.consume_key(Modifiers::COMMAND, Key::End) {
+            Some(TranscriptKey::Latest)
+        } else {
+            None
+        }
+    })
+}
+
+/// Applies a page or end key to the scroll state, from last frame's geometry. PageDown that
+/// reaches the end pins to the bottom, so streaming output keeps following.
+pub fn apply_transcript_key(state: &mut StreamState, key: TranscriptKey) {
+    let page = (state.last_viewport_h * 0.9).max(40.0);
+    let max = state.max_offset();
+    match key {
+        TranscriptKey::PageUp => {
+            state.pending_scroll_y = Some((state.last_offset - page).max(0.0));
+            state.pin_to_bottom = false;
+        }
+        TranscriptKey::PageDown if state.last_offset + page >= max - 1.0 => state.request_jump(),
+        TranscriptKey::PageDown => {
+            state.pending_scroll_y = Some(state.last_offset + page);
+            state.pin_to_bottom = false;
+        }
+        TranscriptKey::Top => {
+            state.pending_scroll_y = Some(0.0);
+            state.pin_to_bottom = false;
+        }
+        TranscriptKey::Latest => state.request_jump(),
+        TranscriptKey::Turn(_) => {}
+    }
+    state.selection_popover.dismiss();
+}
+
 fn jump_pill(ui: &mut Ui, _t: &Tokens, stream: Rect, new_output: bool) -> bool {
     let label = if new_output { "Live" } else { "Jump to latest" };
     let galley = ui.painter().layout_no_wrap(
@@ -5076,6 +5164,181 @@ SECRET_DETAIL_LINE",
         );
         assert!(!state.find.open);
         assert_eq!(super::super::find::term(&ctx), None);
+    }
+
+    /// PageUp / PageDown, Ctrl+Home / Ctrl+End and Alt+Up / Alt+Down move the transcript;
+    /// Ctrl+Home / End leave a focused text field's caret alone (#271).
+    #[test]
+    fn transcript_keys_page_jump_and_step_between_turns() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut state = StreamState::default();
+        let msgs: Vec<ChatMessage> = (0..60)
+            .map(|i| {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                let mut m = ChatMessage::local(role, &format!("turn {i} has some text"));
+                m.id = (i + 1) as u64;
+                m
+            })
+            .collect();
+        let mut field = String::new();
+        let mut time = 0.0;
+        let mut run = |events: Vec<egui::Event>, state: &mut StreamState, focus_field: bool| {
+            time += 1.0 / 60.0;
+            let modifiers = events
+                .iter()
+                .find_map(|e| match e {
+                    egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 400.0))),
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::bottom("field").show(ctx, |ui| {
+                        let r = ui.text_edit_singleline(&mut field);
+                        if focus_field {
+                            r.request_focus();
+                        } else {
+                            r.surrender_focus();
+                        }
+                    });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            &msgs,
+                            StreamGeom {
+                                col_w: 760.0,
+                                side_pad: 50.0,
+                            },
+                            state,
+                        );
+                    });
+                },
+            );
+        };
+        let key = |key, modifiers| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]
+        };
+        for _ in 0..6 {
+            run(Vec::new(), &mut state, false);
+        }
+        let max = state.max_offset();
+        assert!(max > 1000.0, "a long transcript: {max}");
+        assert!((state.last_offset - max).abs() < 2.0, "starts at the tail");
+        let settle =
+            |state: &mut StreamState,
+             run: &mut dyn FnMut(Vec<egui::Event>, &mut StreamState, bool)| {
+                for _ in 0..3 {
+                    run(Vec::new(), state, false);
+                }
+            };
+
+        run(
+            key(egui::Key::PageUp, egui::Modifiers::NONE),
+            &mut state,
+            false,
+        );
+        settle(&mut state, &mut run);
+        let page = max - state.last_offset;
+        assert!(
+            page > 200.0 && page < state.last_viewport_h,
+            "one page up: {page}"
+        );
+        assert!(!state.pin_to_bottom);
+
+        run(
+            key(egui::Key::PageDown, egui::Modifiers::NONE),
+            &mut state,
+            false,
+        );
+        settle(&mut state, &mut run);
+        assert!(state.pin_to_bottom, "PageDown to the end pins again");
+        assert!((state.last_offset - state.max_offset()).abs() < 2.0);
+
+        run(
+            key(egui::Key::Home, egui::Modifiers::COMMAND),
+            &mut state,
+            false,
+        );
+        settle(&mut state, &mut run);
+        assert!(state.last_offset < 1.0, "Ctrl+Home: the top");
+
+        // Alt+Down steps to the next prompt; Alt+Up back.
+        run(
+            key(egui::Key::ArrowDown, egui::Modifiers::ALT),
+            &mut state,
+            false,
+        );
+        settle(&mut state, &mut run);
+        let second = state.last_offset;
+        assert!(second > 10.0, "Alt+Down moved to the next prompt: {second}");
+        run(
+            key(egui::Key::ArrowDown, egui::Modifiers::ALT),
+            &mut state,
+            false,
+        );
+        settle(&mut state, &mut run);
+        assert!(state.last_offset > second + 10.0, "and on");
+        run(
+            key(egui::Key::ArrowUp, egui::Modifiers::ALT),
+            &mut state,
+            false,
+        );
+        settle(&mut state, &mut run);
+        assert!(
+            (state.last_offset - second).abs() < 2.0,
+            "Alt+Up comes back: {}",
+            state.last_offset
+        );
+
+        run(
+            key(egui::Key::End, egui::Modifiers::COMMAND),
+            &mut state,
+            false,
+        );
+        settle(&mut state, &mut run);
+        assert!(state.pin_to_bottom && (state.last_offset - state.max_offset()).abs() < 2.0);
+
+        // While a text field has focus, Ctrl+Home is the field's, not the transcript's.
+        run(Vec::new(), &mut state, true);
+        run(
+            key(egui::Key::Home, egui::Modifiers::COMMAND),
+            &mut state,
+            true,
+        );
+        for _ in 0..3 {
+            run(Vec::new(), &mut state, true);
+        }
+        assert!(
+            state.pin_to_bottom,
+            "typing: Ctrl+Home leaves the transcript alone"
+        );
+        // PageUp still pages while typing.
+        run(
+            key(egui::Key::PageUp, egui::Modifiers::NONE),
+            &mut state,
+            true,
+        );
+        for _ in 0..3 {
+            run(Vec::new(), &mut state, true);
+        }
+        assert!(!state.pin_to_bottom);
     }
 
     #[test]

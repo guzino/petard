@@ -375,6 +375,21 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         scope: ShortcutScope::Chat,
+        chord: "PageUp / PageDown",
+        action: "Page the transcript (PageDown at the end follows new output)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
+        chord: "Ctrl+Home / Ctrl+End",
+        action: "Transcript top / jump to the latest output (not while typing)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
+        chord: "Alt+Up / Alt+Down",
+        action: "Previous / next prompt on the turn rail",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
         chord: "Tab",
         action: "Complete the highlighted command or insert the mention (Enter runs)",
     },
@@ -697,6 +712,9 @@ mod tests {
                 "/",
                 "@",
                 "Up / Down",
+                "PageUp / PageDown",
+                "Ctrl+Home / Ctrl+End",
+                "Alt+Up / Alt+Down",
                 "Tab",
                 "Ctrl+PageDown / Ctrl+PageUp",
                 "Ctrl+F",
