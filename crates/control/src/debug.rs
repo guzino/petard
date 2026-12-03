@@ -1868,7 +1868,24 @@ impl DebugSession {
         let (path, rel, bias) = resolver
             .module_of(lookup)
             .ok_or_else(|| anyhow!("pc 0x{pc:x} is outside every mapped ELF file"))?;
-        let scope = crate::symbols::frame_variables(&path, rel)?;
+        let scope = match crate::symbols::frame_variables(&path, rel) {
+            Ok(scope) => scope,
+            // A frame in a library without DWARF (libc's start code): name it, list nothing.
+            Err(e) => {
+                return Ok(serde_json::json!({
+                    "frame": frame,
+                    "pc_hex": format!("0x{pc:x}"),
+                    "label": resolver.locate(pc).map(|l| l.label()),
+                    "var_count": 0,
+                    "vars": [],
+                    "note": format!("no variables: {e:#}"),
+                }));
+            }
+        };
+        // Stopped on a function's first instructions (a breakpoint on its name): the
+        // prologue has not stored parameters or set up the frame yet, so stack slots hold
+        // stale data. Their values are withheld rather than shown wrong.
+        let in_prologue = frame == 0 && scope.body_start.is_some_and(|b| rel < b);
         // Registers known in this frame: all of them in frame 0, else only sp, bp and pc.
         let reg_value = |n: u16| -> Option<u64> {
             match crate::symbols::dwarf_reg_name(n)? {
@@ -1901,8 +1918,21 @@ impl DebugSession {
                     crate::symbols::dwarf_reg_name(n)
                         .map_or_else(|| format!("reg{n}"), str::to_string)
                 };
+                let stale = in_prologue && !v.location_listed;
                 let (addr, raw, location, note): (Option<u64>, Option<u64>, String, Option<&str>) =
                     match &v.location {
+                        L::FrameBase(off) if stale => (
+                            None,
+                            None,
+                            format!("frame_base{off:+}"),
+                            Some(PROLOGUE_NOTE),
+                        ),
+                        L::RegisterOffset(n, off) if stale => (
+                            None,
+                            None,
+                            format!("{}{off:+}", reg_label(*n)),
+                            Some(PROLOGUE_NOTE),
+                        ),
                         L::FrameBase(off) => (
                             frame_base.map(|b| b.wrapping_add_signed(*off)),
                             None,
@@ -1988,6 +2018,17 @@ impl DebugSession {
             "var_count": total,
             "vars": vars,
         });
+        if in_prologue {
+            let body = scope.body_start.map(|b| b.wrapping_add(bias));
+            out["in_prologue"] = serde_json::json!(true);
+            out["body_start_hex"] = serde_json::json!(body.map(|b| format!("0x{b:x}")));
+            out["note"] = serde_json::json!(format!(
+                "stopped in {}'s prologue: stack parameters and locals are not stored yet; step                  or set a breakpoint at {} to read them",
+                scope.function,
+                body.and_then(|b| resolver.locate(b))
+                    .map_or_else(|| "the first statement".into(), |l| l.label()),
+            ));
+        }
         if !wanted.is_empty() {
             out["names"] = serde_json::json!(names);
             out["vars_filtered_out"] = serde_json::json!(total - vars.len());
@@ -3769,8 +3810,6 @@ pub(crate) mod tests {
     }
 }
 
-/// One `type_layout` member as a line: `+0x8 b: long [8] @0x55d0… = 2`, with
-/// `bits a..b` for bitfields; address and value appear only when an instance was given.
 /// One unwind step from frame `depth` at (pc, sp, bp): the caller's pc, sp and bp (that sp
 /// is this frame's CFA) and how it was found, or why unwinding ends here. `.eh_frame` rules
 /// first, then the frame-pointer chain.
@@ -3809,6 +3848,10 @@ fn unwind_step(
         None => Err("no_unwind_info"),
     }
 }
+
+/// One `type_layout` member as a line: `+0x8 b: long [8] @0x55d0… = 2`, with
+/// `bits a..b` for bitfields; address and value appear only when an instance was given.
+const PROLOGUE_NOTE: &str = "in prologue: not stored yet";
 
 fn member_line(m: &Value) -> String {
     let mut s = format!(
