@@ -2474,6 +2474,17 @@ fn split_word_runs(s: &str) -> Vec<&str> {
     out
 }
 
+/// A word run in the chip flow is one label: when it holds a find match (#273), the whole
+/// run gets the match background.
+fn find_mark(ui: &Ui, rt: RichText, chunk: &str) -> RichText {
+    match crate::chat::find::term(ui.ctx()) {
+        Some(term) if !crate::chat::find::find_ranges(chunk, &term).is_empty() => {
+            rt.background_color(crate::chat::find::MATCH_BG)
+        }
+        _ => rt,
+    }
+}
+
 fn render_inlines_styled(
     ui: &mut Ui,
     _t: &Tokens,
@@ -2545,6 +2556,7 @@ fn render_inlines_styled(
                 | Inline::DeepLink(_) => {}
             }
         }
+        crate::chat::find::highlight_active(ui.ctx(), &mut job);
         ui.add(Label::new(job).wrap());
         return;
     }
@@ -2571,6 +2583,7 @@ fn render_inlines_styled(
                         if style.strong_base {
                             rt = rt.strong();
                         }
+                        rt = find_mark(ui, rt, chunk);
                         ui.add(Label::new(rt).wrap_mode(egui::TextWrapMode::Extend));
                     }
                 }
@@ -2579,14 +2592,13 @@ fn render_inlines_styled(
                         if chunk.trim().is_empty() && ui.cursor().left() <= row_start_x + 1.0 {
                             continue;
                         }
+                        let rt = RichText::new(chunk)
+                            .size(style.text_size)
+                            .strong()
+                            .color(style.bold_color);
                         ui.add(
-                            Label::new(
-                                RichText::new(chunk)
-                                    .size(style.text_size)
-                                    .strong()
-                                    .color(style.bold_color),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
+                            Label::new(find_mark(ui, rt, chunk))
+                                .wrap_mode(egui::TextWrapMode::Extend),
                         );
                     }
                 }
@@ -2602,6 +2614,7 @@ fn render_inlines_styled(
                         if style.strong_base {
                             rt = rt.strong();
                         }
+                        rt = find_mark(ui, rt, chunk);
                         ui.add(Label::new(rt).wrap_mode(egui::TextWrapMode::Extend));
                     }
                 }
@@ -2872,7 +2885,8 @@ fn render_code_fence(
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    let job = build_code_layout_job(syntax, visible_lines, t);
+                    let mut job = build_code_layout_job(syntax, visible_lines, t);
+                    crate::chat::find::highlight_active(ui.ctx(), &mut job);
                     egui::ScrollArea::horizontal()
                         .id_salt(("md_code", copy_key))
                         .show(ui, |ui| {

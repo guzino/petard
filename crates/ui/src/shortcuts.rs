@@ -370,6 +370,11 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         scope: ShortcutScope::Chat,
+        chord: "Ctrl+F",
+        action: "Find in the conversation (Enter / Shift+Enter: next / previous match, Esc closes)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
         chord: "Middle-click a tab",
         action: "Close that agent tab",
     },
@@ -674,6 +679,7 @@ mod tests {
                 "Up / Down",
                 "Tab",
                 "Ctrl+PageDown / Ctrl+PageUp",
+                "Ctrl+F",
                 "Middle-click a tab",
                 "F10",
                 "Shift+F5"
