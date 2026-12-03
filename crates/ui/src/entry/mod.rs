@@ -675,13 +675,9 @@ fn copy_text(r: &RecentProject) -> String {
     }
 }
 
-/// One full-width kit menu row (`themed_selectable`, never shown as selected).
+/// One full-width kit menu row; closes the menu when clicked.
 fn menu_item(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) -> bool {
-    ui.add_enabled_ui(enabled, |ui| {
-        shell::themed_selectable(ui, t, false, label, true)
-    })
-    .inner
-    .clicked()
+    shell::themed_menu_item(ui, t, shell::MenuItem::new(label).enabled(enabled))
 }
 
 fn row_menu(
@@ -693,12 +689,10 @@ fn row_menu(
 ) {
     if menu_item(ui, t, "Open", can_open) {
         out.push(EntryAction::OpenRecent(r.id.clone()));
-        ui.close_menu();
     }
     let pin = if r.pinned { "Unpin" } else { "Pin" };
     if menu_item(ui, t, pin, true) {
         out.push(EntryAction::SetPinned(r.id.clone(), !r.pinned));
-        ui.close_menu();
     }
     let copy = match r.locator {
         recents::Locator::Local { .. } => "Copy path",
@@ -707,18 +701,19 @@ fn row_menu(
     };
     if menu_item(ui, t, copy, true) {
         out.push(EntryAction::Copy(copy_text(r)));
-        ui.close_menu();
     }
     if let recents::Locator::Local { path } = &r.locator {
         if menu_item(ui, t, "Show in Explorer", true) {
             out.push(EntryAction::ShowInExplorer(path.clone()));
-            ui.close_menu();
         }
     }
-    ui.separator();
-    if menu_item(ui, t, "Remove from list", true) {
+    shell::themed_menu_separator(ui);
+    if shell::themed_menu_item(
+        ui,
+        t,
+        shell::MenuItem::new("Remove from list").icon(shell::KitIcon::Trash),
+    ) {
         out.push(EntryAction::Remove(r.id.clone()));
-        ui.close_menu();
     }
 }
 
@@ -769,7 +764,7 @@ fn recent_row(
         resp.on_hover_text(tip)
     };
     if !m.is_opening() {
-        resp.context_menu(|ui| row_menu(ui, t, r, can_open, out));
+        shell::themed_context_menu(&resp, |ui| row_menu(ui, t, r, can_open, out));
     }
     let hovered = !m.is_opening() && ui.rect_contains_pointer(rect);
 

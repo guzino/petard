@@ -433,15 +433,16 @@ pub fn draw_accountability_strip(
                             }
                         }
                         if is_mem_op {
-                            resp.context_menu(|ui| {
-                                if themed_selectable(ui, t, false, "Show in Console", true)
-                                    .clicked()
-                                {
+                            crate::shell::themed_context_menu(&resp, |ui| {
+                                if crate::shell::themed_menu_item(
+                                    ui,
+                                    t,
+                                    crate::shell::MenuItem::new("Show in Console"),
+                                ) {
                                     actions.push(ReviewAction::JumpToConsoleOp {
                                         op_id: op.op_id.clone(),
                                         tool: op.tool.clone(),
                                     });
-                                    ui.close_menu();
                                 }
                             });
                         }
