@@ -175,6 +175,9 @@ impl PaletteState {
         commands: Vec<PaletteEntry>,
         files_root: Option<std::path::PathBuf>,
     ) {
+        // Reopened over itself (Ctrl+P after Ctrl+Shift+P): the widget to give focus back
+        // to is still the one from before the first open, not the palette's own box.
+        let keep = self.open.then_some(self.restore_focus).flatten();
         *self = Self {
             open: true,
             query: match mode {
@@ -184,6 +187,7 @@ impl PaletteState {
             focus: true,
             commands,
             files_root,
+            restore_focus: keep,
             ..Self::default()
         };
     }
@@ -480,7 +484,9 @@ pub fn show(ctx: &egui::Context, t: &Tokens, state: &mut PaletteState) -> Option
                     state.query_id = Some(search.text_response.id);
                     if std::mem::take(&mut state.focus) {
                         let id = search.text_response.id;
-                        state.restore_focus = ui.memory(|m| m.focused()).filter(|f| *f != id);
+                        if state.restore_focus.is_none() {
+                            state.restore_focus = ui.memory(|m| m.focused()).filter(|f| *f != id);
+                        }
                         ui.memory_mut(|m| m.request_focus(id));
                         // Caret after a seeded `>`.
                         let mut st =
@@ -737,6 +743,9 @@ mod tests {
         frame(Vec::new(), &mut st);
         frame(vec![key(Key::P, ctrl_shift)], &mut st);
         assert_ne!(ctx.memory(|m| m.focused()), Some(composer_id));
+        // Ctrl+P over the open palette keeps the composer as the place to go back to.
+        frame(vec![key(Key::P, egui::Modifiers::COMMAND)], &mut st);
+        assert_eq!(st.mode(), PaletteMode::Files);
         frame(vec![key(Key::Escape, egui::Modifiers::NONE)], &mut st);
         assert!(!st.open);
         frame(Vec::new(), &mut st);
