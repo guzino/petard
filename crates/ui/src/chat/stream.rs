@@ -1017,6 +1017,7 @@ pub fn show(
             },
         )
         .inner;
+    crate::shell::middle_autoscroll(ui, &out);
 
     if state.reveal.has_active() {
         ui.ctx().request_repaint_after(REVEAL_REPAINT);

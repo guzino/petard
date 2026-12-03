@@ -2011,6 +2011,135 @@ pub fn modal_chrome<R>(
 
 /// Checks shared by the per-width overlay render tests (Open Project, Close/Exit guard, Stop
 /// popover, Settings).
+/// Middle-click autoscroll state for one scroll area (keyed by its id).
+#[derive(Clone, Copy, Debug)]
+struct AutoScroll {
+    anchor: Pos2,
+    /// When the middle button went down: a quick click enters sticky mode, a hold scrolls
+    /// only until release.
+    started: f64,
+    /// The pointer left the dead zone while the button was held.
+    dragged: bool,
+    /// The middle button is still down from the press that started it.
+    held: bool,
+}
+
+/// Pointer distance from the anchor that scrolls nothing.
+const AUTOSCROLL_DEAD_ZONE: f32 = 10.0;
+/// A middle press released sooner than this (without leaving the dead zone) is a click.
+const AUTOSCROLL_CLICK_S: f64 = 0.35;
+
+/// Scroll speed in points per second for a pointer `d` points from the anchor on one axis:
+/// zero inside the dead zone, then growing with distance (#295).
+pub fn autoscroll_speed(d: f32) -> f32 {
+    let past = (d.abs() - AUTOSCROLL_DEAD_ZONE).max(0.0);
+    (d.signum() * (past * 6.0 + past * past * 0.08)).clamp(-6000.0, 6000.0)
+}
+
+/// Browser-style middle-click autoscroll for a [`egui::ScrollArea`] (#295). Call it right
+/// after `.show(...)` with the area's output.
+///
+/// - A middle press over the area sets an anchor; the content then scrolls toward the
+///   pointer, faster the farther it is from the anchor.
+/// - Hold and drag: it stops on release. A quick click: it keeps going until the next press
+///   of any button, Escape, or the pointer leaving the window.
+///
+/// Returns whether autoscroll is active after this frame.
+pub fn middle_autoscroll<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R>) -> bool {
+    let ctx = ui.ctx().clone();
+    let key = out.id.with("middle_autoscroll");
+    let (pressed_mid, released_mid, any_pressed, escape, pointer, now, dt) = ui.input(|i| {
+        (
+            i.pointer.button_pressed(egui::PointerButton::Middle),
+            i.pointer.button_released(egui::PointerButton::Middle),
+            i.pointer.any_pressed(),
+            i.key_pressed(Key::Escape),
+            i.pointer.latest_pos(),
+            i.time,
+            i.stable_dt.min(0.1),
+        )
+    });
+    let mut st: Option<AutoScroll> = ctx.data(|d| d.get_temp(key));
+    let mut started_now = false;
+    if st.is_none()
+        && pressed_mid
+        && pointer.is_some_and(|p| out.inner_rect.contains(p))
+        && ui.rect_contains_pointer(out.inner_rect)
+        && (out.content_size.y > out.inner_rect.height() + 0.5
+            || out.content_size.x > out.inner_rect.width() + 0.5)
+    {
+        st = pointer.map(|anchor| AutoScroll {
+            anchor,
+            started: now,
+            dragged: false,
+            held: true,
+        });
+        started_now = true;
+    }
+    if let Some(mut s) = st {
+        let mut stop = escape || pointer.is_none() || (any_pressed && !started_now);
+        if let Some(p) = pointer {
+            if s.held && (p - s.anchor).length() > AUTOSCROLL_DEAD_ZONE {
+                s.dragged = true;
+            }
+        }
+        if released_mid && s.held {
+            s.held = false;
+            // A hold (or a drag) ends on release; a quick click stays on.
+            if s.dragged || now - s.started > AUTOSCROLL_CLICK_S {
+                stop = true;
+            }
+        }
+        if stop {
+            st = None;
+        } else {
+            if let Some(p) = pointer {
+                let d = p - s.anchor;
+                let max = (out.content_size - out.inner_rect.size()).max(Vec2::ZERO);
+                let mut state = out.state;
+                let step = Vec2::new(autoscroll_speed(d.x), autoscroll_speed(d.y)) * dt;
+                state.offset = (state.offset + step).clamp(Vec2::ZERO, max);
+                state.store(&ctx, out.id);
+            }
+            paint_autoscroll_anchor(
+                &ctx,
+                key,
+                s.anchor,
+                out.content_size.x > out.inner_rect.width() + 0.5,
+            );
+            ctx.set_cursor_icon(CursorIcon::AllScroll);
+            ctx.request_repaint();
+            st = Some(s);
+        }
+    }
+    ctx.data_mut(|d| match st {
+        Some(s) => d.insert_temp(key, s),
+        None => d.remove::<AutoScroll>(key),
+    });
+    st.is_some()
+}
+
+/// The autoscroll anchor: a ring with up/down arrows (and left/right when the area also
+/// scrolls sideways), drawn as vectors above the content.
+fn paint_autoscroll_anchor(ctx: &egui::Context, key: Id, at: Pos2, sideways: bool) {
+    let p = ctx.layer_painter(egui::LayerId::new(Order::Foreground, key));
+    p.circle_filled(at, 12.0, SHELL_BG.gamma_multiply(0.9));
+    p.circle_stroke(at, 12.0, Stroke::new(1.0_f32, ACCENT));
+    p.circle_filled(at, 1.8, ACCENT);
+    let arrow = |dir: Vec2| {
+        let tip = at + dir * 9.0;
+        let side = Vec2::new(-dir.y, dir.x) * 3.0;
+        let base = at + dir * 5.0;
+        Shape::convex_polygon(vec![tip, base + side, base - side], ACCENT, Stroke::NONE)
+    };
+    p.add(arrow(Vec2::new(0.0, -1.0)));
+    p.add(arrow(Vec2::new(0.0, 1.0)));
+    if sideways {
+        p.add(arrow(Vec2::new(-1.0, 0.0)));
+        p.add(arrow(Vec2::new(1.0, 0.0)));
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod overlay_test {
     use eframe::egui::{self, epaint::Shape, Rect};
@@ -2856,5 +2985,124 @@ mod tests {
             "use KitIcon / vector icons instead of text glyphs:\n{}",
             hits.join("\n")
         );
+    }
+
+    #[test]
+    fn autoscroll_speed_has_a_dead_zone_then_grows_with_distance() {
+        assert_eq!(autoscroll_speed(0.0), 0.0);
+        assert_eq!(autoscroll_speed(AUTOSCROLL_DEAD_ZONE), 0.0);
+        assert_eq!(autoscroll_speed(-AUTOSCROLL_DEAD_ZONE), 0.0);
+        let near = autoscroll_speed(30.0);
+        let far = autoscroll_speed(120.0);
+        assert!(near > 0.0 && far > near * 3.0, "{near} {far}");
+        assert_eq!(autoscroll_speed(-30.0), -near);
+    }
+
+    #[test]
+    fn middle_click_autoscrolls_until_the_next_click_and_a_hold_stops_on_release() {
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut offset = 0.0_f32;
+        let mut active = false;
+        let mut frame = |events: Vec<Event>, offset: &mut f32, active: &mut bool| {
+            time += 1.0 / 60.0;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out = egui::ScrollArea::vertical()
+                            .id_salt("autoscroll_probe")
+                            .auto_shrink([false, false])
+                            .max_height(300.0)
+                            .show(ui, |ui| {
+                                ui.set_min_height(5000.0);
+                                ui.label("tall");
+                            });
+                        *offset = out.state.offset.y;
+                        *active = middle_autoscroll(ui, &out);
+                    });
+                },
+            );
+        };
+        let mid = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Middle,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let anchor = Pos2::new(200.0, 100.0);
+        frame(vec![Event::PointerMoved(anchor)], &mut offset, &mut active);
+
+        // A quick middle click: sticky mode; pointer below the anchor scrolls down.
+        frame(vec![mid(anchor, true)], &mut offset, &mut active);
+        assert!(active, "middle press starts autoscroll");
+        frame(vec![mid(anchor, false)], &mut offset, &mut active);
+        assert!(active, "a quick click stays on");
+        let below = anchor + Vec2::new(0.0, 120.0);
+        frame(vec![Event::PointerMoved(below)], &mut offset, &mut active);
+        let start = offset;
+        for _ in 0..20 {
+            frame(Vec::new(), &mut offset, &mut active);
+        }
+        assert!(offset > start + 50.0, "scrolled down: {start} -> {offset}");
+        // Inside the dead zone nothing moves.
+        frame(vec![Event::PointerMoved(anchor)], &mut offset, &mut active);
+        frame(Vec::new(), &mut offset, &mut active);
+        let still = offset;
+        for _ in 0..5 {
+            frame(Vec::new(), &mut offset, &mut active);
+        }
+        assert_eq!(offset, still, "dead zone holds");
+        // Any click ends it.
+        frame(
+            vec![Event::PointerButton {
+                pos: anchor,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            &mut offset,
+            &mut active,
+        );
+        assert!(!active, "a click stops autoscroll");
+
+        // Hold and drag: scrolls while held, stops on release.
+        frame(
+            vec![Event::PointerButton {
+                pos: anchor,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            &mut offset,
+            &mut active,
+        );
+        frame(vec![mid(anchor, true)], &mut offset, &mut active);
+        let above = anchor + Vec2::new(0.0, -80.0);
+        frame(vec![Event::PointerMoved(above)], &mut offset, &mut active);
+        let before = offset;
+        for _ in 0..10 {
+            frame(Vec::new(), &mut offset, &mut active);
+        }
+        assert!(
+            offset < before,
+            "pointer above scrolls up: {before} -> {offset}"
+        );
+        frame(vec![mid(above, false)], &mut offset, &mut active);
+        assert!(!active, "releasing a drag stops autoscroll");
+
+        // A middle press outside the area starts nothing.
+        frame(
+            vec![mid(Pos2::new(200.0, 390.0), true)],
+            &mut offset,
+            &mut active,
+        );
+        assert!(!active);
     }
 }
