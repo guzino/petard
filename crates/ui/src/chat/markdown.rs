@@ -1679,6 +1679,187 @@ pub fn plain_snippet(markdown: &str) -> String {
     strip_inline_markers(markdown)
 }
 
+/// The whole message as plain text, line by line: inline markers stripped, links as
+/// `label (url)`, images as their alt text, headings and quotes without their markers,
+/// list items keeping their number and indent (bullets as `- `), code fences as bare code,
+/// tables as tab-separated rows. What "Copy as plain text" puts on the clipboard.
+pub fn plain_text(markdown: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            out.push(line.to_string());
+            continue;
+        }
+        let indent = &line[..line.len() - trimmed.len()];
+        let body = trimmed.trim_end();
+        // Horizontal rules and table separator rows carry no text.
+        let rule = body.len() >= 3
+            && body.chars().all(|c| matches!(c, '-' | '*' | '_' | ' '))
+            && body.chars().filter(|c| !c.is_whitespace()).count() >= 3;
+        let table_sep =
+            body.starts_with('|') && body.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
+        if rule || table_sep {
+            continue;
+        }
+        let text = if let Some(rest) = heading_text(body) {
+            plain_inline(rest)
+        } else if let Some(rest) = body.strip_prefix('>') {
+            plain_inline(rest.trim_start_matches('>').trim_start())
+        } else if let Some(rest) = ["- ", "* ", "+ "].iter().find_map(|m| body.strip_prefix(m)) {
+            format!("{indent}- {}", plain_inline(rest))
+        } else if let Some((num, rest)) = ordered_item(body) {
+            format!("{indent}{num}. {}", plain_inline(rest))
+        } else if body.starts_with('|') {
+            body.trim_matches('|')
+                .split('|')
+                .map(|cell| plain_inline(cell.trim()))
+                .collect::<Vec<_>>()
+                .join("	")
+        } else {
+            plain_inline(body)
+        };
+        out.push(text);
+    }
+    // Collapse runs of blank lines left by dropped markers.
+    let mut lines: Vec<String> = Vec::new();
+    for l in out {
+        if l.trim().is_empty() && lines.last().is_none_or(|p| p.trim().is_empty()) {
+            continue;
+        }
+        lines.push(l);
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    lines.join(
+        "
+",
+    )
+}
+
+/// `~~gone~~` → `gone`, only for a closed pair and never inside a `code span`.
+fn strip_strikethrough(text: &str) -> String {
+    // Split at backticks: odd pieces are code spans and stay verbatim.
+    if text.contains('`') {
+        return text
+            .split('`')
+            .enumerate()
+            .map(|(i, piece)| {
+                if i % 2 == 1 {
+                    piece.to_string()
+                } else {
+                    strip_strikethrough(piece)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("`");
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("~~") {
+        let after = &rest[open + 2..];
+        match after.find("~~") {
+            Some(close) if close > 0 => {
+                out.push_str(&rest[..open]);
+                out.push_str(&after[..close]);
+                rest = &after[close + 2..];
+            }
+            _ => break,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `<https://x>` → `https://x` (also `http:` and `mailto:`).
+fn unwrap_autolinks(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let is_link = ["https://", "http://", "mailto:"]
+            .iter()
+            .any(|p| after.starts_with(p));
+        match after.find('>') {
+            Some(close) if is_link && !after[..close].contains(char::is_whitespace) => {
+                out.push_str(&rest[..open]);
+                out.push_str(&after[..close]);
+                rest = &after[close + 1..];
+            }
+            _ => {
+                out.push_str(&rest[..=open]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `## Title` → `Title`.
+fn heading_text(line: &str) -> Option<&str> {
+    let hashes = line.chars().take_while(|c| *c == '#').count();
+    if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
+        Some(line[hashes..].trim())
+    } else {
+        None
+    }
+}
+
+/// `12. text` → `("12", "text")`.
+fn ordered_item(line: &str) -> Option<(&str, &str)> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 9 {
+        return None;
+    }
+    let rest = line[digits..]
+        .strip_prefix(". ")
+        .or_else(|| line[digits..].strip_prefix(") "))?;
+    Some((&line[..digits], rest))
+}
+
+/// One line's inline markers stripped, keeping its spacing; links read `label (url)` and
+/// images (`![alt](url)`) their alt text.
+fn plain_inline(text: &str) -> String {
+    let mut out = String::new();
+    let text = unwrap_autolinks(&strip_strikethrough(text));
+    for tok in parse_inlines(&text) {
+        match tok {
+            Inline::Text(s)
+            | Inline::Bold(s)
+            | Inline::Italic(s)
+            | Inline::Code(s)
+            | Inline::GitRef(s) => out.push_str(&s),
+            Inline::Path { display, .. } => out.push_str(&display),
+            Inline::Link { label, url } => {
+                let label = plain_inline(&label);
+                if out.ends_with('!') {
+                    out.pop();
+                    out.push_str(&label);
+                } else if label == url || url.is_empty() {
+                    out.push_str(&label);
+                } else {
+                    out.push_str(&format!("{label} ({url})"));
+                }
+            }
+            Inline::DeepLink(dl) => match dl {
+                DeepLinkToken::Address { raw, .. } | DeepLinkToken::ReviewRev { raw, .. } => {
+                    out.push_str(&raw);
+                }
+                DeepLinkToken::OpId(id) => out.push_str(&id),
+                DeepLinkToken::FilePath { path, .. } => out.push_str(&path),
+            },
+        }
+    }
+    out
+}
+
 fn strip_inline_markers(text: &str) -> String {
     let mut out = String::new();
     for tok in parse_inlines(text) {
@@ -2644,6 +2825,73 @@ fn render_code_fence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_cleans_link_labels_autolinks_and_strikethrough() {
+        assert_eq!(
+            plain_text("See [the **`len`** field](https://x.dev/a) at <https://x.dev/b>."),
+            "See the len field (https://x.dev/a) at https://x.dev/b."
+        );
+        assert_eq!(plain_text("~~old~~ new, a < b > c"), "old new, a < b > c");
+        assert_eq!(plain_text("keep my_var_name"), "keep my_var_name");
+        assert_eq!(plain_text("run `~~x~~` and ~~drop~~"), "run ~~x~~ and drop");
+    }
+
+    #[test]
+    fn plain_text_strips_markers_but_keeps_structure() {
+        let src = "## Root **cause**
+
+The `len` field is *off* by one.
+
+- first
+  - nested
+- second
+
+3. third
+4. fourth
+
+```c
+int x = 1;
+```
+
+---
+
+| k | v |
+|---|---|
+| a | `1` |
+
+> quoted a
+> quoted b
+
+See [the docs](https://example.com/x) and ![plot](out/plot.png).
+hard
+break";
+        assert_eq!(
+            plain_text(src),
+            "Root cause
+
+The len field is off by one.
+
+- first
+  - nested
+- second
+
+3. third
+4. fourth
+
+int x = 1;
+
+k	v
+a	1
+
+quoted a
+quoted b
+
+See the docs (https://example.com/x) and plot.
+hard
+break"
+        );
+    }
 
     #[test]
     fn parses_headings_paragraphs_lists_tables_blockquotes_and_code_fences() {

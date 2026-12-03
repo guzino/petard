@@ -19,7 +19,7 @@ use crate::shell::{
 };
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout, Margin,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout, Margin,
     Modifiers, Order, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
     UiBuilder, Vec2,
 };
@@ -1479,6 +1479,71 @@ pub fn themed_context_menu(resp: &Response, add_contents: impl FnOnce(&mut Ui)) 
         ui.spacing_mut().item_spacing.y = 1.0;
         add_contents(ui);
     });
+}
+
+/// The kit context menu for a whole region (a chat bubble, a card) whose children keep their
+/// own clicks: no click sense is added over `region`, so text selection and links inside still
+/// work. A right-click anywhere in `region` opens the menu at the pointer; Escape or a press
+/// outside it closes it. `add_contents` returns `true` once an item ran, which closes the menu
+/// (use [`themed_menu_item`]'s result). Returns whether the menu is open after this frame.
+pub fn themed_region_menu(
+    ui: &Ui,
+    id: Id,
+    region: Rect,
+    add_contents: impl FnOnce(&mut Ui) -> bool,
+) -> bool {
+    let ctx = ui.ctx().clone();
+    let pos_id = id.with("region_menu_pos");
+    let area_id = id.with("region_menu");
+    let (secondary, pointer, pressed, escape) = ui.input(|i| {
+        (
+            i.pointer.secondary_clicked(),
+            i.pointer.interact_pos(),
+            i.pointer.any_pressed(),
+            i.key_pressed(Key::Escape),
+        )
+    });
+    let mut open_at: Option<Pos2> = ctx.data(|d| d.get_temp(pos_id));
+    if open_at.is_some() {
+        let in_menu = ctx
+            .memory(|m| m.area_rect(area_id))
+            .zip(pointer)
+            .is_some_and(|(r, p)| r.contains(p));
+        if escape || (pressed && !in_menu) {
+            open_at = None;
+        }
+    }
+    // `rect_contains_pointer` also checks this layer is the one under the pointer, so a
+    // right-click on a popup floating over the region does not land here.
+    if secondary && ui.rect_contains_pointer(region) {
+        open_at = pointer;
+    }
+    if let Some(pos) = open_at {
+        let done = egui::Area::new(area_id)
+            .kind(egui::UiKind::Menu)
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .constrain(true)
+            .show(&ctx, |ui| {
+                egui::Frame::menu(ui.style())
+                    .show(ui, |ui| {
+                        ui.set_min_width(MENU_MIN_W);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.with_layout(Layout::top_down_justified(Align::LEFT), add_contents)
+                            .inner
+                    })
+                    .inner
+            })
+            .inner;
+        if done {
+            open_at = None;
+        }
+    }
+    ctx.data_mut(|d| match open_at {
+        Some(pos) => d.insert_temp(pos_id, pos),
+        None => d.remove::<Pos2>(pos_id),
+    });
+    open_at.is_some()
 }
 
 /// A full-width menu row. Returns `true` when an enabled row is clicked, and then closes
