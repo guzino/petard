@@ -105,6 +105,16 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         scope: ShortcutScope::Global,
+        chord: "Ctrl+Shift+P",
+        action: "Command palette: menu commands, pages, panes, Facts items",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
+        chord: "Ctrl+P",
+        action: "Quick open a project file (type > for commands)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
         chord: "Ctrl+Alt+B",
         action: "Toggle side panel",
     },
