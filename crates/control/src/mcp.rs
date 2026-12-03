@@ -402,13 +402,14 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "hit_summary",
-            "description": "Hits recorded by action=log breakpoints/watchpoints, grouped by breakpoint and source line (watchpoints: the writing instruction's line) with per-thread counts and watched-value changes.",
+            "description": "Hits recorded by action=log breakpoints/watchpoints, grouped by breakpoint and source line (watchpoints: the writing instruction's line) with per-thread counts and watched-value changes. Counts cover the current launch/attach only (pid in the result); each launch starts a fresh log and the run before it stays readable with previous=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "breakpoint_id": { "type": "integer", "description": "Only this breakpoint" },
                     "recent": { "type": "boolean", "default": false, "description": "Also list the last 10 individual hits" },
-                    "clear": { "type": "boolean", "default": false, "description": "Reset the log after reading" }
+                    "clear": { "type": "boolean", "default": false, "description": "Reset the log after reading" },
+                    "previous": { "type": "boolean", "default": false, "description": "Read the run before the current launch/attach" }
                 }
             }
         },
@@ -983,7 +984,8 @@ pub(crate) async fn call_tool_with_meta(
                 let bp = args.get("breakpoint_id").and_then(|v| v.as_u64());
                 let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
                 let recent = args.get("recent").and_then(|v| v.as_bool()).unwrap_or(false);
-                app.session.hit_summary(bp, clear, recent)
+                let previous = args.get("previous").and_then(|v| v.as_bool()).unwrap_or(false);
+                app.session.hit_summary(bp, clear, recent, previous)
             }
             "type_layout" => {
                 let name = args

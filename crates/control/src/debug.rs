@@ -60,9 +60,14 @@ pub struct StopReason {
     pub logged: Option<Value>,
 }
 
-/// Bounded record of logging-breakpoint hits, kept across relaunches until cleared.
+/// Bounded record of logging-breakpoint hits for one launch or attach (#319): a new
+/// target starts a fresh log and the old one stays readable as the previous run.
 #[derive(Default)]
 struct HitLog {
+    /// Target this log belongs to and how it was started; `run` counts launches/attaches.
+    pid: Option<i32>,
+    started_by: &'static str,
+    run: u64,
     total: u64,
     /// (breakpoint id, source pc, tid) -> hits.
     by_site: BTreeMap<(u64, u64, i32), u64>,
@@ -278,6 +283,8 @@ pub struct DebugSession {
     /// Output of the most recent launched target, kept after it exits for `read_output`.
     last_output: Option<(i32, Arc<OutputCapture>)>,
     hit_log: HitLog,
+    /// The last run's log once a new launch/attach replaced it, if it had hits.
+    previous_hit_log: Option<HitLog>,
 }
 
 impl DebugSession {
@@ -291,6 +298,7 @@ impl DebugSession {
             symbols: SymbolCache::default(),
             last_output: None,
             hit_log: HitLog::default(),
+            previous_hit_log: None,
         }
     }
 
@@ -540,6 +548,7 @@ impl DebugSession {
         self.last_output = Some((raw, output));
         self.active_pid = Some(raw);
         self.mem_launched(raw, "launch");
+        self.start_hit_log(raw, "launch");
         let process_id = self.sync_ir_process("stopped");
         let maps = self.maps().map_err(|e| self.escalate_gone(e))?;
         self.sync_ir_maps(&maps, &process_id);
@@ -621,6 +630,7 @@ impl DebugSession {
         );
         self.active_pid = Some(pid);
         self.mem_launched(pid, "attach");
+        self.start_hit_log(pid, "attach");
         let process_id = self.sync_ir_process("stopped");
         if let Ok(maps) = self.maps() {
             self.sync_ir_maps(&maps, &process_id);
@@ -1238,15 +1248,42 @@ impl DebugSession {
         Ok(out)
     }
 
-    /// `hit_summary`: logged hits grouped by breakpoint, source line and thread.
+    /// A new target gets a fresh hit log; the old one is kept as the previous run when
+    /// it recorded anything, so relaunching never mixes two runs' counts.
+    fn start_hit_log(&mut self, pid: i32, started_by: &'static str) {
+        let run = self.hit_log.run + 1;
+        let fresh = HitLog {
+            pid: Some(pid),
+            started_by,
+            run,
+            ..HitLog::default()
+        };
+        let old = std::mem::replace(&mut self.hit_log, fresh);
+        if old.total > 0 {
+            self.previous_hit_log = Some(old);
+        }
+    }
+
+    /// `hit_summary`: logged hits grouped by breakpoint, source line and thread, for
+    /// the current launch/attach, or with `previous` for the run before it.
     pub fn hit_summary(
         &mut self,
         breakpoint_id: Option<u64>,
         clear: bool,
         with_recent: bool,
+        previous: bool,
     ) -> Result<serde_json::Value> {
-        let resolver = self.resolver().ok();
-        let labels = self.hit_log.labels.clone();
+        // The previous run's addresses may not map to today's modules (ASLR): only its
+        // own labels, resolved while it was alive, describe them.
+        let resolver = if previous { None } else { self.resolver().ok() };
+        let log = if previous {
+            self.previous_hit_log
+                .as_ref()
+                .ok_or_else(|| anyhow!("no previous run with logged hits"))?
+        } else {
+            &self.hit_log
+        };
+        let labels = log.labels.clone();
         let label = |pc: u64| {
             labels
                 .get(&pc)
@@ -1254,7 +1291,6 @@ impl DebugSession {
                 .flatten()
                 .or_else(|| resolver.as_ref().and_then(|r| r.label(pc)))
         };
-        let log = &self.hit_log;
         let keep = |id: u64| breakpoint_id.is_none_or(|b| b == id);
         let mut by_line: BTreeMap<(u64, String), (u64, BTreeMap<i32, u64>)> = BTreeMap::new();
         for ((id, pc, tid), n) in &log.by_site {
@@ -1299,15 +1335,37 @@ impl DebugSession {
             })
             .collect();
         let total: u64 = sites.iter().filter_map(|s| s["hits"].as_u64()).sum();
-        let out = serde_json::json!({
+        let mut out = serde_json::json!({
+            "run": if previous { "previous" } else { "current" },
+            "pid": log.pid,
+            "started_by": log.pid.map(|_| log.started_by),
+            "launch_number": log.run,
             "total_hits": total,
             "sites": sites,
             "watch_changes": changes,
             "recent": recent,
             "cleared": clear,
         });
+        if let (false, Some(prev)) = (previous, self.previous_hit_log.as_ref()) {
+            out["previous_run"] = serde_json::json!({
+                "pid": prev.pid,
+                "total_hits": prev.total,
+                "read_with": "hit_summary previous=true",
+            });
+        }
         if clear {
-            self.hit_log = HitLog::default();
+            if previous {
+                self.previous_hit_log = None;
+            } else {
+                let (pid, started_by, run) =
+                    (self.hit_log.pid, self.hit_log.started_by, self.hit_log.run);
+                self.hit_log = HitLog {
+                    pid,
+                    started_by,
+                    run,
+                    ..HitLog::default()
+                };
+            }
         }
         Ok(out)
     }

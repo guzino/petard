@@ -485,6 +485,23 @@ async fn log_and_conditional_breakpoints_count_hits_without_stopping() {
         "{summary}"
     );
 
+    assert_eq!(summary["run"], "current", "{summary}");
+    assert_eq!(summary["started_by"], "launch", "{summary}");
+    let first_pid = summary["pid"].clone();
+    assert!(first_pid.is_i64(), "{summary}");
+
+    // #319: a relaunch starts a fresh log; the first run stays readable.
+    tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let fresh = tool(&state, "hit_summary", json!({})).await;
+    assert_eq!(fresh["total_hits"], 0, "{fresh}");
+    assert_ne!(fresh["pid"], first_pid, "{fresh}");
+    assert_eq!(fresh["previous_run"]["total_hits"], 4, "{fresh}");
+    let prev = tool(&state, "hit_summary", json!({ "previous": true })).await;
+    assert_eq!(prev["total_hits"], 4, "{prev}");
+    assert_eq!(prev["pid"], first_pid, "{prev}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
     // Conditional breakpoint: stops only when bump's argument (rdi) is 2.
     tool(&state, "launch", json!({ "binary": "threads" })).await;
     tool(
