@@ -1519,6 +1519,9 @@ pub fn themed_region_menu(
         open_at = pointer;
     }
     if let Some(pos) = open_at {
+        // Keep the menu above the popup it was opened from: a popup shown again (or clicked)
+        // on the same Foreground order would otherwise cover a menu layer egui remembers.
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, area_id));
         let done = egui::Area::new(area_id)
             .kind(egui::UiKind::Menu)
             .order(egui::Order::Foreground)

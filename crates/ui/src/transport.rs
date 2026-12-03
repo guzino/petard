@@ -4441,10 +4441,12 @@ mod tests {
         let slot = rep.activity_rect.expect("slot");
         let hist = Pos2::new(slot.right() - 11.0, slot.center().y);
         let mut time = 1.1;
-        let mut frame = |bar: &mut BottomBarState, events| {
+        // In a RefCell so `pick` and the steps between picks can both drive frames.
+        let frame = std::cell::RefCell::new(|bar: &mut BottomBarState, events| {
             time += 0.02;
             run_bar_frames(&ctx, bar, &store, time, events).1
-        };
+        });
+        let frame = |bar: &mut BottomBarState, events| (frame.borrow_mut())(bar, events);
         let _ = frame(&mut bar, click_at(hist));
         let out = frame(&mut bar, vec![]);
         let row =
@@ -4489,7 +4491,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let mut pick = |bar: &mut BottomBarState, label: &str| {
+        let pick = |bar: &mut BottomBarState, label: &str| {
             // Park the pointer so the last pick's tooltip is gone before the right-click.
             for _ in 0..2 {
                 let _ = frame(bar, vec![egui::Event::PointerMoved(Pos2::new(5.0, 5.0))]);
@@ -4529,6 +4531,14 @@ mod tests {
         let out = frame(&mut bar, vec![]);
         assert!(bar.activity_open);
         assert!(item_at(&out, "Copy text").is_none());
+
+        // A menu opened on the reopened list sits above it, so its items take the click.
+        assert_eq!(
+            pick(&mut bar, "Copy text").as_deref(),
+            Some("Opened ir.rs:12")
+        );
+        assert!(bar.activity_open, "copying keeps the list open");
+        assert_eq!(activity::take_reopen(&ctx), None, "the row under the menu");
     }
 
     #[test]
