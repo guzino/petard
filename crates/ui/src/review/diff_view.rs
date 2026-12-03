@@ -55,6 +55,8 @@ pub struct FoldExpandRequest {
 #[derive(Debug, Default)]
 pub struct DiffViewOutput {
     pub toggle_reviewed: Option<String>,
+    /// Make this hunk the active unit without scrolling to it (a right-click on its header).
+    pub activate_unit: Option<String>,
     pub expand_fold: Option<FoldExpandRequest>,
     pub jump_to_unit: Option<String>,
     pub actions: Vec<ReviewAction>,
@@ -564,6 +566,10 @@ fn paint_hunk_header(
     reviewed_hunks: &HashSet<String>,
     out: &mut DiffViewOutput,
 ) {
+    // The whole header carries the hunk menu; the checkbox and IR pill sit on top of it.
+    let hdr_resp = ui.interact(rect, ui.id().with(("hunk_hdr", &hunk.id)), Sense::click());
+    let is_reviewed = reviewed_hunks.contains(&hunk.id);
+    hunk_header_menu(t, &hdr_resp, file, hunk, is_reviewed, out);
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, t.purple.gamma_multiply(0.10));
     painter.line_segment(
@@ -585,7 +591,6 @@ fn paint_hunk_header(
         ui.id().with(("hunk_hdr_chk", &hunk.id)),
         Sense::click(),
     );
-    let is_reviewed = reviewed_hunks.contains(&hunk.id);
     paint_reviewed_check(painter, chk_rect, is_reviewed, chk_resp.hovered());
     if chk_resp.clicked() {
         out.toggle_reviewed = Some(hunk.id.clone());
@@ -657,6 +662,91 @@ fn paint_hunk_header(
         meta_g,
         t.muted,
     );
+}
+
+/// Right-click menu on a hunk header (#278): Mark reviewed, Copy hunk, Ask Agent, Reveal IR.
+fn hunk_header_menu(
+    t: &Tokens,
+    resp: &egui::Response,
+    file: &DiffFileDto,
+    hunk: &DiffHunkDto,
+    is_reviewed: bool,
+    out: &mut DiffViewOutput,
+) {
+    use crate::shell::{themed_menu_item as item, MenuItem};
+    crate::shell::themed_context_menu(resp, |ui| {
+        let mark = if is_reviewed {
+            "Mark unreviewed"
+        } else {
+            "Mark reviewed"
+        };
+        if item(ui, t, MenuItem::new(mark).shortcut("X")) {
+            out.toggle_reviewed = Some(hunk.id.clone());
+        }
+        if item(ui, t, MenuItem::new("Copy hunk")) {
+            ui.ctx().copy_text(hunk_patch_text(file, hunk));
+        }
+        if item(ui, t, MenuItem::new("Ask Agent about this hunk")) {
+            out.actions
+                .push(ReviewAction::AskAgent(hunk_ask_prompt(file, hunk)));
+        }
+        let first_ir = hunk.ir_node_ids.first();
+        if item(
+            ui,
+            t,
+            MenuItem::new("Reveal IR node").enabled(first_ir.is_some()),
+        ) {
+            if let Some(id) = first_ir {
+                out.actions.push(ReviewAction::JumpToIrNode(id.clone()));
+            }
+        }
+    });
+    // Right-click also makes this the active hunk, so `X` and J / K continue from it.
+    if resp.secondary_clicked() {
+        out.activate_unit = Some(hunk.id.clone());
+    }
+}
+
+/// The hunk as a unified-diff patch (`---` / `+++` file lines, the `@@` header, and every
+/// line with its ` ` / `+` / `-` prefix).
+pub fn hunk_patch_text(file: &DiffFileDto, hunk: &DiffHunkDto) -> String {
+    let old = file.old_path.as_deref().unwrap_or(&file.path);
+    let mut s = format!("--- a/{old}\n+++ b/{}\n{}\n", file.path, hunk.header);
+    for l in &hunk.lines {
+        s.push(match l.kind {
+            DiffLineKind::Ctx => ' ',
+            DiffLineKind::Add => '+',
+            DiffLineKind::Del => '-',
+        });
+        s.push_str(&l.text);
+        s.push('\n');
+    }
+    s
+}
+
+/// Lines of a hunk put into an Ask Agent prompt; longer hunks are cut with a note.
+const ASK_HUNK_LINES: usize = 80;
+
+/// The Ask Agent prompt for a hunk: where it is, then the patch (capped).
+pub fn hunk_ask_prompt(file: &DiffFileDto, hunk: &DiffHunkDto) -> String {
+    let at = match hunk.symbol.as_deref() {
+        Some(sym) => format!("`{sym}` in `{}`", file.path),
+        None => format!("`{}`", file.path),
+    };
+    let patch = hunk_patch_text(file, hunk);
+    let mut lines: Vec<&str> = patch.lines().collect();
+    let body_cap = ASK_HUNK_LINES + 3;
+    let cut = lines.len().saturating_sub(body_cap);
+    lines.truncate(body_cap);
+    let mut s = format!(
+        "[Review] About this hunk of {at}:\n```diff\n{}\n",
+        lines.join("\n")
+    );
+    if cut > 0 {
+        s.push_str(&format!("... {cut} more line(s)\n"));
+    }
+    s.push_str("```\n");
+    s
 }
 
 fn paint_fold_gap(
@@ -1009,6 +1099,209 @@ pub fn draw_ir_diff_tab(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn menu_view() -> ProjectionViewDto {
+        let line = |kind, old_line, new_line, text: &str| DiffLineDto {
+            kind,
+            old_line,
+            new_line,
+            text: text.into(),
+            spans: vec![],
+        };
+        ProjectionViewDto {
+            revision: 3,
+            files: vec![DiffFileDto {
+                path: "src/engine.rs".into(),
+                change_kind: FileChangeKind::Modified,
+                additions: 1,
+                deletions: 1,
+                hunks: vec![DiffHunkDto {
+                    id: "a1b2c3d4e5f6".into(),
+                    header: "@@ -10,2 +10,2 @@ fn tick()".into(),
+                    symbol: Some("tick".into()),
+                    old_start: 10,
+                    old_lines: 2,
+                    new_start: 10,
+                    new_lines: 2,
+                    lines: vec![
+                        line(DiffLineKind::Ctx, Some(10), Some(10), "fn tick() {"),
+                        line(DiffLineKind::Del, Some(11), None, "    read(ptr);"),
+                        line(
+                            DiffLineKind::Add,
+                            None,
+                            Some(11),
+                            "    if !ptr.is_null() { read(ptr); }",
+                        ),
+                    ],
+                    ir_node_ids: vec!["patch:rev3:tick".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hunk_patch_and_ask_prompt_carry_the_whole_hunk() {
+        let view = menu_view();
+        let (file, hunk) = (&view.files[0], &view.files[0].hunks[0]);
+        assert_eq!(
+            hunk_patch_text(file, hunk),
+            "--- a/src/engine.rs\n+++ b/src/engine.rs\n@@ -10,2 +10,2 @@ fn tick()\n fn tick() {\n-    read(ptr);\n+    if !ptr.is_null() { read(ptr); }\n"
+        );
+        let ask = hunk_ask_prompt(file, hunk);
+        assert!(
+            ask.starts_with("[Review] About this hunk of `tick` in `src/engine.rs`:\n```diff\n")
+        );
+        assert!(
+            ask.contains("\n-    read(ptr);\n") && ask.ends_with("```\n"),
+            "{ask}"
+        );
+
+        let mut long = hunk.clone();
+        long.lines = (0..200)
+            .map(|i| DiffLineDto {
+                kind: DiffLineKind::Add,
+                new_line: Some(i),
+                text: format!("l{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let ask = hunk_ask_prompt(file, &long);
+        assert!(
+            ask.contains("\n+l79\n") && !ask.contains("+l80\n"),
+            "capped at 80 lines"
+        );
+        assert!(ask.contains("... 120 more line(s)\n```\n"));
+    }
+
+    /// Right-click on a hunk header in both layouts: Mark reviewed, Copy hunk, Ask Agent and
+    /// Reveal IR node each do their part (#278).
+    #[test]
+    fn hunk_header_menu_marks_copies_asks_and_reveals() {
+        for split in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let t = Tokens::default();
+            let view = menu_view();
+            let units = crate::review::layout::build_change_units(&view.files);
+            let mut cache = DiffRenderCache::default();
+            let mut reviewed = HashSet::new();
+            let expanded = HashMap::new();
+            let mut run = |events: Vec<egui::Event>,
+                           reviewed: &HashSet<String>|
+             -> (egui::FullOutput, DiffViewOutput) {
+                let mut out = DiffViewOutput::default();
+                let full = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 500.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let mut pending = None;
+                            out = draw_source_diff(
+                                ui,
+                                &t,
+                                &view,
+                                &units,
+                                split,
+                                None,
+                                reviewed,
+                                &expanded,
+                                0,
+                                &mut pending,
+                                &mut cache,
+                            );
+                        });
+                    },
+                );
+                (full, out)
+            };
+            let (first, _) = run(Vec::new(), &reviewed);
+            let header = first
+                .shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(ts) if ts.galley.text() == "tick" => Some(ts.pos),
+                    _ => None,
+                })
+                .expect("hunk header symbol")
+                + Vec2::new(6.0, 5.0);
+            let click = |pos: Pos2, button| {
+                let ev = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                [
+                    vec![egui::Event::PointerMoved(pos), ev(true)],
+                    vec![ev(false)],
+                ]
+            };
+            let mut pick = |label: &str, reviewed: &HashSet<String>| {
+                run(
+                    vec![egui::Event::PointerMoved(Pos2::new(880.0, 490.0))],
+                    reviewed,
+                );
+                let mut got = DiffViewOutput::default();
+                for e in click(header, egui::PointerButton::Secondary) {
+                    let (_, o) = run(e, reviewed);
+                    got.activate_unit = got.activate_unit.or(o.activate_unit);
+                    assert_eq!(o.jump_to_unit, None, "a right-click never scrolls");
+                }
+                assert_eq!(
+                    got.activate_unit.as_deref(),
+                    Some("a1b2c3d4e5f6"),
+                    "right-click activates"
+                );
+                let (out, _) = run(Vec::new(), reviewed);
+                let update = out.platform_output.accesskit_update.as_ref().unwrap();
+                let b = update
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .unwrap_or_else(|| panic!("menu misses {label} (split {split})"));
+                let item = Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+                let mut copied = None;
+                for e in click(item, egui::PointerButton::Primary) {
+                    let (full, o) = run(e, reviewed);
+                    copied =
+                        copied.or(full.platform_output.commands.iter().find_map(|c| match c {
+                            egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                            _ => None,
+                        }));
+                    got.toggle_reviewed = got.toggle_reviewed.or(o.toggle_reviewed);
+                    got.actions.extend(o.actions);
+                }
+                (got, copied)
+            };
+
+            let (got, _) = pick("Mark reviewed", &reviewed);
+            assert_eq!(got.toggle_reviewed.as_deref(), Some("a1b2c3d4e5f6"));
+            reviewed.insert("a1b2c3d4e5f6".to_string());
+            let (got, _) = pick("Mark unreviewed", &reviewed);
+            assert_eq!(got.toggle_reviewed.as_deref(), Some("a1b2c3d4e5f6"));
+
+            let (_, copied) = pick("Copy hunk", &reviewed);
+            let (file, hunk) = (&view.files[0], &view.files[0].hunks[0]);
+            assert_eq!(copied, Some(hunk_patch_text(file, hunk)));
+
+            let (got, _) = pick("Ask Agent about this hunk", &reviewed);
+            assert!(
+                matches!(&got.actions[..], [ReviewAction::AskAgent(p)] if p == &hunk_ask_prompt(file, hunk))
+            );
+
+            let (got, _) = pick("Reveal IR node", &reviewed);
+            assert!(
+                matches!(&got.actions[..], [ReviewAction::JumpToIrNode(id)] if id == "patch:rev3:tick")
+            );
+        }
+    }
 
     #[test]
     fn intraline_layout_job_preserves_multibyte_utf8_and_tabs() {

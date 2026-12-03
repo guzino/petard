@@ -574,6 +574,7 @@ fn draw_open_review_body(
                                     diff_out.jump_to_unit,
                                     diff_out.toggle_reviewed,
                                 );
+                                activate_unit(state, diff_out.activate_unit);
                                 fold_req = diff_out.expand_fold;
                                 actions.extend(diff_out.actions);
                             });
@@ -620,6 +621,7 @@ fn draw_open_review_body(
                     &mut state.cache,
                 );
                 apply_nav_response(state, diff_out.jump_to_unit, diff_out.toggle_reviewed);
+                activate_unit(state, diff_out.activate_unit);
                 fold_req = diff_out.expand_fold;
                 actions.extend(diff_out.actions);
             });
@@ -685,6 +687,13 @@ fn draw_open_review_body(
     if (measured_upper_h - state.measured_upper_bottom_h).abs() > 0.5 {
         state.measured_upper_bottom_h = measured_upper_h;
         ui.ctx().request_repaint();
+    }
+}
+
+/// Marks a hunk active (so `X` and J / K continue from it) without scrolling to it.
+fn activate_unit(state: &mut ReviewViewState, id: Option<String>) {
+    if let Some(id) = id {
+        state.active_unit_id = Some(id);
     }
 }
 

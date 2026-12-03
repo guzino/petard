@@ -2447,6 +2447,11 @@ impl PetardApp {
                             );
                         }
                     }
+                    ReviewAction::AskAgent(text) => {
+                        chat::apply_ask_agent(&mut ws.chat_draft, &text);
+                        ws.nav = NavId::Agents;
+                        ws.focus_chat_composer = true;
+                    }
                     ReviewAction::AttachFileToChat(path) => {
                         let label = path.rsplit('/').next().unwrap_or(&path).to_string();
                         if let Some(chip) = chat::chips::ContextChip::from_mention_pick(
