@@ -965,13 +965,15 @@ fn die_name(
 /// `at` on `entry`, or on the DIE it is a concrete instance or definition of: an optimized
 /// out-of-line copy of an inlined function (or a `.constprop` / `.isra` / `.part` clone)
 /// carries only `DW_AT_abstract_origin` plus its own location, and its name, type and
-/// declaration line live on the abstract DIE. A few hops at most, within the unit.
+/// declaration line live on the abstract DIE. A few hops at most, within the unit (an
+/// LTO `DW_FORM_ref_addr` origin is followed when it points into the same unit).
 fn origin_attr<'a>(
     unit: &gimli::Unit<Reader<'a>>,
     entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
     at: gimli::DwAt,
 ) -> Option<gimli::AttributeValue<Reader<'a>>> {
     fn origin_of<'a>(
+        unit: &gimli::Unit<Reader<'a>>,
         e: &gimli::DebuggingInformationEntry<Reader<'a>>,
     ) -> Option<gimli::UnitOffset> {
         match e
@@ -979,19 +981,20 @@ fn origin_attr<'a>(
             .or_else(|| e.attr_value(gimli::DW_AT_specification))
         {
             Some(gimli::AttributeValue::UnitRef(o)) => Some(o),
+            Some(gimli::AttributeValue::DebugInfoRef(o)) => o.to_unit_offset(&unit.header),
             _ => None,
         }
     }
     if let Some(v) = entry.attr_value(at) {
         return Some(v);
     }
-    let mut next = origin_of(entry);
+    let mut next = origin_of(unit, entry);
     for _ in 0..4 {
         let die = unit.entry(next?).ok()?;
         if let Some(v) = die.attr_value(at) {
             return Some(v);
         }
-        next = origin_of(&die);
+        next = origin_of(unit, &die);
     }
     None
 }

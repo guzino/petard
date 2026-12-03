@@ -520,6 +520,8 @@ async fn frame_locals_names_an_optimized_out_of_line_instance() {
     assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
     let locals = tool(&state, "frame_locals", json!({ "detail": true })).await;
     assert_eq!(locals["function"], "twice", "{locals}");
+    // Everything lives in registers or location lists: nothing is stale at entry.
+    assert!(locals["in_prologue"].is_null(), "{locals}");
     let vars = locals["vars"].as_array().unwrap();
     let v = vars
         .iter()
