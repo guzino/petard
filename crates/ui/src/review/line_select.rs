@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Line-range selection in the Review diff (#277): click a code line, Shift+click to extend
-//! within the same file, then Copy, Attach to Chat, or Add constraint for the range.
+//! within the same hunk, then Copy, Attach to Chat, or Add constraint for the range.
 //!
 //! Rows are addressed by their index in the current layout's flattened rows (unified or
 //! split), so a selection lives only as long as those rows: a re-diff or fold expansion
@@ -34,8 +34,8 @@ impl LineSelection {
 /// What a flattened row holds, as far as selection cares.
 #[derive(Debug, Clone, Copy)]
 pub enum RowInfo<'a> {
-    /// A file banner or hunk header of `file_idx`.
-    File(usize),
+    /// A file banner (`hunk: None`) or a hunk header.
+    Header { file: usize, hunk: Option<usize> },
     /// A code row; `None` is the empty side of a split pair.
     Line(Option<&'a DiffLineDto>),
     /// A fold gap.
@@ -44,8 +44,14 @@ pub enum RowInfo<'a> {
 
 pub fn unified_info(rows: &[UnifiedRow], idx: usize) -> RowInfo<'_> {
     match rows.get(idx) {
-        Some(UnifiedRow::FileBanner { file_idx }) => RowInfo::File(*file_idx),
-        Some(UnifiedRow::HunkHeader { file_idx, .. }) => RowInfo::File(*file_idx),
+        Some(UnifiedRow::FileBanner { file_idx }) => RowInfo::Header {
+            file: *file_idx,
+            hunk: None,
+        },
+        Some(UnifiedRow::HunkHeader { file_idx, hunk_idx }) => RowInfo::Header {
+            file: *file_idx,
+            hunk: Some(*hunk_idx),
+        },
         Some(UnifiedRow::CodeLine { line }) => RowInfo::Line(Some(line)),
         _ => RowInfo::Other,
     }
@@ -53,8 +59,14 @@ pub fn unified_info(rows: &[UnifiedRow], idx: usize) -> RowInfo<'_> {
 
 pub fn split_info(rows: &[SplitRow], idx: usize, new_side: bool) -> RowInfo<'_> {
     match rows.get(idx) {
-        Some(SplitRow::FileBanner { file_idx }) => RowInfo::File(*file_idx),
-        Some(SplitRow::HunkHeader { file_idx, .. }) => RowInfo::File(*file_idx),
+        Some(SplitRow::FileBanner { file_idx }) => RowInfo::Header {
+            file: *file_idx,
+            hunk: None,
+        },
+        Some(SplitRow::HunkHeader { file_idx, hunk_idx }) => RowInfo::Header {
+            file: *file_idx,
+            hunk: Some(*hunk_idx),
+        },
         Some(SplitRow::Pair { left, right }) => RowInfo::Line(if new_side {
             right.as_ref()
         } else {
@@ -64,16 +76,25 @@ pub fn split_info(rows: &[SplitRow], idx: usize, new_side: bool) -> RowInfo<'_> 
     }
 }
 
-/// The file a row belongs to: the nearest banner or hunk header at or above it.
-pub fn file_of<'a>(info: impl Fn(usize) -> RowInfo<'a>, idx: usize) -> Option<usize> {
+/// The `(file, hunk)` a row belongs to: the nearest banner or hunk header at or above it.
+pub fn hunk_of<'a>(
+    info: impl Fn(usize) -> RowInfo<'a>,
+    idx: usize,
+) -> Option<(usize, Option<usize>)> {
     (0..=idx).rev().find_map(|i| match info(i) {
-        RowInfo::File(f) => Some(f),
+        RowInfo::Header { file, hunk } => Some((file, hunk)),
         _ => None,
     })
 }
 
+/// The file a row belongs to.
+pub fn file_of<'a>(info: impl Fn(usize) -> RowInfo<'a>, idx: usize) -> Option<usize> {
+    hunk_of(info, idx).map(|(f, _)| f)
+}
+
 /// Applies a click on row `idx`: a code line starts a selection, Shift extends it within
-/// the same file (a Shift-click in another file starts over), anything else clears it.
+/// the same hunk (a Shift-click in another hunk starts over, so a range never spans lines
+/// the diff does not show), anything else clears it.
 pub fn click<'a>(
     sel: Option<LineSelection>,
     info: impl Fn(usize) -> RowInfo<'a> + Copy,
@@ -96,7 +117,7 @@ pub fn click<'a>(
             if shift
                 && s.split == split
                 && s.new_side == new_side
-                && file_of(info, s.anchor) == file_of(info, idx) =>
+                && hunk_of(info, s.anchor) == hunk_of(info, idx) =>
         {
             Some(LineSelection { end: idx, ..s })
         }
@@ -115,16 +136,46 @@ pub fn lines<'a>(sel: LineSelection, info: impl Fn(usize) -> RowInfo<'a>) -> Vec
         .collect()
 }
 
-/// The line span `(first, last)` the selection covers: new-side numbers when it has any
-/// context or added line, else (deleted lines only) old-side numbers.
-pub fn span(lines: &[&DiffLineDto]) -> Option<(u32, u32)> {
+/// The lines a selection covers, as numbered in one version of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub first: u32,
+    pub last: u32,
+    /// Deleted lines only: the numbers are the old file's, which the current file lacks.
+    pub old_file: bool,
+}
+
+impl Span {
+    /// `path:N`, `path:N-M`, with ` (old file)` for deleted lines.
+    pub fn location(&self, path: &str) -> String {
+        let at = if self.first == self.last {
+            format!("{path}:{}", self.first)
+        } else {
+            format!("{path}:{}-{}", self.first, self.last)
+        };
+        if self.old_file {
+            format!("{at} (old file)")
+        } else {
+            at
+        }
+    }
+}
+
+/// The span the selection covers: new-side numbers when it has any context or added line,
+/// else (deleted lines only) old-side numbers, marked as such.
+pub fn span(lines: &[&DiffLineDto]) -> Option<Span> {
     let new: Vec<u32> = lines.iter().filter_map(|l| l.new_line).collect();
-    let nums = if new.is_empty() {
+    let old_file = new.is_empty();
+    let nums = if old_file {
         lines.iter().filter_map(|l| l.old_line).collect()
     } else {
         new
     };
-    Some((*nums.iter().min()?, *nums.iter().max()?))
+    Some(Span {
+        first: *nums.iter().min()?,
+        last: *nums.iter().max()?,
+        old_file,
+    })
 }
 
 /// The selected lines as plain code text, one per line (no diff prefixes).
@@ -205,16 +256,24 @@ mod tests {
         let picked = lines(s, info);
         assert_eq!(copy_text(&picked), "a\nb\nc");
         assert_eq!(excerpt(&picked), " a\n-b\n+c");
-        assert_eq!(span(&picked), Some((10, 11)), "new-side numbers");
+        let sp = span(&picked).unwrap();
+        assert_eq!(
+            (sp.first, sp.last, sp.old_file),
+            (10, 11, false),
+            "new-side numbers"
+        );
+        assert_eq!(sp.location("a.c"), "a.c:10-11");
 
         // Shift-click in another file starts over there; a header click clears.
         let other = click(Some(s), info, 7, true, false, true).unwrap();
         assert_eq!(other.range(), (7, 7));
+        let sp = span(&lines(other, info)).unwrap();
         assert_eq!(
-            span(&lines(other, info)),
-            Some((3, 3)),
+            (sp.first, sp.last, sp.old_file),
+            (3, 3, true),
             "deleted only: old numbers"
         );
+        assert_eq!(sp.location("b.c"), "b.c:3 (old file)");
         assert_eq!(click(Some(s), info, 1, false, false, true), None);
         // A plain click restarts; Shift without a selection starts one.
         assert_eq!(
@@ -224,6 +283,33 @@ mod tests {
         assert_eq!(
             click(None, info, 3, true, false, true).unwrap().range(),
             (3, 3)
+        );
+    }
+
+    #[test]
+    fn shift_click_stays_in_one_hunk() {
+        let mut r = rows();
+        // A second hunk in file 0, after the first one's lines.
+        r.insert(
+            5,
+            UnifiedRow::HunkHeader {
+                file_idx: 0,
+                hunk_idx: 1,
+            },
+        );
+        r.insert(
+            6,
+            UnifiedRow::CodeLine {
+                line: line(DiffLineKind::Ctx, Some(80), Some(80), "far"),
+            },
+        );
+        let info = |i| unified_info(&r, i);
+        let s = click(None, info, 2, false, false, true).unwrap();
+        let s2 = click(Some(s), info, 6, true, false, true).unwrap();
+        assert_eq!(s2.range(), (6, 6), "the other hunk starts over");
+        assert_eq!(
+            click(Some(s), info, 4, true, false, true).unwrap().range(),
+            (2, 4)
         );
     }
 

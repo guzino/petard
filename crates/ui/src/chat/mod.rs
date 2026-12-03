@@ -1142,17 +1142,18 @@ fn submit(
     view: &mut ChatViewState,
     slot: &Arc<Mutex<ChatState>>,
 ) {
-    let selection = view
+    // The first Selection chip travels as the structured selection on the user bubble; any
+    // further ones go in the prompt text like other chips, so none is lost.
+    let sel_at = view
         .composer
         .chips
         .chips
         .iter()
-        .find_map(chips::ContextChip::to_selection_attachment);
-    // Exclude Selection chips from the raw `[attached ...]` prompt text when structured selection
-    // attachment carries them cleanly on the user bubble.
+        .position(|c| c.to_selection_attachment().is_some());
+    let selection = sel_at.and_then(|i| view.composer.chips.chips[i].to_selection_attachment());
     let mut non_sel = chips::ChipShelf::default();
-    for c in &view.composer.chips.chips {
-        if c.kind != chips::ChipKind::Selection {
+    for (i, c) in view.composer.chips.chips.iter().enumerate() {
+        if Some(i) != sel_at {
             non_sel.push(c.clone());
         }
     }

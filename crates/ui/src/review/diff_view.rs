@@ -461,24 +461,28 @@ fn apply_line_menu<'a, R>(
     else {
         return;
     };
-    let Some((first, last)) = line_select::span(&lines) else {
+    let Some(span) = line_select::span(&lines) else {
         return;
     };
+    let (first, last) = (span.first, span.last);
     match action {
         LineMenuAction::Copy => ui.ctx().copy_text(line_select::copy_text(&lines)),
         LineMenuAction::AttachToChat => out.actions.push(ReviewAction::AttachLinesToChat {
             path: file.path.clone(),
             first,
             last,
-            excerpt: line_select::excerpt(&lines),
+            excerpt: if span.old_file {
+                // The numbers name lines the current file no longer has.
+                format!(
+                    "(deleted lines; numbered as in the old file)\n{}",
+                    line_select::excerpt(&lines)
+                )
+            } else {
+                line_select::excerpt(&lines)
+            },
         }),
         LineMenuAction::AddConstraint => {
-            let at = if first == last {
-                format!("{}:{first}", file.path)
-            } else {
-                format!("{}:{first}-{last}", file.path)
-            };
-            out.constraint_for = Some(format!("{at}: "));
+            out.constraint_for = Some(format!("{}: ", span.location(&file.path)));
         }
     }
 }

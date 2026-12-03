@@ -2000,13 +2000,13 @@ fn check_chat_project_ready(project: Option<&Project>) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomic `POST /chat`: validates, appends user + running assistant placeholder, and spawns
-/// the turn under a single `HostState` lock so concurrent sends can never race or orphan.
-/// `command: { id, args? }` (or a leading `/slug args` naming an enabled Facts command) is
-/// recorded as `/slug args` and the turn runs on the expanded prompt.
-/// A prompt that Retry or edit-and-resend may rewind to: one the user sent to the primary
-/// agent, not a mid-turn steer.
-/// A prompt the user wrote: not a steer, and not review feedback (`status: review`), which
+/// The longest run of consecutive backticks in `text`.
+fn longest_backtick_run(text: &str) -> usize {
+    text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+}
+
+/// A prompt that Retry or edit-and-resend may rewind to: one the user wrote to the primary
+/// agent: not a steer, and not review feedback (`status: review`), which
 /// also arrives as a user message but belongs to the review loop.
 fn is_rewind_target(m: &ChatMessage) -> bool {
     m.role == "user"
@@ -2017,6 +2017,10 @@ fn is_rewind_target(m: &ChatMessage) -> bool {
             .is_some_and(|s| s.starts_with("steer") || s == "review")
 }
 
+/// Atomic `POST /chat`: validates, appends user + running assistant placeholder, and spawns
+/// the turn under a single `HostState` lock so concurrent sends can never race or orphan.
+/// `command: { id, args? }` (or a leading `/slug args` naming an enabled Facts command) is
+/// recorded as `/slug args` and the turn runs on the expanded prompt.
 async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
     // Retry and edit-and-resend (#269): `rewind_to` names an earlier prompt. It and every
     // message after it leave the thread, and this message takes its place. Without a
@@ -2084,8 +2088,10 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
             prefix.push_str(&format!("[Replying to {}: \"{}\"]\n", q.author, q.snippet));
         }
         if let Some(sel) = selection.as_ref() {
+            // A fence longer than any backtick run in the code, so the code cannot close it.
+            let fence = "`".repeat(longest_backtick_run(&sel.code).max(2) + 1);
             prefix.push_str(&format!(
-                "[Selection {}:{}–{}]\n```\n{}\n```\n",
+                "[Selection {}:{}–{}]\n{fence}\n{}\n{fence}\n",
                 sel.path, sel.start_line, sel.end_line, sel.code
             ));
         }
@@ -4871,6 +4877,23 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_selection_fence_outlasts_backticks_in_the_code() {
+        assert_eq!(longest_backtick_run("no ticks"), 0);
+        assert_eq!(longest_backtick_run("a `b` ```c``` ``"), 3);
+        let fence = "`".repeat(
+            longest_backtick_run(
+                "x
+```
+y",
+            )
+            .max(2)
+                + 1,
+        );
+        assert_eq!(fence, "````");
+        assert_eq!("`".repeat(longest_backtick_run("plain").max(2) + 1), "```");
+    }
     use crate::review_client::test_support::{closed_surface, fake_surface};
     use provider::ProviderKind;
 

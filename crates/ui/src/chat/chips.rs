@@ -429,11 +429,13 @@ pub struct ChipShelf {
 
 impl ChipShelf {
     pub fn push(&mut self, chip: ContextChip) {
-        if self
-            .chips
-            .iter()
-            .any(|c| c.kind == chip.kind && c.label == chip.label)
-        {
+        if self.chips.iter().any(|c| {
+            // A selection's label is only the file name and range; two files with the
+            // same name differ in their full path (`detail`).
+            c.kind == chip.kind
+                && c.label == chip.label
+                && (chip.kind != ChipKind::Selection || c.detail == chip.detail)
+        }) {
             return;
         }
         self.chips.push(chip);
@@ -679,6 +681,12 @@ mod tests {
         // Deduping ignores duplicate (kind, label).
         shelf.push(ContextChip::new(ChipKind::File, "sample_file", "dup"));
         assert_eq!(shelf.len(), 7);
+        // Same-named files with the same range are two selections; the same one is not.
+        let mut sel = ChipShelf::default();
+        sel.push(ContextChip::from_selection("a/lib.rs", 1, 2, "x".into()));
+        sel.push(ContextChip::from_selection("b/lib.rs", 1, 2, "y".into()));
+        sel.push(ContextChip::from_selection("a/lib.rs", 1, 2, "x".into()));
+        assert_eq!(sel.len(), 2);
 
         let attachments = shelf.to_attachments_json();
         assert_eq!(attachments.len(), 7);
