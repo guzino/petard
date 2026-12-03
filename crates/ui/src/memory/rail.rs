@@ -22,6 +22,110 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
+/// What a rail row's right-click menu can do (#280).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RailMenuAction {
+    CopyAddress,
+    CopyRange,
+    GoTo,
+    GuardRegion,
+    ShowInConsole,
+    OpenInReview,
+    RemoveGuard,
+}
+
+type RailMenuRow = Option<(&'static str, RailMenuAction)>;
+
+/// Menu rows from groups, a separator between non-empty groups.
+fn menu_rows(groups: Vec<Vec<(&'static str, RailMenuAction)>>) -> Vec<RailMenuRow> {
+    let mut rows = Vec::new();
+    for group in groups.into_iter().filter(|g| !g.is_empty()) {
+        if !rows.is_empty() {
+            rows.push(None);
+        }
+        rows.extend(group.into_iter().map(Some));
+    }
+    rows
+}
+
+fn region_menu_rows() -> Vec<RailMenuRow> {
+    use RailMenuAction::*;
+    menu_rows(vec![
+        vec![("Copy address", CopyAddress), ("Copy range", CopyRange)],
+        vec![("Go to", GoTo), ("Guard region", GuardRegion)],
+    ])
+}
+
+fn op_menu_rows(op: &MemoryOpItem) -> Vec<RailMenuRow> {
+    use RailMenuAction::*;
+    let mut copy = Vec::new();
+    let mut nav = Vec::new();
+    if op.addr.is_some() {
+        copy.push(("Copy address", CopyAddress));
+        if op.len.is_some() {
+            copy.push(("Copy range", CopyRange));
+        }
+        nav.push(("Go to", GoTo));
+    }
+    if op.op_id.is_some() {
+        nav.push(("Show in Console", ShowInConsole));
+    }
+    if op.cited_in_rev.is_some() {
+        nav.push(("Open in Review", OpenInReview));
+    }
+    menu_rows(vec![copy, nav])
+}
+
+fn guard_menu_rows(g: &super::feed::MemoryGuardItem, past: bool) -> Vec<RailMenuRow> {
+    use RailMenuAction::*;
+    if g.memory.is_none() {
+        return Vec::new();
+    }
+    let mut nav = Vec::new();
+    if !past {
+        nav.push(("Go to", GoTo));
+    }
+    nav.push(("Remove guard", RemoveGuard));
+    menu_rows(vec![
+        vec![("Copy address", CopyAddress), ("Copy range", CopyRange)],
+        nav,
+    ])
+}
+
+/// `0x1000-0x1010`: start and exclusive end.
+fn range_text(start: u64, len: u64) -> String {
+    format!("0x{start:x}-0x{:x}", start.saturating_add(len))
+}
+
+/// The shared region menu over a rail row: it adds no click sense, so the row, the `#rev`
+/// badge and the guard `x` keep their own clicks.
+fn rail_menu(
+    ui: &Ui,
+    t: &Tokens,
+    id: egui::Id,
+    rect: Rect,
+    rows: &[RailMenuRow],
+) -> Option<RailMenuAction> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut picked = None;
+    shell::themed_region_menu(ui, id, rect, |ui| {
+        for row in rows {
+            match row {
+                Some((label, action)) => {
+                    if shell::themed_menu_item(ui, t, shell::MenuItem::new(label)) {
+                        picked = Some(*action);
+                    }
+                }
+                None => shell::themed_menu_separator(ui),
+            }
+        }
+        picked.is_some()
+    });
+    picked
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_left_rail(
     ui: &mut Ui,
@@ -441,6 +545,25 @@ fn draw_region_segment_row(
             &seg.path
         }
     );
+    let menu = rail_menu(
+        ui,
+        t,
+        egui::Id::new(("mem_region_menu", &seg.id)),
+        rect,
+        &region_menu_rows(),
+    );
+    match menu {
+        Some(RailMenuAction::CopyAddress) => ui.ctx().copy_text(format!("0x{:x}", seg.start)),
+        Some(RailMenuAction::CopyRange) => ui.ctx().copy_text(range_text(seg.start, seg.size)),
+        Some(RailMenuAction::GoTo) => state.select_region(seg),
+        Some(RailMenuAction::GuardRegion) => {
+            // The whole region (clamped), not the cursor word the jump leaves behind.
+            state.select_region(seg);
+            state.select_span(seg.start, seg.size.clamp(1, super::guard::MAX_GUARD_LEN));
+            state.guard_requested = true;
+        }
+        _ => {}
+    }
     if resp
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tip)
@@ -656,6 +779,43 @@ fn draw_op_row(
                 palette::VIOLET_TEXT,
             );
         }
+    }
+    let menu = rail_menu(
+        ui,
+        t,
+        egui::Id::new(("mem_op_menu", &op.key)),
+        rect,
+        &op_menu_rows(op),
+    );
+    match menu {
+        Some(RailMenuAction::CopyAddress) => {
+            if let Some(a) = op.addr {
+                ui.ctx().copy_text(format!("0x{a:x}"));
+            }
+        }
+        Some(RailMenuAction::CopyRange) => {
+            if let (Some(a), Some(n)) = (op.addr, op.len) {
+                ui.ctx().copy_text(range_text(a, n));
+            }
+        }
+        Some(RailMenuAction::GoTo) => state.select_op(op),
+        Some(RailMenuAction::ShowInConsole) => {
+            if let Some(op_id) = op.op_id.clone() {
+                actions.push(MemoryAction::ShowInConsole {
+                    op_id,
+                    tool: op.tool.clone(),
+                });
+            }
+        }
+        Some(RailMenuAction::OpenInReview) => {
+            if let Some(revision) = op.cited_in_rev {
+                actions.push(MemoryAction::OpenReviewRev {
+                    revision,
+                    op_id: op.op_id.clone(),
+                });
+            }
+        }
+        _ => {}
     }
     if let Some((rev, _, r)) = rev_rect {
         let badge = ui.interact(r, ui.id().with(("mem_op_rev", &op.key)), Sense::click());
@@ -885,6 +1045,25 @@ fn draw_guards_section(
                 );
             }
         }
+        let menu = rail_menu(
+            ui,
+            t,
+            egui::Id::new(("mem_guard_menu", &g.id)),
+            rect,
+            &guard_menu_rows(g, past),
+        );
+        if let (Some(action), Some(m)) = (menu, g.memory.as_ref()) {
+            match action {
+                RailMenuAction::CopyAddress => ui.ctx().copy_text(format!("0x{:x}", m.addr)),
+                RailMenuAction::CopyRange => ui.ctx().copy_text(range_text(m.addr, m.len)),
+                RailMenuAction::GoTo => {
+                    state.selection = MemorySelection::Guard(g.id.clone());
+                    state.select_span(m.addr, m.len.min(1 << 20));
+                }
+                RailMenuAction::RemoveGuard => state.guard_removals.push(g.id.clone()),
+                _ => {}
+            }
+        }
         if let Some(r) = x_rect {
             let x = ui.interact(r, ui.id().with(("mem_guard_x", &g.id)), Sense::click());
             if x.on_hover_cursor(CursorIcon::PointingHand)
@@ -1079,6 +1258,228 @@ mod tests {
 
         s.rwx = true;
         assert_eq!(segment_activity(&s), RegionActivity::Rwx);
+    }
+
+    fn op(addr: Option<u64>, op_id: Option<&str>, rev: Option<u32>) -> MemoryOpItem {
+        MemoryOpItem {
+            key: "op-key".into(),
+            kind: MemoryOpKind::Write,
+            op_id: op_id.map(str::to_string),
+            tool: "write_memory".into(),
+            addr,
+            len: addr.map(|_| 8),
+            region_label: "[heap]".into(),
+            summary: "write 8 B".into(),
+            ir_node_id: None,
+            cited_in_rev: rev,
+            prov: None,
+            target_pid: None,
+        }
+    }
+
+    fn labels(rows: &[RailMenuRow]) -> Vec<&'static str> {
+        rows.iter().map(|r| r.map_or("-", |(l, _)| l)).collect()
+    }
+
+    #[test]
+    fn rail_menus_offer_only_what_the_row_can_serve() {
+        assert_eq!(
+            labels(&region_menu_rows()),
+            ["Copy address", "Copy range", "-", "Go to", "Guard region"]
+        );
+        assert_eq!(
+            labels(&op_menu_rows(&op(Some(0x4040c0), Some("op-0009"), Some(3)))),
+            [
+                "Copy address",
+                "Copy range",
+                "-",
+                "Go to",
+                "Show in Console",
+                "Open in Review"
+            ]
+        );
+        // No address: nothing to copy or go to, and no leading separator.
+        assert_eq!(
+            labels(&op_menu_rows(&op(None, Some("op-0009"), None))),
+            ["Show in Console"]
+        );
+        assert!(op_menu_rows(&op(None, None, None)).is_empty());
+        let guard = |memory: bool| super::super::feed::MemoryGuardItem {
+            id: "c1".into(),
+            key: "C1".into(),
+            kind: "memory".into(),
+            text: "keep len".into(),
+            author: "human".into(),
+            active: true,
+            memory: memory.then(|| super::super::ledger::GuardRange {
+                id: "c1".into(),
+                target_id: "t1".into(),
+                addr: 0x1000,
+                len: 16,
+                rule: "no_write".into(),
+                kind: "memory".into(),
+            }),
+        };
+        assert_eq!(
+            labels(&guard_menu_rows(&guard(true), false)),
+            ["Copy address", "Copy range", "-", "Go to", "Remove guard"]
+        );
+        assert_eq!(
+            labels(&guard_menu_rows(&guard(true), true)),
+            ["Copy address", "Copy range", "-", "Remove guard"],
+            "a past-target guard has no bytes to go to"
+        );
+        assert!(guard_menu_rows(&guard(false), false).is_empty());
+        assert_eq!(range_text(0x1000, 16), "0x1000-0x1010");
+    }
+
+    #[test]
+    fn right_click_on_rail_rows_copies_guards_and_links_out() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let seg = MemoryRegionItem {
+            id: "r0".into(),
+            start: 0x400000,
+            end: 0x401000,
+            size: 0x1000,
+            perms: "rw-p".into(),
+            path: "bin".into(),
+            offset: 0,
+            group: "bin".into(),
+            rwx: false,
+            jit_like: false,
+            read_count: 0,
+            write_count: 0,
+            bp_count: 0,
+        };
+        let the_op = op(Some(0x400010), Some("op-0009"), Some(3));
+        let mut state = MemoryViewState::default();
+        let mut frame_no = 0u32;
+        let mut run = |events: Vec<egui::Event>, state: &mut MemoryViewState| {
+            let mut actions = Vec::new();
+            let mut report = MemoryLayoutReport::default();
+            frame_no += 1;
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(f64::from(frame_no) / 60.0),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 300.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let col = ui.max_rect();
+                        draw_region_segment_row(
+                            ui,
+                            &t,
+                            &seg,
+                            state,
+                            220.0,
+                            0x1000,
+                            col,
+                            &mut report,
+                        );
+                        draw_op_row(
+                            ui,
+                            &t,
+                            &the_op,
+                            state,
+                            220.0,
+                            col,
+                            &mut report,
+                            &mut actions,
+                        );
+                    });
+                },
+            );
+            (out, actions)
+        };
+        let (out, _) = run(Vec::new(), &mut state);
+        let text_at = |out: &egui::FullOutput, needle: &str| {
+            out.shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(ts) if ts.galley.text().contains(needle) => Some(ts.pos),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no {needle}"))
+                + Vec2::new(4.0, 5.0)
+        };
+        let item_at = |out: &egui::FullOutput, label: &str| {
+            let update = out.platform_output.accesskit_update.as_ref().unwrap();
+            let b = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("menu misses {label}"));
+            Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+        };
+        let click = |pos: Pos2, button| {
+            let ev = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            [
+                vec![egui::Event::PointerMoved(pos), ev(true)],
+                vec![ev(false)],
+            ]
+        };
+        let copied = |out: &egui::FullOutput| {
+            out.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            })
+        };
+        let mut pick = |row: Pos2, label: &str, state: &mut MemoryViewState| {
+            // One frame: a headless hover shows the row tooltip at once, and its layer
+            // would sit under the pointer by the time a later frame releases.
+            // Park the pointer first so the last pick's tooltip is gone.
+            for _ in 0..2 {
+                run(
+                    vec![egui::Event::PointerMoved(Pos2::new(290.0, 290.0))],
+                    state,
+                );
+            }
+            run(click(row, egui::PointerButton::Secondary).concat(), state);
+            run(Vec::new(), state);
+            let (out, _) = run(Vec::new(), state);
+            let mut got = (None, Vec::new());
+            for e in click(item_at(&out, label), egui::PointerButton::Primary) {
+                let (out, actions) = run(e, state);
+                got.0 = got.0.or(copied(&out));
+                got.1.extend(actions);
+            }
+            got
+        };
+        let region_row = text_at(&out, "rw-p");
+        let op_row = text_at(&out, "write 8 B");
+
+        let (text, _) = pick(region_row, "Copy range", &mut state);
+        assert_eq!(text.as_deref(), Some("0x400000-0x401000"));
+        assert_eq!(
+            state.selection,
+            MemorySelection::None,
+            "right-click selects nothing"
+        );
+
+        // Guard region selects the whole region and asks for the guard popup.
+        pick(region_row, "Guard region", &mut state);
+        assert!(state.guard_requested);
+        assert_eq!(state.hex.selection(), Some((0x400000, 0x400fff)));
+
+        let (_, actions) = pick(op_row, "Show in Console", &mut state);
+        assert!(
+            matches!(&actions[..], [MemoryAction::ShowInConsole { op_id, .. }] if op_id == "op-0009")
+        );
+        let (_, actions) = pick(op_row, "Open in Review", &mut state);
+        assert!(matches!(
+            &actions[..],
+            [MemoryAction::OpenReviewRev { revision: 3, .. }]
+        ));
     }
 
     #[test]

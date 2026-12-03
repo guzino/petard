@@ -1081,6 +1081,9 @@ pub struct FrameVar {
     pub size: Option<u64>,
     pub kind: Option<ScalarKind>,
     pub location: VarLocation,
+    /// The location comes from a location list, which is exact at every pc. A single
+    /// expression (typical at -O0) holds only once the prologue has run.
+    pub location_listed: bool,
     pub decl_line: Option<u64>,
 }
 
@@ -1090,6 +1093,11 @@ pub struct FrameScope {
     pub function: String,
     pub frame_base: FrameBaseRule,
     pub vars: Vec<FrameVar>,
+    /// Module-relative address where the function body starts, past the prologue (the line
+    /// table's `prologue_end`, else its second line row). Before it, stack slots of
+    /// parameters and locals are not written yet and the frame base may still be the
+    /// caller's.
+    pub body_start: Option<u64>,
 }
 
 /// Parameters and locals in scope at module-relative `rel_pc`, from the DWARF of `path`.
@@ -1148,13 +1156,71 @@ pub fn frame_variables(path: &str, rel_pc: u64) -> Result<FrameScope> {
         let mut vars = Vec::new();
         let mut tree = unit.entries_tree(Some(offset))?;
         collect_vars(&dwarf, &unit, tree.root()?, rel_pc, &mut vars)?;
+        // The range holding the pc; the body start is looked up inside it.
+        let mut span = None;
+        let mut ranges = dwarf.die_ranges(&unit, &sub)?;
+        while let Some(r) = ranges.next()? {
+            if rel_pc >= r.begin && rel_pc < r.end {
+                span = Some((r.begin, r.end));
+            }
+        }
+        let body_start = match span {
+            Some((low, high)) => body_start(&unit, low, high)?,
+            None => None,
+        };
         return Ok(FrameScope {
             function,
             frame_base,
             vars,
+            body_start,
         });
     }
     bail!("no DWARF function covers pc 0x{rel_pc:x} in {path} (built with -g?)")
+}
+
+/// Where the body of the function starting at `low` begins: the first line row in it marked
+/// `prologue_end`, else the first row after `low` that starts a new source line (gdb's
+/// prologue skip). `None` without a line program.
+fn body_start(unit: &gimli::Unit<Reader<'_>>, low: u64, high: u64) -> Result<Option<u64>> {
+    let Some(program) = unit.line_program.clone() else {
+        return Ok(None);
+    };
+    let mut rows = program.rows();
+    let mut first_line: Option<u64> = None;
+    let mut fallback = None;
+    let mut in_fn = false;
+    while let Some((_, row)) = rows.next_row()? {
+        if row.end_sequence() {
+            if in_fn {
+                break;
+            }
+            continue;
+        }
+        let addr = row.address();
+        if addr == low {
+            in_fn = true;
+            if first_line.is_none() {
+                first_line = row.line().map(|l| l.get());
+            }
+        }
+        if !in_fn || addr < low {
+            continue;
+        }
+        if addr >= high {
+            break;
+        }
+        if row.prologue_end() && addr > low {
+            return Ok(Some(addr));
+        }
+        if fallback.is_none()
+            && addr > low
+            && row.is_stmt()
+            && row.line().map(|l| l.get()) != first_line
+        {
+            fallback = Some(addr);
+        }
+    }
+    Ok(fallback)
 }
 
 fn ranges_cover(mut ranges: gimli::RangeIter<Reader<'_>>, pc: u64) -> Result<bool> {
@@ -1195,6 +1261,9 @@ fn collect_vars<'a>(
                     size,
                     kind,
                     location: var_location(dwarf, unit, e, pc)?,
+                    location_listed: e
+                        .attr_value(gimli::DW_AT_location)
+                        .is_some_and(|a| !matches!(a, gimli::AttributeValue::Exprloc(_))),
                     decl_line: e
                         .attr_value(gimli::DW_AT_decl_line)
                         .and_then(|v| v.udata_value()),
@@ -1222,6 +1291,13 @@ fn var_location<'a>(
 ) -> Result<VarLocation> {
     let Some(attr) = e.attr_value(gimli::DW_AT_location) else {
         return Ok(match e.attr_value(gimli::DW_AT_const_value) {
+            // gcc emits a folded double (or any value up to 8 bytes) as a block of its
+            // little-endian bytes.
+            Some(gimli::AttributeValue::Block(b)) if b.len() <= 8 => {
+                let mut word = [0u8; 8];
+                word[..b.len()].copy_from_slice(b.slice());
+                VarLocation::Const(i64::from_le_bytes(word))
+            }
             Some(v) => v
                 .sdata_value()
                 .or_else(|| v.udata_value().and_then(|u| i64::try_from(u).ok()))
@@ -1232,22 +1308,28 @@ fn var_location<'a>(
             None => VarLocation::Unavailable,
         });
     };
+    // DWARF 5 (clang's default) names statics by index into .debug_addr.
+    let addrx = |i: gimli::DebugAddrIndex<usize>| dwarf.address(unit, i).ok();
     if let gimli::AttributeValue::Exprloc(expr) = attr {
-        return Ok(location_expr(expr, unit.encoding()));
+        return Ok(location_expr(expr, unit.encoding(), &addrx));
     }
     let Some(mut list) = dwarf.attr_locations(unit, attr)? else {
         return Ok(VarLocation::Unsupported("location form".into()));
     };
     while let Some(entry) = list.next()? {
         if pc >= entry.range.begin && pc < entry.range.end {
-            return Ok(location_expr(entry.data, unit.encoding()));
+            return Ok(location_expr(entry.data, unit.encoding(), &addrx));
         }
     }
     Ok(VarLocation::Unavailable)
 }
 
 /// A one-operation location expression; anything longer is reported, not evaluated.
-fn location_expr(expr: gimli::Expression<Reader<'_>>, encoding: gimli::Encoding) -> VarLocation {
+fn location_expr(
+    expr: gimli::Expression<Reader<'_>>,
+    encoding: gimli::Encoding,
+    addrx: &dyn Fn(gimli::DebugAddrIndex<usize>) -> Option<u64>,
+) -> VarLocation {
     let mut ops = expr.operations(encoding);
     let first = match ops.next() {
         Ok(Some(op)) => op,
@@ -1259,6 +1341,10 @@ fn location_expr(expr: gimli::Expression<Reader<'_>>, encoding: gimli::Encoding)
         _ if rest => VarLocation::Unsupported(format!("{first:?} + more")),
         gimli::Operation::FrameOffset { offset } => VarLocation::FrameBase(offset),
         gimli::Operation::Address { address } => VarLocation::Static(address),
+        gimli::Operation::AddressIndex { index } => match addrx(index) {
+            Some(address) => VarLocation::Static(address),
+            None => VarLocation::Unsupported(format!("addrx {} not in .debug_addr", index.0)),
+        },
         gimli::Operation::Register { register } => VarLocation::Register(register.0),
         gimli::Operation::RegisterOffset {
             register, offset, ..

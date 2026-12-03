@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 use layout::{
     fit_all_view, focus_card_view, initial_view, layout_graph, neighbors, reset_100_view, CardKind,
-    LaidGraph, LayoutOptions,
+    LaidCard, LaidGraph, LayoutOptions,
 };
 use paint::PopoverAction;
 use std::collections::{BTreeSet, HashSet};
@@ -109,6 +109,69 @@ pub enum ChromeAction {
     TogglePastProcesses,
 }
 
+/// What the IR Graph asks the rest of the app to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IrAction {
+    /// Open the node in the Memory tab.
+    InspectInMemory(crate::memory::MemoryDeepLink),
+    /// Add the node to the chat composer as an `[ir id]` chip.
+    MentionInChat { node_id: String, label: String },
+    /// Open Review on the revision that cites the node, with its evidence chip focused.
+    RevealInReview { revision: u32, node_id: String },
+}
+
+/// Right-click menu entries on a node card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeMenuAction {
+    CopyId,
+    Focus,
+    ExpandGroup,
+    CollapseGroup,
+    InspectInMemory,
+    MentionInChat,
+    RevealInReview,
+}
+
+/// A menu row, or `None` for a separator.
+type NodeMenuRow = Option<(&'static str, NodeMenuAction)>;
+
+/// The group a card belongs to when it is drawn inside an expanded group's frame.
+fn expanded_group_of(g: &LaidGraph, card: &LaidCard) -> Option<String> {
+    if matches!(card.kind, CardKind::MemoryGroup { .. }) {
+        return None;
+    }
+    g.group_frames
+        .iter()
+        .find(|f| f.rect.contains_rect(card.rect))
+        .map(|f| f.key.clone())
+}
+
+/// The menu a card's right-click opens: only what that card can serve.
+fn node_menu_rows(g: &LaidGraph, card: &LaidCard, cited: bool) -> Vec<NodeMenuRow> {
+    let mut rows = vec![
+        Some(("Copy id", NodeMenuAction::CopyId)),
+        None,
+        Some(("Focus", NodeMenuAction::Focus)),
+    ];
+    if let CardKind::MemoryGroup {
+        expanded: false, ..
+    } = card.kind
+    {
+        rows.push(Some(("Expand group", NodeMenuAction::ExpandGroup)));
+    } else if expanded_group_of(g, card).is_some() {
+        rows.push(Some(("Collapse group", NodeMenuAction::CollapseGroup)));
+    }
+    if paint::is_memory_inspectable(card) {
+        rows.push(Some(("Inspect in Memory", NodeMenuAction::InspectInMemory)));
+    }
+    rows.push(None);
+    rows.push(Some(("Mention in Chat", NodeMenuAction::MentionInChat)));
+    if cited {
+        rows.push(Some(("Reveal in Review", NodeMenuAction::RevealInReview)));
+    }
+    rows
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingFit {
     None,
@@ -136,6 +199,10 @@ pub struct IrViewState {
     pending_reveal: Option<String>,
     last_canvas_rect: Option<Rect>,
     primary_drag_started_on_card: bool,
+    /// The card the open right-click menu acts on.
+    menu_card: Option<String>,
+    /// The revision Review has loaded and the IR node ids it cites.
+    review_cites: Option<(u32, HashSet<String>)>,
 }
 
 impl Default for IrViewState {
@@ -157,6 +224,8 @@ impl Default for IrViewState {
             pending_reveal: None,
             last_canvas_rect: None,
             primary_drag_started_on_card: false,
+            menu_card: None,
+            review_cites: None,
         }
     }
 }
@@ -169,6 +238,19 @@ impl IrViewState {
             self.layout_dirty = true;
         }
         self.auto_fit = auto_fit;
+    }
+
+    /// Tells the graph which IR nodes the loaded Review revision cites, so a node's menu can
+    /// offer Reveal in Review.
+    pub fn set_review_cites(&mut self, cites: Option<(u32, HashSet<String>)>) {
+        self.review_cites = cites;
+    }
+
+    /// The citing revision for `card`, matched on its card id or raw node id.
+    fn cited_revision(&self, card: &LaidCard) -> Option<u32> {
+        let (rev, ids) = self.review_cites.as_ref()?;
+        (ids.contains(&card.id) || card.raw_node_id.as_ref().is_some_and(|r| ids.contains(r)))
+            .then_some(*rev)
     }
 }
 
@@ -262,8 +344,8 @@ pub fn draw_ir_panel(
     _nav_title: &str,
     feed: &IrFeedState,
     view: &mut IrViewState,
-) -> Option<crate::memory::MemoryDeepLink> {
-    let mut deep_link: Option<crate::memory::MemoryDeepLink> = None;
+) -> Option<IrAction> {
+    let mut out: Option<IrAction> = None;
     sync_layout(view, feed);
 
     let mut pending_action = paint::draw_header(ui, t, &view.layout, view.show_past_processes);
@@ -292,6 +374,7 @@ pub fn draw_ir_panel(
 
     if view.layout.cards.is_empty() {
         view.popover_rect = None;
+        view.menu_card = None;
         let msg = if let Some(err) = &feed.last_error {
             format!("No IR yet\n{err}")
         } else {
@@ -338,8 +421,11 @@ pub fn draw_ir_panel(
         show_hover_tooltip(t, view, &canvas_resp);
         if let Some(action) = show_selection_popover(ui.ctx(), t, view, canvas_rect) {
             if let Some(link) = apply_popover_action(ui.ctx(), view, feed, action, canvas_rect) {
-                deep_link = Some(link);
+                out = Some(IrAction::InspectInMemory(link));
             }
+        }
+        if let Some(action) = node_menu(ui, t, view, canvas_rect) {
+            out = out.or(apply_node_menu_action(ui.ctx(), view, action, canvas_rect));
         }
     }
 
@@ -351,7 +437,107 @@ pub fn draw_ir_panel(
         }
         apply_pending_fit(view, canvas_rect);
     }
-    deep_link
+    out
+}
+
+/// Right-click on a card (a click, not a right-drag pan) opens its menu.
+fn node_menu(
+    ui: &Ui,
+    t: &Tokens,
+    view: &mut IrViewState,
+    canvas_rect: Rect,
+) -> Option<(String, NodeMenuAction)> {
+    let hovered = view
+        .hovered
+        .as_deref()
+        .and_then(|id| view.layout.cards.iter().find(|c| c.id == id));
+    let region = hovered.map_or(Rect::NOTHING, |c| {
+        view.xf.rect_to_screen(c.rect).intersect(canvas_rect)
+    });
+    if ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(region) {
+        view.menu_card = hovered.map(|c| c.id.clone());
+    }
+    let card = view
+        .menu_card
+        .as_deref()
+        .and_then(|id| view.layout.cards.iter().find(|c| c.id == id))?;
+    let rows = node_menu_rows(&view.layout, card, view.cited_revision(card).is_some());
+    let mut picked = None;
+    crate::shell::themed_region_menu(ui, egui::Id::new("ir_node_menu"), region, |ui| {
+        for row in &rows {
+            match row {
+                Some((label, action)) => {
+                    if crate::shell::themed_menu_item(ui, t, crate::shell::MenuItem::new(label)) {
+                        picked = Some(*action);
+                    }
+                }
+                None => crate::shell::themed_menu_separator(ui),
+            }
+        }
+        picked.is_some()
+    });
+    picked.map(|a| (card.id.clone(), a))
+}
+
+fn apply_node_menu_action(
+    ctx: &egui::Context,
+    view: &mut IrViewState,
+    (card_id, action): (String, NodeMenuAction),
+    canvas_rect: Rect,
+) -> Option<IrAction> {
+    let card = view.layout.cards.iter().find(|c| c.id == card_id)?.clone();
+    match action {
+        NodeMenuAction::CopyId => ctx.copy_text(paint::card_node_id(&card)),
+        NodeMenuAction::Focus => {
+            if let Some(xf) = focus_card_view(&view.layout, &card.id, canvas_rect) {
+                view.xf = xf;
+            }
+            view.selected = Some(card.id);
+        }
+        NodeMenuAction::ExpandGroup => {
+            if let CardKind::MemoryGroup { key, .. } = &card.kind {
+                view.expanded_groups.insert(key.clone());
+                view.layout_dirty = true;
+            }
+        }
+        NodeMenuAction::CollapseGroup => {
+            if let Some(key) = expanded_group_of(&view.layout, &card) {
+                view.expanded_groups.remove(&key);
+                view.layout_dirty = true;
+            }
+        }
+        NodeMenuAction::InspectInMemory => {
+            if let PopoverAction::InspectInMemory {
+                addr,
+                label,
+                node_id,
+            } = paint::inspect_in_memory_action(&card)
+            {
+                return Some(IrAction::InspectInMemory(
+                    crate::memory::MemoryDeepLink::Address {
+                        addr,
+                        label,
+                        ir_node_id: node_id,
+                    },
+                ));
+            }
+        }
+        NodeMenuAction::MentionInChat => {
+            return Some(IrAction::MentionInChat {
+                node_id: paint::card_node_id(&card),
+                label: paint::card_label(&card),
+            });
+        }
+        NodeMenuAction::RevealInReview => {
+            return view
+                .cited_revision(&card)
+                .map(|revision| IrAction::RevealInReview {
+                    revision,
+                    node_id: card.id,
+                });
+        }
+    }
+    None
 }
 
 fn apply_pending_fit(view: &mut IrViewState, canvas_rect: Rect) {
@@ -1153,5 +1339,172 @@ mod tests {
             });
         });
         assert!(view.xf.zoom > 1.0);
+    }
+
+    fn menu_labels(rows: &[NodeMenuRow]) -> Vec<&'static str> {
+        rows.iter().map(|r| r.map_or("-", |(l, _)| l)).collect()
+    }
+
+    #[test]
+    fn node_menus_offer_only_what_the_card_can_serve() {
+        let feed = live_feed();
+        let mut view = IrViewState::default();
+        sync_layout(&mut view, &feed);
+        let group = view
+            .layout
+            .cards
+            .iter()
+            .find(|c| matches!(c.kind, CardKind::MemoryGroup { .. }))
+            .expect("fixture has a collapsed memory group")
+            .clone();
+        let labels = menu_labels(&node_menu_rows(&view.layout, &group, false));
+        assert!(labels.contains(&"Expand group"), "{labels:?}");
+        assert!(!labels.contains(&"Collapse group"));
+        assert!(labels.contains(&"Inspect in Memory"));
+        assert!(!labels.contains(&"Reveal in Review"));
+        assert_eq!(labels[..3], ["Copy id", "-", "Focus"]);
+
+        // A segment drawn inside its expanded group offers Collapse group instead.
+        let CardKind::MemoryGroup {
+            key, member_ids, ..
+        } = &group.kind
+        else {
+            unreachable!()
+        };
+        view.expanded_groups.insert(key.clone());
+        view.layout_dirty = true;
+        sync_layout(&mut view, &feed);
+        let segment = view
+            .layout
+            .cards
+            .iter()
+            .find(|c| c.id == member_ids[0])
+            .expect("segment laid out once expanded")
+            .clone();
+        let labels = menu_labels(&node_menu_rows(&view.layout, &segment, true));
+        assert!(labels.contains(&"Collapse group"), "{labels:?}");
+        assert!(!labels.contains(&"Expand group"));
+        assert_eq!(labels.last(), Some(&"Reveal in Review"));
+
+        // A plain node outside any group has neither group item.
+        let plain = view
+            .layout
+            .cards
+            .iter()
+            .find(|c| {
+                matches!(c.kind, CardKind::Node) && expanded_group_of(&view.layout, c).is_none()
+            })
+            .expect("fixture has an ungrouped node");
+        let labels = menu_labels(&node_menu_rows(&view.layout, plain, false));
+        assert!(!labels.iter().any(|l| l.ends_with("group")), "{labels:?}");
+        assert!(labels.contains(&"Mention in Chat"));
+    }
+
+    #[test]
+    fn right_click_on_a_node_opens_its_menu_and_links_out() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let feed = live_feed();
+        let mut view = IrViewState::default();
+        let mut frame_no = 0u32;
+        let mut run = |events: Vec<egui::Event>, view: &mut IrViewState| {
+            frame_no += 1;
+            let mut action = None;
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(f64::from(frame_no) / 60.0),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = draw_ir_panel(ui, &t, "IR", &feed, view);
+                    });
+                },
+            );
+            (out, action)
+        };
+        run(Vec::new(), &mut view);
+        run(Vec::new(), &mut view);
+        let card = view
+            .layout
+            .cards
+            .iter()
+            .find(|c| matches!(c.kind, CardKind::Node) && c.raw_node_id.is_none())
+            .or_else(|| view.layout.cards.first())
+            .unwrap()
+            .clone();
+        let at = view.xf.rect_to_screen(card.rect).center();
+        view.set_review_cites(Some((7, HashSet::from([card.id.clone()]))));
+
+        let item_at = |out: &egui::FullOutput, label: &str| {
+            let update = out.platform_output.accesskit_update.as_ref().unwrap();
+            let b = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("menu misses {label}"));
+            Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+        };
+        let button = |pos, button, pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut pick = |label: &str, view: &mut IrViewState| {
+            for _ in 0..2 {
+                run(vec![egui::Event::PointerMoved(Pos2::new(5.0, 790.0))], view);
+            }
+            // One frame, so the card's hover tooltip never sits under the pointer.
+            run(
+                vec![
+                    egui::Event::PointerMoved(at),
+                    button(at, egui::PointerButton::Secondary, true),
+                    button(at, egui::PointerButton::Secondary, false),
+                ],
+                view,
+            );
+            run(Vec::new(), view);
+            let (out, _) = run(Vec::new(), view);
+            let pos = item_at(&out, label);
+            let mut got = None;
+            for events in [
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    button(pos, egui::PointerButton::Primary, true),
+                ],
+                vec![button(pos, egui::PointerButton::Primary, false)],
+            ] {
+                let (_, action) = run(events, view);
+                got = got.or(action);
+            }
+            got
+        };
+
+        let selected_before = view.selected.clone();
+        assert_eq!(
+            pick("Mention in Chat", &mut view),
+            Some(IrAction::MentionInChat {
+                node_id: paint::card_node_id(&card),
+                label: paint::card_label(&card),
+            })
+        );
+        assert_eq!(
+            view.selected, selected_before,
+            "right-click selects nothing"
+        );
+        assert_eq!(
+            pick("Reveal in Review", &mut view),
+            Some(IrAction::RevealInReview {
+                revision: 7,
+                node_id: card.id.clone(),
+            })
+        );
+        assert_eq!(pick("Focus", &mut view), None);
+        assert_eq!(view.selected.as_deref(), Some(card.id.as_str()));
     }
 }

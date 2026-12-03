@@ -2007,6 +2007,14 @@ impl PetardApp {
         }
     }
 
+    /// Settings opened on (or switched to) the Shortcuts page.
+    fn show_shortcuts(&mut self) {
+        self.settings_modal.open_to(
+            settings_modal::SettingsCategory::Shortcuts,
+            &self.settings.get(),
+        );
+    }
+
     fn run_menu_action(
         &mut self,
         ctx: &egui::Context,
@@ -2024,6 +2032,7 @@ impl PetardApp {
                     self.toggle_settings();
                 }
             }
+            menu::AppMenuAction::ShowShortcuts => self.show_shortcuts(),
             menu::AppMenuAction::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
@@ -2232,6 +2241,17 @@ impl PetardApp {
         if activity::has_pending_reopen(ctx) {
             ws.nav = NavId::Agents;
         }
+        if let Some(path) = activity::take_reveal(ctx) {
+            if let Err(e) = chat::popups::reveal_project_file(
+                ws.chat_view.stream.workspace_root.as_deref(),
+                &path,
+            ) {
+                activity::post(
+                    ctx,
+                    activity::Activity::new(activity::ActivityKind::Warn, e),
+                );
+            }
+        }
         match bar_effect {
             TransportUiEffect::FocusComposer => {
                 ws.nav = NavId::Agents;
@@ -2392,7 +2412,7 @@ impl PetardApp {
         }
 
         let mut memory_actions: Vec<MemoryAction> = Vec::new();
-        let mut ir_memory_link: Option<MemoryDeepLink> = None;
+        let mut ir_action: Option<ir_graph::IrAction> = None;
         let mut chat_actions: Vec<chat::ChatAction> = Vec::new();
         let mut facts_actions: Vec<facts::FactsAction> = Vec::new();
 
@@ -2597,7 +2617,13 @@ impl PetardApp {
                             }
                         }
                         NavId::IrGraph => {
-                            ir_memory_link = ir_graph::draw_ir_panel(
+                            let cites = self
+                                .review_feed
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.projection.as_ref().map(review_ir_cites));
+                            ws.ir_view.set_review_cites(cites);
+                            ir_action = ir_graph::draw_ir_panel(
                                 ui,
                                 t,
                                 "SEMANTIC IR GRAPH",
@@ -2612,9 +2638,24 @@ impl PetardApp {
                 });
             });
 
-        if let Some(link) = ir_memory_link {
-            ws.memory_view.queue_deep_link(link);
-            ws.nav = NavId::Memory;
+        match ir_action {
+            Some(ir_graph::IrAction::InspectInMemory(link)) => {
+                ws.memory_view.queue_deep_link(link);
+                ws.nav = NavId::Memory;
+            }
+            Some(ir_graph::IrAction::MentionInChat { node_id, label }) => {
+                if let Some(chip) =
+                    chat::chips::ContextChip::from_mention_pick(&label, &format!("[ir {node_id}]"))
+                {
+                    ws.chat_view.composer.chips.push(chip);
+                }
+                ws.nav = NavId::Agents;
+                ws.focus_chat_composer = true;
+            }
+            Some(ir_graph::IrAction::RevealInReview { revision, node_id }) => {
+                self.review_view.focus_evidence(revision, Some(node_id));
+            }
+            None => {}
         }
         for act in chat_actions {
             match act {
@@ -2797,6 +2838,17 @@ impl PetardApp {
                     ws.nav = NavId::Agents;
                     ws.focus_chat_composer = true;
                 }
+                facts::FactsAction::RevealPath(path) => {
+                    if let Err(e) = chat::popups::reveal_project_file(
+                        ws.chat_view.stream.workspace_root.as_deref(),
+                        &path,
+                    ) {
+                        activity::post(
+                            ctx,
+                            activity::Activity::new(activity::ActivityKind::Warn, e),
+                        );
+                    }
+                }
                 facts::FactsAction::OpenConnectionSettings => {
                     let cur = self.settings.get();
                     self.settings_modal
@@ -2933,6 +2985,10 @@ impl eframe::App for PetardApp {
                 }
                 ModalShortcutAction::CloseSettings => {
                     self.settings_modal.close(&mut self.settings);
+                }
+                ModalShortcutAction::ShowShortcuts => {
+                    self.app_menu.close(ctx);
+                    self.show_shortcuts();
                 }
                 ModalShortcutAction::None => {}
             }
@@ -3824,6 +3880,24 @@ fn build_titlebar_project_info(
         workspace_path,
         origin,
     }
+}
+
+/// The loaded revision and every IR node it cites, in its evidence chips or its hunks.
+fn review_ir_cites(
+    p: &review::feed::ProjectionViewDto,
+) -> (u32, std::collections::HashSet<String>) {
+    let ids = p
+        .provenance
+        .ir_node_ids
+        .iter()
+        .map(|c| c.id.clone())
+        .chain(
+            p.files
+                .iter()
+                .flat_map(|f| f.hunks.iter().flat_map(|h| h.ir_node_ids.iter().cloned())),
+        )
+        .collect();
+    (p.revision, ids)
 }
 
 fn extract_latest_snapshot(

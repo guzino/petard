@@ -477,6 +477,50 @@ async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
         deep.unwrap_err().to_string().contains("past the stack"),
         "frame 200"
     );
+    // main's caller is libc's start code, without DWARF: named, with no variables.
+    let libc = tool(&state, "frame_locals", json!({ "frame": 3 })).await;
+    assert_eq!(libc["vars"].as_array().unwrap().len(), 0, "{libc}");
+    assert!(text(&libc["note"]).starts_with("no variables"), "{libc}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_locals_withholds_stack_values_in_the_prologue() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-frame-prologue");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "fixture", "cwd": root.display().to_string() }),
+    )
+    .await;
+    // A breakpoint on the name stops on leaf's first instruction, before `push rbp`.
+    tool(&state, "set_breakpoint", json!({ "addr": "leaf" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let entry = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    assert_eq!(entry["in_prologue"], true, "{entry}");
+    let p = &entry["vars"][0];
+    assert_eq!(p["name"], "p", "{entry}");
+    assert!(p["value"].is_null(), "no stale value: {entry}");
+    assert_eq!(p["note"], "in prologue: not stored yet", "{entry}");
+    let body = text(&entry["body_start_hex"]).to_string();
+    assert!(text(&entry["note"]).contains("prologue"), "{entry}");
+
+    // At the body start the parameter is stored and reads as main's &x.
+    tool(&state, "set_breakpoint", json!({ "addr": body })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let body = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    assert!(body.get("in_prologue").is_none(), "{body}");
+    assert!(
+        text(&body["vars"][0]["value"]).starts_with("0x7f"),
+        "p points at main's stack: {body}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
