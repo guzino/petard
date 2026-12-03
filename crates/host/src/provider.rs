@@ -2471,14 +2471,47 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
     if s.len() <= max {
         return s;
     }
-    if let Some(fitted) = shrink_largest_list(v, max) {
+    // An MCP `tools/call` result carries the payload twice: pretty text in `content` and the
+    // object in `structuredContent`. Shrink the payload itself, not the wrapper.
+    let payload = mcp_payload(v);
+    let target = payload.as_ref().unwrap_or(v);
+    if let Some(fitted) = shrink_largest_list(target, max) {
         return fitted;
+    }
+    let s = match payload {
+        Some(p) => serde_json::to_string(&p).unwrap_or(s),
+        None => s,
+    };
+    if s.len() <= max {
+        return s;
     }
     let mut end = max.min(s.len());
     while !s.is_char_boundary(end) {
         end -= 1;
     }
     format!("{}…(truncated)", &s[..end])
+}
+
+/// The payload of an MCP `tools/call` result: `structuredContent`, else the single text
+/// item parsed as JSON; `isError: true` is kept on it. `None` for anything else.
+fn mcp_payload(v: &Value) -> Option<Value> {
+    let obj = v.as_object()?;
+    let mut payload = match obj.get("structuredContent") {
+        Some(sc @ Value::Object(_)) => sc.clone(),
+        _ => {
+            let items = obj.get("content")?.as_array()?;
+            let [item] = items.as_slice() else {
+                return None;
+            };
+            serde_json::from_str::<Value>(item.get("text")?.as_str()?)
+                .ok()
+                .filter(Value::is_object)?
+        }
+    };
+    if obj.get("isError") == Some(&Value::Bool(true)) {
+        payload["isError"] = Value::Bool(true);
+    }
+    Some(payload)
 }
 
 /// Drop trailing items from the object's largest top-level array until it fits `max`.
@@ -2491,7 +2524,10 @@ fn shrink_largest_list(v: &Value, max: usize) -> Option<String> {
     let render = |keep: usize| {
         let mut out = obj.clone();
         out.insert(key.clone(), Value::Array(items[..keep].to_vec()));
-        out.insert(format!("{key}_omitted"), json!(items.len() - keep));
+        // Add to an `_omitted` count the tool already reported rather than replacing it.
+        let omitted_key = format!("{key}_omitted");
+        let earlier = obj.get(&omitted_key).and_then(Value::as_u64).unwrap_or(0);
+        out.insert(omitted_key, json!(earlier + (items.len() - keep) as u64));
         serde_json::to_string(&out).unwrap_or_default()
     };
     // The largest prefix that fits; none fits when the other fields alone are too big.
@@ -3862,6 +3898,48 @@ mod tests {
         assert!(kept > 0 && kept < 32, "{out}");
         assert_eq!(back["frames_omitted"], 32 - kept);
         assert_eq!(back["end"], "max_frames");
+    }
+
+    #[test]
+    fn real_mcp_wrappers_shrink_their_payload_list() {
+        // The shape control's mcp.rs returns: pretty text plus structuredContent.
+        let frames: Vec<String> = (0..64)
+            .map(|i| format!("#{i} 0x55d0c0de{i:04x} array_construct+0x101 (py/objarray.c:164)"))
+            .collect();
+        let body = serde_json::json!({ "pid": 7, "frames": frames, "end": "max_frames" });
+        let wrapped = serde_json::json!({
+            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&body).unwrap() }],
+            "structuredContent": body,
+            "isError": false,
+        });
+        for max in [1_500, 2_000, 4_000] {
+            let out = super::truncate_tool_content(&wrapped, max);
+            assert!(out.len() <= max, "{out}");
+            let back: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+            let kept = back["frames"].as_array().unwrap().len();
+            assert!(kept > 0, "{out}");
+            assert_eq!(back["frames_omitted"], 64 - kept);
+            assert_eq!(back["pid"], 7);
+            assert!(
+                back.get("content").is_none(),
+                "duplicate text dropped: {out}"
+            );
+        }
+        // Text-only wrappers parse their text; isError survives.
+        let text_only = serde_json::json!({
+            "content": [{ "type": "text", "text": serde_json::to_string(&body).unwrap() }],
+            "isError": true,
+        });
+        let back: serde_json::Value =
+            serde_json::from_str(&super::truncate_tool_content(&text_only, 2_000)).unwrap();
+        assert_eq!(back["isError"], true);
+        assert!(back["frames_omitted"].as_u64().unwrap() > 0);
+        // A tool's own `_omitted` count is added to, not replaced.
+        let pre = serde_json::json!({ "frames": frames, "frames_omitted": 10 });
+        let back: serde_json::Value =
+            serde_json::from_str(&super::truncate_tool_content(&pre, 1_500)).unwrap();
+        let kept = back["frames"].as_array().unwrap().len() as u64;
+        assert_eq!(back["frames_omitted"].as_u64(), Some(10 + 64 - kept));
     }
 
     #[test]
