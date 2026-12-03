@@ -146,12 +146,12 @@ pub fn ir_node_for_op(model: &MemoryModel, op: &MemoryOpItem) -> Option<String> 
 }
 
 /// IR node for a hex address: the latest agent op covering it (its Patch / AddressRange
-/// node), else the smallest region holding it.
+/// node), else the smallest region holding it. `model.ops` is newest first (after the
+/// pending gate), so the first covering op is the latest.
 pub fn ir_node_for_addr(model: &MemoryModel, addr: u64) -> Option<String> {
     model
         .ops
         .iter()
-        .rev()
         .filter(|o| o.prov.as_ref().is_some_and(|p| p.covers(addr)))
         .find_map(|o| o.ir_node_id.clone())
         .or_else(|| {
@@ -276,7 +276,7 @@ mod tests {
         );
         let mut linked = write_op();
         linked.ir_node_id = Some("patch:op-0002:0x404000:4:write_memory".into());
-        m2.ops.push(linked);
+        m2.ops.insert(0, linked);
         assert_eq!(
             ir_node_for_addr(&m2, 0x404003).as_deref(),
             Some("patch:op-0002:0x404000:4:write_memory"),
@@ -292,10 +292,10 @@ mod tests {
             None,
             "a region's end is exclusive"
         );
-        // A newer op over the same bytes wins over the older one.
+        // A newer op over the same bytes wins over the older one; ops are newest first.
         let mut newer = write_op();
         newer.ir_node_id = Some("patch:op-0009:0x404000:4:write_memory".into());
-        m2.ops.push(newer);
+        m2.ops.insert(0, newer);
         assert_eq!(
             ir_node_for_addr(&m2, 0x404001).as_deref(),
             Some("patch:op-0009:0x404000:4:write_memory"),
