@@ -1322,19 +1322,23 @@ pub fn parse_inlines_with_index(
     };
 
     while i < bytes.len() {
-        // Inline code: `...`
+        // Inline code: `...`, ``...``, matched by backtick run length; an unclosed run
+        // is literal text.
         if bytes[i] == b'`' {
-            if let Some(end_rel) = text[i + 1..].find('`') {
-                let code = &text[i + 1..i + 1 + end_rel];
-                if !code.is_empty() {
+            match code_span_at(text, i) {
+                Ok((code, end)) if !code.is_empty() => {
                     flush_buf(&mut buf, &mut out);
                     if let Some(tok) = classify_inline_code(code, file_index) {
                         out.push(tok);
                     }
-                    i = i + 2 + end_rel;
-                    continue;
+                    i = end;
+                }
+                Ok((_, end)) | Err(end) => {
+                    buf.push_str(&text[i..end]);
+                    i = end;
                 }
             }
+            continue;
         }
 
         // Bold: **...** (unwrap **`code`** cleanly so models don't render raw backticks)
@@ -1762,11 +1766,33 @@ pub fn plain_text(markdown: &str) -> String {
 /// First private-use code point standing in for a masked code span.
 const CODE_SPAN_MARK: u32 = 0xF0000;
 
-/// Code spans swapped for one placeholder char each, so the other passes never touch
-/// their content. CommonMark: a run of N backticks closes at the next run of exactly N,
-/// and one space is trimmed from each side when both are there. An unclosed run is text.
-fn mask_code_spans(text: &str) -> (String, Vec<String>) {
+/// The code span whose opening backtick run starts at `open` (CommonMark): a run of N
+/// backticks closes at the next run of exactly N, and one space is trimmed from each side
+/// when both are there. `Ok((code, end))` with `end` past the closing run; an unclosed
+/// run is text, `Err(end)` past the run.
+fn code_span_at(text: &str, open: usize) -> Result<(&str, usize), usize> {
     let run_len = |s: &str| s.bytes().take_while(|b| *b == b'`').count();
+    let n = run_len(&text[open..]);
+    let start = open + n;
+    let mut at = start;
+    while let Some(i) = text[at..].find('`') {
+        let m = run_len(&text[at + i..]);
+        if m == n {
+            let code = &text[start..at + i];
+            let code = match code.strip_prefix(' ').and_then(|c| c.strip_suffix(' ')) {
+                Some(inner) if !code.trim().is_empty() => inner,
+                _ => code,
+            };
+            return Ok((code, at + i + m));
+        }
+        at += i + m;
+    }
+    Err(start)
+}
+
+/// Code spans swapped for one placeholder char each, so the other passes never touch
+/// their content. Spans follow [`code_span_at`].
+fn mask_code_spans(text: &str) -> (String, Vec<String>) {
     let mut out = String::new();
     let mut spans = Vec::new();
     let mut rest = text;
@@ -1783,36 +1809,16 @@ fn mask_code_spans(text: &str) -> (String, Vec<String>) {
             }
         }
         out.push_str(&rest[..open]);
-        let n = run_len(&rest[open..]);
-        let body = &rest[open + n..];
-        let mut at = 0;
-        let close = loop {
-            match body[at..].find('`') {
-                Some(i) => {
-                    let m = run_len(&body[at + i..]);
-                    if m == n {
-                        break Some(at + i);
-                    }
-                    at += i + m;
-                }
-                None => break None,
-            }
-        };
         let mark = char::from_u32(CODE_SPAN_MARK + spans.len() as u32);
-        match (close, mark) {
-            (Some(close), Some(mark)) => {
-                let code = &body[..close];
-                let code = match code.strip_prefix(' ').and_then(|c| c.strip_suffix(' ')) {
-                    Some(inner) if !code.trim().is_empty() => inner,
-                    _ => code,
-                };
+        match (code_span_at(rest, open), mark) {
+            (Ok((code, end)), Some(mark)) => {
                 spans.push(code.to_string());
                 out.push(mark);
-                rest = &body[close + n..];
+                rest = &rest[end..];
             }
-            _ => {
-                out.push_str(&rest[open..open + n]);
-                rest = body;
+            (Err(end), _) | (Ok((_, end)), None) => {
+                out.push_str(&rest[open..end]);
+                rest = &rest[end..];
             }
         }
     }
@@ -2903,6 +2909,29 @@ fn render_code_fence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rendered_code_spans_match_backtick_runs() {
+        let code_and_text = |s: &str| -> Vec<String> {
+            parse_inlines(s)
+                .into_iter()
+                .map(|t| match t {
+                    Inline::Code(c) => format!("code:{c}"),
+                    Inline::Text(t) => t,
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        };
+        // Double and triple runs close only on a run of the same length: no stray ticks.
+        assert_eq!(code_and_text("a ``b`` c"), ["a ", "code:b", " c"]);
+        assert_eq!(
+            code_and_text("```inline triple``` after"),
+            ["code:inline triple", " after"]
+        );
+        assert_eq!(code_and_text("``x ` y`` z"), ["code:x ` y", " z"]);
+        // An unclosed run stays literal and does not pair with a shorter later run.
+        assert_eq!(code_and_text("an `` open `x`"), ["an `` open ", "code:x"]);
+    }
 
     #[test]
     fn plain_text_cleans_link_labels_autolinks_and_strikethrough() {
