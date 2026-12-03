@@ -5086,3 +5086,169 @@ async fn context_sections_match_the_request_a_turn_sends() {
     assert_eq!(body["measured"], false, "{body}");
     assert_eq!(body["used_tokens"], body["estimated_tokens"], "{body}");
 }
+
+/// One scripted turn for the fast lane (#378): `(round models, hand-off reason, placeholder model)`.
+async fn fast_lane_turn(
+    text: &str,
+    steps: Vec<provider::ScriptStep>,
+    setup: impl FnOnce(&mut HostState),
+) -> (Vec<String>, Option<String>, Option<String>) {
+    let (control, _calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let mut cfg = ModelConfig::scripted(steps);
+    cfg.model = "primary-m".into();
+    cfg.fast_model = "fast-m".into();
+    let mut st = HostState::new(control, std::env::temp_dir(), cfg);
+    st.surface_url = surface_url;
+    st.debugger.attached = true;
+    st.debugger.pid = Some(3780);
+    st.run.default_mode = Mode::SemanticStep;
+    setup(&mut st);
+    let state = Arc::new(Mutex::new(st));
+    let aid = {
+        let mut st = state.lock().await;
+        st.push_chat_msg("user", text.into(), None, None);
+        let aid = push_turn_placeholder(&mut st, true);
+        assert!(spawn_chat_turn_locked(
+            &mut st,
+            &state,
+            text.into(),
+            Some(aid)
+        ));
+        aid
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = {
+            let st = state.lock().await;
+            st.turn.is_none() && !st.run.active()
+        };
+        if done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "fast-lane turn did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut st = state.lock().await;
+    let route = st.snapshot()["route"].clone();
+    let models = st.lane.round_models.clone();
+    assert_eq!(route["round_models"], json!(models));
+    let reason = route["handoff_reason"].as_str().map(str::to_string);
+    let shown = st.chat_msg_mut(aid).and_then(|m| m.model.clone());
+    (models, reason, shown)
+}
+
+fn lane_tool_step(id: &str, name: &str, args: Value) -> provider::ScriptStep {
+    provider::ScriptStep {
+        tool_calls: vec![provider::ScriptToolCall {
+            id: Some(id.into()),
+            name: name.into(),
+            arguments: args,
+        }],
+        ..Default::default()
+    }
+}
+
+fn lane_text_step(text: &str) -> provider::ScriptStep {
+    provider::ScriptStep {
+        text: Some(text.into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn fast_lane_starts_short_follow_ups_on_the_fast_model_and_hands_off() {
+    let read =
+        |id: &str, addr: &str| lane_tool_step(id, "read_memory", json!({ "addr": addr, "len": 8 }));
+    let s = |v: &[&str]| v.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+
+    // Starts fast and stays there for a short answer.
+    let (models, reason, shown) = fast_lane_turn(
+        "continue",
+        vec![read("r1", "0x1000"), lane_text_step("done")],
+        |_| {},
+    )
+    .await;
+    assert_eq!(models, s(&["fast-m", "fast-m"]));
+    assert_eq!(reason, None);
+    assert_eq!(shown.as_deref(), Some("fast-m"));
+
+    // More than two rounds: the third goes to the primary model, and the message says so.
+    let (models, reason, shown) = fast_lane_turn(
+        "step 3 more",
+        vec![
+            read("r1", "0x1000"),
+            read("r2", "0x2000"),
+            lane_text_step("done"),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_eq!(models, s(&["fast-m", "fast-m", "primary-m"]));
+    assert_eq!(reason.as_deref(), Some("more than 2 rounds"));
+    assert_eq!(shown.as_deref(), Some("primary-m"));
+
+    // A workspace write hands off at once.
+    let (models, reason, _) = fast_lane_turn(
+        "yes, do it",
+        vec![
+            lane_tool_step(
+                "w1",
+                "workspace_patch",
+                json!({ "path": "a.c", "patch": "" }),
+            ),
+            lane_text_step("done"),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_eq!(models, s(&["fast-m", "primary-m"]));
+    assert_eq!(reason.as_deref(), Some("workspace_patch call"));
+
+    // A failing tool hands off.
+    let (models, reason, _) = fast_lane_turn(
+        "run it again",
+        vec![
+            lane_tool_step("e1", "workspace_read", json!({ "path": "missing.c" })),
+            lane_text_step("done"),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_eq!(models, s(&["fast-m", "primary-m"]));
+    assert_eq!(reason.as_deref(), Some("workspace_read failed"));
+
+    // A pinned model or effort turns the lane off.
+    let (models, _, _) = fast_lane_turn("continue", vec![lane_text_step("ok")], |st| {
+        st.turn_effort = Some("low".into());
+    })
+    .await;
+    assert_eq!(models, s(&["primary-m"]));
+    let (models, _, _) = fast_lane_turn("continue", vec![lane_text_step("ok")], |st| {
+        st.composer_pinned = true;
+    })
+    .await;
+    assert_eq!(models, s(&["primary-m"]));
+
+    // No fast model, the Settings toggle off, a long message or nothing to follow up on.
+    let (models, _, _) = fast_lane_turn("continue", vec![lane_text_step("ok")], |st| {
+        st.model.fast_model = String::new();
+    })
+    .await;
+    assert_eq!(models, s(&["primary-m"]));
+    let (models, _, _) = fast_lane_turn("continue", vec![lane_text_step("ok")], |st| {
+        st.fast_lane_enabled = false;
+    })
+    .await;
+    assert_eq!(models, s(&["primary-m"]));
+    let long =
+        "please look again at the whole allocator and explain why the free list breaks under load";
+    assert!(long.chars().count() >= crate::fast_lane::MAX_CHARS);
+    let (models, _, _) = fast_lane_turn(long, vec![lane_text_step("ok")], |_| {}).await;
+    assert_eq!(models, s(&["primary-m"]));
+    let (models, _, _) = fast_lane_turn("continue", vec![lane_text_step("ok")], |st| {
+        st.debugger.attached = false;
+    })
+    .await;
+    assert_eq!(models, s(&["primary-m"]));
+}

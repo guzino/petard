@@ -1407,6 +1407,35 @@ fn draw_model_section(
         },
     );
 
+    setting_row(
+        ui,
+        t,
+        "Fast lane",
+        SourceTag::Host,
+        "Short follow-ups to a live session (under 80 characters, no attachments, no model or \
+         effort chosen in the composer) start on the fast model, and switch to the main model \
+         when they need more. Needs a fast model. Applies right away.",
+        |ui| {
+            let mut on = saved.fast_lane;
+            if shell::themed_toggle(ui, t, "settings_fast_lane", &mut on, "Enabled").changed() {
+                mctx.store.update(|s| {
+                    s.model.fast_lane = on;
+                    s.model.fast_lane_set = true;
+                });
+                effect.settings_changed = true;
+                let ctx = ui.ctx().clone();
+                std::thread::Builder::new()
+                    .name("petard-fast-lane".into())
+                    .spawn(move || {
+                        let _ =
+                            crate::transport::post_model(&serde_json::json!({ "fast_lane": on }));
+                        ctx.request_repaint();
+                    })
+                    .ok();
+            }
+        },
+    );
+
     let busy = state.model_in_flight.load(Ordering::Acquire);
     setting_row(
         ui,

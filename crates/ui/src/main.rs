@@ -111,10 +111,50 @@ pub(crate) struct AutoSummarizeStatus {
     pub(crate) limit_tokens: Option<u32>,
 }
 
+/// `route` in the host status: where the turn's model rounds went (#378).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub(crate) struct HostRoute {
+    /// `primary`, `fast` or `handed_off`.
+    #[serde(default)]
+    pub(crate) lane: String,
+    #[serde(default)]
+    pub(crate) fast_rounds: u32,
+    #[serde(default)]
+    pub(crate) handoff_reason: Option<String>,
+    /// The model the turn is on now.
+    #[serde(default)]
+    pub(crate) model: String,
+}
+
+impl HostRoute {
+    /// The composer's pill text while a turn runs, and its tooltip line.
+    pub(crate) fn label(&self) -> Option<(String, String)> {
+        match self.lane.as_str() {
+            "fast" => Some((
+                "Fast lane".into(),
+                format!(
+                    "Short follow-up: this turn started on the fast model {}.",
+                    self.model
+                ),
+            )),
+            "handed_off" => Some((
+                format!("Switched to {}", self.model),
+                format!(
+                    "Started in the fast lane; switched after {} fast round(s): {}.",
+                    self.fast_rounds,
+                    self.handoff_reason
+                        .as_deref()
+                        .unwrap_or("needed the main model")
+                ),
+            )),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct HostStatus {
     #[serde(default)]
-    #[allow(dead_code)]
     pub(crate) status: String,
     #[serde(default)]
     pub(crate) session_id: String,
@@ -145,6 +185,9 @@ pub(crate) struct HostStatus {
     pub(crate) model_pinned: bool,
     #[serde(default)]
     pub(crate) fast_active: bool,
+    /// The running (or last) turn's route: fast lane or primary (#378).
+    #[serde(default)]
+    pub(crate) route: HostRoute,
     #[serde(default)]
     pub(crate) turn_model: Option<String>,
     #[serde(default)]
@@ -4092,6 +4135,9 @@ fn composer_controls(host: Option<&HostStatus>) -> chat::composer::ComposerContr
     let max_cw = host
         .context_window_max_tokens
         .max(host.context_window_tokens);
+    // Only while the turn runs; afterwards the pill names the session model again.
+    let running = matches!(host.status.as_str(), "starting" | "running");
+    let route = running.then(|| host.route.label()).flatten();
     chat::composer::ComposerControls {
         provider: host.provider.clone(),
         provider_ready: host.provider_ready,
@@ -4104,6 +4150,8 @@ fn composer_controls(host: Option<&HostStatus>) -> chat::composer::ComposerContr
         turn_model: host.turn_model.clone().unwrap_or_default(),
         fast_active: host.fast_active,
         auto_summarize_at: host.auto_summarize.limit_tokens,
+        route_label: route.as_ref().map(|r| r.0.clone()).unwrap_or_default(),
+        route_note: route.map(|r| r.1).unwrap_or_default(),
     }
 }
 
@@ -4540,6 +4588,12 @@ fn sync_saved_model(
     } else {
         serde_json::json!({})
     };
+    // The fast-lane toggle follows the host across restarts.
+    if prefs.fast_lane_set {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("fast_lane".into(), serde_json::json!(prefs.fast_lane));
+        }
+    }
     // Auto-summarize changed in Settings follows the host across restarts too.
     if prefs.auto_set {
         if let (Some(obj), Some(auto)) = (
@@ -4834,6 +4888,40 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_composer_names_the_fast_lane_only_while_a_turn_runs() {
+        let status = |state: &str, lane: &str| -> HostStatus {
+            serde_json::from_value(serde_json::json!({
+                "status": state,
+                "route": {
+                    "lane": lane,
+                    "fast_rounds": 2,
+                    "handoff_reason": if lane == "handed_off" { Some("more than 2 rounds") } else { None },
+                    "model": if lane == "fast" { "fast-m" } else { "primary-m" },
+                },
+            }))
+            .unwrap()
+        };
+        let c = composer_controls(Some(&status("running", "fast")));
+        assert_eq!(c.route_label, "Fast lane");
+        assert!(c.route_note.contains("fast-m"));
+        let c = composer_controls(Some(&status("running", "handed_off")));
+        assert_eq!(c.route_label, "Switched to primary-m");
+        assert!(
+            c.route_note.contains("more than 2 rounds"),
+            "{}",
+            c.route_note
+        );
+        assert_eq!(
+            composer_controls(Some(&status("idle", "handed_off"))).route_label,
+            ""
+        );
+        assert_eq!(
+            composer_controls(Some(&status("running", "primary"))).route_label,
+            ""
+        );
+    }
 
     #[test]
     fn host_opened_projects_are_remembered_once() {

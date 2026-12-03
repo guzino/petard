@@ -9,6 +9,7 @@ mod context_index;
 mod context_view;
 mod exec_test;
 mod facts;
+mod fast_lane;
 mod github;
 mod github_auth;
 mod github_pr;
@@ -368,6 +369,14 @@ struct HostState {
     composer_pinned: bool,
     /// When true, the next turn uses `fast_model` without replacing the session model.
     composer_fast: bool,
+    /// Settings > Run: short follow-ups to a live session start on `fast_model` (#378).
+    fast_lane_enabled: bool,
+    /// The next turn starts in the fast lane. Set at spawn, taken by the turn.
+    next_fast_lane: bool,
+    /// The current (or last) turn's route, for the status JSON and the composer.
+    lane: fast_lane::Lane,
+    /// When the last turn finished, for the fast lane's "recent context" rule.
+    last_turn_end: Option<std::time::Instant>,
     /// Next turn only. Taken when that turn spawns. Does not change `model`.
     turn_model: Option<String>,
     turn_effort: Option<String>,
@@ -532,6 +541,10 @@ impl HostState {
             context_window_baseline,
             composer_pinned: false,
             composer_fast: false,
+            fast_lane_enabled: true,
+            next_fast_lane: false,
+            lane: fast_lane::Lane::default(),
+            last_turn_end: None,
             turn_model: None,
             turn_effort: None,
             build_cache_hits: 0,
@@ -700,6 +713,31 @@ impl HostState {
         self.last_request = None;
     }
 
+    /// Whether a turn for `user_text` starts in the fast lane (#378). Call before
+    /// `turn_config`, which takes the one-shot overrides.
+    fn fast_lane_for(&self, user_text: &str) -> bool {
+        let has_attachments = self
+            .chat
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .is_some_and(|m| !m.attachments.is_empty());
+        fast_lane::Eligibility {
+            enabled: self.fast_lane_enabled,
+            distinct_fast_model: self.model.uses_distinct_fast_model(),
+            composer_override: self.composer_fast
+                || self.composer_pinned
+                || self.turn_model.is_some()
+                || self.turn_effort.is_some()
+                || self.model.model != self.model_baseline
+                || self.model.reasoning_effort != self.effort_baseline,
+            has_attachments,
+            target_live: self.debugger.attached || self.effective_live_targets() > 0,
+            last_turn_end: self.last_turn_end,
+        }
+        .allows(user_text)
+    }
+
     fn turn_config(&mut self) -> ModelConfig {
         let mut model = self.model.clone();
         if self.composer_fast {
@@ -753,6 +791,7 @@ impl HostState {
             obj.insert("turn_model".into(), json!(self.turn_model));
             obj.insert("turn_reasoning_effort".into(), json!(self.turn_effort));
             obj.insert("fast_active".into(), json!(self.composer_fast));
+            obj.insert("fast_lane".into(), json!(self.fast_lane_enabled));
         }
         view
     }
@@ -786,6 +825,14 @@ impl HostState {
             Some(Value::Bool(on)) => Some(*on),
             Some(_) => return Err("fast must be a boolean".into()),
         };
+        let fast_lane = match obj.get("fast_lane") {
+            None => None,
+            Some(Value::Bool(on)) => Some(*on),
+            Some(_) => return Err("fast_lane must be a boolean".into()),
+        };
+        if let Some(on) = fast_lane {
+            self.fast_lane_enabled = on;
+        }
         let touches_config = [
             "provider",
             "model",
@@ -930,6 +977,7 @@ impl HostState {
             "skipped_redundant_inspects": self.skipped_redundant_inspects,
             "hot_path_nudges": self.hot_path_nudges,
             "fast_model_rounds": self.fast_model_rounds,
+            "route": self.lane.json(self.model.fast_model.trim(), &self.model.model),
             "host_local_mechanical_ops": self.host_local_mechanical_ops,
             "last_context_pack_chars": self.last_context_pack_chars,
             "context_used_tokens": provider::context_used_tokens(
@@ -992,6 +1040,7 @@ impl HostState {
             obj.insert("turn_model".into(), json!(self.turn_model));
             obj.insert("turn_reasoning_effort".into(), json!(self.turn_effort));
             obj.insert("fast_active".into(), json!(self.composer_fast));
+            obj.insert("fast_lane".into(), json!(self.fast_lane_enabled));
             obj.insert("agents".into(), json!(agents_snap));
             obj.insert("debugger_lease".into(), json!(lease_snap));
         }
@@ -1856,6 +1905,16 @@ pub(crate) fn spawn_chat_turn_locked(
     spawn_guard_refresh(state, st.surface_url.clone());
     let control = st.control.clone();
     let cancel = Arc::clone(&st.cancel);
+    let fast = st.model.ready() && st.fast_lane_for(&user_text);
+    st.next_fast_lane = fast;
+    st.lane = fast_lane::Lane::start(fast);
+    if fast {
+        let fast_model = st.model.fast_model.trim().to_string();
+        tracing::info!(model = %fast_model, "fast lane: short follow-up starts on the fast model");
+        if let Some(msg) = assistant_msg_id.and_then(|id| st.chat_msg_mut(id)) {
+            msg.model = Some(fast_model);
+        }
+    }
     let model = st.turn_config();
     let use_model = model.ready();
     let state_bg = Arc::clone(state);

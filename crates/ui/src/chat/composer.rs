@@ -162,6 +162,11 @@ pub struct ComposerControls {
     pub fast_active: bool,
     /// Request size (tokens) at which the host summarizes older history; `None` when off.
     pub auto_summarize_at: Option<u32>,
+    /// While a turn runs: "Fast lane", or "Switched to <model>" after its hand-off (#378).
+    /// Shown on the model pill in place of the model id.
+    pub route_label: String,
+    /// Why the fast lane handed off, for the pill's tooltip.
+    pub route_note: String,
 }
 
 impl Default for ComposerControls {
@@ -178,6 +183,8 @@ impl Default for ComposerControls {
             turn_model: String::new(),
             fast_active: false,
             auto_summarize_at: None,
+            route_label: String::new(),
+            route_note: String::new(),
         }
     }
 }
@@ -1054,9 +1061,15 @@ fn toolbar_ui(
             ctx_w + ctx_gap + effort_w + GAP + fast_w + if show_fast { GAP } else { 0.0 };
         let room = (left_clip.right() - x - reserved).max(0.0);
         let max_pill_w = room.min(if compact { 124.0 } else { 220.0 });
+        let routed = !m.controls.route_label.is_empty();
+        let shown = if routed {
+            &m.controls.route_label
+        } else {
+            &m.model_label
+        };
         let label = truncate_to_width(
             ui,
-            &m.model_label,
+            shown,
             DROPDOWN_FONT_SIZE,
             (max_pill_w - model_chrome).max(0.0),
         );
@@ -1071,7 +1084,11 @@ fn toolbar_ui(
             "agents_model_pill",
             model_enabled,
         )
-        .on_hover_text(&m.model_tooltip);
+        .on_hover_text(if routed {
+            format!("{}\n{}", m.controls.route_note, m.model_tooltip)
+        } else {
+            m.model_tooltip.clone()
+        });
         let p = ui.painter().with_clip_rect(left_clip);
         let hovered = resp.hovered() || state.model_menu_open;
         let border = if hovered && model_enabled {
@@ -1090,7 +1107,9 @@ fn toolbar_ui(
             Stroke::new(1.0, border),
             StrokeKind::Inside,
         );
-        let ink = if !model_enabled {
+        let ink = if routed {
+            palette::VIOLET
+        } else if !model_enabled {
             palette::TEXT_MUTED
         } else if hovered {
             palette::TEXT_HEADING
@@ -1904,6 +1923,8 @@ mod tests {
                 turn_model: String::new(),
                 fast_active: false,
                 auto_summarize_at: Some(204_800),
+                route_label: String::new(),
+                route_note: String::new(),
             },
             stop_enabled: true,
             tier,
@@ -2462,6 +2483,44 @@ c", 5
         assert_eq!(format_context_window(512_000), "512K");
         assert_eq!(format_context_window(1_000_000), "1M");
         assert_eq!(format_context_window(2_000_000), "2M");
+    }
+
+    #[test]
+    fn the_model_pill_shows_the_fast_lane_while_a_turn_runs_there() {
+        let pill_texts = |m: &ComposerModel<'_>| {
+            let mut h = Harness::new(900.0);
+            let t = Tokens::default();
+            let full = h.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let row_h = ui.fonts(|f| f.row_height(&text_font()));
+                        let metrics = layout::composer_metrics(h.state.rows, row_h, 700.0);
+                        let w = layout::column_width(ui.available_width());
+                        show(ui, &t, m, &mut h.state, &mut h.draft, false, metrics, w);
+                    });
+                },
+            );
+            full.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut m = model(true, Tier::Wide);
+        m.model_label = "grok-4".into();
+        assert!(pill_texts(&m).iter().any(|s| s == "grok-4"));
+        m.controls.route_label = "Fast lane".into();
+        let texts = pill_texts(&m);
+        assert!(texts.iter().any(|s| s == "Fast lane"), "{texts:?}");
+        assert!(!texts.iter().any(|s| s == "grok-4"));
+        m.controls.route_label = "Switched to grok-4".into();
+        assert!(pill_texts(&m).iter().any(|s| s == "Switched to grok-4"));
     }
 
     #[test]
