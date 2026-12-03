@@ -287,6 +287,20 @@ mod tests {
             Some("memory_region:0x404000-0x405000"),
             "past the op's 4 bytes"
         );
+        assert_eq!(
+            ir_node_for_addr(&m2, 0x405000),
+            None,
+            "a region's end is exclusive"
+        );
+        // A newer op over the same bytes wins over the older one.
+        let mut newer = write_op();
+        newer.ir_node_id = Some("patch:op-0009:0x404000:4:write_memory".into());
+        m2.ops.push(newer);
+        assert_eq!(
+            ir_node_for_addr(&m2, 0x404001).as_deref(),
+            Some("patch:op-0009:0x404000:4:write_memory"),
+            "the latest covering op"
+        );
         op.addr = Some(0x900000);
         assert!(ir_node_for_op(&m, &op).is_none());
     }

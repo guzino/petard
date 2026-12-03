@@ -289,6 +289,8 @@ pub struct HexOutput {
     pub copied_kind: Option<CopyKind>,
     /// "Copy as" a value found an unloaded byte in its width: nothing was copied.
     pub copy_missing: bool,
+    /// "Copy as" a value whose width runs past the shown region's end: nothing was copied.
+    pub copy_past_end: bool,
     /// Context menu asked to pin or unpin the cursor address.
     pub pin_toggled: bool,
     /// Context menu asked for the go-to bar (same as `Ctrl+G`).
@@ -666,8 +668,15 @@ pub fn draw_hex(
             let label = format!("Copy as {}", w.label());
             if item(ui, t, MenuItem::new(&label)) {
                 let kind = CopyKind::Value(w);
-                out.copied = copy_selection(state, kind, &mut *input.cells);
-                out.copy_missing = out.copied.is_none() && state.cursor.is_some();
+                let start = state.selection().map(|(a, _)| a);
+                out.copy_past_end =
+                    start.is_some_and(|a| a.saturating_add(w.bytes() as u64) > input.end);
+                out.copied = if out.copy_past_end {
+                    None
+                } else {
+                    copy_selection(state, kind, &mut *input.cells)
+                };
+                out.copy_missing = out.copied.is_none() && start.is_some() && !out.copy_past_end;
                 out.copied_kind = out.copied.as_ref().map(|_| kind);
             }
         }
@@ -678,7 +687,8 @@ pub fn draw_hex(
         if item(ui, t, MenuItem::new("Go to address").shortcut("Ctrl+G")) {
             out.goto_requested = true;
         }
-        let cursor = state.cursor;
+        // Pin and Show IR act on the selection start, like Copy as value.
+        let cursor = state.selection().map(|(a, _)| a);
         let pinned = cursor.is_some_and(|c| input.pinned.contains(&c));
         let pin = MenuItem::new(if pinned {
             "Unpin address"
@@ -1472,12 +1482,20 @@ mod tests {
                 flags.goto_requested |= o.goto_requested;
                 flags.reveal_ir |= o.reveal_ir;
                 flags.copy_missing |= o.copy_missing;
+                flags.copy_past_end |= o.copy_past_end;
                 flags.copied_kind = flags.copied_kind.or(o.copied_kind);
             }
             (text, flags, disabled)
         };
 
+        // No cursor: nothing to pin or reveal.
         let mut state = HexState::default();
+        run(Vec::new(), &mut state, &[], true);
+        let (_, flags, disabled) = pick("Pin address", &mut state, &[], true);
+        assert!(disabled && !flags.pin_toggled, "no cursor: Pin is disabled");
+        let (_, _, disabled) = pick("Show linked IR node", &mut state, &[], true);
+        assert!(disabled);
+
         state.jump(base + 0x10);
         run(Vec::new(), &mut state, &[], false);
 
@@ -1507,6 +1525,25 @@ mod tests {
         let (text, flags, _) = pick("Copy as u32", &mut state, &[], false);
         assert_eq!(text, None);
         assert!(flags.copy_missing && flags.copied_kind.is_none());
+        assert!(!flags.copy_past_end);
+
+        // A width past the region end copies nothing, even where bytes would load.
+        state.jump(base + 0xffe);
+        run(Vec::new(), &mut state, &[], false);
+        let (text, flags, _) = pick("Copy as u32", &mut state, &[], false);
+        assert_eq!(text, None);
+        assert!(flags.copy_past_end && !flags.copy_missing);
+        let (text, _, _) = pick("Copy as u16", &mut state, &[], false);
+        assert!(
+            text.is_none(),
+            "0xffe.. is unloaded in this fixture, not past the end"
+        );
+
+        // A multi-byte selection: Pin offers the start's state.
+        state.anchor = Some(base + 0x30);
+        state.cursor = Some(base + 0x38);
+        let (_, flags, _) = pick("Unpin address", &mut state, &[base + 0x30], false);
+        assert!(flags.pin_toggled, "the selection start is the pinned one");
     }
 
     #[test]
