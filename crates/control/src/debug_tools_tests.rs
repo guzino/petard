@@ -533,6 +533,59 @@ async fn frame_locals_names_an_optimized_out_of_line_instance() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_locals_follows_gcc_lto_origins_across_units() {
+    // gcc -flto puts concrete instances in an `<artificial>` unit whose abstract origins
+    // and types live in the per-file units (DW_FORM_ref_addr across units).
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-frame-lto");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("a.c"),
+        "volatile int sink;\n__attribute__((noinline)) int helper(int x, int y)\n{\n    \
+         int r = x * y + sink;\n    return r;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("b.c"),
+        "int helper(int, int);\nint (*volatile fp)(int, int) = helper;\n\
+         int main(void) { return fp(2, 7) - 14; }\n",
+    )
+    .unwrap();
+    let status = std::process::Command::new("gcc")
+        .args(["-flto", "-O2", "-g", "-o", "lto", "a.c", "b.c"])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success());
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "lto", "cwd": root.display().to_string() }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "helper" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let locals = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    assert_eq!(locals["function"], "helper", "{locals}");
+    let vars = locals["vars"].as_array().unwrap();
+    let x = vars
+        .iter()
+        .find(|v| v["name"] == "x")
+        .expect("param x named");
+    assert_eq!(x["type"], "int", "{locals}");
+    assert_eq!(x["value"], "2", "{locals}");
+    let y = vars
+        .iter()
+        .find(|v| v["name"] == "y")
+        .expect("param y named");
+    assert_eq!(y["value"], "7", "{locals}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frame_locals_finds_the_body_of_a_one_line_function() {
     // gcc -O0 puts every line row of a one-line function on that line and marks no
     // prologue_end: the body starts at the second statement row.
