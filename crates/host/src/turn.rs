@@ -1561,6 +1561,117 @@ struct InspectFreshness {
     inspect_done: bool,
 }
 
+/// What a turn's request is built from, read under one lock. `GET /context` reads the same,
+/// so its breakdown cannot drift from what a turn sends (#266).
+pub(crate) struct TurnInputs {
+    pub workspace_path: Option<String>,
+    pub project_name: Option<String>,
+    pub toolchain: Option<String>,
+    /// The thread a turn replays: user and assistant messages and summaries.
+    pub history: Vec<ChatMessage>,
+    pub pack: String,
+    pub indexed: Vec<(String, crate::context_index::Kind)>,
+}
+
+pub(crate) fn turn_inputs(st: &HostState) -> TurnInputs {
+    let path = st.project.as_ref().map(|p| p.workspace_path.clone());
+    let name = st.project.as_ref().map(|p| p.name.clone());
+    let id = st.project.as_ref().map(|p| p.id.clone());
+    let tc = st.project.as_ref().map(|p| p.toolchain.clone());
+    let hist: Vec<ChatMessage> = st
+        .chat
+        .iter()
+        .filter(|m| m.role == "user" || m.role == "assistant" || m.is_summary())
+        .cloned()
+        .collect();
+    let root = st
+        .project
+        .as_ref()
+        .map(|p| std::path::PathBuf::from(&p.workspace_path));
+    let tree = root
+        .as_ref()
+        .and_then(|r| workspace_fs::list_dir(r, ".").ok())
+        .and_then(|v| {
+            let entries = v.get("entries")?.as_array()?;
+            let mut pairs: Vec<(String, bool)> = Vec::new();
+            for e in entries {
+                let name = e.get("name")?.as_str()?.to_string();
+                let is_dir = e.get("is_dir").and_then(|x| x.as_bool()).unwrap_or(false);
+                pairs.push((name, is_dir));
+            }
+            Some(pairs)
+        })
+        .unwrap_or_default();
+    let task_excerpt = root.as_ref().and_then(|r| {
+        workspace_fs::read_file(r, "TASK.md")
+            .ok()
+            .and_then(|v| v.get("content")?.as_str().map(str::to_string))
+    });
+    // Prefer first TU from last successful build; else common entry files.
+    let primary_rel: Option<String> = st
+        .last_build_args
+        .as_ref()
+        .and_then(|a| {
+            a.get("sources")
+                .and_then(|s| s.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| a.get("source").and_then(|v| v.as_str()).map(str::to_string))
+        })
+        .or_else(|| {
+            for cand in ["kernel.c", "heisen.c", "sticky8.c", "bugsum.c", "main.c"] {
+                if let Some(r) = root.as_ref() {
+                    if workspace_fs::read_file(r, cand).is_ok() {
+                        return Some(cand.to_string());
+                    }
+                }
+            }
+            None
+        });
+    let primary_source_excerpt = primary_rel.as_ref().and_then(|rel| {
+        let r = root.as_ref()?;
+        workspace_fs::read_file(r, rel)
+            .ok()
+            .and_then(|v| v.get("content")?.as_str().map(str::to_string))
+    });
+    let indexed = st.context_index.prompt_entries();
+    let pack_input = provider::ContextPackInput {
+        project_id: id,
+        project_name: name.clone(),
+        toolchain: tc.clone(),
+        workspace_path: path.clone(),
+        tree,
+        task_excerpt,
+        primary_source_path: primary_rel,
+        primary_source_excerpt,
+        debugger: provider::DebuggerBrief {
+            attached: st.debugger.attached,
+            pid: st.debugger.pid,
+            stop: st.debugger.stop.clone(),
+            binary: st.debugger.binary.clone(),
+        },
+        recent_ops: st
+            .recent_ops
+            .iter()
+            .map(|o| provider::BoardOpBrief {
+                tool: o.tool.clone(),
+                ok: o.ok,
+                duration_ms: o.duration_ms,
+            })
+            .collect(),
+    };
+    let pack = provider::build_context_pack(&pack_input);
+    TurnInputs {
+        workspace_path: path,
+        project_name: name,
+        toolchain: tc,
+        history: hist,
+        pack,
+        indexed,
+    }
+}
+
 async fn model_turn_inner(
     control: &str,
     cancel: &AtomicBool,
@@ -1584,99 +1695,15 @@ async fn model_turn_inner(
     let mut openai_tools = provider::mcp_tools_to_openai(&tools_raw);
     openai_tools.extend(provider::host_local_tool_schemas());
 
-    let (workspace_path, project_name, toolchain, history, pack, pack_chars, indexed) = {
-        let st = state.lock().await;
-        let path = st.project.as_ref().map(|p| p.workspace_path.clone());
-        let name = st.project.as_ref().map(|p| p.name.clone());
-        let id = st.project.as_ref().map(|p| p.id.clone());
-        let tc = st.project.as_ref().map(|p| p.toolchain.clone());
-        let hist: Vec<ChatMessage> = st
-            .chat
-            .iter()
-            .filter(|m| m.role == "user" || m.role == "assistant" || m.is_summary())
-            .cloned()
-            .collect();
-        let root = st
-            .project
-            .as_ref()
-            .map(|p| std::path::PathBuf::from(&p.workspace_path));
-        let tree = root
-            .as_ref()
-            .and_then(|r| workspace_fs::list_dir(r, ".").ok())
-            .and_then(|v| {
-                let entries = v.get("entries")?.as_array()?;
-                let mut pairs: Vec<(String, bool)> = Vec::new();
-                for e in entries {
-                    let name = e.get("name")?.as_str()?.to_string();
-                    let is_dir = e.get("is_dir").and_then(|x| x.as_bool()).unwrap_or(false);
-                    pairs.push((name, is_dir));
-                }
-                Some(pairs)
-            })
-            .unwrap_or_default();
-        let task_excerpt = root.as_ref().and_then(|r| {
-            workspace_fs::read_file(r, "TASK.md")
-                .ok()
-                .and_then(|v| v.get("content")?.as_str().map(str::to_string))
-        });
-        // Prefer first TU from last successful build; else common entry files.
-        let primary_rel: Option<String> = st
-            .last_build_args
-            .as_ref()
-            .and_then(|a| {
-                a.get("sources")
-                    .and_then(|s| s.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .or_else(|| a.get("source").and_then(|v| v.as_str()).map(str::to_string))
-            })
-            .or_else(|| {
-                for cand in ["kernel.c", "heisen.c", "sticky8.c", "bugsum.c", "main.c"] {
-                    if let Some(r) = root.as_ref() {
-                        if workspace_fs::read_file(r, cand).is_ok() {
-                            return Some(cand.to_string());
-                        }
-                    }
-                }
-                None
-            });
-        let primary_source_excerpt = primary_rel.as_ref().and_then(|rel| {
-            let r = root.as_ref()?;
-            workspace_fs::read_file(r, rel)
-                .ok()
-                .and_then(|v| v.get("content")?.as_str().map(str::to_string))
-        });
-        let indexed = st.context_index.prompt_entries();
-        let pack_input = provider::ContextPackInput {
-            project_id: id,
-            project_name: name.clone(),
-            toolchain: tc.clone(),
-            workspace_path: path.clone(),
-            tree,
-            task_excerpt,
-            primary_source_path: primary_rel,
-            primary_source_excerpt,
-            debugger: provider::DebuggerBrief {
-                attached: st.debugger.attached,
-                pid: st.debugger.pid,
-                stop: st.debugger.stop.clone(),
-                binary: st.debugger.binary.clone(),
-            },
-            recent_ops: st
-                .recent_ops
-                .iter()
-                .map(|o| provider::BoardOpBrief {
-                    tool: o.tool.clone(),
-                    ok: o.ok,
-                    duration_ms: o.duration_ms,
-                })
-                .collect(),
-        };
-        let pack = provider::build_context_pack(&pack_input);
-        let chars = pack.len() as u32;
-        (path, name, tc, hist, pack, chars, indexed)
-    };
+    let TurnInputs {
+        workspace_path,
+        project_name,
+        toolchain,
+        history,
+        pack,
+        indexed,
+    } = turn_inputs(&*state.lock().await);
+    let pack_chars = pack.len() as u32;
 
     {
         let mut st = state.lock().await;

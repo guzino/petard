@@ -6,6 +6,7 @@
 mod attachments;
 mod compact;
 mod context_index;
+mod context_view;
 mod exec_test;
 mod facts;
 mod github;
@@ -4401,6 +4402,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         ("POST", "/chat/steer") => handle_chat_steer(&state, &body_json).await,
         ("POST", "/chat/clear") => handle_chat_clear(&state).await,
         ("POST", "/chat/summarize") => compact::handle_summarize(&state, &body_json).await,
+        ("GET", "/context") => context_view::handle_context(&state).await,
         ("GET", "/index/status") => {
             let st = state.lock().await;
             (200, context_index::status_for(&st))

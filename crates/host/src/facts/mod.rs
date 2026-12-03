@@ -65,7 +65,7 @@ pub struct FactsCache {
     fingerprint: u64,
     index: Option<Arc<FactsIndex>>,
     /// Control's last `tools/list`; independent of the project.
-    mcp: Option<tools::McpSnapshot>,
+    pub(crate) mcp: Option<tools::McpSnapshot>,
 }
 
 type Reply = (u16, Value);
@@ -204,7 +204,7 @@ pub async fn remember_mcp_tools(state: &Arc<Mutex<HostState>>, tools: &Value) {
 }
 
 /// Re-lists control's tools when the cached list is missing or older than `MCP_TTL`.
-async fn ensure_mcp(state: &Arc<Mutex<HostState>>) {
+pub(crate) async fn ensure_mcp(state: &Arc<Mutex<HostState>>) {
     let (control, stale) = {
         let st = state.lock().await;
         let stale = st
