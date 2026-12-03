@@ -2474,13 +2474,20 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
     // An MCP `tools/call` result carries the payload twice: pretty text in `content` and the
     // object in `structuredContent`. Shrink the payload itself, not the wrapper.
     let payload = mcp_payload(v);
-    let target = payload.as_ref().unwrap_or(v);
-    if let Some(fitted) = shrink_largest_list(target, max) {
-        return fitted;
-    }
-    let s = match payload {
-        Some(p) => serde_json::to_string(&p).unwrap_or(s),
-        None => s,
+    // A wrapper whose text is not a JSON object (plain text, an array): cut the text itself;
+    // shrinking the `content` list would drop the only item and leave nothing.
+    let s = match (&payload, mcp_text(v)) {
+        (None, Some(text)) => text,
+        _ => {
+            let target = payload.as_ref().unwrap_or(v);
+            if let Some(fitted) = shrink_largest_list(target, max) {
+                return fitted;
+            }
+            match payload {
+                Some(p) => serde_json::to_string(&p).unwrap_or(s),
+                None => s,
+            }
+        }
     };
     if s.len() <= max {
         return s;
@@ -2490,6 +2497,29 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
         end -= 1;
     }
     format!("{}…(truncated)", &s[..end])
+}
+
+/// The text items of an MCP `tools/call` result joined, with an `error:` prefix when
+/// `isError` is set. `None` when `v` is not such a wrapper.
+fn mcp_text(v: &Value) -> Option<String> {
+    let obj = v.as_object()?;
+    let items = obj.get("content")?.as_array()?;
+    let texts: Vec<&str> = items
+        .iter()
+        .filter_map(|i| i.get("text").and_then(Value::as_str))
+        .collect();
+    if texts.is_empty() {
+        return None;
+    }
+    let body = texts.join(
+        "
+",
+    );
+    Some(if obj.get("isError") == Some(&Value::Bool(true)) {
+        format!("error: {body}")
+    } else {
+        body
+    })
 }
 
 /// The payload of an MCP `tools/call` result: `structuredContent`, else the single text
@@ -3934,6 +3964,20 @@ mod tests {
             serde_json::from_str(&super::truncate_tool_content(&text_only, 2_000)).unwrap();
         assert_eq!(back["isError"], true);
         assert!(back["frames_omitted"].as_u64().unwrap() > 0);
+        // Plain-text and array results keep their (cut) text instead of an empty list.
+        let plain = serde_json::json!({
+            "content": [{ "type": "text", "text": "line of build output
+        ".repeat(400) }],
+            "isError": false,
+        });
+        let out = super::truncate_tool_content(&plain, 1_500);
+        assert!(out.starts_with("line of build output"), "{out}");
+        assert!(out.ends_with("…(truncated)") && out.len() < 1_600, "{out}");
+        let array = serde_json::json!({
+            "content": [{ "type": "text", "text": serde_json::to_string(&frames).unwrap() }],
+        });
+        let out = super::truncate_tool_content(&array, 1_500);
+        assert!(out.starts_with("[\"#0 0x55d0c0de"), "{out}");
         // A tool's own `_omitted` count is added to, not replaced.
         let pre = serde_json::json!({ "frames": frames, "frames_omitted": 10 });
         let back: serde_json::Value =
