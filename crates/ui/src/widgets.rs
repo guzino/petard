@@ -1432,6 +1432,9 @@ pub fn themed_selectable(
 /// Width context menus open at, so short menus line up with the long ones.
 pub const MENU_MIN_W: f32 = 200.0;
 
+/// Widest a menu row grows for its label; longer labels end in `…` with the full text on hover.
+pub const MENU_MAX_W: f32 = 360.0;
+
 /// One context-menu row for [`themed_menu_item`]: label, optional leading icon, right-aligned
 /// shortcut hint, and an enabled flag (disabled rows draw muted and ignore clicks).
 #[derive(Debug, Clone, Copy)]
@@ -1490,21 +1493,35 @@ pub fn themed_menu_item(ui: &mut Ui, t: &Tokens, item: MenuItem<'_>) -> bool {
                 .x
         })
     });
-    let icon_w = if item.icon.is_some() { 20.0 } else { 0.0 };
+    // Once any row of this menu has an icon, every row reserves the icon column so labels
+    // line up. The flag lives per menu `Ui`; the pass that first sees an icon is redrawn.
+    let icon_col = ui.id().with("menu_icon_column");
+    let column_known = ui.data(|d| d.get_temp::<bool>(icon_col)).unwrap_or(false);
+    if item.icon.is_some() && !column_known {
+        ui.data_mut(|d| d.insert_temp(icon_col, true));
+        ui.ctx().request_discard("menu icon column");
+    }
+    let icon_w = if item.icon.is_some() || column_known {
+        20.0
+    } else {
+        0.0
+    };
     let label_w = ui.fonts(|f| {
         f.layout_no_wrap(item.label.to_string(), font.clone(), Color32::WHITE)
             .size()
             .x
     });
-    let min_w = 20.0 + icon_w + label_w + if hint_w > 0.0 { hint_w + 24.0 } else { 0.0 };
+    let min_w =
+        (20.0 + icon_w + label_w + if hint_w > 0.0 { hint_w + 24.0 } else { 0.0 }).min(MENU_MAX_W);
     let w = ui.available_width().max(min_w);
     let sense = if item.enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, CONTROL_HEIGHT - 1.0), sense);
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, CONTROL_HEIGHT - 1.0), sense);
     let hovered = item.enabled && resp.hovered();
+    let mut elided = false;
     if ui.is_rect_visible(rect) {
         if hovered {
             ui.painter()
@@ -1520,10 +1537,11 @@ pub fn themed_menu_item(ui: &mut Ui, t: &Tokens, item: MenuItem<'_>) -> bool {
         let mut x = rect.left() + 10.0;
         if let Some(icon) = item.icon {
             paint_kit_icon(ui.painter(), Pos2::new(x + 6.0, rect.center().y), icon, ink);
-            x += icon_w;
         }
+        x += icon_w;
         let room = (rect.right() - x - if hint_w > 0.0 { hint_w + 22.0 } else { 8.0 }).max(12.0);
         let fitted = fit_single_line(ui, item.label, &font, room);
+        elided = fitted != item.label;
         ui.painter().text(
             Pos2::new(x, rect.center().y),
             Align2::LEFT_CENTER,
@@ -1544,6 +1562,9 @@ pub fn themed_menu_item(ui: &mut Ui, t: &Tokens, item: MenuItem<'_>) -> bool {
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, item.enabled, item.label)
     });
+    if elided {
+        resp = resp.on_hover_text(item.label);
+    }
     let clicked = item.enabled && resp.clicked();
     if item.enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -2027,7 +2048,7 @@ mod tests {
         let t = Tokens::default();
         let mut rects = Vec::new();
         let mut clicked = Vec::new();
-        let mut frame = |events: Vec<Event>, rects: &mut Vec<Rect>, clicked: &mut Vec<bool>| {
+        let frame = |events: Vec<Event>, rects: &mut Vec<Rect>, clicked: &mut Vec<bool>| {
             let _ = ctx.run(
                 RawInput {
                     events,
@@ -2057,6 +2078,56 @@ mod tests {
         assert_eq!(clicked, vec![true, false], "enabled row clicks");
         frame(click_events(delete), &mut rects, &mut clicked);
         assert_eq!(clicked, vec![false, false], "disabled row ignores clicks");
+    }
+
+    #[test]
+    fn menu_labels_share_a_column_and_long_ones_elide() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let long =
+            "Copy /very/long/path/to/some/deeply/nested/source/file/in/the/workspace.rs:1234";
+        let mut widths = Vec::new();
+        let mut run = |ctx: &egui::Context| {
+            ctx.run(RawInput::default(), |ctx| {
+                widths.clear();
+                egui::Area::new(egui::Id::new("menu")).show(ctx, |ui| {
+                    // Menus open at the kit width and grow only for their rows.
+                    ui.set_max_width(MENU_MIN_W);
+                    for item in [
+                        MenuItem::new("Plain"),
+                        MenuItem::new("Remove").icon(KitIcon::Trash),
+                        MenuItem::new(long),
+                    ] {
+                        themed_menu_item(ui, &t, item);
+                        widths.push(ui.min_rect().width());
+                    }
+                });
+            })
+        };
+        // A new popup's first frame is an invisible sizing pass; read the second.
+        let _ = run(&ctx);
+        let out = run(&ctx);
+        let texts: Vec<(String, f32)> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                Shape::Text(ts) => Some((ts.galley.text().to_string(), ts.pos.x)),
+                _ => None,
+            })
+            .collect();
+        let x = |label: &str| texts.iter().find(|(t, _)| t == label).map(|(_, x)| *x);
+        assert_eq!(
+            x("Plain"),
+            x("Remove"),
+            "icon-less rows reserve the icon column: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(t, _)| t.ends_with("...") && t.len() < long.len()),
+            "long label elides: {texts:?}"
+        );
+        assert!(widths.iter().all(|w| *w <= MENU_MAX_W + 0.5), "{widths:?}");
     }
 
     fn click_events(pos: Pos2) -> Vec<Event> {
