@@ -33,6 +33,16 @@ struct pair {
     long b;
     unsigned char c[3];
 } g_pair = {1, 2, {3, 4, 5}};
+typedef int my_pid;
+enum mood { SAD = -2, OK = 0 };
+struct quals {
+    long long int ll;
+    const int ci;
+    volatile int vi;
+    const double cd;
+    my_pid pid;
+    enum mood m;
+} g_quals = {-6, -11, -12, 1.5, -7, SAD};
 "#;
 /// Line of `*p += 1;` in `FIXTURE`.
 const LEAF_LINE: u32 = 4;
@@ -479,4 +489,46 @@ async fn log_and_conditional_breakpoints_count_hits_without_stopping() {
     assert!(bad.unwrap_err().to_string().contains("condition"));
     let exit = cont(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_layout_values_follow_typedefs_qualifiers_and_enums() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-type-values");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "fixture", "cwd": root.display().to_string() }),
+    )
+    .await;
+    let layout = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "quals", "addr": "g_quals" }),
+    )
+    .await;
+    let lines: Vec<&str> = layout["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let value = |name: &str| {
+        let line = lines
+            .iter()
+            .find(|l| l.contains(&format!(" {name}: ")))
+            .unwrap_or_else(|| panic!("{name} in {lines:?}"));
+        line.rsplit(" = ").next().unwrap().to_string()
+    };
+    assert_eq!(value("ll"), "-6", "{lines:?}");
+    assert_eq!(value("ci"), "-11", "{lines:?}");
+    assert_eq!(value("vi"), "-12", "{lines:?}");
+    assert_eq!(value("cd"), "1.5", "{lines:?}");
+    assert_eq!(value("pid"), "-7", "{lines:?}");
+    assert_eq!(value("m"), "-2", "{lines:?}");
 }

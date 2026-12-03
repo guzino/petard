@@ -1173,6 +1173,9 @@ impl DebugSession {
                     "size": m.size,
                     "type": m.type_name,
                 });
+                if let Some(kind) = m.kind {
+                    v["kind"] = serde_json::json!(kind.as_str());
+                }
                 if let Some(bits) = m.bit_size {
                     v["bit_size"] = serde_json::json!(bits);
                     v["bit_offset"] = serde_json::json!(m.bit_offset);
@@ -3255,13 +3258,31 @@ fn member_line(m: &Value) -> String {
     if let (Some(v), Some(n)) = (m["value"].as_u64(), m["size"].as_u64()) {
         s.push_str(&format!(
             " = {}",
-            typed_value(v, n, m["type"].as_str().unwrap_or(""))
+            match m["kind"].as_str() {
+                Some(kind) => kind_value(v, n, kind),
+                None => typed_value(v, n, m["type"].as_str().unwrap_or("")),
+            }
         ));
     }
     s
 }
 
-/// A little-endian scalar of `size` bytes shown by its C type: floats as floats, signed
+/// A little-endian scalar of `size` bytes shown by its DWARF encoding (`signed`,
+/// `unsigned`, `float`, `pointer`), which already follows typedefs and qualifiers.
+fn kind_value(raw: u64, size: u64, kind: &str) -> String {
+    match (kind, size) {
+        ("float", 4) => format!("{}", f32::from_bits(raw as u32)),
+        ("float", 8) => format!("{}", f64::from_bits(raw)),
+        ("pointer", _) => format!("0x{raw:x}"),
+        ("signed", 1..=8) => {
+            let shift = 64 - 8 * size as u32;
+            format!("{}", ((raw << shift) as i64) >> shift)
+        }
+        _ => format!("{raw}"),
+    }
+}
+
+/// Fallback when DWARF gave no encoding. A little-endian scalar of `size` bytes shown by its C type: floats as floats, signed
 /// integers sign-extended, pointers in hex, everything else unsigned.
 fn typed_value(raw: u64, size: u64, ty: &str) -> String {
     let t = ty.trim();
@@ -3309,7 +3330,7 @@ fn typed_value(raw: u64, size: u64, ty: &str) -> String {
 
 #[cfg(test)]
 mod typed_value_tests {
-    use super::typed_value;
+    use super::{kind_value, typed_value};
 
     #[test]
     fn scalars_show_by_their_c_type() {
@@ -3325,5 +3346,10 @@ mod typed_value_tests {
         );
         assert_eq!(typed_value(0x5555_0000, 8, "struct node *"), "0x55550000");
         assert_eq!(typed_value(7, 4, "enum color"), "7");
+        assert_eq!(kind_value(0xffff_fff5, 4, "signed"), "-11");
+        assert_eq!(kind_value(u64::MAX - 5, 8, "signed"), "-6");
+        assert_eq!(kind_value(0xffff_fff5, 4, "unsigned"), "4294967285");
+        assert_eq!(kind_value(1.5f64.to_bits(), 8, "float"), "1.5");
+        assert_eq!(kind_value(0x10, 8, "pointer"), "0x10");
     }
 }
