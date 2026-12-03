@@ -863,6 +863,11 @@ fn secret_field(body: &Value) -> bool {
     body.get("api_key").is_some() || body.get("key").is_some() || body.get("token").is_some()
 }
 
+/// `GET /api/host/context`: the next request's breakdown (#266).
+pub fn get_context() -> Result<Value, String> {
+    get_host_json("/api/host/context", "/context")
+}
+
 fn get_host_json(surface_path: &str, host_path: &str) -> Result<Value, String> {
     let urls = crate::endpoints::current().candidates(surface_path, host_path);
     let mut last_err = "unreachable".to_string();

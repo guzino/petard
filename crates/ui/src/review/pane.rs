@@ -156,8 +156,10 @@ pub fn show_review_panel(
             if state.dock.mode == ReviewMode::Collapsed {
                 // No recessed island: the rail stays clear so the shell shows through.
                 let badges = review_rail_badges(state, projection.as_ref());
+                let context = context_rail_badges(&state.context);
                 let action = crate::dock::draw_rail(ui, t, &state.dock, &|tab| match tab {
                     crate::dock::DockTab::Review => badges.clone(),
+                    crate::dock::DockTab::Context => context.clone(),
                 });
                 if let Some(a) = action {
                     apply_dock_action(state, a);
@@ -170,15 +172,19 @@ pub fn show_review_panel(
                     // Exact gaps: the strip and its gap mirror the chat header row.
                     ui.spacing_mut().item_spacing.y = 0.0;
                     draw_dock_tab_strip(ui, t, state, projection.as_ref());
-                    draw_open_review_body(
-                        ui,
-                        t,
-                        live_target_attached,
-                        state,
-                        feed_slot,
-                        projection.as_ref(),
-                        &mut actions,
-                    );
+                    if state.dock.active == crate::dock::DockTab::Context {
+                        draw_open_context_body(ui, t, state, &mut actions);
+                    } else {
+                        draw_open_review_body(
+                            ui,
+                            t,
+                            live_target_attached,
+                            state,
+                            feed_slot,
+                            projection.as_ref(),
+                            &mut actions,
+                        );
+                    }
                 });
             }
         });
@@ -377,13 +383,61 @@ fn draw_dock_tab_strip(
         .map(|p| p.status)
         .unwrap_or(ProjectionStatus::Idle);
     let review_dot = status_color(t, status);
+    let context_dot = state
+        .context
+        .near_limit()
+        .then_some(crate::chat::palette::AMBER_TEXT);
     let action = crate::dock::draw_tab_strip(ui, t, &state.dock, &|tab| match tab {
         crate::dock::DockTab::Review => Some(review_dot),
+        crate::dock::DockTab::Context => context_dot,
     });
     if let Some(a) = action {
         apply_dock_action(state, a);
     }
     ui.add_space(crate::dock::TAB_STRIP_GAP);
+}
+
+/// The Context tab on the collapsed rail: an amber dot near the auto-summarize limit.
+fn context_rail_badges(context: &crate::context_tab::ContextTabState) -> crate::dock::RailBadges {
+    let near = context.near_limit();
+    let pct = context
+        .view
+        .as_ref()
+        .and_then(crate::context_tab::ContextView::limit_percent);
+    crate::dock::RailBadges {
+        attention: near.then_some(crate::chat::palette::AMBER_TEXT),
+        pulse: false,
+        tooltip: match pct {
+            Some(p) => format!("Context ({p}% of the auto-summarize limit)"),
+            None => "Context".into(),
+        },
+    }
+}
+
+/// The open Context tab in its island (#266).
+fn draw_open_context_body(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+) {
+    let avail = ui.available_size();
+    Frame::NONE
+        .fill(t.bg_island)
+        .corner_radius(egui::CornerRadius::same(crate::shell::ISLAND_RADIUS))
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_min_size(Vec2::new(avail.x - 28.0, avail.y - 24.0));
+            ui.set_max_width(avail.x - 28.0);
+            egui::ScrollArea::vertical()
+                .id_salt("dock_context")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if let Some(a) = crate::context_tab::show(ui, t, &mut state.context) {
+                        actions.push(ReviewAction::Context(a));
+                    }
+                });
+        });
 }
 
 /// Applies a dock rail / strip action; opening the Review tab also clears its unseen pulse.

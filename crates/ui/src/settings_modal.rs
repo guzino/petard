@@ -1501,7 +1501,7 @@ fn staged_model_settings(state: &SettingsModalState, current: &ModelSettings) ->
     }
 }
 
-fn spawn_auto_summarize_post(model: ModelSettings, ctx: egui::Context) {
+pub(crate) fn spawn_auto_summarize_post(model: ModelSettings, ctx: egui::Context) {
     let body = model.auto_summarize_body();
     std::thread::Builder::new()
         .name("petard-auto-summarize".into())

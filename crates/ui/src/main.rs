@@ -14,6 +14,7 @@ mod cli;
 mod close_guard;
 mod command_palette;
 mod console;
+mod context_tab;
 mod dock;
 mod endpoints;
 mod entry;
@@ -2438,6 +2439,15 @@ impl PetardApp {
             .is_some();
 
         if let Ok(snap) = self.status.lock() {
+            // The near-limit dot follows the live request size, whether or not the tab shows.
+            self.review_view
+                .context
+                .set_live(snap.host.as_ref().map(|h| {
+                    (
+                        u64::from(h.context_used_tokens),
+                        h.auto_summarize.limit_tokens.map(u64::from),
+                    )
+                }));
             let project = snap.host.as_ref().and_then(|host| host.project.as_ref());
             self.review_view.github_backed = project
                 .and_then(|project| project.source.as_deref())
@@ -2449,6 +2459,9 @@ impl PetardApp {
                     .unwrap_or_else(|| "main".to_string());
             }
         }
+        let context_visible = self.review_view.dock.is_open()
+            && self.review_view.dock.active == dock::DockTab::Context;
+        self.review_view.context.poll(ctx, context_visible);
         let review_actions = review::show_review_panel(
             ctx,
             t,
@@ -2466,6 +2479,26 @@ impl PetardApp {
                 .unwrap_or_default();
             for act in review_actions {
                 match act {
+                    ReviewAction::Context(context_tab::ContextAction::Compact) => {
+                        ws.nav = NavId::Agents;
+                        ws.chat_view.pending_summarize = true;
+                    }
+                    ReviewAction::Context(context_tab::ContextAction::SetAutoSummarize {
+                        enabled,
+                        percent,
+                    }) => {
+                        // The same setting as Settings > Run, saved and posted the same way.
+                        self.settings.update(|s| {
+                            s.model.auto_summarize = enabled;
+                            s.model.auto_summarize_percent = percent;
+                            s.model.auto_set = true;
+                        });
+                        settings_modal::spawn_auto_summarize_post(
+                            self.settings.get().model,
+                            ctx.clone(),
+                        );
+                        self.review_view.context.refresh_soon();
+                    }
                     ReviewAction::JumpToIrNode(id) => {
                         ws.nav = NavId::IrGraph;
                         ir_graph::reveal_node(&mut ws.ir_view, &id);
@@ -2933,6 +2966,10 @@ impl PetardApp {
                     self.toast = Some((format!("{op_id} queued in Console"), Instant::now()));
                     ws.console_flash = Some(console::ConsoleFlash::queued(op_id, String::new()));
                 }
+                chat::ChatAction::OpenContext => {
+                    self.review_view.dock.open_tab(dock::DockTab::Context);
+                    self.review_view.context.refresh_soon();
+                }
                 chat::ChatAction::OpenSettings => {
                     let cur = self.settings.get();
                     self.settings_modal.open_to(SettingsCategory::Run, &cur);
@@ -3268,6 +3305,8 @@ impl eframe::App for PetardApp {
             tb_model = tb_model.on_entry();
         }
         tb_model.menu_open = self.app_menu.open;
+        tb_model.dock_active = self.review_view.dock.active;
+        tb_model.context_near_limit = self.review_view.context.near_limit();
         if let Some(ws) = self.workspace.as_ref() {
             tb_model.nav_can_back = ws.nav_history.can_go_back();
             tb_model.nav_can_forward = ws.nav_history.can_go_forward();
@@ -3297,9 +3336,17 @@ impl eframe::App for PetardApp {
                 TitlebarAction::NavForward => {
                     self.nav_request = Some(nav_history::NavStep::Forward)
                 }
-                // Review is the only dock tab: its button toggles the dock.
-                TitlebarAction::ToggleDockTab(dock::DockTab::Review) => {
-                    toggle_review_pane(&mut self.review_view);
+                // A tab's button shows that tab, or collapses the dock when it already shows.
+                TitlebarAction::ToggleDockTab(tab) => {
+                    let dock = &self.review_view.dock;
+                    if dock.is_open() && dock.active == tab {
+                        self.review_view.collapse();
+                    } else {
+                        self.review_view.dock.open_tab(tab);
+                        if tab == dock::DockTab::Review {
+                            self.review_view.unseen_proposed_pulse = false;
+                        }
+                    }
                 }
                 TitlebarAction::OpenSettings => {
                     self.toggle_settings();
