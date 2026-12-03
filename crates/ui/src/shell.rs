@@ -96,6 +96,33 @@ pub fn paint_control_border(ui: &egui::Ui, rect: Rect, hovered: bool, focused: b
     );
 }
 
+/// The keyboard focus ring for a custom-painted clickable row or cell (#292): an
+/// `ACCENT_FOCUS` border while `resp` has focus (Tab, arrow keys). Call it right after the
+/// row is allocated: it paints on a sublayer just above the row's layer, so the row's own
+/// fills and text, painted later, never cover it. Clipped like the row (scroll areas).
+pub fn paint_row_focus(ui: &egui::Ui, resp: &egui::Response) {
+    if !resp.has_focus() {
+        return;
+    }
+    // Tab onto a row below the fold brings it into view (egui does this only for its own
+    // widgets).
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    let parent = ui.layer_id();
+    let layer = egui::LayerId::new(parent.order, parent.id.with("row_focus_ring"));
+    ui.ctx().set_sublayer(parent, layer);
+    ui.ctx()
+        .layer_painter(layer)
+        .with_clip_rect(ui.clip_rect())
+        .rect_stroke(
+            resp.rect,
+            CornerRadius::same(CONTROL_RADIUS),
+            Stroke::new(1.0_f32, ACCENT_FOCUS),
+            StrokeKind::Inside,
+        );
+}
+
 #[allow(unused_imports)]
 pub use crate::widgets::{
     keyed_popup_offset, middle_autoscroll, modal_chrome, modal_header, modal_shell_frame,

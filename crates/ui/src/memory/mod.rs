@@ -2226,6 +2226,7 @@ mod tests {
             tag: "[Mem]".into(),
             message: "write_memory(addr=0x60e4e2a91000)".into(),
             tone: LogTone::Ink,
+            op: None,
         });
         let mut proj = ProjectionViewDto {
             revision: 3,

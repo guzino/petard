@@ -12,6 +12,7 @@ mod bus;
 mod chat;
 mod cli;
 mod close_guard;
+mod console;
 mod dock;
 mod endpoints;
 mod entry;
@@ -42,12 +43,10 @@ mod workspace_ui;
 
 use app_state::{AppState, Effect, Event, HostView, LaunchIntent, Overlay, ProjectRef};
 use brand::BrandLogo;
-use bus::{BusState, LogTone};
+use bus::BusState;
 use chat::ChatState;
 use close_guard::GuardFacts;
-use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, Ui, Vec2,
-};
+use eframe::egui::{self, Color32, CornerRadius, Frame, RichText, Sense, Stroke, Ui, Vec2};
 use eframe::{egui_wgpu, wgpu};
 use endpoints::Endpoints;
 use ir_graph::IrFeedState;
@@ -242,47 +241,6 @@ const NAV_ITEM_IDLE_INK: Color32 = Color32::from_rgb(0x9A, 0xA4, 0xB8);
 #[allow(dead_code)]
 fn is_nav_collapsed(pref: Option<bool>, window_width: f32) -> bool {
     pref.unwrap_or(window_width < NAV_AUTO_COLLAPSE_WIDTH)
-}
-
-const CONSOLE_FLASH_SECS: f32 = 1.2;
-
-#[derive(Debug, Clone)]
-pub(crate) struct ConsoleFlash {
-    op_id: String,
-    tool: String,
-    started_at: Instant,
-    scrolled: bool,
-}
-
-impl ConsoleFlash {
-    pub(crate) fn new(op_id: String, tool: String) -> Self {
-        Self {
-            op_id,
-            tool,
-            started_at: Instant::now(),
-            scrolled: false,
-        }
-    }
-
-    fn matches(&self, line: &bus::LogLine) -> bool {
-        if !self.op_id.is_empty() && line.message.contains(&self.op_id) {
-            return true;
-        }
-        !self.tool.is_empty()
-            && line
-                .message
-                .to_ascii_lowercase()
-                .contains(&self.tool.to_ascii_lowercase())
-    }
-
-    fn intensity(&self) -> f32 {
-        let elapsed = self.started_at.elapsed().as_secs_f32();
-        if elapsed >= CONSOLE_FLASH_SECS {
-            0.0
-        } else {
-            1.0 - (elapsed / CONSOLE_FLASH_SECS)
-        }
-    }
 }
 
 /// How long the settings-reset notice stays up unless clicked away.
@@ -2334,7 +2292,7 @@ impl PetardApp {
                     }
                     ReviewAction::JumpToConsoleOp { op_id, tool } => {
                         ws.nav = NavId::Console;
-                        ws.console_flash = Some(ConsoleFlash::new(op_id, tool));
+                        ws.console_flash = Some(console::ConsoleFlash::new(op_id, tool));
                     }
                     ReviewAction::JumpToMemoryOp {
                         op_id,
@@ -2413,6 +2371,7 @@ impl PetardApp {
 
         let mut memory_actions: Vec<MemoryAction> = Vec::new();
         let mut ir_action: Option<ir_graph::IrAction> = None;
+        let mut console_action: Option<console::ConsoleAction> = None;
         let mut chat_actions: Vec<chat::ChatAction> = Vec::new();
         let mut facts_actions: Vec<facts::FactsAction> = Vec::new();
 
@@ -2597,7 +2556,8 @@ impl PetardApp {
                                         ws.nav = NavId::Memory;
                                     }
                                     chat::stream::StreamDeepLink::ConsoleOp { op_id, tool } => {
-                                        ws.console_flash = Some(ConsoleFlash::new(op_id, tool));
+                                        ws.console_flash =
+                                            Some(console::ConsoleFlash::new(op_id, tool));
                                         ws.nav = NavId::Console;
                                     }
                                     chat::stream::StreamDeepLink::ReviewRev(_rev) => {
@@ -2632,7 +2592,15 @@ impl PetardApp {
                             );
                         }
                         NavId::Memory => {}
-                        NavId::Console => draw_console(ui, t, bus, &mut ws.console_flash),
+                        NavId::Console => {
+                            console_action = console::draw_console(
+                                ui,
+                                t,
+                                bus,
+                                &mut ws.console_flash,
+                                &mut ws.console_view,
+                            );
+                        }
                         other => draw_nav_stub(ui, t, other),
                     }
                 });
@@ -2654,6 +2622,30 @@ impl PetardApp {
             }
             Some(ir_graph::IrAction::RevealInReview { revision, node_id }) => {
                 self.review_view.focus_evidence(revision, Some(node_id));
+            }
+            None => {}
+        }
+        match console_action {
+            Some(console::ConsoleAction::AskAgent(text)) => {
+                chat::apply_ask_agent_with_chips(
+                    &mut ws.chat_draft,
+                    &mut ws.chat_view.composer.chips,
+                    &text,
+                );
+                ws.nav = NavId::Agents;
+                ws.focus_chat_composer = true;
+            }
+            Some(console::ConsoleAction::InspectMemoryOp {
+                op_id,
+                tool,
+                summary,
+            }) => {
+                ws.memory_view.queue_deep_link(MemoryDeepLink::Op {
+                    op_id,
+                    tool,
+                    summary,
+                });
+                ws.nav = NavId::Memory;
             }
             None => {}
         }
@@ -2740,7 +2732,7 @@ impl PetardApp {
                 }
                 chat::ChatAction::OpenConsole(op_id) => {
                     if let Some(id) = op_id {
-                        ws.console_flash = Some(ConsoleFlash::new(id, String::new()));
+                        ws.console_flash = Some(console::ConsoleFlash::new(id, String::new()));
                     }
                     ws.nav = NavId::Console;
                 }
@@ -2767,7 +2759,7 @@ impl PetardApp {
                 }
                 MemoryAction::ShowInConsole { op_id, tool } => {
                     ws.nav = NavId::Console;
-                    ws.console_flash = Some(ConsoleFlash::new(op_id, tool));
+                    ws.console_flash = Some(console::ConsoleFlash::new(op_id, tool));
                 }
                 MemoryAction::OpenAgents => {
                     ws.nav = NavId::Agents;
@@ -3682,136 +3674,6 @@ fn draw_nav_stub(ui: &mut Ui, t: &Tokens, nav: NavId) {
                 .size(14.0),
         );
     });
-}
-
-fn draw_console(ui: &mut Ui, t: &Tokens, bus: &BusState, console_flash: &mut Option<ConsoleFlash>) {
-    let flash_intensity = console_flash.as_ref().map(|f| f.intensity()).unwrap_or(0.0);
-    if flash_intensity <= 0.0 {
-        *console_flash = None;
-    } else {
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
-    }
-
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("DEBUGGER CONSOLE")
-                .strong()
-                .color(t.ink)
-                .size(13.0),
-        );
-        let (dot, label, label_color) = if bus.connected {
-            (t.ok, "Live", t.ok)
-        } else if bus
-            .stub_note
-            .as_deref()
-            .is_some_and(|n| n.starts_with("Host"))
-        {
-            (t.cyan, "Host", t.cyan)
-        } else {
-            (t.danger, "Offline", t.danger)
-        };
-        icons::status_dot(ui, dot);
-        ui.label(RichText::new(label).color(label_color).size(12.0));
-        if let Some(flash) = console_flash.as_ref() {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(format!("Evidence: {} {}", flash.op_id, flash.tool))
-                    .monospace()
-                    .size(11.0)
-                    .color(t.cyan),
-            );
-        }
-    });
-    ui.add_space(6.0);
-
-    let matched_idx = console_flash
-        .as_ref()
-        .and_then(|f| bus.logs.iter().rposition(|l| f.matches(l)));
-
-    // Log flush on page bg - height is exact remaining so it cannot underlap footer.
-    let log_h = ui.available_height().max(1.0);
-    ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), log_h),
-        Layout::top_down(Align::Min),
-        |ui| {
-            ui.set_min_height(log_h);
-            ui.set_max_height(log_h);
-            ui.set_clip_rect(ui.max_rect());
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .stick_to_bottom(matched_idx.is_none())
-                .id_salt("debugger_log_lines")
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    if bus.logs.is_empty() {
-                        ui.label(
-                            RichText::new("No events yet - waiting on surface WS")
-                                .color(t.muted)
-                                .monospace()
-                                .size(12.0),
-                        );
-                    }
-                    for (idx, line) in bus.logs.iter().enumerate() {
-                        let is_flash = matched_idx == Some(idx) && flash_intensity > 0.0;
-                        let tag_color = if line.tag == "[OK]" { t.ok } else { t.cyan };
-                        let msg_color = match line.tone {
-                            LogTone::Ink => t.ink,
-                            LogTone::Muted => t.muted,
-                            LogTone::Ok => t.ok,
-                            LogTone::Danger => t.danger,
-                            LogTone::Cyan => t.cyan,
-                        };
-                        let row_resp = Frame::NONE
-                            .fill(if is_flash {
-                                t.cyan.gamma_multiply(flash_intensity * 0.28)
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .inner_margin(egui::Margin::symmetric(4, 1))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    ui.label(
-                                        RichText::new(&line.ts)
-                                            .color(t.muted)
-                                            .monospace()
-                                            .size(12.0),
-                                    );
-                                    ui.label(
-                                        RichText::new(&line.tag)
-                                            .color(tag_color)
-                                            .monospace()
-                                            .size(12.0),
-                                    );
-                                    ui.label(
-                                        RichText::new(&line.message)
-                                            .color(msg_color)
-                                            .monospace()
-                                            .size(12.0),
-                                    );
-                                });
-                            })
-                            .response;
-                        if is_flash {
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_size(
-                                    row_resp.rect.min,
-                                    Vec2::new(2.0, row_resp.rect.height()),
-                                ),
-                                0.0,
-                                t.cyan.gamma_multiply(flash_intensity),
-                            );
-                            if let Some(flash) = console_flash.as_mut() {
-                                if !flash.scrolled {
-                                    row_resp.scroll_to_me(Some(Align::Center));
-                                    flash.scrolled = true;
-                                }
-                            }
-                        }
-                    }
-                });
-        },
-    );
 }
 
 /// Resolves the active project's local directory on disk from either the host's reported
