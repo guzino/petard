@@ -279,6 +279,8 @@ pub struct HexOutput {
     pub guard_requested: bool,
     /// Context menu asked to send the selection to Chat.
     pub ask_agent: bool,
+    /// Middle-click autoscroll is on (its cursor wins over the text cursor).
+    pub autoscrolling: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,6 +422,7 @@ pub fn draw_hex(
     let auto = (!blocked)
         .then(|| shell::middle_autoscroll_step(ui, id, body, (false, vp.total_rows() > visible)))
         .flatten();
+    out.autoscrolling = auto.is_some();
     match auto {
         Some(step) => {
             let mut px = ui.data(|d| d.get_temp::<f32>(auto_px)).unwrap_or(0.0) + step.y;
@@ -478,14 +481,15 @@ pub fn draw_hex(
         Vec2::new(HEX_SCROLLBAR_W - 4.0, thumb_h),
     );
     if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
-        if sb_resp.drag_started() {
+        // Only the primary button drags the thumb; a middle press is autoscroll's.
+        if sb_resp.drag_started_by(egui::PointerButton::Primary) {
             state.thumb_grab = Some(if thumb.contains(p) {
                 (p.y - thumb.top()) as i64
             } else {
                 (thumb_h / 2.0) as i64
             });
         }
-        if sb_resp.dragged() {
+        if sb_resp.dragged_by(egui::PointerButton::Primary) {
             if let Some(grab) = state.thumb_grab {
                 let span = (sb_rect.height() - thumb_h).max(1.0) as f64;
                 let frac = (p.y as f64 - sb_rect.top() as f64 - grab as f64) / span;
@@ -895,7 +899,7 @@ fn paint(
             );
         }
     }
-    if resp.hovered() {
+    if resp.hovered() && !out.autoscrolling {
         ui.ctx().set_cursor_icon(CursorIcon::Text);
     }
 }
@@ -991,7 +995,7 @@ mod tests {
         let base = 0x5555_0000_0000u64;
         let mut frame = |events: Vec<Event>, state: &mut HexState| {
             time += 1.0 / 60.0;
-            let _ = ctx.run(
+            ctx.run(
                 RawInput {
                     time: Some(time),
                     predicted_dt: 1.0 / 60.0,
@@ -1025,7 +1029,9 @@ mod tests {
                         );
                     });
                 },
-            );
+            )
+            .platform_output
+            .cursor_icon
         };
         let mid = |pos, pressed| Event::PointerButton {
             pos,
@@ -1046,7 +1052,12 @@ mod tests {
             &mut state,
         );
         for _ in 0..30 {
-            frame(Vec::new(), &mut state);
+            let cursor = frame(Vec::new(), &mut state);
+            assert_eq!(
+                cursor,
+                CursorIcon::AllScroll,
+                "the autoscroll cursor, not the I-beam"
+            );
         }
         let down = state.top_addr.unwrap();
         assert!(down > base + 16 * 20, "scrolled down by rows: {down:#x}");
@@ -1084,6 +1095,24 @@ mod tests {
         assert!(!state.dragging_select);
         assert_eq!(state.cursor, None);
         assert!(state.top_addr > stopped, "the hold scrolled");
+
+        // A slow pointer (just past the dead zone, under a row per frame) still moves: the
+        // sub-row remainder carries over.
+        frame(vec![Event::PointerMoved(anchor)], &mut state);
+        frame(vec![mid(anchor, true)], &mut state);
+        frame(vec![mid(anchor, false)], &mut state);
+        frame(
+            vec![Event::PointerMoved(anchor + Vec2::new(0.0, 15.0))],
+            &mut state,
+        );
+        let slow = state.top_addr;
+        for _ in 0..60 {
+            frame(Vec::new(), &mut state);
+        }
+        assert!(
+            state.top_addr > slow,
+            "a slow pointer scrolls at least a row"
+        );
     }
 
     #[test]
