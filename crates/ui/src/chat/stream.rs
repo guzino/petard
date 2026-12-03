@@ -4875,4 +4875,90 @@ SECRET_DETAIL_LINE",
         );
         assert!(!state.pin_to_bottom);
     }
+
+    #[test]
+    fn middle_click_on_a_chip_queues_it_without_autoscrolling() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut state = StreamState::default();
+        let msgs: Vec<ChatMessage> = (0..60)
+            .map(|i| {
+                let mut m = ChatMessage::local("assistant", &format!("turn {i} wrote op-0012"));
+                m.id = (i + 1) as u64;
+                m
+            })
+            .collect();
+        let mut time = 0.0;
+        let mut run = |events: Vec<egui::Event>, state: &mut StreamState| {
+            time += 1.0 / 60.0;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 400.0))),
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            &msgs,
+                            StreamGeom {
+                                col_w: 760.0,
+                                side_pad: 50.0,
+                            },
+                            state,
+                        );
+                    });
+                },
+            )
+        };
+        let mut last = None;
+        for _ in 0..4 {
+            last = Some(run(Vec::new(), &mut state));
+        }
+        assert!(state.pin_to_bottom);
+        let bottom = state.last_offset;
+        // The last op chip drawn (lowest on screen, inside the view).
+        let chip = last
+            .unwrap()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == palette::VIOLET_TINT => Some(r.rect.center()),
+                _ => None,
+            })
+            .filter(|p| p.y > 40.0 && p.y < 360.0)
+            .last()
+            .expect("an op chip in view");
+        let mid = |pressed| egui::Event::PointerButton {
+            pos: chip,
+            button: egui::PointerButton::Middle,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(vec![egui::Event::PointerMoved(chip)], &mut state);
+        run(vec![mid(true)], &mut state);
+        run(vec![mid(false)], &mut state);
+        assert_eq!(
+            state.take_background_links(),
+            vec![StreamDeepLink::ConsoleOp {
+                op_id: "op-0012".into(),
+                tool: String::new(),
+            }]
+        );
+        run(
+            vec![egui::Event::PointerMoved(chip - Vec2::new(0.0, 120.0))],
+            &mut state,
+        );
+        for _ in 0..20 {
+            run(Vec::new(), &mut state);
+        }
+        assert!(!state.autoscrolling);
+        assert!((state.last_offset - bottom).abs() < 1.0);
+        assert!(state.pin_to_bottom);
+    }
 }

@@ -2694,7 +2694,9 @@ fn render_inlines_styled(
                             just_copied: false,
                         },
                     );
-                    // Middle-click opens it too: the file viewer is a popup over this page.
+                    // Middle-click opens it too: the file viewer is a popup over this page. The
+                    // chip takes the press, so the transcript does not start autoscrolling.
+                    crate::shell::claim_middle_press(ui, &resp);
                     if resp.clicked() || resp.middle_clicked() {
                         out.clicked_links.push(DeepLinkToken::FilePath {
                             path: resolved,
@@ -2723,6 +2725,7 @@ fn render_inlines_styled(
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(&url);
+                        crate::shell::claim_middle_press(ui, &resp);
                         // Middle-click opens it too: links already open in a browser tab.
                         clicked |= resp.clicked() || resp.middle_clicked();
                     }
@@ -2786,6 +2789,7 @@ fn render_inlines_styled(
                             just_copied: false,
                         },
                     );
+                    crate::shell::claim_middle_press(ui, &resp);
                     if resp.clicked() {
                         out.clicked_links.push(dl);
                     } else if resp.middle_clicked() {

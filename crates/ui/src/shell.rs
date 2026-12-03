@@ -125,9 +125,9 @@ pub fn paint_row_focus(ui: &egui::Ui, resp: &egui::Response) {
 
 #[allow(unused_imports)]
 pub use crate::widgets::{
-    keyed_popup_offset, middle_autoscroll, modal_chrome, modal_header, modal_shell_frame,
-    movable_modal_area, paint_kit_icon, popover_frame, popup_drag_handle, popup_offset,
-    themed_button, themed_button_with_icon, themed_checkbox, themed_context_menu,
+    claim_middle_press, keyed_popup_offset, middle_autoscroll, modal_chrome, modal_header,
+    modal_shell_frame, movable_modal_area, paint_kit_icon, popover_frame, popup_drag_handle,
+    popup_offset, themed_button, themed_button_with_icon, themed_checkbox, themed_context_menu,
     themed_danger_button, themed_disclosure, themed_dropdown, themed_ghost_button,
     themed_ghost_button_with_icon, themed_icon_button, themed_menu_item, themed_menu_separator,
     themed_modal, themed_primary_button, themed_region_menu, themed_secondary_button,
