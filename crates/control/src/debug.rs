@@ -1371,7 +1371,11 @@ impl DebugSession {
 
     /// Unwind the active thread's stack: `.eh_frame` rules where the module has them,
     /// frame pointers otherwise.
-    pub fn backtrace(&mut self, max_frames: usize) -> Result<serde_json::Value> {
+    ///
+    /// Frames are one line each (`#3 0x55d0… array_construct+0x101 (py/objarray.c:164)`)
+    /// so a deep stack fits the model's tool-result cap (#310); `detail` returns the full
+    /// per-frame fields (pc, sp, symbol, file, line, unwind method) instead.
+    pub fn backtrace(&mut self, max_frames: usize, detail: bool) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
         let tid = self.current_tid()?;
         let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
@@ -1397,7 +1401,11 @@ impl DebugSession {
                     l.line = call.line;
                 }
             }
-            frames.push(serde_json::json!({
+            if !detail {
+                let label = loc.as_ref().map_or_else(|| "??".to_string(), |l| l.label());
+                frames.push(serde_json::json!(format!("#{depth} 0x{pc:x} {label}")));
+            } else {
+                frames.push(serde_json::json!({
                 "frame": depth,
                 "pc": pc,
                 "pc_hex": format!("0x{pc:x}"),
@@ -1407,7 +1415,8 @@ impl DebugSession {
                 "line": loc.as_ref().and_then(|l| l.line),
                 "sp": sp,
                 "unwound_by": how,
-            }));
+                }));
+            }
             // A return address points after the call; look up the call itself.
             let lookup = if depth == 0 { pc } else { pc.saturating_sub(1) };
             let next = match resolver.frame_rule(lookup) {

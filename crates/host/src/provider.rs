@@ -2460,13 +2460,54 @@ pub fn extract_tool_calls(msg: &ChatMsg) -> Vec<(String, String, Value, Option<V
     out
 }
 
+/// Serialize a tool result for the prompt within `max` bytes.
+///
+/// An oversized result whose bulk is a list (backtrace frames, struct members, matches)
+/// keeps its other fields and the leading items that fit, and gains `<list>_omitted`
+/// with the count dropped, so the model knows what it did not see (#310). Anything else
+/// is cut at a char boundary with a `…(truncated)` marker.
 pub fn truncate_tool_content(v: &Value, max: usize) -> String {
     let s = serde_json::to_string(v).unwrap_or_else(|_| "{}".into());
     if s.len() <= max {
-        s
-    } else {
-        format!("{}…(truncated)", &s[..max])
+        return s;
     }
+    if let Some(fitted) = shrink_largest_list(v, max) {
+        return fitted;
+    }
+    let mut end = max.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…(truncated)", &s[..end])
+}
+
+/// Drop trailing items from the object's largest top-level array until it fits `max`.
+fn shrink_largest_list(v: &Value, max: usize) -> Option<String> {
+    let obj = v.as_object()?;
+    let (key, items) = obj
+        .iter()
+        .filter_map(|(k, v)| v.as_array().map(|a| (k, a)))
+        .max_by_key(|(_, a)| a.iter().map(|i| i.to_string().len()).sum::<usize>())?;
+    let render = |keep: usize| {
+        let mut out = obj.clone();
+        out.insert(key.clone(), Value::Array(items[..keep].to_vec()));
+        out.insert(format!("{key}_omitted"), json!(items.len() - keep));
+        serde_json::to_string(&out).unwrap_or_default()
+    };
+    // The largest prefix that fits; none fits when the other fields alone are too big.
+    let (mut lo, mut hi) = (0usize, items.len());
+    if render(0).len() > max {
+        return None;
+    }
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if render(mid).len() <= max {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(render(lo))
 }
 
 #[cfg(test)]
@@ -3806,6 +3847,30 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert!(super::close_loop_gap(&no_project, Some(true)).is_some());
+    }
+
+    #[test]
+    fn oversized_list_result_keeps_whole_items_and_counts_the_rest() {
+        let frames: Vec<String> = (0..32)
+            .map(|i| format!("#{i} 0x55d0c0de{i:04x} array_construct+0x101 (py/objarray.c:164)"))
+            .collect();
+        let payload = serde_json::json!({ "pid": 7, "frames": frames, "end": "max_frames" });
+        let out = super::truncate_tool_content(&payload, 1_500);
+        assert!(out.len() <= 1_500, "{out}");
+        let back: serde_json::Value = serde_json::from_str(&out).expect("still valid JSON");
+        let kept = back["frames"].as_array().unwrap().len();
+        assert!(kept > 0 && kept < 32, "{out}");
+        assert_eq!(back["frames_omitted"], 32 - kept);
+        assert_eq!(back["end"], "max_frames");
+    }
+
+    #[test]
+    fn truncation_never_splits_a_multibyte_char() {
+        let payload = serde_json::json!({ "text": "é".repeat(100) });
+        for max in 1..60 {
+            let out = super::truncate_tool_content(&payload, max);
+            assert!(out.ends_with("…(truncated)"), "{out}");
+        }
     }
 
     #[test]
