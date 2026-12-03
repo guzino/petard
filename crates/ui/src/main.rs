@@ -3005,6 +3005,8 @@ impl eframe::App for PetardApp {
         self.page_tab = take_page_tab(&mut raw_input.events);
         if self.palette.open {
             command_palette::take_tab(&mut raw_input.events);
+        } else {
+            ir_graph::take_tab(_ctx, &mut raw_input.events);
         }
     }
 

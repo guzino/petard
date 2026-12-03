@@ -202,6 +202,26 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         scope: ShortcutScope::IrGraph,
+        chord: "Arrows",
+        action: "Move to the nearest node that way (linked nodes first)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::IrGraph,
+        chord: "Tab / Shift+Tab",
+        action: "Next / previous node, top to bottom",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::IrGraph,
+        chord: "Enter",
+        action: "Open the node's details",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::IrGraph,
+        chord: "Ctrl+F",
+        action: "Find a node by label or id",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::IrGraph,
         chord: "Esc",
         action: "Clear card selection",
     },
