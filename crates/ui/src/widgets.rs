@@ -2067,8 +2067,26 @@ pub fn claim_middle_press(ui: &Ui, resp: &Response) {
 }
 
 pub fn middle_autoscroll<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R>) -> bool {
+    let room = (out.content_size - out.inner_rect.size()).max(Vec2::ZERO);
+    let scrolls = (room.x > 0.5, room.y > 0.5);
+    let step = middle_autoscroll_step(ui, out.id, out.inner_rect, scrolls);
+    if let Some(step) = step.filter(|s| *s != Vec2::ZERO) {
+        let mut state = out.state;
+        state.offset = (state.offset + step).clamp(Vec2::ZERO, room);
+        state.store(ui.ctx(), out.id);
+    }
+    step.is_some()
+}
+
+/// The core of [`middle_autoscroll`] for a surface that scrolls itself (the Memory hex view
+/// keeps a `u64` top row, not a `ScrollArea` offset). `area` is the scrolled viewport and
+/// `scrolls` says whether it can move on (x, y).
+///
+/// Returns `None` when autoscroll is off, else this frame's scroll step in points
+/// (positive = toward the end), already scaled by the frame time.
+pub fn middle_autoscroll_step(ui: &Ui, id: Id, area: Rect, scrolls: (bool, bool)) -> Option<Vec2> {
     let ctx = ui.ctx().clone();
-    let key = out.id.with("middle_autoscroll");
+    let key = id.with("middle_autoscroll");
     let (pressed_mid, released_mid, any_pressed, escape, pointer, now, dt) = ui.input(|i| {
         (
             i.pointer.button_pressed(egui::PointerButton::Middle),
@@ -2089,10 +2107,9 @@ pub fn middle_autoscroll<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R
     if st.is_none()
         && pressed_mid
         && !claimed
-        && pointer.is_some_and(|p| out.inner_rect.contains(p))
-        && ui.rect_contains_pointer(out.inner_rect)
-        && (out.content_size.y > out.inner_rect.height() + 0.5
-            || out.content_size.x > out.inner_rect.width() + 0.5)
+        && pointer.is_some_and(|p| area.contains(p))
+        && ui.rect_contains_pointer(area)
+        && (scrolls.0 || scrolls.1)
     {
         st = pointer.map(|anchor| AutoScroll {
             anchor,
@@ -2103,6 +2120,7 @@ pub fn middle_autoscroll<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R
         });
         started_now = true;
     }
+    let mut step = Vec2::ZERO;
     if let Some(mut s) = st {
         let mut stop = escape || pointer.is_none() || (any_pressed && !started_now);
         if let Some(p) = pointer {
@@ -2122,18 +2140,20 @@ pub fn middle_autoscroll<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R
         } else {
             if let Some(p) = pointer {
                 let d = p - s.anchor;
-                let max = (out.content_size - out.inner_rect.size()).max(Vec2::ZERO);
-                let mut state = out.state;
-                let step = Vec2::new(autoscroll_speed(d.x), autoscroll_speed(d.y)) * dt;
-                state.offset = (state.offset + step).clamp(Vec2::ZERO, max);
-                state.store(&ctx, out.id);
+                step = Vec2::new(
+                    if scrolls.0 {
+                        autoscroll_speed(d.x)
+                    } else {
+                        0.0
+                    },
+                    if scrolls.1 {
+                        autoscroll_speed(d.y)
+                    } else {
+                        0.0
+                    },
+                ) * dt;
             }
-            paint_autoscroll_anchor(
-                &ctx,
-                key,
-                s.anchor,
-                out.content_size.x > out.inner_rect.width() + 0.5,
-            );
+            paint_autoscroll_anchor(&ctx, key, s.anchor, scrolls.0);
             ctx.set_cursor_icon(CursorIcon::AllScroll);
             ctx.request_repaint();
             s.pass = pass;
@@ -2144,7 +2164,7 @@ pub fn middle_autoscroll<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R
         Some(s) => d.insert_temp(key, s),
         None => d.remove::<AutoScroll>(key),
     });
-    st.is_some()
+    st.map(|_| step)
 }
 
 /// The autoscroll anchor: a ring with up/down arrows (and left/right when the area also

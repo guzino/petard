@@ -279,6 +279,8 @@ pub struct HexOutput {
     pub guard_requested: bool,
     /// Context menu asked to send the selection to Chat.
     pub ask_agent: bool,
+    /// Middle-click autoscroll is on (its cursor wins over the text cursor).
+    pub autoscrolling: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,16 +416,37 @@ pub fn draw_hex(
             }
         }
     }
+    // Middle-click autoscroll (#295): the kit gesture, turned into whole rows. The sub-row
+    // remainder carries over so a slow pointer still moves.
+    let auto_px = id.with("autoscroll_px");
+    let auto = (!blocked)
+        .then(|| shell::middle_autoscroll_step(ui, id, body, (false, vp.total_rows() > visible)))
+        .flatten();
+    out.autoscrolling = auto.is_some();
+    match auto {
+        Some(step) => {
+            let mut px = ui.data(|d| d.get_temp::<f32>(auto_px)).unwrap_or(0.0) + step.y;
+            let rows = (px / geo.row_h).trunc();
+            if rows != 0.0 {
+                vp.scroll_rows(rows as i64, visible);
+                px -= rows * geo.row_h;
+            }
+            ui.data_mut(|d| d.insert_temp(auto_px, px));
+        }
+        None => ui.data_mut(|d| d.remove::<f32>(auto_px)),
+    }
 
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let shift = ui.input(|i| i.modifiers.shift);
-    if resp.drag_started() || resp.clicked() {
+    // Only the primary button selects: a middle drag is autoscroll.
+    let select_drag = resp.drag_started_by(egui::PointerButton::Primary);
+    if select_drag || resp.clicked() {
         if let Some(a) = pointer.and_then(|p| addr_at(&vp, p)) {
             if !(shift && state.cursor.is_some()) {
                 state.anchor = Some(a);
             }
             state.cursor = Some(a);
-            state.dragging_select = resp.drag_started();
+            state.dragging_select = select_drag;
         }
     } else if resp.secondary_clicked() {
         let hit = resp
@@ -458,14 +481,15 @@ pub fn draw_hex(
         Vec2::new(HEX_SCROLLBAR_W - 4.0, thumb_h),
     );
     if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
-        if sb_resp.drag_started() {
+        // Only the primary button drags the thumb; a middle press is autoscroll's.
+        if sb_resp.drag_started_by(egui::PointerButton::Primary) {
             state.thumb_grab = Some(if thumb.contains(p) {
                 (p.y - thumb.top()) as i64
             } else {
                 (thumb_h / 2.0) as i64
             });
         }
-        if sb_resp.dragged() {
+        if sb_resp.dragged_by(egui::PointerButton::Primary) {
             if let Some(grab) = state.thumb_grab {
                 let span = (sb_rect.height() - thumb_h).max(1.0) as f64;
                 let frac = (p.y as f64 - sb_rect.top() as f64 - grab as f64) / span;
@@ -875,7 +899,7 @@ fn paint(
             );
         }
     }
-    if resp.hovered() {
+    if resp.hovered() && !out.autoscrolling {
         ui.ctx().set_cursor_icon(CursorIcon::Text);
     }
 }
@@ -960,6 +984,136 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 0x4000_0000;
+
+    #[test]
+    fn middle_click_autoscrolls_the_hex_rows_without_selecting() {
+        use egui::{Modifiers, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut state = HexState::default();
+        let mut time = 0.0;
+        let base = 0x5555_0000_0000u64;
+        let mut frame = |events: Vec<Event>, state: &mut HexState| {
+            time += 1.0 / 60.0;
+            ctx.run(
+                RawInput {
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut cells = |_a: u64, n: usize| vec![Cell::MISSING; n];
+                        let rect = ui.max_rect();
+                        draw_hex(
+                            ui,
+                            &t,
+                            rect,
+                            HexInput {
+                                base,
+                                end: base + 0x10_0000,
+                                bpr: 16,
+                                ascii: true,
+                                font: FontId::monospace(12.0),
+                                char_w: 7.0,
+                                dim: false,
+                                cells: &mut cells,
+                                overlays: None,
+                                provenance: None,
+                                input_blocked: false,
+                                uncaptured: false,
+                            },
+                            state,
+                        );
+                    });
+                },
+            )
+            .platform_output
+            .cursor_icon
+        };
+        let mid = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Middle,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let anchor = Pos2::new(300.0, 150.0);
+        frame(vec![Event::PointerMoved(anchor)], &mut state);
+        frame(Vec::new(), &mut state);
+        assert_eq!(state.top_addr, Some(base));
+
+        // A quick middle click turns it on; the pointer below the anchor scrolls down.
+        frame(vec![mid(anchor, true)], &mut state);
+        frame(vec![mid(anchor, false)], &mut state);
+        frame(
+            vec![Event::PointerMoved(anchor + Vec2::new(0.0, 120.0))],
+            &mut state,
+        );
+        for _ in 0..30 {
+            let cursor = frame(Vec::new(), &mut state);
+            assert_eq!(
+                cursor,
+                CursorIcon::AllScroll,
+                "the autoscroll cursor, not the I-beam"
+            );
+        }
+        let down = state.top_addr.unwrap();
+        assert!(down > base + 16 * 20, "scrolled down by rows: {down:#x}");
+        assert_eq!((down - base) % 16, 0, "whole rows");
+        assert_eq!(state.cursor, None, "the middle press selects nothing");
+
+        // Above the anchor scrolls back up; any click stops it.
+        frame(
+            vec![Event::PointerMoved(anchor - Vec2::new(0.0, 100.0))],
+            &mut state,
+        );
+        for _ in 0..10 {
+            frame(Vec::new(), &mut state);
+        }
+        let up = state.top_addr.unwrap();
+        assert!(up < down, "scrolled up: {down:#x} -> {up:#x}");
+        frame(vec![mid(anchor, true)], &mut state);
+        frame(vec![mid(anchor, false)], &mut state);
+        let stopped = state.top_addr;
+        for _ in 0..5 {
+            frame(
+                vec![Event::PointerMoved(anchor + Vec2::new(0.0, 150.0))],
+                &mut state,
+            );
+        }
+        assert_eq!(state.top_addr, stopped, "the next press ends it");
+
+        // A middle drag (hold) scrolls but never starts a selection drag.
+        frame(vec![mid(anchor, true)], &mut state);
+        for i in 1..10 {
+            let p = anchor + Vec2::new(0.0, 15.0 * i as f32);
+            frame(vec![Event::PointerMoved(p)], &mut state);
+        }
+        frame(vec![mid(anchor + Vec2::new(0.0, 135.0), false)], &mut state);
+        assert!(!state.dragging_select);
+        assert_eq!(state.cursor, None);
+        assert!(state.top_addr > stopped, "the hold scrolled");
+
+        // A slow pointer (just past the dead zone, under a row per frame) still moves: the
+        // sub-row remainder carries over.
+        frame(vec![Event::PointerMoved(anchor)], &mut state);
+        frame(vec![mid(anchor, true)], &mut state);
+        frame(vec![mid(anchor, false)], &mut state);
+        frame(
+            vec![Event::PointerMoved(anchor + Vec2::new(0.0, 15.0))],
+            &mut state,
+        );
+        let slow = state.top_addr;
+        for _ in 0..60 {
+            frame(Vec::new(), &mut state);
+        }
+        assert!(
+            state.top_addr > slow,
+            "a slow pointer scrolls at least a row"
+        );
+    }
 
     #[test]
     fn last_row_of_a_1gib_region_is_exact() {
