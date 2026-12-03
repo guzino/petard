@@ -361,14 +361,17 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "write_memory",
-            "description": "Write target memory from hex-encoded bytes. For wrong live values / traps: call this to prove the fix under the debugger BEFORE editing source. A live patch proves a fix only for this process; you must still promote it to source (workspace_patch or workspace_write), build and test, and call project before ending the turn.",
+            "description": "Write target memory from hex-encoded bytes, or one struct field by name: addr = the instance, type + field (dotted for nested, e.g. hdr.len) + value, and the bytes are encoded from DWARF (scalars only; out-of-range values are refused). For wrong live values / traps: call this to prove the fix under the debugger BEFORE editing source. A live patch proves a fix only for this process; you must still promote it to source (workspace_patch or workspace_write), build and test, and call project before ending the turn.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line" },
-                    "data": { "type": "string", "description": "Hex-encoded bytes" }
+                    "data": { "type": "string", "description": "Hex-encoded bytes" },
+                    "type": { "type": "string", "description": "With field: struct/union/typedef name of the instance at addr" },
+                    "field": { "type": "string", "description": "Member to write instead of data, e.g. len or hdr.len" },
+                    "value": { "type": ["integer", "number", "string", "boolean"], "description": "With field: the new value (integer, \"0x..\", \"-3\", or a float for float fields)" }
                 },
-                "required": ["addr", "data"]
+                "required": ["addr"]
             }
         },
         {
@@ -417,13 +420,14 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "type_layout",
-            "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name. For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects.",
+            "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name; a pointer that lands on a symbol shows it (`= 0x… <g_pair>`). depth=N expands nested struct/union members N levels (`hdr.len`, offsets from the outer struct). For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects. To change a field, use write_memory with type + field + value.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "type": { "type": "string", "description": "Type name, e.g. WavpackContext" },
                     "addr": { "type": ["integer", "string"], "description": "Optional base address of an instance" },
                     "fields": { "type": "array", "items": { "type": "string" }, "description": "Only members whose name contains one of these (case ignored)" },
+                    "depth": { "type": "integer", "default": 0, "description": "Expand nested struct/union members this many levels (max 4)" },
                     "detail": { "type": "boolean", "default": false }
                 },
                 "required": ["type"]
@@ -941,10 +945,37 @@ pub(crate) async fn call_tool_with_meta(
             }
             "write_memory" => {
                 let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
-                let data = args
-                    .get("data")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow::anyhow!("data required"))?;
+                // By field name (#309): addr is the struct instance, type + field + value
+                // pick the bytes; the write itself takes the same path as raw data.
+                let field = args.get("field").and_then(|v| v.as_str());
+                let (addr, data, field_note) = match field {
+                    Some(field) => {
+                        if args.get("data").is_some() {
+                            anyhow::bail!("pass either data or field + value, not both");
+                        }
+                        let ty = args
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow::anyhow!("type required with field"))?;
+                        let value = args
+                            .get("value")
+                            .ok_or_else(|| anyhow::anyhow!("value required with field"))?;
+                        let (at, hex, note) = app.session.plan_field_write(ty, addr, field, value)?;
+                        (at, hex, Some(note))
+                    }
+                    None if args.get("type").is_some() || args.get("value").is_some() => {
+                        anyhow::bail!("type and value write a field: pass field too (or only data)")
+                    }
+                    None => (
+                        addr,
+                        args.get("data")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow::anyhow!("data required (or type + field + value)"))?
+                            .to_string(),
+                        None,
+                    ),
+                };
+                let data = data.as_str();
                 let planned_len = hex::decode(data).ok().map(|b| b.len()).unwrap_or(0);
                 let before_bytes = if planned_len > 0 {
                     app.session.read_raw_bytes_for_ledger(addr, planned_len)
@@ -979,6 +1010,10 @@ pub(crate) async fn call_tool_with_meta(
                         t_ms: now_ms(),
                     });
                     pending_memory_op = Some(rec.ws_summary());
+                }
+                let mut val = val;
+                if let Some(note) = field_note {
+                    val["field"] = note;
                 }
                 Ok(val)
             }
@@ -1032,7 +1067,8 @@ pub(crate) async fn call_tool_with_meta(
                     _ => Vec::new(),
                 };
                 let detail = args.get("detail").and_then(|v| v.as_bool()).unwrap_or(false);
-                app.session.type_layout(name, addr, &fields, detail)
+                let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(0).min(4) as usize;
+                app.session.type_layout(name, addr, &fields, detail, depth)
             }
             "select_thread" => {
                 let tid = args
