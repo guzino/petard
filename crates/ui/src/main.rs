@@ -1960,18 +1960,15 @@ impl PetardApp {
         }
     }
 
-    /// The palette's rows, built when it opens: menu commands (enabled ones), recent
-    /// projects, pages, panes and Facts items; files come from the project's file index.
-    /// Also returns the project root to list files from and, for quick open, the files the
-    /// chat last indexed (possibly stale; the palette rescans off the UI thread).
+    /// The palette's commands, built when it opens: menu commands (enabled ones), recent
+    /// projects, pages, panes and Facts items. Also returns the project root the palette
+    /// lists files from (off the UI thread).
     fn palette_entries(
         &mut self,
         snap: &StatusSnapshot,
-        mode: command_palette::PaletteMode,
     ) -> (
         Vec<command_palette::PaletteEntry>,
         Option<std::path::PathBuf>,
-        Vec<command_palette::PaletteEntry>,
     ) {
         use command_palette::{PaletteCommand as C, PaletteEntry as E};
         let mut cmds = Vec::new();
@@ -2004,7 +2001,6 @@ impl PetardApp {
                 ));
             }
         }
-        let mut files = Vec::new();
         let mut root = None;
         if let Some(ws) = self.workspace.as_mut() {
             // Sidebar order, with the Ctrl+1..5 chords that open them.
@@ -2033,13 +2029,8 @@ impl PetardApp {
                 ));
             }
             root = ws.chat_view.stream.workspace_root.clone();
-            if mode == command_palette::PaletteMode::Files {
-                if let Some(idx) = ws.chat_view.stream.file_index() {
-                    files = idx.files().map(E::file).collect();
-                }
-            }
         }
-        (cmds, root, files)
+        (cmds, root)
     }
 
     fn run_palette_command(
@@ -3007,6 +2998,9 @@ impl eframe::App for PetardApp {
     /// Tab and would move keyboard focus as well as the page (#287).
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.page_tab = take_page_tab(&mut raw_input.events);
+        if self.palette.open {
+            command_palette::take_tab(&mut raw_input.events);
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -3160,8 +3154,8 @@ impl eframe::App for PetardApp {
             self.palette.close();
         } else if let Some(mode) = command_palette::open_requested(ctx) {
             self.app_menu.close(ctx);
-            let (cmds, root, files) = self.palette_entries(&snap, mode);
-            self.palette.open(mode, cmds, root, files);
+            let (cmds, root) = self.palette_entries(&snap);
+            self.palette.open(mode, cmds, root);
         }
         // Drawn before the pages so its Esc / arrows / Enter are taken first; it is a
         // Foreground area, so it still paints over them.

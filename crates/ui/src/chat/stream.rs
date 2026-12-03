@@ -290,6 +290,7 @@ impl StreamState {
     }
 
     /// The cached workspace file index, if one was built (see [`Self::refresh_file_index`]).
+    #[cfg(test)]
     pub fn file_index(&self) -> Option<&markdown::WorkspaceFileIndex> {
         self.file_index_cache.as_ref().map(|(_, _, idx)| idx)
     }
