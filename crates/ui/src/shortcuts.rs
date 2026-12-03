@@ -79,6 +79,16 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         scope: ShortcutScope::Global,
+        chord: "Ctrl+1 .. Ctrl+5",
+        action: "Open IR Graph / Memory / Facts / Agents / Console",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
+        chord: "Ctrl+Tab / Ctrl+Shift+Tab",
+        action: "Next / previous page",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
         chord: "Ctrl+Alt+B",
         action: "Toggle side panel",
     },
