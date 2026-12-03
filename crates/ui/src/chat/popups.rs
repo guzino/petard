@@ -648,8 +648,9 @@ fn show_file_body(
     // Keyboard (#285): Up / Down move the selected line, Shift extends it, Ctrl+C copies it.
     let mut stepped = false;
     // The viewer owns the keyboard: a text box focused behind it (the composer) would
-    // otherwise also take these arrows and Ctrl+C.
-    if crate::shortcuts::text_input_focused(ui.ctx()) {
+    // otherwise also take these arrows and Ctrl+C. Only when it opens, so a dialog opened
+    // over the viewer later (Settings) keeps its own text focus.
+    if *fresh && crate::shortcuts::text_input_focused(ui.ctx()) {
         ui.memory_mut(|m| {
             if let Some(id) = m.focused() {
                 m.surrender_focus(id);
@@ -974,6 +975,9 @@ fn selection_range(start: Option<usize>, end: Option<usize>) -> Option<(usize, u
 
 /// Lines `lo..=hi` (1-based) of `text`.
 fn selected_excerpt(text: &str, lo: usize, hi: usize) -> String {
+    // A target line past the end of the file selects nothing real: copy the last line.
+    let count = text.lines().count().max(1);
+    let (lo, hi) = (lo.min(count), hi.min(count));
     text.lines()
         .skip(lo.saturating_sub(1))
         .take(hi + 1 - lo.max(1))
@@ -1047,10 +1051,20 @@ fn show_in_folder(file: &Path) -> std::io::Result<()> {
             .spawn()
             .map(|_| ())
     }
-    #[cfg(not(windows))]
+    // `open -R` reveals in Finder without opening anything: opening the parent folder
+    // would launch it when it is a bundle (`Report.app/notes.txt`).
+    #[cfg(target_os = "macos")]
     {
-        let dir = file.parent().unwrap_or(file);
-        open_with_default_app(dir)
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg("-R").arg(file);
+        spawn_detached(cmd)
+    }
+    // The parent folder in the file manager; a directory is never executed by xdg-open.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(file.parent().unwrap_or(file));
+        spawn_detached(cmd)
     }
 }
 
@@ -1281,6 +1295,11 @@ mod tests {
         let text = "one\ntwo\nthree\nfour";
         assert_eq!(super::selected_excerpt(text, 2, 3), "two\nthree");
         assert_eq!(super::selected_excerpt(text, 4, 4), "four");
+        assert_eq!(
+            super::selected_excerpt(text, 40, 40),
+            "four",
+            "past EOF clamps"
+        );
         assert_eq!(super::selection_range(Some(5), Some(2)), Some((2, 5)));
         assert_eq!(super::selection_range(Some(5), None), Some((5, 5)));
         let p = |sel, t| super::path_with_lines("src/a.rs", sel, t);
