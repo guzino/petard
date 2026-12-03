@@ -1368,12 +1368,13 @@ fn is_rewindable(m: &ChatMessage) -> bool {
     m.id > 0 && m.agent_id == super::client::PRIMARY_ID && is_prompt(m)
 }
 
-/// Id of the newest review feedback (`status: review`), 0 when there is none. A rewind to a
+/// Id of the newest review record (`status: review`: Reject feedback or an Approve note),
+/// 0 when there is none. A rewind to a
 /// prompt at or before it would drop that human review record, so none is offered.
 pub fn rewind_floor(messages: &[ChatMessage]) -> u64 {
     messages
         .iter()
-        .filter(|m| m.role == "user" && m.status.as_deref() == Some("review"))
+        .filter(|m| m.status.as_deref() == Some("review"))
         .map(|m| m.id)
         .max()
         .unwrap_or(0)
@@ -5814,6 +5815,16 @@ SECRET_DETAIL_LINE",
             "no Edit pencil on review feedback"
         );
         assert_eq!(rewind_floor(&review), 3, "prompts up to it stay put");
+        let mut approved = msgs.clone();
+        let mut note = ChatMessage::local("system", "Approved");
+        note.id = 5;
+        note.status = Some("review".into());
+        approved.insert(3, note);
+        assert_eq!(
+            rewind_floor(&approved),
+            5,
+            "an Approve note is a review record too"
+        );
         assert_eq!(rewind_floor(&msgs), 0);
         // A prompt after the feedback can be retried again.
         let mut later = review.clone();

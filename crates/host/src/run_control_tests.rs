@@ -4909,6 +4909,20 @@ async fn chat_rewind_retries_and_edits_a_prompt() {
         assert_eq!(b["error"], "rewind_past_review");
     }
     state.lock().await.chat.retain(|m| m.id != review);
+    // An Approve note (role system) is a review record too.
+    let approve = state.lock().await.push_chat_msg(
+        "system",
+        "Approved revision 2".into(),
+        Some("review"),
+        None,
+    );
+    let (c, b) = handle_chat_post(&state, &json!({ "rewind_to": two_id })).await;
+    assert_eq!(
+        (c, b["error"].as_str()),
+        (409, Some("rewind_past_review")),
+        "{b}"
+    );
+    state.lock().await.chat.retain(|m| m.id != approve);
     assert_eq!(
         users(&*state.lock().await),
         ["one", "two"],
