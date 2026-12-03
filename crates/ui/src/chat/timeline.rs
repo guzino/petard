@@ -40,6 +40,93 @@ pub enum TimelineLink {
     ConsoleOp { op_id: String, tool: String },
 }
 
+/// What a tool-call row's right-click menu can do (#270).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolRowAction {
+    CopyCall,
+    CopyArgs,
+    CopyOutput,
+    RevealInConsole,
+    InspectAddress,
+    CopyOpId,
+}
+
+fn non_empty(s: Option<&str>) -> Option<&str> {
+    s.filter(|s| !s.trim().is_empty())
+}
+
+/// The row menu, `None` for a separator. Only actions the step can serve are listed, so the
+/// menu reaches what the row's chips leave out when the row is too narrow for them.
+fn tool_row_menu_rows(step: &ChatToolStep) -> Vec<Option<(&'static str, ToolRowAction)>> {
+    let mut rows = vec![Some(("Copy call", ToolRowAction::CopyCall))];
+    if non_empty(step.args_preview.as_deref()).is_some() {
+        rows.push(Some(("Copy args", ToolRowAction::CopyArgs)));
+    }
+    if non_empty(step.output_preview.as_deref()).is_some() {
+        rows.push(Some(("Copy output", ToolRowAction::CopyOutput)));
+    }
+    let op_id = non_empty(step.op_id.as_deref()).is_some();
+    let addr = extract_step_addr(step).is_some();
+    if op_id || addr {
+        rows.push(None);
+    }
+    if op_id {
+        rows.push(Some(("Reveal in Console", ToolRowAction::RevealInConsole)));
+    }
+    if addr {
+        rows.push(Some(("Inspect address", ToolRowAction::InspectAddress)));
+    }
+    if op_id {
+        rows.push(Some(("Copy op id", ToolRowAction::CopyOpId)));
+    }
+    rows
+}
+
+/// Clipboard text for a copy action, as the expanded row shows it (unwrapped JSON, hex
+/// addresses). A call is the tool name with its args, then its output.
+fn tool_row_copy_text(step: &ChatToolStep, tool: &str, action: ToolRowAction) -> Option<String> {
+    let args = non_empty(step.args_preview.as_deref()).map(format_preview);
+    let output = non_empty(step.output_preview.as_deref()).map(format_preview);
+    match action {
+        ToolRowAction::CopyArgs => args,
+        ToolRowAction::CopyOutput => output,
+        ToolRowAction::CopyOpId => non_empty(step.op_id.as_deref()).map(str::to_string),
+        ToolRowAction::CopyCall => {
+            let mut call = match args {
+                Some(a) => format!("{tool} {a}"),
+                None => tool.to_string(),
+            };
+            if let Some(o) = output {
+                call.push_str("\noutput:\n");
+                call.push_str(&o);
+            }
+            Some(call)
+        }
+        ToolRowAction::RevealInConsole | ToolRowAction::InspectAddress => None,
+    }
+}
+
+/// Icon-only copy button that shows a check for a moment after copying. Only the button
+/// copied from last flashes: one shared slot holds (button id, time).
+fn copy_icon_button(ui: &mut Ui, id: egui::Id, tip: &str, text: impl FnOnce() -> String) {
+    let slot = egui::Id::new("tool_detail_copy_last");
+    let now = ui.input(|i| i.time);
+    let last = ui.data(|d| d.get_temp::<(egui::Id, f64)>(slot));
+    let flashing = last.is_some_and(|(who, at)| who == id && now - at < 1.2);
+    let (icon, color, tip) = if flashing {
+        (palette::GlyphIcon::Check, palette::GREEN_TEXT, "Copied")
+    } else {
+        (palette::GlyphIcon::Copy, palette::TEXT_MUTED, tip)
+    };
+    if palette::ghost_icon_button(ui, icon, color, tip).clicked() {
+        ui.ctx().copy_text(text());
+        ui.data_mut(|d| d.insert_temp(slot, (id, now)));
+    }
+    if flashing {
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
+    }
+}
+
 /// One-line summary of the message's tool calls, or `None` when there are none.
 pub fn summary_line(msg: &ChatMessage) -> Option<String> {
     let n = msg.tool_steps.len();
@@ -1565,7 +1652,11 @@ fn render_tool_group(
                     );
                     if ng.size().x <= max_w {
                         let nw = ng.size().x;
-                        p.galley(Pos2::new(x, cy - ng.size().y * 0.5), ng, palette::TEXT_MUTED);
+                        p.galley(
+                            Pos2::new(x, cy - ng.size().y * 0.5),
+                            ng,
+                            palette::TEXT_MUTED,
+                        );
                         x += nw + 8.0;
                     }
                 }
@@ -1634,7 +1725,7 @@ fn render_tool_group(
 #[allow(clippy::too_many_arguments)]
 fn render_tool_step(
     ui: &mut Ui,
-    _t: &Tokens,
+    t: &Tokens,
     msg_key: &str,
     idx: usize,
     msg: &ChatMessage,
@@ -1847,8 +1938,9 @@ fn render_tool_step(
         }
     }
 
+    let mut menu_region = row_rect;
     if open && has_detail {
-        ui.horizontal(|ui| {
+        let detail = ui.horizontal(|ui| {
             ui.add_space(22.0);
             Frame::NONE
                 .fill(DETAIL_BG)
@@ -1863,7 +1955,9 @@ fn render_tool_step(
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
                         {
-                            ui.label(RichText::new("args").color(palette::TEXT_MUTED).size(10.0));
+                            detail_heading(ui, &step_key, "args", "Copy args", || {
+                                format_preview(args)
+                            });
                             ui.add(
                                 Label::new(
                                     RichText::new(format_preview(args))
@@ -1878,11 +1972,9 @@ fn render_tool_step(
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
                         {
-                            ui.label(
-                                RichText::new("output")
-                                    .color(palette::TEXT_MUTED)
-                                    .size(10.0),
-                            );
+                            detail_heading(ui, &step_key, "output", "Copy output", || {
+                                format_preview(out)
+                            });
                             ui.add(
                                 Label::new(
                                     RichText::new(format_preview(out))
@@ -1895,7 +1987,68 @@ fn render_tool_step(
                     });
                 });
         });
+        menu_region = menu_region.union(detail.response.rect);
     }
+
+    // Right-click anywhere on the row, detail included (#270): copy, and the deep links the chips carry
+    // when there is room for them.
+    let mut picked = None;
+    crate::shell::themed_region_menu(
+        ui,
+        egui::Id::new(("tool_row_menu", &step_key)),
+        menu_region,
+        |ui| {
+            for row in tool_row_menu_rows(step) {
+                match row {
+                    Some((label, action)) => {
+                        if crate::shell::themed_menu_item(ui, t, crate::shell::MenuItem::new(label))
+                        {
+                            picked = Some(action);
+                        }
+                    }
+                    None => crate::shell::themed_menu_separator(ui),
+                }
+            }
+            picked.is_some()
+        },
+    );
+    match picked {
+        Some(ToolRowAction::RevealInConsole) => {
+            if let Some(op_id) = non_empty(step.op_id.as_deref()) {
+                links.push(TimelineLink::ConsoleOp {
+                    op_id: op_id.to_string(),
+                    tool: tool_name.to_string(),
+                });
+            }
+        }
+        Some(ToolRowAction::InspectAddress) => {
+            if let Some((raw, addr)) = extract_step_addr(step) {
+                links.push(TimelineLink::MemoryAddr { raw, addr });
+            }
+        }
+        Some(action) => {
+            if let Some(text) = tool_row_copy_text(step, tool_name, action) {
+                ui.ctx().copy_text(text);
+            }
+        }
+        None => {}
+    }
+}
+
+/// A detail section's small label with its copy button beside it.
+fn detail_heading(
+    ui: &mut Ui,
+    step_key: &str,
+    label: &str,
+    tip: &str,
+    text: impl FnOnce() -> String,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.label(RichText::new(label).color(palette::TEXT_MUTED).size(10.0));
+        let id = egui::Id::new(("tool_detail_copy", step_key, label));
+        copy_icon_button(ui, id, tip, text);
+    });
 }
 
 fn mono_w(ui: &Ui, text: &str, size: f32) -> f32 {
@@ -2088,6 +2241,205 @@ mod tests {
             assert!(shapes.contains(want), "tool row is missing {want}");
         }
         assert!(!shapes.contains("\"tool\""), "no generic `tool` label");
+    }
+
+    #[test]
+    fn tool_row_menu_lists_what_the_step_can_serve_and_copies_shown_text() {
+        let step = host_step("ok");
+        let labels: Vec<_> = tool_row_menu_rows(&step)
+            .into_iter()
+            .map(|r| r.map_or("-", |(l, _)| l))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Copy call",
+                "Copy args",
+                "Copy output",
+                "-",
+                "Reveal in Console",
+                "Inspect address",
+                "Copy op id"
+            ]
+        );
+        let bare = ChatToolStep {
+            name: "list_targets".into(),
+            ..Default::default()
+        };
+        assert_eq!(tool_row_menu_rows(&bare).len(), 1, "only Copy call");
+        assert_eq!(
+            tool_row_copy_text(&bare, "list_targets", ToolRowAction::CopyCall).as_deref(),
+            Some("list_targets")
+        );
+        let args = tool_row_copy_text(&step, "read_memory", ToolRowAction::CopyArgs).unwrap();
+        assert_eq!(args, format_preview(step.args_preview.as_deref().unwrap()));
+        let call = tool_row_copy_text(&step, "read_memory", ToolRowAction::CopyCall).unwrap();
+        assert!(call.starts_with(&format!("read_memory {args}")), "{call}");
+        assert!(call.ends_with("output:\n{\"bytes\":\"9090\"}"), "{call}");
+        assert_eq!(
+            tool_row_copy_text(&step, "read_memory", ToolRowAction::CopyOpId).as_deref(),
+            Some("op-0009")
+        );
+    }
+
+    #[test]
+    fn tool_rows_copy_from_the_detail_and_the_right_click_menu() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut msg = ChatMessage::local("assistant", "done");
+        msg.status = Some("final".into());
+        let mut second = host_step("ok");
+        second.id = Some("call_2".into());
+        second.op_id = Some("op-0010".into());
+        msg.tool_steps = vec![host_step("ok"), second];
+        let mut exp_t = HashSet::new();
+        let mut exp_g = HashSet::from(["tools:m1".to_string()]);
+        let mut exp_s = HashSet::from(["step:m1:call_1".to_string(), "step:m1:call_2".to_string()]);
+        let mut frame = |events: Vec<egui::Event>,
+                         exp_s: &mut HashSet<String>|
+         -> (egui::FullOutput, Vec<TimelineLink>) {
+            let mut links = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(686.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    links = show_rich(ui, &t, "m1", &msg, None, &mut exp_t, &mut exp_g, exp_s);
+                });
+            });
+            (out, links)
+        };
+        let copied = |out: &egui::FullOutput| {
+            out.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+        };
+        // Centers of the widgets with this label, top to bottom.
+        let widgets = |out: &egui::FullOutput, label: &str| {
+            let update = out.platform_output.accesskit_update.as_ref().unwrap();
+            let mut at: Vec<Pos2> = update
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+                .filter_map(|(_, n)| n.bounds())
+                .map(|b| Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+                .collect();
+            at.sort_by(|a, b| a.y.total_cmp(&b.y));
+            at
+        };
+        let widget = |out: &egui::FullOutput, label: &str| {
+            *widgets(out, label)
+                .first()
+                .unwrap_or_else(|| panic!("no {label}"))
+        };
+        let press = |pos: Pos2, button: egui::PointerButton| {
+            let ev = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![ev(true)],
+                vec![ev(false)],
+            ]
+        };
+        ctx.enable_accesskit();
+        let (out, _) = frame(Vec::new(), &mut exp_s);
+        assert!(palette::accessible_labels(&out).contains(&"Copy output".to_string()));
+
+        // The detail's copy button copies the pretty output and flashes "Copied".
+        let at = widget(&out, "Copy output");
+        let mut last = None;
+        for events in press(at, egui::PointerButton::Primary) {
+            last = Some(frame(events, &mut exp_s).0);
+        }
+        assert_eq!(
+            copied(last.as_ref().unwrap()).as_deref(),
+            Some("{\"bytes\":\"9090\"}")
+        );
+        let (out, _) = frame(Vec::new(), &mut exp_s);
+        assert!(palette::accessible_labels(&out).contains(&"Copied".to_string()));
+
+        // Copying from a second row within the flash moves the check there: one flashes.
+        let second_copy = widgets(&out, "Copy output")[0];
+        for events in press(second_copy, egui::PointerButton::Primary) {
+            frame(events, &mut exp_s);
+        }
+        let (out, _) = frame(Vec::new(), &mut exp_s);
+        let flashes = palette::accessible_labels(&out)
+            .iter()
+            .filter(|l| *l == "Copied")
+            .count();
+        assert_eq!(flashes, 1, "only the last copy flashes");
+        assert_eq!(
+            widgets(&out, "Copy output").len(),
+            1,
+            "row A is back to Copy"
+        );
+        let copied_at = widgets(&out, "Copied")[0];
+        assert!(copied_at.y > widget(&out, "Copy output").y, "row B flashes");
+
+        // Right-click inside an expanded row's detail opens that row's menu too.
+        let in_detail = copied_at + Vec2::new(120.0, 14.0);
+        for events in press(in_detail, egui::PointerButton::Secondary) {
+            frame(events, &mut exp_s);
+        }
+        frame(Vec::new(), &mut exp_s);
+        let (out, _) = frame(Vec::new(), &mut exp_s);
+        assert!(
+            palette::accessible_labels(&out).contains(&"Copy call".to_string()),
+            "detail right-click opens the menu"
+        );
+        let mut picked = None;
+        for events in press(widget(&out, "Copy op id"), egui::PointerButton::Primary) {
+            picked = picked.or(copied(&frame(events, &mut exp_s).0));
+        }
+        assert_eq!(picked.as_deref(), Some("op-0010"), "the detail's own row");
+
+        // Right-click on the row name opens the menu; it does not toggle the row.
+        let row = widget(&out, "read_memory");
+        for events in press(row, egui::PointerButton::Secondary) {
+            frame(events, &mut exp_s);
+        }
+        frame(Vec::new(), &mut exp_s);
+        let (out, _) = frame(Vec::new(), &mut exp_s);
+        assert!(
+            exp_s.contains("step:m1:call_1"),
+            "right-click kept the row open"
+        );
+        let labels = palette::accessible_labels(&out);
+        for want in [
+            "Copy call",
+            "Reveal in Console",
+            "Inspect address",
+            "Copy op id",
+        ] {
+            assert!(
+                labels.contains(&want.to_string()),
+                "menu misses {want}: {labels:?}"
+            );
+        }
+        let reveal = widget(&out, "Reveal in Console");
+        let mut links = Vec::new();
+        for events in press(reveal, egui::PointerButton::Primary) {
+            links.extend(frame(events, &mut exp_s).1);
+        }
+        assert_eq!(
+            links,
+            [TimelineLink::ConsoleOp {
+                op_id: "op-0009".into(),
+                tool: "read_memory".into()
+            }]
+        );
+        assert!(
+            exp_s.contains("step:m1:call_1"),
+            "menu click did not toggle the row"
+        );
     }
 
     #[test]
