@@ -5057,4 +5057,21 @@ async fn context_sections_match_the_request_a_turn_sends() {
             .as_u64()
             .map(|l| l - 9_000)
     );
+
+    // A new chat forgets the old request's size: the headline is the estimate again.
+    state.lock().await.last_request = Some(crate::compact::RequestShape {
+        model: "scripted".into(),
+        system: String::new(),
+        tools: Vec::new(),
+        at: Instant::now(),
+        tokens: 50_000,
+        messages_len: 4,
+    });
+    let (_, body) = crate::context_view::handle_context(&state).await;
+    assert_eq!(body["used_tokens"].as_u64(), Some(50_000));
+    let (code, _) = handle_chat_clear(&state).await;
+    assert_eq!(code, 200);
+    let (_, body) = crate::context_view::handle_context(&state).await;
+    assert_eq!(body["measured"], false, "{body}");
+    assert_eq!(body["used_tokens"], body["estimated_tokens"], "{body}");
 }

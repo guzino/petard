@@ -692,6 +692,14 @@ impl HostState {
         self.model.model.as_str()
     }
 
+    /// The thread changed under the last request (clear, rewind, project switch): its
+    /// measured size no longer describes the next one, for the ring, auto-summarize or
+    /// `GET /context`.
+    fn forget_request_size(&mut self) {
+        self.last_prompt_tokens = None;
+        self.last_request = None;
+    }
+
     fn turn_config(&mut self) -> ModelConfig {
         let mut model = self.model.clone();
         if self.composer_fast {
@@ -2166,7 +2174,7 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
         Some(id) => match st.chat.iter().position(|m| m.id == id) {
             Some(at) => {
                 // The replayed history changes, so the last prompt size no longer holds.
-                st.last_prompt_tokens = None;
+                st.forget_request_size();
                 st.chat.split_off(at)
             }
             None => {
@@ -2293,7 +2301,7 @@ async fn handle_chat_clear(state: &Arc<Mutex<HostState>>) -> (u16, Value) {
     st.worker_chats.clear();
     st.clear_chat_overrides();
     // Nothing is replayed any more: the ring falls back to the context pack estimate.
-    st.last_prompt_tokens = None;
+    st.forget_request_size();
     st.compaction_error = None;
     st.bump_chat_rev();
     st.persist_active_chat();
@@ -3135,6 +3143,7 @@ async fn activate_created_project(state: &Arc<Mutex<HostState>>, project: Projec
     st.persist_active_chat();
     st.chat.clear();
     st.worker_chats.clear();
+    st.forget_request_size();
     st.bump_chat_rev();
     st.bump_project_rev();
     let ok = project.mount_status == "ready" || project.mount_status == "sandbox_ready";
@@ -3984,6 +3993,7 @@ async fn handle_project_open(state: &Arc<Mutex<HostState>>, body_json: &Value) -
     st.persist_active_chat();
     st.chat = restored_chat;
     st.worker_chats.clear();
+    st.forget_request_size();
     let max_id = st.chat.iter().map(|m| m.id).max().unwrap_or(0);
     if max_id > st.chat_seq {
         st.chat_seq = max_id;
