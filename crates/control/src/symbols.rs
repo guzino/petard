@@ -400,7 +400,8 @@ fn basename(path: &str) -> &str {
 }
 
 /// Last three path components: enough to tell `py/objarray.c` apart.
-fn short_path(path: &str) -> String {
+/// The last three components of a source path, e.g. `projects/p1/fixture.c`.
+pub(crate) fn short_path(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     let keep = parts.len().saturating_sub(3);
     parts[keep..].join("/")
