@@ -559,54 +559,37 @@ fn local_image_path(workspace_root: Option<&Path>, path: &str) -> Option<std::pa
     Some(full.components().collect())
 }
 
-/// Extensions the desktop would run rather than show. Paths come from agent output, so
-/// "Open externally" refuses them instead of executing a planted script.
-const RUNNABLE_EXTENSIONS: &[&str] = &[
-    "exe",
-    "com",
-    "bat",
-    "cmd",
-    "ps1",
-    "psm1",
-    "vbs",
-    "vbe",
-    "js",
-    "jse",
-    "wsf",
-    "wsh",
-    "hta",
-    "lnk",
-    "msi",
-    "msp",
-    "scr",
-    "pif",
-    "cpl",
-    "reg",
-    "jar",
-    "url",
-    "application",
-    "appref-ms",
-    "sh",
-    "command",
-    "app",
-    "desktop",
-    "appimage",
-    "run",
+/// File types "Open externally" hands to the desktop: images, documents, text, data and
+/// source that default apps only show. Paths come from agent output, so this is an
+/// allow-list: anything else (programs, scripts, shortcuts, consoles, help files) could run.
+const VIEWABLE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "ico", "tif", "tiff", "pdf", "txt", "md",
+    "log", "csv", "tsv", "json", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf", "xml",
+    "diff", "patch", "rs", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "go", "java", "kt", "s",
+    "asm", "ld", "cmake", "mk",
 ];
 
-/// Whether opening `file` with its default app would run it.
-fn is_runnable(file: &Path) -> bool {
-    file.extension()
+/// Whether the desktop would only show `file`. Names Windows would rewrite (a trailing dot or
+/// space turns `evil.bat.` into `evil.bat`) or that address a stream (`a.txt:x`) are refused.
+fn is_viewable(file: &Path) -> bool {
+    let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.ends_with('.') || name.ends_with(' ') || name.contains(':') {
+        return false;
+    }
+    Path::new(name)
+        .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| RUNNABLE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .is_some_and(|e| VIEWABLE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 /// Open a local file with the desktop's default application.
 fn open_with_default_app(file: &Path) -> std::io::Result<()> {
-    if is_runnable(file) {
+    if !(file.is_dir() || is_viewable(file)) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "not opened: this file type would run as a program",
+            "not opened: only images, documents, text and source open externally",
         ));
     }
     #[cfg(windows)]
@@ -1053,12 +1036,36 @@ mod tests {
         assert_eq!(p, root.join("out").join("plot.png"));
         #[cfg(windows)]
         assert!(!p.to_string_lossy().contains('/'), "{p:?}");
-        for f in ["build.bat", "x.EXE", "run.lnk", "a.vbs", "s.js", "setup.sh"] {
-            assert!(super::is_runnable(std::path::Path::new(f)), "{f}");
+        for f in [
+            "build.bat",
+            "x.EXE",
+            "run.lnk",
+            "a.vbs",
+            "s.js",
+            "setup.sh",
+            "evil.bat.",
+            "evil.bat ",
+            "a.msc",
+            "h.chm",
+            "x.scf",
+            "s.settingcontent-ms",
+            "p.py",
+            "w.pyw",
+            "note.txt:evil.exe",
+            "Makefile",
+            "page.html",
+        ] {
+            assert!(!super::is_viewable(std::path::Path::new(f)), "{f}");
             assert!(super::open_with_default_app(std::path::Path::new(f)).is_err());
         }
-        for f in ["plot.png", "notes.txt", "src/main.rs", "Makefile"] {
-            assert!(!super::is_runnable(std::path::Path::new(f)), "{f}");
+        for f in [
+            "plot.png",
+            "notes.TXT",
+            "src/main.rs",
+            "trace.json",
+            "a b/c.pdf",
+        ] {
+            assert!(super::is_viewable(std::path::Path::new(f)), "{f}");
         }
     }
 
