@@ -1043,6 +1043,15 @@ fn take_line_arrows(i: &mut egui::InputState) -> (bool, bool, bool, bool) {
     )
 }
 
+/// Shows a project file in the system file manager, for callers outside the viewer (the
+/// Review Change Story menu). Refuses a path that is not a file on this machine.
+pub(crate) fn reveal_project_file(workspace_root: Option<&Path>, path: &str) -> Result<(), String> {
+    let file = local_file_path(workspace_root, path)
+        .filter(|p| p.is_file())
+        .ok_or_else(|| format!("{path} is not on this machine"))?;
+    show_in_folder(&file).map_err(|e| format!("Could not show {path}: {e}"))
+}
+
 /// explorer's `/select,"path"` argument.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn select_arg(file: &Path) -> String {

@@ -142,6 +142,15 @@ pub enum ReviewAction {
         update_existing: bool,
     },
     Refresh,
+    /// Open a changed file in the file viewer at `line` (Change Story row menu, #276).
+    OpenFile {
+        path: String,
+        line: Option<u32>,
+    },
+    /// Show a changed file in the system file manager.
+    RevealFile(String),
+    /// Attach a changed file to the Agents composer as a file chip.
+    AttachFileToChat(String),
 }
 
 type PendingGapResult = (FoldKey, Result<Vec<DiffLineDto>, String>);
@@ -710,7 +719,10 @@ impl ReviewViewState {
             }
             ReviewAction::JumpToIrNode(_)
             | ReviewAction::JumpToConsoleOp { .. }
-            | ReviewAction::JumpToMemoryOp { .. } => {}
+            | ReviewAction::JumpToMemoryOp { .. }
+            | ReviewAction::OpenFile { .. }
+            | ReviewAction::RevealFile(_)
+            | ReviewAction::AttachFileToChat(_) => {}
         }
     }
 }

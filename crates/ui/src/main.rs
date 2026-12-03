@@ -2328,6 +2328,43 @@ impl PetardApp {
                         });
                         ws.nav = NavId::Memory;
                     }
+                    // Change Story row menu (#276): open and attach go to the Agents page,
+                    // where the file viewer and the composer live.
+                    ReviewAction::OpenFile { path, line } => {
+                        ws.chat_view.active_popup = Some(chat::popups::ChatPopup::open_file(
+                            ws.chat_view.stream.workspace_root.as_deref(),
+                            path,
+                            line.map(|l| l as usize),
+                        ));
+                        ws.nav = NavId::Agents;
+                    }
+                    ReviewAction::RevealFile(path) => {
+                        if let Err(e) = chat::popups::reveal_project_file(
+                            ws.chat_view.stream.workspace_root.as_deref(),
+                            &path,
+                        ) {
+                            activity::post(
+                                ctx,
+                                activity::Activity::new(activity::ActivityKind::Warn, e),
+                            );
+                        }
+                    }
+                    ReviewAction::AttachFileToChat(path) => {
+                        let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+                        if let Some(chip) = chat::chips::ContextChip::from_mention_pick(
+                            &label,
+                            &format!("[file {path}]"),
+                        ) {
+                            ws.chat_view.composer.chips.push(chip);
+                            activity::post(
+                                ctx,
+                                activity::Activity::new(
+                                    activity::ActivityKind::Done,
+                                    format!("Attached {label} to Chat"),
+                                ),
+                            );
+                        }
+                    }
                     other => {
                         self.review_view.dispatch_http_action(
                             other,
