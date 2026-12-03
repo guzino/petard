@@ -836,7 +836,7 @@ fn show_file_body(
                 // The scroll state outlives the popup; a newly opened file starts at the top.
                 area = area.scroll_offset(Vec2::ZERO);
             }
-            area.show_viewport(ui, |ui, viewport| {
+            let area_out = area.show_viewport(ui, |ui, viewport| {
                 ui.set_clip_rect(code_clip);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let row_w = ui.available_width().max(content_w);
@@ -908,6 +908,7 @@ fn show_file_body(
                     );
                 }
             });
+            crate::shell::middle_autoscroll(ui, &area_out);
         });
 }
 

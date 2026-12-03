@@ -128,6 +128,11 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         chord: "Mouse back / forward",
         action: "Back / forward between pages (Memory walks its address history first)",
     },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
+        chord: "Middle-click",
+        action: "Autoscroll the chat, Console, Review diff or file viewer toward the pointer (hold: until release; click: until the next click or Esc)",
+    },
     // Transport
     ShortcutEntry {
         scope: ShortcutScope::Transport,
@@ -164,6 +169,11 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         scope: ShortcutScope::IrGraph,
         chord: "F",
         action: "Fit graph to view",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::IrGraph,
+        chord: "Middle / right drag",
+        action: "Pan the canvas",
     },
     ShortcutEntry {
         scope: ShortcutScope::IrGraph,
@@ -357,6 +367,11 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         scope: ShortcutScope::Chat,
         chord: "Ctrl+PageDown / Ctrl+PageUp",
         action: "Next / previous agent tab",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
+        chord: "Middle-click a tab",
+        action: "Close that agent tab",
     },
     ShortcutEntry {
         scope: ShortcutScope::Chat,
@@ -659,6 +674,7 @@ mod tests {
                 "Up / Down",
                 "Tab",
                 "Ctrl+PageDown / Ctrl+PageUp",
+                "Middle-click a tab",
                 "F10",
                 "Shift+F5"
             ]
