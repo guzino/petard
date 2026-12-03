@@ -13,6 +13,7 @@
 
 use crate::brand;
 use crate::bus::BusState;
+use crate::dock::{self, DockTab};
 use crate::icons;
 use crate::ir_graph::IrFeedState;
 use crate::review::ReviewMode;
@@ -64,7 +65,9 @@ pub enum TitlebarAction {
     /// Editor page history (`crate::nav_history`).
     NavBack,
     NavForward,
-    ToggleReview,
+    /// A dock tab's title-bar button (#294): opens the dock on that tab, or closes it when
+    /// that tab is already showing.
+    ToggleDockTab(DockTab),
     OpenSettings,
     OpenConnectionSettings,
     CopyDiagnostics,
@@ -627,15 +630,22 @@ pub struct TitlebarLayout {
 
 const TOOL_PAIR_GAP: f32 = 4.0;
 
-/// Fixed right-zone width: Settings (28) + 4 + panel-right (28) + 8 + 3 caption buttons (3 * 46).
-pub const RIGHT_ZONE_W: f32 = TOOL_BTN + TOOL_PAIR_GAP + TOOL_BTN + ITEM_GAP + CAPTION_BTN_W * 3.0;
+/// One title-bar button per dock tab, in [`DockTab::ALL`] order.
+pub const DOCK_TAB_BUTTONS: usize = DockTab::ALL.len();
 
-/// Right-zone hit rects, left to right: `[Settings] [panel-right] [min][max][close]`.
+/// Fixed right-zone width: Settings (28), then 4 + 28 per dock tab, 8, 3 caption buttons.
+pub const RIGHT_ZONE_W: f32 = TOOL_BTN
+    + (TOOL_PAIR_GAP + TOOL_BTN) * DOCK_TAB_BUTTONS as f32
+    + ITEM_GAP
+    + CAPTION_BTN_W * 3.0;
+
+/// Right-zone hit rects, left to right: `[Settings] [dock tabs...] [min][max][close]`.
 /// The order is the same in every tier; only the left and center zones shrink.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RightZone {
     pub settings: Rect,
-    pub panel_right: Rect,
+    /// One button per dock tab (#294), in [`DockTab::ALL`] order.
+    pub dock_tabs: [Rect; DOCK_TAB_BUTTONS],
     pub minimize: Rect,
     pub maximize: Rect,
     pub close: Rect,
@@ -652,17 +662,26 @@ pub fn right_zone_rects(bar: Rect) -> RightZone {
     let maximize = caption(close.left());
     let minimize = caption(maximize.left());
     let cy = bar.center().y;
-    let panel_right = Rect::from_center_size(
-        Pos2::new(minimize.left() - ITEM_GAP - TOOL_BTN * 0.5, cy),
-        Vec2::splat(TOOL_BTN),
-    );
+    let dock_tabs: [Rect; DOCK_TAB_BUTTONS] = std::array::from_fn(|i| {
+        let from_right = (DOCK_TAB_BUTTONS - 1 - i) as f32;
+        Rect::from_center_size(
+            Pos2::new(
+                minimize.left()
+                    - ITEM_GAP
+                    - TOOL_BTN * 0.5
+                    - from_right * (TOOL_BTN + TOOL_PAIR_GAP),
+                cy,
+            ),
+            Vec2::splat(TOOL_BTN),
+        )
+    });
     let settings = Rect::from_center_size(
-        Pos2::new(panel_right.left() - TOOL_PAIR_GAP - TOOL_BTN * 0.5, cy),
+        Pos2::new(dock_tabs[0].left() - TOOL_PAIR_GAP - TOOL_BTN * 0.5, cy),
         Vec2::splat(TOOL_BTN),
     );
     RightZone {
         settings,
-        panel_right,
+        dock_tabs,
         minimize,
         maximize,
         close,
@@ -896,10 +915,10 @@ pub fn show(
         x
     };
 
-    // 3. Right zone: [Settings] [panel-right] [min][max][close].
+    // 3. Right zone: [Settings] [dock tabs...] [min][max][close].
     let RightZone {
         settings: gear_rect,
-        panel_right: right_toggle_rect,
+        dock_tabs: dock_tab_rects,
         minimize: min_rect,
         maximize: max_rect,
         close: close_rect,
@@ -935,39 +954,37 @@ pub fn show(
         actions.push(TitlebarAction::OpenSettings);
     }
 
-    if model.entry {
-        // Shown disabled so the right zone keeps its fixed width and order.
-        let resp = ui.interact(
-            right_toggle_rect,
-            ui.id().with("tb_panel_right"),
-            Sense::hover(),
+    for (tab, rect) in DockTab::ALL.into_iter().zip(dock_tab_rects) {
+        let salt = format!("tb_dock_tab_{}", tab.title());
+        if model.entry {
+            // Shown disabled so the right zone keeps its fixed width and order.
+            let resp = ui.interact(rect, ui.id().with(&salt), Sense::hover());
+            dock::paint_tab_icon(
+                ui.painter(),
+                rect.center(),
+                tab,
+                t.muted.gamma_multiply(0.35),
+            );
+            resp.on_hover_text(ENTRY_REVIEW_TOOLTIP);
+            continue;
+        }
+        let open = dock_tab_open(model, tab);
+        let tip = format!(
+            "{} {} (Ctrl+Alt+B)",
+            if open { "Hide" } else { "Show" },
+            tab.title()
         );
-        icons::panel_toggle(
-            ui.painter(),
-            right_toggle_rect.center(),
-            false,
-            false,
-            t.muted.gamma_multiply(0.35),
-        );
-        resp.on_hover_text(ENTRY_REVIEW_TOOLTIP);
-    } else if tool_icon_button(
-        ui,
-        t,
-        right_toggle_rect,
-        "tb_panel_right",
-        "Toggle side panel (Ctrl+Alt+B)",
-        false,
-        focused,
-        |p, c, col| {
-            icons::panel_toggle(p, c, false, model.review_open, col);
-            if model.review_unseen_pulse {
+        let badge = dock_tab_badge(model, tab);
+        if tool_icon_button(ui, t, rect, &salt, &tip, open, focused, |p, c, col| {
+            dock::paint_tab_icon(p, c, tab, col);
+            if badge {
                 p.circle_filled(c + Vec2::new(8.5, -7.0), 3.0, t.purple);
             }
-        },
-    )
-    .clicked()
-    {
-        actions.push(TitlebarAction::ToggleReview);
+        })
+        .clicked()
+        {
+            actions.push(TitlebarAction::ToggleDockTab(tab));
+        }
     }
     let right_start_x = gear_rect.left();
 
@@ -1262,6 +1279,20 @@ fn icon_hover_button(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Whether the dock is showing `tab` (Review is the only tab so far).
+fn dock_tab_open(model: &TitlebarModel, tab: DockTab) -> bool {
+    match tab {
+        DockTab::Review => model.review_open,
+    }
+}
+
+/// The tab's status badge on its title-bar button: Review's unseen-changes pulse.
+fn dock_tab_badge(model: &TitlebarModel, tab: DockTab) -> bool {
+    match tab {
+        DockTab::Review => model.review_unseen_pulse,
+    }
+}
+
 fn tool_icon_button(
     ui: &mut Ui,
     t: &Tokens,
@@ -1835,15 +1866,15 @@ mod tests {
         ] {
             let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, TITLEBAR_H));
             let z = right_zone_rects(bar);
-            let order = [z.settings, z.panel_right, z.minimize, z.maximize, z.close];
+            let order = [z.settings, z.dock_tabs[0], z.minimize, z.maximize, z.close];
             for pair in order.windows(2) {
                 assert!(
                     pair[0].right() <= pair[1].left() + 0.01,
                     "width {w}: right zone must read [Settings][panel-right][min][max][close]"
                 );
             }
-            assert!((z.panel_right.right() + ITEM_GAP - z.minimize.left()).abs() < 0.01);
-            assert!((z.settings.right() + TOOL_PAIR_GAP - z.panel_right.left()).abs() < 0.01);
+            assert!((z.dock_tabs[0].right() + ITEM_GAP - z.minimize.left()).abs() < 0.01);
+            assert!((z.settings.right() + TOOL_PAIR_GAP - z.dock_tabs[0].left()).abs() < 0.01);
             assert!((z.close.right() - w).abs() < 0.01);
             assert!((w - z.settings.left() - RIGHT_ZONE_W).abs() < 0.01);
 
@@ -1875,7 +1906,10 @@ mod tests {
             let z = right_zone_rects(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, TITLEBAR_H)));
             for (pos, want) in [
                 (z.settings.center(), TitlebarAction::OpenSettings),
-                (z.panel_right.center(), TitlebarAction::ToggleReview),
+                (
+                    z.dock_tabs[0].center(),
+                    TitlebarAction::ToggleDockTab(DockTab::Review),
+                ),
             ] {
                 let _ = run_titlebar_frame_w(&ctx, &logo, &model, vec![], false, time, w);
                 let press = vec![
@@ -2162,11 +2196,11 @@ mod tests {
             vec![TitlebarAction::OpenSettings],
             "Settings works on Entry"
         );
-        let (acts, _) = gesture(&ctx, &logo, &entry, z.panel_right.center(), None, 2.0);
+        let (acts, _) = gesture(&ctx, &logo, &entry, z.dock_tabs[0].center(), None, 2.0);
         assert!(acts.is_empty(), "panel-right is disabled on Entry");
         let _ = run_titlebar_frame(&ctx, &logo, &workspace, vec![], false, 2.8);
-        let (acts, _) = gesture(&ctx, &logo, &workspace, z.panel_right.center(), None, 3.0);
-        assert_eq!(acts, vec![TitlebarAction::ToggleReview]);
+        let (acts, _) = gesture(&ctx, &logo, &workspace, z.dock_tabs[0].center(), None, 3.0);
+        assert_eq!(acts, vec![TitlebarAction::ToggleDockTab(DockTab::Review)]);
     }
 
     #[test]
