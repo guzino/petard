@@ -496,6 +496,11 @@ async fn log_and_conditional_breakpoints_count_hits_without_stopping() {
     assert_eq!(fresh["total_hits"], 0, "{fresh}");
     assert_ne!(fresh["pid"], first_pid, "{fresh}");
     assert_eq!(fresh["previous_run"]["total_hits"], 4, "{fresh}");
+    assert_eq!(
+        fresh["previous_run"]["launch_number"],
+        summary["launch_number"],
+        "{fresh}"
+    );
     let prev = tool(&state, "hit_summary", json!({ "previous": true })).await;
     assert_eq!(prev["total_hits"], 4, "{prev}");
     assert_eq!(prev["pid"], first_pid, "{prev}");

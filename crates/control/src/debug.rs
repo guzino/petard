@@ -1349,6 +1349,8 @@ impl DebugSession {
         if let (false, Some(prev)) = (previous, self.previous_hit_log.as_ref()) {
             out["previous_run"] = serde_json::json!({
                 "pid": prev.pid,
+                "started_by": prev.started_by,
+                "launch_number": prev.run,
                 "total_hits": prev.total,
                 "read_with": "hit_summary previous=true",
             });
