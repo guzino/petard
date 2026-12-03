@@ -312,10 +312,7 @@ fn draw_agent_inspector(ui: &mut Ui, t: &Tokens, agent: &AgentEntryDto) {
         ui,
         t,
         "Rounds",
-        &format!(
-            "{} by default, up to {}",
-            agent.default_max_rounds, agent.max_rounds_cap
-        ),
+        &format!("Until it answers (safety ceiling {})", agent.max_rounds_cap),
         false,
     );
     inspector_kv(ui, t, "Model tier", &agent.default_model_tier, true);

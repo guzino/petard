@@ -340,9 +340,9 @@ pub fn draw_index_list(
     if list_keys_free(ui.ctx()) {
         let (up, down, enter) = ui.input_mut(|i| {
             (
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                consume_plain_key(i, egui::Key::ArrowUp),
+                consume_plain_key(i, egui::Key::ArrowDown),
+                consume_plain_key(i, egui::Key::Enter),
             )
         });
         let step = i32::from(down) - i32::from(up);
@@ -358,6 +358,16 @@ pub fn draw_index_list(
     }
 
     picked
+}
+
+/// Consumes a press of `key` held with no modifiers. `consume_key` alone lets Shift through,
+/// and Shift+Arrow means "extend the selection" elsewhere, so it is left alone here.
+fn consume_plain_key(i: &mut egui::InputState, key: egui::Key) -> bool {
+    let plain = i.events.iter().any(|e| {
+        matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. }
+            if *k == key && modifiers.is_none())
+    });
+    plain && i.consume_key(egui::Modifiers::NONE, key)
 }
 
 /// Arrow keys and Enter belong to the list unless a focused widget (a text field, a button
@@ -1161,8 +1171,21 @@ mod tests {
         );
         assert_eq!(state.selected, Some(sel_item(&item.id)));
 
-        // Down then Up returns to the row; Enter opens it.
+        // Shift+Arrow and Shift+Enter are not the list's.
         run(Vec::new(), &mut state);
+        let shifted = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        run(vec![shifted(egui::Key::ArrowDown)], &mut state);
+        assert_eq!(state.selected, Some(sel_item(&item.id)), "Shift+Down waits");
+        let (_, _, picked) = run(vec![shifted(egui::Key::Enter)], &mut state);
+        assert!(!picked, "Shift+Enter opens nothing");
+
+        // Down then Up returns to the row; Enter opens it.
         run(vec![key(egui::Key::ArrowDown)], &mut state);
         let moved = state.selected.clone();
         assert_ne!(moved, Some(sel_item(&item.id)), "Down moves the selection");
