@@ -2393,7 +2393,19 @@ impl DebugSession {
             write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
             return Ok(());
         }
-        let status = self.single_step_task(tid)?;
+        let mut status = self.single_step_task(tid)?;
+        // A signal sent to the target (kill, SIGPIPE, SIGUSR1) can stop the step-off
+        // before the instruction runs. Hold it so this `continue` reports it, the way
+        // `stop_other_tasks` holds one, and finish the step-off: delivering it silently
+        // would hide it from the agent for good.
+        if let WaitStatus::Stopped(_, sig) = status {
+            if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                if threads::report_during_step_off(sig) && t.held.is_none() {
+                    t.held = Some(status);
+                    status = self.single_step_task(tid)?;
+                }
+            }
+        }
         match status {
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) if tid == pid.as_raw() => {
                 self.note_process_gone(pid, &status);
@@ -2405,7 +2417,8 @@ impl DebugSession {
                 }
             }
             WaitStatus::Stopped(_, sig) => {
-                // A real signal during the step-off (SIGSEGV) is delivered on resume.
+                // A fault raised by the stepped instruction itself (SIGSEGV), a
+                // pass-through signal, or a second signal is delivered on resume.
                 if let Some(d) = threads::deliverable(sig) {
                     if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                         t.deliver = Some(d);

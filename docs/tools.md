@@ -10,6 +10,8 @@ Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `contin
 
 `continue` resumes by itself past `action: "log"` hits and false conditions. It hands back after 100,000 such hits or 120 s with `stop_reason.kind = "log_limit"`. That stop is not a breakpoint hit: `breakpoint_id` is `null` and there is no `watch`, and `logged` carries `cap` (`"hits"` or `"time"`) and `last_resumed_breakpoint_id`. Call `continue` again to keep going.
 
+A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `continue` with `kind = "signal"`, also when it lands while a thread is being stepped off a breakpoint; the next `continue` delivers it. Child, timer and window signals (SIGCHLD, SIGWINCH, SIGURG, SIGALRM, SIGPROF, SIGVTALRM, SIGIO, SIGPWR) pass through without a stop, so they cannot be used to wake a running `continue`.
+
 ## set_breakpoint / remove_breakpoint / breakpoint_limits
 
 ```json

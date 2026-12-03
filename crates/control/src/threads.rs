@@ -149,6 +149,18 @@ pub fn deliverable(sig: Signal) -> Option<Signal> {
     (!matches!(sig, Signal::SIGTRAP | Signal::SIGSTOP)).then_some(sig)
 }
 
+/// A signal that stopped the step-off of a re-armed breakpoint and must be reported
+/// as its own stop: sent to the target, not raised by the stepped instruction
+/// (retrying the step would fault again) and not one passed through silently.
+pub fn report_during_step_off(sig: Signal) -> bool {
+    deliverable(sig).is_some()
+        && !pass_silently(sig)
+        && !matches!(
+            sig,
+            Signal::SIGSEGV | Signal::SIGBUS | Signal::SIGILL | Signal::SIGFPE
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +200,27 @@ mod tests {
         assert_eq!(deliverable(Signal::SIGSEGV), Some(Signal::SIGSEGV));
         assert!(pass_silently(Signal::SIGCHLD));
         assert!(!pass_silently(Signal::SIGSEGV));
+    }
+
+    #[test]
+    fn only_sent_signals_are_reported_from_a_step_off() {
+        for sig in [
+            Signal::SIGPIPE,
+            Signal::SIGUSR1,
+            Signal::SIGHUP,
+            Signal::SIGTERM,
+        ] {
+            assert!(report_during_step_off(sig), "{sig:?}");
+        }
+        for sig in [
+            Signal::SIGTRAP,
+            Signal::SIGSTOP,
+            Signal::SIGWINCH,
+            Signal::SIGCHLD,
+            Signal::SIGSEGV,
+            Signal::SIGBUS,
+        ] {
+            assert!(!report_during_step_off(sig), "{sig:?}");
+        }
     }
 }

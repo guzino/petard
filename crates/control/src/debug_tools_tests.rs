@@ -347,6 +347,53 @@ async fn breakpoints_and_steps_in_worker_threads_then_clean_exit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_sent_during_breakpoint_step_off_is_reported() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = threads_state("debug-step-off-signal").await;
+    let launched = tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let tid = hit["stop_reason"]["tid"].as_i64().unwrap() as i32;
+
+    // Queued while the thread sits on the breakpoint, the signal is taken on the very
+    // next resume: the single step that moves it off the restored `bump` instruction.
+    let r = unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, libc::SIGUSR1) };
+    assert_eq!(r, 0, "tgkill");
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(
+        reason["kind"], "signal",
+        "reported, not delivered silently: {stop}"
+    );
+    assert_eq!(reason["signal"], "SIGUSR1", "{stop}");
+    assert_eq!(reason["tid"].as_i64(), Some(tid as i64), "{stop}");
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(
+        Some(rip),
+        bp["addr"].as_u64(),
+        "the step-off finished, so this thread does not hit the breakpoint again"
+    );
+
+    // Continuing delivers it: SIGUSR1's default action ends the target (the other
+    // worker may still hit `bump` first).
+    let mut gone = cont(&state).await;
+    if gone["stop_reason"]["kind"] == "breakpoint" {
+        assert_ne!(
+            gone["stop_reason"]["tid"].as_i64(),
+            Some(tid as i64),
+            "{gone}"
+        );
+        gone = cont(&state).await;
+    }
+    assert_eq!(gone["stop_reason"]["kind"], "signaled", "{gone}");
+    assert_eq!(gone["stop_reason"]["signal"], "SIGUSR1", "{gone}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, _root) = threads_state("debug-threads-watch").await;
