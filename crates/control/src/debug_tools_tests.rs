@@ -378,7 +378,7 @@ async fn type_layout_reads_struct_fields_by_name() {
     let layout = tool(
         &state,
         "type_layout",
-        json!({ "type": "pair", "addr": "g_pair" }),
+        json!({ "type": "pair", "addr": "g_pair", "detail": true }),
     )
     .await;
     let m = layout["members"].as_array().unwrap();
@@ -391,6 +391,24 @@ async fn type_layout_reads_struct_fields_by_name() {
     assert_eq!(field("b")["value"], 2);
     assert_eq!(field("c")["type"], "unsigned char[3]");
     assert_eq!(field("c")["size"], 3);
+    assert_eq!(layout["member_count"], 3, "{layout}");
+    // #320: compact lines by default, and `fields` narrows a large struct.
+    let compact = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "pair", "addr": "g_pair", "fields": ["B"] }),
+    )
+    .await;
+    let lines = compact["members"].as_array().unwrap();
+    assert_eq!(lines.len(), 1, "{compact}");
+    let line = lines[0].as_str().unwrap();
+    assert!(
+        line.starts_with("+0x8 b: ") && line.ends_with(" = 2"),
+        "{compact}"
+    );
+    assert!(line.contains(" @0x"), "{compact}");
+    assert_eq!(compact["member_count"], 3);
+    assert_eq!(compact["members_filtered_out"], 2);
     let missing = call_tool("type_layout", json!({ "type": "nope" }), &state).await;
     assert!(missing.unwrap_err().to_string().contains("no struct"));
 }

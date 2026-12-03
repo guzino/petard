@@ -1141,15 +1141,31 @@ impl DebugSession {
 
     /// `type_layout`: a struct's DWARF members; with `addr`, each member's address and
     /// (for scalars up to 8 bytes) its current value.
-    pub fn type_layout(&mut self, name: &str, addr: Option<u64>) -> Result<serde_json::Value> {
+    ///
+    /// `fields` keeps only members whose name contains one of the given substrings (case
+    /// ignored), so one field of a large struct can be read without the rest (#320).
+    /// Members are one line each (`+0x8 b: long [8] @0x55d0… = 2`) unless `detail`.
+    pub fn type_layout(
+        &mut self,
+        name: &str,
+        addr: Option<u64>,
+        fields: &[String],
+        detail: bool,
+    ) -> Result<serde_json::Value> {
         let resolver = self.resolver()?;
         let path = resolver
             .main_module_path()
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
         let (resolved, size, members) = crate::symbols::type_layout(&path, name)?;
+        let total = members.len();
+        let wanted: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
         let tid = self.current_tid().ok();
         let members: Vec<Value> = members
             .into_iter()
+            .filter(|m| {
+                let n = m.name.to_lowercase();
+                wanted.is_empty() || wanted.iter().any(|w| n.contains(w.as_str()))
+            })
             .map(|m| {
                 let mut v = serde_json::json!({
                     "name": m.name,
@@ -1174,16 +1190,26 @@ impl DebugSession {
                         }
                     }
                 }
-                v
+                if detail {
+                    v
+                } else {
+                    serde_json::json!(member_line(&v))
+                }
             })
             .collect();
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "type": resolved,
             "size": size,
             "module": path,
             "addr": addr,
+            "member_count": total,
             "members": members,
-        }))
+        });
+        if !wanted.is_empty() {
+            out["fields"] = serde_json::json!(fields);
+            out["members_filtered_out"] = serde_json::json!(total - members.len());
+        }
+        Ok(out)
     }
 
     /// `hit_summary`: logged hits grouped by breakpoint, source line and thread.
@@ -3205,4 +3231,29 @@ pub(crate) mod tests {
         g.forget(7);
         assert!(g.lock().stale.is_empty());
     }
+}
+
+/// One `type_layout` member as a line: `+0x8 b: long [8] @0x55d0… = 2`, with
+/// `bits a..b` for bitfields; address and value appear only when an instance was given.
+fn member_line(m: &Value) -> String {
+    let mut s = format!(
+        "+0x{:x} {}: {}",
+        m["offset"].as_u64().unwrap_or(0),
+        m["name"].as_str().unwrap_or("?"),
+        m["type"].as_str().unwrap_or("?"),
+    );
+    if let Some(n) = m["size"].as_u64() {
+        s.push_str(&format!(" [{n}]"));
+    }
+    if let Some(bits) = m["bit_size"].as_u64() {
+        let from = m["bit_offset"].as_u64().unwrap_or(0);
+        s.push_str(&format!(" bits {from}..{}", from + bits));
+    }
+    if let Some(at) = m["addr_hex"].as_str() {
+        s.push_str(&format!(" @{at}"));
+    }
+    if let Some(v) = m["value"].as_u64() {
+        s.push_str(&format!(" = {v}"));
+    }
+    s
 }
