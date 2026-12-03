@@ -334,6 +334,33 @@
       "name": "lookup_symbol"
     },
     {
+      "description": "Decode x86-64 instructions in the live target (Intel syntax). addr takes an address, symbol, symbol+off or file:line. Each instruction has addr_hex, bytes, text, symbol+offset (at), the source line where it changes, branch targets with their symbol, and the breakpoint id where one is set; breakpoint bytes are masked back to the original instruction and the current pc is flagged. Give count (default 16) or a byte range (bytes).",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "bytes": {
+            "description": "Decode every instruction in this many bytes instead of count (max 8192).",
+            "type": "integer"
+          },
+          "count": {
+            "default": 16,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
+      },
+      "name": "disassemble"
+    },
+    {
       "description": "Tail of the launched target's captured stdout and stderr (also after it exits).",
       "inputSchema": {
         "properties": {

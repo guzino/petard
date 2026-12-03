@@ -1742,7 +1742,8 @@ pub fn system_prompt(
          - Control: set_breakpoint (an address, symbol, symbol+off or file:line; \
          kind=watch_write/watch_rw for data watchpoints), continue, step/step_over, stop\n\
          - State: get_regs/set_regs, read_memory/write_memory, maps, evaluate, \
-         backtrace, lookup_symbol (symbol <-> address, PIE base applied), read_output \
+         backtrace, lookup_symbol (symbol <-> address, PIE base applied), disassemble \
+         (instructions with bytes, symbol+off and source lines), read_output \
          (the launched target's stdout/stderr)\n\
          - Workspace: workspace_list/read/write (paths relative to project root)\n\
          - Web: web_fetch (read public HTTP/HTTPS URLs)\n\
@@ -1978,6 +1979,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "runtime_info"
             | "backtrace"
             | "lookup_symbol"
+            | "disassemble"
             | "read_output"
             | "select_thread"
             | "hit_summary"
@@ -2001,6 +2003,7 @@ pub fn is_parallel_safe_tool(name: &str) -> bool {
             | "runtime_info"
             | "backtrace"
             | "lookup_symbol"
+            | "disassemble"
             | "read_output"
             | "type_layout"
             | "hit_summary"

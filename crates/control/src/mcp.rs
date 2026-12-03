@@ -460,6 +460,19 @@ pub fn tool_schemas() -> Value {
             }
         },
         {
+            "name": "disassemble",
+            "description": "Decode x86-64 instructions in the live target (Intel syntax). addr takes an address, symbol, symbol+off or file:line. Each instruction has addr_hex, bytes, text, symbol+offset (at), the source line where it changes, branch targets with their symbol, and the breakpoint id where one is set; breakpoint bytes are masked back to the original instruction and the current pc is flagged. Give count (default 16) or a byte range (bytes).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line" },
+                    "count": { "type": "integer", "default": 16 },
+                    "bytes": { "type": "integer", "description": "Decode every instruction in this many bytes instead of count (max 8192)." }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
             "name": "read_output",
             "description": "Tail of the launched target's captured stdout and stderr (also after it exits).",
             "inputSchema": {
@@ -1029,6 +1042,12 @@ pub(crate) async fn call_tool_with_meta(
                     .ok_or_else(|| anyhow::anyhow!("query required"))?;
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
                 app.session.lookup_symbol(query, limit)
+            }
+            "disassemble" => {
+                let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(16) as usize;
+                let bytes = args.get("bytes").and_then(|v| v.as_u64()).map(|n| n as usize);
+                app.session.disassemble(addr, count, bytes)
             }
             "read_output" => {
                 let max = args

@@ -8,6 +8,7 @@
 
 mod debug;
 mod diff_engine;
+mod disasm;
 mod eval;
 mod events;
 mod host_routes;

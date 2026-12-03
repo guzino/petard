@@ -1511,6 +1511,131 @@ impl DebugSession {
         }))
     }
 
+    /// `disassemble` (#311): decode `count` instructions from `addr`, or every instruction in
+    /// the next `byte_len` bytes. Software breakpoints are masked back to their original byte
+    /// and flagged; each instruction carries `symbol+offset`, a source line where it changes,
+    /// and its branch target's symbol.
+    pub fn disassemble(
+        &mut self,
+        addr: u64,
+        count: usize,
+        byte_len: Option<usize>,
+    ) -> Result<serde_json::Value> {
+        const MAX_INSNS: usize = 512;
+        const MAX_BYTES: usize = 8192;
+        let pid = self.require_live_pid()?;
+        let slot = self.active_slot()?;
+        let mut shadow = std::collections::BTreeMap::new();
+        let mut bp_ids = HashMap::new();
+        for bp in slot.breakpoints.values() {
+            if let Some(original) = bp.original {
+                shadow.insert(bp.addr, original);
+            }
+            bp_ids.insert(bp.addr, bp.id);
+        }
+        let (max, window) = match byte_len {
+            Some(n) => (MAX_INSNS, n.clamp(1, MAX_BYTES)),
+            None => {
+                let c = count.clamp(1, MAX_INSNS);
+                (c, (c * crate::disasm::MAX_INSN_LEN).min(MAX_BYTES))
+            }
+        };
+        let regions = memory::read_regions(pid.as_raw())?;
+        let chunk = crate::memory::source::ProcPtraceSource::read(
+            pid.as_raw(),
+            addr,
+            window,
+            &regions,
+            &shadow,
+        );
+        // Decode only up to the first unreadable byte.
+        let readable = chunk
+            .holes
+            .iter()
+            .map(|h| h.addr.saturating_sub(addr) as usize)
+            .min()
+            .unwrap_or(chunk.bytes.len())
+            .min(chunk.bytes.len());
+        if readable == 0 {
+            bail!("0x{addr:x} is not readable in pid {}", pid.as_raw());
+        }
+        let insns = crate::disasm::decode(&chunk.bytes[..readable], addr, max);
+        let pc = self
+            .current_tid()
+            .ok()
+            .and_then(|tid| get_user_regs(tid).ok())
+            .and_then(|r| r.get("rip").and_then(Value::as_u64));
+        let resolver = self.resolver()?;
+        let mut last_line: Option<(Option<String>, Option<u32>)> = None;
+        let mut out = Vec::with_capacity(insns.len());
+        for i in &insns {
+            let loc = resolver.locate(i.addr);
+            let mut row = serde_json::json!({
+                "addr_hex": format!("0x{:x}", i.addr),
+                "bytes": i.bytes_hex(),
+                "text": i.text,
+            });
+            if let Some(l) = &loc {
+                row["at"] = Value::from(match &l.symbol {
+                    Some(sym) if l.offset == 0 => sym.clone(),
+                    Some(sym) => format!("{sym}+0x{:x}", l.offset),
+                    None => format!("+0x{:x}", l.offset),
+                });
+                let line = (l.file.clone(), l.line);
+                if line.1.is_some() && last_line.as_ref() != Some(&line) {
+                    row["source"] = Value::from(format!(
+                        "{}:{}",
+                        l.file
+                            .as_deref()
+                            .map(crate::symbols::short_path)
+                            .unwrap_or_default(),
+                        l.line.unwrap_or(0)
+                    ));
+                }
+                last_line = Some(line);
+            }
+            if let Some(target) = i.target {
+                row["target"] = Value::from(
+                    resolver
+                        .locate(target)
+                        .map(|t| match &t.symbol {
+                            Some(sym) if t.offset == 0 => format!("0x{target:x} <{sym}>"),
+                            Some(sym) => format!("0x{target:x} <{sym}+0x{:x}>", t.offset),
+                            None => format!("0x{target:x}"),
+                        })
+                        .unwrap_or_else(|| format!("0x{target:x}")),
+                );
+            }
+            if let Some(flow) = i.flow {
+                row["flow"] = Value::from(flow);
+            }
+            if let Some(id) = bp_ids.get(&i.addr) {
+                row["breakpoint"] = Value::from(*id);
+            }
+            if pc == Some(i.addr) {
+                row["pc"] = Value::from(true);
+            }
+            if i.invalid {
+                row["invalid"] = Value::from(true);
+            }
+            out.push(row);
+        }
+        let next = insns
+            .last()
+            .map(|i| i.addr + i.bytes.len() as u64)
+            .unwrap_or(addr);
+        Ok(serde_json::json!({
+            "pid": pid.as_raw(),
+            "addr_hex": format!("0x{addr:x}"),
+            "instructions": out,
+            "count": insns.len(),
+            "next_addr_hex": format!("0x{next:x}"),
+            "masked_breakpoints": chunk.masked.len(),
+            "truncated_at_unreadable": readable < chunk.bytes.len(),
+            "note": "Breakpoint bytes are shown as the original instruction. To patch, write the new encoding with write_memory at addr_hex and disassemble again to check it.",
+        }))
+    }
+
     /// Unwind the active thread's stack: `.eh_frame` rules where the module has them,
     /// frame pointers otherwise.
     ///

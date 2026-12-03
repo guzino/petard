@@ -624,3 +624,70 @@ async fn hit_logs_stay_with_their_target_across_select_target() {
     assert_eq!(b_log["pid"], b_pid, "{b_log}");
     assert_eq!(b_log["total_hits"], 0, "{b_log}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-disassemble");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "fixture", "cwd": root.display().to_string() }),
+    )
+    .await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "middle" })).await;
+    let bp_id = bp["id"].as_u64().expect("breakpoint id");
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    let dis = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "middle", "count": 12 }),
+    )
+    .await;
+    let insns = dis["instructions"].as_array().unwrap();
+    assert_eq!(insns.len(), 12, "{dis}");
+    // The int3 at `middle` reads back as the real first instruction, flagged.
+    let first = &insns[0];
+    assert_eq!(first["at"], "middle", "{dis}");
+    assert_eq!(first["text"], "push rbp", "{dis}");
+    assert_eq!(first["breakpoint"].as_u64(), Some(bp_id), "{dis}");
+    assert_eq!(first["pc"], true, "stopped on it: {dis}");
+    assert_eq!(text(&first["source"]), "projects/p1/fixture.c:6", "{dis}");
+    // `middle` calls `leaf`: the call's target is symbolized.
+    let call = insns
+        .iter()
+        .find(|i| i["flow"] == "call")
+        .unwrap_or_else(|| panic!("a call in middle: {dis}"));
+    assert!(text(&call["target"]).ends_with("<leaf>"), "{call}");
+    assert!(text(&insns[1]["at"]).starts_with("middle+0x"), "{dis}");
+
+    // A breakpoint not yet hit still holds its int3 in memory; it reads back masked.
+    let leaf_bp = tool(&state, "set_breakpoint", json!({ "addr": "leaf" })).await;
+    let at_leaf = tool(&state, "disassemble", json!({ "addr": "leaf", "count": 2 })).await;
+    assert_eq!(at_leaf["masked_breakpoints"], 1, "{at_leaf}");
+    assert_eq!(at_leaf["instructions"][0]["text"], "push rbp", "{at_leaf}");
+    assert_eq!(
+        at_leaf["instructions"][0]["breakpoint"], leaf_bp["id"],
+        "{at_leaf}"
+    );
+    assert!(at_leaf["instructions"][0].get("pc").is_none(), "{at_leaf}");
+
+    // A byte range decodes every instruction inside it.
+    let ranged = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "middle", "bytes": 4 }),
+    )
+    .await;
+    let ranged = ranged["instructions"].as_array().unwrap();
+    assert!(!ranged.is_empty() && ranged.len() <= 4, "{ranged:?}");
+    let unmapped = call_tool("disassemble", json!({ "addr": 16 }), &state).await;
+    assert!(unmapped.unwrap_err().to_string().contains("not readable"));
+}
