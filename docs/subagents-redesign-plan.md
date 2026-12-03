@@ -60,16 +60,16 @@ What they all share, and Petard should copy:
   - **Foreground:** the tool call blocks until the worker finishes and **its report is the tool result**. The coordinator can't duplicate the work in the meantime (fixes #5). Several `spawn_agent` calls in one round run in parallel and all block together, which is how Claude Code and Cursor do parallel workers.
   - **Background:** the call returns `{agent_id, status:"running"}` at once. When the worker finishes, the host **injects its report** into the coordinator's next round as a `[worker report]` message. Nobody polls.
 - **`wait_agents`** stays for background workers. A timeout returns `{status:"running", rounds_used, last_activity}` and **never cancels** (fixes #1). The default wait becomes "until done".
-- **Turn end:** the coordinator's turn can't close while a background worker is running. The host waits for it and injects the report, so the final answer includes it (fixes #6). An explicit user Stop still cancels everything.
+- **Turn end:** the coordinator's turn can't close while a background worker is running. The host waits for it and injects the report, so the final answer includes it (fixes #6). An explicit user Stop still cancels everything, with one grace period shared by all workers to write partial reports. If a turn closes with workers still running anyway, they are stopped the same way, their partial reports stay in their worker cards, and the reply names them.
 - **`cancel_agent`** stays the only way the coordinator kills a worker, and it still returns a partial report (§3.3).
 
 ### 3.2 Budgets: run to completion, with real safety nets instead of a round count
 - **Remove per-role round budgets:** drop `default_max_rounds`, the `max_rounds` argument and the wrap-up warnings at N−3. The worker ends when it replies without tool calls (fixes #2).
 - **Safety nets:**
   - **Context compaction:** at about 60% of the model window, older tool results are summarized in place (§3.4). This is the main limit, as in Claude Code.
-  - **Stall detector:** the worker is stopped with a partial report when it makes 3 consecutive rounds of identical tool calls, or 6 rounds that add no new file, line range, command or evidence. This catches "burning tokens for nothing" by measuring progress, not a count.
+  - **Stall detector:** the worker is stopped with a partial report when it makes 3 consecutive rounds of identical tool calls, or 6 rounds that add no new file, line range, command or evidence. A call counts as repeated only when its arguments **and its result** repeat (timings and timestamps ignored), so re-running a build, test or terminal command that prints something new is progress. Calls that change the target or the workspace reset it. On the coordinator, orchestration calls (`spawn_agent`, `wait_agents`, `cancel_agent`, `handoff_debugger_lease`) are not counted: waiting on workers is not looping. This catches "burning tokens for nothing" by measuring progress, not a count.
   - **High ceiling:** `PETARD_WORKER_MAX_ROUNDS`, default 200, purely as a runaway guard. When reached, the worker reports partial and can be resumed.
-  - **Token ceiling per worker:** `PETARD_WORKER_MAX_TOKENS`, default 3M input tokens. It is shown in the UI and also yields a partial result.
+  - **Context ceiling per worker call:** `PETARD_WORKER_MAX_CONTEXT_TOKENS`, default 600k input tokens for one call, until compaction lands. Total input tokens are reported (`prompt_tokens`) but not capped: every round re-sends the context, so a total cap grows with the square of the rounds and would act as a round budget again. Reaching the ceiling yields a partial result.
 - **Coordinator turn:** the same approach replaces the turn-level 128-round cap, using compaction, the stall detector and a high ceiling.
 
 ### 3.3 Never lose a worker's work
@@ -149,6 +149,6 @@ Each step is shippable alone. Steps 1–3 fix most of the waste. Step 4 is the t
 
 ## 5. Open questions
 - **Default worker model:** keep fast for researcher/verifier? Gemini fast is `gemini-4-neon`, the same as the primary model today.
-- **Ceiling defaults:** 200 rounds and 3M tokens per worker are first guesses; tune after the first runs.
+- **Ceiling defaults:** 200 rounds and a 600k-token context per worker call are first guesses; tune after the first runs.
 - **User-defined agent files:** should a project be able to define its own worker types (as in `.claude/agents/`, `.cursor/agents/`), or is that out of scope for now?
 - **`@role` scope:** should a human-started worker report only to the human, or also to the coordinator (default in this plan: both, via the `[user → agent]` note)?

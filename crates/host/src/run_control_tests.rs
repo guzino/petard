@@ -4793,3 +4793,39 @@ async fn turn_waits_for_background_workers_and_delivers_their_reports() {
         "{last}"
     );
 }
+
+// Polling `wait_agents` with the same arguments is waiting, not looping: the turn stall
+// detector must not warn about it or close the turn.
+#[tokio::test]
+async fn polling_wait_agents_is_not_a_stall() {
+    let coord = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&coord);
+    let (reply, bodies) = capture(Arc::new(move |_idx, raw: &str| {
+        if is_worker_call(raw) {
+            return text_reply("WORKER-FINDING: done");
+        }
+        match c.fetch_add(1, Ordering::SeqCst) {
+            0 => tool_reply(&[(
+                "spawn_agent",
+                json!({ "role": "researcher", "task": "audit evmap", "background": true }),
+            )]),
+            1..=6 => tool_reply(&[(
+                "wait_agents",
+                json!({ "agent_ids": ["researcher-1"], "timeout_secs": 1 }),
+            )]),
+            _ => text_reply("Final answer after polling."),
+        }
+    }));
+    let r = rig(reply, false, false).await;
+    r.start("find the bug").await;
+    r.finished().await;
+    assert_eq!(last_assistant(&r).await.0, "Final answer after polling.");
+    let coord_bodies = coordinator_bodies(&bodies.lock().unwrap());
+    assert_eq!(coord_bodies.len(), 8, "every poll round ran");
+    assert!(
+        coord_bodies
+            .iter()
+            .all(|b| !b.contains("You are not making progress")),
+        "no stall warning for polling"
+    );
+}

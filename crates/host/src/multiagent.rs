@@ -32,8 +32,10 @@ pub const MAX_CONCURRENT_WORKERS: usize = 4;
 /// Runaway guard on worker rounds. A worker normally stops by answering; the stall
 /// detector and this ceiling only end a run that never does. See [`worker_max_rounds`].
 pub const DEFAULT_WORKER_MAX_ROUNDS: u32 = 200;
-/// Runaway guard on a worker's total input tokens. See [`worker_max_prompt_tokens`].
-pub const DEFAULT_WORKER_MAX_PROMPT_TOKENS: u64 = 3_000_000;
+/// Guard on the size of one worker model call (its input tokens), until worker context
+/// compaction lands. Total tokens are reported, not capped: every round re-sends the
+/// context, so a total cap would act as a round budget. See [`worker_max_context_tokens`].
+pub const DEFAULT_WORKER_MAX_CONTEXT_TOKENS: u64 = 600_000;
 /// When this many rounds are left before the ceiling, a worker is told to start wrapping up.
 const WORKER_WRAP_UP_ROUNDS: u32 = 3;
 
@@ -468,6 +470,24 @@ impl MultiAgentRegistry {
             a.stop_reason = Some(stop_reason.to_string());
             a.partial = partial;
             a.prompt_tokens = prompt_tokens;
+        }
+    }
+
+    /// Marks a worker the turn end had to abort before it could report. Keeps its rounds.
+    pub fn mark_stopped_without_report(&mut self, agent_id: &str, summary: &str) {
+        self.release_workspace_write(agent_id);
+        if let Some(a) = self.agents.iter_mut().find(|a| a.agent_id == agent_id) {
+            if matches!(
+                a.status,
+                AgentRunStatus::Running | AgentRunStatus::WaitingGate
+            ) {
+                a.status = AgentRunStatus::Cancelled;
+                a.active_tool = None;
+                a.finished_at_ms = Some(now_ms());
+                a.summary = Some(summary.to_string());
+                a.stop_reason = Some("turn_end".into());
+                a.partial = true;
+            }
         }
     }
 
@@ -1037,7 +1057,7 @@ enum WorkerExit {
     Stalled(String),
     /// The runaway round ceiling was reached.
     RoundCeiling(u32),
-    /// The input-token ceiling was reached.
+    /// One call's context reached the input-token ceiling.
     TokenCeiling(u64),
     /// A model or transport error ended the run.
     Failed(String),
@@ -1067,7 +1087,7 @@ impl WorkerExit {
                 format!("Stopped: reached the {n}-round safety ceiling.")
             }
             WorkerExit::TokenCeiling(n) => {
-                format!("Stopped: reached the {n}-input-token safety ceiling.")
+                format!("Stopped: its context reached the {n}-token safety ceiling.")
             }
             WorkerExit::Failed(e) => format!("Stopped: {e}"),
         }
@@ -1087,7 +1107,10 @@ impl WorkerExit {
 struct WorkerProgress {
     messages: Vec<ChatMsg>,
     rounds_used: u32,
+    /// Input tokens over all calls (reported).
     prompt_tokens: u64,
+    /// Input tokens of the latest call: the size of the context (capped).
+    last_prompt_tokens: u64,
     touched_files: Vec<String>,
     evidence_node_ids: Vec<String>,
     /// One line per tool call: `name target -> ok|error`.
@@ -1180,13 +1203,14 @@ pub fn worker_max_rounds() -> u32 {
         .unwrap_or(DEFAULT_WORKER_MAX_ROUNDS)
 }
 
-/// The ceiling on a worker's total input tokens. `PETARD_WORKER_MAX_TOKENS` overrides it.
-pub fn worker_max_prompt_tokens() -> u64 {
-    std::env::var("PETARD_WORKER_MAX_TOKENS")
+/// The ceiling on one worker call's input tokens. `PETARD_WORKER_MAX_CONTEXT_TOKENS`
+/// overrides it.
+pub fn worker_max_context_tokens() -> u64 {
+    std::env::var("PETARD_WORKER_MAX_CONTEXT_TOKENS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or(DEFAULT_WORKER_MAX_PROMPT_TOKENS)
+        .unwrap_or(DEFAULT_WORKER_MAX_CONTEXT_TOKENS)
 }
 
 /// Tools that change the debug target or the workspace. After one of them, earlier reads
@@ -1218,6 +1242,36 @@ fn changes_state(tool: &str) -> bool {
     )
 }
 
+/// A hash of a tool result for the stall detector, ignoring fields that change on every
+/// call (timings, timestamps, sequence numbers), so only a real change in content counts.
+pub fn result_fingerprint(result: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn volatile(key: &str) -> bool {
+        key.ends_with("_ms")
+            || key.ends_with("_ns")
+            || key.ends_with("_at")
+            || matches!(
+                key,
+                "ts" | "timestamp" | "time" | "elapsed" | "duration" | "took" | "seq" | "epoch"
+            )
+    }
+    fn strip(v: &Value) -> Value {
+        match v {
+            Value::Object(m) => Value::Object(
+                m.iter()
+                    .filter(|(k, _)| !volatile(k))
+                    .map(|(k, v)| (k.clone(), strip(v)))
+                    .collect(),
+            ),
+            Value::Array(a) => Value::Array(a.iter().map(strip).collect()),
+            other => other.clone(),
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    strip(result).to_string().hash(&mut h);
+    h.finish()
+}
+
 /// What the stall detector concluded about one round of tool calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StallVerdict {
@@ -1246,18 +1300,20 @@ impl StallDetector {
     /// Rounds in a row whose calls were all made before.
     pub const STALE_ROUNDS: u32 = 6;
 
-    fn signature(name: &str, args: &Value) -> String {
-        format!("{name} {args}")
+    fn signature(name: &str, args: &Value, result: u64) -> String {
+        format!("{name} {args} #{result:016x}")
     }
 
-    /// Feeds one round's tool calls (name, args).
+    /// Feeds one round's tool calls: (name, args, [`result_fingerprint`] of the result).
+    /// A call that returns something new is progress even when its arguments repeat, so
+    /// re-running a build or a log command after a change is never a stall.
     pub fn observe<'a>(
         &mut self,
-        calls: impl IntoIterator<Item = (&'a str, &'a Value)>,
+        calls: impl IntoIterator<Item = (&'a str, &'a Value, u64)>,
     ) -> StallVerdict {
         let mut round: Vec<String> = calls
             .into_iter()
-            .map(|(n, a)| Self::signature(n, a))
+            .map(|(n, a, r)| Self::signature(n, a, r))
             .collect();
         if round.is_empty() {
             return StallVerdict::Progress;
@@ -1309,7 +1365,7 @@ impl StallDetector {
         } else {
             self.warned = true;
             StallVerdict::Warn(format!(
-                "You are not making progress: {why}. Those results will not change. \
+                "You are not making progress: {why}, with the same results. \
                  Either try a different approach (another file, command or hypothesis), \
                  or stop calling tools and report your findings now."
             ))
@@ -1487,7 +1543,7 @@ async fn drive_worker(
             None
         }
     };
-    let max_tokens = worker_max_prompt_tokens();
+    let max_context = worker_max_context_tokens();
     let mut stall = StallDetector::default();
 
     let mut client = match turn::mcp_handshake(control, worker_cancel).await {
@@ -1506,8 +1562,8 @@ async fn drive_worker(
         if p.rounds_used >= max_rounds {
             return WorkerExit::RoundCeiling(max_rounds);
         }
-        if p.prompt_tokens >= max_tokens {
-            return WorkerExit::TokenCeiling(max_tokens);
+        if p.last_prompt_tokens >= max_context {
+            return WorkerExit::TokenCeiling(max_context);
         }
         p.rounds_used += 1;
         let rounds_used = p.rounds_used;
@@ -1546,7 +1602,8 @@ async fn drive_worker(
             }
         };
         if let Some(u) = outcome.usage.as_ref() {
-            p.prompt_tokens = p.prompt_tokens.saturating_add(u64::from(u.prompt_tokens));
+            p.last_prompt_tokens = u64::from(u.prompt_tokens);
+            p.prompt_tokens = p.prompt_tokens.saturating_add(p.last_prompt_tokens);
         }
 
         let tool_calls = provider::extract_tool_calls(&outcome.message);
@@ -1575,8 +1632,8 @@ async fn drive_worker(
         if text.is_some() {
             p.last_note = text;
         }
-        let verdict = stall.observe(tool_calls.iter().map(|(_, n, a, _)| (n.as_str(), a)));
         p.messages.push(outcome.message);
+        let mut observed: Vec<(String, Value, u64)> = Vec::with_capacity(tool_calls.len());
 
         for (call_id, name, args, _extra) in tool_calls {
             if let Some(exit) = cancel_exit() {
@@ -1681,6 +1738,7 @@ async fn drive_worker(
             };
 
             let ok = result.get("ok").and_then(Value::as_bool) != Some(false);
+            observed.push((name.clone(), args.clone(), result_fingerprint(&result)));
             let target = activity_target(&args);
             p.activity.push(format!(
                 "{name}{}{} -> {}",
@@ -1688,7 +1746,10 @@ async fn drive_worker(
                 target,
                 if ok { "ok" } else { "error" }
             ));
-            if matches!(name.as_str(), "workspace_write" | "workspace_patch") && ok {
+            // Only a write that reports success counts as a file written.
+            if matches!(name.as_str(), "workspace_write" | "workspace_patch")
+                && result.get("ok").and_then(Value::as_bool) == Some(true)
+            {
                 if let Some(path) = args.get("path").and_then(Value::as_str) {
                     if !p.touched_files.iter().any(|x| x == path) {
                         p.touched_files.push(path.to_string());
@@ -1724,7 +1785,7 @@ async fn drive_worker(
             p.messages.push(ChatMsg::tool_result(id, content));
         }
 
-        match verdict {
+        match stall.observe(observed.iter().map(|(n, a, r)| (n.as_str(), a, *r))) {
             StallVerdict::Progress => {}
             StallVerdict::Warn(note) => p.messages.push(ChatMsg::user(note)),
             StallVerdict::Stalled(why) => return WorkerExit::Stalled(why),
@@ -1793,7 +1854,7 @@ mod tests {
     #[test]
     fn workers_have_no_round_budget_only_a_high_ceiling() {
         const { assert!(DEFAULT_WORKER_MAX_ROUNDS >= 200) };
-        const { assert!(DEFAULT_WORKER_MAX_PROMPT_TOKENS >= 1_000_000) };
+        const { assert!(DEFAULT_WORKER_MAX_CONTEXT_TOKENS >= 200_000) };
         let defs = orchestration_tool_defs();
         let def = |name: &str| {
             defs.iter()
@@ -1831,7 +1892,7 @@ mod tests {
     fn stall_detector_warns_then_stops_on_identical_rounds() {
         let mut d = StallDetector::default();
         let args = json!({ "path": "util/netevent.c" });
-        let round = || vec![("workspace_read", &args)];
+        let round = || vec![("workspace_read", &args, 7)];
         assert_eq!(d.observe(round()), StallVerdict::Progress);
         assert_eq!(d.observe(round()), StallVerdict::Progress);
         let StallVerdict::Warn(note) = d.observe(round()) else {
@@ -1853,7 +1914,7 @@ mod tests {
         for i in 0..300 {
             let args = json!({ "path": format!("f{i}.c") });
             assert_eq!(
-                d.observe(vec![("workspace_read", &args)]),
+                d.observe(vec![("workspace_read", &args, 7)]),
                 StallVerdict::Progress
             );
         }
@@ -1863,9 +1924,9 @@ mod tests {
         let mut verdicts = Vec::new();
         for i in 0..6 {
             let round = if i % 2 == 0 {
-                vec![("workspace_read", &a)]
+                vec![("workspace_read", &a, 7)]
             } else {
-                vec![("workspace_read", &b)]
+                vec![("workspace_read", &b, 7)]
             };
             verdicts.push(d.observe(round));
         }
@@ -1883,15 +1944,52 @@ mod tests {
         let none = json!({});
         let regs = json!({ "thread": 1 });
         for _ in 0..50 {
-            assert_eq!(d.observe(vec![("step", &none)]), StallVerdict::Progress);
-            assert_eq!(d.observe(vec![("get_regs", &regs)]), StallVerdict::Progress);
+            assert_eq!(d.observe(vec![("step", &none, 1)]), StallVerdict::Progress);
+            assert_eq!(
+                d.observe(vec![("get_regs", &regs, 2)]),
+                StallVerdict::Progress
+            );
         }
         // Without a state change in between, the same read is a repeat.
-        assert_eq!(d.observe(vec![("get_regs", &regs)]), StallVerdict::Progress);
+        assert_eq!(
+            d.observe(vec![("get_regs", &regs, 2)]),
+            StallVerdict::Progress
+        );
         assert!(matches!(
-            d.observe(vec![("get_regs", &regs)]),
+            d.observe(vec![("get_regs", &regs, 2)]),
             StallVerdict::Warn(_)
         ));
+    }
+
+    #[test]
+    fn a_repeated_call_with_new_output_is_progress() {
+        // Re-running the same terminal, sweep or test command is fine while its output
+        // changes; only the same call with the same output repeats.
+        let mut d = StallDetector::default();
+        let args = json!({ "command": "make check" });
+        for i in 0..50u64 {
+            assert_eq!(
+                d.observe(vec![("terminal", &args, i)]),
+                StallVerdict::Progress
+            );
+        }
+        assert_eq!(
+            d.observe(vec![("terminal", &args, 49)]),
+            StallVerdict::Progress
+        );
+        assert!(matches!(
+            d.observe(vec![("terminal", &args, 49)]),
+            StallVerdict::Warn(_)
+        ));
+    }
+
+    #[test]
+    fn result_fingerprint_ignores_timings() {
+        let a = json!({ "ok": true, "output": "PASS", "elapsed_ms": 12, "meta": { "ts": 1 } });
+        let b = json!({ "ok": true, "output": "PASS", "elapsed_ms": 99, "meta": { "ts": 2 } });
+        let c = json!({ "ok": true, "output": "FAIL", "elapsed_ms": 12, "meta": { "ts": 1 } });
+        assert_eq!(result_fingerprint(&a), result_fingerprint(&b));
+        assert_ne!(result_fingerprint(&a), result_fingerprint(&c));
     }
 
     #[test]
