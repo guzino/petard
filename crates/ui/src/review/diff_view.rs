@@ -710,8 +710,17 @@ fn hunk_header_menu(
 /// The hunk as a unified-diff patch (`---` / `+++` file lines, the `@@` header, and every
 /// line with its ` ` / `+` / `-` prefix).
 pub fn hunk_patch_text(file: &DiffFileDto, hunk: &DiffHunkDto) -> String {
-    let old = file.old_path.as_deref().unwrap_or(&file.path);
-    let mut s = format!("--- a/{old}\n+++ b/{}\n{}\n", file.path, hunk.header);
+    // An added file has no old side and a deleted one no new side: `/dev/null`, as git
+    // writes it, so the copied patch applies.
+    let old = match file.change_kind {
+        FileChangeKind::Added => "/dev/null".to_string(),
+        _ => format!("a/{}", file.old_path.as_deref().unwrap_or(&file.path)),
+    };
+    let new = match file.change_kind {
+        FileChangeKind::Deleted => "/dev/null".to_string(),
+        _ => format!("b/{}", file.path),
+    };
+    let mut s = format!("--- {old}\n+++ {new}\n{}\n", hunk.header);
     for l in &hunk.lines {
         s.push(match l.kind {
             DiffLineKind::Ctx => ' ',
@@ -729,24 +738,34 @@ const ASK_HUNK_LINES: usize = 80;
 
 /// The Ask Agent prompt for a hunk: where it is, then the patch (capped).
 pub fn hunk_ask_prompt(file: &DiffFileDto, hunk: &DiffHunkDto) -> String {
-    let at = match hunk.symbol.as_deref() {
+    let mut at = match hunk.symbol.as_deref() {
         Some(sym) => format!("`{sym}` in `{}`", file.path),
         None => format!("`{}`", file.path),
     };
+    if let Some(old) = file.old_path.as_deref().filter(|o| *o != file.path) {
+        at.push_str(&format!(" (renamed from `{old}`)"));
+    }
     let patch = hunk_patch_text(file, hunk);
     let mut lines: Vec<&str> = patch.lines().collect();
     let body_cap = ASK_HUNK_LINES + 3;
     let cut = lines.len().saturating_sub(body_cap);
     lines.truncate(body_cap);
-    let mut s = format!(
-        "[Review] About this hunk of {at}:\n```diff\n{}\n",
-        lines.join("\n")
-    );
+    let body = lines.join("\n");
+    let fence = fence_for(&body);
+    let mut s = format!("[Review] About this hunk of {at}:\n{fence}diff\n{body}\n");
     if cut > 0 {
         s.push_str(&format!("... {cut} more line(s)\n"));
     }
-    s.push_str("```\n");
+    s.push_str(&fence);
+    s.push('\n');
     s
+}
+
+/// A backtick fence longer than any backtick run in `body`, so a code line holding a fence
+/// never closes the block early.
+fn fence_for(body: &str) -> String {
+    let longest = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    "`".repeat((longest + 1).max(3))
 }
 
 fn paint_fold_gap(
@@ -1174,6 +1193,31 @@ mod tests {
             "capped at 80 lines"
         );
         assert!(ask.contains("... 120 more line(s)\n```\n"));
+
+        // Added / deleted files use /dev/null; a rename names both paths.
+        let mut added = file.clone();
+        added.change_kind = FileChangeKind::Added;
+        assert!(hunk_patch_text(&added, hunk).starts_with("--- /dev/null\n+++ b/src/engine.rs\n"));
+        let mut deleted = file.clone();
+        deleted.change_kind = FileChangeKind::Deleted;
+        assert!(hunk_patch_text(&deleted, hunk).starts_with("--- a/src/engine.rs\n+++ /dev/null\n"));
+        let mut renamed = file.clone();
+        renamed.change_kind = FileChangeKind::Renamed;
+        renamed.old_path = Some("src/old.rs".into());
+        assert!(
+            hunk_patch_text(&renamed, hunk).starts_with("--- a/src/old.rs\n+++ b/src/engine.rs\n")
+        );
+        assert!(hunk_ask_prompt(&renamed, hunk).contains("(renamed from `src/old.rs`)"));
+
+        // A code line that is itself a fence gets a longer fence around it.
+        let mut fenced = hunk.clone();
+        fenced.lines[0].text = "``".into();
+        fenced.lines[1].text = "```".into();
+        let ask = hunk_ask_prompt(file, &fenced);
+        assert!(
+            ask.contains(":\n````diff\n") && ask.ends_with("\n````\n"),
+            "{ask}"
+        );
     }
 
     /// Right-click on a hunk header in both layouts: Mark reviewed, Copy hunk, Ask Agent and
