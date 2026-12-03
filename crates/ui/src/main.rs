@@ -2007,6 +2007,14 @@ impl PetardApp {
         }
     }
 
+    /// Settings opened on (or switched to) the Shortcuts page.
+    fn show_shortcuts(&mut self) {
+        self.settings_modal.open_to(
+            settings_modal::SettingsCategory::Shortcuts,
+            &self.settings.get(),
+        );
+    }
+
     fn run_menu_action(
         &mut self,
         ctx: &egui::Context,
@@ -2024,6 +2032,7 @@ impl PetardApp {
                     self.toggle_settings();
                 }
             }
+            menu::AppMenuAction::ShowShortcuts => self.show_shortcuts(),
             menu::AppMenuAction::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
@@ -2933,6 +2942,10 @@ impl eframe::App for PetardApp {
                 }
                 ModalShortcutAction::CloseSettings => {
                     self.settings_modal.close(&mut self.settings);
+                }
+                ModalShortcutAction::ShowShortcuts => {
+                    self.app_menu.close(ctx);
+                    self.show_shortcuts();
                 }
                 ModalShortcutAction::None => {}
             }

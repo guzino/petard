@@ -16,6 +16,8 @@ pub enum ShortcutScope {
     Memory,
     Review,
     Chat,
+    Facts,
+    Start,
     Window,
 }
 
@@ -27,6 +29,8 @@ impl ShortcutScope {
         ShortcutScope::Memory,
         ShortcutScope::Review,
         ShortcutScope::Chat,
+        ShortcutScope::Facts,
+        ShortcutScope::Start,
         ShortcutScope::Window,
     ];
 
@@ -38,6 +42,8 @@ impl ShortcutScope {
             Self::Memory => "Memory (pane focused, no text focus)",
             Self::Review => "Review (pane hovered or focused)",
             Self::Chat => "Agents chat (composer focused)",
+            Self::Facts => "Facts",
+            Self::Start => "Start screen (recent projects)",
             Self::Window => "Window",
         }
     }
@@ -56,6 +62,11 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         scope: ShortcutScope::Global,
         chord: "Ctrl+,",
         action: "Toggle Settings",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
+        chord: "F1",
+        action: "Show keyboard shortcuts",
     },
     ShortcutEntry {
         scope: ShortcutScope::Global,
@@ -106,6 +117,16 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         scope: ShortcutScope::Global,
         chord: "Esc",
         action: "Close the menu, dialog, modal or popover",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
+        chord: "Alt+Left / Alt+Right",
+        action: "Back / forward between pages",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
+        chord: "Mouse back / forward",
+        action: "Back / forward between pages (Memory walks its address history first)",
     },
     // Transport
     ShortcutEntry {
@@ -194,6 +215,46 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         scope: ShortcutScope::Memory,
         chord: "Enter",
         action: "Follow the pointer at the hex cursor (hex focused)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "Arrows",
+        action: "Move the hex cursor by a byte / row (hex focused)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "PageUp / PageDown",
+        action: "Move the hex cursor by a page (hex focused)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "Home / End",
+        action: "Start / end of the row (hex focused)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "Ctrl+Home / Ctrl+End",
+        action: "Start / end of the view (hex focused)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "Shift+move key",
+        action: "Extend the selection (hex focused)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "Ctrl+C",
+        action: "Copy the selection as hex (hex focused)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "Shift+click",
+        action: "Extend the selection to the clicked byte",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Memory,
+        chord: "Double-click byte",
+        action: "Follow the pointer at that byte",
     },
     ShortcutEntry {
         scope: ShortcutScope::Memory,
@@ -307,6 +368,43 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         chord: "Shift+F5",
         action: "Stop the running turn, even while typing",
     },
+    // Facts
+    ShortcutEntry {
+        scope: ShortcutScope::Facts,
+        chord: "Ctrl+S",
+        action: "Save the fact being edited",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Facts,
+        chord: "Ctrl+N",
+        action: "New fact",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Facts,
+        chord: "Ctrl+F",
+        action: "Focus the Facts search",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Facts,
+        chord: "Esc",
+        action: "Close the preview, else cancel delete / new fact, else discard the edit",
+    },
+    // Start screen
+    ShortcutEntry {
+        scope: ShortcutScope::Start,
+        chord: "Ctrl+F",
+        action: "Focus the recent projects search",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Start,
+        chord: "Delete",
+        action: "Remove the hovered recent project",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Start,
+        chord: "P",
+        action: "Pin / unpin the hovered recent project",
+    },
     // Window
     ShortcutEntry {
         scope: ShortcutScope::Window,
@@ -342,6 +440,8 @@ const MODAL_OPEN_ID: &str = "petard_settings_modal_open";
 pub enum ModalShortcutAction {
     None,
     ToggleSettings,
+    /// F1: Settings opened (or switched) to the Shortcuts page.
+    ShowShortcuts,
     CloseSettings,
 }
 
@@ -373,6 +473,17 @@ pub fn handle_modal_shortcuts(ctx: &egui::Context, modal_open: bool) -> ModalSho
     let toggle = ctx.input_mut(|i| i.consume_shortcut(&CTRL_COMMA));
     if toggle {
         return ModalShortcutAction::ToggleSettings;
+    }
+    // Plain F1 only: `consume_key` would also take Shift+F1 and friends.
+    let f1 = ctx.input_mut(|i| {
+        let hit = i.events.iter().any(|e| {
+            matches!(e, egui::Event::Key { key: Key::F1, pressed: true, modifiers, .. }
+                if modifiers.is_none())
+        });
+        hit && i.consume_key(Modifiers::NONE, Key::F1)
+    });
+    if f1 {
+        return ModalShortcutAction::ShowShortcuts;
     }
     if modal_open {
         let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
@@ -483,8 +594,12 @@ mod tests {
 
     #[test]
     fn t8_shortcut_registry_new_chords_only_in_global_or_window_scope() {
-        for chord in ["Ctrl+N", "Ctrl+O", "Ctrl+Shift+W", "Alt+F", "Alt+F4"] {
-            let rows: Vec<&ShortcutEntry> = SHORTCUTS.iter().filter(|e| e.chord == chord).collect();
+        for chord in ["Ctrl+N", "Ctrl+O", "Ctrl+Shift+W", "Alt+F", "Alt+F4", "F1"] {
+            // A page may reuse an app chord for its own action (Facts: Ctrl+N is New fact).
+            let rows: Vec<&ShortcutEntry> = SHORTCUTS
+                .iter()
+                .filter(|e| e.chord == chord && e.scope != ShortcutScope::Facts)
+                .collect();
             assert_eq!(rows.len(), 1, "{chord} is registered exactly once");
             assert!(
                 matches!(rows[0].scope, ShortcutScope::Global | ShortcutScope::Window),
@@ -547,6 +662,44 @@ mod tests {
             esc.action.contains("never stops a turn"),
             "D3: Stop stays explicit"
         );
+    }
+
+    #[test]
+    fn f1_shows_shortcuts_with_or_without_settings_open_and_only_unmodified() {
+        let ctx = egui::Context::default();
+        let press = |modifiers: Modifiers, modal_open: bool| {
+            let mut act = ModalShortcutAction::None;
+            let mut leaked = false;
+            let _ = ctx.run(
+                egui::RawInput {
+                    modifiers,
+                    events: vec![egui::Event::Key {
+                        key: Key::F1,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    act = handle_modal_shortcuts(ctx, modal_open);
+                    leaked = ctx.input(|i| i.key_pressed(Key::F1));
+                },
+            );
+            (act, leaked)
+        };
+        assert_eq!(
+            press(Modifiers::NONE, false),
+            (ModalShortcutAction::ShowShortcuts, false)
+        );
+        assert_eq!(
+            press(Modifiers::NONE, true),
+            (ModalShortcutAction::ShowShortcuts, false),
+            "switches an open Settings to Shortcuts"
+        );
+        assert_eq!(press(Modifiers::SHIFT, false).0, ModalShortcutAction::None);
+        assert!(SHORTCUTS.iter().any(|e| e.chord == "F1"));
     }
 
     #[test]
