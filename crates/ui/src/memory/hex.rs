@@ -232,6 +232,10 @@ pub struct HexInput<'a> {
     pub input_blocked: bool,
     /// Target exited or detached: cells never cached will not load, so they say so.
     pub uncaptured: bool,
+    /// Pinned addresses, so the menu offers Pin or Unpin for the cursor.
+    pub pinned: &'a [u64],
+    /// Whether an address has a linked IR node (enables "Show linked IR node").
+    pub ir_linked: Option<&'a dyn Fn(u64) -> bool>,
 }
 
 /// Which sides of a guarded cell get a bracket, so a guard span reads as one enclosed box.
@@ -281,6 +285,18 @@ pub struct HexOutput {
     pub ask_agent: bool,
     /// Middle-click autoscroll is on (its cursor wins over the text cursor).
     pub autoscrolling: bool,
+    /// What was copied, for the feedback line (`None` when nothing was).
+    pub copied_kind: Option<CopyKind>,
+    /// "Copy as" a value found an unloaded byte in its width: nothing was copied.
+    pub copy_missing: bool,
+    /// "Copy as" a value whose width runs past the shown region's end: nothing was copied.
+    pub copy_past_end: bool,
+    /// Context menu asked to pin or unpin the cursor address.
+    pub pin_toggled: bool,
+    /// Context menu asked for the go-to bar (same as `Ctrl+G`).
+    pub goto_requested: bool,
+    /// Context menu asked to reveal the cursor's linked IR node.
+    pub reveal_ir: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,10 +304,60 @@ pub enum CopyKind {
     Hex,
     Ascii,
     Address,
+    /// The little-endian (x86-64) value of the bytes at the selection start.
+    Value(ValueWidth),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueWidth {
+    U16,
+    U32,
+    U64,
+    /// 8 bytes, written as a hex address.
+    Pointer,
+}
+
+impl ValueWidth {
+    pub const ALL: [ValueWidth; 4] = [Self::U16, Self::U32, Self::U64, Self::Pointer];
+
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::U16 => 2,
+            Self::U32 => 4,
+            Self::U64 | Self::Pointer => 8,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::Pointer => "pointer",
+        }
+    }
+}
+
+/// The value of `cells` read as a little-endian `width` (x86-64 targets), or `None` when
+/// fewer bytes than the width are loaded.
+pub fn value_text(width: ValueWidth, cells: &[Cell]) -> Option<String> {
+    let n = width.bytes();
+    if cells.len() < n {
+        return None;
+    }
+    let mut v = 0u64;
+    for (i, c) in cells[..n].iter().enumerate() {
+        v |= u64::from(c.value()?) << (8 * i);
+    }
+    Some(match width {
+        ValueWidth::Pointer => format!("0x{v:x}"),
+        _ => v.to_string(),
+    })
 }
 
 pub fn copy_text(kind: CopyKind, start: u64, cells: &[Cell]) -> String {
     match kind {
+        CopyKind::Value(w) => value_text(w, cells).unwrap_or_default(),
         CopyKind::Address => format_addr_compact(start),
         CopyKind::Hex => cells
             .iter()
@@ -579,6 +645,7 @@ pub fn draw_hex(
         }
         if copy {
             out.copied = copy_selection(state, CopyKind::Hex, &mut *input.cells);
+            out.copied_kind = Some(CopyKind::Hex);
         }
         if follow {
             out.follow_cursor = true;
@@ -594,10 +661,46 @@ pub fn draw_hex(
         ] {
             if item(ui, t, MenuItem::new(label)) {
                 out.copied = copy_selection(state, kind, &mut *input.cells);
+                out.copied_kind = Some(kind);
             }
         }
+        for w in ValueWidth::ALL {
+            let label = format!("Copy as {}", w.label());
+            if item(ui, t, MenuItem::new(&label)) {
+                let kind = CopyKind::Value(w);
+                let start = state.selection().map(|(a, _)| a);
+                out.copy_past_end =
+                    start.is_some_and(|a| a.saturating_add(w.bytes() as u64) > input.end);
+                out.copied = if out.copy_past_end {
+                    None
+                } else {
+                    copy_selection(state, kind, &mut *input.cells)
+                };
+                out.copy_missing = out.copied.is_none() && start.is_some() && !out.copy_past_end;
+                out.copied_kind = out.copied.as_ref().map(|_| kind);
+            }
+        }
+        shell::themed_menu_separator(ui);
         if item(ui, t, MenuItem::new("Follow pointer").shortcut("Enter")) {
             out.follow_cursor = true;
+        }
+        if item(ui, t, MenuItem::new("Go to address").shortcut("Ctrl+G")) {
+            out.goto_requested = true;
+        }
+        // Pin and Show IR act on the selection start, like Copy as value.
+        let cursor = state.selection().map(|(a, _)| a);
+        let pinned = cursor.is_some_and(|c| input.pinned.contains(&c));
+        let pin = MenuItem::new(if pinned {
+            "Unpin address"
+        } else {
+            "Pin address"
+        });
+        if item(ui, t, pin.enabled(cursor.is_some())) {
+            out.pin_toggled = true;
+        }
+        let linked = cursor.is_some_and(|c| input.ir_linked.is_some_and(|f| f(c)));
+        if item(ui, t, MenuItem::new("Show linked IR node").enabled(linked)) {
+            out.reveal_ir = true;
         }
         shell::themed_menu_separator(ui);
         if item(ui, t, MenuItem::new("Guard / constrain").shortcut("M")) {
@@ -644,12 +747,13 @@ fn copy_selection(
 ) -> Option<String> {
     let (a, b) = state.selection()?;
     let len = (b - a + 1).min(MAX_COPY) as usize;
-    let c = if kind == CopyKind::Address {
-        Vec::new()
-    } else {
-        cells(a, len)
-    };
-    Some(copy_text(kind, a, &c))
+    match kind {
+        CopyKind::Address => Some(copy_text(kind, a, &[])),
+        // A value reads its full width from the selection start, whatever the selection's
+        // length.
+        CopyKind::Value(w) => value_text(w, &cells(a, w.bytes())),
+        _ => Some(copy_text(kind, a, &cells(a, len))),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1024,6 +1128,8 @@ mod tests {
                                 provenance: None,
                                 input_blocked: false,
                                 uncaptured: false,
+                                pinned: &[],
+                                ir_linked: None,
                             },
                             state,
                         );
@@ -1217,6 +1323,227 @@ mod tests {
         assert!(!guard_edges(tall, 0x4040c2, 2, 8, 8).bottom);
         assert!(!guard_edges(tall, 0x4040ca, 2, 8, 8).top);
         assert!(guard_edges(tall, 0x4040ca, 2, 8, 8).bottom);
+    }
+
+    #[test]
+    fn value_text_reads_little_endian_widths_and_needs_every_byte() {
+        let c = |b: u8| Cell {
+            kind: CellKind::Byte(b),
+            stale: false,
+            torn: false,
+        };
+        let bytes: Vec<Cell> = (0x10..0x18).map(c).collect();
+        assert_eq!(value_text(ValueWidth::U16, &bytes).as_deref(), Some("4368"));
+        assert_eq!(
+            value_text(ValueWidth::U32, &bytes).as_deref(),
+            Some("319951120")
+        );
+        assert_eq!(
+            value_text(ValueWidth::U64, &bytes).as_deref(),
+            Some(0x1716_1514_1312_1110u64.to_string().as_str())
+        );
+        assert_eq!(
+            value_text(ValueWidth::Pointer, &bytes).as_deref(),
+            Some("0x1716151413121110")
+        );
+        assert_eq!(value_text(ValueWidth::U64, &bytes[..7]), None, "short read");
+        let mut holed = bytes.clone();
+        holed[3] = Cell::MISSING;
+        assert_eq!(value_text(ValueWidth::U16, &holed).as_deref(), Some("4368"));
+        assert_eq!(value_text(ValueWidth::U32, &holed), None, "a missing byte");
+    }
+
+    /// The hex context menu: Copy as value, Pin / Unpin, Go to, and Show linked IR node.
+    #[test]
+    fn hex_menu_copies_values_pins_and_links() {
+        use egui::{Modifiers, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let base = 0x5555_0000_0000u64;
+        let time = std::cell::Cell::new(0.0);
+        let run = |events: Vec<Event>,
+                   state: &mut HexState,
+                   pinned: &[u64],
+                   linked: bool|
+         -> (egui::FullOutput, HexOutput) {
+            time.set(time.get() + 1.0 / 60.0);
+            let mut hex_out = HexOutput::default();
+            let full = ctx.run(
+                RawInput {
+                    time: Some(time.get()),
+                    predicted_dt: 1.0 / 60.0,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        // Bytes past base + 0x40 are not loaded.
+                        let mut cells = |a: u64, n: usize| {
+                            (a..a + n as u64)
+                                .map(|x| {
+                                    if x >= base + 0x40 {
+                                        Cell::MISSING
+                                    } else {
+                                        Cell {
+                                            kind: CellKind::Byte(x as u8),
+                                            stale: false,
+                                            torn: false,
+                                        }
+                                    }
+                                })
+                                .collect()
+                        };
+                        let is_linked = |_a: u64| linked;
+                        let rect = ui.max_rect();
+                        hex_out = draw_hex(
+                            ui,
+                            &t,
+                            rect,
+                            HexInput {
+                                base,
+                                end: base + 0x1000,
+                                bpr: 16,
+                                ascii: true,
+                                font: FontId::monospace(12.0),
+                                char_w: 7.0,
+                                dim: false,
+                                cells: &mut cells,
+                                overlays: None,
+                                provenance: None,
+                                input_blocked: false,
+                                uncaptured: false,
+                                pinned,
+                                ir_linked: Some(&is_linked),
+                            },
+                            state,
+                        );
+                    });
+                },
+            );
+            (full, hex_out)
+        };
+        let item_at = |out: &egui::FullOutput, label: &str| {
+            let update = out.platform_output.accesskit_update.as_ref().unwrap();
+            update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .map(|(_, n)| {
+                    let b = n.bounds().unwrap();
+                    (
+                        Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32),
+                        n.is_disabled(),
+                    )
+                })
+        };
+        let click = |pos: Pos2, button| {
+            let ev = |pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            [vec![Event::PointerMoved(pos), ev(true)], vec![ev(false)]]
+        };
+        let copied = |out: &egui::FullOutput| {
+            out.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            })
+        };
+        // Right-click the address column (no byte under it, so the cursor stays put), then
+        // click `label`. Returns the copied text and the merged menu flags.
+        let pick = |label: &str, state: &mut HexState, pinned: &[u64], linked: bool| {
+            let addr_col = Pos2::new(12.0, 60.0);
+            run(
+                vec![Event::PointerMoved(Pos2::new(700.0, 480.0))],
+                state,
+                pinned,
+                linked,
+            );
+            run(
+                click(addr_col, PointerButton::Secondary).concat(),
+                state,
+                pinned,
+                linked,
+            );
+            run(Vec::new(), state, pinned, linked);
+            let (out, _) = run(Vec::new(), state, pinned, linked);
+            let (pos, disabled) =
+                item_at(&out, label).unwrap_or_else(|| panic!("menu misses {label}"));
+            let mut text = None;
+            let mut flags = HexOutput::default();
+            for e in click(pos, PointerButton::Primary) {
+                let (full, o) = run(e, state, pinned, linked);
+                text = text.or(copied(&full));
+                flags.pin_toggled |= o.pin_toggled;
+                flags.goto_requested |= o.goto_requested;
+                flags.reveal_ir |= o.reveal_ir;
+                flags.copy_missing |= o.copy_missing;
+                flags.copy_past_end |= o.copy_past_end;
+                flags.copied_kind = flags.copied_kind.or(o.copied_kind);
+            }
+            (text, flags, disabled)
+        };
+
+        // No cursor: nothing to pin or reveal.
+        let mut state = HexState::default();
+        run(Vec::new(), &mut state, &[], true);
+        let (_, flags, disabled) = pick("Pin address", &mut state, &[], true);
+        assert!(disabled && !flags.pin_toggled, "no cursor: Pin is disabled");
+        let (_, _, disabled) = pick("Show linked IR node", &mut state, &[], true);
+        assert!(disabled);
+
+        state.jump(base + 0x10);
+        run(Vec::new(), &mut state, &[], false);
+
+        let (text, flags, _) = pick("Copy as u32", &mut state, &[], false);
+        assert_eq!(text.as_deref(), Some("319951120"));
+        assert_eq!(flags.copied_kind, Some(CopyKind::Value(ValueWidth::U32)));
+        let (text, _, _) = pick("Copy as pointer", &mut state, &[], false);
+        assert_eq!(text.as_deref(), Some("0x1716151413121110"));
+        assert_eq!(state.selection(), Some((base + 0x10, base + 0x10)));
+
+        let (_, flags, _) = pick("Pin address", &mut state, &[], false);
+        assert!(flags.pin_toggled);
+        let (_, flags, _) = pick("Unpin address", &mut state, &[base + 0x10], false);
+        assert!(flags.pin_toggled, "a pinned cursor offers Unpin");
+
+        let (_, flags, _) = pick("Go to address", &mut state, &[], false);
+        assert!(flags.goto_requested);
+
+        let (_, flags, disabled) = pick("Show linked IR node", &mut state, &[], false);
+        assert!(disabled && !flags.reveal_ir, "no IR node: disabled");
+        let (_, flags, disabled) = pick("Show linked IR node", &mut state, &[], true);
+        assert!(!disabled && flags.reveal_ir);
+
+        // A value that runs into unloaded bytes copies nothing and says so.
+        state.jump(base + 0x3e);
+        run(Vec::new(), &mut state, &[], false);
+        let (text, flags, _) = pick("Copy as u32", &mut state, &[], false);
+        assert_eq!(text, None);
+        assert!(flags.copy_missing && flags.copied_kind.is_none());
+        assert!(!flags.copy_past_end);
+
+        // A width past the region end copies nothing, even where bytes would load.
+        state.jump(base + 0xffe);
+        run(Vec::new(), &mut state, &[], false);
+        let (text, flags, _) = pick("Copy as u32", &mut state, &[], false);
+        assert_eq!(text, None);
+        assert!(flags.copy_past_end && !flags.copy_missing);
+        let (text, _, _) = pick("Copy as u16", &mut state, &[], false);
+        assert!(
+            text.is_none(),
+            "0xffe.. is unloaded in this fixture, not past the end"
+        );
+
+        // A multi-byte selection: Pin offers the start's state.
+        state.anchor = Some(base + 0x30);
+        state.cursor = Some(base + 0x38);
+        let (_, flags, _) = pick("Unpin address", &mut state, &[base + 0x30], false);
+        assert!(flags.pin_toggled, "the selection start is the pinned one");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use super::anchors::{self, Chase, GotoTarget};
 use super::cache::{self, Cell, Version};
 use super::diag;
-use super::hex::{self, HexInput};
+use super::hex::{self, CopyKind, HexInput};
 use super::inspector;
 use super::ledger::{self, GhostWrite, GuardRange, LedgerOp, Overlays};
 use super::live::{EvalOutcome, LiveFeed, RegsState};
@@ -284,6 +284,21 @@ fn nav_button(
     })
 }
 
+const PINS_MENU_MAX_W: f32 = 260.0;
+/// Width of the kit icon button that unpins a PINNED row.
+const PIN_TRASH_W: f32 = 24.0;
+
+/// Pins `addr`, or unpins it when it is already pinned; returns the feedback line.
+pub(super) fn toggle_pin(pinned: &mut Vec<u64>, addr: u64) -> String {
+    if let Some(i) = pinned.iter().position(|p| *p == addr) {
+        pinned.remove(i);
+        format!("Unpinned {}", format_addr_compact(addr))
+    } else {
+        pinned.push(addr);
+        format!("Pinned {}", format_addr_compact(addr))
+    }
+}
+
 fn draw_pins_menu(
     ui: &mut Ui,
     t: &Tokens,
@@ -297,7 +312,7 @@ fn draw_pins_menu(
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.menu_button(RichText::new("Pins").size(11.0).color(t.cyan), |ui| {
-                ui.set_max_width(260.0);
+                ui.set_max_width(PINS_MENU_MAX_W);
                 ui.set_min_width(160.0);
                 ui.spacing_mut().item_spacing.y = 1.0;
                 for a in &overflow {
@@ -311,27 +326,70 @@ fn draw_pins_menu(
                         ui.close_menu();
                     }
                 }
-                if let Some(c) = state.hex.cursor {
-                    let label = format!("Pin {}", format_addr_compact(c));
+                // The selection start, like the hex menu's Pin.
+                if let Some((c, _)) = state.hex.selection() {
+                    let verb = if state.pinned.contains(&c) {
+                        "Unpin"
+                    } else {
+                        "Pin"
+                    };
+                    let label = format!("{verb} {}", format_addr_compact(c));
                     if shell::themed_selectable(ui, t, false, &label, true).clicked() {
-                        if !state.pinned.contains(&c) {
-                            state.pinned.push(c);
-                        }
+                        let msg = toggle_pin(&mut state.pinned, c);
+                        state.set_feedback(msg, false);
                         ui.close_menu();
                     }
                 }
-                for (title, list) in [("PINNED", &state.pinned), ("RECENT", &state.recent)] {
-                    if list.is_empty() {
-                        continue;
+                if !state.pinned.is_empty() {
+                    shell::themed_menu_separator(ui);
+                    ui.label(RichText::new("PINNED").size(10.0).color(t.muted));
+                    let mut unpin = None;
+                    // One width for every row (measured once), so the rows never widen the
+                    // menu and the trash buttons line up.
+                    let label_w = (ui.available_width().min(PINS_MENU_MAX_W)
+                        - PIN_TRASH_W
+                        - ui.spacing().item_spacing.x)
+                        .max(60.0);
+                    for p in &state.pinned {
+                        ui.horizontal(|ui| {
+                            let label = format_addr_compact(*p);
+                            let row = ui.add_sized([label_w, 20.0], |ui: &mut Ui| {
+                                shell::themed_selectable(ui, t, false, &label, true)
+                            });
+                            if row.clicked() {
+                                jump = Some(*p);
+                                ui.close_menu();
+                            }
+                            let x =
+                                shell::themed_icon_button(ui, t, "Unpin", true, |pt, c, color| {
+                                    shell::paint_kit_icon(pt, c, shell::KitIcon::Trash, color)
+                                });
+                            if x.clicked() {
+                                unpin = Some(*p);
+                            }
+                        });
                     }
-                    ui.separator();
-                    ui.label(RichText::new(title).size(10.0).color(t.muted));
-                    for p in list {
+                    if let Some(p) = unpin {
+                        let msg = toggle_pin(&mut state.pinned, p);
+                        state.set_feedback(msg, false);
+                    }
+                }
+                if !state.recent.is_empty() {
+                    shell::themed_menu_separator(ui);
+                    ui.label(RichText::new("RECENT").size(10.0).color(t.muted));
+                    for p in &state.recent {
                         let label = format_addr_compact(*p);
                         if shell::themed_selectable(ui, t, false, &label, true).clicked() {
                             jump = Some(*p);
                             ui.close_menu();
                         }
+                    }
+                    shell::themed_menu_separator(ui);
+                    let clear = shell::MenuItem::new("Clear recent").icon(shell::KitIcon::Trash);
+                    if shell::themed_menu_item(ui, t, clear) {
+                        state.recent.clear();
+                        state.set_feedback("Cleared recent addresses".into(), false);
+                        ui.close_menu();
                     }
                 }
             });
@@ -583,6 +641,8 @@ pub(super) fn draw_hex_canvas(
         cells
     };
     let mut tip_fn = |a: u64| prov.tooltip(a);
+    let ir_linked = |a: u64| links::ir_node_for_addr(model, a).is_some();
+    let pinned = state.pinned.clone();
     let out = hex::draw_hex(
         ui,
         t,
@@ -600,9 +660,28 @@ pub(super) fn draw_hex_canvas(
             provenance: Some(&mut tip_fn),
             input_blocked: state.guard.open,
             uncaptured: lf.mode == FetchMode::Gone,
+            pinned: &pinned,
+            ir_linked: Some(&ir_linked),
         },
         &mut state.hex,
     );
+    // Pin and Show IR act on the selection start, like Copy as value.
+    let sel_start = state.hex.selection().map(|(a, _)| a);
+    if out.pin_toggled {
+        if let Some(c) = sel_start {
+            let msg = toggle_pin(&mut state.pinned, c);
+            state.set_feedback(msg, false);
+        }
+    }
+    if out.goto_requested {
+        state.focus_goto = true;
+    }
+    if out.reveal_ir {
+        match sel_start.and_then(|c| links::ir_node_for_addr(model, c)) {
+            Some(id) => actions.push(MemoryAction::RevealIrNode(id)),
+            None => state.set_feedback("No IR node for this address".into(), true),
+        }
+    }
     if out.guard_requested {
         state.guard_requested = true;
     }
@@ -654,9 +733,21 @@ pub(super) fn draw_hex_canvas(
     if out.follow_cursor {
         follow_pointer(model, state, lf);
     }
-    if out.copied.is_some() {
-        let n = state.hex.selection_len();
-        state.set_feedback(format!("Copied {n} byte(s)"), false);
+    if out.copy_past_end {
+        state.set_feedback("Copy as value: runs past the region end".into(), true);
+    } else if out.copy_missing {
+        state.set_feedback(
+            "Copy as value: bytes not loaded or not readable".into(),
+            true,
+        );
+    }
+    if let Some(text) = out.copied.as_ref() {
+        let msg = match out.copied_kind {
+            Some(CopyKind::Value(w)) => format!("Copied {} {text}", w.label()),
+            Some(CopyKind::Address) => format!("Copied {text}"),
+            _ => format!("Copied {} byte(s)", state.hex.selection_len()),
+        };
+        state.set_feedback(msg, false);
     }
 }
 
@@ -1149,5 +1240,26 @@ pub(super) fn diagnostics(
         reduce_motion: diag::reduce_motion(),
         last_fetch_ms: live.and_then(|l| l.last_fetch_ms),
         last_error: live.and_then(|l| l.last_error.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_pin_pins_then_unpins_in_place() {
+        let mut pinned = vec![0x10, 0x20];
+        assert_eq!(toggle_pin(&mut pinned, 0x30), "Pinned 0x000000000030");
+        assert_eq!(pinned, [0x10, 0x20, 0x30]);
+        assert_eq!(toggle_pin(&mut pinned, 0x20), "Unpinned 0x000000000020");
+        assert_eq!(pinned, [0x10, 0x30], "the others keep their order");
+        let mut three = vec![0x1, 0x2, 0x3];
+        toggle_pin(&mut three, 0x1);
+        assert_eq!(
+            three,
+            [0x2, 0x3],
+            "unpinning the first keeps the rest in order"
+        );
     }
 }
