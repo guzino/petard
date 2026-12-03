@@ -118,6 +118,8 @@ pub struct ComposerState {
     pub last_text_paste: f64,
     /// The draft field had keyboard focus last frame.
     pub draft_focused: bool,
+    /// Sent prompts for Up / Down recall in an empty draft (#272).
+    pub history: super::prompt_history::PromptHistory,
 }
 
 impl Default for ComposerState {
@@ -137,6 +139,7 @@ impl Default for ComposerState {
             pasted_images: 0,
             last_text_paste: f64::NEG_INFINITY,
             draft_focused: false,
+            history: Default::default(),
         }
     }
 }
@@ -410,6 +413,26 @@ pub fn take_enter_intent(events: &mut Vec<Event>, busy: bool) -> Option<Composer
     intent
 }
 
+/// Removes a press of `key` held with no modifier at all, unlike `consume_key`, which also
+/// matches with Shift or Alt held. Returns whether one was removed.
+fn consume_plain_key(events: &mut Vec<egui::Event>, key: egui::Key) -> bool {
+    let at = events.iter().position(|e| {
+        matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. }
+            if *k == key && modifiers.is_none())
+    });
+    if let Some(at) = at {
+        events.remove(at);
+    }
+    at.is_some()
+}
+
+/// Whether char index `caret` sits on the first and on the last line of `text`.
+fn caret_rows(text: &str, caret: usize) -> (bool, bool) {
+    let before = text.chars().take(caret).any(|c| c == '\n');
+    let after = text.chars().skip(caret).any(|c| c == '\n');
+    (!before, !after)
+}
+
 /// Puts the caret after the last character of `text` in the `TextEdit` `id`, so a prefilled
 /// draft (Ask Agent) is typed into at its end.
 pub fn caret_to_end(ctx: &egui::Context, id: egui::Id, text: &str) {
@@ -570,6 +593,31 @@ pub fn show(
             state.chips.push(chip);
         }
         out.intent = ui.input_mut(|i| take_enter_intent(&mut i.events, m.busy));
+        // Plain arrows only: `consume_key` also matches with Shift/Alt held, which must keep
+        // selecting text. In a multi-line prompt Up recalls only from the first line and Down
+        // only from the last, so the caret can still move between lines.
+        if state.popover.trigger.is_none() && state.history.owns_arrows(draft) {
+            let caret = egui::text_edit::TextEditState::load(&ctx, id)
+                .and_then(|s| s.cursor.char_range())
+                .map(|r| r.primary.index)
+                .unwrap_or_else(|| draft.chars().count());
+            let (on_first, on_last) = caret_rows(draft, caret);
+            let recalled = if on_first
+                && ui.input_mut(|i| consume_plain_key(&mut i.events, egui::Key::ArrowUp))
+            {
+                state.history.older(draft)
+            } else if on_last
+                && ui.input_mut(|i| consume_plain_key(&mut i.events, egui::Key::ArrowDown))
+            {
+                state.history.newer(draft)
+            } else {
+                None
+            };
+            if let Some(text) = recalled {
+                *draft = text;
+                caret_to_end(&ctx, id, draft);
+            }
+        }
     }
 
     let total_box_h = metrics.box_h + extra_chrome_height(state);
@@ -762,7 +810,12 @@ pub fn show(
                 .pos_from_ccursor(egui::text::CCursor::new(caret))
                 .translate(edit_out.galley_pos.to_vec2()),
         );
-        state.popover.sync(popover::detect_trigger(draft, caret));
+        let trigger = if state.history.is_browsing(draft) {
+            None
+        } else {
+            popover::detect_trigger(draft, caret)
+        };
+        state.popover.sync(trigger);
     } else if !popover::pointer_over(&ctx) {
         state.popover.sync(None);
     }
@@ -774,6 +827,20 @@ pub fn show(
     {
         // Set after the editor, which installs its own filter every frame.
         ui.memory_mut(|mem| mem.set_focus_lock_filter(id, popover::focus_lock_filter()));
+    } else if has_focus && state.history.owns_arrows(draft) {
+        // Up / Down recall prompts: keep egui from moving focus with the arrows only, so
+        // Esc still leaves the composer and Tab still moves on.
+        ui.memory_mut(|mem| {
+            mem.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    tab: false,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: false,
+                },
+            )
+        });
     }
     out.editor = Some(edit_out.response);
 
@@ -1931,6 +1998,111 @@ mod tests {
         assert!(crate::shortcuts::text_input_focused(&h.ctx));
         h.frame(&busy, vec![Event::Text("next step".into())], false);
         assert_eq!(h.draft, "next step");
+    }
+
+    #[test]
+    fn recall_ignores_shift_alt_and_slash_prompts_do_not_trap_it() {
+        let mut h = Harness::new(900.0);
+        let idle = model(false, Tier::Wide);
+        h.state.history.record("first prompt");
+        h.state.history.record("/help");
+        h.frame(&idle, vec![], true);
+        h.frame(&idle, vec![], false);
+        h.frame(&idle, vec![key(egui::Key::ArrowUp, Modifiers::NONE)], false);
+        assert_eq!(h.draft, "/help");
+        h.frame(&idle, vec![], false);
+        assert!(
+            !h.state.popover.is_open(),
+            "a recalled /help opens no popover"
+        );
+        h.frame(
+            &idle,
+            vec![key(egui::Key::ArrowUp, Modifiers::SHIFT)],
+            false,
+        );
+        h.frame(&idle, vec![key(egui::Key::ArrowUp, Modifiers::ALT)], false);
+        assert_eq!(h.draft, "/help", "Shift/Alt+Up select instead of recalling");
+        h.frame(&idle, vec![key(egui::Key::ArrowUp, Modifiers::NONE)], false);
+        assert_eq!(h.draft, "first prompt", "browsing continues past /help");
+    }
+
+    #[test]
+    fn escape_still_leaves_the_composer_when_history_owns_the_arrows() {
+        let mut h = Harness::new(900.0);
+        let idle = model(false, Tier::Wide);
+        h.state.history.record("first prompt");
+        h.frame(&idle, vec![], true);
+        h.frame(&idle, vec![], false);
+        assert!(h.ctx.memory(|m| m.has_focus(draft_id())));
+        h.frame(&idle, vec![key(egui::Key::Escape, Modifiers::NONE)], false);
+        h.frame(&idle, vec![], false);
+        assert!(
+            !h.ctx.memory(|m| m.has_focus(draft_id())),
+            "Esc leaves the composer even with prompt history"
+        );
+    }
+
+    #[test]
+    fn caret_rows_find_first_and_last_lines() {
+        assert_eq!(super::caret_rows("one line", 3), (true, true));
+        assert_eq!(
+            super::caret_rows(
+                "a
+b
+c", 0
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            super::caret_rows(
+                "a
+b
+c", 2
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            super::caret_rows(
+                "a
+b
+c", 5
+            ),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn up_in_an_empty_draft_recalls_sent_prompts() {
+        let mut h = Harness::new(900.0);
+        let idle = model(false, Tier::Wide);
+        h.state.history.record("first prompt");
+        h.state.history.record("second prompt");
+        h.frame(&idle, vec![], true);
+        // Focus lands, and the editor's arrow lock is installed, on the next frame.
+        h.frame(&idle, vec![], false);
+        h.frame(&idle, vec![key(egui::Key::ArrowUp, Modifiers::NONE)], false);
+        assert_eq!(h.draft, "second prompt");
+        h.frame(&idle, vec![key(egui::Key::ArrowUp, Modifiers::NONE)], false);
+        assert_eq!(h.draft, "first prompt");
+        h.frame(
+            &idle,
+            vec![key(egui::Key::ArrowDown, Modifiers::NONE)],
+            false,
+        );
+        assert_eq!(h.draft, "second prompt");
+        h.frame(
+            &idle,
+            vec![key(egui::Key::ArrowDown, Modifiers::NONE)],
+            false,
+        );
+        assert_eq!(
+            h.draft, "",
+            "past the newest prompt: back to an empty draft"
+        );
+        // A typed draft keeps Up for the editor.
+        h.frame(&idle, vec![Event::Text("new".into())], false);
+        h.frame(&idle, vec![key(egui::Key::ArrowUp, Modifiers::NONE)], false);
+        assert_eq!(h.draft, "new");
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod layout;
 pub mod palette;
 pub mod popover;
 pub mod popups;
+pub mod prompt_history;
 pub mod queue;
 pub mod reveal;
 pub mod stream;
@@ -1134,6 +1135,7 @@ fn submit(
     match intent {
         ComposerIntent::Send => {
             if ready && !busy {
+                view.composer.history.record(draft);
                 draft.clear();
                 view.composer.chips.clear();
                 view.composer.reply_to = None;
@@ -1150,12 +1152,14 @@ fn submit(
         }
         busy_intent => match view.queue.offer(busy_intent, &text, turn_id) {
             queue::QueueOutcome::Queued => {
+                view.composer.history.record(draft);
                 draft.clear();
                 view.composer.chips.clear();
                 view.composer.reply_to = None;
                 view.notice = None;
             }
             queue::QueueOutcome::Steer(text) => {
+                view.composer.history.record(draft);
                 draft.clear();
                 view.composer.chips.clear();
                 view.composer.reply_to = None;
