@@ -31,7 +31,10 @@ pub enum ChatPopup {
     ImagePreview {
         title: String,
         path: String,
-        zoom_2x: bool,
+        /// Scale over the fitted size (1 = fit); the wheel or a pinch changes it (#286).
+        zoom: f32,
+        /// Offset of the image center from the well center, from dragging.
+        pan: Vec2,
         show_aura: bool,
     },
     FileViewer {
@@ -177,13 +180,14 @@ pub fn show_popup(
                         ChatPopup::ImagePreview {
                             title,
                             path,
-                            zoom_2x,
+                            zoom,
+                            pan,
                             show_aura,
                         } => show_image_body(
                             ui,
                             title,
                             path,
-                            zoom_2x,
+                            (zoom, pan),
                             show_aura,
                             workspace_root,
                             image_cache,
@@ -350,7 +354,7 @@ fn show_image_body(
     ui: &mut Ui,
     title: &str,
     path: &str,
-    zoom_2x: &mut bool,
+    (zoom, pan): (&mut f32, &mut Vec2),
     show_aura: &mut bool,
     workspace_root: Option<&Path>,
     cache: &mut ArtifactImageCache,
@@ -369,9 +373,14 @@ fn show_image_body(
             if close_pill(ui) {
                 out.close = true;
             }
+            let fitted = (*zoom - 1.0).abs() < 0.01 && *pan == Vec2::ZERO;
             if palette::flat_pill_button(
                 ui,
-                if *zoom_2x { "1× Fit" } else { "2× Zoom" },
+                &if fitted {
+                    "2× Zoom".to_string()
+                } else {
+                    format!("{:.0}% · Fit", *zoom * 100.0)
+                },
                 FontId::proportional(11.5),
                 palette::SURFACE_2,
                 palette::SURFACE_3,
@@ -380,9 +389,14 @@ fn show_image_body(
                 Vec2::new(9.0, 4.0),
                 palette::R_CTRL,
             )
+            .on_hover_text("Scroll to zoom at the pointer, drag to pan")
             .clicked()
             {
-                *zoom_2x = !*zoom_2x;
+                (*zoom, *pan) = if fitted {
+                    (2.0, Vec2::ZERO)
+                } else {
+                    (1.0, Vec2::ZERO)
+                };
             }
             if palette::flat_pill_button(
                 ui,
@@ -413,7 +427,21 @@ fn show_image_body(
     ui.add_space(10.0);
 
     let well_w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(well_w, 340.0), Sense::hover());
+    let (rect, well) = ui.allocate_exact_size(Vec2::new(well_w, 340.0), Sense::drag());
+    if well.dragged() {
+        *pan += well.drag_delta();
+    }
+    if let Some(cursor) = well.hover_pos() {
+        // Wheel or pinch over the well zooms at the pointer; the chat behind does not scroll.
+        let factor = ui.input_mut(|i| {
+            let f = i.zoom_delta() * (i.smooth_scroll_delta.y * 0.0015).exp();
+            i.smooth_scroll_delta = Vec2::ZERO;
+            f
+        });
+        if (factor - 1.0).abs() > f32::EPSILON {
+            (*zoom, *pan) = zoom_at(*zoom, *pan, factor, cursor - rect.center());
+        }
+    }
     if ui.is_rect_visible(rect) {
         let p = ui.painter().with_clip_rect(rect);
         p.rect_filled(rect, palette::R_CARD, palette::INSET_BG);
@@ -429,9 +457,8 @@ fn show_image_body(
             let base_fit = ((rect.width() - 40.0) / sz.x.max(1.0))
                 .min((rect.height() - 40.0) / sz.y.max(1.0))
                 .min(1.5);
-            let scale = if *zoom_2x { base_fit * 1.6 } else { base_fit };
-            let draw_sz = sz * scale;
-            let img_rect = Rect::from_center_size(rect.center(), draw_sz);
+            let draw_sz = sz * base_fit * *zoom;
+            let img_rect = Rect::from_center_size(rect.center() + *pan, draw_sz);
             p.image(
                 tex.id(),
                 img_rect,
@@ -450,12 +477,107 @@ fn show_image_body(
     }
 
     ui.add_space(8.0);
-    ui.label(
-        RichText::new(path)
-            .monospace()
-            .size(11.0)
-            .color(palette::TEXT_MUTED),
-    );
+    ui.horizontal(|ui| {
+        let local = local_image_path(workspace_root, path).filter(|p| p.is_file());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let open = palette::flat_pill_button(
+                ui,
+                "Open externally",
+                FontId::proportional(11.5),
+                palette::SURFACE_2,
+                palette::SURFACE_3,
+                if local.is_some() {
+                    palette::TEXT_SECONDARY
+                } else {
+                    palette::TEXT_MUTED
+                },
+                palette::TEXT_PRIMARY,
+                Vec2::new(9.0, 4.0),
+                palette::R_CTRL,
+            );
+            let open = match &local {
+                Some(_) => open.on_hover_text("Open in the default image viewer"),
+                None => open.on_hover_text("The file is not on this machine"),
+            };
+            if open.clicked() {
+                if let Some(file) = &local {
+                    if let Err(e) = open_with_default_app(file) {
+                        out.toast = Some(format!("Could not open {path}: {e}"));
+                    }
+                }
+            }
+            if palette::flat_pill_button(
+                ui,
+                "Copy path",
+                FontId::proportional(11.5),
+                palette::SURFACE_2,
+                palette::SURFACE_3,
+                palette::TEXT_SECONDARY,
+                palette::TEXT_PRIMARY,
+                Vec2::new(9.0, 4.0),
+                palette::R_CTRL,
+            )
+            .clicked()
+            {
+                ui.ctx().copy_text(path.to_string());
+                out.toast = Some("Path copied".into());
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(path)
+                            .monospace()
+                            .size(11.0)
+                            .color(palette::TEXT_MUTED),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(path);
+            });
+        });
+    });
+}
+
+/// Zoom by `factor` keeping the image point under `cursor` (relative to the well center)
+/// in place. The zoom stays within 0.25×..8× of the fitted size.
+fn zoom_at(zoom: f32, pan: Vec2, factor: f32, cursor: Vec2) -> (f32, Vec2) {
+    let new_zoom = (zoom * factor).clamp(0.25, 8.0);
+    let k = new_zoom / zoom;
+    (new_zoom, cursor - (cursor - pan) * k)
+}
+
+/// The previewed file on this machine: absolute, or under the local project folder.
+fn local_image_path(workspace_root: Option<&Path>, path: &str) -> Option<std::path::PathBuf> {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else {
+        workspace_root.map(|root| root.join(p))
+    }
+}
+
+/// Open a local file with the desktop's default application.
+fn open_with_default_app(file: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut cmd = {
+        // `explorer <file>` opens it with its associated app, with no console window.
+        let mut c = std::process::Command::new("explorer");
+        c.arg(file);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(file);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(file);
+        c
+    };
+    cmd.spawn().map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -845,6 +967,34 @@ pub fn show_selection_popover(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wheel_zoom_keeps_the_point_under_the_pointer() {
+        use eframe::egui::Vec2;
+        let (zoom, pan) = (1.0, Vec2::new(10.0, -5.0));
+        let cursor = Vec2::new(80.0, 40.0);
+        // The image point under the cursor, in fitted-image units.
+        let under = |zoom: f32, pan: Vec2| (cursor - pan) / zoom;
+        let (z2, p2) = super::zoom_at(zoom, pan, 1.5, cursor);
+        assert!((z2 - 1.5).abs() < 1e-6);
+        assert!((under(z2, p2) - under(zoom, pan)).length() < 1e-4);
+        // Clamped, and the point still holds at the clamp.
+        let (z3, p3) = super::zoom_at(7.0, pan, 4.0, cursor);
+        assert_eq!(z3, 8.0);
+        assert!((under(z3, p3) - under(7.0, pan)).length() < 1e-4);
+        let (z4, _) = super::zoom_at(0.3, pan, 0.1, cursor);
+        assert_eq!(z4, 0.25);
+    }
+
+    #[test]
+    fn local_image_path_resolves_against_the_project_folder() {
+        let root = std::path::Path::new("/work/proj");
+        assert_eq!(
+            super::local_image_path(Some(root), "out/plot.svg"),
+            Some(root.join("out/plot.svg"))
+        );
+        assert_eq!(super::local_image_path(None, "out/plot.svg"), None);
+    }
+
     use super::*;
 
     fn sample_selection() -> SelectionPopoverState {
