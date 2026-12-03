@@ -163,6 +163,15 @@ impl Flow {
         !self.job().busy()
     }
 
+    /// Esc on an inline row edit (rename, delete confirm) cancels that edit instead of
+    /// closing the sheet (#291). Returns whether there was one.
+    pub fn cancel_row_edit(&mut self) -> bool {
+        match self {
+            Self::Open(f) => f.row_edit.take().is_some(),
+            _ => false,
+        }
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, t: &Tokens, env: &FlowEnv<'_>) -> Vec<FlowAction> {
         let busy =
             self.job().busy() || (self.tracks_project_request() && env.open_progress.is_some());

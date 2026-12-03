@@ -3128,7 +3128,9 @@ impl eframe::App for PetardApp {
             });
             match entry::sheet::escape_target(self.flow.is_some(), busy, self.settings_modal.open) {
                 entry::sheet::EscTarget::Sheet => {
-                    if entry::sheet::take_escape(ctx) {
+                    if entry::sheet::take_escape(ctx)
+                        && !self.flow.as_mut().is_some_and(|f| f.cancel_row_edit())
+                    {
                         self.flow = None;
                     }
                 }

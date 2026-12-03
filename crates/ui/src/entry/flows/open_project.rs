@@ -618,7 +618,8 @@ fn rename_row(ui: &mut Ui, t: &Tokens, draft: &mut String, enabled: bool) -> Opt
         if !field.has_focus() && !field.lost_focus() && ui.memory(|m| m.focused().is_none()) {
             field.request_focus();
         }
-        let valid = !draft.trim().is_empty();
+        // The host takes 1 to 80 characters (`POST /project/rename`).
+        let valid = (1..=80).contains(&draft.trim().chars().count());
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         let escape = ui.input(|i| i.key_pressed(Key::Escape));
         if shell::themed_ghost_button(ui, t, "Cancel", true).clicked() || escape {
@@ -1115,6 +1116,31 @@ mod tests {
     /// The sandbox row menu (#291): Copy project id, Rename inline, Delete after a confirm;
     /// the open project cannot be deleted.
     #[test]
+    fn esc_cancels_a_row_edit_before_it_closes_the_sheet() {
+        let mut flow = super::super::Flow::Open(OpenProjectFlow::new(OpenTab::Sandbox));
+        assert!(
+            !flow.cancel_row_edit(),
+            "nothing to cancel: Esc closes the sheet"
+        );
+        for edit in [
+            RowEdit::Rename {
+                id: "p1".into(),
+                draft: "new".into(),
+            },
+            RowEdit::ConfirmDelete { id: "p1".into() },
+        ] {
+            if let super::super::Flow::Open(f) = &mut flow {
+                f.row_edit = Some(edit);
+            }
+            assert!(flow.cancel_row_edit(), "Esc cancels the row edit");
+            assert!(
+                matches!(&flow, super::super::Flow::Open(f) if f.row_edit.is_none()),
+                "and the sheet stays"
+            );
+        }
+    }
+
+    #[test]
     fn sandbox_row_menu_copies_renames_and_deletes() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
@@ -1122,7 +1148,7 @@ mod tests {
         let mut f = OpenProjectFlow::new(OpenTab::Sandbox);
         f.sandbox.list = Some(list());
         let env = FlowEnv::test();
-        let mut frame = |f: &mut OpenProjectFlow, events: Vec<egui::Event>| {
+        let frame = |f: &mut OpenProjectFlow, events: Vec<egui::Event>| {
             let mut acts = Vec::new();
             let out = ctx.run(
                 egui::RawInput {
@@ -1194,7 +1220,7 @@ mod tests {
                     )
                 })
         };
-        let mut menu = |f: &mut OpenProjectFlow, row: &str| {
+        let menu = |f: &mut OpenProjectFlow, row: &str| {
             let (found, _, _) = frame(f, vec![]);
             let mut last = (Vec::new(), Vec::new(), None);
             for e in click(at(&found, row).0, egui::PointerButton::Secondary) {
