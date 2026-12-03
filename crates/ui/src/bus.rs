@@ -23,12 +23,20 @@ const READ_TIMEOUT: Duration = Duration::from_secs(1);
 /// Read timeouts per idle tick (one tick = the old 8 s read timeout).
 const READS_PER_IDLE_TICK: u32 = 8;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogLine {
     pub ts: String,
     pub tag: String,
     pub message: String,
     pub tone: LogTone,
+    /// The debugger op this line reports, for lines from `op_started` / `op_ended`.
+    pub op: Option<LogOp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogOp {
+    pub op_id: String,
+    pub tool: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,18 +110,21 @@ fn default_boot_logs() -> Vec<LogLine> {
             tag: "[Agent]".into(),
             message: "Debugger Console starting".into(),
             tone: LogTone::Ink,
+            op: None,
         },
         LogLine {
             ts: wall_clock(),
             tag: "[IR]".into(),
             message: "No companion payload yet".into(),
             tone: LogTone::Muted,
+            op: None,
         },
         LogLine {
             ts: wall_clock(),
             tag: "[OK]".into(),
             message: "Shell chrome up".into(),
             tone: LogTone::Ok,
+            op: None,
         },
     ]
 }
@@ -675,7 +686,20 @@ fn emit_event_line(v: &Value, slot: &Arc<Mutex<BusState>>, seen: &mut HashSet<St
     };
 
     if let Ok(mut g) = slot.lock() {
-        push_log(&mut g.logs, tag, &message, tone);
+        let op = ev.op_id.as_ref().map(|id| LogOp {
+            op_id: id.clone(),
+            tool: tool.to_string(),
+        });
+        push_line(
+            &mut g.logs,
+            LogLine {
+                ts: wall_clock(),
+                tag: tag.into(),
+                message,
+                tone,
+                op,
+            },
+        );
         g.updated_at = Instant::now();
     }
 }
@@ -843,12 +867,20 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 fn push_log(logs: &mut Vec<LogLine>, tag: &str, message: &str, tone: LogTone) {
-    logs.push(LogLine {
-        ts: wall_clock(),
-        tag: tag.into(),
-        message: message.into(),
-        tone,
-    });
+    push_line(
+        logs,
+        LogLine {
+            ts: wall_clock(),
+            tag: tag.into(),
+            message: message.into(),
+            tone,
+            op: None,
+        },
+    );
+}
+
+fn push_line(logs: &mut Vec<LogLine>, line: LogLine) {
+    logs.push(line);
     while logs.len() > LOG_CAP {
         logs.remove(0);
     }
