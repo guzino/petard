@@ -4902,6 +4902,12 @@ async fn chat_rewind_retries_and_edits_a_prompt() {
         assert_eq!(c, 404, "{b}");
         assert_eq!(b["error"], "rewind_target_not_found");
     }
+    // Nor can a rewind cut review feedback out of the thread: it is a human gate's record.
+    for id in [one_id, two_id] {
+        let (c, b) = handle_chat_post(&state, &json!({ "rewind_to": id })).await;
+        assert_eq!(c, 409, "{b}");
+        assert_eq!(b["error"], "rewind_past_review");
+    }
     state.lock().await.chat.retain(|m| m.id != review);
     assert_eq!(
         users(&*state.lock().await),

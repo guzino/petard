@@ -2027,8 +2027,25 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
         None => None,
         Some(id) => {
             let st = state.lock().await;
-            match st.chat.iter().find(|m| m.id == id) {
-                Some(m) if is_rewind_target(m) => Some(m.clone()),
+            let at = st
+                .chat
+                .iter()
+                .position(|m| m.id == id)
+                .filter(|&i| is_rewind_target(&st.chat[i]));
+            // Review feedback after the prompt is a human gate's record: a rewind must not
+            // cut it out of the thread.
+            if at.is_some_and(|at| {
+                st.chat[at + 1..]
+                    .iter()
+                    .any(|m| m.role == "user" && m.status.as_deref() == Some("review"))
+            }) {
+                return (
+                    409,
+                    json!({ "ok": false, "error": "rewind_past_review", "rewind_to": id }),
+                );
+            }
+            match at.map(|i| &st.chat[i]) {
+                Some(m) => Some(m.clone()),
                 _ => {
                     return (
                         404,
@@ -2177,6 +2194,17 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
     let dropped = match rewind_to {
         None => Vec::new(),
         Some(id) => match st.chat.iter().position(|m| m.id == id) {
+            // Feedback can land between the first check and here: check again under this lock.
+            Some(at)
+                if st.chat[at + 1..]
+                    .iter()
+                    .any(|m| m.role == "user" && m.status.as_deref() == Some("review")) =>
+            {
+                return (
+                    409,
+                    json!({ "ok": false, "error": "rewind_past_review", "rewind_to": id }),
+                );
+            }
             Some(at) => {
                 // The replayed history changes, so the last prompt size no longer holds.
                 st.forget_request_size();
