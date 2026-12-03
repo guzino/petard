@@ -7,7 +7,7 @@
 use super::anchors::{self, Chase, GotoTarget};
 use super::cache::{self, Cell, Version};
 use super::diag;
-use super::hex::{self, HexInput};
+use super::hex::{self, CopyKind, HexInput};
 use super::inspector;
 use super::ledger::{self, GhostWrite, GuardRange, LedgerOp, Overlays};
 use super::live::{EvalOutcome, LiveFeed, RegsState};
@@ -284,6 +284,17 @@ fn nav_button(
     })
 }
 
+/// Pins `addr`, or unpins it when it is already pinned; returns the feedback line.
+pub(super) fn toggle_pin(pinned: &mut Vec<u64>, addr: u64) -> String {
+    if let Some(i) = pinned.iter().position(|p| *p == addr) {
+        pinned.remove(i);
+        format!("Unpinned {}", format_addr_compact(addr))
+    } else {
+        pinned.push(addr);
+        format!("Pinned {}", format_addr_compact(addr))
+    }
+}
+
 fn draw_pins_menu(
     ui: &mut Ui,
     t: &Tokens,
@@ -312,26 +323,61 @@ fn draw_pins_menu(
                     }
                 }
                 if let Some(c) = state.hex.cursor {
-                    let label = format!("Pin {}", format_addr_compact(c));
+                    let verb = if state.pinned.contains(&c) {
+                        "Unpin"
+                    } else {
+                        "Pin"
+                    };
+                    let label = format!("{verb} {}", format_addr_compact(c));
                     if shell::themed_selectable(ui, t, false, &label, true).clicked() {
-                        if !state.pinned.contains(&c) {
-                            state.pinned.push(c);
-                        }
+                        let msg = toggle_pin(&mut state.pinned, c);
+                        state.set_feedback(msg, false);
                         ui.close_menu();
                     }
                 }
-                for (title, list) in [("PINNED", &state.pinned), ("RECENT", &state.recent)] {
-                    if list.is_empty() {
-                        continue;
-                    }
+                if !state.pinned.is_empty() {
                     ui.separator();
-                    ui.label(RichText::new(title).size(10.0).color(t.muted));
-                    for p in list {
+                    ui.label(RichText::new("PINNED").size(10.0).color(t.muted));
+                    let mut unpin = None;
+                    for p in &state.pinned {
+                        ui.horizontal(|ui| {
+                            let label = format_addr_compact(*p);
+                            let w = (ui.available_width() - 26.0).max(60.0);
+                            let row = ui.add_sized([w, 20.0], |ui: &mut Ui| {
+                                shell::themed_selectable(ui, t, false, &label, true)
+                            });
+                            if row.clicked() {
+                                jump = Some(*p);
+                                ui.close_menu();
+                            }
+                            let x =
+                                shell::themed_icon_button(ui, t, "Unpin", true, |pt, c, color| {
+                                    shell::paint_kit_icon(pt, c, shell::KitIcon::Trash, color)
+                                });
+                            if x.clicked() {
+                                unpin = Some(*p);
+                            }
+                        });
+                    }
+                    if let Some(p) = unpin {
+                        let msg = toggle_pin(&mut state.pinned, p);
+                        state.set_feedback(msg, false);
+                    }
+                }
+                if !state.recent.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("RECENT").size(10.0).color(t.muted));
+                    for p in &state.recent {
                         let label = format_addr_compact(*p);
                         if shell::themed_selectable(ui, t, false, &label, true).clicked() {
                             jump = Some(*p);
                             ui.close_menu();
                         }
+                    }
+                    if shell::themed_selectable(ui, t, false, "Clear recent", true).clicked() {
+                        state.recent.clear();
+                        state.set_feedback("Cleared recent addresses".into(), false);
+                        ui.close_menu();
                     }
                 }
             });
@@ -583,6 +629,8 @@ pub(super) fn draw_hex_canvas(
         cells
     };
     let mut tip_fn = |a: u64| prov.tooltip(a);
+    let ir_linked = |a: u64| links::ir_node_for_addr(model, a).is_some();
+    let pinned = state.pinned.clone();
     let out = hex::draw_hex(
         ui,
         t,
@@ -600,9 +648,30 @@ pub(super) fn draw_hex_canvas(
             provenance: Some(&mut tip_fn),
             input_blocked: state.guard.open,
             uncaptured: lf.mode == FetchMode::Gone,
+            pinned: &pinned,
+            ir_linked: Some(&ir_linked),
         },
         &mut state.hex,
     );
+    if out.pin_toggled {
+        if let Some(c) = state.hex.cursor {
+            let msg = toggle_pin(&mut state.pinned, c);
+            state.set_feedback(msg, false);
+        }
+    }
+    if out.goto_requested {
+        state.focus_goto = true;
+    }
+    if out.reveal_ir {
+        match state
+            .hex
+            .cursor
+            .and_then(|c| links::ir_node_for_addr(model, c))
+        {
+            Some(id) => actions.push(MemoryAction::RevealIrNode(id)),
+            None => state.set_feedback("No IR node for this address".into(), true),
+        }
+    }
     if out.guard_requested {
         state.guard_requested = true;
     }
@@ -654,9 +723,16 @@ pub(super) fn draw_hex_canvas(
     if out.follow_cursor {
         follow_pointer(model, state, lf);
     }
-    if out.copied.is_some() {
-        let n = state.hex.selection_len();
-        state.set_feedback(format!("Copied {n} byte(s)"), false);
+    if out.copy_missing {
+        state.set_feedback("Copy as value: bytes not loaded".into(), true);
+    }
+    if let Some(text) = out.copied.as_ref() {
+        let msg = match out.copied_kind {
+            Some(CopyKind::Value(w)) => format!("Copied {} {text}", w.label()),
+            Some(CopyKind::Address) => format!("Copied {text}"),
+            _ => format!("Copied {} byte(s)", state.hex.selection_len()),
+        };
+        state.set_feedback(msg, false);
     }
 }
 
@@ -1149,5 +1225,19 @@ pub(super) fn diagnostics(
         reduce_motion: diag::reduce_motion(),
         last_fetch_ms: live.and_then(|l| l.last_fetch_ms),
         last_error: live.and_then(|l| l.last_error.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_pin_pins_then_unpins_in_place() {
+        let mut pinned = vec![0x10, 0x20];
+        assert_eq!(toggle_pin(&mut pinned, 0x30), "Pinned 0x000000000030");
+        assert_eq!(pinned, [0x10, 0x20, 0x30]);
+        assert_eq!(toggle_pin(&mut pinned, 0x20), "Unpinned 0x000000000020");
+        assert_eq!(pinned, [0x10, 0x30], "the others keep their order");
     }
 }

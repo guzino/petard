@@ -145,6 +145,25 @@ pub fn ir_node_for_op(model: &MemoryModel, op: &MemoryOpItem) -> Option<String> 
     })
 }
 
+/// IR node for a hex address: the latest agent op covering it (its Patch / AddressRange
+/// node), else the smallest region holding it.
+pub fn ir_node_for_addr(model: &MemoryModel, addr: u64) -> Option<String> {
+    model
+        .ops
+        .iter()
+        .rev()
+        .filter(|o| o.prov.as_ref().is_some_and(|p| p.covers(addr)))
+        .find_map(|o| o.ir_node_id.clone())
+        .or_else(|| {
+            model
+                .regions
+                .iter()
+                .filter(|r| r.start <= addr && addr < r.end)
+                .min_by_key(|r| r.size)
+                .map(|r| r.id.clone())
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +263,30 @@ mod tests {
             Some("patch:op-0002:0x404000:4:write_memory")
         );
         op.ir_node_id = None;
+        let mut m2 = model();
+        assert_eq!(
+            ir_node_for_addr(&m2, 0x404002).as_deref(),
+            Some("memory_region:0x404000-0x405000"),
+            "no op: the region"
+        );
+        assert_eq!(
+            ir_node_for_addr(&m2, 0x500000),
+            None,
+            "outside every region"
+        );
+        let mut linked = write_op();
+        linked.ir_node_id = Some("patch:op-0002:0x404000:4:write_memory".into());
+        m2.ops.push(linked);
+        assert_eq!(
+            ir_node_for_addr(&m2, 0x404003).as_deref(),
+            Some("patch:op-0002:0x404000:4:write_memory"),
+            "the op covering it wins"
+        );
+        assert_eq!(
+            ir_node_for_addr(&m2, 0x404004).as_deref(),
+            Some("memory_region:0x404000-0x405000"),
+            "past the op's 4 bytes"
+        );
         op.addr = Some(0x900000);
         assert!(ir_node_for_op(&m, &op).is_none());
     }
