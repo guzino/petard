@@ -110,14 +110,19 @@ pub async fn run_tool(
         }
     }
 
+    // Its own process group, so a timeout can stop everything the command started.
+    #[cfg(unix)]
+    cmd.process_group(0);
+
     let started = Instant::now();
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn terminal command in {}", cwd.display()))?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(read_pipe(stdout_pipe));
-    let stderr_task = tokio::spawn(read_pipe(stderr_pipe));
+    let group = child.id();
+    let stdout_sink = Captured::default();
+    let stderr_sink = Captured::default();
+    let stdout_task = tokio::spawn(read_pipe(child.stdout.take(), stdout_sink.clone()));
+    let stderr_task = tokio::spawn(read_pipe(child.stderr.take(), stderr_sink.clone()));
 
     let wait = timeout(limit, child.wait()).await;
     let (code, timed_out) = match wait {
@@ -126,28 +131,33 @@ pub async fn run_tool(
             (status.code().unwrap_or(1), false)
         }
         Err(_) => {
+            kill_process_group(group);
             child.start_kill().ok();
             let _ = child.wait().await;
             (-1, true)
         }
     };
     drop(ask);
-    let (stdout, stdout_byte_cap) = stdout_task.await.unwrap_or_default();
-    let (stderr, stderr_byte_cap) = stderr_task.await.unwrap_or_default();
+    // Processes the command left running inherit its stdout/stderr and keep them open, so
+    // the readers can wait forever for end-of-file. Stop collecting after a short grace.
+    let output_held_open = !drain_readers(stdout_task, stderr_task, OUTPUT_GRACE).await;
+    let (stdout, stdout_byte_cap) = stdout_sink.take();
+    let (stderr, stderr_byte_cap) = stderr_sink.take();
     let secrets = secrets_to_scrub(auth);
     let (stdout, stdout_truncated) = finish_output(stdout, stdout_byte_cap, &secrets);
     let (stderr, stderr_truncated) = finish_output(stderr, stderr_byte_cap, &secrets);
     let command = scrub_secrets(command, &secrets);
-    let stderr = if timed_out {
-        let note = format!("terminal command timed out after {}s", limit.as_secs());
-        if stderr.is_empty() {
-            note
-        } else {
-            format!("{stderr}\n{note}")
-        }
-    } else {
-        stderr
-    };
+    let mut notes = Vec::new();
+    if timed_out {
+        notes.push(format!(
+            "terminal command timed out after {}s; its process group was killed",
+            limit.as_secs()
+        ));
+    }
+    if output_held_open {
+        notes.push(OUTPUT_HELD_OPEN_NOTE.to_owned());
+    }
+    let stderr = append_notes(stderr, &notes);
 
     Ok(json!({
         "ok": code == 0 && !timed_out,
@@ -159,9 +169,64 @@ pub async fn run_tool(
         "stdout_truncated": stdout_truncated,
         "stderr_truncated": stderr_truncated,
         "timed_out": timed_out,
+        "output_held_open": output_held_open,
         "duration_ms": started.elapsed().as_millis() as u64,
     }))
 }
+
+/// How long to keep reading output after the command's shell has exited.
+const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+
+const OUTPUT_HELD_OPEN_NOTE: &str = "a process started by this command still held stdout/stderr \
+after the command finished, so output collection stopped; redirect a background process's \
+output (for example `cmd > out.log 2>&1 &`) to keep it running quietly";
+
+fn append_notes(stderr: String, notes: &[String]) -> String {
+    let mut out = stderr;
+    for note in notes {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(note);
+    }
+    out
+}
+
+/// Waits up to `grace` for both readers to reach end-of-file. Returns false, after
+/// stopping them, when some process still holds a pipe open.
+async fn drain_readers(
+    stdout: tokio::task::JoinHandle<()>,
+    stderr: tokio::task::JoinHandle<()>,
+    grace: Duration,
+) -> bool {
+    let stdout_abort = stdout.abort_handle();
+    let stderr_abort = stderr.abort_handle();
+    let finished = timeout(grace, async {
+        let _ = stdout.await;
+        let _ = stderr.await;
+    })
+    .await
+    .is_ok();
+    if !finished {
+        stdout_abort.abort();
+        stderr_abort.abort();
+    }
+    finished
+}
+
+/// SIGKILL to the command's process group (it was spawned as the group leader), so
+/// background jobs and build children do not outlive a timeout.
+#[cfg(unix)]
+fn kill_process_group(group: Option<u32>) {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+    if let Some(id) = group.and_then(|id| i32::try_from(id).ok()) {
+        let _ = killpg(Pid::from_raw(id), Signal::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_group: Option<u32>) {}
 
 /// One PATH git network command. Credential helpers, includes, fsmonitor, and
 /// the hooks path are already overridden.
@@ -474,39 +539,51 @@ fn timeout_from(args: &Value) -> Result<Duration> {
     }
 }
 
-async fn read_pipe<R>(pipe: Option<R>) -> (String, bool)
+/// Output a reader has collected so far. Shared so it survives the reader being stopped
+/// while a leftover process still holds the pipe open.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>);
+
+impl Captured {
+    /// Appends a chunk up to `hard_cap` bytes, recording truncation past it.
+    fn push(&self, chunk: &[u8], hard_cap: usize) {
+        let Ok(mut guard) = self.0.lock() else {
+            return;
+        };
+        let (buf, truncated) = &mut *guard;
+        let room = hard_cap.saturating_sub(buf.len());
+        if chunk.len() > room {
+            *truncated = true;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+
+    fn take(&self) -> (String, bool) {
+        let Ok(mut guard) = self.0.lock() else {
+            return (String::new(), false);
+        };
+        let (buf, truncated) = std::mem::take(&mut *guard);
+        (String::from_utf8_lossy(&buf).into_owned(), truncated)
+    }
+}
+
+async fn read_pipe<R>(pipe: Option<R>, sink: Captured)
 where
     R: AsyncReadExt + Unpin,
 {
     let Some(mut pipe) = pipe else {
-        return (String::new(), false);
+        return;
     };
-    let mut buf = Vec::new();
     let mut chunk = [0u8; 8 * 1024];
-    let mut truncated = false;
     // Keep a few kilobytes past the byte cap so a token split by that cut is still whole
     // when finish_output scrubs, before the character limit is applied.
     let hard_cap = MAX_OUTPUT_CHARS * 4 + 4 * 1024;
     loop {
         match pipe.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() >= hard_cap {
-                    truncated = true;
-                    continue;
-                }
-                if buf.len() + n > hard_cap {
-                    let room = hard_cap.saturating_sub(buf.len());
-                    buf.extend_from_slice(&chunk[..room]);
-                    truncated = true;
-                    continue;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            Err(_) => break,
+            Ok(0) | Err(_) => break,
+            Ok(n) => sink.push(&chunk[..n], hard_cap),
         }
     }
-    (String::from_utf8_lossy(&buf).into_owned(), truncated)
 }
 
 #[cfg(test)]
@@ -519,6 +596,85 @@ mod tests {
     const PATH_SEP: char = ';';
     #[cfg(not(windows))]
     const PATH_SEP: char = ':';
+
+    #[cfg(unix)]
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("petard-terminal-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn captured_output_keeps_bytes_up_to_the_cap() {
+        let sink = Captured::default();
+        sink.push(b"hello ", 8);
+        sink.push(b"world", 8);
+        assert_eq!(sink.take(), ("hello wo".to_owned(), true));
+    }
+
+    /// A background job inherits stdout; the tool must return once the shell exits
+    /// instead of waiting for that job to close the pipe.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_job_holding_stdout_does_not_hang_the_tool() {
+        let dir = scratch_dir("bg");
+        let started = Instant::now();
+        let out = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_tool(&dir, &json!({ "command": "echo before; sleep 30 &" }), None),
+        )
+        .await
+        .expect("terminal tool hung on a background job")
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(started.elapsed() < Duration::from_secs(10), "{out}");
+        assert_eq!(out["exit_code"], 0, "{out}");
+        assert_eq!(out["output_held_open"], true, "{out}");
+        assert!(out["stdout"].as_str().unwrap().contains("before"), "{out}");
+        assert!(
+            out["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("held stdout/stderr"),
+            "{out}"
+        );
+    }
+
+    /// On timeout every process the command started is killed, so nothing keeps
+    /// running (or holding the pipes) after the tool returns.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_the_whole_process_group() {
+        let dir = scratch_dir("timeout");
+        let command = "(sleep 3; echo alive > survivor.txt) & sleep 60";
+        let started = Instant::now();
+        let out = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_tool(
+                &dir,
+                &json!({ "command": command, "timeout_secs": 1 }),
+                None,
+            ),
+        )
+        .await
+        .expect("terminal tool hung after its timeout")
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10), "{out}");
+        assert_eq!(out["timed_out"], true, "{out}");
+        assert!(
+            out["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("process group was killed"),
+            "{out}"
+        );
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let survived = dir.join("survivor.txt").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!survived, "background job outlived the timeout");
+    }
 
     #[tokio::test]
     async fn command_runs_and_stdout_comes_back() {
