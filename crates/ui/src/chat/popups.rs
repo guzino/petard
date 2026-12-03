@@ -586,10 +586,17 @@ fn is_viewable(file: &Path) -> bool {
 
 /// Open a local file with the desktop's default application.
 fn open_with_default_app(file: &Path) -> std::io::Result<()> {
-    if !(file.is_dir() || is_viewable(file)) {
+    if !is_viewable(file) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "not opened: only images, documents, text and source open externally",
+        ));
+    }
+    // explorer splits its argument at commas (`evil.bat,.png`); refuse rather than guess.
+    if cfg!(windows) && file.to_string_lossy().contains(',') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not opened: paths with a comma cannot be passed to explorer safely",
         ));
     }
     #[cfg(windows)]
@@ -611,7 +618,16 @@ fn open_with_default_app(file: &Path) -> std::io::Result<()> {
         c.arg(file);
         c
     };
-    cmd.spawn().map(|_| ())
+    spawn_detached(cmd)
+}
+
+/// Starts `cmd` and reaps it on a helper thread, so no zombie is left behind.
+fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<()> {
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1054,10 +1070,13 @@ mod tests {
             "note.txt:evil.exe",
             "Makefile",
             "page.html",
+            "some/dir",
         ] {
             assert!(!super::is_viewable(std::path::Path::new(f)), "{f}");
             assert!(super::open_with_default_app(std::path::Path::new(f)).is_err());
         }
+        #[cfg(windows)]
+        assert!(super::open_with_default_app(std::path::Path::new("evil.bat,.png")).is_err());
         for f in [
             "plot.png",
             "notes.TXT",
