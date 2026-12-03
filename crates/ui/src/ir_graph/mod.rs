@@ -217,6 +217,8 @@ pub struct NodeFind {
     /// Index into the current matches (wraps).
     pub idx: usize,
     focus_pending: bool,
+    /// The query edit's id, so Up / Down are taken before the edit moves its caret.
+    edit_id: Option<egui::Id>,
 }
 
 impl Default for IrViewState {
@@ -410,7 +412,10 @@ fn ir_tab_id() -> egui::Id {
 /// its keyboard cursor instead (#282). Call from `raw_input_hook`.
 pub fn take_tab(ctx: &egui::Context, events: &mut Vec<egui::Event>) {
     let drawn = ctx.data(|d| d.get_temp::<u64>(ir_tab_id().with("drawn")));
-    let shown = drawn.is_some_and(|p| p + 2 >= ctx.cumulative_pass_nr());
+    // Only when the pass that just ended drew the IR page: egui runs passes on input, so a
+    // page switch can be the very last pass before this Tab.
+    let pass = ctx.cumulative_pass_nr();
+    let shown = drawn.is_some_and(|p| p + 1 >= pass);
     if !shown || ctx.memory(|m| m.focused().is_some()) || crate::shortcuts::is_modal_open(ctx) {
         return;
     }
@@ -430,7 +435,9 @@ pub fn take_tab(ctx: &egui::Context, events: &mut Vec<egui::Event>) {
         _ => true,
     });
     if let Some(back) = back {
-        ctx.data_mut(|d| d.insert_temp(ir_tab_id(), back));
+        // Tagged with the pass it belongs to, so a Tab the canvas never reads is not
+        // replayed on a later visit.
+        ctx.data_mut(|d| d.insert_temp(ir_tab_id(), (back, pass)));
     }
 }
 
@@ -916,7 +923,12 @@ fn handle_keyboard_shortcuts(ui: &Ui, view: &mut IrViewState, canvas_rect: Rect)
     let mut clear_selection = false;
     let mut dir = None;
     let mut open = false;
-    let tab = ui.ctx().data_mut(|d| d.remove_temp::<bool>(ir_tab_id()));
+    let pass = ui.ctx().cumulative_pass_nr();
+    let tab = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<(bool, u64)>(ir_tab_id()))
+        .filter(|(_, p)| *p == pass)
+        .map(|(back, _)| back);
     let find = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F));
 
     ui.input(|i| {
@@ -950,12 +962,20 @@ fn handle_keyboard_shortcuts(ui: &Ui, view: &mut IrViewState, canvas_rect: Rect)
         }
     });
 
-    if clear_selection {
+    if clear_selection && view.find.open {
+        // Esc closes the find bar first and keeps the cursor on the match.
+        view.find.open = false;
+    } else if clear_selection {
         view.selected = None;
         view.popover_rect = None;
         view.kb_cursor = None;
     }
     if find {
+        // A fresh search each time the bar opens.
+        if !view.find.open {
+            view.find.query.clear();
+            view.find.idx = 0;
+        }
         view.find.open = true;
         view.find.focus_pending = true;
     }
@@ -998,6 +1018,21 @@ fn draw_find_bar(ctx: &egui::Context, t: &Tokens, view: &mut IrViewState, canvas
     let mut close = false;
     let mut open_match = false;
     let mut step: i64 = 0;
+    // Up / Down step matches; a single-line edit would otherwise jump its caret to an end.
+    if view
+        .find
+        .edit_id
+        .is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
+    {
+        ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+                step = 1;
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+                step = -1;
+            }
+        });
+    }
     egui::Area::new(egui::Id::new("ir_graph_find"))
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
@@ -1013,19 +1048,16 @@ fn draw_find_bar(ctx: &egui::Context, t: &Tokens, view: &mut IrViewState, canvas
                         W - 70.0,
                     );
                     let id = search.text_response.id;
+                    view.find.edit_id = Some(id);
                     if std::mem::take(&mut view.find.focus_pending) {
                         ui.memory_mut(|m| m.request_focus(id));
                     }
-                    if search.text_response.has_focus() {
-                        ui.input_mut(|i| {
-                            if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
-                                step = 1;
-                            }
-                            if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
-                                step = -1;
-                            }
-                            close |= i.consume_key(egui::Modifiers::NONE, Key::Escape);
-                        });
+                    // The edit drops focus on Esc itself, so look at the focus it just lost.
+                    let edit = &search.text_response;
+                    if (edit.has_focus() || edit.lost_focus())
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+                    {
+                        close = true;
                     }
                     // A single-line edit drops focus on Enter.
                     if search.text_response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
@@ -1064,6 +1096,9 @@ fn draw_find_bar(ctx: &egui::Context, t: &Tokens, view: &mut IrViewState, canvas
             view.selected = Some(id);
             close = true;
         }
+    } else if open_match {
+        // Enter with nothing found keeps the bar and its focus for another try.
+        view.find.focus_pending = true;
     }
     if close {
         view.find.open = false;
@@ -1666,6 +1701,14 @@ mod tests {
             seen.push(at.clone().unwrap());
         }
         assert_eq!(seen, order);
+        assert!(
+            order.windows(2).all(|w| {
+                let rect = |id: &String| g.cards.iter().find(|c| &c.id == id).unwrap().rect;
+                let (a, b) = (rect(&w[0]), rect(&w[1]));
+                a.min.y < b.min.y || (a.min.y == b.min.y && a.min.x <= b.min.x)
+            }),
+            "top to bottom, then left to right"
+        );
         assert_eq!(
             step_tab(g, at.as_deref(), false).as_ref(),
             Some(&order[0]),
@@ -1735,9 +1778,17 @@ mod tests {
                 modifiers,
             }]
         };
+        // Off: the pass draws another page instead of the IR Graph.
+        let show_ir = std::cell::Cell::new(true);
+        let kept_tab = std::cell::Cell::new(false);
         let mut run = |mut events: Vec<egui::Event>, view: &mut IrViewState| {
             frame_no += 1;
             take_tab(&ctx, &mut events);
+            kept_tab.set(
+                events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Key { key: Key::Tab, .. })),
+            );
             let modifiers = events
                 .iter()
                 .find_map(|e| match e {
@@ -1755,7 +1806,11 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        draw_ir_panel(ui, &t, "IR", &feed, view);
+                        if show_ir.get() {
+                            draw_ir_panel(ui, &t, "IR", &feed, view);
+                        } else {
+                            ui.label("another page");
+                        }
                     });
                 },
             );
@@ -1827,6 +1882,61 @@ mod tests {
         run(key(Key::Enter, egui::Modifiers::NONE), &mut view);
         assert_eq!(view.selected.as_ref(), Some(&target));
         assert!(!view.find.open, "Enter closes the bar");
+
+        // Up / Down step through matches; a new query starts over at its first match; Esc
+        // closes the bar and keeps the cursor where the find left it.
+        let shared = (1..=order[0].len())
+            .rev()
+            .flat_map(|n| order.iter().map(move |id| &id[..n.min(id.len())]))
+            .find(|q| find_matches(&view.layout, q).len() >= 3)
+            .expect("a query with several matches")
+            .to_string();
+        let hits = find_matches(&view.layout, &shared);
+        run(key(Key::F, egui::Modifiers::COMMAND), &mut view);
+        run(Vec::new(), &mut view);
+        run(vec![egui::Event::Text(shared.clone())], &mut view);
+        assert_eq!(view.kb_cursor.as_ref(), Some(&hits[0]));
+        run(key(Key::ArrowDown, egui::Modifiers::NONE), &mut view);
+        assert_eq!(view.kb_cursor.as_ref(), Some(&hits[1]), "Down: next match");
+        run(key(Key::ArrowDown, egui::Modifiers::NONE), &mut view);
+        run(key(Key::ArrowUp, egui::Modifiers::NONE), &mut view);
+        assert_eq!(
+            view.kb_cursor.as_ref(),
+            Some(&hits[1]),
+            "Up: previous match"
+        );
+        // Typing one more character (the last match's next one) changes the query.
+        let last = hits.last().unwrap();
+        let next = last[shared.len()..].chars().next().expect("a longer id");
+        run(vec![egui::Event::Text(next.to_string())], &mut view);
+        let longer = find_matches(&view.layout, &format!("{shared}{next}"));
+        assert_eq!(view.find.query, format!("{shared}{next}"));
+        assert_eq!(
+            view.kb_cursor.as_ref(),
+            Some(&longer[0]),
+            "a new query starts over"
+        );
+        assert_eq!(view.find.idx, 0);
+        let at = view.kb_cursor.clone();
+        run(key(Key::Escape, egui::Modifiers::NONE), &mut view);
+        run(Vec::new(), &mut view);
+        assert!(!view.find.open, "Esc closes the find bar");
+        assert_eq!(view.kb_cursor, at, "and keeps the cursor");
+        run(key(Key::Escape, egui::Modifiers::NONE), &mut view);
+        assert_eq!(view.kb_cursor, None, "a second Esc clears it");
+
+        // Leaving the page: the very next Tab is not taken, and nothing replays on return.
+        show_ir.set(false);
+        run(Vec::new(), &mut view);
+        run(key(Key::Tab, egui::Modifiers::NONE), &mut view);
+        assert!(
+            kept_tab.get(),
+            "a Tab after leaving the IR page stays in the input"
+        );
+        show_ir.set(true);
+        run(Vec::new(), &mut view);
+        run(Vec::new(), &mut view);
+        assert_eq!(view.kb_cursor, None, "no stale Tab moved the cursor");
     }
 
     fn menu_labels(rows: &[NodeMenuRow]) -> Vec<&'static str> {
