@@ -144,6 +144,8 @@ pub struct HeaderModel {
     /// Optional multi-agent tabs. When empty, a default primary Coordinator tab is synthesized
     /// from `session_label` / `busy` / `debugger_lease_holder`.
     pub tabs: Vec<AgentTabItem>,
+    /// A chat popup (file viewer, image, trace) is open over the page: tab keys stay off.
+    pub popup_open: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,15 +171,17 @@ enum TabMenuAction {
     CopyId,
 }
 
-/// Tabs a close action from `id`'s menu would close: only closable tabs, and "finished"
-/// means no turn running in it.
+/// Tabs a close action from `id`'s menu would close: only closable tabs. "Finished" means
+/// its turn completed or failed: an idle tab (new, maybe holding a draft) stays.
 fn tab_menu_targets(tabs: &[AgentTabItem], id: &str, action: TabMenuAction) -> Vec<String> {
     tabs.iter()
         .filter(|t| t.closable)
         .filter(|t| match action {
             TabMenuAction::Close => t.id == id,
             TabMenuAction::CloseOthers => t.id != id,
-            TabMenuAction::CloseFinished => t.status != AgentTabStatus::Running,
+            TabMenuAction::CloseFinished => {
+                matches!(t.status, AgentTabStatus::Ok | AgentTabStatus::Err)
+            }
             TabMenuAction::CopyId => false,
         })
         .map(|t| t.id.clone())
@@ -642,7 +646,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             action = Some(HeaderAction::SelectTab(tab.id.clone()));
         }
     }
-    if action.is_none() {
+    // Not behind Settings or a chat popup: their keys belong to them.
+    if action.is_none() && !m.popup_open && !crate::shortcuts::is_modal_open(ui.ctx()) {
         if let Some(id) = take_tab_cycle_key(ui).and_then(|back| cycle_tab(tabs, back)) {
             action = Some(HeaderAction::SelectTab(id));
         }
@@ -1170,10 +1175,14 @@ mod tests {
             close("agent-tab-2", TabMenuAction::CloseOthers),
             ["agent-tab-3"]
         );
-        // A running tab is not finished.
+        // Idle (agent-tab-2) and running (agent-tab-3) tabs are not finished.
+        assert!(close("primary", TabMenuAction::CloseFinished).is_empty());
+        let mut done = three_tabs();
+        done[1].status = AgentTabStatus::Ok;
+        done.push(tab("agent-tab-4", AgentTabStatus::Err, false, true));
         assert_eq!(
-            close("primary", TabMenuAction::CloseFinished),
-            ["agent-tab-2"]
+            tab_menu_targets(&done, "primary", TabMenuAction::CloseFinished),
+            ["agent-tab-2", "agent-tab-4"]
         );
         assert_eq!(cycle_tab(&tabs, false).as_deref(), Some("agent-tab-2"));
         assert_eq!(cycle_tab(&tabs, true).as_deref(), Some("agent-tab-3"));
@@ -1306,6 +1315,10 @@ mod tests {
             run(key(Key::PageDown, Modifiers::COMMAND | Modifiers::SHIFT)).1,
             None
         );
+        // Not while Settings is open over the page.
+        crate::shortcuts::set_modal_open(&ctx, true);
+        assert_eq!(run(key(Key::PageDown, Modifiers::COMMAND)).1, None);
+        crate::shortcuts::set_modal_open(&ctx, false);
     }
 
     #[test]

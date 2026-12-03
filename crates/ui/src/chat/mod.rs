@@ -391,6 +391,7 @@ pub fn draw_agents_page(
         debugger_lease_holder,
         active_workers,
         tabs,
+        popup_open: view.active_popup.is_some(),
     };
     // 1. Multi-Agent Top Bar directly on the outer shell backdrop ABOVE the `#08090D` well.
     let header_action = region(ui, top_bar_rect, 0.0, |ui| header::show(ui, t, &hm).0);
