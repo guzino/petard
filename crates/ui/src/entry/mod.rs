@@ -754,7 +754,10 @@ fn recent_row(
         r.host_project_id.is_some() || !matches!(r.locator, recents::Locator::Sandbox { .. });
     let can_open = m.can_act() && reopenable && !missing;
     let subtitle = recents::subtitle(r, m.home);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+    // Keyed by project, not position: hover buttons on a row above and a re-sort after
+    // Pin would otherwise move keyboard focus to another project (#292).
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+    let resp = ui.interact(rect, egui::Id::new(("recent_row", &r.id)), Sense::click());
     shell::paint_row_focus(ui, &resp);
     let tip = format!(
         "{}\n{}\nOpened {}",
@@ -1806,6 +1809,16 @@ mod tests {
             "ArrowDown moves to the second row"
         );
         let second = recents.all()[1].id.clone();
+        // Hovering the row above (which adds its Pin / More buttons) keeps focus put.
+        let focused_id = ctx.memory(|mem| mem.focused());
+        run(vec![egui::Event::PointerMoved(row_of(&out, 0))], &mut st);
+        run(Vec::new(), &mut st);
+        assert_eq!(
+            ctx.memory(|mem| mem.focused()),
+            focused_id,
+            "hover above keeps focus"
+        );
+        assert_eq!(focused_id, Some(egui::Id::new(("recent_row", &second))));
         let (_, acts) = run(vec![key(Key::Delete)], &mut st);
         assert!(
             acts.iter()

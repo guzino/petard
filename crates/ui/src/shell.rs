@@ -104,6 +104,11 @@ pub fn paint_row_focus(ui: &egui::Ui, resp: &egui::Response) {
     if !resp.has_focus() {
         return;
     }
+    // Tab onto a row below the fold brings it into view (egui does this only for its own
+    // widgets).
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
     let parent = ui.layer_id();
     let layer = egui::LayerId::new(parent.order, parent.id.with("row_focus_ring"));
     ui.ctx().set_sublayer(parent, layer);
