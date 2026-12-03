@@ -1743,23 +1743,69 @@ pub fn plain_text(markdown: &str) -> String {
     )
 }
 
-/// `~~gone~~` → `gone`, only for a closed pair and never inside a `code span`.
-fn strip_strikethrough(text: &str) -> String {
-    // Split at backticks: odd pieces are code spans and stay verbatim.
-    if text.contains('`') {
-        return text
-            .split('`')
-            .enumerate()
-            .map(|(i, piece)| {
-                if i % 2 == 1 {
-                    piece.to_string()
-                } else {
-                    strip_strikethrough(piece)
+/// First private-use code point standing in for a masked code span.
+const CODE_SPAN_MARK: u32 = 0xF0000;
+
+/// Code spans swapped for one placeholder char each, so the other passes never touch
+/// their content. CommonMark: a run of N backticks closes at the next run of exactly N,
+/// and one space is trimmed from each side when both are there. An unclosed run is text.
+fn mask_code_spans(text: &str) -> (String, Vec<String>) {
+    let run_len = |s: &str| s.bytes().take_while(|b| *b == b'`').count();
+    let mut out = String::new();
+    let mut spans = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('`') {
+        out.push_str(&rest[..open]);
+        let n = run_len(&rest[open..]);
+        let body = &rest[open + n..];
+        let mut at = 0;
+        let close = loop {
+            match body[at..].find('`') {
+                Some(i) => {
+                    let m = run_len(&body[at + i..]);
+                    if m == n {
+                        break Some(at + i);
+                    }
+                    at += i + m;
                 }
-            })
-            .collect::<Vec<_>>()
-            .join("`");
+                None => break None,
+            }
+        };
+        let mark = char::from_u32(CODE_SPAN_MARK + spans.len() as u32);
+        match (close, mark) {
+            (Some(close), Some(mark)) => {
+                let code = &body[..close];
+                let code = match code.strip_prefix(' ').and_then(|c| c.strip_suffix(' ')) {
+                    Some(inner) if !code.trim().is_empty() => inner,
+                    _ => code,
+                };
+                spans.push(code.to_string());
+                out.push(mark);
+                rest = &body[close + n..];
+            }
+            _ => {
+                out.push_str(&rest[open..open + n]);
+                rest = body;
+            }
+        }
     }
+    out.push_str(rest);
+    (out, spans)
+}
+
+fn unmask_code_spans(text: &str, spans: &[String]) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match (c as u32).checked_sub(CODE_SPAN_MARK) {
+            Some(i) if (i as usize) < spans.len() => out.push_str(&spans[i as usize]),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// `~~gone~~` → `gone`, only for a closed pair (code spans are masked before this).
+fn strip_strikethrough(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(open) = rest.find("~~") {
@@ -1827,6 +1873,11 @@ fn ordered_item(line: &str) -> Option<(&str, &str)> {
 /// One line's inline markers stripped, keeping its spacing; links read `label (url)` and
 /// images (`![alt](url)`) their alt text.
 fn plain_inline(text: &str) -> String {
+    let (masked, spans) = mask_code_spans(text);
+    unmask_code_spans(&plain_inline_masked(&masked), &spans)
+}
+
+fn plain_inline_masked(text: &str) -> String {
     let mut out = String::new();
     let text = unwrap_autolinks(&strip_strikethrough(text));
     for tok in parse_inlines(&text) {
@@ -1838,7 +1889,7 @@ fn plain_inline(text: &str) -> String {
             | Inline::GitRef(s) => out.push_str(&s),
             Inline::Path { display, .. } => out.push_str(&display),
             Inline::Link { label, url } => {
-                let label = plain_inline(&label);
+                let label = plain_inline_masked(&label);
                 if out.ends_with('!') {
                     out.pop();
                     out.push_str(&label);
@@ -2835,6 +2886,18 @@ mod tests {
         assert_eq!(plain_text("~~old~~ new, a < b > c"), "old new, a < b > c");
         assert_eq!(plain_text("keep my_var_name"), "keep my_var_name");
         assert_eq!(plain_text("run `~~x~~` and ~~drop~~"), "run ~~x~~ and drop");
+        // Double-backtick spans keep their inner backticks and spaces (#268).
+        assert_eq!(
+            plain_text("``~~double `tick` ~~`` done"),
+            "~~double `tick` ~~ done"
+        );
+        // A strike around a code span is still removed; the code stays verbatim.
+        assert_eq!(
+            plain_text("~~`a ~~ b` in strike~~ kept"),
+            "a ~~ b in strike kept"
+        );
+        assert_eq!(plain_text("[`~~l~~`](http://u)"), "~~l~~ (http://u)");
+        assert_eq!(plain_text("an ` unclosed tick"), "an ` unclosed tick");
     }
 
     #[test]
