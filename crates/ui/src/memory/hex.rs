@@ -18,9 +18,6 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
-/// Minimum width of the hex canvas context menu (rows are full-width kit selectables).
-const CONTEXT_MENU_W: f32 = 180.0;
-
 /// Rows of a `[base, end)` window at `bpr` bytes per row; `top_row` is the first visible row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HexViewport {
@@ -564,32 +561,26 @@ pub fn draw_hex(
         }
     }
 
-    let _ = resp.context_menu(|ui| {
-        ui.set_min_width(CONTEXT_MENU_W);
-        ui.spacing_mut().item_spacing.y = 1.0;
-        let item = |ui: &mut Ui, label: &str| shell::themed_selectable(ui, t, false, label, true);
+    shell::themed_context_menu(&resp, |ui| {
+        use shell::{themed_menu_item as item, MenuItem};
         for (label, kind) in [
             ("Copy hex", CopyKind::Hex),
             ("Copy ASCII", CopyKind::Ascii),
             ("Copy address", CopyKind::Address),
         ] {
-            if item(ui, label).clicked() {
+            if item(ui, t, MenuItem::new(label)) {
                 out.copied = copy_selection(state, kind, &mut *input.cells);
-                ui.close_menu();
             }
         }
-        if item(ui, "Follow pointer (Enter)").clicked() {
+        if item(ui, t, MenuItem::new("Follow pointer").shortcut("Enter")) {
             out.follow_cursor = true;
-            ui.close_menu();
         }
-        ui.separator();
-        if item(ui, "Guard / constrain (M)").clicked() {
+        shell::themed_menu_separator(ui);
+        if item(ui, t, MenuItem::new("Guard / constrain").shortcut("M")) {
             out.guard_requested = true;
-            ui.close_menu();
         }
-        if item(ui, "Ask Agent about this").clicked() {
+        if item(ui, t, MenuItem::new("Ask Agent about this")) {
             out.ask_agent = true;
-            ui.close_menu();
         }
     });
     if let Some(text) = out.copied.as_ref() {

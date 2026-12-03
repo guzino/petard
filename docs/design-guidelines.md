@@ -138,10 +138,35 @@ All controls follow the same states (`shell::paint_control_border` draws the bor
 | On/off setting | `themed_toggle` |
 | Checkbox | `themed_checkbox` |
 | Numbers | `themed_stepper_i32`, `themed_slider_i32` |
+| Right-click menu | `themed_context_menu(resp, ..)` with `themed_menu_item(MenuItem)` rows and `themed_menu_separator` |
 
 If a surface needs something the kit lacks, **add it to the kit** (with a test), then use it.
 Local one-off controls are allowed only with a comment explaining why, painted with the shell
 tokens and `paint_control_border`.
+
+#### Context menus
+
+Every right-click menu is built from the kit, never `ui.button` or `egui::Button`:
+
+```rust
+shell::themed_context_menu(&resp, |ui| {
+    if shell::themed_menu_item(ui, t, MenuItem::new("Copy").shortcut("Ctrl+C")) {
+        // act; the helper already closed the menu
+    }
+    shell::themed_menu_separator(ui);
+    let remove = MenuItem::new("Remove from list").icon(KitIcon::Trash);
+    if shell::themed_menu_item(ui, t, remove.enabled(can_remove)) { /* ... */ }
+});
+```
+
+- Menus open `MENU_MIN_W` (200 pt) wide with full-width rows.
+- Labels are sentence-case verbs ("Copy path", "Show in Console") with no trailing shortcut
+  text: shortcuts go in `.shortcut("Ctrl+C")`, drawn right-aligned and muted.
+- Actions that cannot run right now stay in the menu, disabled (`.enabled(false)`), so the
+  menu does not change shape; hide a row only when it never applies to that target.
+- Group with `themed_menu_separator`: navigation and copy first, state changes next,
+  destructive actions (vector `KitIcon::Trash`) last.
+- A clicked item closes the menu; callers only act on the returned `bool`.
 
 Known kit gaps to close next: menu button, dropdown with sections/scroll, fixed-height
 scrolling text area, `enabled` on selectable/checkbox/segmented, a warning/success style for

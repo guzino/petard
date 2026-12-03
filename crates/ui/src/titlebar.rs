@@ -725,7 +725,8 @@ pub fn compute_layout(model: &TitlebarModel, total_w: f32) -> TitlebarLayout {
 }
 
 /// Right-click titlebar item; it closes the app (through the close guard), not the project.
-pub const EXIT_MENU_LABEL: &str = "Exit    Alt+F4";
+pub const EXIT_MENU_LABEL: &str = "Exit";
+pub const EXIT_MENU_SHORTCUT: &str = "Alt+F4";
 
 /// Renders the 40 pt flat dark-neon titlebar and returns any actions triggered this frame.
 pub fn show(
@@ -778,40 +779,34 @@ pub fn show(
         actions.push(TitlebarAction::ToggleAppMenu);
     }
 
-    bar_resp.context_menu(|ui| {
-        ui.set_min_width(180.0);
-        if ui
-            .add_enabled(maximized, egui::Button::new("Restore"))
-            .clicked()
-        {
+    crate::shell::themed_context_menu(&bar_resp, |ui| {
+        use crate::shell::{
+            themed_menu_item as item, themed_menu_separator as separator, MenuItem,
+        };
+        if item(ui, t, MenuItem::new("Restore").enabled(maximized)) {
             ui.ctx()
                 .send_viewport_cmd(ViewportCommand::Maximized(false));
-            ui.close_menu();
         }
-        if ui.button("Minimize").clicked() {
+        if item(ui, t, MenuItem::new("Minimize")) {
             ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
-            ui.close_menu();
         }
-        if ui
-            .add_enabled(!maximized, egui::Button::new("Maximize"))
-            .clicked()
-        {
+        if item(ui, t, MenuItem::new("Maximize").enabled(!maximized)) {
             ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(true));
-            ui.close_menu();
         }
-        ui.separator();
-        if ui.button("Settings    Ctrl+,").clicked() {
+        separator(ui);
+        if item(ui, t, MenuItem::new("Settings").shortcut("Ctrl+,")) {
             actions.push(TitlebarAction::OpenSettings);
-            ui.close_menu();
         }
-        if ui.button("Copy diagnostics").clicked() {
+        if item(ui, t, MenuItem::new("Copy diagnostics")) {
             actions.push(TitlebarAction::CopyDiagnostics);
-            ui.close_menu();
         }
-        ui.separator();
-        if ui.button(EXIT_MENU_LABEL).clicked() {
+        separator(ui);
+        if item(
+            ui,
+            t,
+            MenuItem::new(EXIT_MENU_LABEL).shortcut(EXIT_MENU_SHORTCUT),
+        ) {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-            ui.close_menu();
         }
     });
 
@@ -2179,7 +2174,7 @@ mod tests {
         assert_eq!(ENTRY_REVIEW_TOOLTIP, "Open a project to use the side panel");
         let entry = demo_model().on_entry();
         assert!(!entry.review_open && !entry.review_unseen_pulse);
-        assert_eq!(EXIT_MENU_LABEL, "Exit    Alt+F4");
+        assert_eq!((EXIT_MENU_LABEL, EXIT_MENU_SHORTCUT), ("Exit", "Alt+F4"));
     }
 
     #[test]

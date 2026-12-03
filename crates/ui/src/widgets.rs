@@ -1429,6 +1429,141 @@ pub fn themed_selectable(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// Width context menus open at, so short menus line up with the long ones.
+pub const MENU_MIN_W: f32 = 200.0;
+
+/// One context-menu row for [`themed_menu_item`]: label, optional leading icon, right-aligned
+/// shortcut hint, and an enabled flag (disabled rows draw muted and ignore clicks).
+#[derive(Debug, Clone, Copy)]
+pub struct MenuItem<'a> {
+    pub label: &'a str,
+    pub icon: Option<KitIcon>,
+    pub shortcut: Option<&'a str>,
+    pub enabled: bool,
+}
+
+impl<'a> MenuItem<'a> {
+    pub fn new(label: &'a str) -> Self {
+        Self {
+            label,
+            icon: None,
+            shortcut: None,
+            enabled: true,
+        }
+    }
+
+    pub fn icon(mut self, icon: KitIcon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn shortcut(mut self, hint: &'a str) -> Self {
+        self.shortcut = Some(hint);
+        self
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+/// Opens the kit context menu on right-click of `resp`: [`MENU_MIN_W`] wide, tight rows.
+/// Build it from [`themed_menu_item`] and [`themed_menu_separator`].
+pub fn themed_context_menu(resp: &Response, add_contents: impl FnOnce(&mut Ui)) {
+    let _ = resp.context_menu(|ui| {
+        ui.set_min_width(MENU_MIN_W);
+        ui.spacing_mut().item_spacing.y = 1.0;
+        add_contents(ui);
+    });
+}
+
+/// A full-width menu row. Returns `true` when an enabled row is clicked, and then closes
+/// the menu, so callers only act on the result.
+pub fn themed_menu_item(ui: &mut Ui, t: &Tokens, item: MenuItem<'_>) -> bool {
+    let font = FontId::proportional(12.5);
+    let hint_font = FontId::proportional(11.5);
+    let hint_w = item.shortcut.map_or(0.0, |h| {
+        ui.fonts(|f| {
+            f.layout_no_wrap(h.to_string(), hint_font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+    });
+    let icon_w = if item.icon.is_some() { 20.0 } else { 0.0 };
+    let label_w = ui.fonts(|f| {
+        f.layout_no_wrap(item.label.to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let min_w = 20.0 + icon_w + label_w + if hint_w > 0.0 { hint_w + 24.0 } else { 0.0 };
+    let w = ui.available_width().max(min_w);
+    let sense = if item.enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, CONTROL_HEIGHT - 1.0), sense);
+    let hovered = item.enabled && resp.hovered();
+    if ui.is_rect_visible(rect) {
+        if hovered {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(CONTROL_RADIUS - 1), CONTROL_BG);
+        }
+        let ink = if !item.enabled {
+            crate::chat::palette::TEXT_MUTED
+        } else if hovered {
+            t.ink
+        } else {
+            crate::chat::palette::TEXT_SECONDARY
+        };
+        let mut x = rect.left() + 10.0;
+        if let Some(icon) = item.icon {
+            paint_kit_icon(ui.painter(), Pos2::new(x + 6.0, rect.center().y), icon, ink);
+            x += icon_w;
+        }
+        let room = (rect.right() - x - if hint_w > 0.0 { hint_w + 22.0 } else { 8.0 }).max(12.0);
+        let fitted = fit_single_line(ui, item.label, &font, room);
+        ui.painter().text(
+            Pos2::new(x, rect.center().y),
+            Align2::LEFT_CENTER,
+            fitted,
+            font,
+            ink,
+        );
+        if let Some(hint) = item.shortcut {
+            ui.painter().text(
+                Pos2::new(rect.right() - 10.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                hint,
+                hint_font,
+                crate::chat::palette::TEXT_MUTED,
+            );
+        }
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, item.enabled, item.label)
+    });
+    let clicked = item.enabled && resp.clicked();
+    if item.enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    if clicked {
+        ui.close_menu();
+    }
+    clicked
+}
+
+/// Thin divider between menu row groups.
+pub fn themed_menu_separator(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 7.0), Sense::hover());
+    ui.painter().hline(
+        rect.x_range().shrink(6.0),
+        rect.center().y,
+        Stroke::new(1.0_f32, crate::shell::CONTROL_BORDER),
+    );
+}
+
 /// Low-emphasis text action (chat `subtle` button): transparent at rest, `SURFACE_2` on hover.
 pub fn themed_ghost_button(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) -> Response {
     themed_ghost_button_with_icon(ui, t, None, label, enabled)
@@ -1885,6 +2020,44 @@ pub(crate) mod overlay_test {
 mod tests {
     use super::*;
     use eframe::egui::{Event, PointerButton, RawInput};
+
+    #[test]
+    fn menu_items_click_only_when_enabled() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut rects = Vec::new();
+        let mut clicked = Vec::new();
+        let mut frame = |events: Vec<Event>, rects: &mut Vec<Rect>, clicked: &mut Vec<bool>| {
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(220.0);
+                        rects.clear();
+                        clicked.clear();
+                        for item in [
+                            MenuItem::new("Copy").shortcut("Ctrl+C").icon(KitIcon::Plus),
+                            MenuItem::new("Delete").icon(KitIcon::Trash).enabled(false),
+                        ] {
+                            let before = ui.cursor().min;
+                            clicked.push(themed_menu_item(ui, &t, item));
+                            rects.push(Rect::from_min_size(before, Vec2::new(200.0, 20.0)));
+                        }
+                        themed_menu_separator(ui);
+                    });
+                },
+            );
+        };
+        frame(vec![], &mut rects, &mut clicked);
+        let (copy, delete) = (rects[0].center(), rects[1].center());
+        frame(click_events(copy), &mut rects, &mut clicked);
+        assert_eq!(clicked, vec![true, false], "enabled row clicks");
+        frame(click_events(delete), &mut rects, &mut clicked);
+        assert_eq!(clicked, vec![false, false], "disabled row ignores clicks");
+    }
 
     fn click_events(pos: Pos2) -> Vec<Event> {
         vec![
