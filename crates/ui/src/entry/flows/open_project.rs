@@ -34,6 +34,23 @@ pub struct SandboxListState {
     pub list: Option<ProjectList>,
 }
 
+/// A sandbox row being renamed, or waiting for its delete to be confirmed (#291).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowEdit {
+    Rename { id: String, draft: String },
+    ConfirmDelete { id: String },
+}
+
+/// What a sandbox row's right-click menu asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowPick {
+    Open,
+    CopyId,
+    Reveal(PathBuf),
+    Rename,
+    Delete,
+}
+
 /// Preserved context for a failed sandbox open so the sheet can offer inline Retry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedSandboxOpen {
@@ -58,6 +75,8 @@ pub struct OpenProjectFlow {
     pub opening_id: Option<String>,
     /// Last sandbox row whose open failed, kept for inline error + Retry.
     pub failed_sandbox: Option<FailedSandboxOpen>,
+    /// The row being renamed or deleted from its menu.
+    pub row_edit: Option<RowEdit>,
 }
 
 const AUTO: &str = "auto";
@@ -77,6 +96,7 @@ impl OpenProjectFlow {
             sandbox: SandboxListState::default(),
             opening_id: None,
             failed_sandbox: None,
+            row_edit: None,
         }
     }
 
@@ -478,16 +498,55 @@ impl OpenProjectFlow {
             );
         }
         let mut clicked = None;
+        let editing = self.sandbox.loading || busy;
         for p in &rows {
-            if sandbox_row(
-                ui,
-                t,
-                p,
-                active.as_deref() == Some(p.id.as_str()),
-                env,
-                busy,
-            ) {
+            let is_active = active.as_deref() == Some(p.id.as_str());
+            match self.row_edit.as_mut() {
+                Some(RowEdit::Rename { id, draft }) if *id == p.id => {
+                    match rename_row(ui, t, draft, !editing) {
+                        Some(true) => {
+                            out.push(FlowAction::RenameSandbox {
+                                id: p.id.clone(),
+                                name: draft.trim().to_string(),
+                            });
+                            self.row_edit = None;
+                        }
+                        Some(false) => self.row_edit = None,
+                        None => {}
+                    }
+                    continue;
+                }
+                Some(RowEdit::ConfirmDelete { id }) if *id == p.id => {
+                    match delete_row(ui, t, p, !editing) {
+                        Some(true) => {
+                            out.push(FlowAction::DeleteSandbox(p.id.clone()));
+                            self.row_edit = None;
+                        }
+                        Some(false) => self.row_edit = None,
+                        None => {}
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let (open, pick) = sandbox_row(ui, t, p, is_active, env, busy, !editing);
+            let open = open || pick == Some(RowPick::Open);
+            if open {
                 clicked = Some(p.id.clone());
+            }
+            match pick {
+                Some(RowPick::CopyId) => ui.ctx().copy_text(p.id.clone()),
+                Some(RowPick::Reveal(dir)) => out.push(FlowAction::ShowInExplorer(dir)),
+                Some(RowPick::Rename) => {
+                    self.row_edit = Some(RowEdit::Rename {
+                        id: p.id.clone(),
+                        draft: p.display_name().to_string(),
+                    })
+                }
+                Some(RowPick::Delete) => {
+                    self.row_edit = Some(RowEdit::ConfirmDelete { id: p.id.clone() })
+                }
+                Some(RowPick::Open) | None => {}
             }
         }
         if let Some(id) = clicked {
@@ -541,7 +600,73 @@ impl OpenProjectFlow {
     }
 }
 
-/// One flat sandbox row; returns `true` when clicked and openable.
+/// Inline rename of a sandbox row: `Some(true)` saves (Enter or Save), `Some(false)` cancels
+/// (Esc or Cancel).
+fn rename_row(ui: &mut Ui, t: &Tokens, draft: &mut String, enabled: bool) -> Option<bool> {
+    let mut result = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(SANDBOX_ROW_H);
+        let w = (ui.available_width() - 150.0).max(120.0);
+        let input = shell::themed_text_input(
+            ui,
+            t,
+            "sandbox_rename",
+            draft,
+            TextInputOptions::new("Project name", w),
+        );
+        let field = &input.text_response;
+        if !field.has_focus() && !field.lost_focus() && ui.memory(|m| m.focused().is_none()) {
+            field.request_focus();
+        }
+        // The host takes 1 to 80 characters (`POST /project/rename`).
+        let valid = (1..=80).contains(&draft.trim().chars().count());
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let escape = ui.input(|i| i.key_pressed(Key::Escape));
+        if shell::themed_ghost_button(ui, t, "Cancel", true).clicked() || escape {
+            result = Some(false);
+        } else if (shell::themed_primary_button(ui, t, "Save", enabled && valid).clicked() || enter)
+            && enabled
+            && valid
+        {
+            result = Some(true);
+        }
+    });
+    result
+}
+
+/// Inline confirmation before a sandbox project is deleted: `Some(true)` deletes,
+/// `Some(false)` cancels.
+fn delete_row(ui: &mut Ui, t: &Tokens, p: &SandboxProject, enabled: bool) -> Option<bool> {
+    let mut result = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(SANDBOX_ROW_H);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "Delete {} and its files from the sandbox? This cannot be undone.",
+                    p.display_name()
+                ))
+                .size(12.5)
+                .color(t.danger),
+            )
+            .wrap(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if shell::themed_danger_button(ui, t, "Delete", enabled).clicked() {
+                result = Some(true);
+            }
+            if shell::themed_ghost_button(ui, t, "Cancel", true).clicked()
+                || ui.input(|i| i.key_pressed(Key::Escape))
+            {
+                result = Some(false);
+            }
+        });
+    });
+    result
+}
+
+/// One flat sandbox row: `(clicked and openable, menu pick)`. Right-click opens its menu
+/// (#291); `can_edit` allows Rename and Delete.
 fn sandbox_row(
     ui: &mut Ui,
     t: &Tokens,
@@ -549,7 +674,8 @@ fn sandbox_row(
     active: bool,
     env: &FlowEnv<'_>,
     busy: bool,
-) -> bool {
+    can_edit: bool,
+) -> (bool, Option<RowPick>) {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, SANDBOX_ROW_H), Sense::click());
     let openable = p.exists_on_disk && env.can_submit && !busy;
@@ -630,7 +756,40 @@ fn sandbox_row(
     } else {
         resp.on_hover_text("This project's files are missing in the sandbox.")
     };
-    resp.clicked() && openable
+    let local_dir = crate::resolve_project_workspace_root(
+        env.workspace_root,
+        Some(p.workspace_path.as_str()),
+        &p.id,
+    );
+    let mut pick = None;
+    shell::themed_context_menu(&resp, |ui| {
+        let item = |ui: &mut Ui, label, enabled| {
+            shell::themed_menu_item(ui, t, shell::MenuItem::new(label).enabled(enabled))
+        };
+        if item(ui, "Open", openable && !active) {
+            pick = Some(RowPick::Open);
+        }
+        if item(ui, "Copy project id", true) {
+            pick = Some(RowPick::CopyId);
+        }
+        if let Some(dir) = local_dir.as_ref() {
+            if item(ui, "Show in Explorer", true) {
+                pick = Some(RowPick::Reveal(dir.clone()));
+            }
+        }
+        shell::themed_menu_separator(ui);
+        if item(ui, "Rename...", can_edit) {
+            pick = Some(RowPick::Rename);
+        }
+        // The open project cannot be deleted: close it first.
+        let delete = shell::MenuItem::new("Delete...")
+            .icon(shell::KitIcon::Trash)
+            .enabled(can_edit && !active);
+        if shell::themed_menu_item(ui, t, delete) {
+            pick = Some(RowPick::Delete);
+        }
+    });
+    (resp.clicked() && openable, pick)
 }
 
 #[cfg(test)]
@@ -952,5 +1111,190 @@ mod tests {
             .find(|p| p.id == "p-b")
             .unwrap();
         assert!(!beta.exists_on_disk);
+    }
+
+    /// The sandbox row menu (#291): Copy project id, Rename inline, Delete after a confirm;
+    /// the open project cannot be deleted.
+    #[test]
+    fn esc_cancels_a_row_edit_before_it_closes_the_sheet() {
+        let mut flow = super::super::Flow::Open(OpenProjectFlow::new(OpenTab::Sandbox));
+        assert!(
+            !flow.cancel_row_edit(),
+            "nothing to cancel: Esc closes the sheet"
+        );
+        for edit in [
+            RowEdit::Rename {
+                id: "p1".into(),
+                draft: "new".into(),
+            },
+            RowEdit::ConfirmDelete { id: "p1".into() },
+        ] {
+            if let super::super::Flow::Open(f) = &mut flow {
+                f.row_edit = Some(edit);
+            }
+            assert!(flow.cancel_row_edit(), "Esc cancels the row edit");
+            assert!(
+                matches!(&flow, super::super::Flow::Open(f) if f.row_edit.is_none()),
+                "and the sheet stays"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_row_menu_copies_renames_and_deletes() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let mut f = OpenProjectFlow::new(OpenTab::Sandbox);
+        f.sandbox.list = Some(list());
+        let env = FlowEnv::test();
+        let frame = |f: &mut OpenProjectFlow, events: Vec<egui::Event>| {
+            let mut acts = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(900.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut flow = super::super::Flow::Open(std::mem::replace(
+                        f,
+                        OpenProjectFlow::new(OpenTab::Sandbox),
+                    ));
+                    acts = flow.show(ctx, &t, &env);
+                    if let super::super::Flow::Open(back) = flow {
+                        *f = back;
+                    }
+                },
+            );
+            // Accessible nodes first: they know whether an item is enabled.
+            let mut found: Vec<(String, Pos2, bool)> = Vec::new();
+            if let Some(u) = out.platform_output.accesskit_update.as_ref() {
+                for (_, n) in &u.nodes {
+                    if let (Some(l), Some(b)) = (n.label(), n.bounds()) {
+                        let c =
+                            Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+                        found.push((l.to_string(), c, !n.is_disabled()));
+                    }
+                }
+            }
+            found.extend(out.shapes.iter().filter_map(|c| match &c.shape {
+                egui::epaint::Shape::Text(ts) => Some((
+                    ts.galley.text().to_string(),
+                    ts.pos + ts.galley.rect.center().to_vec2(),
+                    true,
+                )),
+                _ => None,
+            }));
+            let copied = out.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            });
+            (found, acts, copied)
+        };
+        let click = |pos: Pos2, button| {
+            let ev = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![
+                vec![egui::Event::PointerMoved(pos), ev(true)],
+                vec![ev(false)],
+                vec![],
+            ]
+        };
+        let at = |found: &[(String, Pos2, bool)], label: &str| {
+            found
+                .iter()
+                .find(|(l, _, _)| l == label)
+                .map(|(_, p, on)| (*p, *on))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no {label}: {:?}",
+                        found.iter().map(|f| &f.0).collect::<Vec<_>>()
+                    )
+                })
+        };
+        let menu = |f: &mut OpenProjectFlow, row: &str| {
+            let (found, _, _) = frame(f, vec![]);
+            let mut last = (Vec::new(), Vec::new(), None);
+            for e in click(at(&found, row).0, egui::PointerButton::Secondary) {
+                last = frame(f, e);
+            }
+            last.0
+        };
+
+        // The sheet sizes itself on its first frames.
+        for _ in 0..3 {
+            frame(&mut f, vec![]);
+        }
+        // The open project: everything but Open and Delete.
+        let found = menu(&mut f, "alpha");
+        assert!(
+            !at(&found, "Delete...").1,
+            "the open project cannot be deleted"
+        );
+        assert!(at(&found, "Rename...").1);
+        let mut copied = None;
+        for e in click(
+            at(&found, "Copy project id").0,
+            egui::PointerButton::Primary,
+        ) {
+            copied = copied.or(frame(&mut f, e).2);
+        }
+        assert_eq!(copied.as_deref(), Some("p-a"));
+
+        // Rename beta inline: Enter saves the trimmed name.
+        let found = menu(&mut f, "beta");
+        for e in click(at(&found, "Rename...").0, egui::PointerButton::Primary) {
+            frame(&mut f, e);
+        }
+        assert!(matches!(&f.row_edit, Some(RowEdit::Rename { id, .. }) if id == "p-b"));
+        frame(&mut f, vec![]);
+        let key = |k, m| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: m,
+        };
+        frame(&mut f, vec![key(Key::A, egui::Modifiers::COMMAND)]);
+        frame(&mut f, vec![egui::Event::Text(" bravo ".into())]);
+        let (_, acts, _) = frame(&mut f, vec![key(Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(
+            acts,
+            [FlowAction::RenameSandbox {
+                id: "p-b".into(),
+                name: "bravo".into()
+            }]
+        );
+        assert_eq!(f.row_edit, None);
+
+        // Delete asks first; Cancel keeps it, Delete sends it.
+        for confirm in ["Cancel", "Delete"] {
+            let found = menu(&mut f, "beta");
+            assert!(at(&found, "Delete...").1);
+            for e in click(at(&found, "Delete...").0, egui::PointerButton::Primary) {
+                frame(&mut f, e);
+            }
+            let (found, _, _) = frame(&mut f, vec![]);
+            assert!(found.iter().any(|(l, _, _)| l.contains("cannot be undone")));
+            let mut acts = Vec::new();
+            for e in click(at(&found, confirm).0, egui::PointerButton::Primary) {
+                acts.extend(frame(&mut f, e).1);
+            }
+            let want: Vec<FlowAction> = if confirm == "Delete" {
+                vec![FlowAction::DeleteSandbox("p-b".into())]
+            } else {
+                vec![]
+            };
+            assert_eq!(acts, want, "{confirm}");
+            assert_eq!(f.row_edit, None);
+        }
     }
 }

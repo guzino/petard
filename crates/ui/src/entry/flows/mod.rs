@@ -41,6 +41,15 @@ pub enum FlowAction {
     Browse,
     Classify(PathBuf),
     RefreshSandbox,
+    /// `POST /api/project/rename`, then refresh the sandbox list (#291).
+    RenameSandbox {
+        id: String,
+        name: String,
+    },
+    /// `DELETE /api/projects/<id>`, then refresh the sandbox list (#291).
+    DeleteSandbox(String),
+    /// Reveal a sandbox project's folder through the local bind mount.
+    ShowInExplorer(std::path::PathBuf),
     /// Cancel the running import or clone job.
     CancelJob,
     /// Open the sandbox project list (after an SSH connect).
@@ -152,6 +161,15 @@ impl Flow {
     /// `true` when Esc should close the sheet; a running request keeps it open.
     pub fn on_escape(&self) -> bool {
         !self.job().busy()
+    }
+
+    /// Esc on an inline row edit (rename, delete confirm) cancels that edit instead of
+    /// closing the sheet (#291). Returns whether there was one.
+    pub fn cancel_row_edit(&mut self) -> bool {
+        match self {
+            Self::Open(f) => f.row_edit.take().is_some(),
+            _ => false,
+        }
     }
 
     pub fn show(&mut self, ctx: &egui::Context, t: &Tokens, env: &FlowEnv<'_>) -> Vec<FlowAction> {

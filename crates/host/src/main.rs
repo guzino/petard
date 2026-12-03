@@ -4197,6 +4197,33 @@ async fn handle_github_pr(
     .await
 }
 
+/// `POST /project/rename {project_id, name}` (#291): a new display name for a sandbox
+/// project; the open project's name changes with it.
+async fn handle_project_rename(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
+    let raw_id = body.get("project_id").and_then(Value::as_str).unwrap_or("");
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let workspace = state.lock().await.workspace.clone();
+    match project_store::rename_project(&workspace, raw_id, name) {
+        Ok(Some(meta)) => {
+            let mut st = state.lock().await;
+            if let Some(p) = st.project.as_mut().filter(|p| p.id == meta.id) {
+                p.name = meta.name.clone();
+                st.bump_project_rev();
+                publish_project_state(&mut st, "renamed");
+            }
+            (
+                200,
+                json!({ "ok": true, "project_id": meta.id, "name": meta.name }),
+            )
+        }
+        Ok(None) => (
+            404,
+            json!({ "ok": false, "error": "not_found", "project_id": raw_id }),
+        ),
+        Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
 async fn handle_project_delete(state: &Arc<Mutex<HostState>>, raw_id: &str) -> (u16, Value) {
     let id = match project_store::validate_project_id(raw_id) {
         Ok(id) => id,
@@ -4335,6 +4362,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         ("POST", "/project") => handle_project_create(&state, &body_json).await,
         ("POST", "/project/open") => handle_project_open(&state, &body_json).await,
         ("POST", "/project/close") => handle_project_close(&state, &body_json).await,
+        ("POST", "/project/rename") => handle_project_rename(&state, &body_json).await,
         ("GET", p) if p.starts_with("/project/jobs/") => {
             let id = p.trim_start_matches("/project/jobs/");
             handle_project_job_get(&state, id).await
@@ -5471,6 +5499,38 @@ pub(crate) mod tests {
         assert_eq!(code, 200);
         assert_eq!(listed["active_project_id"], pid);
         assert_eq!(listed["projects"].as_array().unwrap().len(), 1);
+
+        // 2b. Rename (#291): the list, meta.json and the open project all take the new name;
+        // a blank name or an unknown id changes nothing.
+        let rev = state.lock().await.project_rev;
+        let (code, renamed) =
+            handle_project_rename(&state, &json!({ "project_id": pid, "name": "  sum bug  " }))
+                .await;
+        assert_eq!(code, 200, "{renamed}");
+        assert_eq!(renamed["name"], "sum bug");
+        {
+            let st = state.lock().await;
+            assert_eq!(st.project.as_ref().unwrap().name, "sum bug");
+            assert!(st.project_rev > rev);
+        }
+        let (_, listed) = handle_projects_list(&state).await;
+        assert_eq!(listed["projects"][0]["name"], "sum bug");
+        assert_eq!(
+            project_store::load_project_meta(&proj_dir).unwrap().name,
+            "sum bug"
+        );
+        for bad in [
+            json!({ "project_id": pid, "name": "  " }),
+            json!({ "project_id": pid, "name": "a
+b" }),
+        ] {
+            let (code, _) = handle_project_rename(&state, &bad).await;
+            assert_eq!(code, 400);
+        }
+        let (code, _) =
+            handle_project_rename(&state, &json!({ "project_id": "p-nope", "name": "x" })).await;
+        assert_eq!(code, 404);
+        assert_eq!(state.lock().await.project.as_ref().unwrap().name, "sum bug");
 
         // 3. Delete active project is refused with 409 project_active.
         let (code, del_err) = handle_project_delete(&state, &pid).await;

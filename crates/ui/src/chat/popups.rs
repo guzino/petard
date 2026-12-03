@@ -1059,7 +1059,7 @@ fn select_arg(file: &Path) -> String {
     format!("/select,\"{}\"", file.display())
 }
 
-fn show_in_folder(file: &Path) -> std::io::Result<()> {
+pub(crate) fn show_in_folder(file: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
