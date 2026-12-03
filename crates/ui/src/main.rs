@@ -280,6 +280,9 @@ struct PetardApp {
     page_tab: Option<bool>,
     /// Last `chat::client::project_create_marker` count folded into a project switch.
     seen_project_creates: u64,
+    /// The page the open workspace showed last frame; `None` outside a workspace. A project
+    /// switch that rebuilds the workspace in place keeps it (#305).
+    live_nav: Option<NavId>,
     /// Host project id the last status poll showed, so a newly opened one is recorded once.
     last_host_project: Option<String>,
     /// Sandbox (`surface_key`) `last_host_project` belongs to.
@@ -477,6 +480,7 @@ impl PetardApp {
             nav_request: None,
             page_tab: None,
             seen_project_creates: 0,
+            live_nav: None,
             last_host_project: None,
             last_host_surface: String::new(),
             stop_result: Arc::new(Mutex::new(None)),
@@ -891,6 +895,7 @@ impl PetardApp {
                     self.spawn_enter_workspace(ctx, project);
                 }
                 Effect::LeaveWorkspace => {
+                    self.live_nav = None;
                     self.enter_seq = self.enter_seq.wrapping_add(1);
                     if let Ok(mut g) = self.enter_result.lock() {
                         *g = None;
@@ -933,9 +938,20 @@ impl PetardApp {
     /// a workspace never blocks the egui frame loop.
     fn spawn_enter_workspace(&mut self, ctx: &egui::Context, project: ProjectRef) {
         let prefs = self.settings.get();
-        let nav = resolve_start_nav(
+        let live = self.workspace.as_ref().map(|ws| ws.nav).or(self.live_nav);
+        let nav = enter_nav(
+            live,
             std::env::var("PETARD_UI_NAV").ok().as_deref(),
             prefs.layout.start_page,
+        );
+        log::info!(
+            "entering workspace {} on {nav:?} ({})",
+            project.id,
+            if live.is_some() {
+                "switched in place, page kept"
+            } else {
+                "start page"
+            }
         );
         let from_flow = self
             .flow
@@ -3362,7 +3378,13 @@ impl eframe::App for PetardApp {
                     .state
                     .workspace_project()
                     .is_some_and(|p| p.id == ws.project.id);
+            // A leave during the draw (the drift banner's Back to start) already cleared
+            // `live_nav`; only a workspace that stays keeps its page for the next rebuild.
             if still_current {
+                if self.live_nav.is_some_and(|was| was != ws.nav) {
+                    log::info!("page {:?} -> {:?}", self.live_nav.unwrap_or(ws.nav), ws.nav);
+                }
+                self.live_nav = Some(ws.nav);
                 self.workspace = Some(ws);
             }
         } else {
@@ -3485,6 +3507,13 @@ fn host_view(snap: &StatusSnapshot) -> HostView {
         reachable: snap.error.is_none() && snap.host.is_some(),
         project,
     }
+}
+
+/// The page a newly built workspace opens on. A project switch that rebuilds the open
+/// workspace in place (the sandbox moved to another project mid-turn, or Follow) keeps the
+/// page the user is on; only a fresh entry goes to the start page (#305).
+fn enter_nav(live: Option<NavId>, env: Option<&str>, start_page: StartPage) -> NavId {
+    live.unwrap_or_else(|| resolve_start_nav(env, start_page))
 }
 
 /// `PETARD_UI_NAV` (for testers) wins over the saved start page.
@@ -5283,6 +5312,24 @@ mod tests {
         assert_eq!(
             parse_health(&serde_json::json!({ "version": " " })).version,
             None
+        );
+    }
+
+    #[test]
+    fn a_project_switch_in_place_keeps_the_page() {
+        assert_eq!(
+            enter_nav(Some(NavId::Agents), None, StartPage::IrGraph),
+            NavId::Agents,
+            "the sandbox switching projects mid-turn does not leave Agents"
+        );
+        assert_eq!(
+            enter_nav(Some(NavId::Memory), Some("console"), StartPage::IrGraph),
+            NavId::Memory
+        );
+        assert_eq!(enter_nav(None, None, StartPage::IrGraph), NavId::IrGraph);
+        assert_eq!(
+            enter_nav(None, Some("agents"), StartPage::IrGraph),
+            NavId::Agents
         );
     }
 
