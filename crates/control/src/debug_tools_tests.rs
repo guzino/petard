@@ -476,6 +476,49 @@ async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_locals_finds_the_body_of_a_one_line_function() {
+    // gcc -O0 puts every line row of a one-line function on that line and marks no
+    // prologue_end: the body starts at the second statement row.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-frame-oneline");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("one.c"),
+        "__attribute__((noinline)) long sink(long v) { return v * 2; }
+int main(void) { return (int)sink(3) - 6; }
+",
+    )
+    .unwrap();
+    let status = std::process::Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "-o", "one", "one.c"])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success());
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "one", "cwd": root.display().to_string() }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "sink" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let entry = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    assert_eq!(entry["in_prologue"], true, "{entry}");
+    assert!(entry["vars"][0]["value"].is_null(), "{entry}");
+    let body = text(&entry["body_start_hex"]).to_string();
+    tool(&state, "set_breakpoint", json!({ "addr": body })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let at_body = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    assert_eq!(at_body["vars"][0]["value"], "3", "{at_body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frame_locals_withholds_stack_values_in_the_prologue() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let base = scratch("debug-frame-prologue");
