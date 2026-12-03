@@ -1743,8 +1743,23 @@ pub fn plain_text(markdown: &str) -> String {
     )
 }
 
-/// `~~gone~~` → `gone`, only for a closed pair.
+/// `~~gone~~` → `gone`, only for a closed pair and never inside a `code span`.
 fn strip_strikethrough(text: &str) -> String {
+    // Split at backticks: odd pieces are code spans and stay verbatim.
+    if text.contains('`') {
+        return text
+            .split('`')
+            .enumerate()
+            .map(|(i, piece)| {
+                if i % 2 == 1 {
+                    piece.to_string()
+                } else {
+                    strip_strikethrough(piece)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("`");
+    }
     let mut out = String::new();
     let mut rest = text;
     while let Some(open) = rest.find("~~") {
@@ -2819,6 +2834,7 @@ mod tests {
         );
         assert_eq!(plain_text("~~old~~ new, a < b > c"), "old new, a < b > c");
         assert_eq!(plain_text("keep my_var_name"), "keep my_var_name");
+        assert_eq!(plain_text("run `~~x~~` and ~~drop~~"), "run ~~x~~ and drop");
     }
 
     #[test]
