@@ -399,10 +399,11 @@ async fn thread_pcs(state: &Arc<Mutex<AppState>>) -> (Vec<(i64, u64)>, Vec<(i64,
     (pcs, held)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn removing_a_breakpoint_rewinds_threads_holding_its_trap() {
-    let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let (state, _root) = pthread_state("debug-threads-held-trap", "spin", SPIN_FIXTURE).await;
+/// Launch `spin` and leave one worker holding the trap of a breakpoint on `tick` (one
+/// byte into it) while the other was reported. Returns state, leader, the holding tid,
+/// `tick` and the breakpoint id.
+async fn hold_a_tick_trap(name: &str) -> (Arc<Mutex<AppState>>, i64, i64, u64, Value) {
+    let (state, _root) = pthread_state(name, "spin", SPIN_FIXTURE).await;
     let launched = tool(&state, "launch", json!({ "binary": "spin" })).await;
     let leader = launched["pid"].as_i64().unwrap();
 
@@ -460,25 +461,83 @@ async fn removing_a_breakpoint_rewinds_threads_holding_its_trap() {
     let (h, pc, status) = held[0].clone();
     assert_eq!(pc, tick + 1, "{held:?}");
     assert!(status.contains("SIGTRAP"), "{status}");
+    (state, leader, h, tick, bp["id"].clone())
+}
+
+/// Release the workers: the next stop is a clean exit, never a bare SIGTRAP.
+async fn release_and_exit(state: &Arc<Mutex<AppState>>) {
+    tool(
+        state,
+        "write_memory",
+        json!({ "addr": "go", "data": "01000000" }),
+    )
+    .await;
+    let exit = cont(state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+    assert_eq!(exit["stop_reason"]["output"]["stdout"]["text"], "done\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_breakpoint_rewinds_threads_holding_its_trap() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _, h, tick, bp) = hold_a_tick_trap("debug-threads-held-trap").await;
 
     // Removing the breakpoint rewinds the held thread and drops its stale trap.
-    let removed = tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    let removed = tool(&state, "remove_breakpoint", json!({ "id": bp })).await;
     assert_eq!(removed["rewound_threads"], json!([h]), "{removed}");
     let (pcs, held) = thread_pcs(&state).await;
     assert!(held.is_empty(), "{held:?}");
     assert!(pcs.contains(&(h, tick)), "{pcs:?}");
+    release_and_exit(&state).await;
+}
 
-    // Release the workers: the next stop is a clean exit, never a bare SIGTRAP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_on_a_thread_holding_a_trap_reports_that_hit_first() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _, h, tick, bp) = hold_a_tick_trap("debug-threads-held-step").await;
+
+    // Stepping the holding thread reports its pending hit, rewound onto `tick`, instead
+    // of single-stepping from one byte into the instruction.
+    tool(&state, "select_thread", json!({ "tid": h })).await;
+    let step = tool(&state, "step", json!({})).await;
+    assert_eq!(step["stop_reason"]["kind"], "breakpoint", "{step}");
+    assert_eq!(step["stop_reason"]["tid"].as_i64(), Some(h), "{step}");
+    assert_eq!(step["stop_reason"]["breakpoint_id"], bp, "{step}");
+    let (pcs, held) = thread_pcs(&state).await;
+    assert!(held.is_empty(), "{held:?}");
+    assert!(pcs.contains(&(h, tick)), "{pcs:?}");
+
+    tool(&state, "remove_breakpoint", json!({ "id": bp })).await;
+    release_and_exit(&state).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_rewinds_threads_holding_a_trap() {
+    use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+    use nix::unistd::Pid;
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, leader, _, _, _) = hold_a_tick_trap("debug-threads-held-detach").await;
+
+    // Release the workers, then let the target run free: the holding thread must
+    // resume on `tick`, not one byte into it (which skips `push rbp` and crashes).
     tool(
         &state,
         "write_memory",
         json!({ "addr": "go", "data": "01000000" }),
     )
     .await;
-    let exit = cont(&state).await;
-    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
-    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
-    assert_eq!(exit["stop_reason"]["output"]["stdout"]["text"], "done\n");
+    assert_eq!(tool(&state, "detach", json!({})).await["ok"], true);
+    let pid = Pid::from_raw(leader as i32);
+    let mut status = WaitStatus::StillAlive;
+    for _ in 0..200 {
+        status = waitpid(pid, Some(WaitPidFlag::WNOHANG)).expect("detached child");
+        if status != WaitStatus::StillAlive {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(status, WaitStatus::Exited(pid, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
