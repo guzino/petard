@@ -66,8 +66,12 @@ services:
       - petard_net
     # read_only rootfs (T0): compilers are in the image; builds/caches under /workspace volume.
     read_only: true
+    # /tmp is exec (Docker's tmpfs default is noexec): agents and build scripts write
+    # probe binaries there literally, ignoring TMPDIR, and noexec made them fail with
+    # "Permission denied" (#321). It is still a size-limited tmpfs inside the sandbox,
+    # and /workspace is already executable, so noexec bought no isolation.
     tmpfs:
-      - /tmp:size=128m,mode=1777
+      - /tmp:exec,size=128m,mode=1777
       - /home/petard:size=32m,mode=1777
     # User namespaces: Docker Engine on Linux can enable userns-remap.
     # Docker Desktop on Windows/macOS does not offer full userns; see README.
