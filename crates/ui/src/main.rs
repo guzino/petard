@@ -2797,6 +2797,17 @@ impl PetardApp {
                     ws.nav = NavId::Agents;
                     ws.focus_chat_composer = true;
                 }
+                facts::FactsAction::RevealPath(path) => {
+                    if let Err(e) = chat::popups::reveal_project_file(
+                        ws.chat_view.stream.workspace_root.as_deref(),
+                        &path,
+                    ) {
+                        activity::post(
+                            ctx,
+                            activity::Activity::new(activity::ActivityKind::Warn, e),
+                        );
+                    }
+                }
                 facts::FactsAction::OpenConnectionSettings => {
                     let cur = self.settings.get();
                     self.settings_modal

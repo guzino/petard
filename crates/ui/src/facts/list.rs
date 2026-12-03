@@ -10,8 +10,8 @@ use crate::facts::model::{
     McpServerEntryDto, ToolEntryDto, ToolHealth,
 };
 use crate::facts::{
-    FactsKindFilter, FactsSelection, FactsSourceFilter, FactsStateFilter, FactsViewState,
-    ToolAttachFilter,
+    DeleteConfirmState, FactsAction, FactsKindFilter, FactsSelection, FactsSourceFilter,
+    FactsStateFilter, FactsViewState, ToolAttachFilter,
 };
 use crate::shell::{ACCENT, CONTROL_BG, CONTROL_RADIUS, CONTROL_SELECTED_BG};
 use crate::theme::Tokens;
@@ -77,8 +77,26 @@ pub fn tool_passes_filters(
 
 /// Renders the Left Index Island content. Returns `true` when the user clicked a row (used by
 /// Compact tier to switch into the Detail Island).
-pub fn draw_index_list(ui: &mut Ui, t: &Tokens, state: &mut FactsViewState) -> bool {
+pub fn draw_index_list(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut FactsViewState,
+    actions: &mut Vec<FactsAction>,
+) -> bool {
     let mut picked = false;
+    // Every drawn row in list order, for arrow keys, and the one under the pointer.
+    let mut rows: Vec<FactsSelection> = Vec::new();
+    let mut under_pointer: Option<(Rect, FactsSelection)> = None;
+    let scroll_to_selected = std::mem::take(&mut state.scroll_to_selected);
+    let mut track = |ui: &Ui, resp: &egui::Response, sel: FactsSelection, selected: bool| {
+        if selected && scroll_to_selected {
+            resp.scroll_to_me(None);
+        }
+        if ui.rect_contains_pointer(resp.rect) {
+            under_pointer = Some((resp.rect, sel.clone()));
+        }
+        rows.push(sel);
+    };
     let query_lower = state.search_query.trim().to_ascii_lowercase();
     let kind_filter = state.kind_filter;
     let source_filter = state.source_filter;
@@ -130,10 +148,13 @@ pub fn draw_index_list(ui: &mut Ui, t: &Tokens, state: &mut FactsViewState) -> b
                                 &state.selected,
                                 Some(FactsSelection::Detected(p)) if p == &d.rel_path
                             );
-                            if draw_detected_row(ui, t, d, selected) {
-                                state.selected = Some(FactsSelection::Detected(d.rel_path.clone()));
+                            let resp = draw_detected_row(ui, t, d, selected);
+                            let sel = FactsSelection::Detected(d.rel_path.clone());
+                            if resp.clicked() {
+                                state.selected = Some(sel.clone());
                                 picked = true;
                             }
+                            track(ui, &resp, sel, selected);
                         }
                     }
                     ui.add_space(6.0);
@@ -194,20 +215,26 @@ pub fn draw_index_list(ui: &mut Ui, t: &Tokens, state: &mut FactsViewState) -> b
                                 &state.selected,
                                 Some(FactsSelection::Tool(id)) if id == &tool.id
                             );
-                            if draw_tool_row(ui, t, tool, selected) {
-                                state.selected = Some(FactsSelection::Tool(tool.id.clone()));
+                            let resp = draw_tool_row(ui, t, tool, selected);
+                            let sel = FactsSelection::Tool(tool.id.clone());
+                            if resp.clicked() {
+                                state.selected = Some(sel.clone());
                                 picked = true;
                             }
+                            track(ui, &resp, sel, selected);
                         }
                         for mcp in mcps {
                             let selected = matches!(
                                 &state.selected,
                                 Some(FactsSelection::McpServer(id)) if id == &mcp.id
                             );
-                            if draw_mcp_row(ui, t, mcp, selected) {
-                                state.selected = Some(FactsSelection::McpServer(mcp.id.clone()));
+                            let resp = draw_mcp_row(ui, t, mcp, selected);
+                            let sel = FactsSelection::McpServer(mcp.id.clone());
+                            if resp.clicked() {
+                                state.selected = Some(sel.clone());
                                 picked = true;
                             }
+                            track(ui, &resp, sel, selected);
                         }
                     } else {
                         state.collapsed_groups.insert(group);
@@ -243,10 +270,13 @@ pub fn draw_index_list(ui: &mut Ui, t: &Tokens, state: &mut FactsViewState) -> b
                                 &state.selected,
                                 Some(FactsSelection::Agent(id)) if id == &agent.id
                             );
-                            if draw_agent_row(ui, t, agent, selected) {
-                                state.selected = Some(FactsSelection::Agent(agent.id.clone()));
+                            let resp = draw_agent_row(ui, t, agent, selected);
+                            let sel = FactsSelection::Agent(agent.id.clone());
+                            if resp.clicked() {
+                                state.selected = Some(sel.clone());
                                 picked = true;
                             }
+                            track(ui, &resp, sel, selected);
                         }
                     } else {
                         state.collapsed_groups.insert(group);
@@ -278,10 +308,13 @@ pub fn draw_index_list(ui: &mut Ui, t: &Tokens, state: &mut FactsViewState) -> b
                             Some(FactsSelection::Item(id)) if id == &item.id
                         );
                         let is_dirty = state.drafts.get(&item.id).is_some_and(|d| d.is_dirty());
-                        if draw_item_row(ui, t, &index, item, selected, is_dirty) {
-                            state.selected = Some(FactsSelection::Item(item.id.clone()));
+                        let resp = draw_item_row(ui, t, &index, item, selected, is_dirty);
+                        let sel = FactsSelection::Item(item.id.clone());
+                        if resp.clicked() {
+                            state.selected = Some(sel.clone());
                             picked = true;
                         }
+                        track(ui, &resp, sel, selected);
                     }
                 } else {
                     state.collapsed_groups.insert(group);
@@ -301,7 +334,298 @@ pub fn draw_index_list(ui: &mut Ui, t: &Tokens, state: &mut FactsViewState) -> b
             }
         });
 
+    if let Some(action) = row_menu(ui, t, state, under_pointer) {
+        picked |= apply_row_menu(ui.ctx(), state, actions, action);
+    }
+    if list_keys_free(ui.ctx()) {
+        let (up, down, enter) = ui.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+            )
+        });
+        let step = i32::from(down) - i32::from(up);
+        if step != 0 {
+            if let Some(next) = step_selection(&rows, state.selected.as_ref(), step) {
+                state.selected = Some(next);
+                state.scroll_to_selected = true;
+            }
+        }
+        if enter && state.selected.as_ref().is_some_and(|s| rows.contains(s)) {
+            picked = true;
+        }
+    }
+
     picked
+}
+
+/// Arrow keys and Enter belong to the list unless a focused widget (a text field, a button
+/// reached with Tab), a modal or an open menu has them.
+fn list_keys_free(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused()).is_none()
+        && !crate::shortcuts::text_input_focused(ctx)
+        && !crate::shortcuts::is_modal_open(ctx)
+        && ctx
+            .data(|d| d.get_temp::<Pos2>(row_menu_id().with("region_menu_pos")))
+            .is_none()
+}
+
+/// The row `step` away from `current` in list order, clamped at the ends. With nothing
+/// selected (or a selection filtered out), Down starts at the top and Up at the bottom.
+pub(crate) fn step_selection(
+    rows: &[FactsSelection],
+    current: Option<&FactsSelection>,
+    step: i32,
+) -> Option<FactsSelection> {
+    if rows.is_empty() {
+        return None;
+    }
+    let last = rows.len() - 1;
+    let next = match current.and_then(|c| rows.iter().position(|r| r == c)) {
+        Some(i) if step > 0 => (i + step as usize).min(last),
+        Some(i) => i.saturating_sub(step.unsigned_abs() as usize),
+        None if step > 0 => 0,
+        None => last,
+    };
+    Some(rows[next].clone())
+}
+
+/// Right-click menu entries on a list row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowMenuAction {
+    Open,
+    CopyPath,
+    CopyName,
+    ShowInExplorer,
+    ToggleEnabled,
+    RunInChat,
+    Delete,
+    ToggleAttach,
+    Link,
+    Ignore,
+}
+
+type RowMenuRow = Option<(&'static str, RowMenuAction)>;
+
+/// The menu `sel` offers (`None` is a separator), or nothing when the row is gone.
+pub(crate) fn row_menu_rows(index: &FactsIndexDto, sel: &FactsSelection) -> Vec<RowMenuRow> {
+    use RowMenuAction as A;
+    let open = Some(("Open", A::Open));
+    match sel {
+        FactsSelection::Item(id) => {
+            let Some(item) = index.items.iter().find(|i| &i.id == id) else {
+                return Vec::new();
+            };
+            let mut rows = vec![
+                open,
+                None,
+                Some(("Copy path", A::CopyPath)),
+                Some(("Show in Explorer", A::ShowInExplorer)),
+                None,
+                Some((
+                    if item.enabled { "Disable" } else { "Enable" },
+                    A::ToggleEnabled,
+                )),
+            ];
+            if matches!(item.kind, FactKind::Command | FactKind::Skill) {
+                rows.push(Some(("Run in Chat", A::RunInChat)));
+            }
+            if !item.read_only {
+                rows.push(None);
+                rows.push(Some(("Delete", A::Delete)));
+            }
+            rows
+        }
+        FactsSelection::Detected(path) => {
+            let Some(det) = index.detected.iter().find(|d| &d.rel_path == path) else {
+                return Vec::new();
+            };
+            vec![
+                open,
+                None,
+                Some(("Copy path", A::CopyPath)),
+                Some(("Show in Explorer", A::ShowInExplorer)),
+                None,
+                Some(("Link in-place", A::Link)),
+                Some((if det.ignored { "Restore" } else { "Ignore" }, A::Ignore)),
+            ]
+        }
+        FactsSelection::Tool(id) => {
+            let Some(tool) = index.tools.iter().find(|x| &x.id == id) else {
+                return Vec::new();
+            };
+            let mut rows = vec![open, None, Some(("Copy name", A::CopyName))];
+            if tool.toggleable {
+                rows.push(None);
+                rows.push(Some((
+                    if tool.attached { "Detach" } else { "Attach" },
+                    A::ToggleAttach,
+                )));
+            }
+            rows
+        }
+        FactsSelection::Agent(id) if index.agents.iter().any(|a| &a.id == id) => {
+            vec![open, None, Some(("Copy name", A::CopyName))]
+        }
+        FactsSelection::McpServer(id) if index.mcp_servers.iter().any(|m| &m.id == id) => {
+            vec![open, None, Some(("Copy name", A::CopyName))]
+        }
+        FactsSelection::Agent(_) | FactsSelection::McpServer(_) => Vec::new(),
+    }
+}
+
+fn row_menu_id() -> egui::Id {
+    egui::Id::new("facts_row_menu")
+}
+
+/// One menu for the whole list; a right-click on a row aims it at that row.
+fn row_menu(
+    ui: &Ui,
+    t: &Tokens,
+    state: &mut FactsViewState,
+    under_pointer: Option<(Rect, FactsSelection)>,
+) -> Option<(FactsSelection, RowMenuAction)> {
+    let region = under_pointer.as_ref().map_or(Rect::NOTHING, |(r, _)| *r);
+    if ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(region) {
+        state.row_menu = under_pointer.map(|(_, sel)| sel);
+    }
+    let sel = state.row_menu.clone()?;
+    let rows = row_menu_rows(&state.index, &sel);
+    let mut picked = None;
+    let open = crate::shell::themed_region_menu(ui, row_menu_id(), region, |ui| {
+        for row in &rows {
+            match row {
+                Some((label, action)) => {
+                    if crate::shell::themed_menu_item(ui, t, crate::shell::MenuItem::new(label)) {
+                        picked = Some(*action);
+                    }
+                }
+                None => crate::shell::themed_menu_separator(ui),
+            }
+        }
+        picked.is_some()
+    });
+    if !open {
+        state.row_menu = None;
+    }
+    picked.map(|a| (sel, a))
+}
+
+/// Runs a row menu pick; returns `true` when it opened the row (Compact tier shows its detail).
+fn apply_row_menu(
+    ctx: &egui::Context,
+    state: &mut FactsViewState,
+    actions: &mut Vec<FactsAction>,
+    (sel, action): (FactsSelection, RowMenuAction),
+) -> bool {
+    let item = match &sel {
+        FactsSelection::Item(id) => state.index.items.iter().find(|i| &i.id == id).cloned(),
+        _ => None,
+    };
+    let name = match &sel {
+        FactsSelection::Tool(id) => state
+            .index
+            .tools
+            .iter()
+            .find(|x| &x.id == id)
+            .map(|x| x.name.clone()),
+        FactsSelection::Agent(id) => state
+            .index
+            .agents
+            .iter()
+            .find(|a| &a.id == id)
+            .map(|a| a.title.clone()),
+        FactsSelection::McpServer(id) => state
+            .index
+            .mcp_servers
+            .iter()
+            .find(|m| &m.id == id)
+            .map(|m| m.name.clone()),
+        _ => None,
+    };
+    let path = match &sel {
+        FactsSelection::Item(_) => item.as_ref().map(|i| i.rel_path.clone()),
+        FactsSelection::Detected(p) => Some(p.clone()),
+        _ => None,
+    };
+    match action {
+        RowMenuAction::Open => {
+            state.selected = Some(sel);
+            return true;
+        }
+        RowMenuAction::CopyPath => {
+            if let Some(p) = path {
+                ctx.copy_text(p);
+            }
+        }
+        RowMenuAction::CopyName => {
+            if let Some(n) = name {
+                ctx.copy_text(n);
+            }
+        }
+        RowMenuAction::ShowInExplorer => {
+            if let Some(p) = path {
+                actions.push(FactsAction::RevealPath(p));
+            }
+        }
+        RowMenuAction::ToggleEnabled => {
+            if let Some(i) = item {
+                actions.push(FactsAction::ToggleItemEnabled {
+                    id: i.id,
+                    enabled: !i.enabled,
+                });
+            }
+        }
+        RowMenuAction::RunInChat => {
+            if let Some(i) = item {
+                actions.push(FactsAction::InsertCommandInChat(format!(
+                    "{} ",
+                    i.display_name()
+                )));
+            }
+        }
+        RowMenuAction::Delete => {
+            // Same confirm strip as the header's Delete: select the item so the strip shows.
+            if let Some(i) = item {
+                state.delete_confirm = Some(DeleteConfirmState {
+                    item_id: i.id.clone(),
+                    rel_path: i.rel_path.clone(),
+                    etag: i.etag.clone(),
+                    link_mode: i.link_mode,
+                });
+                state.selected = Some(sel);
+                return true;
+            }
+        }
+        RowMenuAction::ToggleAttach => {
+            if let FactsSelection::Tool(id) = &sel {
+                if let Some(tool) = state.index.tools.iter().find(|x| &x.id == id) {
+                    actions.push(FactsAction::ToggleToolAttach {
+                        id: id.clone(),
+                        attached: !tool.attached,
+                    });
+                }
+            }
+        }
+        RowMenuAction::Link => {
+            if let FactsSelection::Detected(p) = &sel {
+                actions.push(FactsAction::LinkDetected(p.clone()));
+            }
+        }
+        RowMenuAction::Ignore => {
+            if let FactsSelection::Detected(p) = &sel {
+                let ignored = state
+                    .index
+                    .detected
+                    .iter()
+                    .find(|d| &d.rel_path == p)
+                    .is_some_and(|d| d.ignored);
+                actions.push(FactsAction::IgnoreDetected(p.clone(), !ignored));
+            }
+        }
+    }
+    false
 }
 
 fn draw_group_header(
@@ -357,7 +681,7 @@ fn draw_item_row(
     item: &FactItemDto,
     selected: bool,
     is_dirty: bool,
-) -> bool {
+) -> egui::Response {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -419,10 +743,15 @@ fn draw_item_row(
             t.muted.gamma_multiply(0.85),
         );
     }
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn draw_detected_row(ui: &mut Ui, t: &Tokens, detected: &DetectedFileDto, selected: bool) -> bool {
+fn draw_detected_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    detected: &DetectedFileDto,
+    selected: bool,
+) -> egui::Response {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -450,10 +779,10 @@ fn draw_detected_row(ui: &mut Ui, t: &Tokens, detected: &DetectedFileDto, select
             t.amber.gamma_multiply(0.85),
         );
     }
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn draw_tool_row(ui: &mut Ui, t: &Tokens, tool: &ToolEntryDto, selected: bool) -> bool {
+fn draw_tool_row(ui: &mut Ui, t: &Tokens, tool: &ToolEntryDto, selected: bool) -> egui::Response {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -490,11 +819,16 @@ fn draw_tool_row(ui: &mut Ui, t: &Tokens, tool: &ToolEntryDto, selected: bool) -
             t.muted.gamma_multiply(0.85),
         );
     }
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// One spawnable worker role: role icon dot, title, one-line summary, `lease` / `writes` pill.
-fn draw_agent_row(ui: &mut Ui, t: &Tokens, agent: &AgentEntryDto, selected: bool) -> bool {
+fn draw_agent_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    agent: &AgentEntryDto,
+    selected: bool,
+) -> egui::Response {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -535,10 +869,15 @@ fn draw_agent_row(ui: &mut Ui, t: &Tokens, agent: &AgentEntryDto, selected: bool
             t.muted.gamma_multiply(0.85),
         );
     }
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn draw_mcp_row(ui: &mut Ui, t: &Tokens, mcp: &McpServerEntryDto, selected: bool) -> bool {
+fn draw_mcp_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    mcp: &McpServerEntryDto,
+    selected: bool,
+) -> egui::Response {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -568,7 +907,7 @@ fn draw_mcp_row(ui: &mut Ui, t: &Tokens, mcp: &McpServerEntryDto, selected: bool
             t.muted.gamma_multiply(0.85),
         );
     }
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Row fill in the `themed_selectable` language: `CONTROL_SELECTED_BG` + accent bar when
@@ -633,4 +972,203 @@ fn elide_end(s: &str, max_px: f32, avg_char_px: f32) -> String {
     let mut out: String = s.chars().take(keep).collect();
     out.push_str("...");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sel_item(id: &str) -> FactsSelection {
+        FactsSelection::Item(id.into())
+    }
+
+    #[test]
+    fn arrow_steps_clamp_and_start_from_the_ends() {
+        let rows = [sel_item("a"), sel_item("b"), sel_item("c")];
+        assert_eq!(
+            step_selection(&rows, Some(&rows[0]), 1),
+            Some(sel_item("b"))
+        );
+        assert_eq!(
+            step_selection(&rows, Some(&rows[2]), 1),
+            Some(sel_item("c"))
+        );
+        assert_eq!(
+            step_selection(&rows, Some(&rows[0]), -1),
+            Some(sel_item("a"))
+        );
+        assert_eq!(step_selection(&rows, None, 1), Some(sel_item("a")));
+        // A selection the filters hid counts as none.
+        assert_eq!(
+            step_selection(&rows, Some(&sel_item("z")), -1),
+            Some(sel_item("c"))
+        );
+        assert_eq!(step_selection(&[], None, 1), None);
+    }
+
+    fn labels(rows: &[RowMenuRow]) -> Vec<&'static str> {
+        rows.iter().map(|r| r.map_or("-", |(l, _)| l)).collect()
+    }
+
+    #[test]
+    fn row_menus_offer_only_what_the_row_can_serve() {
+        let mut index = crate::facts::model::sample_fixture_index();
+        let item = index.items[0].clone();
+        let toggle = if item.enabled { "Disable" } else { "Enable" };
+        let mut want = vec!["Open", "-", "Copy path", "Show in Explorer", "-", toggle];
+        if matches!(item.kind, FactKind::Command | FactKind::Skill) {
+            want.push("Run in Chat");
+        }
+        if !item.read_only {
+            want.extend(["-", "Delete"]);
+        }
+        assert_eq!(labels(&row_menu_rows(&index, &sel_item(&item.id))), want);
+
+        // A read-only rule has no Delete.
+        index.items[0].read_only = true;
+        assert!(!labels(&row_menu_rows(&index, &sel_item(&item.id))).contains(&"Delete"));
+        // A row that left the index offers nothing.
+        assert!(row_menu_rows(&index, &sel_item("gone")).is_empty());
+        if let Some(tool) = index.tools.first() {
+            let got = labels(&row_menu_rows(
+                &index,
+                &FactsSelection::Tool(tool.id.clone()),
+            ));
+            assert_eq!(got[..3], ["Open", "-", "Copy name"]);
+            assert_eq!(
+                got.contains(&"Attach") || got.contains(&"Detach"),
+                tool.toggleable
+            );
+        }
+    }
+
+    #[test]
+    fn right_click_and_arrows_drive_the_list() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let mut state = FactsViewState::default();
+        let mut frame_no = 0u32;
+        let mut run = |events: Vec<egui::Event>, state: &mut FactsViewState| {
+            frame_no += 1;
+            let mut actions = Vec::new();
+            let mut picked = false;
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(f64::from(frame_no) / 60.0),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 900.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        picked = draw_index_list(ui, &t, state, &mut actions);
+                    });
+                },
+            );
+            (out, actions, picked)
+        };
+        let (out, _, _) = run(Vec::new(), &mut state);
+        // An editable item whose name is painted in full.
+        let (item, row) = state
+            .index
+            .items
+            .iter()
+            .filter(|i| !i.read_only)
+            .find_map(|i| {
+                let name = i.display_name();
+                out.shapes.iter().find_map(|c| match &c.shape {
+                    egui::Shape::Text(ts) if ts.galley.text() == name => {
+                        Some((i.clone(), ts.pos + Vec2::new(4.0, 4.0)))
+                    }
+                    _ => None,
+                })
+            })
+            .expect("an editable item row is on screen");
+        let item_at = |out: &egui::FullOutput, label: &str| {
+            let update = out.platform_output.accesskit_update.as_ref().unwrap();
+            let b = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("menu misses {label}"));
+            Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+        };
+        let button = |pos, button, pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut pick = |label: &str, state: &mut FactsViewState| {
+            for _ in 0..2 {
+                run(
+                    vec![egui::Event::PointerMoved(Pos2::new(310.0, 890.0))],
+                    state,
+                );
+            }
+            run(
+                vec![
+                    egui::Event::PointerMoved(row),
+                    button(row, egui::PointerButton::Secondary, true),
+                    button(row, egui::PointerButton::Secondary, false),
+                ],
+                state,
+            );
+            // With the menu open, arrows are the menu's, not the list's.
+            let before = state.selected.clone();
+            run(vec![key(egui::Key::ArrowDown)], state);
+            assert_eq!(state.selected, before, "arrows wait while the menu is open");
+            let (out, _, _) = run(Vec::new(), state);
+            let pos = item_at(&out, label);
+            let mut got = Vec::new();
+            for events in [
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    button(pos, egui::PointerButton::Primary, true),
+                ],
+                vec![button(pos, egui::PointerButton::Primary, false)],
+            ] {
+                got.extend(run(events, state).1);
+            }
+            got
+        };
+
+        let toggle = if item.enabled { "Disable" } else { "Enable" };
+        let acts = pick(toggle, &mut state);
+        assert!(
+            matches!(&acts[..], [FactsAction::ToggleItemEnabled { id, enabled }]
+                if *id == item.id && *enabled == !item.enabled),
+            "{acts:?}"
+        );
+        let acts = pick("Show in Explorer", &mut state);
+        assert!(
+            matches!(&acts[..], [FactsAction::RevealPath(p)] if *p == item.rel_path),
+            "{acts:?}"
+        );
+        pick("Delete", &mut state);
+        assert_eq!(
+            state.delete_confirm.as_ref().map(|c| c.item_id.as_str()),
+            Some(item.id.as_str())
+        );
+        assert_eq!(state.selected, Some(sel_item(&item.id)));
+
+        // Down then Up returns to the row; Enter opens it.
+        run(Vec::new(), &mut state);
+        run(vec![key(egui::Key::ArrowDown)], &mut state);
+        let moved = state.selected.clone();
+        assert_ne!(moved, Some(sel_item(&item.id)), "Down moves the selection");
+        run(vec![key(egui::Key::ArrowUp)], &mut state);
+        assert_eq!(state.selected, Some(sel_item(&item.id)));
+        let (_, _, picked) = run(vec![key(egui::Key::Enter)], &mut state);
+        assert!(picked, "Enter opens the selected row");
+    }
 }

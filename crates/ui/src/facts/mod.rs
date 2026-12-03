@@ -129,6 +129,8 @@ pub enum ToolAttachFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FactsAction {
     InsertCommandInChat(String),
+    /// Show a repo-relative path in the system file manager.
+    RevealPath(String),
     OpenConnectionSettings,
     ShowToast(String, bool),
     Rescan,
@@ -210,6 +212,10 @@ pub struct FactsViewState {
     pub delete_confirm: Option<DeleteConfirmState>,
     pub compiled_preview_open: bool,
     pub compiled_paths_input: String,
+    /// The row the open right-click menu acts on.
+    pub row_menu: Option<FactsSelection>,
+    /// An arrow key moved the selection: scroll its row into view on the next draw.
+    pub scroll_to_selected: bool,
 }
 
 impl FactsViewState {
@@ -256,6 +262,8 @@ impl Default for FactsViewState {
             delete_confirm: None,
             compiled_preview_open: false,
             compiled_paths_input: String::new(),
+            row_menu: None,
+            scroll_to_selected: false,
         }
     }
 }
@@ -475,7 +483,7 @@ pub fn draw_facts_panel_live(
                         &detail_ctx,
                         &mut actions,
                     );
-                } else if list::draw_index_list(&mut inner, t, state) {
+                } else if list::draw_index_list(&mut inner, t, state, &mut actions) {
                     state.compact_detail_open = true;
                 }
             });
@@ -515,7 +523,7 @@ pub fn draw_facts_panel_live(
                                 );
                                 inner.set_clip_rect(rect);
                                 inner.spacing_mut().item_spacing.y = 4.0;
-                                let _ = list::draw_index_list(&mut inner, t, state);
+                                let _ = list::draw_index_list(&mut inner, t, state, &mut actions);
                             });
                             report.left_rect = Some(resp.response.rect);
                         },
@@ -2351,7 +2359,7 @@ mod tests {
         let selected_id = state.index.items[0].id.clone();
         state.selected = Some(FactsSelection::Item(selected_id));
         let rects = painted_rects(320.0, |ui, t| {
-            list::draw_index_list(ui, t, &mut state);
+            list::draw_index_list(ui, t, &mut state, &mut Vec::new());
         });
         assert_no_legacy_control_fills(&rects, &t);
         assert!(
