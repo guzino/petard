@@ -203,6 +203,20 @@ pub struct IrViewState {
     menu_card: Option<String>,
     /// The revision Review has loaded and the IR node ids it cites.
     review_cites: Option<(u32, HashSet<String>)>,
+    /// Keyboard cursor (#282): arrows / Tab move it, Enter opens its popover.
+    pub kb_cursor: Option<String>,
+    /// Ctrl+F find bar.
+    pub find: NodeFind,
+}
+
+/// The Ctrl+F node find bar: a query over card labels and ids, and which match is current.
+#[derive(Debug, Clone, Default)]
+pub struct NodeFind {
+    pub open: bool,
+    pub query: String,
+    /// Index into the current matches (wraps).
+    pub idx: usize,
+    focus_pending: bool,
 }
 
 impl Default for IrViewState {
@@ -226,6 +240,8 @@ impl Default for IrViewState {
             primary_drag_started_on_card: false,
             menu_card: None,
             review_cites: None,
+            kb_cursor: None,
+            find: NodeFind::default(),
         }
     }
 }
@@ -283,6 +299,139 @@ fn hit_test_collapse_pill(graph: &LaidGraph, xf: &ViewTransform, pos: Pos2) -> O
         }
     }
     None
+}
+
+/// An arrow key on the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// The card an arrow moves to from `from`: the nearest card in that direction (distance along
+/// it plus twice the sideways offset), taking cards linked to `from` by an edge first.
+fn step_dir(g: &LaidGraph, from: &str, dir: Dir) -> Option<String> {
+    let cur = g.cards.iter().find(|c| c.id == from)?;
+    let c0 = cur.rect.center();
+    let d = match dir {
+        Dir::Left => Vec2::new(-1.0, 0.0),
+        Dir::Right => Vec2::new(1.0, 0.0),
+        Dir::Up => Vec2::new(0.0, -1.0),
+        Dir::Down => Vec2::new(0.0, 1.0),
+    };
+    let linked = neighbors(g, from);
+    let best = |only_linked: bool| {
+        g.cards
+            .iter()
+            .filter(|c| c.id != from && (!only_linked || linked.contains(&c.id)))
+            .filter_map(|c| {
+                let v = c.rect.center() - c0;
+                let along = v.dot(d);
+                (along > 1.0).then(|| (along + 2.0 * (v - d * along).length(), c))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, c)| c.id.clone())
+    };
+    best(true).or_else(|| best(false))
+}
+
+/// Cards in reading order (top to bottom, then left to right): the Tab order.
+fn reading_order(g: &LaidGraph) -> Vec<&LaidCard> {
+    let mut order: Vec<&LaidCard> = g.cards.iter().collect();
+    order.sort_by(|a, b| {
+        a.rect
+            .min
+            .y
+            .total_cmp(&b.rect.min.y)
+            .then(a.rect.min.x.total_cmp(&b.rect.min.x))
+    });
+    order
+}
+
+/// The next (or, with `back`, previous) card in Tab order after `from`, wrapping; the first
+/// (or last) card when there is no cursor yet.
+fn step_tab(g: &LaidGraph, from: Option<&str>, back: bool) -> Option<String> {
+    let order = reading_order(g);
+    let n = order.len();
+    if n == 0 {
+        return None;
+    }
+    let i = from.and_then(|id| order.iter().position(|c| c.id == id));
+    let next = match (i, back) {
+        (None, false) => 0,
+        (None, true) => n - 1,
+        (Some(i), false) => (i + 1) % n,
+        (Some(i), true) => (i + n - 1) % n,
+    };
+    Some(order[next].id.clone())
+}
+
+/// Cards whose label, id or IR node id contains `query` (case-insensitive), in Tab order.
+fn find_matches(g: &LaidGraph, query: &str) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    reading_order(g)
+        .into_iter()
+        .filter(|c| {
+            paint::card_label(c).to_lowercase().contains(&q)
+                || c.id.to_lowercase().contains(&q)
+                || c.raw_node_id
+                    .as_ref()
+                    .is_some_and(|r| r.to_lowercase().contains(&q))
+        })
+        .map(|c| c.id.clone())
+        .collect()
+}
+
+/// Moves the keyboard cursor to `id`, closing any open popover, and pans (keeping zoom) so
+/// the card is on the canvas.
+fn move_cursor(view: &mut IrViewState, id: String, canvas_rect: Rect) {
+    if let Some(card) = view.layout.cards.iter().find(|c| c.id == id) {
+        let screen = view.xf.rect_to_screen(card.rect);
+        if !canvas_rect.shrink(16.0).contains_rect(screen) {
+            view.xf.pan += canvas_rect.center() - screen.center();
+        }
+    }
+    view.selected = None;
+    view.popover_rect = None;
+    view.kb_cursor = Some(id);
+}
+
+fn ir_tab_id() -> egui::Id {
+    egui::Id::new("ir_graph_tab")
+}
+
+/// Takes plain Tab / Shift+Tab out of the raw input while the IR Graph page shows with no
+/// widget focused, so egui's focus pass never walks focus into the chrome: the canvas steps
+/// its keyboard cursor instead (#282). Call from `raw_input_hook`.
+pub fn take_tab(ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+    let drawn = ctx.data(|d| d.get_temp::<u64>(ir_tab_id().with("drawn")));
+    let shown = drawn.is_some_and(|p| p + 2 >= ctx.cumulative_pass_nr());
+    if !shown || ctx.memory(|m| m.focused().is_some()) || crate::shortcuts::is_modal_open(ctx) {
+        return;
+    }
+    let mut back = None;
+    events.retain(|e| match e {
+        egui::Event::Key {
+            key: Key::Tab,
+            pressed,
+            modifiers,
+            ..
+        } if !modifiers.command && !modifiers.ctrl && !modifiers.alt => {
+            if *pressed {
+                back.get_or_insert(modifiers.shift);
+            }
+            false
+        }
+        _ => true,
+    });
+    if let Some(back) = back {
+        ctx.data_mut(|d| d.insert_temp(ir_tab_id(), back));
+    }
 }
 
 pub(crate) fn pointer_in_popover(view: &IrViewState, pos: Option<Pos2>) -> bool {
@@ -348,6 +497,9 @@ pub fn draw_ir_panel(
     let mut out: Option<IrAction> = None;
     sync_layout(view, feed);
 
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(ir_tab_id().with("drawn"), pass));
     let mut pending_action = paint::draw_header(ui, t, &view.layout, view.show_past_processes);
     ui.add_space(6.0);
 
@@ -375,6 +527,8 @@ pub fn draw_ir_panel(
     if view.layout.cards.is_empty() {
         view.popover_rect = None;
         view.menu_card = None;
+        view.kb_cursor = None;
+        view.find.open = false;
         let msg = if let Some(err) = &feed.last_error {
             format!("No IR yet\n{err}")
         } else {
@@ -404,7 +558,18 @@ pub fn draw_ir_panel(
             apply_pending_reveal(view, feed, canvas_rect);
         }
 
-        let focus = view.hovered.clone().or_else(|| view.selected.clone());
+        if view
+            .kb_cursor
+            .as_deref()
+            .is_some_and(|id| !view.layout.cards.iter().any(|c| c.id == id))
+        {
+            view.kb_cursor = None;
+        }
+        let focus = view
+            .hovered
+            .clone()
+            .or_else(|| view.kb_cursor.clone())
+            .or_else(|| view.selected.clone());
         let hl = match focus {
             Some(id) => {
                 let set = neighbors(&view.layout, &id);
@@ -417,6 +582,20 @@ pub fn draw_ir_panel(
         };
         let painter = ui.painter().with_clip_rect(canvas_rect);
         paint::paint_graph(&painter, t, &view.layout, &view.xf, &hl);
+        // The keyboard cursor's focus ring.
+        if let Some(card) = view
+            .kb_cursor
+            .as_deref()
+            .and_then(|id| view.layout.cards.iter().find(|c| c.id == id))
+        {
+            painter.rect_stroke(
+                view.xf.rect_to_screen(card.rect).expand(3.0),
+                CornerRadius::same(8),
+                egui::Stroke::new(1.5_f32, crate::shell::ACCENT_FOCUS),
+                egui::StrokeKind::Outside,
+            );
+        }
+        draw_find_bar(ui.ctx(), t, view, canvas_rect);
 
         show_hover_tooltip(t, view, &canvas_resp);
         if let Some(action) = show_selection_popover(ui.ctx(), t, view, canvas_rect) {
@@ -735,9 +914,27 @@ fn select_and_reveal(view: &mut IrViewState, card_id: &str, canvas_rect: Rect) {
 fn handle_keyboard_shortcuts(ui: &Ui, view: &mut IrViewState, canvas_rect: Rect) {
     let mut action: Option<ChromeAction> = None;
     let mut clear_selection = false;
+    let mut dir = None;
+    let mut open = false;
+    let tab = ui.ctx().data_mut(|d| d.remove_temp::<bool>(ir_tab_id()));
+    let find = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F));
 
     ui.input(|i| {
         let no_ctrl_alt = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
+        let plain = no_ctrl_alt && !i.modifiers.shift;
+        if plain {
+            for (key, d) in [
+                (Key::ArrowLeft, Dir::Left),
+                (Key::ArrowRight, Dir::Right),
+                (Key::ArrowUp, Dir::Up),
+                (Key::ArrowDown, Dir::Down),
+            ] {
+                if i.key_pressed(key) {
+                    dir = Some(d);
+                }
+            }
+            open = i.key_pressed(Key::Enter);
+        }
         if i.key_pressed(Key::Escape) {
             clear_selection = true;
         } else if no_ctrl_alt && i.key_pressed(Key::F) {
@@ -756,9 +953,120 @@ fn handle_keyboard_shortcuts(ui: &Ui, view: &mut IrViewState, canvas_rect: Rect)
     if clear_selection {
         view.selected = None;
         view.popover_rect = None;
+        view.kb_cursor = None;
+    }
+    if find {
+        view.find.open = true;
+        view.find.focus_pending = true;
+    }
+    // Arrows / Tab start from the cursor, else the selected card; an arrow with neither
+    // starts at the first card in Tab order.
+    let from = view.kb_cursor.clone().or_else(|| view.selected.clone());
+    let next = match (dir, tab) {
+        (Some(d), _) => match from.as_deref() {
+            Some(f) => step_dir(&view.layout, f, d),
+            None => step_tab(&view.layout, None, false),
+        },
+        (None, Some(back)) => step_tab(&view.layout, from.as_deref(), back),
+        _ => None,
+    };
+    if let Some(id) = next {
+        move_cursor(view, id, canvas_rect);
+    } else if open {
+        if let Some(id) = view.kb_cursor.clone() {
+            view.selected = Some(id);
+        }
     }
     if let Some(act) = action {
         apply_chrome_action(view, act, canvas_rect);
+    }
+}
+
+/// The Ctrl+F find bar over the canvas's top-right corner. Typing moves the keyboard cursor
+/// to the first match; Up / Down step through matches; Enter opens the match's popover and
+/// closes the bar; Esc closes it.
+fn draw_find_bar(ctx: &egui::Context, t: &Tokens, view: &mut IrViewState, canvas_rect: Rect) {
+    if !view.find.open {
+        return;
+    }
+    const W: f32 = 300.0;
+    let pos = Pos2::new(
+        (canvas_rect.right() - W - 28.0).max(canvas_rect.left() + 8.0),
+        canvas_rect.top() + 10.0,
+    );
+    let before = view.find.query.clone();
+    let mut close = false;
+    let mut open_match = false;
+    let mut step: i64 = 0;
+    egui::Area::new(egui::Id::new("ir_graph_find"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            crate::shell::popover_frame(egui::Margin::same(6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let search = crate::shell::themed_search_input(
+                        ui,
+                        t,
+                        "ir_graph_find_query",
+                        &mut view.find.query,
+                        "Find node by label or id",
+                        W - 70.0,
+                    );
+                    let id = search.text_response.id;
+                    if std::mem::take(&mut view.find.focus_pending) {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                    if search.text_response.has_focus() {
+                        ui.input_mut(|i| {
+                            if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+                                step = 1;
+                            }
+                            if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+                                step = -1;
+                            }
+                            close |= i.consume_key(egui::Modifiers::NONE, Key::Escape);
+                        });
+                    }
+                    // A single-line edit drops focus on Enter.
+                    if search.text_response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                    {
+                        open_match = true;
+                    }
+                    let n = find_matches(&view.layout, &view.find.query).len();
+                    let count = if view.find.query.trim().is_empty() {
+                        String::new()
+                    } else if n == 0 {
+                        "0/0".to_string()
+                    } else {
+                        format!("{}/{n}", view.find.idx % n + 1)
+                    };
+                    ui.label(
+                        egui::RichText::new(count)
+                            .monospace()
+                            .size(11.0)
+                            .color(if n == 0 { t.danger } else { t.muted }),
+                    );
+                });
+            });
+        });
+    let matches = find_matches(&view.layout, &view.find.query);
+    if view.find.query != before {
+        view.find.idx = 0;
+    }
+    if !matches.is_empty() {
+        let n = matches.len() as i64;
+        view.find.idx = (view.find.idx as i64 + step).rem_euclid(n) as usize;
+        let id = matches[view.find.idx].clone();
+        if view.find.query != before || step != 0 || open_match {
+            move_cursor(view, id.clone(), canvas_rect);
+        }
+        if open_match {
+            view.selected = Some(id);
+            close = true;
+        }
+    }
+    if close {
+        view.find.open = false;
     }
 }
 
@@ -1339,6 +1647,186 @@ mod tests {
             });
         });
         assert!(view.xf.zoom > 1.0);
+    }
+
+    #[test]
+    fn arrows_tab_and_find_pick_cards_by_position_edges_and_text() {
+        let feed = live_feed();
+        let mut view = IrViewState::default();
+        sync_layout(&mut view, &feed);
+        let g = &view.layout;
+        assert!(g.cards.len() >= 3, "fixture has a few cards");
+
+        // Tab walks every card once in reading order and wraps; Shift+Tab walks it back.
+        let order: Vec<String> = reading_order(g).iter().map(|c| c.id.clone()).collect();
+        let mut at = None;
+        let mut seen = Vec::new();
+        for _ in 0..order.len() {
+            at = step_tab(g, at.as_deref(), false);
+            seen.push(at.clone().unwrap());
+        }
+        assert_eq!(seen, order);
+        assert_eq!(
+            step_tab(g, at.as_deref(), false).as_ref(),
+            Some(&order[0]),
+            "wraps"
+        );
+        assert_eq!(step_tab(g, Some(&order[0]), true).as_ref(), order.last());
+        assert_eq!(step_tab(g, None, true).as_ref(), order.last());
+
+        // Every arrow move goes that way, and to a linked card when one lies that way.
+        for card in &g.cards {
+            let linked = neighbors(g, &card.id);
+            for (d, v) in [
+                (Dir::Left, Vec2::new(-1.0, 0.0)),
+                (Dir::Right, Vec2::new(1.0, 0.0)),
+                (Dir::Up, Vec2::new(0.0, -1.0)),
+                (Dir::Down, Vec2::new(0.0, 1.0)),
+            ] {
+                let c0 = card.rect.center();
+                let ahead = |c: &LaidCard| c.id != card.id && (c.rect.center() - c0).dot(v) > 1.0;
+                let next = step_dir(g, &card.id, d);
+                let any_ahead = g.cards.iter().any(ahead);
+                assert_eq!(next.is_some(), any_ahead, "{} {d:?}", card.id);
+                let Some(next) = next else { continue };
+                let target = g.cards.iter().find(|c| c.id == next).unwrap();
+                assert!(ahead(target), "{} {d:?} went backwards", card.id);
+                if g.cards.iter().any(|c| linked.contains(&c.id) && ahead(c)) {
+                    assert!(linked.contains(&next), "{} {d:?}: linked first", card.id);
+                }
+            }
+        }
+
+        // Find matches labels and ids, case-insensitive, in Tab order.
+        let pick = &g.cards[g.cards.len() / 2];
+        let word = pick
+            .display
+            .title
+            .split_whitespace()
+            .next()
+            .unwrap_or(&pick.id);
+        let hits = find_matches(g, &word.to_uppercase());
+        assert!(hits.contains(&pick.id), "{word} finds {}", pick.id);
+        let pos = |id: &String| order.iter().position(|o| o == id).unwrap();
+        assert!(
+            hits.windows(2).all(|w| pos(&w[0]) < pos(&w[1])),
+            "Tab order"
+        );
+        assert!(find_matches(g, &pick.id).contains(&pick.id), "by id");
+        assert!(find_matches(g, "   ").is_empty());
+        assert!(find_matches(g, "no-such-node-xyz").is_empty());
+    }
+
+    /// Keyboard traversal through the panel: Tab (via the raw-input hook), arrows, Enter,
+    /// Esc, and Ctrl+F find (#282).
+    #[test]
+    fn keyboard_moves_a_cursor_opens_details_and_finds_nodes() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let feed = live_feed();
+        let mut view = IrViewState::default();
+        let mut frame_no = 0u32;
+        let key = |key, modifiers: egui::Modifiers| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]
+        };
+        let mut run = |mut events: Vec<egui::Event>, view: &mut IrViewState| {
+            frame_no += 1;
+            take_tab(&ctx, &mut events);
+            let modifiers = events
+                .iter()
+                .find_map(|e| match e {
+                    egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(f64::from(frame_no) / 60.0),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_ir_panel(ui, &t, "IR", &feed, view);
+                    });
+                },
+            );
+        };
+        run(Vec::new(), &mut view);
+        run(Vec::new(), &mut view);
+        let order: Vec<String> = reading_order(&view.layout)
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+
+        run(key(Key::Tab, egui::Modifiers::NONE), &mut view);
+        assert_eq!(
+            view.kb_cursor.as_ref(),
+            Some(&order[0]),
+            "Tab starts at the top"
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            None,
+            "Tab never walks focus into chrome"
+        );
+        run(key(Key::Tab, egui::Modifiers::NONE), &mut view);
+        assert_eq!(view.kb_cursor.as_ref(), Some(&order[1]));
+        run(key(Key::Tab, egui::Modifiers::SHIFT), &mut view);
+        assert_eq!(view.kb_cursor.as_ref(), Some(&order[0]));
+        assert_eq!(view.selected, None, "moving opens nothing");
+
+        let down = step_dir(&view.layout, &order[0], Dir::Down)
+            .or_else(|| step_dir(&view.layout, &order[0], Dir::Right))
+            .expect("somewhere to go");
+        let arrow = if step_dir(&view.layout, &order[0], Dir::Down).is_some() {
+            Key::ArrowDown
+        } else {
+            Key::ArrowRight
+        };
+        run(key(arrow, egui::Modifiers::NONE), &mut view);
+        assert_eq!(view.kb_cursor.as_ref(), Some(&down));
+
+        run(key(Key::Enter, egui::Modifiers::NONE), &mut view);
+        assert_eq!(
+            view.selected.as_ref(),
+            Some(&down),
+            "Enter opens its details"
+        );
+        run(Vec::new(), &mut view);
+        assert!(view.popover_rect.is_some());
+
+        run(key(Key::Escape, egui::Modifiers::NONE), &mut view);
+        assert_eq!(
+            (view.selected.as_ref(), view.kb_cursor.as_ref()),
+            (None, None)
+        );
+
+        // Ctrl+F, type a node's id, Enter: the cursor lands on it and its details open.
+        let target = order.last().unwrap().clone();
+        run(key(Key::F, egui::Modifiers::COMMAND), &mut view);
+        run(Vec::new(), &mut view);
+        assert!(
+            view.find.open && ctx.memory(|m| m.focused().is_some()),
+            "find box focused"
+        );
+        run(vec![egui::Event::Text(target.clone())], &mut view);
+        assert_eq!(
+            view.kb_cursor.as_ref(),
+            Some(&target),
+            "typing jumps to the first match"
+        );
+        run(key(Key::Enter, egui::Modifiers::NONE), &mut view);
+        assert_eq!(view.selected.as_ref(), Some(&target));
+        assert!(!view.find.open, "Enter closes the bar");
     }
 
     fn menu_labels(rows: &[NodeMenuRow]) -> Vec<&'static str> {
