@@ -1909,6 +1909,12 @@ impl DebugSession {
             read_proc_mem(pid, addr, &mut b).ok()?;
             Some(u64::from_le_bytes(b))
         };
+        // Same numbering limit as `backtrace`.
+        if frame >= 256 {
+            return Err(anyhow!(
+                "frame {frame} is past the 256 frames backtrace numbers"
+            ));
+        }
         for depth in 0..frame {
             let (ra, new_sp, new_bp, _) = unwind_step(&resolver, &read_u64, depth, pc, sp, bp)
                 .map_err(|why| {
@@ -1954,6 +1960,15 @@ impl DebugSession {
                 "rip" => Some(pc),
                 name if frame == 0 => reg(name),
                 _ => None,
+            }
+        };
+        // Why a register variable has no value: vector / x87 registers (DWARF 17+) are not
+        // read at all; general registers are known only in frame 0 (and rsp/rbp/rip above).
+        let missing_reg = |n: u16| {
+            if crate::symbols::dwarf_reg_name(n).is_none() {
+                "register not readable (vector/FP)"
+            } else {
+                "register not unwound past frame 0"
             }
         };
         let frame_base = match scope.frame_base {
@@ -2004,17 +2019,13 @@ impl DebugSession {
                             reg_value(*n).map(|r| r.wrapping_add_signed(*off)),
                             None,
                             format!("{}{off:+}", reg_label(*n)),
-                            reg_value(*n)
-                                .is_none()
-                                .then_some("register not unwound past frame 0"),
+                            reg_value(*n).is_none().then(|| missing_reg(*n)),
                         ),
                         L::Register(n) => (
                             None,
                             reg_value(*n),
                             format!("in {}", reg_label(*n)),
-                            reg_value(*n)
-                                .is_none()
-                                .then_some("register not unwound past frame 0"),
+                            reg_value(*n).is_none().then(|| missing_reg(*n)),
                         ),
                         L::Const(c) => (None, Some(*c as u64), "constant".into(), None),
                         L::Unavailable => (None, None, "optimized out".into(), None),
@@ -2083,7 +2094,8 @@ impl DebugSession {
             out["in_prologue"] = serde_json::json!(true);
             out["body_start_hex"] = serde_json::json!(body.map(|b| format!("0x{b:x}")));
             out["note"] = serde_json::json!(format!(
-                "stopped in {}'s prologue: stack parameters and locals are not stored yet; step                  or set a breakpoint at {} to read them",
+                "stopped in {}'s prologue: stack parameters and locals are not stored yet; step \
+                 or set a breakpoint at {} to read them",
                 scope.function,
                 body.and_then(|b| resolver.locate(b))
                     .map_or_else(|| "the first statement".into(), |l| l.label()),
