@@ -60,6 +60,8 @@ pub enum ComposerIntent {
 /// Effects the shell applies outside the Agents page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatAction {
+    /// The context meter was clicked: show the dock's Context tab.
+    OpenContext,
     Stop,
     SetMode(StepMode),
     OpenRunSettings,
@@ -125,6 +127,8 @@ pub struct ChatViewState {
     worker_streams: std::collections::HashMap<String, stream::StreamState>,
     /// The Summarize confirm dialog, while open: how many recent turns stay verbatim.
     summarize_dialog: Option<usize>,
+    /// Open the Summarize dialog on the next frame (the Context tab's Compact session).
+    pub pending_summarize: bool,
     /// The host was summarizing last frame (to report when it finishes).
     was_compacting: bool,
     /// Last summarize error already posted to the activity feed.
@@ -849,7 +853,10 @@ pub fn draw_agents_page(
         if let Some(fast) = out.set_fast {
             actions.push(ChatAction::SetFast(fast));
         }
-        if out.summarize {
+        if out.open_context {
+            actions.push(ChatAction::OpenContext);
+        }
+        if std::mem::take(&mut view.pending_summarize) {
             open_summarize_dialog(view, chat, busy);
         }
         if let Some(prompt) = out.quick_send.clone() {

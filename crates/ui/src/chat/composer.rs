@@ -316,8 +316,8 @@ pub struct ComposerOutput {
     pub set_pin: Option<bool>,
     /// Use the configured fast model for the session, or return to the session model.
     pub set_fast: Option<bool>,
-    /// Context meter click: open the Summarize dialog.
-    pub summarize: bool,
+    /// Context meter click: open the dock's Context tab (#266).
+    pub open_context: bool,
     pub open_diff: bool,
     pub open_console: bool,
     /// Toolbar control rects in paint order: left cluster then right cluster.
@@ -1351,7 +1351,7 @@ fn toolbar_ui(
         let tip = format!(
             "Context about {} of {} tokens ({}%). Pack about {} tokens.
 {auto_line}
-Click to summarize older messages now.",
+Click for the breakdown in the Context tab.",
             m.controls.context_used,
             active_ctx_window,
             context_pct,
@@ -1379,7 +1379,7 @@ Click to summarize older messages now.",
             );
         }
         if resp.clicked() {
-            out.summarize = true;
+            out.open_context = true;
         }
         out.right_rects.push(r);
         x = r.right() + GAP;

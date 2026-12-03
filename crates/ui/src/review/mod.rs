@@ -86,6 +86,8 @@ pub struct NewConstraintRequest {
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewAction {
+    /// From the dock's Context tab (#266).
+    Context(crate::context_tab::ContextAction),
     JumpToIrNode(String),
     JumpToConsoleOp {
         op_id: String,
@@ -226,6 +228,8 @@ pub struct ReviewViewState {
     pub focused_evidence: Option<(u32, String)>,
     /// Scroll the focused chip into view on the next frame.
     pub scroll_to_evidence: bool,
+    /// The dock's Context tab (#266).
+    pub context: crate::context_tab::ContextTabState,
 }
 
 impl Default for ReviewViewState {
@@ -281,6 +285,7 @@ impl Default for ReviewViewState {
             measured_upper_bottom_h: 96.0,
             focused_evidence: None,
             scroll_to_evidence: false,
+            context: Default::default(),
         }
     }
 }
@@ -719,7 +724,8 @@ impl ReviewViewState {
             ReviewAction::Refresh => {
                 dirty.store(true, std::sync::atomic::Ordering::Release);
             }
-            ReviewAction::JumpToIrNode(_)
+            ReviewAction::Context(_)
+            | ReviewAction::JumpToIrNode(_)
             | ReviewAction::JumpToConsoleOp { .. }
             | ReviewAction::JumpToMemoryOp { .. }
             | ReviewAction::OpenFile { .. }

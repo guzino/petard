@@ -61,33 +61,39 @@ pub enum DockTab {
     /// Human Review: projected diffs, evidence, steer and git actions.
     #[default]
     Review,
+    /// What fills the model's context window, and auto-summarize (#266).
+    Context,
 }
 
 impl DockTab {
     /// Every tab, in strip / rail order.
-    pub const ALL: [DockTab; 1] = [DockTab::Review];
+    pub const ALL: [DockTab; 2] = [DockTab::Review, DockTab::Context];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Review => "Review",
+            Self::Context => "Context",
         }
     }
 
     pub fn tooltip(self) -> &'static str {
         match self {
             Self::Review => "Human Review: projected diffs, evidence, approve and git actions",
+            Self::Context => "Context: what fills the model's context window, and auto-summarize",
         }
     }
 
     pub(crate) fn as_storage_str(self) -> &'static str {
         match self {
             Self::Review => "review",
+            Self::Context => "context",
         }
     }
 
     pub(crate) fn from_storage_str(s: &str) -> Option<Self> {
         match s.trim() {
             "review" => Some(Self::Review),
+            "context" => Some(Self::Context),
             _ => None,
         }
     }
@@ -166,6 +172,21 @@ impl DockLayout {
 pub fn paint_tab_icon(p: &Painter, c: Pos2, tab: DockTab, color: Color32) {
     let stroke = Stroke::new(1.3_f32, color);
     match tab {
+        DockTab::Context => {
+            // A breakdown: three rows, each a chip and a bar of its own length, in a frame.
+            let frame = Rect::from_center_size(c, Vec2::new(15.0, 13.0));
+            p.rect_stroke(frame, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            for (i, len) in [7.0_f32, 5.0, 3.0].into_iter().enumerate() {
+                let y = frame.top() + 3.5 + 3.0 * i as f32;
+                let x = frame.left() + 3.0;
+                p.rect_filled(
+                    Rect::from_center_size(Pos2::new(x + 0.6, y), Vec2::splat(1.6)),
+                    CornerRadius::ZERO,
+                    color,
+                );
+                p.line_segment([Pos2::new(x + 3.0, y), Pos2::new(x + 3.0 + len, y)], stroke);
+            }
+        }
         DockTab::Review => {
             // File changes: a front page (folded corner, `+` over `-`) with a second page
             // peeking out behind it, centered as a 13.5 x 16 pt glyph.
@@ -544,7 +565,11 @@ mod tests {
                 .filter(|c| matches!(&c.shape, Shape::Circle(cs) if cs.fill == shell::ACCENT))
                 .count()
         };
-        assert_eq!(accent_dots(&shapes), 1, "one attention dot");
+        assert_eq!(
+            accent_dots(&shapes),
+            DockTab::ALL.len(),
+            "one attention dot per waiting tab"
+        );
         let (_, shapes) = run(&ctx, vec![], &mut |ui| draw_rail(ui, &t, &layout, &quiet));
         assert_eq!(accent_dots(&shapes), 0, "no dot without changes to review");
 

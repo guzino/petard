@@ -330,6 +330,10 @@ pub struct TitlebarModel {
     pub nav_can_forward: bool,
     pub review_open: bool,
     pub review_unseen_pulse: bool,
+    /// The tab the open dock shows.
+    pub dock_active: DockTab,
+    /// The Context tab's near-limit dot (#266).
+    pub context_near_limit: bool,
 }
 
 impl TitlebarModel {
@@ -578,6 +582,8 @@ impl TitlebarModel {
             nav_can_forward: false,
             review_open,
             review_unseen_pulse,
+            dock_active: DockTab::Review,
+            context_near_limit: false,
         }
     }
 
@@ -1278,17 +1284,16 @@ fn icon_hover_button(
         .on_hover_text(tooltip)
 }
 
-/// Whether the dock is showing `tab` (Review is the only tab so far).
+/// Whether the dock is showing `tab`.
 fn dock_tab_open(model: &TitlebarModel, tab: DockTab) -> bool {
-    match tab {
-        DockTab::Review => model.review_open,
-    }
+    model.review_open && model.dock_active == tab
 }
 
 /// The tab's status badge on its title-bar button: Review's unseen-changes pulse.
 fn dock_tab_badge(model: &TitlebarModel, tab: DockTab) -> bool {
     match tab {
         DockTab::Review => model.review_unseen_pulse,
+        DockTab::Context => model.context_near_limit,
     }
 }
 
@@ -1809,9 +1814,9 @@ mod tests {
             "empty bar drag must emit StartDrag, got {cmds:?}"
         );
 
-        // Click on Settings gear (left of panel-right): minimize starts at 1280 - 3*46 = 1142,
-        // panel-right center is 1142 - 8 - 14 = 1120, gear center is 1120 - 14 - 4 - 14 = 1088.
-        let gear_pos = Pos2::new(1088.0, 20.0);
+        // Click on the Settings gear, left of the dock tab buttons.
+        let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, TITLEBAR_H));
+        let gear_pos = Pos2::new(right_zone_rects(bar).settings.center().x, 20.0);
         let (_, cmds_press) = run_titlebar_frame(
             &ctx,
             &logo,
@@ -1866,14 +1871,22 @@ mod tests {
         ] {
             let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, TITLEBAR_H));
             let z = right_zone_rects(bar);
-            let order = [z.settings, z.dock_tabs[0], z.minimize, z.maximize, z.close];
+            let last = z.dock_tabs[DOCK_TAB_BUTTONS - 1];
+            let order = [
+                z.settings,
+                z.dock_tabs[0],
+                last,
+                z.minimize,
+                z.maximize,
+                z.close,
+            ];
             for pair in order.windows(2) {
                 assert!(
                     pair[0].right() <= pair[1].left() + 0.01,
                     "width {w}: right zone must read [Settings][panel-right][min][max][close]"
                 );
             }
-            assert!((z.dock_tabs[0].right() + ITEM_GAP - z.minimize.left()).abs() < 0.01);
+            assert!((last.right() + ITEM_GAP - z.minimize.left()).abs() < 0.01);
             assert!((z.settings.right() + TOOL_PAIR_GAP - z.dock_tabs[0].left()).abs() < 0.01);
             assert!((z.close.right() - w).abs() < 0.01);
             assert!((w - z.settings.left() - RIGHT_ZONE_W).abs() < 0.01);
