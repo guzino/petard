@@ -12,6 +12,7 @@ mod bus;
 mod chat;
 mod cli;
 mod close_guard;
+mod command_palette;
 mod console;
 mod dock;
 mod endpoints;
@@ -288,6 +289,8 @@ struct PetardApp {
     /// `POST /api/project/close` result, written by its worker thread.
     close_result: Arc<Mutex<Option<Result<(), String>>>>,
     app_menu: menu::AppMenuState,
+    /// Ctrl+Shift+P command palette / Ctrl+P quick open (#288).
+    palette: command_palette::PaletteState,
     recents: entry::recents::Recents,
     entry_ui: entry::EntryUiState,
     /// `POST /api/project/open` result with the project id it was for.
@@ -479,6 +482,7 @@ impl PetardApp {
             stop_result: Arc::new(Mutex::new(None)),
             close_result: Arc::new(Mutex::new(None)),
             app_menu: menu::AppMenuState::default(),
+            palette: command_palette::PaletteState::default(),
             recents,
             entry_ui: entry::EntryUiState::default(),
             open_result: Arc::new(Mutex::new(None)),
@@ -1956,6 +1960,121 @@ impl PetardApp {
         }
     }
 
+    /// The palette's rows, built when it opens: menu commands (enabled ones), recent
+    /// projects, pages, panes and Facts items; files come from the project's file index.
+    fn palette_entries(
+        &mut self,
+        snap: &StatusSnapshot,
+    ) -> (
+        Vec<command_palette::PaletteEntry>,
+        Vec<command_palette::PaletteEntry>,
+    ) {
+        use command_palette::{PaletteCommand as C, PaletteEntry as E};
+        let mut cmds = Vec::new();
+        for row in menu::rows(&self.menu_gates(snap)) {
+            if !row.enabled {
+                continue;
+            }
+            let action = match row.item {
+                menu::MenuItem::NewProject => menu::AppMenuAction::NewProject,
+                menu::MenuItem::OpenProject => menu::AppMenuAction::OpenProject,
+                menu::MenuItem::CloseProject => menu::AppMenuAction::CloseProject,
+                menu::MenuItem::Settings => menu::AppMenuAction::OpenSettings,
+                menu::MenuItem::KeyboardShortcuts => menu::AppMenuAction::ShowShortcuts,
+                menu::MenuItem::Exit => menu::AppMenuAction::Exit,
+                // Listed one by one below.
+                menu::MenuItem::OpenRecent => continue,
+            };
+            cmds.push(E::command(
+                row.label.trim_end_matches("..."),
+                row.shortcut,
+                C::Menu(action),
+            ));
+        }
+        if self.menu_gates(snap).idle {
+            for r in self.recents.menu_entries() {
+                cmds.push(E::command(
+                    &format!("Open Recent: {}", r.name),
+                    "",
+                    C::Menu(menu::AppMenuAction::OpenRecent(r.id.clone())),
+                ));
+            }
+        }
+        let mut files = Vec::new();
+        if let Some(ws) = self.workspace.as_mut() {
+            // Sidebar order, with the Ctrl+1..5 chords that open them.
+            const CHORDS: [&str; 5] = ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5"];
+            for (i, (nav, label)) in icons::NAV.iter().enumerate() {
+                let chord = CHORDS.get(i).copied().unwrap_or("");
+                cmds.push(E::command(&format!("Go to {label}"), chord, C::Go(*nav)));
+            }
+            cmds.push(E::command(
+                "Toggle Review pane",
+                "Ctrl+Alt+B",
+                C::ToggleReview,
+            ));
+            cmds.push(E::command("Toggle sidebar", "Ctrl+B", C::ToggleSidebar));
+            for item in &ws.facts_view.index.items {
+                let title = if item.title.is_empty() {
+                    &item.slug
+                } else {
+                    &item.title
+                };
+                let mut e = E::command(&format!("Fact: {title}"), "", C::OpenFact(item.id.clone()));
+                e.detail = item.kind.label().to_string();
+                cmds.push(e);
+            }
+            ws.chat_view.stream.refresh_file_index();
+            if let Some(idx) = ws.chat_view.stream.file_index() {
+                files = idx.files().map(E::file).collect();
+            }
+        }
+        (cmds, files)
+    }
+
+    fn run_palette_command(
+        &mut self,
+        ctx: &egui::Context,
+        cmd: command_palette::PaletteCommand,
+        facts: &GuardFacts,
+    ) {
+        use command_palette::PaletteCommand as C;
+        match cmd {
+            C::Menu(action) => self.run_menu_action(ctx, action, facts),
+            C::ToggleReview => toggle_review_pane(&mut self.review_view),
+            C::ToggleSidebar => {
+                let collapsed = review::should_collapse_nav(
+                    self.nav_collapsed,
+                    ctx.screen_rect().width(),
+                    self.review_view.dock.mode,
+                );
+                self.nav_collapsed = Some(!collapsed);
+            }
+            C::Go(nav) => {
+                if let Some(ws) = self.workspace.as_mut() {
+                    ws.nav = nav;
+                }
+            }
+            C::OpenFact(id) => {
+                if let Some(ws) = self.workspace.as_mut() {
+                    ws.nav = NavId::Facts;
+                    ws.facts_view.selected = Some(facts::FactsSelection::Item(id));
+                    ws.facts_view.scroll_to_selected = true;
+                }
+            }
+            C::OpenFile(path) => {
+                if let Some(ws) = self.workspace.as_mut() {
+                    ws.nav = NavId::Agents;
+                    ws.chat_view.active_popup = Some(chat::popups::ChatPopup::open_file(
+                        ws.chat_view.stream.workspace_root.as_deref(),
+                        path,
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+
     fn toggle_settings(&mut self) {
         if self.settings_modal.open {
             self.settings_modal.close(&mut self.settings);
@@ -3014,9 +3133,22 @@ impl eframe::App for PetardApp {
             self.app_menu.close(ctx);
             menu_action = Some(action);
         }
+        if app_blocked {
+            self.palette.close();
+        } else if let Some(mode) = command_palette::open_requested(ctx) {
+            self.app_menu.close(ctx);
+            let (cmds, files) = self.palette_entries(&snap);
+            self.palette.open(mode, cmds, files);
+        }
+        // Drawn before the pages so its Esc / arrows / Enter are taken first; it is a
+        // Foreground area, so it still paints over them.
+        if let Some(cmd) = command_palette::show(ctx, t, &mut self.palette) {
+            self.run_palette_command(ctx, cmd, &facts);
+        }
         shortcuts::set_modal_open(
             ctx,
-            self.settings_modal.open
+            self.palette.open
+                || self.settings_modal.open
                 || self.state.modal_overlay()
                 || self.app_menu.open
                 || self.flow.is_some()

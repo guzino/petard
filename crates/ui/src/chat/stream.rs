@@ -264,6 +264,11 @@ impl StreamState {
         }
     }
 
+    /// The cached workspace file index, if one was built (see [`Self::refresh_file_index`]).
+    pub fn file_index(&self) -> Option<&markdown::WorkspaceFileIndex> {
+        self.file_index_cache.as_ref().map(|(_, _, idx)| idx)
+    }
+
     /// Refreshes the cached workspace file index when absent, root changed, or older than 5s.
     pub fn refresh_file_index(&mut self) {
         const FILE_INDEX_TTL: Duration = Duration::from_secs(5);

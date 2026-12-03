@@ -123,6 +123,13 @@ impl WorkspaceFileIndex {
         idx
     }
 
+    /// Every indexed file, relative to the root with `/` separators, sorted.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        let mut all: Vec<&str> = self.relative_paths.iter().map(String::as_str).collect();
+        all.sort_unstable();
+        all.into_iter()
+    }
+
     fn insert_file(&mut self, norm: String) {
         if self.relative_paths.insert(norm.clone()) {
             if let Some(base) = norm.rsplit('/').next() {
