@@ -294,6 +294,11 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         scope: ShortcutScope::Chat,
+        chord: "Ctrl+PageDown / Ctrl+PageUp",
+        action: "Next / previous agent tab",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Chat,
         chord: "F10",
         action: "Approve the inline Mutation Gate, even while typing (once per pause)",
     },
@@ -528,6 +533,7 @@ mod tests {
                 "@",
                 "Up / Down",
                 "Tab",
+                "Ctrl+PageDown / Ctrl+PageUp",
                 "F10",
                 "Shift+F5"
             ]

@@ -18,8 +18,8 @@ use crate::icons;
 use crate::motion;
 use crate::theme::Tokens;
 use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Painter, Pos2, Rect, Response, Sense, Shape,
-    Stroke, StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Painter, Pos2, Rect, Response, Sense,
+    Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 
 const PILL_H: f32 = 27.0;
@@ -154,7 +154,95 @@ pub enum HeaderAction {
     OpenTarget,
     SelectTab(String),
     CloseTab(String),
+    /// Close several tabs at once (tab menu: Close others / Close finished).
+    CloseTabs(Vec<String>),
+    CopyAgentId(String),
     NewAgentTab,
+}
+
+/// What an agent tab's right-click menu can do (#274).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabMenuAction {
+    Close,
+    CloseOthers,
+    CloseFinished,
+    CopyId,
+}
+
+/// Tabs a close action from `id`'s menu would close: only closable tabs, and "finished"
+/// means no turn running in it.
+fn tab_menu_targets(tabs: &[AgentTabItem], id: &str, action: TabMenuAction) -> Vec<String> {
+    tabs.iter()
+        .filter(|t| t.closable)
+        .filter(|t| match action {
+            TabMenuAction::Close => t.id == id,
+            TabMenuAction::CloseOthers => t.id != id,
+            TabMenuAction::CloseFinished => t.status != AgentTabStatus::Running,
+            TabMenuAction::CopyId => false,
+        })
+        .map(|t| t.id.clone())
+        .collect()
+}
+
+/// The tab after (or before) the active one, wrapping; `None` with fewer than two tabs.
+fn cycle_tab(tabs: &[AgentTabItem], back: bool) -> Option<String> {
+    let n = tabs.len();
+    if n < 2 {
+        return None;
+    }
+    let at = tabs.iter().position(|t| t.active).unwrap_or(0);
+    let next = if back { (at + n - 1) % n } else { (at + 1) % n };
+    Some(tabs[next].id.clone())
+}
+
+/// Ctrl+PageDown / Ctrl+PageUp: `Some(true)` steps back. Ctrl+Tab is taken by page
+/// switching (#287), and Ctrl+W stays unbound.
+fn take_tab_cycle_key(ui: &Ui) -> Option<bool> {
+    // Matched on each key event's own modifiers: exactly Ctrl (Cmd), no Shift or Alt.
+    ui.input_mut(|i| {
+        let mut step = None;
+        i.events.retain(|e| match e {
+            egui::Event::Key {
+                key: key @ (Key::PageDown | Key::PageUp),
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.command && !modifiers.shift && !modifiers.alt => {
+                step.get_or_insert(*key == Key::PageUp);
+                false
+            }
+            _ => true,
+        });
+        step
+    })
+}
+
+fn tab_menu(
+    ui: &mut Ui,
+    t: &Tokens,
+    tabs: &[AgentTabItem],
+    tab: &AgentTabItem,
+) -> Option<TabMenuAction> {
+    let mut picked = None;
+    for (label, act) in [
+        ("Close", TabMenuAction::Close),
+        ("Close others", TabMenuAction::CloseOthers),
+        ("Close finished", TabMenuAction::CloseFinished),
+    ] {
+        let enabled = !tab_menu_targets(tabs, &tab.id, act).is_empty();
+        let mut item = crate::shell::MenuItem::new(label).enabled(enabled);
+        if act == TabMenuAction::Close {
+            item = item.shortcut("Middle-click");
+        }
+        if crate::shell::themed_menu_item(ui, t, item) {
+            picked = Some(act);
+        }
+    }
+    crate::shell::themed_menu_separator(ui);
+    if crate::shell::themed_menu_item(ui, t, crate::shell::MenuItem::new("Copy agent id")) {
+        picked = Some(TabMenuAction::CopyId);
+    }
+    picked
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -523,8 +611,40 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             }
         }
 
+        if tab.closable && tab_resp.middle_clicked() {
+            action = Some(HeaderAction::CloseTab(tab.id.clone()));
+        }
+        let mut picked = None;
+        // The region menu adds no click sense, so the tab keeps its own clicks.
+        crate::shell::themed_region_menu(
+            ui,
+            ui.id().with(("agent_tab_menu", &tab.id)),
+            clipped_seg,
+            |ui| {
+                picked = tab_menu(ui, t, tabs, tab);
+                picked.is_some()
+            },
+        );
+        match picked {
+            Some(TabMenuAction::CopyId) => {
+                action = Some(HeaderAction::CopyAgentId(tab.id.clone()));
+            }
+            Some(act) => {
+                let ids = tab_menu_targets(tabs, &tab.id, act);
+                if !ids.is_empty() {
+                    action = Some(HeaderAction::CloseTabs(ids));
+                }
+            }
+            None => {}
+        }
+
         if tab_resp.clicked() && action.is_none() {
             action = Some(HeaderAction::SelectTab(tab.id.clone()));
+        }
+    }
+    if action.is_none() {
+        if let Some(id) = take_tab_cycle_key(ui).and_then(|back| cycle_tab(tabs, back)) {
+            action = Some(HeaderAction::SelectTab(id));
         }
     }
 
@@ -758,6 +878,7 @@ pub fn session_label(project_name: Option<&str>, session_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::Modifiers;
 
     fn run_header(width: f32, m: &HeaderModel) -> Vec<Rect> {
         let ctx = egui::Context::default();
@@ -1009,6 +1130,181 @@ mod tests {
                 .iter()
                 .any(|s| s == "Ready" || s == "Running"),
             "tabs must not render redundant Ready/Running status text pills: {painted_labels:?}"
+        );
+    }
+
+    fn tab(id: &str, status: AgentTabStatus, active: bool, closable: bool) -> AgentTabItem {
+        AgentTabItem {
+            id: id.into(),
+            title: id.into(),
+            role: String::new(),
+            status,
+            active,
+            holds_debugger_lease: false,
+            closable,
+        }
+    }
+
+    fn three_tabs() -> Vec<AgentTabItem> {
+        vec![
+            tab("primary", AgentTabStatus::Ok, true, false),
+            tab("agent-tab-2", AgentTabStatus::Idle, false, true),
+            tab("agent-tab-3", AgentTabStatus::Running, false, true),
+        ]
+    }
+
+    #[test]
+    fn tab_menu_closes_only_closable_tabs_and_cycling_wraps() {
+        let tabs = three_tabs();
+        let close = |id: &str, act| tab_menu_targets(&tabs, id, act);
+        assert_eq!(close("agent-tab-2", TabMenuAction::Close), ["agent-tab-2"]);
+        assert!(
+            close("primary", TabMenuAction::Close).is_empty(),
+            "primary stays"
+        );
+        assert_eq!(
+            close("primary", TabMenuAction::CloseOthers),
+            ["agent-tab-2", "agent-tab-3"]
+        );
+        assert_eq!(
+            close("agent-tab-2", TabMenuAction::CloseOthers),
+            ["agent-tab-3"]
+        );
+        // A running tab is not finished.
+        assert_eq!(
+            close("primary", TabMenuAction::CloseFinished),
+            ["agent-tab-2"]
+        );
+        assert_eq!(cycle_tab(&tabs, false).as_deref(), Some("agent-tab-2"));
+        assert_eq!(cycle_tab(&tabs, true).as_deref(), Some("agent-tab-3"));
+        assert_eq!(cycle_tab(&tabs[..1], false), None);
+    }
+
+    #[test]
+    fn tabs_take_middle_click_right_click_menu_and_ctrl_page_keys() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let m = HeaderModel {
+            session_label: "petard".into(),
+            reachable: true,
+            has_project: true,
+            tabs: three_tabs(),
+            ..Default::default()
+        };
+        let frame_no = std::cell::Cell::new(0u32);
+        let run = |events: Vec<egui::Event>| {
+            let mut action = None;
+            frame_no.set(frame_no.get() + 1);
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(f64::from(frame_no.get()) / 60.0),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 200.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| action = show(ui, &t, &m).0);
+                },
+            );
+            (out, action)
+        };
+        let (out, _) = run(Vec::new());
+        let title_at = |out: &egui::FullOutput, title: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(ts) if ts.galley.text() == title => {
+                        Some(ts.pos + Vec2::new(8.0, ts.galley.size().y / 2.0))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no {title}"))
+        };
+        let click = |pos: Pos2, button: egui::PointerButton| {
+            let ev = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            // Arrive and press in one frame, as a quick click does: a tab's tooltip shows
+            // the frame after hover and, at the top of this test screen, overlaps the tab.
+            [
+                vec![egui::Event::PointerMoved(pos), ev(true)],
+                vec![ev(false)],
+            ]
+        };
+        let mut actions = Vec::new();
+        let mut press = |events: [Vec<egui::Event>; 2]| {
+            actions.clear();
+            for e in events {
+                actions.extend(run(e).1);
+            }
+            actions.clone()
+        };
+        // Middle-click closes a closable tab; on the primary tab it does nothing.
+        let second = title_at(&out, "agent-tab-2");
+        assert_eq!(
+            press(click(second, egui::PointerButton::Middle)),
+            [HeaderAction::CloseTab("agent-tab-2".into())]
+        );
+        let primary = title_at(&out, "primary");
+        assert!(press(click(primary, egui::PointerButton::Middle)).is_empty());
+
+        // Right-click opens the tab menu; "Close others" from the primary closes both.
+        assert!(press(click(primary, egui::PointerButton::Secondary)).is_empty());
+        let (out, _) = run(Vec::new());
+        let labels = palette::accessible_labels(&out);
+        for want in ["Close", "Close others", "Close finished", "Copy agent id"] {
+            assert!(
+                labels.contains(&want.to_string()),
+                "menu misses {want}: {labels:?}"
+            );
+        }
+        let node = |label: &str| {
+            let update = out.platform_output.accesskit_update.as_ref().unwrap();
+            let b = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap();
+            Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+        };
+        let others = node("Close others");
+        assert_eq!(
+            press(click(others, egui::PointerButton::Primary)),
+            [HeaderAction::CloseTabs(vec![
+                "agent-tab-2".into(),
+                "agent-tab-3".into()
+            ])]
+        );
+
+        // Ctrl+PageDown / Ctrl+PageUp step from the active tab, wrapping.
+        let key = |key: Key, modifiers: Modifiers| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]
+        };
+        assert_eq!(
+            run(key(Key::PageDown, Modifiers::COMMAND)).1,
+            Some(HeaderAction::SelectTab("agent-tab-2".into()))
+        );
+        assert_eq!(
+            run(key(Key::PageUp, Modifiers::COMMAND)).1,
+            Some(HeaderAction::SelectTab("agent-tab-3".into()))
+        );
+        assert_eq!(run(key(Key::PageDown, Modifiers::NONE)).1, None);
+        assert_eq!(
+            run(key(Key::PageDown, Modifiers::COMMAND | Modifiers::SHIFT)).1,
+            None
         );
     }
 
