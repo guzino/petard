@@ -315,6 +315,8 @@ struct PetardApp {
     workspace: Option<WorkspaceUi>,
     /// Back / forward clicked in the titlebar, applied to the workspace this frame.
     nav_request: Option<nav_history::NavStep>,
+    /// Ctrl+Tab (`false`) / Ctrl+Shift+Tab (`true`) taken from this frame's raw input.
+    page_tab: Option<bool>,
     /// Last `chat::client::project_create_marker` count folded into a project switch.
     seen_project_creates: u64,
     /// Host project id the last status poll showed, so a newly opened one is recorded once.
@@ -500,6 +502,7 @@ impl PetardApp {
             state: AppState::new(intent, Instant::now()),
             workspace: None,
             nav_request: None,
+            page_tab: None,
             seen_project_creates: 0,
             last_host_project: None,
             last_host_surface: String::new(),
@@ -2765,6 +2768,12 @@ impl PetardApp {
 }
 
 impl eframe::App for PetardApp {
+    /// Ctrl+Tab leaves the raw input before egui sees it: egui's focus pass treats it as
+    /// Tab and would move keyboard focus as well as the page (#287).
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.page_tab = take_page_tab(&mut raw_input.events);
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.review_view.save_to_storage(storage);
         self.settings.flush();
@@ -3034,6 +3043,11 @@ impl eframe::App for PetardApp {
                 nav_history::requested_step(ctx)
             };
             let _ = nav_history::take_handled(ctx);
+            if !shortcuts::is_modal_open(ctx) {
+                if let Some(page) = handle_page_shortcut(ctx, ws.nav, self.page_tab.take()) {
+                    ws.nav = page;
+                }
+            }
             self.update_workspace(ctx, &mut ws, &snap, &bus, &chat, &ir_feed, &facts);
             let page_took_step = nav_history::take_handled(ctx);
             let step = button_step.or(input_step.filter(|_| !page_took_step));
@@ -3207,6 +3221,60 @@ fn handle_sidebar_shortcut(
         *nav_collapsed = Some(!collapsed);
     }
     toggled
+}
+
+/// Ctrl+1..5 open the pages in sidebar order; Ctrl+Tab / Ctrl+Shift+Tab step to the next /
+/// previous page, wrapping (#287). They work while typing: no text field uses these chords.
+/// Removes Ctrl+Tab / Ctrl+Shift+Tab key events (presses and releases) and returns the
+/// first press: `Some(true)` steps back.
+fn take_page_tab(events: &mut Vec<egui::Event>) -> Option<bool> {
+    let mut step = None;
+    events.retain(|e| match e {
+        egui::Event::Key {
+            key: egui::Key::Tab,
+            pressed,
+            modifiers,
+            ..
+        } if modifiers.command && !modifiers.alt => {
+            if *pressed {
+                step.get_or_insert(modifiers.shift);
+            }
+            false
+        }
+        _ => true,
+    });
+    step
+}
+
+fn handle_page_shortcut(
+    ctx: &egui::Context,
+    current: NavId,
+    tab_back: Option<bool>,
+) -> Option<NavId> {
+    const DIGITS: [egui::Key; 5] = [
+        egui::Key::Num1,
+        egui::Key::Num2,
+        egui::Key::Num3,
+        egui::Key::Num4,
+        egui::Key::Num5,
+    ];
+    let pages: Vec<NavId> = icons::NAV.iter().map(|(id, _)| *id).collect();
+    ctx.input_mut(|i| {
+        if i.modifiers.alt {
+            return None;
+        }
+        for (key, page) in DIGITS.iter().zip(&pages) {
+            if !i.modifiers.shift && i.consume_key(egui::Modifiers::COMMAND, *key) {
+                return Some(*page);
+            }
+        }
+        None
+    })
+    .or_else(|| {
+        let at = pages.iter().position(|p| *p == current).unwrap_or(0);
+        let n = pages.len();
+        tab_back.map(|back| pages[if back { (at + n - 1) % n } else { (at + 1) % n }])
+    })
 }
 
 fn handle_review_toggle_shortcut(ctx: &egui::Context) -> bool {
@@ -4561,6 +4629,61 @@ mod tests {
             });
             assert!(!out.shapes.is_empty());
         }
+    }
+
+    #[test]
+    fn ctrl_digits_and_ctrl_tab_switch_pages() {
+        let ctx = egui::Context::default();
+        let press = |key: egui::Key, modifiers: egui::Modifiers| egui::RawInput {
+            modifiers,
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let mut run = |mut input: egui::RawInput, current: NavId| {
+            // As in the app: Ctrl+Tab leaves the raw input before the pass.
+            let tab = take_page_tab(&mut input.events);
+            let mut out = None;
+            let mut focus_moved = false;
+            let _ = ctx.run(input, |ctx| {
+                out = handle_page_shortcut(ctx, current, tab);
+                focus_moved = ctx.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::Key {
+                                key: egui::Key::Tab,
+                                ..
+                            }
+                        )
+                    })
+                });
+            });
+            assert!(!focus_moved, "Ctrl+Tab must not reach egui's focus pass");
+            out
+        };
+        let ctrl = egui::Modifiers::COMMAND;
+        let ctrl_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        // Ctrl+N follows the sidebar order.
+        for (n, (page, _)) in icons::NAV.iter().enumerate() {
+            let key = egui::Key::from_name(&(n + 1).to_string()).unwrap();
+            assert_eq!(run(press(key, ctrl), NavId::Agents), Some(*page));
+        }
+        // Ctrl+Tab wraps from the last page to the first; Ctrl+Shift+Tab goes back.
+        let first = icons::NAV[0].0;
+        let last = icons::NAV[icons::NAV.len() - 1].0;
+        assert_eq!(run(press(egui::Key::Tab, ctrl), last), Some(first));
+        assert_eq!(run(press(egui::Key::Tab, ctrl_shift), first), Some(last));
+        // Plain digits and Alt chords are not page keys.
+        let none = egui::Modifiers::NONE;
+        assert_eq!(run(press(egui::Key::Num1, none), NavId::Agents), None);
+        let ctrl_alt = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+        assert_eq!(run(press(egui::Key::Num1, ctrl_alt), NavId::Agents), None);
     }
 
     #[test]
