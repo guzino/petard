@@ -89,6 +89,11 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         scope: ShortcutScope::Global,
+        chord: "Ctrl+L",
+        action: "Focus the Agents composer",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Global,
         chord: "Ctrl+Alt+B",
         action: "Toggle side panel",
     },

@@ -2196,7 +2196,8 @@ impl PetardApp {
             &self.run_store,
             &self.review_dirty,
         );
-        if shortcut_effect == TransportUiEffect::FocusComposer {
+        let focus_chord = !shortcuts::is_modal_open(ctx) && handle_focus_composer_shortcut(ctx);
+        if shortcut_effect == TransportUiEffect::FocusComposer || focus_chord {
             ws.nav = NavId::Agents;
             ws.focus_chat_composer = true;
         }
@@ -3274,6 +3275,16 @@ fn handle_page_shortcut(
         let at = pages.iter().position(|p| *p == current).unwrap_or(0);
         let n = pages.len();
         tab_back.map(|back| pages[if back { (at + n - 1) % n } else { (at + 1) % n }])
+    })
+}
+
+/// Ctrl+L jumps to the Agents composer from any page, including from another text field
+/// (#275); the caller switches to Agents and focuses the composer.
+fn handle_focus_composer_shortcut(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        !i.modifiers.alt
+            && !i.modifiers.shift
+            && i.consume_key(egui::Modifiers::COMMAND, egui::Key::L)
     })
 }
 
@@ -4684,6 +4695,46 @@ mod tests {
         assert_eq!(run(press(egui::Key::Num1, none), NavId::Agents), None);
         let ctrl_alt = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
         assert_eq!(run(press(egui::Key::Num1, ctrl_alt), NavId::Agents), None);
+    }
+
+    #[test]
+    fn ctrl_l_focuses_the_composer_even_while_typing() {
+        let ctx = egui::Context::default();
+        let press = |modifiers: egui::Modifiers| egui::RawInput {
+            modifiers,
+            events: vec![egui::Event::Key {
+                key: egui::Key::L,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let mut fired = false;
+        let _ = ctx.run(press(egui::Modifiers::COMMAND), |ctx| {
+            fired = handle_focus_composer_shortcut(ctx);
+        });
+        assert!(fired);
+        // Another text field holds focus: still jumps.
+        let mut draft = String::new();
+        let mut fired = false;
+        let _ = ctx.run(press(egui::Modifiers::COMMAND), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_singleline(&mut draft).request_focus();
+            });
+            fired = handle_focus_composer_shortcut(ctx);
+        });
+        assert!(fired);
+        // Plain L (the IR Graph lock key) and Ctrl+Shift+L do not.
+        for m in [
+            egui::Modifiers::NONE,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        ] {
+            let mut fired = false;
+            let _ = ctx.run(press(m), |ctx| fired = handle_focus_composer_shortcut(ctx));
+            assert!(!fired, "{m:?}");
+        }
     }
 
     #[test]
