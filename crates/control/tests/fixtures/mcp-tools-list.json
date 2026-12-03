@@ -244,7 +244,7 @@
       "name": "hit_summary"
     },
     {
-      "description": "DWARF layout of a struct/union/typedef in the target binary: members with offset, size and type. With addr (an address or symbol), also each member's address and current scalar value, so a field can be read or watched by name.",
+      "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name. For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects.",
       "inputSchema": {
         "properties": {
           "addr": {
@@ -253,6 +253,17 @@
               "integer",
               "string"
             ]
+          },
+          "detail": {
+            "default": false,
+            "type": "boolean"
+          },
+          "fields": {
+            "description": "Only members whose name contains one of these (case ignored)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "type": {
             "description": "Type name, e.g. WavpackContext",

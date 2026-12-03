@@ -690,6 +690,67 @@ pub struct Member {
     pub type_name: String,
     pub bit_size: Option<u64>,
     pub bit_offset: Option<u64>,
+    /// How the bytes read as a scalar, from the base type's DW_AT_encoding (typedefs,
+    /// const/volatile and enums followed); `None` for aggregates and arrays.
+    pub kind: Option<ScalarKind>,
+}
+
+/// How a scalar member's bytes are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarKind {
+    Signed,
+    Unsigned,
+    Float,
+    Pointer,
+}
+
+impl ScalarKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScalarKind::Signed => "signed",
+            ScalarKind::Unsigned => "unsigned",
+            ScalarKind::Float => "float",
+            ScalarKind::Pointer => "pointer",
+        }
+    }
+}
+
+/// The [`ScalarKind`] of the type at `offset`, following typedefs, qualifiers and enums.
+fn scalar_kind(
+    unit: &gimli::Unit<Reader<'_>>,
+    offset: gimli::UnitOffset,
+    depth: usize,
+) -> Option<ScalarKind> {
+    let die = unit.entry(offset).ok()?;
+    let inner = || match die.attr_value(gimli::DW_AT_type) {
+        Some(gimli::AttributeValue::UnitRef(o)) if depth < 8 => scalar_kind(unit, o, depth + 1),
+        _ => None,
+    };
+    match die.tag() {
+        gimli::DW_TAG_pointer_type
+        | gimli::DW_TAG_reference_type
+        | gimli::DW_TAG_rvalue_reference_type => Some(ScalarKind::Pointer),
+        gimli::DW_TAG_typedef
+        | gimli::DW_TAG_const_type
+        | gimli::DW_TAG_volatile_type
+        | gimli::DW_TAG_restrict_type
+        | gimli::DW_TAG_atomic_type => inner(),
+        // An enum's underlying type when given; C enums are `int` otherwise.
+        gimli::DW_TAG_enumeration_type => inner().or(Some(ScalarKind::Signed)),
+        gimli::DW_TAG_base_type => match die.attr_value(gimli::DW_AT_encoding)? {
+            gimli::AttributeValue::Encoding(e) => match e {
+                gimli::DW_ATE_signed | gimli::DW_ATE_signed_char => Some(ScalarKind::Signed),
+                gimli::DW_ATE_unsigned
+                | gimli::DW_ATE_unsigned_char
+                | gimli::DW_ATE_boolean
+                | gimli::DW_ATE_UTF => Some(ScalarKind::Unsigned),
+                gimli::DW_ATE_float => Some(ScalarKind::Float),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Layout of a named struct, union or typedef to one, from the DWARF of `path`:
@@ -769,9 +830,12 @@ pub fn type_layout(path: &str, name: &str) -> Result<(String, Option<u64>, Vec<M
                     .and_then(|v| v.udata_value())
                     .or(bit_offset.map(|b| b / 8))
                     .unwrap_or(0);
-                let (type_name, msize) = match m.attr_value(gimli::DW_AT_type) {
-                    Some(gimli::AttributeValue::UnitRef(o)) => describe_type(&dwarf, &unit, o, 0),
-                    _ => ("?".to_string(), None),
+                let (type_name, msize, kind) = match m.attr_value(gimli::DW_AT_type) {
+                    Some(gimli::AttributeValue::UnitRef(o)) => {
+                        let (n, s) = describe_type(&dwarf, &unit, o, 0);
+                        (n, s, scalar_kind(&unit, o, 0))
+                    }
+                    _ => ("?".to_string(), None, None),
                 };
                 members.push(Member {
                     name: die_name(&dwarf, &unit, m).unwrap_or_else(|| "<anon>".into()),
@@ -782,6 +846,7 @@ pub fn type_layout(path: &str, name: &str) -> Result<(String, Option<u64>, Vec<M
                         .attr_value(gimli::DW_AT_bit_size)
                         .and_then(|v| v.udata_value()),
                     bit_offset,
+                    kind,
                 });
             }
             return Ok((resolved, size, members));
@@ -873,9 +938,18 @@ fn describe_type(
                 total,
             )
         }
-        gimli::DW_TAG_structure_type => (format!("struct {}", named.unwrap_or_default()), size),
-        gimli::DW_TAG_union_type => (format!("union {}", named.unwrap_or_default()), size),
-        gimli::DW_TAG_enumeration_type => (format!("enum {}", named.unwrap_or_default()), size),
+        gimli::DW_TAG_structure_type => (
+            format!("struct {}", named.as_deref().unwrap_or("<anon>")),
+            size,
+        ),
+        gimli::DW_TAG_union_type => (
+            format!("union {}", named.as_deref().unwrap_or("<anon>")),
+            size,
+        ),
+        gimli::DW_TAG_enumeration_type => (
+            format!("enum {}", named.as_deref().unwrap_or("<anon>")),
+            size,
+        ),
         gimli::DW_TAG_subroutine_type => ("function".into(), None),
         _ => (named.unwrap_or_else(|| "?".into()), size),
     }

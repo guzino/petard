@@ -1141,15 +1141,31 @@ impl DebugSession {
 
     /// `type_layout`: a struct's DWARF members; with `addr`, each member's address and
     /// (for scalars up to 8 bytes) its current value.
-    pub fn type_layout(&mut self, name: &str, addr: Option<u64>) -> Result<serde_json::Value> {
+    ///
+    /// `fields` keeps only members whose name contains one of the given substrings (case
+    /// ignored), so one field of a large struct can be read without the rest (#320).
+    /// Members are one line each (`+0x8 b: long [8] @0x55d0… = 2`) unless `detail`.
+    pub fn type_layout(
+        &mut self,
+        name: &str,
+        addr: Option<u64>,
+        fields: &[String],
+        detail: bool,
+    ) -> Result<serde_json::Value> {
         let resolver = self.resolver()?;
         let path = resolver
             .main_module_path()
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
         let (resolved, size, members) = crate::symbols::type_layout(&path, name)?;
+        let total = members.len();
+        let wanted: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
         let tid = self.current_tid().ok();
         let members: Vec<Value> = members
             .into_iter()
+            .filter(|m| {
+                let n = m.name.to_lowercase();
+                wanted.is_empty() || wanted.iter().any(|w| n.contains(w.as_str()))
+            })
             .map(|m| {
                 let mut v = serde_json::json!({
                     "name": m.name,
@@ -1157,15 +1173,21 @@ impl DebugSession {
                     "size": m.size,
                     "type": m.type_name,
                 });
+                if let Some(kind) = m.kind {
+                    v["kind"] = serde_json::json!(kind.as_str());
+                }
                 if let Some(bits) = m.bit_size {
                     v["bit_size"] = serde_json::json!(bits);
                     v["bit_offset"] = serde_json::json!(m.bit_offset);
                 }
                 if let Some(base) = addr {
-                    let at = base + m.offset;
+                    let at = base.wrapping_add(m.offset);
                     v["addr"] = serde_json::json!(at);
                     v["addr_hex"] = serde_json::json!(format!("0x{at:x}"));
-                    if let (Some(n @ 1..=8), Some(t), None) = (m.size, tid, m.bit_size) {
+                    // Scalars only: an aggregate that happens to fit in 8 bytes has no value.
+                    if let (Some(n @ 1..=8), Some(t), None, Some(_)) =
+                        (m.size, tid, m.bit_size, m.kind)
+                    {
                         let mut buf = vec![0u8; n as usize];
                         if read_proc_mem(t, at, &mut buf).is_ok() {
                             let mut word = [0u8; 8];
@@ -1174,16 +1196,46 @@ impl DebugSession {
                         }
                     }
                 }
-                v
+                if detail {
+                    // The decoded value, with the raw little-endian word beside it.
+                    if let (Some(raw), Some(n), Some(kind)) = (v["value"].as_u64(), m.size, m.kind)
+                    {
+                        let shown = kind_value(raw, n, kind.as_str());
+                        v["raw_hex"] = serde_json::json!(format!("0x{raw:x}"));
+                        v["value"] = shown
+                            .parse::<i64>()
+                            .map(Value::from)
+                            .or_else(|_| shown.parse::<u64>().map(Value::from))
+                            // NaN/inf have no JSON number: keep them as text, as compact does.
+                            .or_else(|_| {
+                                shown
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|f| f.is_finite())
+                                    .map(Value::from)
+                                    .ok_or(())
+                            })
+                            .unwrap_or(Value::from(shown));
+                    }
+                    v
+                } else {
+                    serde_json::json!(member_line(&v))
+                }
             })
             .collect();
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "type": resolved,
             "size": size,
             "module": path,
             "addr": addr,
+            "member_count": total,
             "members": members,
-        }))
+        });
+        if !wanted.is_empty() {
+            out["fields"] = serde_json::json!(fields);
+            out["members_filtered_out"] = serde_json::json!(total - members.len());
+        }
+        Ok(out)
     }
 
     /// `hit_summary`: logged hits grouped by breakpoint, source line and thread.
@@ -3213,5 +3265,123 @@ pub(crate) mod tests {
         g.lock().stale.insert(7, 3);
         g.forget(7);
         assert!(g.lock().stale.is_empty());
+    }
+}
+
+/// One `type_layout` member as a line: `+0x8 b: long [8] @0x55d0… = 2`, with
+/// `bits a..b` for bitfields; address and value appear only when an instance was given.
+fn member_line(m: &Value) -> String {
+    let mut s = format!(
+        "+0x{:x} {}: {}",
+        m["offset"].as_u64().unwrap_or(0),
+        m["name"].as_str().unwrap_or("?"),
+        m["type"].as_str().unwrap_or("?"),
+    );
+    if let Some(n) = m["size"].as_u64() {
+        s.push_str(&format!(" [{n}]"));
+    }
+    if let Some(bits) = m["bit_size"].as_u64() {
+        let from = m["bit_offset"].as_u64().unwrap_or(0);
+        s.push_str(&format!(" bits {from}..{} of the struct", from + bits));
+    }
+    if let Some(at) = m["addr_hex"].as_str() {
+        s.push_str(&format!(" @{at}"));
+    }
+    if let (Some(v), Some(n)) = (m["value"].as_u64(), m["size"].as_u64()) {
+        s.push_str(&format!(
+            " = {}",
+            match m["kind"].as_str() {
+                Some(kind) => kind_value(v, n, kind),
+                None => typed_value(v, n, m["type"].as_str().unwrap_or("")),
+            }
+        ));
+    }
+    s
+}
+
+/// A little-endian scalar of `size` bytes shown by its DWARF encoding (`signed`,
+/// `unsigned`, `float`, `pointer`), which already follows typedefs and qualifiers.
+fn kind_value(raw: u64, size: u64, kind: &str) -> String {
+    match (kind, size) {
+        ("float", 4) => format!("{}", f32::from_bits(raw as u32)),
+        ("float", 8) => format!("{}", f64::from_bits(raw)),
+        ("pointer", _) => format!("0x{raw:x}"),
+        ("signed", 1..=8) => {
+            let shift = 64 - 8 * size as u32;
+            format!("{}", ((raw << shift) as i64) >> shift)
+        }
+        _ => format!("{raw}"),
+    }
+}
+
+/// Fallback when DWARF gave no encoding. A little-endian scalar of `size` bytes shown by its C type: floats as floats, signed
+/// integers sign-extended, pointers in hex, everything else unsigned.
+fn typed_value(raw: u64, size: u64, ty: &str) -> String {
+    let t = ty.trim();
+    if t.ends_with('*') {
+        return format!("0x{raw:x}");
+    }
+    match (t, size) {
+        ("float", 4) => return format!("{}", f32::from_bits(raw as u32)),
+        ("double", 8) => return format!("{}", f64::from_bits(raw)),
+        _ => {}
+    }
+    let unsigned = t.contains("unsigned")
+        || t.starts_with("uint")
+        || t.starts_with("u_")
+        || matches!(
+            t,
+            "size_t" | "uintptr_t" | "bool" | "_Bool" | "u8" | "u16" | "u32" | "u64"
+        );
+    let signed = !unsigned
+        && (t.starts_with("int")
+            || t.starts_with("signed")
+            || matches!(
+                t,
+                "char"
+                    | "short"
+                    | "long"
+                    | "long long"
+                    | "long int"
+                    | "short int"
+                    | "ssize_t"
+                    | "intptr_t"
+                    | "ptrdiff_t"
+                    | "off_t"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+            ));
+    if signed && (1..=8).contains(&size) {
+        let shift = 64 - 8 * size as u32;
+        return format!("{}", ((raw << shift) as i64) >> shift);
+    }
+    format!("{raw}")
+}
+
+#[cfg(test)]
+mod typed_value_tests {
+    use super::{kind_value, typed_value};
+
+    #[test]
+    fn scalars_show_by_their_c_type() {
+        assert_eq!(typed_value(0xffff_fffb, 4, "int"), "-5");
+        assert_eq!(typed_value(0xfb, 1, "char"), "-5");
+        assert_eq!(typed_value(0xffff_fffb, 4, "unsigned int"), "4294967291");
+        assert_eq!(typed_value(0xffff_fffb, 4, "uint32_t"), "4294967291");
+        assert_eq!(typed_value(u64::MAX, 8, "int64_t"), "-1");
+        assert_eq!(typed_value(1.5f64.to_bits(), 8, "double"), "1.5");
+        assert_eq!(
+            typed_value(u64::from(2.25f32.to_bits()), 4, "float"),
+            "2.25"
+        );
+        assert_eq!(typed_value(0x5555_0000, 8, "struct node *"), "0x55550000");
+        assert_eq!(typed_value(7, 4, "enum color"), "7");
+        assert_eq!(kind_value(0xffff_fff5, 4, "signed"), "-11");
+        assert_eq!(kind_value(u64::MAX - 5, 8, "signed"), "-6");
+        assert_eq!(kind_value(0xffff_fff5, 4, "unsigned"), "4294967285");
+        assert_eq!(kind_value(1.5f64.to_bits(), 8, "float"), "1.5");
+        assert_eq!(kind_value(0x10, 8, "pointer"), "0x10");
     }
 }

@@ -414,12 +414,14 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "type_layout",
-            "description": "DWARF layout of a struct/union/typedef in the target binary: members with offset, size and type. With addr (an address or symbol), also each member's address and current scalar value, so a field can be read or watched by name.",
+            "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name. For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "type": { "type": "string", "description": "Type name, e.g. WavpackContext" },
-                    "addr": { "type": ["integer", "string"], "description": "Optional base address of an instance" }
+                    "addr": { "type": ["integer", "string"], "description": "Optional base address of an instance" },
+                    "fields": { "type": "array", "items": { "type": "string" }, "description": "Only members whose name contains one of these (case ignored)" },
+                    "detail": { "type": "boolean", "default": false }
                 },
                 "required": ["type"]
             }
@@ -992,7 +994,16 @@ pub(crate) async fn call_tool_with_meta(
                     None | Some(Value::Null) => None,
                     Some(v) => Some(app.session.resolve_addr(v)?),
                 };
-                app.session.type_layout(name, addr)
+                let fields: Vec<String> = match args.get("fields") {
+                    Some(Value::String(f)) => vec![f.clone()],
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let detail = args.get("detail").and_then(|v| v.as_bool()).unwrap_or(false);
+                app.session.type_layout(name, addr, &fields, detail)
             }
             "select_thread" => {
                 let tid = args
