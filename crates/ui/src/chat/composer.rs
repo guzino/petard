@@ -413,8 +413,6 @@ pub fn take_enter_intent(events: &mut Vec<Event>, busy: bool) -> Option<Composer
     intent
 }
 
-/// Puts the caret after the last character of `text` in the `TextEdit` `id`, so a prefilled
-/// draft (Ask Agent) is typed into at its end.
 /// Removes a press of `key` held with no modifier at all, unlike `consume_key`, which also
 /// matches with Shift or Alt held. Returns whether one was removed.
 fn consume_plain_key(events: &mut Vec<egui::Event>, key: egui::Key) -> bool {
@@ -435,6 +433,8 @@ fn caret_rows(text: &str, caret: usize) -> (bool, bool) {
     (!before, !after)
 }
 
+/// Puts the caret after the last character of `text` in the `TextEdit` `id`, so a prefilled
+/// draft (Ask Agent) is typed into at its end.
 pub fn caret_to_end(ctx: &egui::Context, id: egui::Id, text: &str) {
     set_caret(ctx, id, text.chars().count());
 }
@@ -823,12 +823,24 @@ pub fn show(
         && (state.popover.is_open()
             || state.model_menu_open
             || state.context_menu_open
-            || state.effort_menu_open
-            // Up / Down recall prompts: keep egui from moving focus with them.
-            || state.history.owns_arrows(draft))
+            || state.effort_menu_open)
     {
         // Set after the editor, which installs its own filter every frame.
         ui.memory_mut(|mem| mem.set_focus_lock_filter(id, popover::focus_lock_filter()));
+    } else if has_focus && state.history.owns_arrows(draft) {
+        // Up / Down recall prompts: keep egui from moving focus with the arrows only, so
+        // Esc still leaves the composer and Tab still moves on.
+        ui.memory_mut(|mem| {
+            mem.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    tab: false,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: false,
+                },
+            )
+        });
     }
     out.editor = Some(edit_out.response);
 
@@ -2012,6 +2024,22 @@ mod tests {
         assert_eq!(h.draft, "/help", "Shift/Alt+Up select instead of recalling");
         h.frame(&idle, vec![key(egui::Key::ArrowUp, Modifiers::NONE)], false);
         assert_eq!(h.draft, "first prompt", "browsing continues past /help");
+    }
+
+    #[test]
+    fn escape_still_leaves_the_composer_when_history_owns_the_arrows() {
+        let mut h = Harness::new(900.0);
+        let idle = model(false, Tier::Wide);
+        h.state.history.record("first prompt");
+        h.frame(&idle, vec![], true);
+        h.frame(&idle, vec![], false);
+        assert!(h.ctx.memory(|m| m.has_focus(draft_id())));
+        h.frame(&idle, vec![key(egui::Key::Escape, Modifiers::NONE)], false);
+        h.frame(&idle, vec![], false);
+        assert!(
+            !h.ctx.memory(|m| m.has_focus(draft_id())),
+            "Esc leaves the composer even with prompt history"
+        );
     }
 
     #[test]
