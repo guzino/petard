@@ -151,6 +151,9 @@ pub enum GateDecisionTone {
     Other,
 }
 
+/// Where a background file scan leaves its index.
+type FileIndexSlot = std::sync::Arc<std::sync::Mutex<Option<markdown::WorkspaceFileIndex>>>;
+
 #[derive(Debug, Clone)]
 pub struct StreamState {
     /// True while the view follows new output.
@@ -214,6 +217,8 @@ pub struct StreamState {
     pub workspace_root: Option<PathBuf>,
     /// Cached workspace file & git-ref index (`(root, last_scan, index)`).
     file_index_cache: Option<(PathBuf, Instant, markdown::WorkspaceFileIndex)>,
+    /// A rescan running off the UI thread: the root it scans and where it leaves the index.
+    file_index_scan: Option<(PathBuf, FileIndexSlot)>,
     /// Cached GPU textures for inline image/SVG artifacts.
     pub image_cache: ArtifactImageCache,
     /// Floating text-selection popover state (`↩ Reply` / `Copy`).
@@ -258,6 +263,7 @@ impl Default for StreamState {
             pending_scroll_y: None,
             workspace_root: None,
             file_index_cache: None,
+            file_index_scan: None,
             live_turn_floor: None,
             image_cache: ArtifactImageCache::default(),
             selection_popover: SelectionPopoverState::default(),
@@ -283,22 +289,52 @@ impl StreamState {
         }
     }
 
-    /// Refreshes the cached workspace file index when absent, root changed, or older than 5s.
-    pub fn refresh_file_index(&mut self) {
+    /// The cached workspace file index, if one was built (see [`Self::refresh_file_index`]).
+    #[cfg(test)]
+    pub fn file_index(&self) -> Option<&markdown::WorkspaceFileIndex> {
+        self.file_index_cache.as_ref().map(|(_, _, idx)| idx)
+    }
+
+    /// Keeps the cached workspace file index current: when it is absent, for another root, or
+    /// older than 5 s, the tree is rescanned on a background thread (a large project takes
+    /// hundreds of ms to walk) while the previous index stays in use. A finished scan is
+    /// taken here on a later frame; `ctx` is repainted when it is ready.
+    pub fn refresh_file_index(&mut self, ctx: &egui::Context) {
         const FILE_INDEX_TTL: Duration = Duration::from_secs(5);
-        let Some(root) = self.workspace_root.as_ref() else {
+        let Some(root) = self.workspace_root.clone() else {
             self.file_index_cache = None;
+            self.file_index_scan = None;
             return;
         };
+        if let Some((scan_root, slot)) = &self.file_index_scan {
+            let done = slot.lock().ok().and_then(|mut s| s.take());
+            if let Some(idx) = done {
+                if *scan_root == root {
+                    self.file_index_cache = Some((root.clone(), Instant::now(), idx));
+                }
+                self.file_index_scan = None;
+            } else if *scan_root != root {
+                // The project changed under a running scan: its result is not wanted.
+                self.file_index_scan = None;
+            }
+        }
         let fresh = self
             .file_index_cache
             .as_ref()
             .is_some_and(|(cached_root, at, _)| {
-                cached_root == root && at.elapsed() < FILE_INDEX_TTL
+                *cached_root == root && at.elapsed() < FILE_INDEX_TTL
             });
-        if !fresh {
-            let idx = markdown::WorkspaceFileIndex::scan(root);
-            self.file_index_cache = Some((root.clone(), Instant::now(), idx));
+        if !fresh && self.file_index_scan.is_none() {
+            let slot = FileIndexSlot::default();
+            let (scan_root, out, ctx) = (root.clone(), slot.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let idx = markdown::WorkspaceFileIndex::scan(&scan_root);
+                if let Ok(mut s) = out.lock() {
+                    *s = Some(idx);
+                }
+                ctx.request_repaint();
+            });
+            self.file_index_scan = Some((root, slot));
         }
     }
 
@@ -764,7 +800,7 @@ pub fn show(
     );
 
     // Sync auto-collapse + interactive word-chunk reveal for per-round explanations.
-    state.refresh_file_index();
+    state.refresh_file_index(ui.ctx());
     state.round_collapse.sync_session(session_id);
     let mut round_reveal_items: Vec<(String, bool, String)> = Vec::new();
     for (i, m) in messages.iter().enumerate() {
@@ -5114,6 +5150,35 @@ SECRET_DETAIL_LINE",
     }
 
     #[test]
+    fn the_file_index_is_scanned_off_the_ui_thread() {
+        let dir = std::env::temp_dir().join(format!("petard-fidx-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), "").unwrap();
+        let ctx = egui::Context::default();
+        let mut state = StreamState::default();
+        state.sync_workspace_root(Some(dir.clone()));
+        // The first call only starts the scan.
+        state.refresh_file_index(&ctx);
+        assert!(state.file_index_scan.is_some());
+        let t0 = Instant::now();
+        while state.file_index().is_none() && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+            state.refresh_file_index(&ctx);
+        }
+        let idx = state.file_index().expect("index arrives");
+        assert!(idx.resolve_file("src/lib.rs").is_some());
+        assert!(state.file_index_scan.is_none());
+        // A fresh index is not rescanned.
+        state.refresh_file_index(&ctx);
+        assert!(state.file_index_scan.is_none());
+        // A project switch drops the old index and the scan for the old root.
+        state.sync_workspace_root(None);
+        state.refresh_file_index(&ctx);
+        assert!(state.file_index().is_none() && state.file_index_scan.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn middle_click_on_a_chip_queues_it_without_autoscrolling() {
         let ctx = egui::Context::default();
         let t = Tokens::default();
@@ -5169,7 +5234,7 @@ SECRET_DETAIL_LINE",
                 _ => None,
             })
             .filter(|p| p.y > 40.0 && p.y < 360.0)
-            .last()
+            .next_back()
             .expect("an op chip in view");
         let mid = |pressed| egui::Event::PointerButton {
             pos: chip,
