@@ -647,15 +647,17 @@ fn show_file_body(
     let line_count = content.map_or(0, |t| t.lines().count().min(FILE_VIEW_MAX_LINES));
     // Keyboard (#285): Up / Down move the selected line, Shift extends it, Ctrl+C copies it.
     let mut stepped = false;
-    if line_count > 0 {
-        let (up, down, shift_up, shift_down) = ui.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::NONE, Key::ArrowUp),
-                i.consume_key(Modifiers::NONE, Key::ArrowDown),
-                i.consume_key(Modifiers::SHIFT, Key::ArrowUp),
-                i.consume_key(Modifiers::SHIFT, Key::ArrowDown),
-            )
+    // The viewer owns the keyboard: a text box focused behind it (the composer) would
+    // otherwise also take these arrows and Ctrl+C.
+    if crate::shortcuts::text_input_focused(ui.ctx()) {
+        ui.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
         });
+    }
+    if line_count > 0 {
+        let (shift_up, shift_down, up, down) = ui.input_mut(take_line_arrows);
         for (go, delta, extend) in [
             (up, -1, false),
             (down, 1, false),
@@ -1017,11 +1019,31 @@ fn step_selection(
 }
 
 /// Reveal a local file in the system file manager (selected on Windows).
+/// File-viewer arrows as `(shift_up, shift_down, up, down)`. Shift is taken first:
+/// `consume_key(NONE, ..)` also matches a Shift+arrow press.
+fn take_line_arrows(i: &mut egui::InputState) -> (bool, bool, bool, bool) {
+    (
+        i.consume_key(Modifiers::SHIFT, Key::ArrowUp),
+        i.consume_key(Modifiers::SHIFT, Key::ArrowDown),
+        i.consume_key(Modifiers::NONE, Key::ArrowUp),
+        i.consume_key(Modifiers::NONE, Key::ArrowDown),
+    )
+}
+
+/// explorer's `/select,"path"` argument.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn select_arg(file: &Path) -> String {
+    format!("/select,\"{}\"", file.display())
+}
+
 fn show_in_folder(file: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        // explorer parses `/select,"path"` itself and rejects Rust's quoting of the whole
+        // argument, so pass it raw; the path is already native (see `local_file_path`).
         std::process::Command::new("explorer")
-            .arg(format!("/select,{}", file.display()))
+            .raw_arg(select_arg(file))
             .spawn()
             .map(|_| ())
     }
@@ -1196,6 +1218,30 @@ pub fn show_selection_popover(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn shift_arrows_are_read_as_extend_not_move() {
+        let ctx = egui::Context::default();
+        let press = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut got = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    press(egui::Key::ArrowDown, egui::Modifiers::SHIFT),
+                    press(egui::Key::ArrowUp, egui::Modifiers::NONE),
+                ],
+                ..Default::default()
+            },
+            |ctx| got = Some(ctx.input_mut(super::take_line_arrows)),
+        );
+        assert_eq!(got, Some((false, true, true, false)));
+    }
+
+    #[test]
     fn keyboard_line_selection_moves_and_extends() {
         use super::step_selection as step;
         // Nothing selected: start at the target line, else line 1.
@@ -1275,7 +1321,11 @@ mod tests {
     #[test]
     fn opened_paths_use_native_separators_and_refuse_programs() {
         let root = std::env::temp_dir();
-        let p = super::local_image_path(Some(&root), "out/plot.png").unwrap();
+        let p = super::local_file_path(Some(&root), "out/plot.png").unwrap();
+        assert_eq!(
+            super::select_arg(std::path::Path::new("my dir/a b.png")),
+            "/select,\"my dir/a b.png\""
+        );
         assert_eq!(p, root.join("out").join("plot.png"));
         #[cfg(windows)]
         assert!(!p.to_string_lossy().contains('/'), "{p:?}");
