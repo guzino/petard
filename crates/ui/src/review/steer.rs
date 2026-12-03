@@ -1495,6 +1495,38 @@ mod tests {
             state.reviewed_hunks.is_empty(),
             "a whole-file unit has no check"
         );
+
+        // End to end through the key handler: a bare X over the pane marks; Shift+X and an
+        // X outside the pane do nothing.
+        let ctx = egui::Context::default();
+        let press = |state: &mut ReviewViewState, modifiers: Modifiers| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    modifiers,
+                    events: vec![egui::Event::Key {
+                        key: Key::X,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| handle_review_shortcuts(ctx, state, &units),
+            );
+        };
+        state.active_unit_id = Some("h1".into());
+        state.dock.pane_hovered = true;
+        press(&mut state, Modifiers::NONE);
+        assert!(state.reviewed_hunks.contains("h1"), "X over the pane marks");
+        press(&mut state, Modifiers::SHIFT);
+        assert!(state.reviewed_hunks.contains("h1"), "Shift+X is not X");
+        state.dock.pane_hovered = false;
+        press(&mut state, Modifiers::NONE);
+        assert!(
+            state.reviewed_hunks.contains("h1"),
+            "outside the pane: nothing"
+        );
     }
 
     #[test]
