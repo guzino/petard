@@ -1743,6 +1743,50 @@ pub fn plain_text(markdown: &str) -> String {
     )
 }
 
+/// `~~gone~~` → `gone`, only for a closed pair.
+fn strip_strikethrough(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("~~") {
+        let after = &rest[open + 2..];
+        match after.find("~~") {
+            Some(close) if close > 0 => {
+                out.push_str(&rest[..open]);
+                out.push_str(&after[..close]);
+                rest = &after[close + 2..];
+            }
+            _ => break,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `<https://x>` → `https://x` (also `http:` and `mailto:`).
+fn unwrap_autolinks(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let is_link = ["https://", "http://", "mailto:"]
+            .iter()
+            .any(|p| after.starts_with(p));
+        match after.find('>') {
+            Some(close) if is_link && !after[..close].contains(char::is_whitespace) => {
+                out.push_str(&rest[..open]);
+                out.push_str(&after[..close]);
+                rest = &after[close + 1..];
+            }
+            _ => {
+                out.push_str(&rest[..=open]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `## Title` → `Title`.
 fn heading_text(line: &str) -> Option<&str> {
     let hashes = line.chars().take_while(|c| *c == '#').count();
@@ -1769,7 +1813,8 @@ fn ordered_item(line: &str) -> Option<(&str, &str)> {
 /// images (`![alt](url)`) their alt text.
 fn plain_inline(text: &str) -> String {
     let mut out = String::new();
-    for tok in parse_inlines(text) {
+    let text = unwrap_autolinks(&strip_strikethrough(text));
+    for tok in parse_inlines(&text) {
         match tok {
             Inline::Text(s)
             | Inline::Bold(s)
@@ -1778,6 +1823,7 @@ fn plain_inline(text: &str) -> String {
             | Inline::GitRef(s) => out.push_str(&s),
             Inline::Path { display, .. } => out.push_str(&display),
             Inline::Link { label, url } => {
+                let label = plain_inline(&label);
                 if out.ends_with('!') {
                     out.pop();
                     out.push_str(&label);
@@ -2764,6 +2810,16 @@ fn render_code_fence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_cleans_link_labels_autolinks_and_strikethrough() {
+        assert_eq!(
+            plain_text("See [the **`len`** field](https://x.dev/a) at <https://x.dev/b>."),
+            "See the len field (https://x.dev/a) at https://x.dev/b."
+        );
+        assert_eq!(plain_text("~~old~~ new, a < b > c"), "old new, a < b > c");
+        assert_eq!(plain_text("keep my_var_name"), "keep my_var_name");
+    }
 
     #[test]
     fn plain_text_strips_markers_but_keeps_structure() {
