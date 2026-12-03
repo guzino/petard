@@ -389,6 +389,16 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         chord: "Esc",
         action: "Close the preview, else cancel delete / new fact, else discard the edit",
     },
+    ShortcutEntry {
+        scope: ShortcutScope::Facts,
+        chord: "Up / Down",
+        action: "Move the selection in the list (nothing focused, no menu open)",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Facts,
+        chord: "Enter",
+        action: "Open the selected list row (nothing focused, no menu open)",
+    },
     // Start screen
     ShortcutEntry {
         scope: ShortcutScope::Start,
