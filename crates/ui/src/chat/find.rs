@@ -22,6 +22,29 @@ pub struct FindState {
     pub focus: bool,
     /// The query and message count `current` was computed for; a change resets stepping.
     pub(crate) seen: (String, usize),
+    /// A jump still settling: heights of messages between here and the target are measured
+    /// only once they are drawn, so the target is re-aimed for a few frames after a jump.
+    pub(crate) settle: Option<Settle>,
+}
+
+/// A find jump being re-aimed while the transcript measures the messages it passes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Settle {
+    pub hit: FindHit,
+    /// Content y the last scroll aimed at.
+    pub y: f32,
+    /// Frames left to re-aim.
+    pub frames: u8,
+}
+
+/// Frames a jump keeps re-aiming at its target.
+pub(crate) const SETTLE_FRAMES: u8 = 12;
+
+/// One match: the message holding it and how far into that message's text it starts (0..1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FindHit {
+    pub msg: usize,
+    pub frac: f32,
 }
 
 impl FindState {
@@ -61,17 +84,17 @@ pub fn find_ranges(hay: &str, needle: &str) -> Vec<Range<usize>> {
     while i < chars.len() {
         let mut k = 0;
         let mut j = i;
-        // Compare lowercased chars one source char at a time.
-        'scan: while j < chars.len() && k < needle.len() {
-            for lc in chars[j].1.to_lowercase() {
-                if k >= needle.len() || lc != needle[k] {
-                    break 'scan;
-                }
-                k += 1;
+        // Compare one source char at a time; its whole lowercase expansion must match
+        // (`İ` lowers to `i` + a combining dot, so it never matches a bare `i`).
+        while j < chars.len() && k < needle.len() {
+            let lower: Vec<char> = chars[j].1.to_lowercase().collect();
+            if needle.get(k..k + lower.len()) != Some(&lower[..]) {
+                break;
             }
+            k += lower.len();
             j += 1;
         }
-        if k == needle.len() {
+        if k == needle.len() && j > i {
             let end = chars.get(j).map_or(hay.len(), |c| c.0);
             out.push(chars[i].0..end);
             i = j.max(i + 1);
@@ -82,15 +105,63 @@ pub fn find_ranges(hay: &str, needle: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// Every match in the transcript as the index of the message holding it, in order.
-/// Searches what the reader sees: message text (not thinking or tool internals).
-pub fn matches(messages: &[ChatMessage], term: &str) -> Vec<usize> {
-    messages
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.role != "system")
-        .flat_map(|(i, m)| std::iter::repeat_n(i, find_ranges(&m.text, term).len()))
-        .collect()
+/// Every match in the transcript, in order. Searches what the reader sees: the rendered
+/// text of each message (markdown markers, link targets and fence info strings dropped; not
+/// thinking or tool internals), so the count agrees with the highlights.
+pub fn matches(messages: &[ChatMessage], term: &str) -> Vec<FindHit> {
+    let mut out = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        if m.role == "system" {
+            continue;
+        }
+        let text = searchable_text(&m.text);
+        let len = text.len().max(1) as f32;
+        out.extend(find_ranges(&text, term).into_iter().map(|r| FindHit {
+            msg: i,
+            frac: r.start as f32 / len,
+        }));
+    }
+    out
+}
+
+/// A message as the transcript renders it, for counting matches: the plain-text projection
+/// with links shown by their label only.
+pub fn searchable_text(markdown: &str) -> String {
+    super::stream::markdown::plain_text(&strip_link_targets(markdown))
+}
+
+/// Drops the `(target)` of `[label](target)` links and images outside code, leaving the
+/// bracketed label for the plain-text projection to unwrap.
+fn strip_link_targets(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut in_fence = false;
+    for line in markdown.split_inclusive('\n') {
+        let t = line.trim_start();
+        let fence = t.starts_with("```") || t.starts_with("~~~");
+        if fence {
+            in_fence = !in_fence;
+        }
+        if in_fence || fence {
+            out.push_str(line);
+            continue;
+        }
+        let mut in_code = false;
+        let mut rest = line;
+        while let Some(c) = rest.chars().next() {
+            if c == '`' {
+                in_code = !in_code;
+            } else if !in_code && rest.starts_with("](") {
+                if let Some(close) = rest[2..].find(')') {
+                    out.push(']');
+                    rest = &rest[2 + close + 1..];
+                    continue;
+                }
+            }
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
 }
 
 /// Gives every occurrence of `term` in `job` the [`MATCH_BG`] background, splitting sections
@@ -255,6 +326,29 @@ mod tests {
         assert_eq!(find_ranges("über Über", "über"), vec![0..5, 6..11]);
         assert!(find_ranges("abc", "").is_empty());
         assert!(find_ranges("abc", "abcd").is_empty());
+    }
+
+    #[test]
+    fn ranges_need_a_whole_lowercase_expansion_and_are_never_empty() {
+        // `İ` lowers to `i` + U+0307: a bare `i` must not match it, and no range is empty.
+        assert_eq!(find_ranges("İstanbul", "i"), Vec::<Range<usize>>::new());
+        assert_eq!(find_ranges("İstanbul", "İ"), vec![0..2]);
+        assert_eq!(find_ranges("İstanbul", "i\u{307}st"), vec![0..4]);
+        assert!(find_ranges("İİİ", "i").iter().all(|r| !r.is_empty()));
+    }
+
+    #[test]
+    fn counts_follow_the_rendered_text() {
+        let msg = |t: &str| ChatMessage::local("assistant", t);
+        let msgs = vec![
+            msg("see [the docs](https://heap.example/heap) and **he**ap"),
+            msg("```heap\nlet heap = 1;\n```\n`heap` is here"),
+        ];
+        let hits = matches(&msgs, "heap");
+        // Link targets and the fence info string are not shown; `**he**ap` reads "heap".
+        let per_msg: Vec<usize> = hits.iter().map(|h| h.msg).collect();
+        assert_eq!(per_msg, vec![0, 1, 1]);
+        assert!(hits.iter().all(|h| (0.0..1.0).contains(&h.frac)));
     }
 
     #[test]

@@ -1130,12 +1130,36 @@ pub fn show(
             _ => {}
         }
     }
-    if let Some(&idx) = find_hits.get(state.find.current).filter(|_| find_goto) {
+    if let Some(&hit) = find_hits.get(state.find.current).filter(|_| find_goto) {
+        let y = find_hit_y(state, messages, hit);
         state.selection_popover.dismiss();
-        state.pending_scroll_y = Some((msg_top_y(state, messages, idx) - 14.0).max(0.0));
+        state.pending_scroll_y = Some(y);
         state.pin_to_bottom = false;
-        state.rail.trigger_flash(idx);
+        state.rail.trigger_flash(hit.msg);
+        state.find.settle = Some(super::find::Settle {
+            hit,
+            y,
+            frames: super::find::SETTLE_FRAMES,
+        });
         ui.ctx().request_repaint();
+    } else if let Some(mut settle) = state.find.settle.take() {
+        // Messages drawn on the way in replace estimated heights with measured ones and move
+        // the target: re-aim until it holds still, unless the reader scrolls away.
+        let keep = state.find.open
+            && !wheel_scrolled
+            && !state.rail.dragging
+            && settle.frames > 0
+            && settle.hit.msg < messages.len();
+        if keep {
+            let y = find_hit_y(state, messages, settle.hit);
+            if (y - settle.y).abs() > 4.0 {
+                state.pending_scroll_y = Some(y);
+                settle.y = y;
+            }
+            settle.frames -= 1;
+            state.find.settle = Some(settle);
+            ui.ctx().request_repaint();
+        }
     }
     super::find::set_term(ui.ctx(), None);
 
@@ -1170,6 +1194,20 @@ pub fn show(
         state.request_jump();
         ui.ctx().request_repaint();
     }
+}
+
+/// Scroll offset that brings a find hit into view: its message's top, plus how far into
+/// the message the match sits, keeping a little of the text above it visible.
+fn find_hit_y(state: &StreamState, messages: &[ChatMessage], hit: super::find::FindHit) -> f32 {
+    let top = msg_top_y(state, messages, hit.msg);
+    let h = messages.get(hit.msg).map_or(0.0, |m| {
+        state
+            .measured_heights
+            .get(&msg_key(hit.msg, m))
+            .copied()
+            .unwrap_or(DEFAULT_EST_MSG_H)
+    });
+    (top + hit.frac * h - 80.0).max(top - 14.0).max(0.0)
 }
 
 /// Content y of message `target` from the measured (or estimated) heights before it.
