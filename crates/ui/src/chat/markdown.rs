@@ -458,7 +458,10 @@ pub fn parse_blocks(input: &str) -> Vec<Block> {
         }
 
         // Fenced code block: ```lang
-        if let Some(rest) = trimmed.strip_prefix("```") {
+        if let Some(rest) = trimmed
+            .strip_prefix("```")
+            .filter(|_| is_fence_open(trimmed))
+        {
             let lang = rest.trim();
             let lang = (!lang.is_empty()).then(|| lang.to_string());
             i += 1;
@@ -561,7 +564,7 @@ pub fn parse_blocks(input: &str) -> Vec<Block> {
         while i < lines.len() {
             let t = lines[i].trim();
             if t.is_empty()
-                || t.starts_with("```")
+                || is_fence_open(t)
                 || t.starts_with('>')
                 || is_horizontal_rule(t)
                 || parse_heading(t).is_some()
@@ -722,6 +725,14 @@ fn sibling_item(line: &str, kind: ListKind) -> Option<&str> {
     item_text(line, kind)
 }
 
+/// A line that opens a code fence. A backtick fence's info string cannot contain a
+/// backtick (CommonMark), so "```x```" on one line is an inline code span, not a fence
+/// that would swallow the rest of the message.
+fn is_fence_open(trimmed: &str) -> bool {
+    let ticks = trimmed.bytes().take_while(|b| *b == b'`').count();
+    ticks >= 3 && !trimmed[ticks..].contains('`')
+}
+
 fn ends_list(line: &str) -> bool {
     if line.starts_with('\t') {
         return false;
@@ -731,7 +742,7 @@ fn ends_list(line: &str) -> bool {
         return false;
     }
     let trimmed = line.trim();
-    trimmed.starts_with("```")
+    is_fence_open(trimmed)
         || trimmed.starts_with('>')
         || is_horizontal_rule(trimmed)
         || parse_heading(trimmed).is_some()
@@ -1688,7 +1699,12 @@ pub fn plain_text(markdown: &str) -> String {
     let mut in_fence = false;
     for line in markdown.lines() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        let fence = if in_fence {
+            trimmed.starts_with("```") || trimmed.starts_with("~~~")
+        } else {
+            is_fence_open(trimmed) || trimmed.starts_with("~~~")
+        };
+        if fence {
             in_fence = !in_fence;
             continue;
         }
@@ -1755,6 +1771,17 @@ fn mask_code_spans(text: &str) -> (String, Vec<String>) {
     let mut spans = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find('`') {
+        // A backslash-escaped backtick is literal: masked too, so no later pass reads it
+        // as code.
+        if rest[..open].ends_with('\\') {
+            if let Some(mark) = char::from_u32(CODE_SPAN_MARK + spans.len() as u32) {
+                out.push_str(&rest[..open - 1]);
+                spans.push("`".to_string());
+                out.push(mark);
+                rest = &rest[open + 1..];
+                continue;
+            }
+        }
         out.push_str(&rest[..open]);
         let n = run_len(&rest[open..]);
         let body = &rest[open + n..];
@@ -2898,6 +2925,25 @@ mod tests {
         );
         assert_eq!(plain_text("[`~~l~~`](http://u)"), "~~l~~ (http://u)");
         assert_eq!(plain_text("an ` unclosed tick"), "an ` unclosed tick");
+        // Triple backticks closed on the same line are inline code, not a fence that
+        // drops the line and everything after it.
+        assert_eq!(
+            plain_text("```inline triple``` after"),
+            "inline triple after"
+        );
+        assert_eq!(plain_text("``` `` ```\nnext line"), "``\nnext line");
+        // The rendered message keeps that line as text too, and later lines stay prose.
+        let blocks = parse_blocks("```inline triple``` after\n\nnext paragraph");
+        assert!(
+            blocks.iter().all(|b| !matches!(b, Block::CodeFence { .. })),
+            "{blocks:?}"
+        );
+        assert!(
+            matches!(&blocks[..], [Block::Paragraph(a), Block::Paragraph(b)]
+            if a.contains("inline triple") && b == "next paragraph")
+        );
+        // An escaped backtick is a literal backtick and opens no span.
+        assert_eq!(plain_text(r"\`not code\` ~~s~~"), "`not code` s");
     }
 
     #[test]
