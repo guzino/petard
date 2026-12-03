@@ -20,6 +20,7 @@ mod github;
 mod github_session;
 mod icons;
 mod ir_graph;
+mod logging;
 mod markdown_doc;
 mod memory;
 mod menu;
@@ -47,6 +48,7 @@ use close_guard::GuardFacts;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, RichText, Sense, Stroke, Ui, Vec2,
 };
+use eframe::{egui_wgpu, wgpu};
 use endpoints::Endpoints;
 use ir_graph::IrFeedState;
 use memory::{MemoryAction, MemoryDeepLink};
@@ -424,6 +426,16 @@ impl PetardApp {
     ) -> Self {
         let prefs = settings.get();
         let tokens = Tokens::default();
+        if let Some(render) = &cc.wgpu_render_state {
+            let info = render.adapter.get_info();
+            log::info!(
+                "renderer: wgpu {:?} on {} ({:?}, driver {})",
+                info.backend,
+                info.name,
+                info.device_type,
+                info.driver_info
+            );
+        }
         egui_material_icons::initialize(&cc.egui_ctx);
         theme::install_symbol_fallback(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &tokens);
@@ -2780,7 +2792,7 @@ impl eframe::App for PetardApp {
         self.settings.flush();
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         let _ = github_session::delete_github_session();
     }
 
@@ -4483,7 +4495,57 @@ fn settings_path() -> Option<PathBuf> {
     Some(base.join(settings::FILE_NAME))
 }
 
+/// `%APPDATA%\Petard\logs` on Windows, next to `settings.json`.
+fn log_dir() -> Option<PathBuf> {
+    Some(settings_path()?.parent()?.join("logs"))
+}
+
+/// What to do when wgpu cannot hand out the next frame. A lost surface is rebuilt instead of
+/// skipped forever, which is how a dead swap chain would otherwise look like a frozen window.
+fn surface_error_action(err: wgpu::SurfaceError) -> egui_wgpu::SurfaceErrorAction {
+    match err {
+        // Normal while minimized; the surface is reconfigured on the next resize.
+        wgpu::SurfaceError::Outdated => egui_wgpu::SurfaceErrorAction::SkipFrame,
+        wgpu::SurfaceError::Lost => {
+            log::warn!("wgpu surface lost; recreating it");
+            egui_wgpu::SurfaceErrorAction::RecreateSurface
+        }
+        other => {
+            log::warn!("dropped frame: {other}");
+            egui_wgpu::SurfaceErrorAction::SkipFrame
+        }
+    }
+}
+
+/// Native backend per platform: DX12 on Windows presents through DXGI (no WGL, no Vulkan ICD
+/// interop), elsewhere wgpu's own primary set.
+fn default_wgpu_backends() -> wgpu::Backends {
+    if cfg!(target_os = "windows") {
+        wgpu::Backends::DX12
+    } else {
+        wgpu::Backends::PRIMARY
+    }
+}
+
+/// wgpu renderer options. Prefers the integrated GPU (it drives the laptop panel, and the shell
+/// does not need the discrete one); `WGPU_BACKEND` and `WGPU_POWER_PREF` still override.
+fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
+    let mut create_new = egui_wgpu::WgpuSetupCreateNew {
+        power_preference: wgpu::PowerPreference::from_env()
+            .unwrap_or(wgpu::PowerPreference::LowPower),
+        ..Default::default()
+    };
+    create_new.instance_descriptor.backends =
+        wgpu::Backends::from_env().unwrap_or_else(default_wgpu_backends);
+    egui_wgpu::WgpuConfiguration {
+        wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(create_new),
+        on_surface_error: Arc::new(surface_error_action),
+        ..Default::default()
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    logging::init(log_dir());
     migrate_legacy_storage();
     let (settings, settings_notice) = SettingsStore::open(settings_path());
     let prefs = settings.get();
@@ -4499,6 +4561,8 @@ fn main() -> eframe::Result<()> {
             .with_icon(brand::window_icon()),
         persist_window: prefs.layout.restore_window_geometry && !fresh_window,
         centered: fresh_window,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
     eframe::run_native(
@@ -4561,6 +4625,18 @@ mod tests {
             host_project_to_remember(&mut last, p("p1"), unknown),
             project("p1")
         );
+    }
+
+    #[test]
+    fn lost_wgpu_surface_is_recreated_not_skipped_forever() {
+        assert!(matches!(
+            surface_error_action(wgpu::SurfaceError::Lost),
+            egui_wgpu::SurfaceErrorAction::RecreateSurface
+        ));
+        assert!(matches!(
+            surface_error_action(wgpu::SurfaceError::Outdated),
+            egui_wgpu::SurfaceErrorAction::SkipFrame
+        ));
     }
 
     #[test]
