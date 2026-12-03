@@ -5233,8 +5233,7 @@ SECRET_DETAIL_LINE",
                 egui::Shape::Rect(r) if r.fill == palette::VIOLET_TINT => Some(r.rect.center()),
                 _ => None,
             })
-            .filter(|p| p.y > 40.0 && p.y < 360.0)
-            .next_back()
+            .rfind(|p| p.y > 40.0 && p.y < 360.0)
             .expect("an op chip in view");
         let mid = |pressed| egui::Event::PointerButton {
             pos: chip,
