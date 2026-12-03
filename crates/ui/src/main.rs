@@ -3079,7 +3079,8 @@ impl eframe::App for PetardApp {
                 TitlebarAction::NavForward => {
                     self.nav_request = Some(nav_history::NavStep::Forward)
                 }
-                TitlebarAction::ToggleReview => {
+                // Review is the only dock tab: its button toggles the dock.
+                TitlebarAction::ToggleDockTab(dock::DockTab::Review) => {
                     toggle_review_pane(&mut self.review_view);
                 }
                 TitlebarAction::OpenSettings => {
