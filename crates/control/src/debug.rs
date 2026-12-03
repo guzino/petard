@@ -1181,7 +1181,7 @@ impl DebugSession {
                     v["bit_offset"] = serde_json::json!(m.bit_offset);
                 }
                 if let Some(base) = addr {
-                    let at = base + m.offset;
+                    let at = base.wrapping_add(m.offset);
                     v["addr"] = serde_json::json!(at);
                     v["addr_hex"] = serde_json::json!(format!("0x{at:x}"));
                     // Scalars only: an aggregate that happens to fit in 8 bytes has no value.
