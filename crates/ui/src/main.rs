@@ -419,6 +419,7 @@ impl PetardApp {
         let prefs = settings.get();
         let tokens = Tokens::default();
         egui_material_icons::initialize(&cc.egui_ctx);
+        theme::install_symbol_fallback(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &tokens);
         let logo = BrandLogo::new(&cc.egui_ctx);
         let status = Arc::new(Mutex::new(StatusSnapshot::default()));

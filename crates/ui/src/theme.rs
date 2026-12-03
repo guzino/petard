@@ -204,3 +204,45 @@ mod tests {
         assert!(t.scrollbar.handle_idle.b() < 90);
     }
 }
+
+/// Font name of the symbol fallback added to the proportional family.
+const SYMBOL_FALLBACK_FONT: &str = "petard-symbol-fallback";
+
+/// Let proportional text (chat, labels) draw arrows and other symbols.
+///
+/// egui's proportional chain (Ubuntu-Light, then the emoji fonts) has no Arrows block,
+/// so model replies with `→` or `⇒` painted empty boxes (#306). The bundled monospace
+/// font, Hack, has them: it joins the proportional chain as the last fallback, so it
+/// only draws glyphs the other fonts lack.
+pub fn install_symbol_fallback(ctx: &egui::Context) {
+    let defs = egui::FontDefinitions::default();
+    let Some(hack) = defs.font_data.get("Hack") else {
+        return;
+    };
+    ctx.add_font(egui::epaint::text::FontInsert::new(
+        SYMBOL_FALLBACK_FONT,
+        (**hack).clone(),
+        vec![egui::epaint::text::InsertFontFamily {
+            family: egui::FontFamily::Proportional,
+            priority: egui::epaint::text::FontPriority::Lowest,
+        }],
+    ));
+}
+
+#[cfg(test)]
+mod symbol_fallback_tests {
+    #[test]
+    fn proportional_text_draws_arrows() {
+        let ctx = egui::Context::default();
+        super::install_symbol_fallback(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        let body = egui::FontId::proportional(14.0);
+        for c in "←→↑↓↔⇒⇐⟶".chars() {
+            assert!(ctx.fonts(|f| f.has_glyph(&body, c)), "no glyph for {c:?}");
+        }
+        // Latin text still comes from the proportional font, not the fallback.
+        let mono = egui::FontId::monospace(14.0);
+        let w = |id: &egui::FontId| ctx.fonts(|f| f.glyph_width(id, 'm'));
+        assert_ne!(w(&body), w(&mono));
+    }
+}
