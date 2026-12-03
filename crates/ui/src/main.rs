@@ -3325,16 +3325,18 @@ impl eframe::App for PetardApp {
                 ctx.request_repaint();
             }
             ws.nav_history.observe(ws.nav);
-            if self.live_nav.is_some_and(|was| was != ws.nav) {
-                log::info!("page {:?} -> {:?}", self.live_nav.unwrap_or(ws.nav), ws.nav);
-            }
-            self.live_nav = Some(ws.nav);
             let still_current = self.workspace.is_none()
                 && self
                     .state
                     .workspace_project()
                     .is_some_and(|p| p.id == ws.project.id);
+            // A leave during the draw (the drift banner's Back to start) already cleared
+            // `live_nav`; only a workspace that stays keeps its page for the next rebuild.
             if still_current {
+                if self.live_nav.is_some_and(|was| was != ws.nav) {
+                    log::info!("page {:?} -> {:?}", self.live_nav.unwrap_or(ws.nav), ws.nav);
+                }
+                self.live_nav = Some(ws.nav);
                 self.workspace = Some(ws);
             }
         } else {
